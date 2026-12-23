@@ -129,6 +129,8 @@ async function settingsFields(s) {
     h("div", { class: "row" },
       select("Imagen ISO", "iso", [["", "Ninguna"], ...isos.map((i) => [i.name, i.name])], s?.iso ?? ""),
       select("Arrancar primero desde", "boot", [["disk", "Disco"], ["cdrom", "ISO"]], s?.boot ?? "disk")),
+    select("Firmware", "firmware", [...(node.uefi_supported ? [["uefi", "UEFI (recomendado)"]] : []), ["bios", "BIOS clásica"]],
+      s?.firmware ?? (node.uefi_supported ? "uefi" : "bios")),
     mode, forwards, bridge,
   ];
 }
@@ -145,7 +147,7 @@ function readSettings(f) {
   }
   return {
     name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")),
-    iso: f.get("iso") || null, boot: f.get("boot"), network,
+    iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"), network,
   };
 }
 
@@ -257,7 +259,7 @@ function vmPage(id) {
 
       const net = s.network.mode === "none" ? "Sin red" : s.network.mode === "bridge" ? `Bridge ${s.network.bridge}`
         : `NAT${s.network.forwards.length ? `, puertos ${s.network.forwards.map((f) => `${f.host} → ${f.guest}`).join(", ")}` : ""}`;
-      const rows = [["Uso", usage], ["Id", String(vm.id)], ["Núcleos", String(s.cores)], ["Memoria", bytes(s.memory_mib * 2 ** 20)], ["ISO", s.iso ?? "Ninguna"], ["Red", net]];
+      const rows = [["Uso", usage], ["Id", String(vm.id)], ["Núcleos", String(s.cores)], ["Memoria", bytes(s.memory_mib * 2 ** 20)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "BIOS clásica"], ["ISO", s.iso ?? "Ninguna"], ["Red", net]];
       info.replaceChildren(h("h2", {}, "Resumen"), h("table", {}, h("tbody", {}, rows.map(([k, v]) =>
         h("tr", {}, h("th", { scope: "row" }, k), h("td", { class: "wrap" }, v))))));
 

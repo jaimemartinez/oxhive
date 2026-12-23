@@ -4,7 +4,7 @@
 //! Mientras exista, no se tocan sus discos aunque QMP no responda.
 
 use crate::error::{Error, Result};
-use crate::model::{Disk, MAX_DISKS, MAX_ID, MIN_ID, Network, Settings, Vm, is_safe_name};
+use crate::model::{Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, Settings, Vm, is_safe_name};
 use crate::qemu::{self, Tools, build_args, disk_path, process_name};
 use crate::qmp::{self, Endpoint};
 use anyhow::Context;
@@ -209,6 +209,7 @@ impl Manager {
             "memory_total": sys.total_memory(),
             "memory_used": sys.used_memory(),
             "version": env!("CARGO_PKG_VERSION"),
+            "uefi_supported": self.tools.uefi.is_some(),
             "bridge_supported": cfg!(target_os = "linux"),
         })
     }
@@ -436,11 +437,21 @@ impl Manager {
         }
 
         let dir = self.vm_dir(id);
+        if vm.settings.firmware == Firmware::Uefi {
+            let (_, template) =
+                self.tools.uefi.as_ref().ok_or_else(|| Error::bad("No encuentro el firmware UEFI de QEMU en este equipo"))?;
+            let vars = qemu::vars_path(&dir);
+            if !vars.exists() {
+                // Por contenido y no con copy(): la plantilla puede ser de solo lectura.
+                write_atomic(&vars, &std::fs::read(template)?)?;
+            }
+        }
         let endpoint = self.pick_endpoint(id)?;
         let log_path = dir.join("qemu.log");
         let log = std::fs::File::create(&log_path)?;
         let mut cmd = Command::new(&self.tools.system);
-        cmd.args(build_args(&vm, &dir, &self.iso_dir(), &endpoint, &self.accel))
+        let code = self.tools.uefi.as_ref().map(|(code, _)| code.as_path());
+        cmd.args(build_args(&vm, &dir, &self.iso_dir(), &endpoint, &self.accel, code))
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);

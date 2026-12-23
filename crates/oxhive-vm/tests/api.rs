@@ -181,7 +181,9 @@ async fn disks_and_snapshots() {
 #[tokio::test]
 async fn runs_a_real_machine() {
     let s = Server::new().await;
-    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    let mut config = vm(100);
+    config["settings"]["firmware"] = json!("uefi");
+    s.task("POST", "/api/vms", Some(config)).await.unwrap();
     s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
     assert_eq!(s.json("/api/vms/100").await["status"], "running");
 

@@ -26,6 +26,14 @@ pub enum Boot {
     Cdrom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Firmware {
+    #[default]
+    Bios,
+    Uefi,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Disk {
@@ -69,6 +77,8 @@ pub struct Settings {
     pub memory_mib: u64,
     #[serde(default)]
     pub iso: Option<String>,
+    #[serde(default)]
+    pub firmware: Firmware,
     #[serde(default)]
     pub boot: Boot,
     #[serde(default)]

@@ -25,6 +25,9 @@ Los datos se guardan en `.oxhive`, en tu carpeta personal (se cambia con `--data
 - Un solo usuario, sin roles. Sin HTTPS propio: fuera de tu equipo, usa un proxy.
 - En Windows, QEMU se controla por un puerto de 127.0.0.1 sin contraseña, así que otros
   programas del mismo equipo podrían manejar las VMs. En Linux se usa un socket privado.
+- En Windows, las VMs con BIOS clásica van sin aceleración, porque WHPX se detiene con ella.
+  Usa UEFI siempre que puedas.
+- Las instantáneas guardan los discos, no las variables UEFI ni la configuración.
 - La consola envía capturas periódicas: sirve para instalar y administrar, no para vídeo.
 
 ## Desarrollo

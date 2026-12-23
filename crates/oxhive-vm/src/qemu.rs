@@ -1,6 +1,6 @@
 //! Construcción de la línea de órdenes de QEMU y llamadas a qemu-img.
 
-use crate::model::{Boot, Bus, Network, Vm};
+use crate::model::{Boot, Bus, Firmware, Network, Vm};
 use crate::qmp::Endpoint;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
@@ -12,6 +12,8 @@ use tokio::process::Command;
 pub struct Tools {
     pub system: PathBuf,
     pub img: PathBuf,
+    /// Código UEFI y plantilla de variables, si están instalados.
+    pub uefi: Option<(PathBuf, PathBuf)>,
 }
 
 impl Tools {
@@ -25,10 +27,28 @@ impl Tools {
                 .collect(),
         };
         dirs.iter()
-            .map(|d| Tools { system: d.join(exe("qemu-system-x86_64")), img: d.join(exe("qemu-img")) })
+            .map(|d| Tools { system: d.join(exe("qemu-system-x86_64")), img: d.join(exe("qemu-img")), uefi: find_uefi(d) })
             .find(|t| t.system.is_file() && t.img.is_file())
             .context("No encuentro qemu-system-x86_64 y qemu-img; indica su carpeta con --qemu-dir")
     }
+}
+
+fn find_uefi(bin: &Path) -> Option<(PathBuf, PathBuf)> {
+    let edk2 = ("edk2-x86_64-code.fd", "edk2-i386-vars.fd");
+    [
+        (bin.join("share"), edk2),
+        (bin.join("../share/qemu"), edk2),
+        (PathBuf::from("/usr/share/OVMF"), ("OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd")),
+        (PathBuf::from("/usr/share/OVMF"), ("OVMF_CODE.fd", "OVMF_VARS.fd")),
+    ]
+    .into_iter()
+    .map(|(d, (code, vars))| (d.join(code), d.join(vars)))
+    .find(|(code, vars)| code.is_file() && vars.is_file())
+}
+
+/// Variables UEFI propias de cada VM (orden de arranque, claves…).
+pub fn vars_path(vm_dir: &Path) -> PathBuf {
+    vm_dir.join("efi-vars.fd")
 }
 
 /// En las opciones de QEMU una coma literal se escribe doble.
@@ -44,7 +64,14 @@ pub fn process_name(id: u32) -> String {
     format!("oxhive-{id}")
 }
 
-pub fn build_args(vm: &Vm, vm_dir: &Path, iso_dir: &Path, qmp: &Endpoint, accel: &[String]) -> Vec<String> {
+pub fn build_args(
+    vm: &Vm,
+    vm_dir: &Path,
+    iso_dir: &Path,
+    qmp: &Endpoint,
+    accel: &[String],
+    uefi_code: Option<&Path>,
+) -> Vec<String> {
     let s = &vm.settings;
     let mut a: Vec<String> = Vec::new();
     let mut opt = |k: &str, v: String| a.extend([format!("-{k}"), v]);
@@ -52,8 +79,14 @@ pub fn build_args(vm: &Vm, vm_dir: &Path, iso_dir: &Path, qmp: &Endpoint, accel:
     opt("name", process_name(vm.id));
     opt("machine", "q35".into());
     // Varias -accel: QEMU usa la primera que funcione.
-    for x in accel {
+    // WHPX no emula bien el modo real que usa la BIOS: con ella la VM se detiene al pulsar teclas.
+    let bios_on_whpx = |x: &str| s.firmware == Firmware::Bios && accel.len() > 1 && x == "whpx";
+    for x in accel.iter().filter(|x| !bios_on_whpx(x)) {
         opt("accel", x.clone());
+    }
+    if let (Firmware::Uefi, Some(code)) = (s.firmware, uefi_code) {
+        opt("drive", format!("if=pflash,unit=0,format=raw,readonly=on,file={}", esc(code)));
+        opt("drive", format!("if=pflash,unit=1,format=raw,file={}", esc(&vars_path(vm_dir))));
     }
     if accel.first().is_some_and(|x| x == "kvm") {
         opt("cpu", "max".into());
@@ -158,7 +191,7 @@ mod tests {
         let vm = vm(r#"{"id":258,"disks":[{"size_gib":4},{"size_gib":1,"bus":"sata"}],"settings":{
             "name":"a","cores":3,"memory_mib":512,"iso":"x.iso","boot":"cdrom",
             "network":{"mode":"user","forwards":[{"host":2222,"guest":22}]}}}"#);
-        let args = build_args(&vm, Path::new("a,b"), Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()]);
+        let args = build_args(&vm, Path::new("a,b"), Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None);
         let s = args.join(" ");
         assert!(s.contains("-smp 3 -m 512M"));
         assert!(s.contains("file=a,,b"), "la coma de la ruta debe ir escapada: {s}");
@@ -171,9 +204,25 @@ mod tests {
     }
 
     #[test]
+    fn whpx_only_with_uefi() {
+        let mut vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64}}"#);
+        let args = |vm: &Vm, accel: &[&str]| {
+            let accel: Vec<String> = accel.iter().map(|x| x.to_string()).collect();
+            build_args(vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &accel, Some(Path::new("code.fd"))).join(" ")
+        };
+        let bios = args(&vm, &["whpx", "tcg"]);
+        assert!(!bios.contains("whpx") && bios.contains("-accel tcg") && !bios.contains("pflash"));
+        assert!(args(&vm, &["whpx"]).contains("-accel whpx"), "si es el único pedido, se respeta");
+        vm.settings.firmware = Firmware::Uefi;
+        let uefi = args(&vm, &["whpx", "tcg"]);
+        assert!(uefi.contains("-accel whpx -accel tcg"));
+        assert!(uefi.contains("readonly=on,file=code.fd") && uefi.contains("efi-vars.fd"));
+    }
+
+    #[test]
     fn no_network_adds_no_card() {
         let vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"network":{"mode":"none"}}}"#);
-        let s = build_args(&vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[]).join(" ");
+        let s = build_args(&vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
         assert!(s.contains("-nic none") && !s.contains("netdev"));
     }
 }
