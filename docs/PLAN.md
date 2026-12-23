@@ -18,6 +18,7 @@ Las reglas concretas salen de [LECCIONES.md](LECCIONES.md).
 | `oxhive-supervisor` | Lanza los módulos, los vigila y los reinicia | — |
 | `oxhive-cluster` | Miembros, consenso y concesiones de HA | — |
 | `oxhive-placement` | Decide y explica en qué nodo va cada VM | — |
+| `oxhive-net` | Switches virtuales, redes entre nodos, VLAN y cortafuegos por intención (Linux) | — |
 | `oxhive-store` | Bloques replicados con sumas de verificación (**experimental**) | — |
 
 ### Contrato de un módulo
@@ -31,9 +32,11 @@ Las reglas concretas salen de [LECCIONES.md](LECCIONES.md).
 ## Fases
 
 - [x] **1. Nodo único**: VMs, discos, instantáneas, consola, tareas y web.
-- [ ] **2. Cimientos modulares**: supervisor, clúster, colocación y motor de bloques, cada
-      uno con sus pruebas de fallo.
-- [ ] **3. Integración**: varios nodos en la web, colocación automática y mantenimiento.
+- [ ] **2. Cimientos modulares**: supervisor, clúster, colocación, red y motor de bloques,
+      cada uno con sus pruebas de fallo.
+- [ ] **3. Integración**: varios nodos en la web, colocación automática, mantenimiento y
+      redes compartidas entre nodos.
 - [ ] **4. Continuidad**: copias verificadas, alta disponibilidad y migración en vivo.
-- [ ] **5. Discos de VM sobre `oxhive-store`**, tras pruebas prolongadas de corrupción,
+- [ ] **5. Administración**: usuarios y roles, plantillas y clonado, métricas y alertas.
+- [ ] **6. Discos de VM sobre `oxhive-store`**, tras pruebas prolongadas de corrupción,
       cortes de luz y particiones de red.
