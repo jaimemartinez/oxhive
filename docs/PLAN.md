@@ -51,6 +51,7 @@ propio. **Hecho** significa implementado y con pruebas; «sin probar» se dice s
 | Cómputo | Configuración inicial del invitado | Usuario, claves SSH y red al crear | 5 | Pendiente |
 | Cómputo | Agente del invitado | Apagado, IP y copias consistentes | 4 | Pendiente |
 | Cómputo | Cambios en caliente y paso de GPU/USB | Solo lo que el invitado admita, avisando antes | 5 | Pendiente |
+| Cómputo | Encierro de cada QEMU | Landlock y seccomp, como en [WordJS](WORDJS.md) | 4 | Pendiente |
 | Cómputo | Contenedores Linux | Módulo aparte, sin privilegios por defecto | 5 | Pendiente |
 | Almacenamiento | Discos e instantáneas con la VM parada | qcow2 | 1 | Hecho |
 | Almacenamiento | Instantáneas en caliente | Con memoria opcional | 4 | Pendiente |
@@ -68,6 +69,7 @@ propio. **Hecho** significa implementado y con pruebas; «sin probar» se dice s
 | Protección | Restauración de prueba automática | Arranca la copia aislada y lo confirma | 4 | Pendiente |
 | Protección | Réplica a otro sitio | Asíncrona, con retraso máximo declarado | 6 | Pendiente |
 | Administración | Usuarios, roles y tokens de API | Permisos mínimos y comprobados en un solo sitio | 5 | Pendiente |
+| Administración | Auditoría y avisos firmados | Diseño de [WordJS](WORDJS.md) | 5 | Pendiente |
 | Administración | Segundo factor y acceso único (OIDC) | Una única ruta de autenticación | 5 | Pendiente |
 | Administración | Métricas, histórico y alertas | Integrado, y exportable a Prometheus | 5 | Pendiente |
 | Administración | Importar VMs de otras plataformas | Desde VMDK, OVA o qcow2 | 5 | Pendiente |
