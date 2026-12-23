@@ -1,0 +1,27 @@
+[package]
+name = "oxhive-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Oxhive cluster membership, Raft-backed shared state and HA leases"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.3"
+openraft = { version = "0.10.2", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
+redb = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tempfile = "3"

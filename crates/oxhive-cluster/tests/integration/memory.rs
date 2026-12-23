@@ -1,0 +1,391 @@
+//! Full cluster with a real disk and a simulated network that can be cut at will.
+
+use oxhive_cluster::storage;
+use oxhive_cluster::identity::{Identity, generate_keys};
+use oxhive_cluster::model::{Capacity, NodeSpec, Peer};
+use oxhive_cluster::node::{Settings, Failure, Node};
+use oxhive_cluster::transport::{Channel, TransportError, BoxFut, Request, Transport, Response};
+use oxhive_cluster::clock::{Moment, now};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::time::{sleep, timeout};
+
+const S: Duration = Duration::from_secs(1);
+const MS: Duration = Duration::from_millis(1);
+
+#[derive(Default)]
+struct Links {
+    nodes: Mutex<HashMap<u64, Weak<Node>>>,
+    /// Cut directions (origin, target).
+    cuts: Mutex<HashSet<(u64, u64)>>,
+    /// Even when cut, lets key queries through.
+    allow_queries: Mutex<bool>,
+}
+
+impl Links {
+    fn allows(&self, a: u64, b: u64, p: &Request) -> bool {
+        !self.cuts.lock().unwrap().contains(&(a, b))
+            || (*self.allow_queries.lock().unwrap() && matches!(p, Request::Knows(_)))
+    }
+
+    fn isolate(&self, n: u64) {
+        let others: Vec<u64> = self.nodes.lock().unwrap().keys().copied().filter(|o| *o != n).collect();
+        self.cuts.lock().unwrap().extend(others.iter().flat_map(|o| [(n, *o), (*o, n)]));
+    }
+
+    fn heal(&self) {
+        self.cuts.lock().unwrap().clear();
+    }
+}
+
+struct MemoryTransport(u64, Arc<Links>);
+
+impl Transport for MemoryTransport {
+    fn channel(&self, target: u64, _: &Peer) -> Box<dyn Channel> {
+        Box::new(MemoryChannel { me: self.0, target, links: self.1.clone() })
+    }
+}
+
+struct MemoryChannel {
+    me: u64,
+    target: u64,
+    links: Arc<Links>,
+}
+
+impl Channel for MemoryChannel {
+    fn call<'a>(&'a mut self, p: &'a Request, limit: Duration) -> BoxFut<'a, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let target = self.links.nodes.lock().unwrap().get(&self.target).and_then(Weak::upgrade);
+            let Some(target) = target.filter(|_| self.links.allows(self.me, self.target, p)) else {
+                sleep(limit.min(20 * MS)).await;
+                return Err(TransportError::Unreachable("cut".into()));
+            };
+            // Goes through JSON, like the real network, and is not cancelled if the caller gives up.
+            let (me, copy) = (self.me, serde_json::from_slice(&serde_json::to_vec(p).unwrap()).unwrap());
+            let r = timeout(limit, tokio::spawn(async move { target.handle(me, copy).await })).await;
+            match r {
+                Ok(Ok(r)) if self.links.allows(self.target, self.me, p) => Ok(r),
+                _ => Err(TransportError::NoResponse("lost".into())),
+            }
+        })
+    }
+}
+
+struct Cluster {
+    dir: TempDir,
+    links: Arc<Links>,
+    settings: Settings,
+    ids: BTreeMap<u64, Arc<Identity>>,
+    nodes: BTreeMap<u64, Arc<Node>>,
+}
+
+fn data(n: usize) -> NodeSpec {
+    NodeSpec {
+        name: format!("n{n}"),
+        address: format!("n{n}:7000"),
+        domain: format!("rack{n}"),
+        capacity: Capacity { cpus: 4, memory_mib: 1024 },
+    }
+}
+
+async fn wait_until(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < limit, "not met in time: {what}");
+        sleep(20 * MS).await;
+    }
+}
+
+impl Cluster {
+    async fn with(n: usize, snapshot_logs: u64) -> Self {
+        let settings = Settings {
+            heartbeat: 60 * MS,
+            election: (400 * MS, 800 * MS),
+            probe_interval: 100 * MS,
+            limit: 1500 * MS,
+            snapshot_logs,
+        };
+        let (dir, links) = (tempfile::tempdir().unwrap(), Arc::default());
+        let mut b = Self { dir, links, settings, ids: BTreeMap::new(), nodes: BTreeMap::new() };
+        b.ids.insert(1, Arc::new(Identity::founder(data(1))));
+        storage::create(&b.dir.path().join("1")).unwrap();
+        b.start(1).await;
+        let one = b.nodes[&1].clone();
+        wait_until("the founder registers itself", 10 * S, || one.has_quorum() && !one.status().nodes.is_empty()).await;
+        for i in 2..=n {
+            b.join(i, 1).await;
+        }
+        b
+    }
+
+    async fn join(&mut self, i: usize, via: u64) -> u64 {
+        let (private, public) = generate_keys();
+        let (id, seeds) = self.nodes[&via].admit(data(i), public).await.unwrap();
+        let psk = self.ids[&1].psk.clone();
+        self.ids.insert(id, Arc::new(Identity { id, data: data(i), private, public, psk, seeds }));
+        storage::create(&self.dir.path().join(id.to_string())).unwrap();
+        self.start(id).await;
+        let (n, alive) = (self.ids.len(), self.nodes.clone());
+        wait_until("the new node votes", 15 * S, || alive[&id].voters() == n && alive[&id].has_quorum()).await;
+        id
+    }
+
+    async fn start(&mut self, id: u64) {
+        let transport = Arc::new(MemoryTransport(id, self.links.clone()));
+        let path = self.dir.path().join(id.to_string());
+        let n = Node::open(self.ids[&id].clone(), &path, transport, self.settings.clone()).await.unwrap();
+        self.links.nodes.lock().unwrap().insert(id, Arc::downgrade(&n));
+        self.nodes.insert(id, n);
+    }
+
+    /// Stops the node and waits for it to let go of its file.
+    async fn stop(&mut self, id: u64) {
+        self.links.nodes.lock().unwrap().remove(&id);
+        self.nodes.remove(&id).unwrap().close().await;
+        let path = self.dir.path().join(id.to_string());
+        wait_until("the log is released", 10 * S, || storage::open(&path).is_ok()).await;
+    }
+
+    fn all(&self) -> Vec<u64> {
+        self.nodes.keys().copied().collect()
+    }
+
+    fn leader(&self) -> u64 {
+        self.nodes.values().find_map(|n| n.status().leader).expect("no leader")
+    }
+
+    async fn await_quorum(&self, ids: &[u64]) {
+        wait_until("there is quorum", 15 * S, || ids.iter().all(|i| self.nodes[i].has_quorum())).await;
+    }
+}
+
+fn in_maintenance(n: &Node, id: u64) -> bool {
+    n.view().with(|d| d.nodes.get(&id).is_some_and(|n| n.maintenance))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn election_replication_and_restart() {
+    let mut b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let leader = b.leader();
+    assert!(b.nodes.values().all(|n| n.status().leader == Some(leader)));
+    let e = b.nodes[&1].status();
+    assert_eq!((e.voters, e.failures_tolerated), (3, 1));
+    assert!(e.warnings.is_empty(), "{:?}", e.warnings);
+
+    // A follower writes and everyone sees it; the writer, right away.
+    let follower = *ids.iter().find(|i| **i != leader).unwrap();
+    b.nodes[&follower].set_maintenance(1, true).await.unwrap();
+    assert!(in_maintenance(&b.nodes[&follower], 1));
+    wait_until("it replicates", 5 * S, || b.nodes.values().all(|n| in_maintenance(n, 1))).await;
+    // A single state: a node in maintenance gets no new leases.
+    assert!(matches!(b.nodes[&1].acquire("vm", S).await, Err(Failure::Rejection(_))));
+    b.nodes[&follower].set_maintenance(1, false).await.unwrap();
+    assert!(matches!(b.nodes[&follower].set_maintenance(999, true).await, Err(Failure::Rejection(_))));
+
+    // Stop everything and recover from disk.
+    let before = b.nodes[&follower].acquire("vm", 2 * S).await.unwrap();
+    let saved = b.nodes[&follower].view().data();
+    for i in &ids {
+        b.stop(*i).await;
+    }
+    let restarted = now();
+    for i in &ids {
+        b.start(*i).await;
+    }
+    assert!(!b.nodes[&follower].view().data().nodes.is_empty(), "reads work before there is quorum");
+    b.await_quorum(&ids).await;
+    wait_until("same state", 5 * S, || b.nodes.values().all(|n| n.view().data() == saved)).await;
+
+    // After a restart nobody knows how much was left: the full term must be waited out.
+    let other = *ids.iter().find(|i| **i != follower).unwrap();
+    let new_lease = loop {
+        match b.nodes[&other].acquire("vm", S).await {
+            Ok(p) => break p,
+            Err(_) => sleep(50 * MS).await,
+        }
+        assert!(now().until(restarted.plus(20 * S)) > Duration::ZERO, "never handed over");
+    };
+    assert!(now() >= restarted.plus(2500 * MS), "handed over too early");
+    assert!(new_lease.epoch > before.epoch);
+    assert!(matches!(b.nodes[&follower].renew("vm", before.epoch).await, Err(Failure::Rejection(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn minority_reads_but_neither_writes_nor_grants() {
+    let b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    // The hard case: the isolated node is the leader.
+    let alone = b.leader();
+    let rest: Vec<u64> = ids.iter().copied().filter(|i| *i != alone).collect();
+    let n = &b.nodes[&alone];
+    let c = n.acquire("own", 2 * S).await.unwrap();
+    b.links.isolate(alone);
+
+    let t = Instant::now();
+    assert!(n.set_maintenance(1, true).await.is_err());
+    assert!(t.elapsed() < 3 * S, "must fail soon");
+    wait_until("the loss of quorum is noticed", 5 * S, || !n.has_quorum()).await;
+    sleep(1600 * MS).await;
+    let t = Instant::now();
+    assert_eq!(n.acquire("new", S).await.unwrap_err(), Failure::NoQuorum);
+    assert!(n.renew("own", c.epoch).await.is_err());
+    assert!(t.elapsed() < 200 * MS, "right away once quorum is known to be lost");
+    let e = n.status();
+    assert!(!e.quorum && e.leader.is_none() && e.nodes.len() == 3 && e.leases.len() == 1);
+
+    b.await_quorum(&rest).await;
+    b.nodes[&rest[0]].set_maintenance(rest[1], true).await.unwrap();
+    assert!(!in_maintenance(n, rest[1]));
+    b.links.heal();
+    b.await_quorum(&ids).await;
+    wait_until("it catches up", 5 * S, || in_maintenance(n, rest[1])).await;
+    // What the minority attempted does not show up afterwards.
+    assert!(n.view().with(|d| !d.leases.contains_key("new")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_voters_warn_and_tolerate_no_failures() {
+    let b = Cluster::with(2, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let e = b.nodes[&1].status();
+    assert_eq!(e.failures_tolerated, 0);
+    assert!(e.warnings.iter().any(|a| a.contains("2 voters tolerate no failures")), "{:?}", e.warnings);
+    b.links.isolate(1);
+    wait_until("neither has quorum", 5 * S, || b.nodes.values().all(|n| !n.has_quorum())).await;
+    assert!(b.nodes.values().all(|n| n.status().nodes.len() == 2));
+}
+
+/// Period during which a node believed it was the owner.
+#[derive(Debug)]
+struct Span {
+    epoch: u64,
+    node: u64,
+    since: Moment,
+    until: Moment,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn never_two_owners_under_partitions() {
+    let b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let spans = Arc::new(Mutex::new(Vec::<Span>::new()));
+    let mut tasks = vec![];
+    for (id, n) in b.nodes.clone() {
+        let spans = spans.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut mine: Option<u64> = None;
+            loop {
+                let r = match mine {
+                    Some(e) => n.renew("vm", e).await,
+                    // The leader does not compete: if it were the owner, isolating it would make the election
+                    // outlast the lease and hide a premature handover.
+                    None if n.status().leader == Some(id) => {
+                        sleep(50 * MS).await;
+                        continue;
+                    }
+                    None => n.acquire("vm", S).await,
+                };
+                let since = now();
+                match r {
+                    Ok(p) => {
+                        mine = Some(p.epoch);
+                        let until = since.plus(Duration::from_millis(p.valid_ms));
+                        spans.lock().unwrap().push(Span { epoch: p.epoch, node: id, since, until });
+                    }
+                    Err(Failure::Rejection(_)) => mine = None,
+                    Err(_) => {}
+                }
+                sleep(100 * MS).await;
+            }
+        }));
+    }
+    // Isolate the holder (for a long or short while) or the leader.
+    for round in 0..5 {
+        wait_until("someone holds it", 10 * S, || {
+            spans.lock().unwrap().last().is_some_and(|t| t.until > now())
+        })
+        .await;
+        let owner = spans.lock().unwrap().last().unwrap().node;
+        b.links.isolate(if round == 4 { b.leader() } else { owner });
+        sleep(if round % 2 == 0 { 2500 * MS } else { 700 * MS }).await;
+        b.links.heal();
+        sleep(500 * MS).await;
+    }
+    for t in &tasks {
+        t.abort();
+    }
+    let mut spans = std::mem::take(&mut *spans.lock().unwrap());
+    spans.sort_by_key(|t| (t.epoch, t.since));
+    let mut changes = 0;
+    for (i, t) in spans.iter().enumerate() {
+        for u in spans[i + 1..].iter().filter(|u| u.node != t.node) {
+            assert_ne!(t.epoch, u.epoch);
+            assert!(u.since >= t.until, "two owners at once: {t:?} and {u:?}");
+        }
+        changes += usize::from(i > 0 && spans[i - 1].node != t.node);
+    }
+    assert!(changes >= 2, "the test caused no change of owner: {changes}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_hands_over_at_once_and_only_by_the_owner() {
+    let b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let (x, y) = (&b.nodes[&ids[1]], &b.nodes[&ids[2]]);
+    let a = x.acquire("vm", 60 * S).await.unwrap();
+    assert!(a.valid_ms <= a.duration_ms && a.valid_ms > 50_000);
+    let Err(Failure::Rejection(r)) = y.acquire("vm", S).await else { panic!("double lease") };
+    assert!(r.message.contains("will be free"), "{}", r.message);
+    assert!(y.release("vm", a.epoch).await.is_err());
+    assert!(x.release("vm", a.epoch + 1).await.is_err());
+    x.release("vm", a.epoch).await.unwrap();
+    assert!(x.renew("vm", a.epoch).await.is_err());
+    assert!(y.acquire("vm", S).await.unwrap().epoch > a.epoch);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lagging_node_receives_a_snapshot() {
+    let b = Cluster::with(3, 20).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let leader = b.leader();
+    let lagging = *ids.iter().find(|i| **i != leader).unwrap();
+    b.links.isolate(lagging);
+    let last = b.nodes[&lagging].metrics().last_log_index.unwrap();
+    for i in 0..60 {
+        b.nodes[&leader].set_maintenance(leader, i % 2 == 0).await.unwrap();
+    }
+    b.nodes[&leader].set_maintenance(lagging, true).await.unwrap();
+    let purged = || b.nodes[&leader].metrics().purged.map_or(0, |l| l.index);
+    wait_until("the log it would need is purged", 10 * S, || purged() > last).await;
+    b.links.heal();
+    wait_until("it catches up", 10 * S, || in_maintenance(&b.nodes[&lagging], lagging)).await;
+    assert_eq!(b.nodes[&lagging].view().data(), b.nodes[&leader].view().data());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recognizes_a_node_that_joined_in_its_absence() {
+    let mut b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let absent = ids[2];
+    b.links.isolate(absent);
+    b.await_quorum(&ids[..2]).await;
+    let new_node = b.join(4, ids[0]).await;
+    b.links.cuts.lock().unwrap().extend([(absent, new_node), (new_node, absent)]);
+    let key = b.ids[&new_node].public;
+    let n = &b.nodes[&absent];
+    assert!(n.view().with(|d| !d.nodes.contains_key(&new_node)));
+    assert_eq!(n.identify(key).await, None);
+    *b.links.allow_queries.lock().unwrap() = true;
+    assert_eq!(n.identify(key).await, Some(new_node));
+    assert_eq!(n.identify(generate_keys().1).await, None);
+}

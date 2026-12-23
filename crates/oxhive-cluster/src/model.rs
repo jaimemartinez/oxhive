@@ -1,0 +1,384 @@
+//! Replicated state and its transitions. Everything here is deterministic: no clocks, no randomness.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::Duration;
+
+openraft::declare_raft_types!(
+    /// Types used to instantiate openraft.
+    pub Types: D = Command, R = Outcome, Node = Peer
+);
+
+pub const MAX_NODES: usize = 64;
+/// Bounds the size of the state, which travels in a single message.
+pub const MAX_LEASES: usize = 4096;
+pub const MIN_DURATION: Duration = Duration::from_secs(1);
+pub const MAX_DURATION: Duration = Duration::from_secs(600);
+
+pub fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+/// A node's public key: its identity on the network.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PublicKey(pub [u8; 32]);
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}…", to_hex(&self.0[..4]))
+    }
+}
+
+/// Bytes that must never show up in a log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub [u8; 32]);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+macro_rules! serde_hex {
+    ($t:ident) => {
+        impl Serialize for $t {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(&to_hex(&self.0))
+            }
+        }
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                from_hex(&String::deserialize(d)?)
+                    .and_then(|v| v.try_into().ok())
+                    .map($t)
+                    .ok_or_else(|| serde::de::Error::custom("expected 32 bytes in hexadecimal"))
+            }
+        }
+    };
+}
+serde_hex!(PublicKey);
+serde_hex!(Secret);
+
+/// The minimum needed to reach a node and check that it is the right one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    pub address: String,
+    pub key: PublicKey,
+}
+
+/// Required by openraft's test suite.
+#[cfg(test)]
+impl Default for Peer {
+    fn default() -> Self {
+        Self { address: "a:1".into(), key: PublicKey([0; 32]) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capacity {
+    pub cpus: u32,
+    pub memory_mib: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSpec {
+    pub name: String,
+    pub address: String,
+    /// Failure domain: rack, room, site…
+    pub domain: String,
+    pub capacity: Capacity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub id: u64,
+    #[serde(flatten)]
+    pub data: NodeSpec,
+    pub key: PublicKey,
+    /// The cluster's only maintenance state: every other layer reads it from here.
+    pub maintenance: bool,
+}
+
+impl NodeInfo {
+    pub fn peer(&self) -> Peer {
+        Peer { address: self.data.address.clone(), key: self.key }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub vm: String,
+    pub node: u64,
+    /// Fencing token: index of the log entry that granted it, so it always grows.
+    pub epoch: u64,
+    /// Index of the last renewal (or of the grant).
+    pub renewed: u64,
+    pub duration_ms: u64,
+}
+
+impl Lease {
+    pub fn duration(&self) -> Duration {
+        Duration::from_millis(self.duration_ms)
+    }
+
+    /// How long another node must wait after seeing the last renewal: the duration plus a 10 %
+    /// margin (at least 500 ms) in case the clocks run at different rates.
+    pub fn wait(&self) -> Duration {
+        self.duration() + (self.duration() / 10).max(Duration::from_millis(500))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Command {
+    Register { data: NodeSpec, key: PublicKey },
+    Maintenance { node: u64, active: bool },
+    /// `expired`: renewal the leader has seen expire. If another one came in between, it is void.
+    Grant { vm: String, node: u64, duration_ms: u64, expired: Option<u64> },
+    Renew { vm: String, node: u64, epoch: u64 },
+    /// `renewed` stops a delayed release from undoing a later renewal.
+    Release { vm: String, node: u64, epoch: u64, renewed: u64 },
+}
+
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Code {
+    Invalid,
+    NotFound,
+    Conflict,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejection {
+    pub code: Code,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    Done,
+    Node(u64),
+    Lease(Lease),
+    Rejection(Rejection),
+}
+
+fn reject(code: Code, message: impl Into<String>) -> Outcome {
+    Outcome::Rejection(Rejection { code, message: message.into() })
+}
+
+pub fn valid_name(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+pub fn valid_address(s: &str) -> bool {
+    s.len() <= 255
+        && s.bytes().all(|b| b.is_ascii_graphic())
+        && s.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p != 0))
+}
+
+pub fn valid_duration(ms: u64) -> bool {
+    (MIN_DURATION..=MAX_DURATION).contains(&Duration::from_millis(ms))
+}
+
+impl NodeSpec {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !valid_name(&self.name) || !valid_name(&self.domain) {
+            Err("name and domain: 1 to 64 letters, digits, dots, hyphens or underscores")
+        } else if !valid_address(&self.address) {
+            Err("the address must be host:port")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Data {
+    pub nodes: BTreeMap<u64, NodeInfo>,
+    pub leases: BTreeMap<String, Lease>,
+}
+
+impl Data {
+    /// Applies the command in log entry `index`. `voters` come from the already applied membership.
+    pub fn apply(&mut self, index: u64, command: &Command, voters: &BTreeSet<u64>) -> Outcome {
+        match command {
+            Command::Register { data, key } => self.register(index, data, *key, voters),
+            Command::Maintenance { node, active } => match self.nodes.get_mut(node) {
+                Some(n) => {
+                    n.maintenance = *active;
+                    Outcome::Done
+                }
+                None => reject(Code::NotFound, format!("there is no node {node}")),
+            },
+            Command::Grant { vm, node, duration_ms, expired } => {
+                self.grant(index, vm, *node, *duration_ms, *expired)
+            }
+            Command::Renew { vm, node, epoch } => match self.leases.get_mut(vm) {
+                Some(c) if c.node == *node && c.epoch == *epoch => {
+                    c.renewed = index;
+                    Outcome::Lease(c.clone())
+                }
+                _ => reject(Code::Conflict, format!("the lease on {vm} with epoch {epoch} no longer belongs to this node")),
+            },
+            Command::Release { vm, node, epoch, renewed } => match self.leases.get(vm) {
+                None => Outcome::Done,
+                Some(c) if (c.node, c.epoch, c.renewed) == (*node, *epoch, *renewed) => {
+                    self.leases.remove(vm);
+                    Outcome::Done
+                }
+                Some(_) => reject(Code::Conflict, format!("the lease on {vm} has changed; check the status")),
+            },
+        }
+    }
+
+    fn register(&mut self, index: u64, data: &NodeSpec, key: PublicKey, voters: &BTreeSet<u64>) -> Outcome {
+        if let Err(e) = data.validate() {
+            return reject(Code::Invalid, e);
+        }
+        let same = |n: &NodeInfo| n.data.name == data.name || n.data.address == data.address || n.key == key;
+        if self.nodes.values().any(|n| same(n) && voters.contains(&n.id)) {
+            return reject(Code::Conflict, "there is already a node with that name, address or key");
+        }
+        // A half-finished registration never got to vote: the new one replaces it.
+        self.nodes.retain(|_, n| !same(n));
+        if self.nodes.len() >= MAX_NODES {
+            return reject(Code::Conflict, format!("the cluster allows at most {MAX_NODES} nodes"));
+        }
+        // The founder is 1. The rest use the log index: an id is never reused.
+        let id = if self.nodes.is_empty() { 1 } else { index };
+        self.nodes.insert(id, NodeInfo { id, data: data.clone(), key, maintenance: false });
+        Outcome::Node(id)
+    }
+
+    fn grant(&mut self, index: u64, vm: &str, node: u64, ms: u64, expired: Option<u64>) -> Outcome {
+        if !valid_name(vm) || !valid_duration(ms) {
+            return reject(Code::Invalid, "invalid VM name or duration (duration: 1 s to 10 min)");
+        }
+        match self.nodes.get(&node) {
+            None => return reject(Code::NotFound, format!("there is no node {node}")),
+            Some(n) if n.maintenance => {
+                return reject(Code::Conflict, "the node is in maintenance: it accepts no new leases");
+            }
+            Some(_) => {}
+        }
+        let previous = self.leases.get(vm);
+        let duration_ms = match previous {
+            // Never shorter than the previous one: its old deadline could still be running.
+            Some(c) if c.node == node => ms.max(c.duration_ms),
+            Some(c) if expired != Some(c.renewed) => {
+                return reject(Code::Conflict, format!("the lease on {vm} is held by node {}", c.node));
+            }
+            Some(_) => ms,
+            None if self.leases.len() >= MAX_LEASES => {
+                return reject(Code::Conflict, format!("the cluster allows at most {MAX_LEASES} leases"));
+            }
+            None => ms,
+        };
+        let c = Lease { vm: vm.into(), node, epoch: index, renewed: index, duration_ms };
+        self.leases.insert(vm.into(), c.clone());
+        Outcome::Lease(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(n: u8) -> (NodeSpec, PublicKey) {
+        let d = NodeSpec {
+            name: format!("n{n}"),
+            address: format!("host{n}:7000"),
+            domain: "a".into(),
+            capacity: Capacity::default(),
+        };
+        (d, PublicKey([n; 32]))
+    }
+
+    fn register(e: &mut Data, i: u64, n: u8, voters: &[u64]) -> Outcome {
+        let (data, key) = data(n);
+        e.apply(i, &Command::Register { data, key }, &voters.iter().copied().collect())
+    }
+
+    fn grant(e: &mut Data, i: u64, node: u64, ms: u64, expired: Option<u64>) -> Outcome {
+        e.apply(i, &Command::Grant { vm: "vm".into(), node, duration_ms: ms, expired }, &BTreeSet::new())
+    }
+
+    fn two_nodes() -> Data {
+        let mut e = Data::default();
+        assert_eq!(register(&mut e, 2, 1, &[1]), Outcome::Node(1));
+        assert_eq!(register(&mut e, 3, 2, &[1]), Outcome::Node(3));
+        e
+    }
+
+    #[test]
+    fn registrations_never_reuse_ids() {
+        let mut e = two_nodes();
+        // A half-finished registration is replaced under another id; a voter's is not.
+        assert_eq!(register(&mut e, 9, 2, &[1]), Outcome::Node(9));
+        assert!(!e.nodes.contains_key(&3));
+        assert!(matches!(register(&mut e, 10, 2, &[1, 9]), Outcome::Rejection(_)));
+        assert!(matches!(register(&mut e, 11, 1, &[1, 9]), Outcome::Rejection(_)));
+    }
+
+    #[test]
+    fn lease_epochs_always_grow() {
+        let mut e = two_nodes();
+        let Outcome::Lease(a) = grant(&mut e, 10, 1, 5000, None) else { panic!() };
+        assert_eq!((a.epoch, a.node), (10, 1));
+        // Without proof of expiry, or with one older than the last renewal, it does not move.
+        assert!(matches!(grant(&mut e, 11, 3, 5000, None), Outcome::Rejection(_)));
+        let renew = Command::Renew { vm: "vm".into(), node: 1, epoch: 10 };
+        assert!(matches!(e.apply(12, &renew, &BTreeSet::new()), Outcome::Lease(_)));
+        assert!(matches!(grant(&mut e, 13, 3, 5000, Some(10)), Outcome::Rejection(_)));
+        let Outcome::Lease(b) = grant(&mut e, 14, 3, 5000, Some(12)) else { panic!() };
+        assert_eq!((b.epoch, b.node), (14, 3));
+        // The former owner can no longer renew or release.
+        assert!(matches!(e.apply(15, &renew, &BTreeSet::new()), Outcome::Rejection(_)));
+        let release = |node, epoch, renewed| Command::Release { vm: "vm".into(), node, epoch, renewed };
+        assert!(matches!(e.apply(16, &release(1, 10, 12), &BTreeSet::new()), Outcome::Rejection(_)));
+        assert_eq!(e.apply(17, &release(3, 14, 14), &BTreeSet::new()), Outcome::Done);
+        let Outcome::Lease(c) = grant(&mut e, 18, 1, 5000, None) else { panic!() };
+        assert!(c.epoch > b.epoch);
+    }
+
+    #[test]
+    fn repeating_never_shortens_and_maintenance_blocks() {
+        let mut e = two_nodes();
+        grant(&mut e, 10, 1, 60_000, None);
+        let Outcome::Lease(c) = grant(&mut e, 11, 1, 1000, None) else { panic!() };
+        assert_eq!((c.epoch, c.duration_ms), (11, 60_000));
+        e.apply(12, &Command::Maintenance { node: 3, active: true }, &BTreeSet::new());
+        assert!(matches!(grant(&mut e, 13, 3, 1000, Some(11)), Outcome::Rejection(_)));
+        assert!(matches!(grant(&mut e, 14, 1, 10, None), Outcome::Rejection(_)));
+    }
+
+    #[test]
+    fn hidden_secrets_and_hex() {
+        assert_eq!(format!("{:?}", Secret([7; 32])), "***");
+        assert_eq!(from_hex(&to_hex(&[0, 171, 255])), Some(vec![0, 171, 255]));
+        assert_eq!(from_hex("zz"), None);
+        assert_eq!(from_hex("€a"), None);
+    }
+
+    #[test]
+    fn addresses() {
+        for d in ["a:1", "[::1]:7000", "10.0.0.1:65535"] {
+            assert!(valid_address(d), "{d}");
+        }
+        for d in ["", "a", ":1", "a:0", "a:99999", "a b:1"] {
+            assert!(!valid_address(d), "{d}");
+        }
+    }
+}
