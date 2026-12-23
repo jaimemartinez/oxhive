@@ -47,6 +47,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 |---|---|---|---|---|
 | Compute | Lifecycle, console, UEFI and BIOS | QEMU processes that outlive the server | 1 | Done |
 | Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
+| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them | 4 | Pending |
+| Compute | Automatic start | Order and delay between VMs when the node boots | 4 | Pending |
 | Compute | Templates and cloning | Linked or full clone, with a new identity | 5 | Pending |
 | Compute | Initial guest configuration | User, SSH keys and network at creation | 5 | Pending |
 | Compute | Guest agent | Shutdown, IP and consistent backups | 4 | Pending |
@@ -58,6 +60,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Storage | Several stores: folder, NFS, LVM, ZFS | One module per type | 5 | Pending |
 | Storage | Storage replicated across nodes | Each VM declares copies and failures to tolerate | 2 and 6 | In progress |
 | Network | NAT and published ports | Loopback only by default | 1 | Done |
+| Network | Several network cards per VM | Each one on its own network | 3 | Pending |
 | Network | Per-node and shared switches, VLANs | Intent-based networks | 2 and 3 | In progress |
 | Network | Group-based firewall | Explains why something is allowed or blocked | 2 and 3 | In progress |
 | Cluster | Membership and consensus | Losing quorum does not reboot machines | 2 | In progress |
@@ -69,6 +72,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Protection | Automatic test restore | Boots the backup in isolation and confirms it | 4 | Pending |
 | Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place | 5 | Pending |
+| Administration | Built-in HTTPS | Remote access without a separate proxy | 5 | Pending |
 | Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design | 5 | Pending |
 | Administration | Second factor and single sign-on (OIDC) | A single authentication path | 5 | Pending |
 | Administration | Metrics, history and alerts | Built in, and exportable to Prometheus | 5 | Pending |

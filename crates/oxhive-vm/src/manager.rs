@@ -10,13 +10,35 @@ use crate::qmp::{self, Endpoint};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::process::Command;
+
+const SAMPLE_SECS: u64 = 5;
+const SAMPLES: usize = 120;
+
+/// Recent usage in percent, oldest first.
+#[derive(Clone, Default, Serialize)]
+struct Usage {
+    cpu: VecDeque<f32>,
+    memory: VecDeque<f32>,
+}
+
+impl Usage {
+    fn push(&mut self, cpu: f32, memory: f32) {
+        for (list, v) in [(&mut self.cpu, cpu), (&mut self.memory, memory)] {
+            if list.len() == SAMPLES {
+                list.pop_front();
+            }
+            // One decimal is plenty and keeps the reply small.
+            list.push_back((v.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Runtime {
@@ -28,6 +50,8 @@ struct Runtime {
     cpu: f32,
     #[serde(skip)]
     memory: u64,
+    #[serde(skip)]
+    started: u64,
 }
 
 fn unknown() -> String {
@@ -40,6 +64,7 @@ struct Entry {
     /// Serialises the operations that change the VM.
     op: tokio::sync::Mutex<()>,
     qmp: tokio::sync::Mutex<qmp::Connection>,
+    usage: Mutex<Usage>,
 }
 
 #[derive(Serialize)]
@@ -50,6 +75,8 @@ pub struct VmView {
     /// Percentage of all assigned cores.
     cpu_percent: f32,
     memory_used: u64,
+    /// Unix seconds; null while stopped.
+    started: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -84,6 +111,7 @@ pub struct Manager {
     vms: RwLock<BTreeMap<u32, Arc<Entry>>>,
     create: tokio::sync::Mutex<()>,
     sys: Mutex<System>,
+    usage: Mutex<Usage>,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -99,7 +127,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -153,6 +181,7 @@ impl Manager {
             vms: RwLock::new(vms),
             create: Default::default(),
             sys: Mutex::new(System::new()),
+            usage: Default::default(),
         }))
     }
 
@@ -186,6 +215,7 @@ impl Manager {
             status: rt.as_ref().map_or("stopped".into(), |r| r.status.clone()),
             cpu_percent: rt.as_ref().map_or(0.0, |r| (r.cpu / vm.settings.cores as f32).min(100.0)),
             memory_used: rt.as_ref().map_or(0, |r| r.memory),
+            started: rt.as_ref().map(|r| r.started).filter(|s| *s > 0),
             vm,
         }
     }
@@ -214,16 +244,36 @@ impl Manager {
         })
     }
 
+    /// Usage of the node and of each VM over the last minutes.
+    pub fn history(&self) -> Value {
+        let vms: BTreeMap<u32, Usage> =
+            self.entries().iter().map(|e| (e.vm().id, e.usage.lock().unwrap().clone())).collect();
+        json!({ "interval": SAMPLE_SECS, "node": *self.usage.lock().unwrap(), "vms": vms })
+    }
+
+    fn sample(&self) {
+        let (cpu, memory) = {
+            let sys = self.sys.lock().unwrap();
+            (sys.global_cpu_usage(), sys.used_memory() as f32 / sys.total_memory().max(1) as f32 * 100.0)
+        };
+        self.usage.lock().unwrap().push(cpu, memory);
+        for e in self.entries() {
+            let v = Self::view_of(&e);
+            let memory = v.memory_used as f32 / (v.vm.settings.memory_mib << 20) as f32 * 100.0;
+            e.usage.lock().unwrap().push(v.cpu_percent, memory);
+        }
+    }
+
     // ---- Processes ----
 
-    /// CPU and memory usage if `pid` is still a QEMU process.
-    fn probe(&self, pid: u32) -> Option<(f32, u64)> {
+    /// CPU, memory and start time if `pid` is still a QEMU process.
+    fn probe(&self, pid: u32) -> Option<(f32, u64, u64)> {
         let pid = Pid::from_u32(pid);
         let mut sys = self.sys.lock().unwrap();
         let kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
         let p = sys.process(pid)?;
-        p.name().to_string_lossy().starts_with("qemu-system").then(|| (p.cpu_usage(), p.memory()))
+        p.name().to_string_lossy().starts_with("qemu-system").then(|| (p.cpu_usage(), p.memory(), p.start_time()))
     }
 
     fn clear_runtime(&self, entry: &Entry, pid: u32) {
@@ -238,7 +288,7 @@ impl Manager {
     /// Updates the status and metrics of a VM.
     async fn refresh(&self, entry: &Entry) {
         let Some(rt) = entry.runtime() else { return };
-        let Some((cpu, memory)) = self.probe(rt.pid) else {
+        let Some((cpu, memory, started)) = self.probe(rt.pid) else {
             return self.clear_runtime(entry, rt.pid);
         };
         let status = match entry.qmp("query-status", None).await {
@@ -248,7 +298,7 @@ impl Manager {
         if let Some(r) = entry.runtime.write().unwrap().as_mut()
             && r.pid == rt.pid
         {
-            (r.cpu, r.memory, r.status) = (cpu, memory, status);
+            (r.cpu, r.memory, r.started, r.status) = (cpu, memory, started, status);
         }
     }
 
@@ -268,6 +318,7 @@ impl Manager {
 
     pub async fn monitor(self: Arc<Self>) {
         self.adopt().await;
+        let mut sampled = Instant::now();
         loop {
             {
                 let mut sys = self.sys.lock().unwrap();
@@ -277,7 +328,11 @@ impl Manager {
             for e in self.entries() {
                 self.refresh(&e).await;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            if sampled.elapsed() >= Duration::from_secs(SAMPLE_SECS) {
+                sampled = Instant::now();
+                self.sample();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -458,7 +513,7 @@ impl Manager {
         qemu::detach(&mut cmd);
         let mut child = cmd.spawn().context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0 };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0 };
         if let Err(err) = write_atomic(&dir.join("runtime.json"), &serde_json::to_vec(&rt)?) {
             let _ = child.kill().await;
             return Err(err.into());

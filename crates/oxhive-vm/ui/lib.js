@@ -1,0 +1,161 @@
+// Shared pieces: nodes, icons, API calls, formatting and dialogs.
+// All text is inserted as nodes, never as HTML.
+
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else if (k === "value") el.value = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  el.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
+  return el;
+}
+
+export function svg(tag, attrs, ...children) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  el.append(...children);
+  return el;
+}
+
+// Our own icons on a 16 x 16 grid.
+const ICONS = {
+  hive: "M8 1.6l5.5 3.2v6.4L8 14.4l-5.5-3.2V4.8zM8 5.4l2.3 1.3v2.6L8 10.6 5.7 9.3V6.7z",
+  node: "M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 10.8 0 .4.4 0 10-.8 0zM4.6 11a.4.4 0 10.8 0 .4.4 0 10-.8 0z",
+  vm: "M2 3h12v8H2zM5.5 13.5h5",
+  iso: "M8 2a6 6 0 100 12A6 6 0 008 2zM8 6.5a1.5 1.5 0 100 3 1.5 1.5 0 000-3z",
+  cluster: "M8 2v4M8 6L3.5 10M8 6l4.5 4M6.5 2h3v2.5h-3zM2 10h3v3H2zM11 10h3v3h-3z",
+  module: "M2.5 2.5h4.5v4.5H2.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z",
+  log: "M3 4h10M3 8h10M3 12h6",
+  exit: "M6.5 2.5h-4v11h4M10 5l3 3-3 3M13 8H6",
+  play: "M4.5 2.8v10.4L13 8z",
+  pause: "M5 3v10M11 3v10",
+  power: "M8 2v5.5M4.7 4.2a5 5 0 106.6 0",
+  reset: "M13 8a5 5 0 11-1.5-3.5M13 2v3h-3",
+  stop: "M4 4h8v8H4z",
+  edit: "M3 13l.6-2.6L10.8 3.2l2 2-7.2 7.2z",
+  trash: "M3 4.5h10M6 4.5v-2h4v2M4.5 4.5l.5 9h6l.5-9",
+  more: "M3.1 8a.4.4 0 10.8 0 .4.4 0 10-.8 0zM7.6 8a.4.4 0 10.8 0 .4.4 0 10-.8 0zM12.1 8a.4.4 0 10.8 0 .4.4 0 10-.8 0z",
+  plus: "M8 3v10M3 8h10",
+  search: "M7 2.5a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM10.3 10.3L14 14",
+  down: "M4 6l4 4 4-4",
+  menu: "M2.5 4h11M2.5 8h11M2.5 12h11",
+  open: "M6 3l5 5-5 5",
+  camera: "M2 5h3l1-1.5h4L11 5h3v8H2zM8 7a2 2 0 100 4 2 2 0 000-4z",
+};
+export const icon = (name) => svg("svg", { viewBox: "0 0 16 16", class: "icon", "aria-hidden": "true" }, svg("path", { d: ICONS[name] }));
+export const btn = (label, onclick, kind = "", props = {}) => h("button", { type: "button", class: `btn ${kind}`, onclick, ...props }, label);
+
+// ---- API ----
+
+let onExpired = () => {};
+export const whenExpired = (fn) => { onExpired = fn; };
+let onChange = () => {};
+export const whenChanged = (fn) => { onChange = fn; };
+
+export async function api(path, { method = "GET", body } = {}) {
+  const headers = { "x-oxhive": "1" };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(`/api${path}`, { method, headers, body: JSON.stringify(body) });
+  if (res.status === 401 && path !== "/login") {
+    onExpired();
+    throw new Error("Session expired");
+  }
+  if (!res.ok) {
+    const text = await res.text();
+    let message = text;
+    try { message = JSON.parse(text).error; } catch { /* not JSON */ }
+    throw new Error(message || `Error ${res.status}`);
+  }
+  if (res.status === 204 || res.status === 201) return null;
+  return res.headers.get("content-type")?.includes("json") ? res.json() : res.blob();
+}
+
+/** Starts an operation and waits for its task to finish. Throws if it fails. */
+export async function run(path, options) {
+  try {
+    const { task: id } = await api(path, options);
+    onChange();
+    for (;;) {
+      const t = await api(`/tasks/${id}`);
+      if (t.state === "ok") return;
+      if (t.state === "error") throw new Error(t.message);
+      await sleep(300);
+    }
+  } finally { onChange(); }
+}
+
+// ---- Messages ----
+
+/** Only failures interrupt: what goes well is already visible in the task list. */
+export function fail(e) {
+  const box = document.getElementById("alerts");
+  const el = h("div", { class: "alert" }, h("span", { class: "grow" }, e.message ?? String(e)), btn("Dismiss", () => el.remove(), "plain"));
+  box.append(el);
+  setTimeout(() => el.remove(), 12000);
+}
+export const attempt = (promise) => promise.catch(fail);
+
+// ---- Formatting ----
+
+export const bytes = (n) => {
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toLocaleString("en", { maximumFractionDigits: i > 2 && n < 100 ? 1 : 0 })} ${u[i]}`;
+};
+export const mib = (n) => bytes(n * 2 ** 20);
+export const pct = (n) => `${Math.round(n)}%`;
+export const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+export const date = (s) => new Date(s * 1000).toLocaleString("en", { dateStyle: "medium", timeStyle: "short" });
+export const clock = (s) => new Date(s * 1000).toLocaleTimeString("en", { hour12: false });
+export function duration(s) {
+  s = Math.max(0, Math.floor(s));
+  const d = Math.floor(s / 86400), hh = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60;
+  return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+}
+
+const STATUS = { running: "Running", stopped: "Stopped", paused: "Paused", starting: "Starting" };
+export const statusName = (s) => STATUS[s] ?? "Not responding";
+export const statusClass = (s) => (s === "running" || s === "stopped" || s === "paused" ? s : "busy");
+/** Shape and text carry the state; colour only reinforces it. */
+export const state = (kind, text) => h("span", { class: `state ${kind}` }, text);
+export const vmState = (s) => state(statusClass(s), statusName(s));
+
+// ---- Dialogs ----
+
+/** `onsubmit` gets the FormData; the dialog closes unless it throws. */
+export function openDialog(title, content, submit, onsubmit, { danger = false, wide = false } = {}) {
+  const error = h("p", { class: "error", role: "alert" });
+  const ok = h("button", { class: `btn ${danger ? "destructive" : "primary"}` }, submit);
+  const form = h("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      ok.disabled = true;
+      error.textContent = "";
+      try {
+        await onsubmit(new FormData(form));
+        dlg.close();
+      } catch (err) { error.textContent = err.message; }
+      ok.disabled = false;
+    },
+  }, h("h2", {}, title), h("div", { class: "fields" }, content), error,
+  h("div", { class: "actions" }, btn("Cancel", () => dlg.close()), ok));
+  const dlg = h("dialog", { class: wide && "wide", "aria-label": title, onclose: () => dlg.remove() }, form);
+  document.body.append(dlg);
+  dlg.showModal();
+}
+export const ask = (title, text, label, action) => openDialog(title, h("p", {}, text), label, action, { danger: true });
+
+export const field = (label, name, props = {}, unit) => h("label", {}, h("span", {}, label),
+  h("span", { class: "control" }, h("input", { name, required: true, ...props }), unit && h("span", { class: "unit" }, unit)));
+export const select = (label, name, options, value) => {
+  const s = h("select", { name }, options.map(([v, t]) => h("option", { value: v }, t)));
+  s.value = value;
+  return h("label", {}, h("span", {}, label), h("span", { class: "control" }, s));
+};

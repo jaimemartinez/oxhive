@@ -10,7 +10,7 @@ snapshots while the VM is stopped; a console in the browser; ISO uploads; NAT ne
 with published ports (or a bridge on Linux); and an activity log.
 
 The cluster, placement, network and storage modules exist and are tested on their own, but
-the web interface does not use them yet. Storage is experimental: do not trust it with data.
+machines do not use them yet. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
 
 ## Usage
 

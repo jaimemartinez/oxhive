@@ -6,7 +6,7 @@ use axum::{
     extract::connect_info::MockConnectInfo,
     http::{Request, StatusCode, header},
 };
-use oxhive_vm::{api, auth, manager::Manager, qemu::Tools, tasks::Tasks};
+use oxhive_vm::{api, auth, manager::Manager, modules::Modules, qemu::Tools, tasks::Tasks};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -89,7 +89,8 @@ fn open(data: &std::path::Path) -> (Router, Arc<Manager>, Option<String>) {
     let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
     let manager = Manager::new(data.into(), tools, vec![accel]).unwrap();
     let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
-    let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth) })
+    let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
+    let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth), modules: Arc::new(modules) })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
     (app, manager, password)
 }
@@ -186,7 +187,12 @@ async fn runs_a_real_machine() {
     config["settings"]["firmware"] = json!("uefi");
     s.task("POST", "/api/vms", Some(config)).await.unwrap();
     s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
-    assert_eq!(s.json("/api/vms/100").await["status"], "running");
+    let v = s.json("/api/vms/100").await;
+    assert_eq!(v["status"], "running");
+    assert!(v["started"].as_u64().unwrap() > 1_700_000_000);
+    assert_eq!(s.json("/api/history").await["interval"], 5);
+    // The other modules are not running, and that is fine.
+    assert_eq!(s.json("/api/cluster").await["state"], "absent");
 
     // While running it cannot be changed or deleted.
     assert!(s.task("POST", "/api/vms/100/power/start", None).await.is_err());

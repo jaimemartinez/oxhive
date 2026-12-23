@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use oxhive_vm::{api, auth, manager::Manager, qemu::{self, Tools}, tasks::Tasks};
+use oxhive_vm::{api, auth, manager::Manager, modules::Modules, qemu::{self, Tools}, tasks::Tasks};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +28,12 @@ enum Cmd {
         /// Accelerators in order of preference
         #[arg(long, value_delimiter = ',', default_value = if cfg!(target_os = "linux") { "kvm,tcg" } else if cfg!(windows) { "whpx,tcg" } else { "tcg" })]
         accel: Vec<String>,
+        /// Data folder of oxhive-cluster (default: `cluster` in the data folder)
+        #[arg(long, env = "OXHIVE_CLUSTER_DATA")]
+        cluster_dir: Option<PathBuf>,
+        /// Status address of the supervisor
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        supervisor: SocketAddr,
         /// Shut down cleanly when standard input closes
         #[arg(long)]
         supervised: bool,
@@ -69,7 +75,7 @@ async fn main() -> Result<()> {
             auth::set_password(&data, p.trim_end_matches(['\r', '\n']))?;
             eprintln!("Password changed. Restart the server if it is running.");
         }
-        Cmd::Serve { listen, qemu_dir, accel, supervised } => {
+        Cmd::Serve { listen, qemu_dir, accel, cluster_dir, supervisor, supervised } => {
             qemu::keep_stdio_private();
             // Two servers on the same disks would corrupt them.
             let lock = std::fs::File::create(data.join("lock"))?;
@@ -90,7 +96,8 @@ async fn main() -> Result<()> {
             if !listen.ip().is_loopback() {
                 eprintln!("WARNING: listening beyond this machine without encryption. Put an HTTPS proxy in front.");
             }
-            let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth) });
+            let modules = Modules { cluster_dir: cluster_dir.unwrap_or_else(|| data.join("cluster")), supervisor };
+            let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth), modules: Arc::new(modules) });
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(async move {
                     tokio::select! {

@@ -4,6 +4,7 @@ use crate::auth::{Auth, Login, SESSION_SECS, USER};
 use crate::error::{Error, Result};
 use crate::manager::{Input, Manager, Snapshot, VmView};
 use crate::model::{Disk, Settings, check_iso_name};
+use crate::modules::Modules;
 use crate::tasks::{Task, Tasks};
 use axum::{
     Json, Router,
@@ -30,6 +31,7 @@ pub struct App {
     pub manager: Arc<Manager>,
     pub tasks: Arc<Tasks>,
     pub auth: Arc<Auth>,
+    pub modules: Arc<Modules>,
 }
 
 type Accepted = (StatusCode, Json<Value>);
@@ -50,6 +52,10 @@ pub fn router(app: App) -> Router {
         .route("/me", get(async || Json(json!({ "user": USER }))))
         .route("/logout", post(logout))
         .route("/node", get(async |State(a): State<App>| Json(a.manager.node())))
+        .route("/history", get(async |State(a): State<App>| Json(a.manager.history())))
+        .route("/cluster", get(async |State(a): State<App>| Json(a.modules.cluster().await)))
+        .route("/cluster/nodes/{id}/maintenance", put(maintenance))
+        .route("/modules", get(async |State(a): State<App>| Json(a.modules.supervisor().await)))
         .route("/vms", get(async |State(a): State<App>| Json(a.manager.list())).post(create_vm))
         .route("/vms/{id}", get(get_vm).put(update_vm).delete(delete_vm))
         .route("/vms/{id}/power/{action}", post(power))
@@ -77,6 +83,9 @@ pub fn router(app: App) -> Router {
         .route("/healthz", get(async || "ok"))
         .route("/", get(async || asset("text/html; charset=utf-8", include_str!("../ui/index.html"))))
         .route("/app.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/app.js"))))
+        .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
+        .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
+        .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
@@ -159,6 +168,19 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> impl IntoResponse
     }
     let cookie = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
     ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT)
+}
+
+// ---- Cluster ----
+
+#[derive(Deserialize)]
+struct Maintenance {
+    active: bool,
+}
+
+async fn maintenance(State(app): State<App>, Path(id): Path<u64>, Json(m): Json<Maintenance>) -> Accepted {
+    let modules = app.modules.clone();
+    let action = format!("{} maintenance on node {id}", if m.active { "start" } else { "end" });
+    app.run(&action, None, |_| async move { modules.set_maintenance(id, m.active).await })
 }
 
 // ---- Machines ----
