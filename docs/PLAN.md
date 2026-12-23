@@ -74,5 +74,5 @@ propio. **Hecho** significa implementado y con pruebas; «sin probar» se dice s
 | Administración | Métricas, histórico y alertas | Integrado, y exportable a Prometheus | 5 | Pendiente |
 | Administración | Importar VMs de otras plataformas | Desde VMDK, OVA o qcow2 | 5 | Pendiente |
 | Administración | Actualización sin parar VMs | Módulo a módulo, con vuelta atrás | 5 | Pendiente |
-| Administración | Supervisión de módulos | Reinicio aislado | 2 | En curso |
+| Administración | Supervisión de módulos | Reinicio aislado | 2 | Hecho |
 | Administración | CLI y API documentada | La web usa solo la API pública | 3 | Parcial |

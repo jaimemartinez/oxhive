@@ -14,10 +14,15 @@ puertos publicados (o bridge en Linux) y registro de actividad.
 Necesitas [Rust](https://rustup.rs) y [QEMU](https://www.qemu.org/download/).
 
 ```sh
-cargo run --release -p oxhive-vm -- serve
+cargo build --release
+cargo run --release -p oxhive-supervisor -- run
 ```
 
-Abre http://127.0.0.1:8080. En el primer arranque se muestra la contraseña de `admin`.
+`oxhive run` lanza los módulos y reinicia el que falle sin afectar a los demás. Para usar
+solo el gestor de VMs: `cargo run --release -p oxhive-vm -- serve`.
+
+Abre http://127.0.0.1:8080. En el primer arranque, la contraseña de `admin` aparece
+en `.oxhive/logs/vm.log` (o en la terminal, si lanzas `oxhive-vm` directamente).
 Los datos se guardan en `.oxhive`, en tu carpeta personal (se cambia con `--data`).
 
 ## Limitaciones
