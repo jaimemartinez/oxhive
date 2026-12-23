@@ -1,0 +1,25 @@
+[package]
+name = "oxhive-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Gestor de máquinas virtuales QEMU con API REST e interfaz web"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

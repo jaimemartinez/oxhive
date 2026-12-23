@@ -1,0 +1,117 @@
+//! Registro de operaciones: cada cambio se ejecuta como tarea y queda anotado.
+
+use crate::error::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const KEEP: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Running,
+    Ok,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Task {
+    pub id: u64,
+    pub action: String,
+    pub vm: Option<u32>,
+    pub user: String,
+    pub started: u64,
+    pub ended: Option<u64>,
+    pub state: State,
+    pub message: Option<String>,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+pub struct Tasks {
+    list: Mutex<VecDeque<Task>>,
+    file: PathBuf,
+}
+
+impl Tasks {
+    pub fn load(file: PathBuf) -> Self {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut list: VecDeque<Task> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        while list.len() > KEEP {
+            list.pop_front();
+        }
+        Self { list: Mutex::new(list), file }
+    }
+
+    /// Más recientes primero.
+    pub fn list(&self) -> Vec<Task> {
+        self.list.lock().unwrap().iter().rev().cloned().collect()
+    }
+
+    pub fn get(&self, id: u64) -> Option<Task> {
+        self.list.lock().unwrap().iter().find(|t| t.id == id).cloned()
+    }
+
+    /// Lanza la operación desligada de la petición HTTP: si el cliente se va, termina igual.
+    pub fn spawn<F>(self: &Arc<Self>, action: &str, vm: Option<u32>, user: &str, work: F) -> u64
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let id = {
+            let mut list = self.list.lock().unwrap();
+            let id = list.back().map_or(1, |t| t.id + 1);
+            list.push_back(Task {
+                id,
+                action: action.into(),
+                vm,
+                user: user.into(),
+                started: now(),
+                ended: None,
+                state: State::Running,
+                message: None,
+            });
+            if list.len() > KEEP
+                && let Some(i) = list.iter().position(|t| t.state != State::Running)
+            {
+                list.remove(i);
+            }
+            id
+        };
+        let this = self.clone();
+        // Tarea anidada para que un pánico también quede registrado como error.
+        let work = tokio::spawn(work);
+        tokio::spawn(async move {
+            let (state, message) = match work.await {
+                Ok(Ok(())) => (State::Ok, None),
+                Ok(Err(e)) => (State::Error, Some(e.message)),
+                Err(e) => (State::Error, Some(format!("fallo interno: {e}"))),
+            };
+            this.finish(id, state, message);
+        });
+        id
+    }
+
+    fn finish(&self, id: u64, state: State, message: Option<String>) {
+        let mut list = self.list.lock().unwrap();
+        let Some(t) = list.iter_mut().find(|t| t.id == id) else { return };
+        t.state = state;
+        t.message = message;
+        t.ended = Some(now());
+        let line = serde_json::to_string(t).expect("una tarea siempre es serializable");
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file)
+            .and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = written {
+            eprintln!("No se pudo guardar el registro de tareas: {e}");
+        }
+    }
+}

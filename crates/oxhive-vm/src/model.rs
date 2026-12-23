@@ -1,0 +1,187 @@
+//! Configuración de las máquinas virtuales y su validación.
+
+use crate::error::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub const MIN_ID: u32 = 100;
+pub const MAX_ID: u32 = 999_999;
+pub const MAX_DISKS: usize = 5;
+const MAX_DISK_GIB: u64 = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Bus {
+    #[default]
+    Virtio,
+    Sata,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Boot {
+    /// Disco primero; si está vacío, el firmware pasa al CD.
+    #[default]
+    Disk,
+    Cdrom,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Disk {
+    pub size_gib: u64,
+    #[serde(default)]
+    pub bus: Bus,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forward {
+    pub host: u16,
+    pub guest: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Network {
+    None,
+    /// NAT en espacio de usuario; los puertos se publican solo en 127.0.0.1.
+    User {
+        #[serde(default)]
+        forwards: Vec<Forward>,
+    },
+    /// Bridge existente del host (solo Linux).
+    Bridge { bridge: String },
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Network::User { forwards: vec![] }
+    }
+}
+
+/// Parte editable con la VM parada.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub name: String,
+    pub cores: u32,
+    pub memory_mib: u64,
+    #[serde(default)]
+    pub iso: Option<String>,
+    #[serde(default)]
+    pub boot: Boot,
+    #[serde(default)]
+    pub network: Network,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Vm {
+    pub id: u32,
+    pub settings: Settings,
+    pub disks: Vec<Disk>,
+}
+
+/// Letras, números, punto, guion y guion bajo, empezando por alfanumérico.
+/// Nada de esto puede salir de una carpeta ni alterar las opciones de QEMU.
+pub fn is_safe_name(s: &str, max: usize) -> bool {
+    s.len() <= max
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+pub fn check_iso_name(name: &str) -> Result<()> {
+    if is_safe_name(name, 128) && name.to_ascii_lowercase().ends_with(".iso") {
+        return Ok(());
+    }
+    Err(Error::bad("Nombre de ISO no válido: usa letras, números, «.», «-» o «_» y termina en .iso"))
+}
+
+impl Disk {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=MAX_DISK_GIB).contains(&self.size_gib) {
+            return Err(Error::bad(format!("El disco debe tener entre 1 y {MAX_DISK_GIB} GiB")));
+        }
+        Ok(())
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        if !is_safe_name(&self.name, 63) {
+            return Err(Error::bad(
+                "Nombre no válido: hasta 63 letras, números, «.», «-» o «_», empezando por letra o número",
+            ));
+        }
+        if !(1..=128).contains(&self.cores) {
+            return Err(Error::bad("Los núcleos deben estar entre 1 y 128"));
+        }
+        if !(64..=1024 * 1024).contains(&self.memory_mib) {
+            return Err(Error::bad("La memoria debe estar entre 64 MiB y 1 TiB"));
+        }
+        if let Some(iso) = &self.iso {
+            check_iso_name(iso)?;
+        }
+        match &self.network {
+            Network::None => {}
+            Network::User { forwards } => {
+                let mut seen = HashSet::new();
+                for f in forwards {
+                    if f.host == 0 || f.guest == 0 {
+                        return Err(Error::bad("Los puertos deben estar entre 1 y 65535"));
+                    }
+                    if !seen.insert(f.host) {
+                        return Err(Error::bad(format!("Puerto del host repetido: {}", f.host)));
+                    }
+                }
+            }
+            Network::Bridge { bridge } => {
+                if !cfg!(target_os = "linux") {
+                    return Err(Error::bad("El modo bridge solo está disponible en Linux"));
+                }
+                if !is_safe_name(bridge, 15) {
+                    return Err(Error::bad("Nombre de bridge no válido"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        serde_json::from_str(r#"{"name":"web-1","cores":2,"memory_mib":1024}"#).unwrap()
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        let s = settings();
+        s.validate().unwrap();
+        assert_eq!(s.network, Network::default());
+    }
+
+    #[test]
+    fn rejects_names_that_could_inject_options_or_paths() {
+        for name in ["", "a,b", "../x", "a/b", "a\\b", "-x", ".x", "a b", "ñ"] {
+            let s = Settings { name: name.into(), ..settings() };
+            assert!(s.validate().is_err(), "{name:?}");
+        }
+        for iso in ["../a.iso", "a,file=x.iso", "a.img", ".iso", "c:x.iso"] {
+            assert!(check_iso_name(iso).is_err(), "{iso:?}");
+        }
+        check_iso_name("debian-13.2_amd64.ISO").unwrap();
+    }
+
+    #[test]
+    fn rejects_out_of_range_and_duplicate_ports() {
+        assert!(Settings { cores: 0, ..settings() }.validate().is_err());
+        assert!(Settings { memory_mib: 1, ..settings() }.validate().is_err());
+        assert!(Disk { size_gib: 0, bus: Bus::Sata }.validate().is_err());
+        let f = Forward { host: 2222, guest: 22 };
+        let network = Network::User { forwards: vec![f.clone(), f] };
+        assert!(Settings { network, ..settings() }.validate().is_err());
+    }
+}

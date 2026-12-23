@@ -1,0 +1,227 @@
+//! Pruebas de la API completa contra QEMU real (con emulación TCG).
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::connect_info::MockConnectInfo,
+    http::{Request, StatusCode, header},
+};
+use oxhive_vm::{api, auth, manager::Manager, qemu::Tools, tasks::Tasks};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
+
+struct Server {
+    app: Router,
+    manager: Arc<Manager>,
+    cookie: String,
+    data: PathBuf,
+}
+
+impl Server {
+    async fn new() -> Self {
+        oxhive_vm::qemu::keep_stdio_private();
+        let data = std::env::temp_dir().join(format!("oxhive-test-{}", auth::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&data).unwrap();
+        let (app, manager, password) = open(&data);
+        let mut s = Self { app, manager, cookie: String::new(), data };
+        let body = json!({ "user": "admin", "password": password.unwrap() });
+        let res = s.app.clone().oneshot(request("POST", "/api/login", "", Some(body))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        s.cookie = cookie.split(';').next().unwrap().into();
+        s
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
+        let res = self.app.clone().oneshot(request(method, path, &self.cookie, body)).await.unwrap();
+        (res.status(), to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec())
+    }
+
+    async fn json(&self, path: &str) -> Value {
+        let (status, body) = self.call("GET", path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {}", String::from_utf8_lossy(&body));
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Lanza una operación y espera el resultado de su tarea.
+    async fn task(&self, method: &str, path: &str, body: Option<Value>) -> Result<(), String> {
+        let (status, body) = self.call(method, path, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{path}: {}", String::from_utf8_lossy(&body));
+        let id = serde_json::from_slice::<Value>(&body).unwrap()["task"].clone();
+        for _ in 0..600 {
+            let t = self.json(&format!("/api/tasks/{id}")).await;
+            match t["state"].as_str().unwrap() {
+                "ok" => return Ok(()),
+                "error" => return Err(t["message"].as_str().unwrap().into()),
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        panic!("la tarea {path} no termina");
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Si la prueba falló a medias, no dejar QEMU huérfano.
+        let vms = std::fs::read_dir(self.data.join("vms")).into_iter().flatten().flatten();
+        for rt in vms.filter_map(|d| std::fs::read(d.path().join("runtime.json")).ok()) {
+            let pid = serde_json::from_slice::<Value>(&rt).unwrap()["pid"].as_u64().unwrap() as u32;
+            let pid = sysinfo::Pid::from_u32(pid);
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+            if let Some(p) = sys.process(pid).filter(|p| p.name().to_string_lossy().starts_with("qemu-system")) {
+                p.kill();
+                p.wait();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+fn open(data: &std::path::Path) -> (Router, Arc<Manager>, Option<String>) {
+    let tools = Tools::find(None).expect("estas pruebas necesitan QEMU instalado");
+    let (auth, password) = auth::Auth::load(data).unwrap();
+    let manager = Manager::new(data.into(), tools, vec!["tcg".into()]).unwrap();
+    let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
+    let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth) })
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
+    (app, manager, password)
+}
+
+fn request(method: &str, path: &str, cookie: &str, body: Option<Value>) -> Request<Body> {
+    let mut r = Request::builder().method(method).uri(path).header(api::CSRF_HEADER, "1").header("cookie", cookie);
+    if body.is_some() {
+        r = r.header("content-type", "application/json");
+    }
+    r.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap()
+}
+
+fn vm(id: u32) -> Value {
+    json!({ "id": id, "settings": { "name": "prueba", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } }, "disks": [{ "size_gib": 1 }] })
+}
+
+#[tokio::test]
+async fn requires_session_and_csrf_header() {
+    let s = Server::new().await;
+    let res = s.app.clone().oneshot(request("GET", "/api/vms", "", None)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let res = s.app.clone().oneshot(request("GET", "/api/vms", "oxhive_session=falsa", None)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let no_header = Request::post("/api/logout").header("cookie", &s.cookie).body(Body::empty()).unwrap();
+    assert_eq!(s.app.clone().oneshot(no_header).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    assert_eq!(s.call("POST", "/api/logout", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(s.call("GET", "/api/vms", None).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn limits_login_attempts() {
+    let s = Server::new().await;
+    let mut last = StatusCode::OK;
+    for _ in 0..9 {
+        last = s.call("POST", "/api/login", Some(json!({"user":"admin","password":"mala"}))).await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn iso_upload_and_protection() {
+    let s = Server::new().await;
+    let put = |name: &str| {
+        Request::put(format!("/api/isos/{name}")).header(api::CSRF_HEADER, "1").header("cookie", &s.cookie).body(Body::from(vec![0u8; 4096])).unwrap()
+    };
+    for bad in ["..%2Fevil.iso", "..%5Cevil.iso", "x.exe"] {
+        assert_eq!(s.app.clone().oneshot(put(bad)).await.unwrap().status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(s.app.clone().oneshot(put("a.iso")).await.unwrap().status(), StatusCode::CREATED);
+    assert_eq!(s.app.clone().oneshot(put("a.iso")).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(s.json("/api/isos").await, json!([{ "name": "a.iso", "size": 4096 }]));
+
+    let mut v = vm(100);
+    v["settings"]["iso"] = json!("a.iso");
+    s.task("POST", "/api/vms", Some(v)).await.unwrap();
+    assert_eq!(s.call("DELETE", "/api/isos/a.iso", None).await.0, StatusCode::CONFLICT);
+    s.task("DELETE", "/api/vms/100", None).await.unwrap();
+    assert_eq!(s.call("DELETE", "/api/isos/a.iso", None).await.0, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn disks_and_snapshots() {
+    let s = Server::new().await;
+    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    assert!(s.task("POST", "/api/vms", Some(vm(100))).await.unwrap_err().contains("en uso"));
+
+    let snap = |n: &str| Some(json!({ "name": n }));
+    s.task("POST", "/api/vms/100/snapshots", snap("base")).await.unwrap();
+    assert!(s.task("POST", "/api/vms/100/snapshots", snap("base")).await.is_err());
+    assert!(s.task("POST", "/api/vms/100/snapshots", snap("1")).await.is_err());
+    assert_eq!(s.json("/api/vms/100/snapshots").await[0]["name"], "base");
+
+    s.task("POST", "/api/vms/100/disks/0/resize", Some(json!({"size_gib":3}))).await.unwrap();
+    assert!(s.task("POST", "/api/vms/100/disks/0/resize", Some(json!({"size_gib":2}))).await.is_err());
+    s.task("POST", "/api/vms/100/snapshots/base/rollback", None).await.unwrap();
+    assert_eq!(s.json("/api/vms/100").await["disks"][0]["size_gib"], 1, "restaurar recupera el tamaño");
+
+    s.task("POST", "/api/vms/100/disks", Some(json!({"size_gib":1,"bus":"sata"}))).await.unwrap();
+    let e = s.task("POST", "/api/vms/100/snapshots/base/rollback", None).await.unwrap_err();
+    assert!(e.contains("todos los discos"), "{e}");
+    s.task("DELETE", "/api/vms/100/snapshots/base", None).await.unwrap();
+    assert_eq!(s.json("/api/vms/100/snapshots").await, json!([]));
+
+    s.task("DELETE", "/api/vms/100", None).await.unwrap();
+    assert!(!s.data.join("vms/100").exists());
+}
+
+#[tokio::test]
+async fn runs_a_real_machine() {
+    let s = Server::new().await;
+    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
+    assert_eq!(s.json("/api/vms/100").await["status"], "running");
+
+    // En marcha no se puede tocar ni borrar.
+    assert!(s.task("POST", "/api/vms/100/power/start", None).await.is_err());
+    assert!(s.task("DELETE", "/api/vms/100", None).await.is_err());
+    assert!(s.task("POST", "/api/vms/100/snapshots", Some(json!({"name":"x"}))).await.is_err());
+
+    let (status, png) = s.call("GET", "/api/vms/100/screen", None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&png));
+    assert!(png.starts_with(b"\x89PNG"));
+    let events = json!([
+        {"type":"key","code":"a","down":true}, {"type":"key","code":"a","down":false},
+        {"type":"move","x":100,"y":65535}, {"type":"button","button":"wheel-up","down":true}
+    ]);
+    let (status, body) = s.call("POST", "/api/vms/100/input", Some(events)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&body));
+
+    s.task("POST", "/api/vms/100/power/pause", None).await.unwrap();
+    assert_eq!(s.json("/api/vms/100").await["status"], "paused");
+    s.task("POST", "/api/vms/100/power/resume", None).await.unwrap();
+    s.task("POST", "/api/vms/100/power/reset", None).await.unwrap();
+
+    // Un servidor nuevo sobre los mismos datos recupera la VM en marcha.
+    s.manager.disconnect().await;
+    let (_, second, _) = open(&s.data);
+    let monitor = tokio::spawn(second.clone().monitor());
+    let mut status = Value::Null;
+    for _ in 0..150 {
+        status = serde_json::to_value(second.view(100).unwrap()).unwrap()["status"].clone();
+        if status == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, "running");
+    monitor.abort();
+    second.disconnect().await;
+
+    s.task("POST", "/api/vms/100/power/stop", None).await.unwrap();
+    assert_eq!(s.json("/api/vms/100").await["status"], "stopped");
+    s.manager.delete(100).await.unwrap();
+}
