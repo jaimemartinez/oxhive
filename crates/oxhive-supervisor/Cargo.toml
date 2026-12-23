@@ -1,0 +1,26 @@
+[package]
+name = "oxhive-supervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lanza los módulos de Oxhive como procesos aislados, los vigila y los reinicia"
+publish.workspace = true
+
+[lib]
+name = "oxhive_supervisor"
+
+[[bin]]
+name = "oxhive"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
