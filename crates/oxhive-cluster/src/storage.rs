@@ -1,0 +1,417 @@
+//! Vote, log and state machine in redb. Every write ends with an fsync before
+//! answering (`Durability::Immediate`, redb's default).
+
+use crate::model::{Data, Outcome, Types};
+use crate::clock::{Moment, now};
+use futures_util::{Stream, StreamExt};
+use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
+use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
+use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader, RaftSnapshotBuilder};
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::io;
+use std::ops::{Bound, RangeBounds};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const VOTE: &str = "vote";
+const PURGED: &str = "purged";
+const MACHINE: &str = "machine";
+const SNAPSHOT: &str = "snapshot";
+
+fn err(e: impl Into<redb::Error>) -> io::Error {
+    io::Error::other(e.into())
+}
+
+fn read_meta<T: DeserializeOwned>(tx: &ReadTransaction, key: &str) -> io::Result<Option<T>> {
+    let table = tx.open_table(META).map_err(err)?;
+    let value = table.get(key).map_err(err)?;
+    Ok(value.map(|v| serde_json::from_slice(v.value())).transpose()?)
+}
+
+fn write_meta<T: Serialize>(tx: &WriteTransaction, key: &str, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    tx.open_table(META).map_err(err)?.insert(key, bytes.as_slice()).map_err(err)?;
+    Ok(())
+}
+
+/// Writes on another thread (fsync blocks) and returns once the data is on disk.
+async fn write_tx<F>(db: &Arc<Database>, f: F) -> io::Result<()>
+where
+    F: FnOnce(&WriteTransaction) -> io::Result<()> + Send + 'static,
+{
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || {
+        let tx = db.begin_write().map_err(err)?;
+        f(&tx)?;
+        tx.commit().map_err(err)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// Creates the empty database; fails if it already exists.
+pub fn create(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "there is already a log in this directory"));
+    }
+    let db = Database::create(path).map_err(err)?;
+    let tx = db.begin_write().map_err(err)?;
+    tx.open_table(LOG).map_err(err)?;
+    tx.open_table(META).map_err(err)?;
+    tx.commit().map_err(err)
+}
+
+/// Opens an existing database. Never creates it: a voter that forgets its vote can split the cluster.
+pub fn open(path: &Path) -> io::Result<(LogStore, StateMachine)> {
+    let db = Arc::new(Database::open(path).map_err(err)?);
+    let machine: OnDisk = read_meta(&db.begin_read().map_err(err)?, MACHINE)?.unwrap_or_default();
+    let mut inner = Inner { disk: machine, seen: HashMap::new() };
+    inner.note_seen();
+    let view = View(Arc::new(Mutex::new(inner)));
+    Ok((LogStore { db: db.clone() }, StateMachine { db, view }))
+}
+
+#[derive(Clone)]
+pub struct LogStore {
+    db: Arc<Database>,
+}
+
+impl RaftLogReader<Types> for LogStore {
+    async fn try_get_log_entries<RB>(&mut self, range: RB) -> io::Result<Vec<EntryOf<Types>>>
+    where
+        RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
+    {
+        let since = match range.start_bound() {
+            Bound::Included(i) => *i,
+            Bound::Excluded(i) => i + 1,
+            Bound::Unbounded => 0,
+        };
+        let until = match range.end_bound() {
+            Bound::Included(i) => i.saturating_add(1),
+            Bound::Excluded(i) => *i,
+            Bound::Unbounded => u64::MAX,
+        };
+        if since >= until {
+            return Ok(vec![]);
+        }
+        let tx = self.db.begin_read().map_err(err)?;
+        let table = tx.open_table(LOG).map_err(err)?;
+        let mut v = vec![];
+        for row in table.range(since..until).map_err(err)? {
+            v.push(serde_json::from_slice(row.map_err(err)?.1.value())?);
+        }
+        Ok(v)
+    }
+
+    async fn read_vote(&mut self) -> io::Result<Option<VoteOf<Types>>> {
+        read_meta(&self.db.begin_read().map_err(err)?, VOTE)
+    }
+}
+
+impl RaftLogStorage<Types> for LogStore {
+    type LogReader = Self;
+
+    async fn get_log_state(&mut self) -> io::Result<LogState<Types>> {
+        let tx = self.db.begin_read().map_err(err)?;
+        let last_purged_log_id: Option<LogIdOf<Types>> = read_meta(&tx, PURGED)?;
+        let table = tx.open_table(LOG).map_err(err)?;
+        let last_entry = table.last().map_err(err)?;
+        let last_entry: Option<EntryOf<Types>> = last_entry.map(|(_, v)| serde_json::from_slice(v.value())).transpose()?;
+        Ok(LogState { last_purged_log_id, last_log_id: last_entry.map(|e| e.log_id).or(last_purged_log_id) })
+    }
+
+    async fn get_log_reader(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &VoteOf<Types>) -> io::Result<()> {
+        let vote = *vote;
+        write_tx(&self.db, move |tx| write_meta(tx, VOTE, &vote)).await
+    }
+
+    async fn append<I>(&mut self, entries: I, notify: IOFlushed<Types>) -> io::Result<()>
+    where
+        I: IntoIterator<Item = EntryOf<Types>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let rows = entries
+            .into_iter()
+            .map(|e| Ok((e.log_id.index, serde_json::to_vec(&e)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        write_tx(&self.db, move |tx| {
+            let mut table = tx.open_table(LOG).map_err(err)?;
+            for (i, bytes) in &rows {
+                table.insert(i, bytes.as_slice()).map_err(err)?;
+            }
+            Ok(())
+        })
+        .await?;
+        notify.io_completed(Ok(()));
+        Ok(())
+    }
+
+    async fn truncate_after(&mut self, last: Option<LogIdOf<Types>>) -> io::Result<()> {
+        let since = last.map_or(0, |l| l.index + 1);
+        write_tx(&self.db, move |tx| {
+            tx.open_table(LOG).map_err(err)?.retain_in(since.., |_, _| false).map_err(err)
+        })
+        .await
+    }
+
+    async fn purge(&mut self, until: LogIdOf<Types>) -> io::Result<()> {
+        write_tx(&self.db, move |tx| {
+            write_meta(tx, PURGED, &until)?;
+            tx.open_table(LOG).map_err(err)?.retain_in(..=until.index, |_, _| false).map_err(err)
+        })
+        .await
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct OnDisk {
+    applied: Option<LogIdOf<Types>>,
+    membership: StoredMembershipOf<Types>,
+    data: Data,
+}
+
+struct Inner {
+    disk: OnDisk,
+    /// For each VM, its last renewal and when THIS node saw it. Not stored on disk: after a restart
+    /// the count starts from zero, which can only lengthen the wait.
+    seen: HashMap<String, (u64, Moment)>,
+}
+
+impl Inner {
+    fn note_seen(&mut self) {
+        let t = now();
+        let leases = &self.disk.data.leases;
+        self.seen.retain(|vm, (r, _)| leases.get(vm).is_some_and(|c| c.renewed == *r));
+        for (vm, c) in leases {
+            self.seen.entry(vm.clone()).or_insert((c.renewed, t));
+        }
+    }
+}
+
+/// Local read of the applied state. Works without quorum too.
+#[derive(Clone)]
+pub struct View(Arc<Mutex<Inner>>);
+
+impl View {
+    pub fn data(&self) -> Data {
+        self.0.lock().unwrap().disk.data.clone()
+    }
+
+    pub fn with<T>(&self, f: impl FnOnce(&Data) -> T) -> T {
+        f(&self.0.lock().unwrap().disk.data)
+    }
+
+    /// Moment from which the lease may move to another node, and the renewal that proves it.
+    pub fn expiry(&self, vm: &str) -> Option<(u64, Moment)> {
+        let i = self.0.lock().unwrap();
+        let c = i.disk.data.leases.get(vm)?;
+        let (renewed, seen) = i.seen.get(vm)?;
+        Some((*renewed, seen.plus(c.wait())))
+    }
+
+    fn publish(&self, disk: OnDisk) {
+        let mut i = self.0.lock().unwrap();
+        i.disk = disk;
+        i.note_seen();
+    }
+}
+
+pub struct StateMachine {
+    db: Arc<Database>,
+    pub view: View,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    meta: SnapshotMetaOf<Types>,
+    data: Data,
+}
+
+pub struct SnapshotMaker {
+    db: Arc<Database>,
+    state: OnDisk,
+}
+
+impl RaftSnapshotBuilder<Types> for SnapshotMaker {
+    type SnapshotData = Data;
+
+    async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<Types, Data>> {
+        let meta = SnapshotMetaOf::<Types> {
+            last_log_id: self.state.applied,
+            last_membership: self.state.membership.clone(),
+        };
+        let g = Stored { meta: meta.clone(), data: self.state.data.clone() };
+        write_tx(&self.db, move |tx| write_meta(tx, SNAPSHOT, &g)).await?;
+        Ok(SnapshotOf::<Types, Data> { meta, snapshot: self.state.data.clone() })
+    }
+}
+
+impl RaftStateMachine<Types> for StateMachine {
+    type SnapshotData = Data;
+    type SnapshotBuilder = SnapshotMaker;
+
+    async fn applied_state(&mut self) -> io::Result<(Option<LogIdOf<Types>>, StoredMembershipOf<Types>)> {
+        let i = self.view.0.lock().unwrap();
+        Ok((i.disk.applied, i.disk.membership.clone()))
+    }
+
+    async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
+    where
+        S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
+    {
+        let mut new_state = self.view.0.lock().unwrap().disk.clone();
+        let mut replies = vec![];
+        while let Some(entry) = entries.next().await {
+            let (e, responder) = entry?;
+            let outcome = match &e.payload {
+                EntryPayload::Blank => Outcome::Done,
+                EntryPayload::Normal(command) => {
+                    let voters = new_state.membership.voter_ids().collect();
+                    new_state.data.apply(e.log_id.index, command, &voters)
+                }
+                EntryPayload::Membership(m) => {
+                    new_state.membership = StoredMembershipOf::<Types>::new(Some(e.log_id), m.clone());
+                    Outcome::Done
+                }
+            };
+            new_state.applied = Some(e.log_id);
+            replies.extend(responder.map(|r| (r, outcome)));
+        }
+        // Disk first, then visible, and only then answer.
+        let copy = new_state.clone();
+        write_tx(&self.db, move |tx| write_meta(tx, MACHINE, &copy)).await?;
+        self.view.publish(new_state);
+        for (r, outcome) in replies {
+            r.send(outcome);
+        }
+        Ok(())
+    }
+
+    async fn get_snapshot_builder(&mut self) -> SnapshotMaker {
+        SnapshotMaker { db: self.db.clone(), state: self.view.0.lock().unwrap().disk.clone() }
+    }
+
+    async fn install_snapshot(&mut self, meta: &SnapshotMetaOf<Types>, data: Data) -> io::Result<()> {
+        let new_state = OnDisk { applied: meta.last_log_id, membership: meta.last_membership.clone(), data };
+        let (copy, g) = (new_state.clone(), Stored { meta: meta.clone(), data: new_state.data.clone() });
+        // A single transaction: a crash cannot leave it half installed.
+        write_tx(&self.db, move |tx| {
+            write_meta(tx, MACHINE, &copy)?;
+            write_meta(tx, SNAPSHOT, &g)
+        })
+        .await?;
+        self.view.publish(new_state);
+        Ok(())
+    }
+
+    async fn get_current_snapshot(&mut self) -> io::Result<Option<SnapshotOf<Types, Data>>> {
+        let g: Option<Stored> = read_meta(&self.db.begin_read().map_err(err)?, SNAPSHOT)?;
+        Ok(g.map(|g| SnapshotOf::<Types, Data> { meta: g.meta, snapshot: g.data }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Capacity, PublicKey, Lease, NodeSpec, NodeInfo, Command};
+    use openraft::StorageError;
+    use openraft::testing::log::{ApplicationStoreBuilder, ApplicationSuite, StoreBuilder, Suite};
+    use openraft::type_config::TypeConfigExt;
+    use tempfile::TempDir;
+
+    struct Factory;
+
+    impl StoreBuilder<Types, LogStore, StateMachine, TempDir> for Factory {
+        async fn build(&self) -> Result<(TempDir, LogStore, StateMachine), StorageError<Types>> {
+            let d = TempDir::new().unwrap();
+            create(&d.path().join("r")).unwrap();
+            let (r, m) = open(&d.path().join("r")).unwrap();
+            Ok((d, r, m))
+        }
+    }
+
+    fn entry(i: u64, command: Command) -> EntryOf<Types> {
+        let blank: EntryOf<Types> = serde_json::from_value(serde_json::json!({
+            "log_id": {"leader_id": {"term": 1, "node_id": 1}, "index": i}, "payload": "Blank"
+        }))
+        .unwrap();
+        EntryOf::<Types> { payload: EntryPayload::Normal(command), ..blank }
+    }
+
+    fn node() -> NodeInfo {
+        let data = NodeSpec {
+            name: "a".into(),
+            address: "a:1".into(),
+            domain: "d".into(),
+            capacity: Capacity { cpus: 1, memory_mib: 2 },
+        };
+        NodeInfo { id: 1, data, key: PublicKey([1; 32]), maintenance: false }
+    }
+
+    fn lease(renewed: u64) -> Lease {
+        Lease { vm: "v".into(), node: 1, epoch: 2, renewed, duration_ms: 1000 }
+    }
+
+    impl ApplicationStoreBuilder<Types, LogStore, StateMachine, TempDir> for Factory {
+        type State = Data;
+
+        fn entries(&self) -> Vec<EntryOf<Types>> {
+            let n = node();
+            vec![
+                entry(1, Command::Register { data: n.data, key: n.key }),
+                entry(2, Command::Grant { vm: "v".into(), node: 1, duration_ms: 1000, expired: None }),
+                entry(3, Command::Renew { vm: "v".into(), node: 1, epoch: 2 }),
+                entry(4, Command::Maintenance { node: 1, active: true }),
+            ]
+        }
+
+        fn expected_responses(&self) -> Vec<Outcome> {
+            vec![
+                Outcome::Node(1),
+                Outcome::Lease(lease(2)),
+                Outcome::Lease(lease(3)),
+                Outcome::Done,
+            ]
+        }
+
+        fn expected_state(&self) -> Data {
+            Data {
+                nodes: [(1, NodeInfo { maintenance: true, ..node() })].into(),
+                leases: [("v".into(), lease(3))].into(),
+            }
+        }
+
+        async fn read_state(&self, m: &mut StateMachine) -> io::Result<Data> {
+            Ok(m.view.data())
+        }
+    }
+
+    #[test]
+    fn openraft_storage_suite() {
+        Types::run(async { Suite::test_all(Factory).await.unwrap() });
+    }
+
+    #[test]
+    fn openraft_application_suite() {
+        Types::run(async { ApplicationSuite::test_all(&Factory).await.unwrap() });
+    }
+
+    #[test]
+    fn never_opens_missing_nor_overwrites_existing() {
+        let d = TempDir::new().unwrap();
+        let path = d.path().join("r");
+        assert!(open(&path).is_err());
+        assert!(!path.exists());
+        create(&path).unwrap();
+        assert!(create(&path).is_err());
+    }
+}

@@ -1,0 +1,188 @@
+//! Messages between nodes and their glue to openraft. The transport is pluggable: Noise over TCP
+//! in production and a simulated network in tests.
+
+use crate::model::{PublicKey, Data, NodeSpec, Peer, Outcome, Types};
+use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Timeout, Unreachable};
+use openraft::network::RPCOption;
+use openraft::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
+};
+use openraft::{OptionalSend, RPCTypes, RaftNetworkFactory, RaftNetworkV2};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// What a node asks the leader for on its own behalf. The leader knows who is asking from the
+/// channel, not from what the message says.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Proposal {
+    Register { data: NodeSpec, key: PublicKey },
+    Maintenance { node: u64, active: bool },
+    Acquire { vm: String, duration_ms: u64 },
+    Renew { vm: String, epoch: u64 },
+    Release { vm: String, epoch: u64, renewed: u64 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Answer {
+    /// `index`: log entry that decided it, if it was ever proposed.
+    Decided { outcome: Outcome, index: Option<u64> },
+    NotLeader,
+    /// It was proposed, but it is unknown whether it will be committed.
+    Uncertain,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Request {
+    Append(AppendEntriesRequest<Types>),
+    Vote(VoteRequest<Types>),
+    PreVote(VoteRequest<Types>),
+    Snapshot { vote: VoteOf<Types>, meta: SnapshotMetaOf<Types>, data: Data },
+    Transfer(TransferLeaderRequest<Types>),
+    Proposal(Proposal),
+    /// Are you the leader, with a majority following you?
+    Probe,
+    /// Which node has this key?
+    Knows(PublicKey),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Response {
+    Append(StreamAppendResult<Types>),
+    Vote(VoteResponse<Types>),
+    Snapshot(SnapshotResponse<Types>),
+    Transfer(TransferLeaderResponse<Types>),
+    Proposal(Answer),
+    Probe(bool),
+    Knows(Option<u64>),
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum TransportError {
+    /// It was never delivered.
+    Unreachable(String),
+    /// It was, or may have been, delivered; no response came back.
+    NoResponse(String),
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Unreachable(m) => write!(f, "node unreachable: {m}"),
+            Self::NoResponse(m) => write!(f, "no response: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Channel to a node. Dropping the future halfway must leave the channel usable.
+pub trait Channel: Send + Sync {
+    fn call<'a>(&'a mut self, p: &'a Request, limit: Duration) -> BoxFut<'a, Result<Response, TransportError>>;
+}
+
+pub trait Transport: Send + Sync + 'static {
+    fn channel(&self, target: u64, peer: &Peer) -> Box<dyn Channel>;
+}
+
+/// Adapter for openraft.
+pub struct RaftTransport {
+    pub id: u64,
+    pub transport: Arc<dyn Transport>,
+}
+
+impl RaftNetworkFactory<Types> for RaftTransport {
+    type Network = RaftChannel;
+
+    async fn new_client(&mut self, target: u64, peer: &Peer) -> RaftChannel {
+        RaftChannel { id: self.id, target, channel: self.transport.channel(target, peer) }
+    }
+}
+
+pub struct RaftChannel {
+    id: u64,
+    target: u64,
+    channel: Box<dyn Channel>,
+}
+
+impl RaftChannel {
+    async fn rpc(&mut self, action: RPCTypes, p: Request, o: RPCOption) -> Result<Response, RPCError<Types>> {
+        let limit = o.soft_ttl();
+        match self.channel.call(&p, limit).await {
+            Ok(Response::Error(e)) => Err(Unreachable::from_string(e).into()),
+            Ok(r) => Ok(r),
+            Err(e @ TransportError::Unreachable(_)) => Err(Unreachable::new(&e).into()),
+            Err(TransportError::NoResponse(_)) => {
+                Err(Timeout { action, id: self.id, target: self.target, timeout: limit }.into())
+            }
+        }
+    }
+}
+
+fn unexpected<T>() -> Result<T, RPCError<Types>> {
+    Err(Unreachable::from_string("unexpected response").into())
+}
+
+impl RaftNetworkV2<Types> for RaftChannel {
+    type SnapshotData = Data;
+
+    async fn append_entries(
+        &mut self,
+        r: AppendEntriesRequest<Types>,
+        o: RPCOption,
+    ) -> Result<AppendResult<Types>, RPCError<Types>> {
+        match self.rpc(RPCTypes::AppendEntries, Request::Append(r), o).await? {
+            Response::Append(x) => Ok(x.map_err(Into::into)),
+            _ => unexpected(),
+        }
+    }
+
+    async fn vote(&mut self, r: VoteRequest<Types>, o: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        match self.rpc(RPCTypes::Vote, Request::Vote(r), o).await? {
+            Response::Vote(x) => Ok(x),
+            _ => unexpected(),
+        }
+    }
+
+    async fn pre_vote(&mut self, r: VoteRequest<Types>, o: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        match self.rpc(RPCTypes::Vote, Request::PreVote(r), o).await? {
+            Response::Vote(x) => Ok(x),
+            _ => unexpected(),
+        }
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<Types>,
+        s: SnapshotOf<Types, Data>,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        o: RPCOption,
+    ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
+        let p = Request::Snapshot { vote, meta: s.meta, data: s.snapshot };
+        tokio::select! {
+            c = cancel => Err(c.into()),
+            r = self.rpc(RPCTypes::InstallSnapshot, p, o) => match r? {
+                Response::Snapshot(x) => Ok(x),
+                _ => unexpected().map_err(Into::into),
+            }
+        }
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        r: TransferLeaderRequest<Types>,
+        o: RPCOption,
+    ) -> Result<TransferLeaderResponse<Types>, RPCError<Types>> {
+        match self.rpc(RPCTypes::TransferLeader, Request::Transfer(r), o).await? {
+            Response::Transfer(x) => Ok(x),
+            _ => unexpected(),
+        }
+    }
+}
