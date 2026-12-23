@@ -1,0 +1,31 @@
+{
+  "nodes": [
+    { "name": "node-a", "ip": "192.0.2.11" },
+    { "name": "node-b", "ip": "192.0.2.12" }
+  ],
+  "networks": [
+    {
+      "name": "internal",
+      "kind": { "vxlan": { "vni": 100, "nodes": ["node-a", "node-b"] } },
+      "cidrs": ["10.10.0.0/24"]
+    },
+    {
+      "name": "public",
+      "kind": { "vlan": { "vlan": 20, "interfaces": { "node-a": "eno2", "node-b": "eno2" } } },
+      "cidrs": ["198.51.100.0/24"]
+    }
+  ],
+  "ports": [
+    { "vm": "web-1", "network": "internal", "mac": "52:54:00:00:00:01", "ips": ["10.10.0.11"] },
+    { "vm": "db-1", "network": "internal", "mac": "52:54:00:00:00:02", "ips": ["10.10.0.12"] },
+    { "vm": "web-1", "network": "public", "mac": "52:54:00:00:00:03", "ips": ["198.51.100.11"] }
+  ],
+  "groups": [
+    { "name": "web", "vms": ["web-1"] },
+    { "name": "db", "vms": ["db-1"] }
+  ],
+  "rules": [
+    { "name": "web-to-db", "from": { "group": "web" }, "to": "db", "services": ["tcp/5432"] },
+    { "name": "public-to-web", "from": { "cidr": "0.0.0.0/0" }, "to": "web", "services": ["tcp/443", "icmp"] }
+  ]
+}
