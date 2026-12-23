@@ -10,12 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf iproute2 nftables "linux-modules-extra-$(uname -r)"
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf iproute2 nftables
       - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - name: Real network traffic in namespaces
-        run: cargo test -p oxhive-net --test netns --locked -- --ignored --test-threads=1
+        run: sudo modprobe -a vxlan nf_conntrack_bridge && cargo test -p oxhive-net --test netns --locked -- --ignored --test-threads=1
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
