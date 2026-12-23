@@ -46,7 +46,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Area | Feature | Oxhive approach | Phase | Status |
 |---|---|---|---|---|
 | Compute | Lifecycle, console, UEFI and BIOS | QEMU processes that outlive the server | 1 | Done |
-| Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Untested |
+| Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
 | Compute | Templates and cloning | Linked or full clone, with a new identity | 5 | Pending |
 | Compute | Initial guest configuration | User, SSH keys and network at creation | 5 | Pending |
 | Compute | Guest agent | Shutdown, IP and consistent backups | 4 | Pending |
