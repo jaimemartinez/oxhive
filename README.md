@@ -9,6 +9,9 @@ A single node: create, start, pause, shut down and delete VMs; add and grow disk
 snapshots while the VM is stopped; a console in the browser; ISO uploads; NAT networking
 with published ports (or a bridge on Linux); and an activity log.
 
+The cluster, placement, network and storage modules exist and are tested on their own, but
+the web interface does not use them yet. Storage is experimental: do not trust it with data.
+
 ## Usage
 
 You need [Rust](https://rustup.rs) and [QEMU](https://www.qemu.org/download/).

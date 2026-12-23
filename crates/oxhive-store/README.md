@@ -1,0 +1,113 @@
+# oxhive-store
+
+4 KiB blocks replicated across nodes. **Experimental: do not store anything here that you
+cannot afford to lose.** It is not connected to VMs yet.
+
+## Failure model
+
+Tolerated: power cuts at any instant, partial and reordered writes, fsync failures (after
+which the kernel "lies", treating pages that never reached the disk as clean), full disks,
+flipped bits, and lost, repeated, delayed or reordered messages. With N replicas, the volume
+keeps serving while a majority is sound.
+
+Assumed: a successful fsync leaves the data on disk; a power cut leaves each sector with old
+bytes, new bytes or a mix; a file cut short while growing ends at its old length, its new
+one or a sector boundary; and nodes fail but do not lie on purpose.
+
+## Local engine
+
+A directory with `seg-N.log` segments. Each record has a 128-byte header (kind, volume,
+block, epoch, version, its own offset and segment, and "fsynced up to here") with its
+checksum, and a separate one for the payload. Checksums are BLAKE3 with a random key per
+segment: a guest cannot write anything on its disk that looks like a record.
+
+| Invariant | Why it holds |
+|---|---|
+| **M1. The state is the maximum of the records.** Read order and repeats do not matter | Blocks: the highest (epoch, version) wins. Metadata: field-by-field maximum; every field only grows |
+| **M2. Confirmed data is on disk** | A batch is written and fsynced, then the same for a mark that vouches for it. The index and the answer come after. A new segment is used only after fsync of the file and the directory |
+| **M3. A torn tail is not corruption** | Each record notes how far the segment was fsynced when written, and the mark settles that before confirming. The file length also tells whether the mark was written, in case one bad sector destroys both. Damage before that point is corruption; after it, a batch that was never confirmed, which is trimmed |
+| **M4. Damaged data is never returned or replaced by older data** | If the header can be read, the block is "lost" with its version. If not, we cannot tell what is missing: the whole replica becomes **suspect** and stops voting |
+| **M5. No carrying on after a failed fsync** | Any write error takes the engine out of service. On reopening, whatever follows the last safe point is rewritten and fsynced before use, since it may live only in the cache |
+| **M6. Compaction survives a cut at any step** | Everything live is copied to a new segment, which is sealed; the next active one is created; only then is the old data deleted. If the old data is complete, the compacted copy is discarded; if anything is missing, the copy was already definitive |
+| **M7. No segment disappears silently** | Each segment names the previous one, and opening walks the chain |
+
+An empty disk is not simply put to use: it must be formatted as `new` (votes) or as
+`replacement` (does not vote until rebuilt). Otherwise a swapped disk would say "there is
+nothing here", and its vote could make confirmed writes be forgotten.
+
+## Replication
+
+One writer per volume, with an **epoch** granted by another module and never reused. Each
+replica keeps on disk the highest epoch it *promised* and the last one it *sealed* (one for
+which it received the full state of the volume).
+
+Taking over with epoch E:
+
+1. **Promise.** Replicas store E and reject lower epochs. A majority of voting replicas is
+   needed.
+2. **Decide.** With *all* promises already in, the inventory is requested from those
+   replicas, which must still hold the promise. Let S be the highest epoch sealed among
+   them: replicas that sealed S count and, from the others, only what was written since S.
+   For each block the highest version wins. The decision never changes within the epoch,
+   even across retries.
+3. **Level and seal.** Each replica receives what it is missing. If it holds anything beyond
+   the decision (an unconfirmed write), the decided value is rewritten with a version of E.
+   Only then does it seal E. Serving starts with a sealed majority.
+
+| Invariant | Why it holds |
+|---|---|
+| **R1. An old writer neither confirms nor reads** | Writing needs a majority sealed in its epoch, and any majority intersects the one that promised the new epoch. Each read asks a majority too |
+| **R2. Confirmed data is not lost** | It is on a majority sealed at e, which intersects the next writer's in a replica that voted *after* storing it. If that replica has a later seal, that writer had already collected the data (induction) |
+| **R3. Data that was read neither disappears nor changes by itself** | The decision is on every replica sealed at E before serving; from the rest, anything older than E does not count in the next decision. An unconfirmed write is completed before being read |
+| **R4. A suspect replica breaks neither R1 nor R2** | It does not vote. It may have forgotten a promise, so it is only trusted again after levelling and *then* checking that a majority of other healthy replicas is still at E. Step 2 checks the symmetric case |
+
+Each block is confirmed on its own: there are no atomic multi-block writes.
+
+`Writer::maintain` performs one repair or scrub step, within a bandwidth limit, and returns
+without sleeping, so it does not hold up writes. Call it periodically.
+
+## Transport
+
+The `Transport` trait tolerates loss, repeats and reordering. There are two: the simulated
+network (`sim`) and TCP, which **only accepts loopback** because it neither encrypts nor
+authenticates. Between machines, traffic will use the encrypted channel of `oxhive-cluster`.
+
+## Executable
+
+```sh
+oxhive-store --data DIR --format new   # first time only
+oxhive-store --data DIR [--listen 127.0.0.1:8093] [--replica 127.0.0.1:8094] [--supervised]
+```
+
+`GET /healthz` and `GET /v1/status`. If the engine does not open, it still answers and
+explains why. This interface reports the local replica; only the writer of a volume knows
+whether it is healthy, degraded or without quorum (`Writer::status`). `--replica` opens the
+block port without authentication: any program on the machine could use it.
+
+## Limitations
+
+- **Undetected loss**: if the newest segment file vanishes or gets shorter on its own, the
+  replica may not notice, and votes unaware that it forgot. Damage without truncation is
+  detected, except if a crash right after sealing a segment is followed by damage that
+  destroys its last batch, mark and seal together.
+- Each confirmation costs two fsyncs per replica, the price of telling damage from torn tails.
+- If two of three replicas become suspect, the volume does not open: there is no override.
+- A block whose latest version is damaged on every reachable replica returns an error until
+  a good one comes back or it is overwritten, even if that version was never confirmed.
+- A volume first created while most replicas are suspect cannot be opened.
+- A sector that cannot be read at startup keeps the engine from opening; format a new disk
+  as `replacement`.
+- The index is in memory, each replica serves one request at a time, and compaction stalls
+  it: it copies all live data and needs that much free space. Provide twice `--capacity`.
+- Volumes cannot be resized or deleted; there is no discard and no membership change.
+- If the disk is really full (not just `--capacity`) the engine does not open until space is
+  freed.
+- Tests use a simulated disk and network. They are no substitute for real power cuts.
+
+## Tests
+
+```sh
+cargo test -p oxhive-store
+OXHIVE_SEED=123 cargo test -p oxhive-store --test histories one_seed -- --ignored --nocapture
+OXHIVE_SECONDS=300 cargo test -p oxhive-store --test histories long -- --ignored --nocapture
+```
