@@ -1,0 +1,328 @@
+//! Reads the node and runs the steps with iproute2 and nftables.
+
+use crate::error::{Error, Result};
+use crate::model::{BRIDGE, VLAN, VXLAN};
+use crate::plan::{ALIAS, Filter, Link, LinkKind, NodeState, Step};
+use crate::rules::{MARK, RESET, TABLE};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Iface {
+    pub mtu: u32,
+    pub master: Option<String>,
+    pub up: bool,
+}
+
+/// What is foreign to Oxhive: consulted so as not to step on it, never modified.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Env {
+    pub ifaces: BTreeMap<String, Iface>,
+    /// Interface → why losing it may cut off access to the node.
+    pub protected: BTreeMap<String, String>,
+    pub addresses: BTreeMap<Ipv4Addr, String>,
+    /// Foreign interfaces (mostly VM taps) plugged into each of our switches.
+    pub members: BTreeMap<String, Vec<String>>,
+    /// There is a table with our name that we did not create.
+    pub foreign_table: bool,
+    pub warnings: Vec<String>,
+}
+
+pub trait Host: Send + Sync {
+    /// `mine`: physical interfaces we attached and those we are creating, even if they
+    /// are not marked yet.
+    fn read(&self, mine: &BTreeSet<String>) -> Result<(NodeState, Env)>;
+    /// Runs in order and stops at the first failure.
+    fn run(&self, steps: &[Step]) -> Result<()>;
+}
+
+/// Raw JSON output of the programs.
+#[derive(Default)]
+pub struct Raw {
+    pub links: String,
+    pub addresses: String,
+    pub routes: Vec<String>,
+    pub fdb: String,
+    /// `nft -j list table` and `nft list table` of those of our tables that exist.
+    pub tables: Vec<(String, String)>,
+}
+
+/// `ip -j` may print nothing when there are no results.
+fn array(s: &str) -> Result<Vec<Value>> {
+    if s.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    serde_json::from_str(s).map_err(|e| Error::internal(format!("unexpected iproute2 output: {e}")))
+}
+
+fn text(v: &Value, key: &str) -> Option<String> {
+    v[key].as_str().map(str::to_string)
+}
+
+pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
+    let (mut state, mut env) = (NodeState::default(), Env::default());
+    let links = array(&raw.links)?;
+    for l in &links {
+        let Some(name) = text(l, "ifname") else { continue };
+        let iface = Iface {
+            mtu: l["mtu"].as_u64().unwrap_or(0) as u32,
+            master: text(l, "master"),
+            up: l["flags"].as_array().is_some_and(|f| f.iter().any(|x| x == "UP")),
+        };
+        let prefixed = [BRIDGE, VLAN, VXLAN].iter().any(|p| name.starts_with(p));
+        let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
+        match owned.then(|| link_kind(l)).flatten() {
+            Some(kind) => {
+                let peers = BTreeSet::new();
+                state.links.insert(name, Link { kind, mtu: iface.mtu, master: iface.master, up: iface.up, peers });
+            }
+            None => {
+                env.ifaces.insert(name, iface);
+            }
+        }
+    }
+    for f in array(&raw.fdb)? {
+        if f["mac"] == "00:00:00:00:00:00"
+            && let Some(l) = f["ifname"].as_str().and_then(|n| state.links.get_mut(n))
+            && let Some(dst) = f["dst"].as_str().and_then(|d| d.parse().ok())
+        {
+            l.peers.insert(dst);
+        }
+    }
+    // Anything plugged in by others (VM taps or the like) is never detached.
+    for (name, i) in &env.ifaces {
+        let Some(b) = i.master.as_ref().filter(|m| state.links.contains_key(*m)) else { continue };
+        if mine.contains(name) {
+            state.attached.insert(name.clone(), b.clone());
+        } else {
+            env.members.entry(b.clone()).or_default().push(name.clone());
+        }
+    }
+    protect(raw, &links, &mut env)?;
+    state.filter = parse_filter(raw, &mut env)?;
+    Ok((state, env))
+}
+
+fn link_kind(l: &Value) -> Option<LinkKind> {
+    let info = &l["linkinfo"];
+    let data = &info["info_data"];
+    match info["info_kind"].as_str()? {
+        "bridge" => Some(LinkKind::Bridge),
+        "vlan" => Some(LinkKind::Vlan {
+            parent: text(l, "link").unwrap_or_default(),
+            id: data["id"].as_u64()?.try_into().ok()?,
+        }),
+        "vxlan" => Some(LinkKind::Vxlan {
+            vni: data["id"].as_u64()?.try_into().ok()?,
+            local: data["local"].as_str().and_then(|s| s.parse().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED),
+            port: data["port"].as_u64()?.try_into().ok()?,
+        }),
+        _ => None,
+    }
+}
+
+fn protect(raw: &Raw, links: &[Value], env: &mut Env) -> Result<()> {
+    for a in array(&raw.addresses)? {
+        let Some(name) = text(&a, "ifname").filter(|n| n != "lo") else { continue };
+        for i in a["addr_info"].as_array().into_iter().flatten().filter(|i| i["scope"] == "global") {
+            let Some(ip) = i["local"].as_str() else { continue };
+            if let Ok(v4) = ip.parse() {
+                env.addresses.insert(v4, name.clone());
+            }
+            env.protected.entry(name.clone()).or_insert_with(|| format!("has IP {ip}"));
+        }
+    }
+    for r in &raw.routes {
+        for r in array(r)?.iter().filter(|r| r["dst"] == "default") {
+            let hops = r["nexthops"].as_array().into_iter().flatten();
+            for dev in hops.chain([r]).filter_map(|h| text(h, "dev")).filter(|d| d != "lo") {
+                env.protected.insert(dev, "carries the default route".into());
+            }
+        }
+    }
+    // Whatever supports a protected interface (the parent of a VLAN, the ports of a
+    // bond) is protected too.
+    loop {
+        let mut more = BTreeMap::new();
+        for l in links {
+            let (Some(name), lower, master) = (text(l, "ifname"), text(l, "link"), text(l, "master")) else { continue };
+            if let Some(lower) = lower.filter(|x| env.protected.contains_key(&name) && !env.protected.contains_key(x)) {
+                more.insert(lower, format!("supports {name}"));
+            }
+            if let Some(m) = master.filter(|m| env.protected.contains_key(m) && !env.protected.contains_key(&name)) {
+                more.insert(name, format!("supports {m}"));
+            }
+        }
+        if more.is_empty() {
+            return Ok(());
+        }
+        env.protected.extend(more);
+    }
+}
+
+fn parse_filter(raw: &Raw, env: &mut Env) -> Result<Option<Filter>> {
+    if raw.tables.is_empty() {
+        return Ok(None);
+    }
+    let mut f = Filter { fingerprint: String::new(), counts: BTreeMap::new(), text: RESET.into() };
+    for (json, dump) in &raw.tables {
+        let v: Value = serde_json::from_str(json).map_err(|e| Error::internal(format!("unexpected nft output: {e}")))?;
+        for o in v["nftables"].as_array().into_iter().flatten() {
+            if let Some(name) = o["chain"]["name"].as_str() {
+                match name.strip_prefix(MARK) {
+                    Some(m) => f.fingerprint = m.into(),
+                    None => {
+                        let family = o["chain"]["family"].as_str().unwrap_or_default();
+                        f.counts.entry(format!("{family}/{name}")).or_default();
+                    }
+                }
+            }
+            if let (Some(family), Some(chain)) = (o["rule"]["family"].as_str(), o["rule"]["chain"].as_str()) {
+                *f.counts.entry(format!("{family}/{chain}")).or_default() += 1;
+            }
+        }
+        f.text.push_str(dump);
+        f.text.push('\n');
+    }
+    if f.fingerprint.is_empty() {
+        env.foreign_table = true;
+        env.warnings.push(format!("There is an nftables table {TABLE} that Oxhive did not create"));
+        return Ok(None);
+    }
+    Ok(Some(f))
+}
+
+impl Host for Box<dyn Host> {
+    fn read(&self, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
+        (**self).read(mine)
+    }
+    fn run(&self, steps: &[Step]) -> Result<()> {
+        (**self).run(steps)
+    }
+}
+
+/// The real node.
+pub struct SystemHost;
+
+#[cfg(not(target_os = "linux"))]
+impl Host for SystemHost {
+    fn read(&self, _: &BTreeSet<String>) -> Result<(NodeState, Env)> {
+        Err(unsupported())
+    }
+    fn run(&self, _: &[Step]) -> Result<()> {
+        Err(unsupported())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported() -> Error {
+    Error::Unsupported(
+        "Reading or changing the node's network only works on Linux. On this system you can use validate, explain and simulate."
+            .into(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use crate::plan::Tool;
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// No shell, fixed environment and a time limit.
+    fn exec(program: &str, args: &[&str], input: &str) -> Result<String> {
+        let fail = |m: String| Error::internal(format!("{program}: {m}"));
+        let mut child = Command::new(program)
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| fail(format!("could not run ({e}). Are iproute2 and nftables installed?")))?;
+        let reader = |r: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut s = Vec::new();
+                r.map(|mut r| r.read_to_end(&mut s));
+                String::from_utf8_lossy(&s).into_owned()
+            })
+        };
+        let out = reader(child.stdout.take().map(|r| Box::new(r) as _));
+        let err = reader(child.stderr.take().map(|r| Box::new(r) as _));
+        let (stdin, input) = (child.stdin.take(), input.to_string());
+        std::thread::spawn(move || stdin.map(|mut s| s.write_all(input.as_bytes())));
+        let start = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait()? {
+                break s;
+            }
+            if start.elapsed() > TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(fail("did not finish in time".into()));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+        if status.success() { Ok(out) } else { Err(fail(err.trim().to_string())) }
+    }
+
+    impl Host for SystemHost {
+        fn read(&self, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
+            let mut raw = Raw {
+                links: exec("ip", &["-j", "-d", "link", "show"], "")?,
+                addresses: exec("ip", &["-j", "addr", "show"], "")?,
+                fdb: exec("bridge", &["-j", "fdb", "show"], "")?,
+                ..Raw::default()
+            };
+            for family in ["-4", "-6"] {
+                // Without IPv6 in the kernel the second query fails and there is nothing to protect.
+                match exec("ip", &["-j", family, "route", "show", "table", "all"], "") {
+                    Ok(r) => raw.routes.push(r),
+                    Err(e) if family == "-4" => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            let all: Value = serde_json::from_str(&exec("nft", &["-j", "list", "tables"], "")?)?;
+            for t in all["nftables"].as_array().into_iter().flatten().map(|o| &o["table"]) {
+                if let (Some(family @ ("bridge" | "inet")), Some(TABLE)) = (t["family"].as_str(), t["name"].as_str()) {
+                    let args = ["-j", "list", "table", family, TABLE];
+                    raw.tables.push((exec("nft", &args, "")?, exec("nft", &args[1..], "")?));
+                }
+            }
+            let (state, mut env) = parse(&raw, mine)?;
+            if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables").is_ok_and(|s| s.trim() == "1") {
+                env.warnings.push(
+                    "br_netfilter is active (Docker usually enables it): the host's IP firewall also filters traffic between VMs and may block it."
+                        .into(),
+                );
+            }
+            Ok((state, env))
+        }
+
+        fn run(&self, steps: &[Step]) -> Result<()> {
+            let mut batches: Vec<(Tool, String)> = Vec::new();
+            for (tool, input) in steps.iter().map(Step::command) {
+                match batches.last_mut() {
+                    // Each nft load is its own transaction.
+                    Some((t, text)) if *t == tool && tool != Tool::Nft => text.push_str(&input),
+                    _ => batches.push((tool, input)),
+                }
+            }
+            for (tool, input) in batches {
+                match tool {
+                    Tool::Ip => exec("ip", &["-batch", "-"], &input)?,
+                    Tool::Bridge => exec("bridge", &["-batch", "-"], &input)?,
+                    Tool::Nft => exec("nft", &["-f", "-"], &input)?,
+                };
+            }
+            Ok(())
+        }
+    }
+}

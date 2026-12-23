@@ -1,0 +1,373 @@
+//! Apply, confirm and revert. Every change first leaves a journal on disk: if something
+//! fails or the process dies halfway, the previous state can be restored.
+
+use crate::compile::{NodeConfig, Tap, compile};
+use crate::error::{Error, Result};
+use crate::host::{Env, Host};
+use crate::model::{Desired, VXLAN_OVERHEAD};
+use crate::plan::{LinkKind, NodeState, Step, plan};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const MIN_CONFIRM: u64 = 2;
+pub const MAX_CONFIRM: u64 = 3600;
+
+/// Last declaration applied (and confirmed, if that was needed).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Saved {
+    pub desired: Desired,
+    pub accept_risk: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Journal {
+    id: String,
+    previous: NodeState,
+    /// Interfaces this change creates.
+    creating: BTreeSet<String>,
+    /// Physical interfaces attached before or after the change.
+    physical: BTreeSet<String>,
+    next: Saved,
+    /// Seconds since 1970. `None`: the change is still being applied.
+    deadline: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Preview {
+    pub steps: Vec<Step>,
+    pub warnings: Vec<String>,
+    /// Reasons why the risk has to be accepted.
+    pub risks: Vec<String>,
+    pub taps: Vec<Tap>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Pending {
+    pub id: String,
+    pub seconds: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Applied {
+    pub changed: bool,
+    pub warnings: Vec<String>,
+    /// If present, the change will undo itself unless confirmed in time.
+    pub pending: Option<Pending>,
+    pub taps: Vec<Tap>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub accept_risk: bool,
+    pub confirm_secs: u64,
+}
+
+/// Starts an independent watcher that reverts the change if nobody confirms it.
+pub type Guard<'a> = &'a dyn Fn(&str) -> Result<()>;
+
+pub struct Engine<H> {
+    pub host: H,
+    pub dir: PathBuf,
+    pub node: String,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Atomic replacement: after a power cut there is the old file or the new one, never half.
+fn write_atomic(path: &Path, v: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = File::create(&tmp)?;
+    std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(v)?)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|e| Error::internal(format!("{} is damaged: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Checks the plan against what is foreign. Returns the risks that need consent.
+pub fn check(cfg: &NodeConfig, steps: &[Step], env: &Env) -> Result<Vec<String>> {
+    let mut errors = Vec::new();
+    let mut risks = Vec::new();
+    if env.foreign_table {
+        errors.push(format!("There is already an nftables table {} that is not Oxhive's; leaving it alone", crate::rules::TABLE));
+    }
+    let mut parent = |name: &str, need: u32| match env.ifaces.get(name) {
+        None => errors.push(format!("There is no interface {name} on this node")),
+        Some(i) if i.mtu < need => errors.push(format!("{name} has MTU {} and {need} is needed", i.mtu)),
+        Some(_) => {}
+    };
+    let mut missing_ip = Vec::new();
+    for l in cfg.state.links.values() {
+        match &l.kind {
+            LinkKind::Bridge => {}
+            LinkKind::Vlan { parent: p, .. } => parent(p, l.mtu),
+            LinkKind::Vxlan { local, .. } => match env.addresses.get(local) {
+                Some(i) => parent(i, l.mtu + VXLAN_OVERHEAD),
+                None => missing_ip.push(format!("This node does not have the declared IP {local}")),
+            },
+        }
+    }
+    for (i, b) in &cfg.state.attached {
+        parent(i, cfg.state.links[b].mtu);
+    }
+    errors.extend(missing_ip);
+    for s in steps {
+        match s {
+            Step::Create { name, .. } if env.ifaces.contains_key(name) => {
+                errors.push(format!("There is already an interface {name} that Oxhive did not create; leaving it alone"));
+            }
+            Step::Delete { name } if env.members.contains_key(name) => {
+                errors.push(format!("{name} has VMs connected ({}); disconnect them first", env.members[name].join(", ")));
+            }
+            Step::Attach { iface, .. } => {
+                // If it already hangs from one of our switches, the plan detaches it first.
+                let moved = steps.iter().any(|s| matches!(s, Step::Detach { iface: d } if d == iface));
+                if let Some(m) = env.ifaces.get(iface).and_then(|i| i.master.as_ref()).filter(|_| !moved) {
+                    errors.push(format!("{iface} already belongs to {m}; leaving it alone"));
+                }
+                if let Some(why) = env.protected.get(iface) {
+                    risks.push(format!("{iface} {why}: attaching it to a switch may cut off your access to the node"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if errors.is_empty() { Ok(risks) } else { Err(Error::Conflict(errors.join("\n"))) }
+}
+
+impl<H: Host> Engine<H> {
+    fn journal(&self) -> PathBuf {
+        self.dir.join("change.json")
+    }
+    fn saved(&self) -> PathBuf {
+        self.dir.join("applied.json")
+    }
+
+    /// One change at a time, across processes too.
+    fn lock(&self) -> Result<File> {
+        let f = File::create(self.dir.join("lock"))?;
+        f.lock()?;
+        Ok(f)
+    }
+
+    pub fn current(&self) -> Result<Option<Saved>> {
+        read_json(&self.saved())
+    }
+
+    /// Physical interfaces that the last applied declaration attached to a switch.
+    fn attached_before(&self) -> Result<(BTreeSet<String>, bool)> {
+        let Some(s) = self.current()? else { return Ok(Default::default()) };
+        let cfg = compile(&s.desired, &self.node)?;
+        Ok((cfg.state.attached.into_keys().collect(), s.accept_risk))
+    }
+
+    fn prepare(&self, desired: &Desired) -> Result<(NodeConfig, NodeState, Preview)> {
+        let cfg = compile(desired, &self.node)?;
+        let mut known = self.attached_before()?.0;
+        known.extend(cfg.state.attached.keys().cloned());
+        let (actual, env) = self.host.read(&known)?;
+        let p = plan(&actual, &cfg.state);
+        let risks = check(&cfg, &p.steps, &env)?;
+        let mut warnings = p.warnings;
+        warnings.extend(desired.warnings());
+        warnings.extend(env.warnings);
+        for l in cfg.state.links.values() {
+            if let LinkKind::Vlan { parent, .. } = &l.kind
+                && env.ifaces.get(parent).is_some_and(|i| !i.up)
+            {
+                warnings.push(format!("{parent} is down; Oxhive does not bring it up"));
+            }
+        }
+        for i in cfg.state.attached.keys().filter(|i| env.ifaces.get(*i).is_some_and(|i| !i.up)) {
+            warnings.push(format!("{i} is down; Oxhive does not bring it up"));
+        }
+        let preview = Preview { steps: p.steps, warnings, risks, taps: cfg.taps.clone() };
+        Ok((cfg, actual, preview))
+    }
+
+    pub fn preview(&self, desired: &Desired) -> Result<Preview> {
+        Ok(self.prepare(desired)?.2)
+    }
+
+    pub fn apply(&self, desired: &Desired, opts: &Options, guard: Guard) -> Result<Applied> {
+        if opts.accept_risk && !(MIN_CONFIRM..=MAX_CONFIRM).contains(&opts.confirm_secs) {
+            return Err(Error::invalid(format!("The time to confirm must be between {MIN_CONFIRM} and {MAX_CONFIRM} seconds")));
+        }
+        self.apply_inner(desired, opts.accept_risk, Some((opts.confirm_secs, guard)))
+    }
+
+    /// After a reboot: puts back what was last applied. If it involved a risk, it was
+    /// confirmed at the time.
+    pub fn restore(&self) -> Result<Option<Applied>> {
+        self.recover()?;
+        let Some(s) = self.current()? else { return Ok(None) };
+        self.apply_inner(&s.desired, s.accept_risk, None).map(Some)
+    }
+
+    fn apply_inner(&self, desired: &Desired, accept_risk: bool, timer: Option<(u64, Guard)>) -> Result<Applied> {
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        let (cfg, previous, p) = self.prepare(desired)?;
+        if !p.risks.is_empty() && !accept_risk {
+            return Err(Error::Conflict(format!(
+                "{}\nIf this is what you want, accept the risk explicitly; the change will undo itself unless you confirm it.",
+                p.risks.join("\n")
+            )));
+        }
+        // An accepted risk stands as long as no further interface is attached.
+        let (before, accepted) = self.attached_before()?;
+        let now_attached: BTreeSet<_> = cfg.state.attached.keys().cloned().collect();
+        let kept_risk = accepted && !now_attached.is_empty() && now_attached.is_subset(&before);
+        let physical = &before | &now_attached;
+        let next = Saved { desired: desired.clone(), accept_risk: !p.risks.is_empty() || kept_risk };
+        if p.steps.is_empty() {
+            write_atomic(&self.saved(), &next)?;
+            return Ok(Applied { changed: false, warnings: p.warnings, pending: None, taps: p.taps });
+        }
+        let creating = p.steps.iter().filter_map(|s| if let Step::Create { name, .. } = s { Some(name.clone()) } else { None });
+        let mut j = Journal { id: crate::api::random_hex(8)?, previous, creating: creating.collect(), physical, next, deadline: None };
+        write_atomic(&self.journal(), &j)?;
+        let timer = timer.filter(|_| !p.risks.is_empty());
+        if let Some((_, guard)) = &timer
+            && let Err(e) = guard(&j.id)
+        {
+            std::fs::remove_file(self.journal())?;
+            return Err(Error::internal(format!("Not applying the change without a watcher to undo it: {e}")));
+        }
+        if let Err(e) = self.host.run(&p.steps).and_then(|()| self.verify(&cfg.state, &j.physical)) {
+            return Err(match self.undo(&j) {
+                Ok(()) => Error::internal(format!("Could not apply; the previous state has been restored: {e}")),
+                Err(u) => Error::internal(format!("Could not apply ({e}) nor fully go back ({u}). Try again with 'revert'.")),
+            });
+        }
+        let pending = match timer {
+            Some((seconds, _)) => {
+                j.deadline = Some(now() + seconds);
+                write_atomic(&self.journal(), &j)?;
+                Some(Pending { id: j.id, seconds })
+            }
+            None => {
+                self.commit(&j)?;
+                None
+            }
+        };
+        Ok(Applied { changed: true, warnings: p.warnings, pending, taps: p.taps })
+    }
+
+    fn commit(&self, j: &Journal) -> Result<()> {
+        write_atomic(&self.saved(), &j.next)?;
+        std::fs::remove_file(self.journal())?;
+        Ok(())
+    }
+
+    /// What counts is what the kernel says, not that the commands succeeded.
+    fn verify(&self, want: &NodeState, physical: &BTreeSet<String>) -> Result<()> {
+        let (state, _) = self.host.read(physical)?;
+        let left = plan(&state, want).steps;
+        if left.is_empty() {
+            return Ok(());
+        }
+        let left: Vec<_> = left.iter().map(|s| s.command().1.lines().next().unwrap_or_default().to_string()).collect();
+        Err(Error::internal(format!("the node is not in the expected state; still missing: {}", left.join("; "))))
+    }
+
+    fn undo(&self, j: &Journal) -> Result<()> {
+        let (mut state, _) = self.host.read(&(&j.creating | &j.physical))?;
+        // Half-created things are always deleted, even if the previous state had an equal one.
+        // Uplinks first, then switches.
+        let mut names: Vec<_> = j.creating.iter().filter(|n| state.links.contains_key(*n)).cloned().collect();
+        names.sort_by_key(|n| state.links[n].kind == LinkKind::Bridge);
+        let mut steps: Vec<_> = state
+            .attached
+            .iter()
+            .filter(|(_, b)| names.contains(b))
+            .map(|(i, _)| Step::Detach { iface: i.clone() })
+            .collect();
+        steps.extend(names.into_iter().map(|name| Step::Delete { name }));
+        steps.iter().for_each(|s| s.apply_to(&mut state));
+        steps.extend(plan(&state, &j.previous).steps);
+        self.host.run(&steps)?;
+        self.verify(&j.previous, &j.physical)?;
+        std::fs::remove_file(self.journal())?;
+        Ok(())
+    }
+
+    /// Undoes a change left halfway or whose time ran out. If it can still be confirmed,
+    /// returns its identifier.
+    pub fn recover(&self) -> Result<Option<String>> {
+        let _lock = self.lock()?;
+        match read_json::<Journal>(&self.journal())? {
+            Some(j) if j.deadline.is_some_and(|d| now() < d) => Ok(Some(j.id)),
+            _ => self.recover_locked().map(|()| None),
+        }
+    }
+
+    fn recover_locked(&self) -> Result<()> {
+        match read_json::<Journal>(&self.journal())? {
+            None => Ok(()),
+            Some(j) if j.deadline.is_some_and(|d| now() < d) => {
+                Err(Error::conflict(format!("There is an unconfirmed change ({}). Confirm or revert it before applying another.", j.id)))
+            }
+            Some(j) => self.undo(&j),
+        }
+    }
+
+    pub fn confirm(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        match read_json::<Journal>(&self.journal())? {
+            Some(j) if j.id == id && j.deadline.is_some_and(|d| now() < d) => self.commit(&j),
+            _ => Err(Error::conflict("That change is no longer pending: it was confirmed or undone")),
+        }
+    }
+
+    /// Returns whether there was anything to undo.
+    pub fn revert(&self) -> Result<bool> {
+        let _lock = self.lock()?;
+        let j = read_json::<Journal>(&self.journal())?;
+        j.map(|j| self.undo(&j)).transpose().map(|r| r.is_some())
+    }
+
+    /// Watcher body: waits for the deadline and undoes the change if still unconfirmed.
+    pub fn watch(&self, id: &str) -> Result<()> {
+        let mut attempts = 0;
+        loop {
+            let wait = {
+                let _lock = self.lock()?;
+                match read_json::<Journal>(&self.journal())? {
+                    Some(j) if j.id == id => match j.deadline {
+                        Some(d) if now() < d => d - now(),
+                        _ => match self.undo(&j) {
+                            Err(_) if attempts < 10 => {
+                                attempts += 1;
+                                1
+                            }
+                            r => return r,
+                        },
+                    },
+                    _ => return Ok(()),
+                }
+            };
+            // In short naps, so it also ends soon after a confirmation.
+            std::thread::sleep(Duration::from_secs(wait.min(1)));
+        }
+    }
+}

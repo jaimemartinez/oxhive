@@ -1,0 +1,191 @@
+//! Local API. Everything but `/healthz` needs the token.
+
+use crate::compile::compile;
+use crate::engine::{Applied, Engine, Guard, Options, Preview};
+use crate::error::{Error, Result};
+use crate::explain::{Explanation, Query, explain};
+use crate::host::Host;
+use crate::model::{Desired, Service};
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use std::path::Path;
+use std::sync::Arc;
+
+pub type DynHost = Box<dyn Host>;
+type SpawnGuard = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct App {
+    pub engine: Arc<Engine<DynHost>>,
+    pub token: Arc<str>,
+    pub guard: SpawnGuard,
+}
+
+pub fn random_hex(bytes: usize) -> Result<String> {
+    let mut b = vec![0; bytes];
+    getrandom::fill(&mut b).map_err(|e| Error::internal(e.to_string()))?;
+    Ok(b.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Reads the token, or creates it if missing. On Unix, rejects a file others can read.
+pub fn load_token(path: &Path) -> Result<String> {
+    let mut create = std::fs::OpenOptions::new();
+    create.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut create, 0o600);
+    match create.open(path) {
+        Ok(mut f) => std::io::Write::write_all(&mut f, random_hex(32)?.as_bytes())?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path)?.permissions()) & 0o077 != 0 {
+        return Err(Error::conflict(format!("Other users can read {}; protect it with chmod 600", path.display())));
+    }
+    let t = std::fs::read_to_string(path)?.trim().to_string();
+    if t.len() < 32 || !t.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::conflict(format!("The token in {} must be at least 32 characters long", path.display())));
+    }
+    Ok(t)
+}
+
+/// No shortcuts: timing does not reveal how many characters match.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
+    let given = req.headers().get(header::AUTHORIZATION).and_then(|h| h.as_bytes().strip_prefix(b"Bearer "));
+    if given.is_some_and(|t| same(t, app.token.as_bytes())) {
+        return next.run(req).await;
+    }
+    (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "Missing or invalid token" }))).into_response()
+}
+
+pub fn router(app: App) -> Router {
+    Router::new()
+        .route("/v1/plan", post(plan))
+        .route("/v1/simulate", post(simulate))
+        .route("/v1/explain", post(explain_route))
+        .route("/v1/apply", post(apply))
+        .route("/v1/confirm", post(confirm))
+        .route("/v1/revert", post(revert))
+        .fallback(|| async { (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Not found" }))) })
+        .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(app)
+}
+
+/// Parses the body here so that errors look like all the others.
+fn body<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
+    Ok(serde_json::from_str(s)?)
+}
+
+/// System commands block: keep them off the network thread, and do not cancel them
+/// halfway if the client disconnects.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<Json<T>> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| Error::internal(e.to_string()))?.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanBody {
+    desired: Desired,
+}
+
+async fn plan(State(app): State<App>, s: String) -> Result<Json<Preview>> {
+    let b: PlanBody = body(&s)?;
+    blocking(move || app.engine.preview(&b.desired)).await
+}
+
+/// What it would do on an empty node, without querying the system.
+pub fn simulated(desired: &Desired, node: &str) -> Result<Preview> {
+    let cfg = compile(desired, node)?;
+    let p = crate::plan::plan(&Default::default(), &cfg.state);
+    let mut warnings = p.warnings;
+    warnings.extend(desired.warnings());
+    Ok(Preview { steps: p.steps, warnings, risks: vec![], taps: cfg.taps })
+}
+
+async fn simulate(State(app): State<App>, s: String) -> Result<Json<Preview>> {
+    let b: PlanBody = body(&s)?;
+    simulated(&b.desired, &app.engine.node).map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExplainBody {
+    /// Without a declaration, the last applied one is used.
+    desired: Option<Desired>,
+    from: String,
+    to: String,
+    service: Service,
+}
+
+async fn explain_route(State(app): State<App>, s: String) -> Result<Json<Explanation>> {
+    let b: ExplainBody = body(&s)?;
+    blocking(move || {
+        let desired = match b.desired {
+            Some(d) => d,
+            None => app.engine.current()?.ok_or_else(|| Error::conflict("No network has been applied yet"))?.desired,
+        };
+        explain(&desired, &Query { from: b.from, to: b.to, service: b.service })
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyBody {
+    desired: Desired,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    accept_risk: bool,
+    #[serde(default = "default_secs")]
+    confirm_secs: u64,
+}
+
+fn default_secs() -> u64 {
+    60
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ApplyReply {
+    Preview(Preview),
+    Applied(Applied),
+}
+
+async fn apply(State(app): State<App>, s: String) -> Result<Json<ApplyReply>> {
+    let b: ApplyBody = body(&s)?;
+    blocking(move || {
+        if b.dry_run {
+            return app.engine.preview(&b.desired).map(ApplyReply::Preview);
+        }
+        let opts = Options { accept_risk: b.accept_risk, confirm_secs: b.confirm_secs };
+        let guard: Guard = &*app.guard;
+        app.engine.apply(&b.desired, &opts, guard).map(ApplyReply::Applied)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmBody {
+    id: String,
+}
+
+async fn confirm(State(app): State<App>, s: String) -> Result<Json<serde_json::Value>> {
+    let b: ConfirmBody = body(&s)?;
+    blocking(move || app.engine.confirm(&b.id).map(|()| serde_json::json!({ "confirmed": true }))).await
+}
+
+async fn revert(State(app): State<App>) -> Result<Json<serde_json::Value>> {
+    blocking(move || app.engine.revert().map(|r| serde_json::json!({ "reverted": r }))).await
+}
