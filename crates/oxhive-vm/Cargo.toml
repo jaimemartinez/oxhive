@@ -3,7 +3,7 @@ name = "oxhive-vm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Gestor de máquinas virtuales QEMU con API REST e interfaz web"
+description = "QEMU virtual machine manager with a REST API and a web interface"
 publish.workspace = true
 
 [dependencies]

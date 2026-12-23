@@ -1,18 +1,18 @@
-# Todo es opcional salvo name y command. Los valores son los de por defecto.
+# Everything is optional except name and command. The values shown are the defaults.
 listen = "127.0.0.1:8090"
 
 [policy]
-restart_base_secs = 1.0      # primera espera; se duplica en cada fallo
+restart_base_secs = 1.0      # first wait; doubles after each failure
 restart_max_secs = 30.0
-max_failures = 5             # fallos en la ventana para pasar a «failed»
+max_failures = 5             # failures within the window to become "failed"
 failure_window_secs = 600.0
-failed_retry_secs = 300.0    # reintento en «failed»
-reset_after_secs = 120.0     # rato sano tras el que se olvidan los fallos
+failed_retry_secs = 300.0    # retry interval while "failed"
+reset_after_secs = 120.0     # healthy time after which failures are forgotten
 health_interval_secs = 5.0
 health_timeout_secs = 3.0
-health_failures = 3          # fallos seguidos para darlo por colgado
-start_grace_secs = 30.0      # margen para la primera respuesta
-stop_grace_secs = 15.0       # plazo de cierre ordenado antes de matar
+health_failures = 3          # consecutive failures to consider it hung
+start_grace_secs = 30.0      # time allowed for the first answer
+stop_grace_secs = 15.0       # time for a clean shutdown before killing
 
 [log]
 max_bytes = 10485760

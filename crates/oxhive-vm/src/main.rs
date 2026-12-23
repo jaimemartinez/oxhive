@@ -5,11 +5,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Oxhive: gestor de máquinas virtuales QEMU.
+/// Oxhive: QEMU virtual machine manager.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Carpeta de datos (por defecto, .oxhive en tu carpeta personal)
+    /// Data folder (default: .oxhive in your home folder)
     #[arg(long, global = true, env = "OXHIVE_DATA")]
     data: Option<PathBuf>,
     #[command(subcommand)]
@@ -18,25 +18,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Inicia el servidor web y la API
+    /// Start the web server and the API
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
-        /// Carpeta con qemu-system-x86_64 y qemu-img
+        /// Folder containing qemu-system-x86_64 and qemu-img
         #[arg(long, env = "OXHIVE_QEMU_DIR")]
         qemu_dir: Option<PathBuf>,
-        /// Aceleradores por orden de preferencia
+        /// Accelerators in order of preference
         #[arg(long, value_delimiter = ',', default_value = if cfg!(target_os = "linux") { "kvm,tcg" } else if cfg!(windows) { "whpx,tcg" } else { "tcg" })]
         accel: Vec<String>,
-        /// Cerrar ordenadamente cuando se cierre la entrada estándar
+        /// Shut down cleanly when standard input closes
         #[arg(long)]
         supervised: bool,
     },
-    /// Cambia la contraseña de admin (la lee de la entrada estándar)
+    /// Change the admin password (read from standard input)
     Passwd,
 }
 
-/// En un hilo propio: una lectura pendiente de stdin no debe retener el cierre del runtime.
+/// In its own thread: a pending stdin read must not hold up the runtime shutdown.
 async fn stdin_closed() {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     std::thread::spawn(move || {
@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let data = match cli.data {
         Some(d) => d,
-        None => std::env::home_dir().context("no encuentro tu carpeta personal; usa --data")?.join(".oxhive"),
+        None => std::env::home_dir().context("cannot find your home folder; use --data")?.join(".oxhive"),
     };
     let data = std::path::absolute(data)?;
     std::fs::create_dir_all(&data)?;
@@ -63,17 +63,17 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Cmd::Passwd => {
-            eprintln!("Nueva contraseña (se verá al escribirla):");
+            eprintln!("New password (it will be visible as you type):");
             let mut p = String::new();
             std::io::stdin().read_line(&mut p)?;
             auth::set_password(&data, p.trim_end_matches(['\r', '\n']))?;
-            eprintln!("Contraseña cambiada. Reinicia el servidor si está en marcha.");
+            eprintln!("Password changed. Restart the server if it is running.");
         }
         Cmd::Serve { listen, qemu_dir, accel, supervised } => {
             qemu::keep_stdio_private();
-            // Dos servidores sobre los mismos discos los corromperían.
+            // Two servers on the same disks would corrupt them.
             let lock = std::fs::File::create(data.join("lock"))?;
-            lock.try_lock().context("ya hay otro Oxhive usando esta carpeta de datos")?;
+            lock.try_lock().context("another Oxhive is already using this data folder")?;
 
             let tools = Tools::find(qemu_dir.as_deref())?;
             let (auth, generated) = auth::Auth::load(&data)?;
@@ -82,13 +82,13 @@ async fn main() -> Result<()> {
             let monitor = tokio::spawn(manager.clone().monitor());
 
             let listener = tokio::net::TcpListener::bind(listen).await?;
-            println!("Oxhive en http://{}  (datos: {})", listener.local_addr()?, data.display());
+            println!("Oxhive at http://{}  (data: {})", listener.local_addr()?, data.display());
             if let Some(p) = generated {
-                println!("Primer arranque. Usuario: admin  Contraseña: {p}");
-                println!("Apúntala: no se volverá a mostrar. Cámbiala con «oxhive-vm passwd».");
+                println!("First start. User: admin  Password: {p}");
+                println!("Write it down: it will not be shown again. Change it with `oxhive-vm passwd`.");
             }
             if !listen.ip().is_loopback() {
-                eprintln!("AVISO: escuchas fuera de este equipo sin cifrar. Pon delante un proxy con HTTPS.");
+                eprintln!("WARNING: listening beyond this machine without encryption. Put an HTTPS proxy in front.");
             }
             let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth) });
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
@@ -97,7 +97,7 @@ async fn main() -> Result<()> {
                         _ = tokio::signal::ctrl_c() => {}
                         _ = stdin_closed(), if supervised => {}
                     }
-                    println!("Cerrando; las máquinas en marcha siguen funcionando.");
+                    println!("Closing; running machines keep running.");
                 })
                 .await?;
             monitor.abort();

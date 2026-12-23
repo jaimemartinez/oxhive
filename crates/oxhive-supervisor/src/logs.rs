@@ -1,8 +1,8 @@
-//! Registro de cada módulo en un fichero con rotación por tamaño.
+//! Log of each module in a file rotated by size.
 //!
-//! El módulo escribe directamente en el fichero, sin tuberías: si un nieto (QEMU) hereda la
-//! salida no retiene a nadie, y si el supervisor muere el módulo puede seguir escribiendo.
-//! Como el proceso conserva el fichero abierto, se rota copiando y vaciando.
+//! The module writes straight to the file, without pipes: a grandchild (QEMU) that inherits the
+//! output holds nobody up, and if the supervisor dies the module can keep writing.
+//! Since the process keeps the file open, rotation copies and truncates.
 
 use crate::config::Log;
 use std::fs::{File, OpenOptions};
@@ -21,14 +21,14 @@ impl ModuleLog {
         Self { path: dir.join(format!("{name}.log")), cfg, turn: Mutex::new(()) }
     }
 
-    /// Abre el fichero para añadir: así el módulo sigue escribiendo bien tras vaciarlo.
+    /// Opens the file in append mode, so the module keeps writing correctly after truncation.
     pub fn open(&self) -> io::Result<File> {
         let mut o = OpenOptions::new();
         o.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600); // puede contener contraseñas iniciales
+            o.mode(0o600); // may contain initial passwords
         }
         o.open(&self.path)
     }
@@ -37,7 +37,7 @@ impl ModuleLog {
         self.path.with_extension(format!("log.{n}"))
     }
 
-    /// Rota si supera el límite. Lo escrito justo entre la copia y el vaciado se pierde.
+    /// Rotates if over the limit. Anything written between the copy and the truncation is lost.
     pub fn rotate_if_needed(&self) -> io::Result<()> {
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         let len = match std::fs::metadata(&self.path) {
@@ -49,7 +49,7 @@ impl ModuleLog {
             return Ok(());
         }
         let copied = self.copy_old();
-        // Mejor perder registro que llenar el disco del que dependen las VMs.
+        // Better to lose logs than to fill the disk the VMs depend on.
         if copied.is_ok() || len > self.cfg.max_bytes.saturating_mul(4) {
             OpenOptions::new().write(true).open(&self.path)?.set_len(0)?;
         }
@@ -67,7 +67,7 @@ impl ModuleLog {
             }
         }
         let mut src = File::open(&self.path)?;
-        // Solo el final: acota también las copias si el módulo escribe sin parar.
+        // Only the tail: also bounds the copies if the module writes non-stop.
         let len = src.metadata()?.len();
         src.seek(SeekFrom::Start(len.saturating_sub(self.cfg.max_bytes)))?;
         let mut o = OpenOptions::new();
@@ -78,7 +78,7 @@ impl ModuleLog {
             o.mode(0o600);
         }
         let mut dst = o.open(self.old(1))?;
-        // Límite por si crece durante la copia.
+        // Limit in case it grows during the copy.
         io::copy(&mut io::Read::take(src, self.cfg.max_bytes.saturating_mul(2)), &mut dst)?;
         Ok(())
     }

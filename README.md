@@ -1,49 +1,49 @@
 # Oxhive
 
-Gestor de máquinas virtuales QEMU escrito en Rust, modular y con interfaz web.
-Proyecto independiente y en fase temprana: **no lo uses todavía en producción**.
+A modular QEMU virtual machine manager written in Rust, with a web interface.
+Independent project at an early stage: **do not use it in production yet**.
 
-## Qué funciona hoy
+## What works today
 
-Un nodo: crear, arrancar, pausar, apagar y borrar VMs; ampliar y añadir discos;
-instantáneas con la VM parada; consola en el navegador; subida de ISOs; red NAT con
-puertos publicados (o bridge en Linux) y registro de actividad.
+A single node: create, start, pause, shut down and delete VMs; add and grow disks;
+snapshots while the VM is stopped; a console in the browser; ISO uploads; NAT networking
+with published ports (or a bridge on Linux); and an activity log.
 
-## Uso
+## Usage
 
-Necesitas [Rust](https://rustup.rs) y [QEMU](https://www.qemu.org/download/).
+You need [Rust](https://rustup.rs) and [QEMU](https://www.qemu.org/download/).
 
 ```sh
 cargo build --release
 cargo run --release -p oxhive-supervisor -- run
 ```
 
-`oxhive run` lanza los módulos y reinicia el que falle sin afectar a los demás. Para usar
-solo el gestor de VMs: `cargo run --release -p oxhive-vm -- serve`.
+`oxhive run` starts the modules and restarts any that fail without affecting the others.
+To use only the VM manager: `cargo run --release -p oxhive-vm -- serve`.
 
-Abre http://127.0.0.1:8080. En el primer arranque, la contraseña de `admin` aparece
-en `.oxhive/logs/vm.log` (o en la terminal, si lanzas `oxhive-vm` directamente).
-Los datos se guardan en `.oxhive`, en tu carpeta personal (se cambia con `--data`).
+Open http://127.0.0.1:8080. On first start, the `admin` password is printed to
+`.oxhive/logs/vm.log` (or to the terminal, if you run `oxhive-vm` directly).
+Data is stored in `.oxhive` in your home folder (change it with `--data`).
 
-## Limitaciones
+## Limitations
 
-- Un solo usuario, sin roles. Sin HTTPS propio: fuera de tu equipo, usa un proxy.
-- En Windows, QEMU se controla por un puerto de 127.0.0.1 sin contraseña, así que otros
-  programas del mismo equipo podrían manejar las VMs. En Linux se usa un socket privado.
-- En Windows, las VMs con BIOS clásica van sin aceleración, porque WHPX se detiene con ella.
-  Usa UEFI siempre que puedas.
-- Las instantáneas guardan los discos, no las variables UEFI ni la configuración.
-- La consola envía capturas periódicas: sirve para instalar y administrar, no para vídeo.
+- One user, no roles. No built-in HTTPS: use a proxy to reach it from other machines.
+- On Windows, QEMU is controlled through a 127.0.0.1 port without a password, so other
+  programs on the same machine could control the VMs. Linux uses a private socket.
+- On Windows, VMs with legacy BIOS run without acceleration, because WHPX stops with it.
+  Use UEFI whenever you can.
+- Snapshots cover the disks, not the UEFI variables or the configuration.
+- The console sends periodic screenshots: good for installing and administering, not for video.
 
-## Desarrollo
+## Development
 
 ```sh
 cargo clippy --all-targets && cargo test
 ```
 
-Las pruebas de `oxhive-vm` necesitan QEMU. Consulta el [plan](docs/PLAN.md) y las
-[lecciones de otras plataformas](docs/LECCIONES.md).
+The `oxhive-vm` tests need QEMU; set `OXHIVE_TEST_ACCEL=kvm` to run them with KVM. See the [plan](docs/PLAN.md) and the
+[lessons from other platforms](docs/LESSONS.md).
 
-## Licencia
+## License
 
 Apache-2.0

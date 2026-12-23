@@ -10,7 +10,7 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Dirección de /status y /healthz; solo loopback.
+    /// Address of /status and /healthz; loopback only.
     pub listen: SocketAddr,
     pub policy: Policy,
     pub log: Log,
@@ -21,7 +21,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Module {
     pub name: String,
-    /// Nombre suelto: junto a `oxhive` y, si no está, en el PATH. Ruta relativa: desde el fichero.
+    /// Bare name: next to `oxhive` or, failing that, in the PATH. Relative path: from the config file.
     pub command: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,
@@ -35,19 +35,19 @@ pub struct Module {
 pub struct Policy {
     pub restart_base_secs: f64,
     pub restart_max_secs: f64,
-    /// Fallos dentro de la ventana para pasar a «failed».
+    /// Failures within the window to become "failed".
     pub max_failures: u32,
     pub failure_window_secs: f64,
     pub failed_retry_secs: f64,
-    /// Tiempo sano tras el que se olvidan los fallos.
+    /// Healthy time after which failures are forgotten.
     pub reset_after_secs: f64,
     pub health_interval_secs: f64,
     pub health_timeout_secs: f64,
-    /// Comprobaciones fallidas seguidas para darlo por colgado.
+    /// Consecutive failed checks to consider it hung.
     pub health_failures: u32,
-    /// Margen para la primera respuesta tras arrancar.
+    /// Time allowed for the first answer after starting.
     pub start_grace_secs: f64,
-    /// Plazo de cierre ordenado antes de matar el proceso.
+    /// Time for a clean shutdown before killing the process.
     pub stop_grace_secs: f64,
 }
 
@@ -55,7 +55,7 @@ pub struct Policy {
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
     pub max_bytes: u64,
-    /// Copias antiguas que se conservan.
+    /// Old copies to keep.
     pub keep: u32,
 }
 
@@ -109,7 +109,7 @@ impl Policy {
     }
 }
 
-/// `http://host:puerto/ruta` en loopback, ya validada.
+/// `http://host:port/path` on loopback, already validated.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct HealthUrl {
@@ -119,12 +119,12 @@ pub struct HealthUrl {
 
 impl HealthUrl {
     pub fn parse(url: &str) -> Result<Self> {
-        let rest = url.strip_prefix("http://").context("health_url debe empezar por http://")?;
+        let rest = url.strip_prefix("http://").context("health_url must start with http://")?;
         let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let host = host.strip_prefix("localhost:").map_or(host.to_string(), |p| format!("127.0.0.1:{p}"));
-        let addr: SocketAddr = host.parse().context("health_url necesita una IP y un puerto")?;
-        ensure!(addr.ip().is_loopback() && addr.port() != 0, "health_url debe apuntar a un puerto de este equipo");
-        ensure!(path.bytes().all(|b| b.is_ascii_graphic()), "health_url contiene caracteres no válidos");
+        let addr: SocketAddr = host.parse().context("health_url needs an IP and a port")?;
+        ensure!(addr.ip().is_loopback() && addr.port() != 0, "health_url must point to a port on this machine");
+        ensure!(path.bytes().all(|b| b.is_ascii_graphic()), "health_url contains invalid characters");
         Ok(Self { addr, path: if path.is_empty() { "/".into() } else { path.into() } })
     }
 }
@@ -137,13 +137,13 @@ impl TryFrom<String> for HealthUrl {
 }
 
 impl Config {
-    /// Lee el fichero o, si no se indica ninguno, usa la configuración por defecto.
+    /// Reads the file or, if none is given, uses the default configuration.
     pub fn load(file: Option<&Path>) -> Result<Self> {
         let (mut cfg, base) = match file {
             Some(f) => {
                 let f = std::path::absolute(f)?;
-                let text = std::fs::read_to_string(&f).with_context(|| format!("no puedo leer {}", f.display()))?;
-                let cfg: Self = toml::from_str(&text).with_context(|| format!("{} no es válido", f.display()))?;
+                let text = std::fs::read_to_string(&f).with_context(|| format!("cannot read {}", f.display()))?;
+                let cfg: Self = toml::from_str(&text).with_context(|| format!("{} is not valid", f.display()))?;
                 (cfg, f.parent().map(Path::to_path_buf).unwrap_or_default())
             }
             None => (Self::default(), PathBuf::new()),
@@ -157,8 +157,8 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.listen.ip().is_loopback(), "listen debe ser una dirección de este equipo (127.0.0.1)");
-        ensure!(!self.modules.is_empty(), "no hay ningún módulo configurado");
+        ensure!(self.listen.ip().is_loopback(), "listen must be an address of this machine (127.0.0.1)");
+        ensure!(!self.modules.is_empty(), "no modules configured");
         let p = &self.policy;
         for (key, v) in [
             ("restart_base_secs", p.restart_base_secs),
@@ -171,23 +171,23 @@ impl Config {
             ("start_grace_secs", p.start_grace_secs),
             ("stop_grace_secs", p.stop_grace_secs),
         ] {
-            ensure!((0.001..=1e7).contains(&v), "policy.{key} está fuera de rango");
+            ensure!((0.001..=1e7).contains(&v), "policy.{key} is out of range");
         }
-        ensure!(p.restart_max_secs >= p.restart_base_secs, "policy.restart_max_secs es menor que restart_base_secs");
-        ensure!(p.max_failures > 0 && p.health_failures > 0, "max_failures y health_failures deben ser mayores que 0");
-        ensure!(self.log.max_bytes >= 1024 && self.log.keep <= 100, "log: max_bytes mínimo 1024 y keep máximo 100");
+        ensure!(p.restart_max_secs >= p.restart_base_secs, "policy.restart_max_secs is lower than restart_base_secs");
+        ensure!(p.max_failures > 0 && p.health_failures > 0, "max_failures and health_failures must be greater than 0");
+        ensure!(self.log.max_bytes >= 1024 && self.log.keep <= 100, "log: max_bytes must be at least 1024 and keep at most 100");
 
         let mut seen = HashSet::new();
         for m in &self.modules {
             check_name(&m.name)?;
-            ensure!(seen.insert(&m.name), "el módulo «{}» está repetido", m.name);
-            ensure!(!m.command.as_os_str().is_empty(), "el módulo «{}» no tiene command", m.name);
+            ensure!(seen.insert(&m.name), "duplicate module \"{}\"", m.name);
+            ensure!(!m.command.as_os_str().is_empty(), "module \"{}\" has no command", m.name);
         }
         Ok(())
     }
 }
 
-/// El nombre acaba en un nombre de fichero: lista blanca y sin nombres reservados de Windows.
+/// The name ends up in a file name: allowlist, and no reserved Windows names.
 fn check_name(name: &str) -> Result<()> {
     let ok = (1..=32).contains(&name.len())
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
@@ -195,7 +195,7 @@ fn check_name(name: &str) -> Result<()> {
     let device = matches!(name, "con" | "prn" | "aux" | "nul")
         || (name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) && name.as_bytes()[3].is_ascii_digit());
     if !ok || device {
-        bail!("nombre de módulo no válido: {name:?} (minúsculas, cifras, «-» y «_»; máximo 32)");
+        bail!("invalid module name: {name:?} (lowercase, digits, '-' and '_'; at most 32)");
     }
     Ok(())
 }
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn ejemplo_completo() {
+    fn complete_example() {
         let c = parse(include_str!("../oxhive.example.toml")).unwrap();
         assert_eq!(c.modules[0].name, "vm");
         assert_eq!(c.modules[0].health_url.as_ref().unwrap().path, "/healthz");
@@ -233,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn rechaza_nombres_peligrosos_y_repetidos() {
+    fn rejects_dangerous_and_duplicate_names() {
         for n in ["", "../x", "a/b", "a\\b", "A", "nul", "com1", "-a", "a b", "a.b", "ñ", &"a".repeat(33)] {
             assert!(check_name(n).is_err(), "{n:?}");
         }
@@ -242,15 +242,15 @@ mod tests {
         }
         let m = "[[modules]]\nname='a'\ncommand='x'\n";
         parse(m).unwrap();
-        assert!(parse(&m.repeat(2)).unwrap_err().to_string().contains("repetido"));
+        assert!(parse(&m.repeat(2)).unwrap_err().to_string().contains("duplicate"));
     }
 
     #[test]
-    fn rechaza_valores_erroneos() {
+    fn rejects_wrong_values() {
         let m = "\n[[modules]]\nname='a'\ncommand='x'\n";
         for bad in [
             "listen='0.0.0.0:80'",
-            "otra=1",
+            "other=1",
             "[policy]\nrestart_base_secs=nan",
             "[policy]\nstop_grace_secs=-1.0",
             "[policy]\nmax_failures=0",
@@ -262,20 +262,20 @@ mod tests {
     }
 
     #[test]
-    fn urls_de_salud() {
+    fn health_urls() {
         assert_eq!(HealthUrl::parse("http://localhost:81").unwrap(), HealthUrl { addr: "127.0.0.1:81".parse().unwrap(), path: "/".into() });
         assert!(HealthUrl::parse("http://[::1]:81/x").is_ok());
-        for u in ["https://127.0.0.1:1/", "http://10.0.0.1:80/", "http://ejemplo:80/", "http://127.0.0.1/", "http://127.0.0.1:1/a b", "http://127.0.0.1:1/\r\nX:"] {
+        for u in ["https://127.0.0.1:1/", "http://10.0.0.1:80/", "http://example:80/", "http://127.0.0.1/", "http://127.0.0.1:1/a b", "http://127.0.0.1:1/\r\nX:"] {
             assert!(HealthUrl::parse(u).is_err(), "{u}");
         }
     }
 
     #[test]
-    fn resuelve_rutas() {
+    fn resolves_paths() {
         let exe = std::env::current_exe().unwrap();
         let (dir, name) = (exe.parent().unwrap(), Path::new(exe.file_stem().unwrap()));
         assert_eq!(resolve(name, Path::new("cfg"), Some(dir)), dir.join(name).with_extension(std::env::consts::EXE_EXTENSION));
-        assert_eq!(resolve(Path::new("no-existe"), Path::new("cfg"), Some(dir)), Path::new("no-existe"));
+        assert_eq!(resolve(Path::new("missing"), Path::new("cfg"), Some(dir)), Path::new("missing"));
         assert_eq!(resolve(Path::new("bin/x"), Path::new("cfg"), Some(dir)), Path::new("cfg").join("bin/x"));
     }
 }

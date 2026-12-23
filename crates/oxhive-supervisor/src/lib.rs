@@ -1,4 +1,4 @@
-//! Supervisor de Oxhive: un proceso por módulo y un supervisor independiente para cada uno.
+//! Oxhive supervisor: one process per module and an independent watcher for each.
 
 pub mod backoff;
 pub mod config;
@@ -6,7 +6,7 @@ pub mod http;
 pub mod logs;
 pub mod supervisor;
 
-/// Escribe un aviso en stderr. A diferencia de `eprintln!`, no entra en pánico si está cerrado.
+/// Writes a notice to stderr. Unlike `eprintln!`, it does not panic if stderr is closed.
 pub(crate) fn note(msg: impl std::fmt::Display) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "oxhive: {msg}");

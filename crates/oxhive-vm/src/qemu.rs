@@ -1,4 +1,4 @@
-//! Construcción de la línea de órdenes de QEMU y llamadas a qemu-img.
+//! Builds the QEMU command line and runs qemu-img.
 
 use crate::model::{Boot, Bus, Firmware, Network, Vm};
 use crate::qmp::Endpoint;
@@ -12,12 +12,12 @@ use tokio::process::Command;
 pub struct Tools {
     pub system: PathBuf,
     pub img: PathBuf,
-    /// Código UEFI y plantilla de variables, si están instalados.
+    /// UEFI code and variables template, if installed.
     pub uefi: Option<(PathBuf, PathBuf)>,
 }
 
 impl Tools {
-    /// Busca QEMU en `dir`, después en el PATH y por último en la ruta habitual de Windows.
+    /// Looks for QEMU in `dir`, or else in the PATH and then in the usual Windows location.
     pub fn find(dir: Option<&Path>) -> Result<Self> {
         let exe = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
         let dirs: Vec<PathBuf> = match dir {
@@ -29,7 +29,7 @@ impl Tools {
         dirs.iter()
             .map(|d| Tools { system: d.join(exe("qemu-system-x86_64")), img: d.join(exe("qemu-img")), uefi: find_uefi(d) })
             .find(|t| t.system.is_file() && t.img.is_file())
-            .context("No encuentro qemu-system-x86_64 y qemu-img; indica su carpeta con --qemu-dir")
+            .context("Cannot find qemu-system-x86_64 and qemu-img; pass their folder with --qemu-dir")
     }
 }
 
@@ -46,12 +46,12 @@ fn find_uefi(bin: &Path) -> Option<(PathBuf, PathBuf)> {
     .find(|(code, vars)| code.is_file() && vars.is_file())
 }
 
-/// Variables UEFI propias de cada VM (orden de arranque, claves…).
+/// UEFI variables of each VM (boot order, keys...).
 pub fn vars_path(vm_dir: &Path) -> PathBuf {
     vm_dir.join("efi-vars.fd")
 }
 
-/// En las opciones de QEMU una coma literal se escribe doble.
+/// In QEMU options a literal comma is written twice.
 fn esc(p: &Path) -> String {
     p.to_string_lossy().replace(',', ",,")
 }
@@ -78,8 +78,8 @@ pub fn build_args(
 
     opt("name", process_name(vm.id));
     opt("machine", "q35".into());
-    // Varias -accel: QEMU usa la primera que funcione.
-    // WHPX no emula bien el modo real que usa la BIOS: con ella la VM se detiene al pulsar teclas.
+    // Several -accel: QEMU uses the first one that works.
+    // WHPX does not emulate well the real mode used by the BIOS: the VM stops when keys are pressed.
     let bios_on_whpx = |x: &str| s.firmware == Firmware::Bios && accel.len() > 1 && x == "whpx";
     for x in accel.iter().filter(|x| !bios_on_whpx(x)) {
         opt("accel", x.clone());
@@ -124,7 +124,7 @@ pub fn build_args(
         opt("device", format!("ide-cd,bus=ide.5,drive=cd,bootindex={cd_index}"));
     }
 
-    // MAC estable derivada del id, en el rango localmente administrado de QEMU.
+    // Stable MAC derived from the id, in QEMU's locally administered range.
     let [_, b1, b2, b3] = vm.id.to_be_bytes();
     let nic = format!("virtio-net-pci,netdev=net0,mac=52:54:00:{b1:02x}:{b2:02x}:{b3:02x}");
     match &s.network {
@@ -145,7 +145,7 @@ pub fn build_args(
     a
 }
 
-/// Evita que se abra una consola y que Ctrl+C en el servidor llegue a las VMs.
+/// Prevents a console window from opening and Ctrl+C on the server from reaching the VMs.
 pub fn detach(cmd: &mut Command) {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -153,15 +153,15 @@ pub fn detach(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
-/// Impide que las VMs hereden la salida del servidor: en Windows la mantendrían abierta
-/// después de cerrarlo y bloquearían a quien la esté leyendo.
+/// Prevents VMs from inheriting the server's output: on Windows they would keep it open
+/// after the server closes and block whoever is reading it.
 pub fn keep_stdio_private() {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
         use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
         for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            // SAFETY: solo cambia un indicador del descriptor propio; si no es válido, la llamada falla sin efecto.
+            // SAFETY: only changes a flag on our own handle; if it is invalid, the call fails with no effect.
             unsafe { SetHandleInformation(GetStdHandle(id), HANDLE_FLAG_INHERIT, 0) };
         }
     }
@@ -171,7 +171,7 @@ pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = 
     let mut cmd = Command::new(&tools.img);
     cmd.args(args).stdin(Stdio::null());
     detach(&mut cmd);
-    let out = cmd.output().await.context("no se pudo ejecutar qemu-img")?;
+    let out = cmd.output().await.context("could not run qemu-img")?;
     if !out.status.success() {
         bail!("qemu-img: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -194,7 +194,7 @@ mod tests {
         let args = build_args(&vm, Path::new("a,b"), Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None);
         let s = args.join(" ");
         assert!(s.contains("-smp 3 -m 512M"));
-        assert!(s.contains("file=a,,b"), "la coma de la ruta debe ir escapada: {s}");
+        assert!(s.contains("file=a,,b"), "the comma in the path must be escaped: {s}");
         assert!(s.contains("virtio-blk-pci,drive=disk0,bootindex=2"));
         assert!(s.contains("ide-hd,bus=ide.1,drive=disk1,bootindex=3"));
         assert!(s.contains("drive=cd,bootindex=1"));
@@ -212,7 +212,7 @@ mod tests {
         };
         let bios = args(&vm, &["whpx", "tcg"]);
         assert!(!bios.contains("whpx") && bios.contains("-accel tcg") && !bios.contains("pflash"));
-        assert!(args(&vm, &["whpx"]).contains("-accel whpx"), "si es el único pedido, se respeta");
+        assert!(args(&vm, &["whpx"]).contains("-accel whpx"), "if it is the only one requested, it is honoured");
         vm.settings.firmware = Firmware::Uefi;
         let uefi = args(&vm, &["whpx", "tcg"]);
         assert!(uefi.contains("-accel whpx -accel tcg"));

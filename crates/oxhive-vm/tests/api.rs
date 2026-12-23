@@ -1,4 +1,4 @@
-//! Pruebas de la API completa contra QEMU real (con emulación TCG).
+//! Tests of the whole API against real QEMU: TCG emulation, or whatever `OXHIVE_TEST_ACCEL` says.
 
 use axum::{
     Router,
@@ -48,7 +48,7 @@ impl Server {
         serde_json::from_slice(&body).unwrap()
     }
 
-    /// Lanza una operación y espera el resultado de su tarea.
+    /// Starts an operation and waits for the result of its task.
     async fn task(&self, method: &str, path: &str, body: Option<Value>) -> Result<(), String> {
         let (status, body) = self.call(method, path, body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{path}: {}", String::from_utf8_lossy(&body));
@@ -61,13 +61,13 @@ impl Server {
                 _ => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
-        panic!("la tarea {path} no termina");
+        panic!("task {path} does not finish");
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Si la prueba falló a medias, no dejar QEMU huérfano.
+        // If the test failed halfway, do not leave an orphaned QEMU.
         let vms = std::fs::read_dir(self.data.join("vms")).into_iter().flatten().flatten();
         for rt in vms.filter_map(|d| std::fs::read(d.path().join("runtime.json")).ok()) {
             let pid = serde_json::from_slice::<Value>(&rt).unwrap()["pid"].as_u64().unwrap() as u32;
@@ -84,9 +84,10 @@ impl Drop for Server {
 }
 
 fn open(data: &std::path::Path) -> (Router, Arc<Manager>, Option<String>) {
-    let tools = Tools::find(None).expect("estas pruebas necesitan QEMU instalado");
+    let tools = Tools::find(None).expect("these tests need QEMU installed");
     let (auth, password) = auth::Auth::load(data).unwrap();
-    let manager = Manager::new(data.into(), tools, vec!["tcg".into()]).unwrap();
+    let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
+    let manager = Manager::new(data.into(), tools, vec![accel]).unwrap();
     let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
     let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth) })
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
@@ -102,7 +103,7 @@ fn request(method: &str, path: &str, cookie: &str, body: Option<Value>) -> Reque
 }
 
 fn vm(id: u32) -> Value {
-    json!({ "id": id, "settings": { "name": "prueba", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } }, "disks": [{ "size_gib": 1 }] })
+    json!({ "id": id, "settings": { "name": "test", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } }, "disks": [{ "size_gib": 1 }] })
 }
 
 #[tokio::test]
@@ -110,7 +111,7 @@ async fn requires_session_and_csrf_header() {
     let s = Server::new().await;
     let res = s.app.clone().oneshot(request("GET", "/api/vms", "", None)).await.unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    let res = s.app.clone().oneshot(request("GET", "/api/vms", "oxhive_session=falsa", None)).await.unwrap();
+    let res = s.app.clone().oneshot(request("GET", "/api/vms", "oxhive_session=fake", None)).await.unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
     let no_header = Request::post("/api/logout").header("cookie", &s.cookie).body(Body::empty()).unwrap();
@@ -125,7 +126,7 @@ async fn limits_login_attempts() {
     let s = Server::new().await;
     let mut last = StatusCode::OK;
     for _ in 0..9 {
-        last = s.call("POST", "/api/login", Some(json!({"user":"admin","password":"mala"}))).await.0;
+        last = s.call("POST", "/api/login", Some(json!({"user":"admin","password":"wrong"}))).await.0;
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
@@ -155,7 +156,7 @@ async fn iso_upload_and_protection() {
 async fn disks_and_snapshots() {
     let s = Server::new().await;
     s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
-    assert!(s.task("POST", "/api/vms", Some(vm(100))).await.unwrap_err().contains("en uso"));
+    assert!(s.task("POST", "/api/vms", Some(vm(100))).await.unwrap_err().contains("in use"));
 
     let snap = |n: &str| Some(json!({ "name": n }));
     s.task("POST", "/api/vms/100/snapshots", snap("base")).await.unwrap();
@@ -166,11 +167,11 @@ async fn disks_and_snapshots() {
     s.task("POST", "/api/vms/100/disks/0/resize", Some(json!({"size_gib":3}))).await.unwrap();
     assert!(s.task("POST", "/api/vms/100/disks/0/resize", Some(json!({"size_gib":2}))).await.is_err());
     s.task("POST", "/api/vms/100/snapshots/base/rollback", None).await.unwrap();
-    assert_eq!(s.json("/api/vms/100").await["disks"][0]["size_gib"], 1, "restaurar recupera el tamaño");
+    assert_eq!(s.json("/api/vms/100").await["disks"][0]["size_gib"], 1, "restoring brings the size back");
 
     s.task("POST", "/api/vms/100/disks", Some(json!({"size_gib":1,"bus":"sata"}))).await.unwrap();
     let e = s.task("POST", "/api/vms/100/snapshots/base/rollback", None).await.unwrap_err();
-    assert!(e.contains("todos los discos"), "{e}");
+    assert!(e.contains("all disks"), "{e}");
     s.task("DELETE", "/api/vms/100/snapshots/base", None).await.unwrap();
     assert_eq!(s.json("/api/vms/100/snapshots").await, json!([]));
 
@@ -187,7 +188,7 @@ async fn runs_a_real_machine() {
     s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
     assert_eq!(s.json("/api/vms/100").await["status"], "running");
 
-    // En marcha no se puede tocar ni borrar.
+    // While running it cannot be changed or deleted.
     assert!(s.task("POST", "/api/vms/100/power/start", None).await.is_err());
     assert!(s.task("DELETE", "/api/vms/100", None).await.is_err());
     assert!(s.task("POST", "/api/vms/100/snapshots", Some(json!({"name":"x"}))).await.is_err());
@@ -207,7 +208,7 @@ async fn runs_a_real_machine() {
     s.task("POST", "/api/vms/100/power/resume", None).await.unwrap();
     s.task("POST", "/api/vms/100/power/reset", None).await.unwrap();
 
-    // Un servidor nuevo sobre los mismos datos recupera la VM en marcha.
+    // A new server on the same data picks up the running VM.
     s.manager.disconnect().await;
     let (_, second, _) = open(&s.data);
     let monitor = tokio::spawn(second.clone().monitor());

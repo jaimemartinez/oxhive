@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Oxhive: lanza los módulos por separado, los vigila y los reinicia.
+/// Oxhive: starts the modules separately, watches them and restarts them.
 #[derive(Parser)]
 #[command(name = "oxhive", version)]
 struct Cli {
@@ -15,24 +15,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Lanza los módulos y los vigila hasta que se pare con Ctrl-C
+    /// Start the modules and watch them until stopped with Ctrl-C
     Run {
-        /// Fichero TOML; sin él, lanza solo «oxhive-vm serve»
+        /// TOML file; without it, only `oxhive-vm serve` is started
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Carpeta de datos (por defecto, .oxhive en tu carpeta personal)
+        /// Data folder (default: .oxhive in your home folder)
         #[arg(long, env = "OXHIVE_DATA")]
         data: Option<PathBuf>,
-        /// Cerrar ordenadamente cuando se cierre la entrada estándar
+        /// Shut down cleanly when standard input closes
         #[arg(long)]
         supervised: bool,
     },
-    /// Muestra el estado de los módulos
+    /// Show the status of the modules
     Status {
-        /// Fichero TOML del que tomar la dirección
+        /// TOML file to take the address from
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Dirección del supervisor
+        /// Supervisor address
         #[arg(long, conflicts_with = "config")]
         listen: Option<SocketAddr>,
         #[arg(long)]
@@ -49,7 +49,7 @@ fn main() -> Result<()> {
             Cmd::Status { config, listen, json } => status(config.as_deref(), listen, json).await,
         }
     });
-    // Una operación de disco atascada no debe retener la salida.
+    // A stuck disk operation must not hold up the exit.
     rt.shutdown_timeout(Duration::from_secs(1));
     result
 }
@@ -59,14 +59,14 @@ async fn run(config: Option<&Path>, data: Option<PathBuf>, supervised: bool) -> 
     let cfg = Config::load(config)?;
     let data = match data {
         Some(d) => d,
-        None => std::env::home_dir().context("no encuentro tu carpeta personal; usa --data")?.join(".oxhive"),
+        None => std::env::home_dir().context("cannot find your home folder; use --data")?.join(".oxhive"),
     };
-    std::fs::create_dir_all(&data).with_context(|| format!("no puedo crear {}", data.display()))?;
-    // Dos supervisores lanzarían los mismos módulos por duplicado.
+    std::fs::create_dir_all(&data).with_context(|| format!("cannot create {}", data.display()))?;
+    // Two supervisors would start the same modules twice.
     let lock = std::fs::File::create(data.join("supervisor.lock"))?;
-    lock.try_lock().context("ya hay otro oxhive en marcha con esta carpeta de datos")?;
+    lock.try_lock().context("another oxhive is already running with this data folder")?;
 
-    // Antes de lanzar nada: una señal temprana ya debe cerrar en orden.
+    // Before starting anything: an early signal must already shut down cleanly.
     let stop = stop_requested(supervised)?;
     let listen = cfg.listen;
     let sup = Supervisor::start(cfg, &data)?;
@@ -77,13 +77,13 @@ async fn run(config: Option<&Path>, data: Option<PathBuf>, supervised: bool) -> 
     server.abort();
     for m in reader.get().iter().filter(|m| m.state != State::Stopped) {
         use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "oxhive: [{}] sigue sin cerrarse (PID {:?})", m.name, m.pid);
+        let _ = writeln!(std::io::stderr(), "oxhive: [{}] has still not closed (PID {:?})", m.name, m.pid);
     }
     drop(lock);
     Ok(())
 }
 
-/// Instala los avisos de parada y devuelve la espera a que llegue alguno.
+/// Installs the stop handlers and returns a future that waits for any of them.
 fn stop_requested(supervised: bool) -> Result<impl Future<Output = ()>> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
     #[cfg(unix)]
@@ -113,7 +113,7 @@ fn stop_requested(supervised: bool) -> Result<impl Future<Output = ()>> {
     }
     if supervised {
         let tx = tx.clone();
-        // En un hilo propio: una lectura pendiente de stdin no debe retener el cierre del runtime.
+        // In its own thread: a pending stdin read must not hold up the runtime shutdown.
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
             let _ = tx.blocking_send(());
@@ -125,15 +125,15 @@ fn stop_requested(supervised: bool) -> Result<impl Future<Output = ()>> {
     })
 }
 
-/// Impide que los módulos y sus VMs hereden la salida del supervisor: en Windows la mantendrían
-/// abierta después de cerrarlo y bloquearían a quien la esté leyendo.
+/// Prevents the modules and their VMs from inheriting the supervisor's output: on Windows they
+/// would keep it open after it closes and block whoever is reading it.
 fn keep_stdio_private() {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
         use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
         for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            // SAFETY: solo cambia un indicador del descriptor propio; si no es válido, la llamada falla sin efecto.
+            // SAFETY: only changes a flag on our own handle; if it is invalid, the call fails with no effect.
             unsafe { SetHandleInformation(GetStdHandle(id), HANDLE_FLAG_INHERIT, 0) };
         }
     }
@@ -149,16 +149,16 @@ async fn status(config: Option<&Path>, listen: Option<SocketAddr>, json: bool) -
         println!("{}", serde_json::to_string_pretty(&st)?);
         return Ok(());
     }
-    println!("{:<20} {:<9} {:>8} {:>10}  ÚLTIMA SALIDA", "MÓDULO", "ESTADO", "PID", "REINICIOS");
+    println!("{:<20} {:<9} {:>8} {:>10}  LAST EXIT", "MODULE", "STATE", "PID", "RESTARTS");
     for m in st.modules {
         let state = match m.state {
-            State::Starting => "arranca",
-            State::Running if m.healthy == Some(false) => "dudoso",
-            State::Running => "en marcha",
-            State::Backoff => "espera",
-            State::Failed => "FALLIDO",
-            State::Stopping => "cerrando",
-            State::Stopped => "parado",
+            State::Starting => "starting",
+            State::Running if m.healthy == Some(false) => "unhealthy",
+            State::Running => "running",
+            State::Backoff => "backoff",
+            State::Failed => "FAILED",
+            State::Stopping => "stopping",
+            State::Stopped => "stopped",
         };
         let pid = m.pid.map_or("-".into(), |p| p.to_string());
         println!("{:<20} {state:<9} {pid:>8} {:>10}  {}", m.name, m.restarts, m.last_exit.as_deref().unwrap_or("-"));

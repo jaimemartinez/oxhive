@@ -28,11 +28,11 @@ impl Drop for Dir {
     }
 }
 
-/// El ejemplo `modulo_falso`, que `cargo test` compila junto a los tests.
+/// The `fake_module` example, which `cargo test` builds along with the tests.
 fn fake() -> PathBuf {
     let bin = Path::new(env!("CARGO_BIN_EXE_oxhive"));
-    let p = bin.parent().unwrap().join("examples").join(format!("modulo_falso{}", std::env::consts::EXE_SUFFIX));
-    assert!(p.is_file(), "falta {}; usa «cargo test -p oxhive-supervisor»", p.display());
+    let p = bin.parent().unwrap().join("examples").join(format!("fake_module{}", std::env::consts::EXE_SUFFIX));
+    assert!(p.is_file(), "{} is missing; use `cargo test -p oxhive-supervisor`", p.display());
     p
 }
 
@@ -76,62 +76,62 @@ fn get(s: &Supervisor, name: &str) -> ModuleStatus {
 async fn until(what: &str, mut ok: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !ok() {
-        assert!(Instant::now() < end, "no se cumplió a tiempo: {what}");
+        assert!(Instant::now() < end, "not met in time: {what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 fn knock(addr: &str) -> String {
-    let mut c = std::net::TcpStream::connect(addr).expect("el nieto debía seguir vivo");
+    let mut c = std::net::TcpStream::connect(addr).expect("the grandchild should still be alive");
     let mut s = String::new();
     c.read_to_string(&mut s).unwrap();
     s
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn un_fallo_no_afecta_a_los_demas() {
+async fn a_failure_does_not_affect_the_others() {
     let d = Dir::new();
-    let mut missing = module("ausente", &[]);
-    missing.command = d.0.join("no-existe");
+    let mut missing = module("missing", &[]);
+    missing.command = d.0.join("not-there");
     let mut c = config(vec![
         missing,
-        module("roto", &["exit=3".into(), d.arg("pids", "roto")]),
-        with_health(module("sano", &[d.arg("pids", "sano")])),
+        module("broken", &["exit=3".into(), d.arg("pids", "broken")]),
+        with_health(module("healthy", &[d.arg("pids", "healthy")])),
     ]);
     c.policy.failed_retry_secs = 3.0;
     let s = Supervisor::start(c, &d.0).unwrap();
-    until("sano en marcha", || get(&s, "sano").state == State::Running).await;
-    let pid = get(&s, "sano").pid.unwrap();
-    until("roto en failed", || get(&s, "roto").state == State::Failed).await;
-    let roto = get(&s, "roto");
-    assert!(roto.last_exit.unwrap().contains("terminó por su cuenta"));
-    // Al llegar a «failed» se han hecho justo los intentos permitidos, y no hay más de inmediato.
-    assert_eq!(d.read("roto").lines().count(), 4);
+    until("healthy module running", || get(&s, "healthy").state == State::Running).await;
+    let pid = get(&s, "healthy").pid.unwrap();
+    until("broken module failed", || get(&s, "broken").state == State::Failed).await;
+    let broken =get(&s, "broken");
+    assert!(broken.last_exit.unwrap().contains("exited by itself"));
+    // On reaching "failed", exactly the allowed attempts were made, and no more follow immediately.
+    assert_eq!(d.read("broken").lines().count(), 4);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(d.read("roto").lines().count(), 4);
-    // Pero se sigue intentando de tarde en tarde.
-    until("ausente en failed", || get(&s, "ausente").state == State::Failed).await;
-    assert!(get(&s, "ausente").last_exit.unwrap().contains("no se pudo lanzar"));
-    until("reintento lento", || d.read("roto").lines().count() == 5).await;
+    assert_eq!(d.read("broken").lines().count(), 4);
+    // But it is still retried once in a while.
+    until("missing module failed", || get(&s, "missing").state == State::Failed).await;
+    assert!(get(&s, "missing").last_exit.unwrap().contains("could not start"));
+    until("slow retry", || d.read("broken").lines().count() == 5).await;
 
-    let sano = get(&s, "sano");
-    assert_eq!((sano.pid, sano.restarts, sano.healthy), (Some(pid), 0, Some(true)));
-    assert_eq!(d.read("sano").trim(), pid.to_string());
+    let healthy = get(&s, "healthy");
+    assert_eq!((healthy.pid, healthy.restarts, healthy.healthy), (Some(pid), 0, Some(true)));
+    assert_eq!(d.read("healthy").trim(), pid.to_string());
     s.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn reinicia_con_espera_creciente() {
+async fn restarts_with_growing_wait() {
     let d = Dir::new();
-    let mut c = config(vec![module("roto", &["exit=1".into()])]);
+    let mut c = config(vec![module("broken", &["exit=1".into()])]);
     (c.policy.restart_base_secs, c.policy.restart_max_secs, c.policy.max_failures) = (0.2, 10.0, 100);
     let t = Instant::now();
     let s = Supervisor::start(c, &d.0).unwrap();
-    until("cuatro lanzamientos", || get(&s, "roto").restarts >= 3).await;
-    // Mínimo con jitter: (0,2 + 0,4 + 0,8) / 2.
+    until("four starts", || get(&s, "broken").restarts >= 3).await;
+    // Minimum with jitter: (0.2 + 0.4 + 0.8) / 2.
     assert!(t.elapsed() >= Duration::from_millis(700), "{:?}", t.elapsed());
-    // Parar durante la espera es inmediato.
-    until("en espera", || get(&s, "roto").state == State::Backoff).await;
+    // Stopping during the wait is immediate.
+    until("waiting", || get(&s, "broken").state == State::Backoff).await;
     let (t, r) = (Instant::now(), s.status());
     s.shutdown().await;
     assert!(t.elapsed() < Duration::from_millis(500));
@@ -139,79 +139,79 @@ async fn reinicia_con_espera_creciente() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn un_rato_sano_borra_los_fallos() {
+async fn a_healthy_period_clears_the_failures() {
     let d = Dir::new();
     let hang = d.0.join("hang");
     let mut c = config(vec![with_health(module("a", &[d.arg("hang", "hang")]))]);
     c.policy.reset_after_secs = 0.5;
     let s = Supervisor::start(c, &d.0).unwrap();
-    until("en marcha", || get(&s, "a").state == State::Running).await;
+    until("running", || get(&s, "a").state == State::Running).await;
     std::fs::write(&hang, "").unwrap();
-    until("reiniciado", || get(&s, "a").failures == 1).await;
+    until("restarted", || get(&s, "a").failures == 1).await;
     std::fs::remove_file(&hang).unwrap();
-    until("olvidado", || get(&s, "a").failures == 0).await;
+    until("forgotten", || get(&s, "a").failures == 0).await;
     assert_eq!(get(&s, "a").state, State::Running);
     s.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn reinicia_un_modulo_colgado_sin_matar_a_sus_hijos() {
+async fn restarts_a_hung_module_without_killing_its_children() {
     let d = Dir::new();
-    let args = ["deaf".into(), d.arg("hang", "hang"), d.arg("child", "nieto"), d.arg("pids", "pids")];
-    let mut c = config(vec![with_health(module("colgado", &args)), with_health(module("sano", &[]))]);
+    let args = ["deaf".into(), d.arg("hang", "hang"), d.arg("child", "grandchild"), d.arg("pids", "pids")];
+    let mut c = config(vec![with_health(module("stuck", &args)), with_health(module("healthy", &[]))]);
     c.policy.stop_grace_secs = 0.3;
     let s = Supervisor::start(c, &d.0).unwrap();
-    until("en marcha", || s.status().get().iter().all(|m| m.state == State::Running)).await;
-    until("nieto listo", || !d.read("nieto").is_empty()).await;
-    let (old, sano, nieto) = (get(&s, "colgado").pid, get(&s, "sano").pid, d.read("nieto"));
-    std::fs::remove_file(d.0.join("nieto")).unwrap();
+    until("running", || s.status().get().iter().all(|m| m.state == State::Running)).await;
+    until("grandchild ready", || !d.read("grandchild").is_empty()).await;
+    let (old, healthy, grandchild) = (get(&s, "stuck").pid, get(&s, "healthy").pid, d.read("grandchild"));
+    std::fs::remove_file(d.0.join("grandchild")).unwrap();
 
     std::fs::write(d.0.join("hang"), "").unwrap();
-    until("detectado", || get(&s, "colgado").last_exit.is_some()).await;
+    until("detected", || get(&s, "stuck").last_exit.is_some()).await;
     std::fs::remove_file(d.0.join("hang")).unwrap();
-    until("reiniciado", || {
-        let m = get(&s, "colgado");
+    until("restarted", || {
+        let m = get(&s, "stuck");
         m.state == State::Running && m.pid != old
     })
     .await;
-    let why = get(&s, "colgado").last_exit.unwrap();
-    assert!(why.contains("colgado") && why.contains("a la fuerza"), "{why}");
-    // El nieto tiene heredada la salida del módulo muerto: ni ha caído ni ha retenido el reinicio.
-    assert_eq!(knock(&nieto), "vivo");
-    assert_eq!((get(&s, "sano").pid, get(&s, "sano").restarts), (sano, 0));
+    let why = get(&s, "stuck").last_exit.unwrap();
+    assert!(why.contains("hung") && why.contains("killed"), "{why}");
+    // The grandchild inherited the dead module's output: it neither died nor held up the restart.
+    assert_eq!(knock(&grandchild), "alive");
+    assert_eq!((get(&s, "healthy").pid, get(&s, "healthy").restarts), (healthy, 0));
 
-    until("segundo nieto", || !d.read("nieto").is_empty()).await;
+    until("second grandchild", || !d.read("grandchild").is_empty()).await;
     s.shutdown().await;
-    assert_eq!(knock(&d.read("nieto")), "vivo");
+    assert_eq!(knock(&d.read("grandchild")), "alive");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn parada_ordenada_y_forzada() {
+async fn clean_and_forced_stop() {
     let d = Dir::new();
-    let mut c = config(vec![module("bueno", &[]), module("sordo", &["deaf".into()])]);
+    let mut c = config(vec![module("good", &[]), module("deaf", &["deaf".into()])]);
     c.policy.stop_grace_secs = 1.0;
     let s = Supervisor::start(c, &d.0).unwrap();
-    until("arrancados", || ["bueno", "sordo"].iter().all(|n| d.read(&format!("logs/{n}.log")).contains("listo"))).await;
+    until("started", || ["good", "deaf"].iter().all(|n| d.read(&format!("logs/{n}.log")).contains("ready"))).await;
     let (t, r) = (Instant::now(), s.status());
     s.shutdown().await;
     assert!(t.elapsed() >= Duration::from_secs(1) && t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     let m = r.get();
     assert!(m.iter().all(|m| m.state == State::Stopped && m.pid.is_none()));
-    assert!(m[0].last_exit.as_ref().unwrap().contains("ordenado"), "{m:?}");
-    assert!(m[1].last_exit.as_ref().unwrap().contains("a la fuerza"), "{m:?}");
-    assert!(d.read("logs/bueno.log").contains("adiós"));
+    assert!(m[0].last_exit.as_ref().unwrap().contains("clean"), "{m:?}");
+    assert!(m[1].last_exit.as_ref().unwrap().contains("killed"), "{m:?}");
+    assert!(d.read("logs/good.log").contains("bye"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rota_el_registro_en_marcha() {
+async fn rotates_the_log_while_running() {
     let d = Dir::new();
     let mut c = config(vec![module("spam", &["spam".into()])]);
     c.log = Log { max_bytes: 1024, keep: 2 };
     let s = Supervisor::start(c, &d.0).unwrap();
     let old = |n: u32| d.0.join(format!("logs/spam.log.{n}"));
-    until("dos rotaciones", || old(2).is_file()).await;
-    // Tras vaciarlo, el módulo sigue escribiendo desde el principio, sin dejar un hueco de ceros.
-    until("sigue escribiendo", || d.read("logs/spam.log").contains("línea")).await;
+    until("two rotations", || old(2).is_file()).await;
+    // After truncation, the module keeps writing from the start, without leaving a hole of zeros.
+    until("still writing", || d.read("logs/spam.log").contains("line")).await;
     assert!(!d.read("logs/spam.log").contains('\0'));
     assert_eq!(get(&s, "spam").restarts, 0);
     s.shutdown().await;
@@ -232,44 +232,44 @@ fn start_run(data: &Path, cfg: &Path) -> std::process::Child {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ejecutable_de_punta_a_punta() {
+async fn executable_end_to_end() {
     let d = Dir::new();
     let addr = format!("127.0.0.1:{}", free_port());
     let file = d.0.join("oxhive.toml");
-    // Cadenas literales de TOML: las barras de Windows no se interpretan.
+    // TOML literal strings: Windows backslashes are not interpreted.
     std::fs::write(
         &file,
         format!(
-            "listen = '{addr}'\n[[modules]]\nname = 'falso'\ncommand = '{}'\nargs = ['{}']\n[modules.env]\nSECRETO = 'xyzzy'\n",
+            "listen = '{addr}'\n[[modules]]\nname = 'fake'\ncommand = '{}'\nargs = ['{}']\n[modules.env]\nSECRET = 'xyzzy'\n",
             fake().display(),
-            d.arg("child", "nieto"),
+            d.arg("child", "grandchild"),
         ),
     )
     .unwrap();
     let mut run = start_run(&d.0, &file);
     let status = || oxhive().args(["status", "--json", "--listen", &addr]).output().unwrap();
-    until("estado disponible", || status().status.success()).await;
-    until("en marcha", || String::from_utf8_lossy(&status().stdout).contains("running")).await;
-    until("nieto listo", || !d.read("nieto").is_empty()).await;
+    until("status available", || status().status.success()).await;
+    until("running", || String::from_utf8_lossy(&status().stdout).contains("running")).await;
+    until("grandchild ready", || !d.read("grandchild").is_empty()).await;
     let out = String::from_utf8(status().stdout).unwrap();
-    assert!(out.contains("\"falso\"") && !out.contains("xyzzy"), "{out}");
+    assert!(out.contains("\"fake\"") && !out.contains("xyzzy"), "{out}");
     let table = oxhive().args(["status", "--config"]).arg(&file).output().unwrap();
-    assert!(String::from_utf8_lossy(&table.stdout).contains("en marcha"));
+    assert!(String::from_utf8_lossy(&table.stdout).contains("running"));
 
     let sock = addr.parse().unwrap();
     assert_eq!(http::fetch(sock, "/healthz", true, Duration::from_secs(2)).await.unwrap(), b"ok");
-    assert!(http::fetch(sock, "/otra", true, Duration::from_secs(2)).await.is_err());
+    assert!(http::fetch(sock, "/other", true, Duration::from_secs(2)).await.is_err());
 
-    // Un segundo supervisor con los mismos datos se niega a arrancar.
+    // A second supervisor with the same data refuses to start.
     let second = start_run(&d.0, &file).wait_with_output().unwrap();
-    assert!(!second.status.success() && String::from_utf8_lossy(&second.stderr).contains("ya hay otro"));
+    assert!(!second.status.success() && String::from_utf8_lossy(&second.stderr).contains("already running"));
 
-    // Cierra al cerrarse stdin, y el nieto vivo no mantiene abiertas nuestras tuberías.
+    // It closes when stdin closes, and the live grandchild does not keep our pipes open.
     drop(run.stdin.take());
     let t = Instant::now();
     let out = tokio::task::spawn_blocking(move || run.wait_with_output().unwrap()).await.unwrap();
     assert!(out.status.success() && t.elapsed() < Duration::from_secs(10));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cierre ordenado"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("clean shutdown"));
     assert!(!status().status.success());
-    assert_eq!(knock(&d.read("nieto")), "vivo");
+    assert_eq!(knock(&d.read("grandchild")), "alive");
 }

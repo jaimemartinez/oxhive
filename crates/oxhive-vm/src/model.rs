@@ -1,4 +1,4 @@
-//! Configuración de las máquinas virtuales y su validación.
+//! Virtual machine configuration and its validation.
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ pub enum Bus {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Boot {
-    /// Disco primero; si está vacío, el firmware pasa al CD.
+    /// Disk first; if it is empty, the firmware moves on to the CD.
     #[default]
     Disk,
     Cdrom,
@@ -53,12 +53,12 @@ pub struct Forward {
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Network {
     None,
-    /// NAT en espacio de usuario; los puertos se publican solo en 127.0.0.1.
+    /// User-space NAT; ports are published only on 127.0.0.1.
     User {
         #[serde(default)]
         forwards: Vec<Forward>,
     },
-    /// Bridge existente del host (solo Linux).
+    /// Existing host bridge (Linux only).
     Bridge { bridge: String },
 }
 
@@ -68,7 +68,7 @@ impl Default for Network {
     }
 }
 
-/// Parte editable con la VM parada.
+/// The part that can be edited while the VM is stopped.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -92,8 +92,8 @@ pub struct Vm {
     pub disks: Vec<Disk>,
 }
 
-/// Letras, números, punto, guion y guion bajo, empezando por alfanumérico.
-/// Nada de esto puede salir de una carpeta ni alterar las opciones de QEMU.
+/// Letters, digits, dot, hyphen and underscore, starting with an alphanumeric.
+/// None of these can escape a folder or alter the QEMU options.
 pub fn is_safe_name(s: &str, max: usize) -> bool {
     s.len() <= max
         && s.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -104,13 +104,13 @@ pub fn check_iso_name(name: &str) -> Result<()> {
     if is_safe_name(name, 128) && name.to_ascii_lowercase().ends_with(".iso") {
         return Ok(());
     }
-    Err(Error::bad("Nombre de ISO no válido: usa letras, números, «.», «-» o «_» y termina en .iso"))
+    Err(Error::bad("Invalid ISO name: use letters, digits, '.', '-' or '_' and end in .iso"))
 }
 
 impl Disk {
     pub fn validate(&self) -> Result<()> {
         if !(1..=MAX_DISK_GIB).contains(&self.size_gib) {
-            return Err(Error::bad(format!("El disco debe tener entre 1 y {MAX_DISK_GIB} GiB")));
+            return Err(Error::bad(format!("The disk must be between 1 and {MAX_DISK_GIB} GiB")));
         }
         Ok(())
     }
@@ -120,14 +120,14 @@ impl Settings {
     pub fn validate(&self) -> Result<()> {
         if !is_safe_name(&self.name, 63) {
             return Err(Error::bad(
-                "Nombre no válido: hasta 63 letras, números, «.», «-» o «_», empezando por letra o número",
+                "Invalid name: up to 63 letters, digits, '.', '-' or '_', starting with a letter or digit",
             ));
         }
         if !(1..=128).contains(&self.cores) {
-            return Err(Error::bad("Los núcleos deben estar entre 1 y 128"));
+            return Err(Error::bad("Cores must be between 1 and 128"));
         }
         if !(64..=1024 * 1024).contains(&self.memory_mib) {
-            return Err(Error::bad("La memoria debe estar entre 64 MiB y 1 TiB"));
+            return Err(Error::bad("Memory must be between 64 MiB and 1 TiB"));
         }
         if let Some(iso) = &self.iso {
             check_iso_name(iso)?;
@@ -138,19 +138,19 @@ impl Settings {
                 let mut seen = HashSet::new();
                 for f in forwards {
                     if f.host == 0 || f.guest == 0 {
-                        return Err(Error::bad("Los puertos deben estar entre 1 y 65535"));
+                        return Err(Error::bad("Ports must be between 1 and 65535"));
                     }
                     if !seen.insert(f.host) {
-                        return Err(Error::bad(format!("Puerto del host repetido: {}", f.host)));
+                        return Err(Error::bad(format!("Duplicate host port: {}", f.host)));
                     }
                 }
             }
             Network::Bridge { bridge } => {
                 if !cfg!(target_os = "linux") {
-                    return Err(Error::bad("El modo bridge solo está disponible en Linux"));
+                    return Err(Error::bad("Bridge mode is only available on Linux"));
                 }
                 if !is_safe_name(bridge, 15) {
-                    return Err(Error::bad("Nombre de bridge no válido"));
+                    return Err(Error::bad("Invalid bridge name"));
                 }
             }
         }

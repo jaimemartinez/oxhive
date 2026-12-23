@@ -1,4 +1,4 @@
-//! API REST y ficheros de la interfaz.
+//! REST API and interface files.
 
 use crate::auth::{Auth, Login, SESSION_SECS, USER};
 use crate::error::{Error, Result};
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
 const COOKIE: &str = "oxhive_session";
-/// Cabecera obligatoria en los cambios: otra web no puede enviarla sin permiso CORS.
+/// Header required for changes: another site cannot send it without CORS permission.
 pub const CSRF_HEADER: &str = "x-oxhive";
 
 #[derive(Clone)]
@@ -35,7 +35,7 @@ pub struct App {
 type Accepted = (StatusCode, Json<Value>);
 
 impl App {
-    /// Ejecuta una operación como tarea y responde con su id.
+    /// Runs an operation as a task and answers with its id.
     fn run<F>(&self, action: &str, vm: Option<u32>, work: impl FnOnce(Arc<Manager>) -> F) -> Accepted
     where
         F: Future<Output = Result<()>> + Send + 'static,
@@ -69,7 +69,7 @@ pub fn router(app: App) -> Router {
     let api = Router::new()
         .route("/login", post(login))
         .merge(private)
-        .fallback(async || Error::not_found("Ruta desconocida"))
+        .fallback(async || Error::not_found("Unknown route"))
         .layer(middleware::from_fn(require_csrf_header));
 
     Router::new()
@@ -86,7 +86,7 @@ fn asset(mime: &'static str, body: &'static str) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, mime)], body)
 }
 
-// ---- Seguridad ----
+// ---- Security ----
 
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
@@ -104,7 +104,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
 async fn require_csrf_header(req: Request, next: Next) -> Response {
     let read_only = matches!(*req.method(), Method::GET | Method::HEAD);
     if !read_only && !req.headers().contains_key(CSRF_HEADER) {
-        let message = format!("Falta la cabecera {CSRF_HEADER}");
+        let message = format!("Missing header {CSRF_HEADER}");
         return Error { status: StatusCode::FORBIDDEN, message }.into_response();
     }
     next.run(req).await
@@ -122,7 +122,7 @@ async fn require_session(State(app): State<App>, req: Request, next: Next) -> Re
     if session_token(req.headers()).is_some_and(|t| app.auth.valid(t)) {
         return next.run(req).await;
     }
-    Error { status: StatusCode::UNAUTHORIZED, message: "Inicia sesión".into() }.into_response()
+    Error { status: StatusCode::UNAUTHORIZED, message: "Log in first".into() }.into_response()
 }
 
 #[derive(Deserialize)]
@@ -144,11 +144,11 @@ async fn login(
             Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "user": USER }))).into_response())
         }
         Login::Denied => {
-            Err(Error { status: StatusCode::UNAUTHORIZED, message: "Usuario o contraseña incorrectos".into() })
+            Err(Error { status: StatusCode::UNAUTHORIZED, message: "Wrong user or password".into() })
         }
         Login::TooMany => Err(Error {
             status: StatusCode::TOO_MANY_REQUESTS,
-            message: "Demasiados intentos; espera unos minutos".into(),
+            message: "Too many attempts; wait a few minutes".into(),
         }),
     }
 }
@@ -161,7 +161,7 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> impl IntoResponse
     ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT)
 }
 
-// ---- Máquinas ----
+// ---- Machines ----
 
 #[derive(Deserialize)]
 struct NewVm {
@@ -173,7 +173,7 @@ struct NewVm {
 
 async fn create_vm(State(app): State<App>, Json(b): Json<NewVm>) -> Result<Accepted> {
     b.settings.validate()?;
-    Ok(app.run("crear", b.id, |m| async move { m.create(b.id, b.settings, b.disks).await.map(drop) }))
+    Ok(app.run("create", b.id, |m| async move { m.create(b.id, b.settings, b.disks).await.map(drop) }))
 }
 
 async fn get_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<VmView>> {
@@ -183,31 +183,31 @@ async fn get_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<VmVi
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Accepted> {
     app.manager.view(id)?;
     s.validate()?;
-    Ok(app.run("configurar", Some(id), |m| async move { m.update(id, s).await }))
+    Ok(app.run("configure", Some(id), |m| async move { m.update(id, s).await }))
 }
 
 async fn delete_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("eliminar", Some(id), |m| async move { m.delete(id).await }))
+    Ok(app.run("delete", Some(id), |m| async move { m.delete(id).await }))
 }
 
 async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) -> Result<Accepted> {
     app.manager.view(id)?;
     let vm = Some(id);
     Ok(match action.as_str() {
-        "start" => app.run("arrancar", vm, |m| async move { m.start(id).await }),
-        "stop" => app.run("forzar parada", vm, |m| async move { m.stop(id).await }),
-        "shutdown" => app.run("apagar", vm, |m| async move { m.shutdown(id).await }),
-        "reset" => app.run("reiniciar", vm, |m| async move { m.command(id, "system_reset").await }),
-        "pause" => app.run("pausar", vm, |m| async move { m.command(id, "stop").await }),
-        "resume" => app.run("reanudar", vm, |m| async move { m.command(id, "cont").await }),
-        _ => return Err(Error::not_found("Acción desconocida")),
+        "start" => app.run("start", vm, |m| async move { m.start(id).await }),
+        "stop" => app.run("force stop", vm, |m| async move { m.stop(id).await }),
+        "shutdown" => app.run("shut down", vm, |m| async move { m.shutdown(id).await }),
+        "reset" => app.run("reset", vm, |m| async move { m.command(id, "system_reset").await }),
+        "pause" => app.run("pause", vm, |m| async move { m.command(id, "stop").await }),
+        "resume" => app.run("resume", vm, |m| async move { m.command(id, "cont").await }),
+        _ => return Err(Error::not_found("Unknown action")),
     })
 }
 
 async fn add_disk(State(app): State<App>, Path(id): Path<u32>, Json(d): Json<Disk>) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("añadir disco", Some(id), |m| async move { m.add_disk(id, d).await }))
+    Ok(app.run("add disk", Some(id), |m| async move { m.add_disk(id, d).await }))
 }
 
 #[derive(Deserialize)]
@@ -221,7 +221,7 @@ async fn resize_disk(
     Json(b): Json<Resize>,
 ) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("ampliar disco", Some(id), |m| async move { m.resize_disk(id, index, b.size_gib).await }))
+    Ok(app.run("grow disk", Some(id), |m| async move { m.resize_disk(id, index, b.size_gib).await }))
 }
 
 #[derive(Deserialize)]
@@ -239,17 +239,17 @@ async fn create_snapshot(
     Json(b): Json<NewSnapshot>,
 ) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("crear instantánea", Some(id), |m| async move { m.snapshot_create(id, &b.name).await }))
+    Ok(app.run("create snapshot", Some(id), |m| async move { m.snapshot_create(id, &b.name).await }))
 }
 
 async fn rollback_snapshot(State(app): State<App>, Path((id, name)): Path<(u32, String)>) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("restaurar instantánea", Some(id), |m| async move { m.snapshot_rollback(id, &name).await }))
+    Ok(app.run("restore snapshot", Some(id), |m| async move { m.snapshot_rollback(id, &name).await }))
 }
 
 async fn delete_snapshot(State(app): State<App>, Path((id, name)): Path<(u32, String)>) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("eliminar instantánea", Some(id), |m| async move { m.snapshot_delete(id, &name).await }))
+    Ok(app.run("delete snapshot", Some(id), |m| async move { m.snapshot_delete(id, &name).await }))
 }
 
 async fn screen(State(app): State<App>, Path(id): Path<u32>) -> Result<impl IntoResponse> {
@@ -286,16 +286,16 @@ async fn upload_iso(State(app): State<App>, Path(name): Path<String>, body: Body
     check_iso_name(&name)?;
     let dest = app.manager.iso_dir().join(&name);
     if dest.exists() {
-        return Err(Error::conflict("Ya existe una ISO con ese nombre"));
+        return Err(Error::conflict("An ISO with that name already exists"));
     }
-    // Se sube a un temporal (create_new: dos subidas iguales no se pisan) y se renombra al acabar.
+    // Uploaded to a temporary file (create_new: two equal uploads cannot clash) and renamed at the end.
     let part = app.manager.iso_dir().join(format!("{name}.part"));
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&part)
         .await
-        .map_err(|_| Error::conflict("Ya hay una subida en curso con ese nombre"))?;
+        .map_err(|_| Error::conflict("An upload with that name is already in progress"))?;
     let _cleanup = RemoveOnDrop(part.clone());
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
@@ -307,7 +307,7 @@ async fn upload_iso(State(app): State<App>, Path(name): Path<String>, body: Body
     Ok(StatusCode::CREATED)
 }
 
-/// Borra el temporal también si el cliente corta la subida y se cancela la petición.
+/// Also deletes the temporary file if the client aborts the upload and the request is cancelled.
 struct RemoveOnDrop(std::path::PathBuf);
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
@@ -318,16 +318,16 @@ impl Drop for RemoveOnDrop {
 async fn delete_iso(State(app): State<App>, Path(name): Path<String>) -> Result<StatusCode> {
     check_iso_name(&name)?;
     if let Some(id) = app.manager.iso_in_use(&name) {
-        return Err(Error::conflict(format!("La ISO está asignada a la máquina {id}")));
+        return Err(Error::conflict(format!("The ISO is assigned to machine {id}")));
     }
     let path = app.manager.iso_dir().join(&name);
     if !path.is_file() {
-        return Err(Error::not_found("No existe esa ISO"));
+        return Err(Error::not_found("That ISO does not exist"));
     }
     tokio::fs::remove_file(path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_task(State(app): State<App>, Path(id): Path<u64>) -> Result<Json<Task>> {
-    app.tasks.get(id).map(Json).ok_or_else(|| Error::not_found("No existe esa tarea"))
+    app.tasks.get(id).map(Json).ok_or_else(|| Error::not_found("That task does not exist"))
 }

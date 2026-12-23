@@ -1,4 +1,4 @@
-//! Usuario administrador, sesiones y límite de intentos de acceso.
+//! Administrator user, sessions and login attempt limit.
 
 use crate::tasks::now;
 use anyhow::{Context, Result, anyhow, bail};
@@ -28,7 +28,7 @@ pub enum Login {
 
 pub fn random_hex(bytes: usize) -> Result<String> {
     let mut b = vec![0u8; bytes];
-    getrandom::fill(&mut b).map_err(|e| anyhow!("sin aleatoriedad del sistema: {e}"))?;
+    getrandom::fill(&mut b).map_err(|e| anyhow!("no system randomness: {e}"))?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
@@ -38,7 +38,7 @@ fn hash_file(data: &Path) -> PathBuf {
 
 pub fn set_password(data: &Path, password: &str) -> Result<()> {
     if password.chars().count() < 10 {
-        bail!("la contraseña debe tener al menos 10 caracteres");
+        bail!("the password must have at least 10 characters");
     }
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|e| anyhow!("{e}"))?;
@@ -48,7 +48,7 @@ pub fn set_password(data: &Path, password: &str) -> Result<()> {
 }
 
 impl Auth {
-    /// Carga la contraseña. En el primer arranque genera una y la devuelve para mostrarla.
+    /// Loads the password. On first start, generates one and returns it so it can be shown.
     pub fn load(data: &Path) -> Result<(Self, Option<String>)> {
         let file = hash_file(data);
         let generated = if file.exists() {
@@ -58,15 +58,15 @@ impl Auth {
             set_password(data, &p)?;
             Some(p)
         };
-        let hash = std::fs::read_to_string(&file).context("no se pudo leer admin.hash")?;
-        PasswordHash::new(&hash).map_err(|e| anyhow!("admin.hash está dañado: {e}"))?;
+        let hash = std::fs::read_to_string(&file).context("could not read admin.hash")?;
+        PasswordHash::new(&hash).map_err(|e| anyhow!("admin.hash is damaged: {e}"))?;
         Ok((Self { hash, sessions: Default::default(), failures: Default::default() }, generated))
     }
 
-    /// Costosa a propósito (Argon2): llamar desde `spawn_blocking`.
+    /// Expensive on purpose (Argon2): call it from `spawn_blocking`.
     pub fn login(&self, ip: IpAddr, user: &str, password: &str) -> Result<Login> {
         {
-            // El intento se cuenta antes de verificar para que las peticiones paralelas no salten el límite.
+            // The attempt is counted before verifying so that parallel requests cannot bypass the limit.
             let mut f = self.failures.lock().unwrap();
             f.retain(|_, (_, since)| now() < *since + WINDOW_SECS);
             let e = f.entry(ip).or_insert((0, now()));

@@ -1,5 +1,5 @@
-//! Cliente mínimo de QMP, el protocolo de control de QEMU (JSON por líneas).
-//! Se mantiene una conexión por VM, porque QEMU solo atiende a un cliente a la vez.
+//! Minimal client for QMP, the QEMU control protocol (line-delimited JSON).
+//! One connection is kept per VM, because QEMU serves only one client at a time.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -12,9 +12,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Endpoint {
-    /// Puerto en 127.0.0.1 (Windows).
+    /// Port on 127.0.0.1 (Windows).
     Tcp(u16),
-    /// Socket Unix dentro del directorio de datos.
+    /// Unix socket inside the data folder.
     Unix(String),
 }
 
@@ -31,20 +31,20 @@ impl Client {
         let (rx, tx) = tokio::io::split(stream);
         let mut c = Self { lines: BufReader::new(rx).lines(), tx };
         if c.read().await?.get("QMP").is_none() {
-            bail!("saludo QMP inesperado");
+            bail!("unexpected QMP greeting");
         }
         if let Err(e) = c.execute("qmp_capabilities", None).await? {
-            bail!("QMP rechazó la conexión: {e}");
+            bail!("QMP refused the connection: {e}");
         }
         Ok(c)
     }
 
     async fn read(&mut self) -> Result<Value> {
-        let line = self.lines.next_line().await?.context("QEMU cerró la conexión")?;
+        let line = self.lines.next_line().await?.context("QEMU closed the connection")?;
         Ok(serde_json::from_str(&line)?)
     }
 
-    /// Error externo: transporte roto. Error interno: QEMU rechazó la orden.
+    /// Outer error: broken transport. Inner error: QEMU rejected the command.
     async fn execute(&mut self, cmd: &str, args: Option<Value>) -> Result<Result<Value, String>> {
         let mut req = json!({ "execute": cmd });
         if let Some(a) = args {
@@ -54,9 +54,9 @@ impl Client {
         loop {
             let mut msg = self.read().await?;
             if let Some(e) = msg.get("error") {
-                return Ok(Err(e["desc"].as_str().unwrap_or("error de QEMU").into()));
+                return Ok(Err(e["desc"].as_str().unwrap_or("QEMU error").into()));
             }
-            // Todo lo demás son eventos asíncronos.
+            // Everything else is an asynchronous event.
             if let Some(r) = msg.get_mut("return") {
                 return Ok(Ok(r.take()));
             }
@@ -70,19 +70,19 @@ async fn connect(ep: &Endpoint) -> Result<Client> {
         #[cfg(unix)]
         Endpoint::Unix(path) => Box::new(tokio::net::UnixStream::connect(path).await?),
         #[cfg(not(unix))]
-        Endpoint::Unix(_) => bail!("los sockets Unix no están disponibles en este sistema"),
+        Endpoint::Unix(_) => bail!("Unix sockets are not available on this system"),
     };
     Client::new(stream).await
 }
 
-/// Conexión reutilizable. Tras un fallo de transporte se descarta y la siguiente orden reconecta.
+/// Reusable connection. After a transport failure it is dropped and the next command reconnects.
 #[derive(Default)]
 pub struct Connection(Option<Client>);
 
 impl Connection {
     pub async fn execute(&mut self, ep: &Endpoint, cmd: &str, args: Option<Value>) -> Result<Value> {
-        // Se saca de `self` mientras se usa: si la petición se cancela a medias, la conexión
-        // se cierra en lugar de quedar con una respuesta pendiente.
+        // Taken out of `self` while in use: if the request is cancelled halfway, the connection
+        // is closed instead of being left with a pending reply.
         let mut client = self.0.take();
         let reply = tokio::time::timeout(TIMEOUT, async {
             let c = match &mut client {
@@ -92,7 +92,7 @@ impl Connection {
             c.execute(cmd, args).await
         })
         .await
-        .context("QEMU no respondió a tiempo")??;
+        .context("QEMU did not answer in time")??;
         self.0 = client;
         reply.map_err(|e| anyhow::anyhow!("{cmd}: {e}"))
     }

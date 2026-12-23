@@ -1,4 +1,4 @@
-//! Cuándo reintentar un módulo que falla. Lógica pura: el reloj y el azar vienen de fuera.
+//! When to retry a failing module. Pure logic: the clock and the randomness come from outside.
 
 use crate::config::Policy;
 use std::collections::VecDeque;
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 pub struct Retry {
     pub delay: Duration,
-    /// Ha fallado demasiado: solo se reintenta de tarde en tarde.
+    /// It has failed too often: it is only retried once in a while.
     pub failed: bool,
 }
 
@@ -19,14 +19,14 @@ pub struct Backoff {
 }
 
 impl Backoff {
-    /// Anota un fallo. `jitter` va de 0 a 1 y evita que varios módulos reintenten a la vez.
+    /// Records a failure. `jitter` goes from 0 to 1 and keeps several modules from retrying at once.
     pub fn failure(&mut self, p: &Policy, now: Instant, jitter: f64) -> Retry {
         self.streak = self.streak.saturating_add(1);
         self.recent.push_back(now);
         while self.recent.front().is_some_and(|t| now.duration_since(*t) > p.failure_window()) {
             self.recent.pop_front();
         }
-        // Una vez en «failed» solo se sale con un rato sano, aunque la ventana se vacíe.
+        // Once "failed", only a healthy period gets it out, even if the window empties.
         self.failed |= self.recent.len() >= p.max_failures as usize;
         while self.recent.len() > p.max_failures as usize {
             self.recent.pop_front();
@@ -36,11 +36,11 @@ impl Backoff {
         } else {
             (p.restart_base_secs * 2f64.powi(self.streak.min(64) as i32 - 1)).min(p.restart_max_secs)
         };
-        // Entre la mitad y el total: siempre hay una espera mínima.
+        // Between half and the full value: there is always a minimum wait.
         Retry { delay: Duration::from_secs_f64(base * (0.5 + jitter.clamp(0.0, 1.0) / 2.0)), failed: self.failed }
     }
 
-    /// El módulo lleva un rato sano: se olvida lo anterior.
+    /// The module has been healthy for a while: the past is forgotten.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -50,7 +50,7 @@ impl Backoff {
     }
 }
 
-/// Azar suficiente para repartir reintentos (no sirve para nada criptográfico).
+/// Random enough to spread retries (not suitable for anything cryptographic).
 pub fn jitter() -> f64 {
     std::hash::RandomState::new().build_hasher().finish() as f64 / u64::MAX as f64
 }
@@ -71,11 +71,11 @@ mod tests {
     }
 
     #[test]
-    fn crece_se_limita_y_pasa_a_failed() {
+    fn grows_is_capped_and_becomes_failed() {
         let (p, t, mut b) = (policy(), Instant::now(), Backoff::default());
         let r: Vec<_> = (0..6).map(|_| b.failure(&p, t, 1.0)).map(|r| (r.delay.as_secs(), r.failed)).collect();
         assert_eq!(r, [(1, false), (2, false), (4, false), (5, false), (300, true), (300, true)]);
-        // Sigue en «failed» aunque los fallos viejos salgan de la ventana.
+        // Still "failed" even when the old failures leave the window.
         assert!(b.failure(&p, t + Duration::from_secs(1000), 1.0).failed);
         b.reset();
         let r = b.failure(&p, t + Duration::from_secs(1001), 1.0);
@@ -83,13 +83,13 @@ mod tests {
     }
 
     #[test]
-    fn los_fallos_espaciados_no_cuentan() {
+    fn spaced_out_failures_do_not_count() {
         let (p, t, mut b) = (policy(), Instant::now(), Backoff::default());
         assert!((0..50).all(|i| !b.failure(&p, t + Duration::from_secs(i * 60), 1.0).failed));
     }
 
     #[test]
-    fn el_jitter_queda_en_rango() {
+    fn jitter_stays_in_range() {
         let (p, t) = (policy(), Instant::now());
         assert_eq!(Backoff::default().failure(&p, t, 0.0).delay, Duration::from_millis(500));
         let v: Vec<_> = (0..100).map(|_| jitter()).collect();

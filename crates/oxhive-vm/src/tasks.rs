@@ -1,4 +1,4 @@
-//! Registro de operaciones: cada cambio se ejecuta como tarea y queda anotado.
+//! Operation log: every change runs as a task and is recorded.
 
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ impl Tasks {
         Self { list: Mutex::new(list), file }
     }
 
-    /// Más recientes primero.
+    /// Most recent first.
     pub fn list(&self) -> Vec<Task> {
         self.list.lock().unwrap().iter().rev().cloned().collect()
     }
@@ -59,7 +59,7 @@ impl Tasks {
         self.list.lock().unwrap().iter().find(|t| t.id == id).cloned()
     }
 
-    /// Lanza la operación desligada de la petición HTTP: si el cliente se va, termina igual.
+    /// Runs the operation detached from the HTTP request: it completes even if the client leaves.
     pub fn spawn<F>(self: &Arc<Self>, action: &str, vm: Option<u32>, user: &str, work: F) -> u64
     where
         F: Future<Output = Result<()>> + Send + 'static,
@@ -85,13 +85,13 @@ impl Tasks {
             id
         };
         let this = self.clone();
-        // Tarea anidada para que un pánico también quede registrado como error.
+        // Nested task so that a panic is also recorded as an error.
         let work = tokio::spawn(work);
         tokio::spawn(async move {
             let (state, message) = match work.await {
                 Ok(Ok(())) => (State::Ok, None),
                 Ok(Err(e)) => (State::Error, Some(e.message)),
-                Err(e) => (State::Error, Some(format!("fallo interno: {e}"))),
+                Err(e) => (State::Error, Some(format!("internal failure: {e}"))),
             };
             this.finish(id, state, message);
         });
@@ -104,14 +104,14 @@ impl Tasks {
         t.state = state;
         t.message = message;
         t.ended = Some(now());
-        let line = serde_json::to_string(t).expect("una tarea siempre es serializable");
+        let line = serde_json::to_string(t).expect("a task is always serialisable");
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.file)
             .and_then(|mut f| writeln!(f, "{line}"));
         if let Err(e) = written {
-            eprintln!("No se pudo guardar el registro de tareas: {e}");
+            eprintln!("Could not save the task log: {e}");
         }
     }
 }

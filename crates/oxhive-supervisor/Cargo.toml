@@ -3,7 +3,7 @@ name = "oxhive-supervisor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lanza los módulos de Oxhive como procesos aislados, los vigila y los reinicia"
+description = "Starts the Oxhive modules as isolated processes, watches them and restarts them"
 publish.workspace = true
 
 [lib]

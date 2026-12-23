@@ -1,7 +1,7 @@
-//! Ciclo de vida de las máquinas virtuales.
+//! Virtual machine lifecycle.
 //!
-//! Regla principal: una VM se considera parada solo cuando su proceso ha muerto.
-//! Mientras exista, no se tocan sus discos aunque QMP no responda.
+//! Main rule: a VM is considered stopped only once its process is dead.
+//! While it exists, its disks are not touched even if QMP does not answer.
 
 use crate::error::{Error, Result};
 use crate::model::{Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, Settings, Vm, is_safe_name};
@@ -37,7 +37,7 @@ fn unknown() -> String {
 struct Entry {
     vm: RwLock<Vm>,
     runtime: RwLock<Option<Runtime>>,
-    /// Serializa las operaciones que cambian la VM.
+    /// Serialises the operations that change the VM.
     op: tokio::sync::Mutex<()>,
     qmp: tokio::sync::Mutex<qmp::Connection>,
 }
@@ -47,7 +47,7 @@ pub struct VmView {
     #[serde(flatten)]
     vm: Vm,
     status: String,
-    /// Porcentaje sobre el total de núcleos asignados.
+    /// Percentage of all assigned cores.
     cpu_percent: f32,
     memory_used: u64,
 }
@@ -62,7 +62,7 @@ pub struct Snapshot {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Input {
     Key { code: String, down: bool },
-    /// Coordenadas absolutas, 0..=32767.
+    /// Absolute coordinates, 0..=32767.
     Move { x: u16, y: u16 },
     Button { button: Button, down: bool },
 }
@@ -89,7 +89,7 @@ pub struct Manager {
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).with_context(|| format!("no se pudo escribir {}", tmp.display()))?;
+    let mut f = std::fs::File::create(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
@@ -113,12 +113,12 @@ impl Entry {
     fn require_stopped(&self) -> Result<()> {
         match self.runtime() {
             None => Ok(()),
-            Some(_) => Err(Error::conflict("La máquina debe estar parada para hacer esto")),
+            Some(_) => Err(Error::conflict("The machine must be stopped to do this")),
         }
     }
 
     async fn qmp(&self, cmd: &str, args: Option<Value>) -> Result<Value> {
-        let rt = self.runtime().ok_or_else(|| Error::conflict("La máquina no está en marcha"))?;
+        let rt = self.runtime().ok_or_else(|| Error::conflict("The machine is not running"))?;
         Ok(self.qmp.lock().await.execute(&rt.qmp, cmd, args).await?)
     }
 }
@@ -136,13 +136,13 @@ impl Manager {
             };
             let file = dir.join("config.json");
             if !file.exists() {
-                eprintln!("Aviso: {} no tiene config.json, se ignora", dir.display());
+                eprintln!("Warning: {} has no config.json, ignoring it", dir.display());
                 continue;
             }
             let vm: Vm = serde_json::from_slice(&std::fs::read(&file)?)
-                .with_context(|| format!("configuración dañada: {}", file.display()))?;
-            anyhow::ensure!(vm.id == id, "el id de {} no coincide con su carpeta", file.display());
-            // VMs que siguieron en marcha tras cerrar el servidor; el sondeo confirma si aún viven.
+                .with_context(|| format!("damaged configuration: {}", file.display()))?;
+            anyhow::ensure!(vm.id == id, "the id in {} does not match its folder", file.display());
+            // VMs that kept running after the server closed; polling confirms whether they are still alive.
             let rt = std::fs::read(dir.join("runtime.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
             vms.insert(id, Entry::new(vm, rt));
         }
@@ -166,7 +166,7 @@ impl Manager {
 
     fn entry(&self, id: u32) -> Result<Arc<Entry>> {
         let vms = self.vms.read().unwrap();
-        vms.get(&id).cloned().ok_or_else(|| Error::not_found(format!("No existe la máquina {id}")))
+        vms.get(&id).cloned().ok_or_else(|| Error::not_found(format!("Machine {id} does not exist")))
     }
 
     fn entries(&self) -> Vec<Arc<Entry>> {
@@ -214,9 +214,9 @@ impl Manager {
         })
     }
 
-    // ---- Procesos ----
+    // ---- Processes ----
 
-    /// Uso de CPU y memoria si `pid` sigue siendo un proceso de QEMU.
+    /// CPU and memory usage if `pid` is still a QEMU process.
     fn probe(&self, pid: u32) -> Option<(f32, u64)> {
         let pid = Pid::from_u32(pid);
         let mut sys = self.sys.lock().unwrap();
@@ -228,14 +228,14 @@ impl Manager {
 
     fn clear_runtime(&self, entry: &Entry, pid: u32) {
         let mut rt = entry.runtime.write().unwrap();
-        // Puede haberse reiniciado entretanto con otro proceso.
+        // It may have been restarted with another process in the meantime.
         if rt.as_ref().is_some_and(|r| r.pid == pid) {
             let _ = std::fs::remove_file(self.vm_dir(entry.vm().id).join("runtime.json"));
             *rt = None;
         }
     }
 
-    /// Actualiza estado y métricas de una VM.
+    /// Updates the status and metrics of a VM.
     async fn refresh(&self, entry: &Entry) {
         let Some(rt) = entry.runtime() else { return };
         let Some((cpu, memory)) = self.probe(rt.pid) else {
@@ -252,7 +252,7 @@ impl Manager {
         }
     }
 
-    /// Descarta datos de ejecución heredados cuyo PID pertenece ya a otra cosa.
+    /// Discards inherited runtime data whose PID now belongs to something else.
     async fn adopt(&self) {
         for e in self.entries() {
             let Some(rt) = e.runtime() else { continue };
@@ -281,18 +281,18 @@ impl Manager {
         }
     }
 
-    /// Suelta las conexiones con QEMU para que otro proceso pueda tomar el control.
+    /// Releases the QEMU connections so that another process can take control.
     pub async fn disconnect(&self) {
         for e in self.entries() {
             e.qmp.lock().await.close();
         }
     }
 
-    // ---- Creación y configuración ----
+    // ---- Creation and configuration ----
 
     fn check_iso(&self, s: &Settings) -> Result<()> {
         match &s.iso {
-            Some(iso) if !self.iso_dir().join(iso).is_file() => Err(Error::bad(format!("No existe la ISO {iso}"))),
+            Some(iso) if !self.iso_dir().join(iso).is_file() => Err(Error::bad(format!("ISO {iso} does not exist"))),
             _ => Ok(()),
         }
     }
@@ -300,7 +300,7 @@ impl Manager {
     async fn create_disk(&self, dir: &Path, index: usize, disk: &Disk) -> Result<()> {
         let path = disk_path(dir, index);
         if path.exists() {
-            return Err(Error::conflict(format!("Ya existe {}", path.display())));
+            return Err(Error::conflict(format!("{} already exists", path.display())));
         }
         let size = format!("{}G", disk.size_gib);
         qemu::img(&self.tools, ["create".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()])
@@ -312,7 +312,7 @@ impl Manager {
         settings.validate()?;
         self.check_iso(&settings)?;
         if disks.len() > MAX_DISKS {
-            return Err(Error::bad(format!("Máximo {MAX_DISKS} discos")));
+            return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
         disks.iter().try_for_each(Disk::validate)?;
 
@@ -320,11 +320,11 @@ impl Manager {
         let free = |id: u32| !self.vms.read().unwrap().contains_key(&id) && !self.vm_dir(id).exists();
         let id = match id {
             Some(id) if !(MIN_ID..=MAX_ID).contains(&id) => {
-                return Err(Error::bad(format!("El id debe estar entre {MIN_ID} y {MAX_ID}")));
+                return Err(Error::bad(format!("The id must be between {MIN_ID} and {MAX_ID}")));
             }
-            Some(id) if !free(id) => return Err(Error::conflict(format!("El id {id} ya está en uso"))),
+            Some(id) if !free(id) => return Err(Error::conflict(format!("Id {id} is already in use"))),
             Some(id) => id,
-            None => (MIN_ID..=MAX_ID).find(|id| free(*id)).ok_or_else(|| Error::conflict("No quedan ids libres"))?,
+            None => (MIN_ID..=MAX_ID).find(|id| free(*id)).ok_or_else(|| Error::conflict("No free ids left"))?,
         };
 
         let dir = self.vm_dir(id);
@@ -344,7 +344,7 @@ impl Manager {
                 Ok(id)
             }
             Err(e) => {
-                // La carpeta la acabamos de crear nosotros.
+                // We have just created this folder ourselves.
                 let _ = std::fs::remove_dir_all(&dir);
                 Err(e)
             }
@@ -364,7 +364,7 @@ impl Manager {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         e.require_stopped()?;
-        // Se quita antes de la lista para que nadie la arranque a medio borrar.
+        // Removed from the list first so that nobody starts it half-deleted.
         self.vms.write().unwrap().remove(&id);
         if let Err(err) = tokio::fs::remove_dir_all(self.vm_dir(id)).await {
             if self.vm_dir(id).join("config.json").exists() {
@@ -382,7 +382,7 @@ impl Manager {
         e.require_stopped()?;
         let mut vm = e.vm();
         if vm.disks.len() >= MAX_DISKS {
-            return Err(Error::bad(format!("Máximo {MAX_DISKS} discos")));
+            return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
         self.create_disk(&self.vm_dir(id), vm.disks.len(), &disk).await?;
         vm.disks.push(disk);
@@ -394,9 +394,9 @@ impl Manager {
         let _op = e.op.lock().await;
         e.require_stopped()?;
         let mut vm = e.vm();
-        let disk = vm.disks.get_mut(index).ok_or_else(|| Error::not_found("No existe ese disco"))?;
+        let disk = vm.disks.get_mut(index).ok_or_else(|| Error::not_found("That disk does not exist"))?;
         if size_gib <= disk.size_gib {
-            return Err(Error::bad("Los discos solo se pueden ampliar"));
+            return Err(Error::bad("Disks can only grow"));
         }
         disk.size_gib = size_gib;
         disk.validate()?;
@@ -407,7 +407,7 @@ impl Manager {
         self.save(&e, vm)
     }
 
-    // ---- Encendido ----
+    // ---- Power ----
 
     fn pick_endpoint(&self, id: u32) -> anyhow::Result<Endpoint> {
         if cfg!(unix) {
@@ -422,16 +422,16 @@ impl Manager {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         if e.runtime().is_some() {
-            return Err(Error::conflict("La máquina ya está en marcha"));
+            return Err(Error::conflict("The machine is already running"));
         }
-        // Pudo borrarse mientras esperábamos el turno.
+        // It may have been deleted while we waited for our turn.
         self.entry(id)?;
         let vm = e.vm();
         self.check_iso(&vm.settings)?;
         if let Network::User { forwards } = &vm.settings.network {
             for f in forwards {
                 if std::net::TcpListener::bind(("127.0.0.1", f.host)).is_err() {
-                    return Err(Error::conflict(format!("El puerto {} del host está ocupado", f.host)));
+                    return Err(Error::conflict(format!("Host port {} is in use", f.host)));
                 }
             }
         }
@@ -439,10 +439,10 @@ impl Manager {
         let dir = self.vm_dir(id);
         if vm.settings.firmware == Firmware::Uefi {
             let (_, template) =
-                self.tools.uefi.as_ref().ok_or_else(|| Error::bad("No encuentro el firmware UEFI de QEMU en este equipo"))?;
+                self.tools.uefi.as_ref().ok_or_else(|| Error::bad("Cannot find the QEMU UEFI firmware on this machine"))?;
             let vars = qemu::vars_path(&dir);
             if !vars.exists() {
-                // Por contenido y no con copy(): la plantilla puede ser de solo lectura.
+                // By content rather than copy(): the template may be read-only.
                 write_atomic(&vars, &std::fs::read(template)?)?;
             }
         }
@@ -456,8 +456,8 @@ impl Manager {
             .stdout(log.try_clone()?)
             .stderr(log);
         qemu::detach(&mut cmd);
-        let mut child = cmd.spawn().context("no se pudo ejecutar QEMU")?;
-        let pid = child.id().context("QEMU terminó al arrancar")?;
+        let mut child = cmd.spawn().context("could not run QEMU")?;
+        let pid = child.id().context("QEMU exited on startup")?;
         let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0 };
         if let Err(err) = write_atomic(&dir.join("runtime.json"), &serde_json::to_vec(&rt)?) {
             let _ = child.kill().await;
@@ -470,7 +470,7 @@ impl Manager {
         let failure = loop {
             if child.try_wait()?.is_some() {
                 let text = std::fs::read(&log_path).unwrap_or_default();
-                break format!("QEMU terminó al arrancar: {}", String::from_utf8_lossy(&text).trim());
+                break format!("QEMU exited on startup: {}", String::from_utf8_lossy(&text).trim());
             }
             if e.qmp("query-status", None).await.is_ok() {
                 let (this, e2) = (self.clone(), e.clone());
@@ -483,7 +483,7 @@ impl Manager {
             }
             if Instant::now() > deadline {
                 let _ = child.kill().await;
-                break "QEMU no respondió tras arrancar".to_string();
+                break "QEMU did not answer after starting".to_string();
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
@@ -491,11 +491,11 @@ impl Manager {
         Err(anyhow::anyhow!(failure).into())
     }
 
-    /// Apagado inmediato, como quitar el cable.
+    /// Immediate power-off, like pulling the plug.
     pub async fn stop(&self, id: u32) -> Result<()> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
-        let rt = e.runtime().ok_or_else(|| Error::conflict("La máquina ya está parada"))?;
+        let rt = e.runtime().ok_or_else(|| Error::conflict("The machine is already stopped"))?;
         let _ = e.qmp("quit", None).await;
         for i in 0..100 {
             if self.probe(rt.pid).is_none() {
@@ -509,25 +509,25 @@ impl Manager {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Err(anyhow::anyhow!("El proceso {} de QEMU no termina", rt.pid).into())
+        Err(anyhow::anyhow!("QEMU process {} does not exit", rt.pid).into())
     }
 
-    /// Pide el apagado por ACPI y espera a que el sistema invitado lo complete.
+    /// Requests an ACPI shutdown and waits for the guest to complete it.
     pub async fn shutdown(&self, id: u32) -> Result<()> {
         let e = self.entry(id)?;
-        let pid = e.runtime().ok_or_else(|| Error::conflict("La máquina ya está parada"))?.pid;
+        let pid = e.runtime().ok_or_else(|| Error::conflict("The machine is already stopped"))?.pid;
         self.command(id, "system_powerdown").await?;
-        // Sin retener `op`: así se puede forzar la parada mientras tanto.
+        // Without holding `op`, so a forced stop is possible in the meantime.
         for _ in 0..120 {
             if e.runtime().is_none_or(|r| r.pid != pid) {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        Err(anyhow::anyhow!("El sistema invitado no se apagó en 60 s; puedes forzar la parada").into())
+        Err(anyhow::anyhow!("The guest did not shut down within 60 s; you can force it to stop").into())
     }
 
-    /// Órdenes QMP simples: `stop`, `cont`, `system_reset`, `system_powerdown`.
+    /// Simple QMP commands: `stop`, `cont`, `system_reset`, `system_powerdown`.
     pub async fn command(&self, id: u32, cmd: &str) -> Result<()> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
@@ -536,7 +536,7 @@ impl Manager {
         Ok(())
     }
 
-    // ---- Instantáneas (con la VM parada) ----
+    // ---- Snapshots (while the VM is stopped) ----
 
     async fn disk_snapshots(&self, path: &Path) -> Result<Vec<Snapshot>> {
         let out = qemu::img(&self.tools, ["info".as_ref(), "--output=json".as_ref(), path.as_os_str()]).await?;
@@ -566,16 +566,16 @@ impl Manager {
         Ok(())
     }
 
-    /// Comprueba el estado y devuelve, por disco, si ya contiene la instantánea.
+    /// Checks the state and returns, per disk, whether it already contains the snapshot.
     async fn snapshot_presence(&self, e: &Entry, name: &str) -> Result<Vec<(PathBuf, bool)>> {
         e.require_stopped()?;
-        // Sin dígitos solos: qemu-img los confundiría con el id interno.
+        // Not digits only: qemu-img would mistake them for the internal id.
         if !is_safe_name(name, 40) || name.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::bad("Nombre no válido: hasta 40 letras, números, «.», «-» o «_», con alguna letra"));
+            return Err(Error::bad("Invalid name: up to 40 letters, digits, '.', '-' or '_', with at least one letter"));
         }
         let vm = e.vm();
         if vm.disks.is_empty() {
-            return Err(Error::bad("La máquina no tiene discos"));
+            return Err(Error::bad("The machine has no disks"));
         }
         let mut out = vec![];
         for i in 0..vm.disks.len() {
@@ -591,7 +591,7 @@ impl Manager {
         let _op = e.op.lock().await;
         let disks = self.snapshot_presence(&e, name).await?;
         if disks.iter().any(|(_, has)| *has) {
-            return Err(Error::conflict(format!("Ya existe la instantánea {name}")));
+            return Err(Error::conflict(format!("Snapshot {name} already exists")));
         }
         for (i, (p, _)) in disks.iter().enumerate() {
             if let Err(err) = self.snapshot_cmd("-c", name, p).await {
@@ -609,12 +609,12 @@ impl Manager {
         let _op = e.op.lock().await;
         let disks = self.snapshot_presence(&e, name).await?;
         if !disks.iter().all(|(_, has)| *has) {
-            return Err(Error::conflict(format!("La instantánea {name} no existe en todos los discos")));
+            return Err(Error::conflict(format!("Snapshot {name} does not exist on all disks")));
         }
         for (p, _) in &disks {
             self.snapshot_cmd("-a", name, p).await?;
         }
-        // Volver atrás puede cambiar el tamaño del disco si se amplió después.
+        // Rolling back may change the disk size if it was grown afterwards.
         let mut vm = e.vm();
         for (d, (p, _)) in vm.disks.iter_mut().zip(&disks) {
             let out = qemu::img(&self.tools, ["info".as_ref(), "--output=json".as_ref(), p.as_os_str()]).await?;
@@ -630,7 +630,7 @@ impl Manager {
         let _op = e.op.lock().await;
         let disks = self.snapshot_presence(&e, name).await?;
         if !disks.iter().any(|(_, has)| *has) {
-            return Err(Error::not_found(format!("No existe la instantánea {name}")));
+            return Err(Error::not_found(format!("Snapshot {name} does not exist")));
         }
         for (p, _) in disks.iter().filter(|(_, has)| *has) {
             self.snapshot_cmd("-d", name, p).await?;
@@ -638,14 +638,14 @@ impl Manager {
         Ok(())
     }
 
-    // ---- Consola ----
+    // ---- Console ----
 
-    /// Captura de pantalla en PNG.
+    /// PNG screenshot.
     pub async fn screen(&self, id: u32) -> Result<Vec<u8>> {
         let e = self.entry(id)?;
-        let rt = e.runtime().ok_or_else(|| Error::conflict("La máquina no está en marcha"))?;
+        let rt = e.runtime().ok_or_else(|| Error::conflict("The machine is not running"))?;
         let path = self.vm_dir(id).join("screen.png");
-        // El cerrojo cubre también la lectura para no mezclar capturas simultáneas.
+        // The lock also covers the read so that simultaneous screenshots do not mix.
         let mut qmp = e.qmp.lock().await;
         let args = json!({ "filename": path.to_string_lossy(), "format": "png" });
         qmp.execute(&rt.qmp, "screendump", Some(args)).await?;

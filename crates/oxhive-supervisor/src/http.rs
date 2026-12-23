@@ -1,4 +1,4 @@
-//! Estado por HTTP (solo lectura) y un cliente mínimo para loopback.
+//! Status over HTTP (read-only) and a minimal loopback client.
 
 use crate::supervisor::{ModuleStatus, StatusReader};
 use anyhow::{Context, Result, bail, ensure};
@@ -22,7 +22,7 @@ pub fn router(reader: StatusReader) -> Router {
     )
 }
 
-/// Sirve el estado. Si el puerto está ocupado, los módulos funcionan igual y se reintenta.
+/// Serves the status. If the port is taken, the modules work all the same and it is retried.
 pub async fn serve(addr: SocketAddr, reader: StatusReader) {
     let mut warned = false;
     loop {
@@ -34,14 +34,14 @@ pub async fn serve(addr: SocketAddr, reader: StatusReader) {
             Err(e) => Err(e),
         };
         if let Err(e) = result && !warned {
-            crate::note(format_args!("no puedo servir el estado en {addr}: {e}; seguiré intentándolo"));
+            crate::note(format_args!("cannot serve the status on {addr}: {e}; will keep trying"));
             warned = true;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
-/// GET que exige un 200. Sin `body` vuelve en cuanto llega la línea de estado.
+/// GET that requires a 200. Without `body`, returns as soon as the status line arrives.
 pub async fn fetch(addr: SocketAddr, path: &str, body: bool, timeout: Duration) -> Result<Vec<u8>> {
     let work = async {
         let mut s = TcpStream::connect(addr).await?;
@@ -53,22 +53,22 @@ pub async fn fetch(addr: SocketAddr, path: &str, body: bool, timeout: Duration) 
             if n == 0 || (!body && buf.contains(&b'\n')) {
                 break;
             }
-            ensure!(buf.len() < 1 << 20, "respuesta demasiado grande");
+            ensure!(buf.len() < 1 << 20, "response too large");
         }
         let line = buf.split(|b| *b == b'\n').next().unwrap_or_default();
         let code = line.split(|b| b.is_ascii_whitespace()).nth(1).unwrap_or_default();
         if !line.starts_with(b"HTTP/1.") || code != b"200" {
-            bail!("respuesta inesperada: {}", String::from_utf8_lossy(&line[..line.len().min(60)]).trim().escape_debug());
+            bail!("unexpected response: {}", String::from_utf8_lossy(&line[..line.len().min(60)]).trim().escape_debug());
         }
         let start = buf.windows(4).position(|w| w == b"\r\n\r\n").map_or(buf.len(), |i| i + 4);
         Ok(buf.split_off(start))
     };
-    tokio::time::timeout(timeout, work).await.context("sin respuesta a tiempo")?
+    tokio::time::timeout(timeout, work).await.context("no answer in time")?
 }
 
 pub async fn fetch_status(addr: SocketAddr) -> Result<Status> {
     let body = fetch(addr, "/status", true, Duration::from_secs(5))
         .await
-        .with_context(|| format!("no hay respuesta de oxhive en {addr}; ¿está en marcha?"))?;
-    serde_json::from_slice(&body).context("la respuesta no es de oxhive")
+        .with_context(|| format!("no answer from oxhive on {addr}; is it running?"))?;
+    serde_json::from_slice(&body).context("the response is not from oxhive")
 }

@@ -33,7 +33,7 @@ svg.icon { width: 1.25em; height: 1.25em; flex: none; fill: none; stroke: curren
 .grow { flex: 1; min-width: 0; }
 :focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px; }
 
-/* Estructura */
+/* Layout */
 .shell { display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: 100dvh; }
 .side { position: sticky; top: 0; height: 100dvh; padding: 1.35rem .8rem 1rem; display: flex; flex-direction: column; gap: 1.4rem; background: var(--side); backdrop-filter: blur(24px) saturate(1.6); border-right: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: .6rem; padding: 0 .6rem; font-size: 1.1rem; font-weight: 700; letter-spacing: -.02em; }
@@ -49,7 +49,7 @@ main { width: 100%; max-width: 1120px; margin: 0 auto; padding: 2.4rem 2.2rem 4r
 .title { flex: 1 1 150px; min-width: 0; display: grid; gap: .3rem; }
 .back { display: inline-flex; align-items: center; gap: .2rem; margin: 0 0 .7rem -.3rem; color: var(--accent); font-weight: 500; }
 
-/* Controles */
+/* Controls */
 button { font: inherit; font-weight: 500; color: inherit; border: 0; cursor: pointer; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 36px; padding: .4rem 1rem; border-radius: 99px; background: var(--fill); white-space: nowrap; transition: background .15s, transform .15s var(--ease); }
 .btn:hover:not(:disabled) { background: var(--fill-strong); }
@@ -71,7 +71,7 @@ details.menu > summary::-webkit-details-marker { display: none; }
 .pop button:hover:not(:disabled) { background: var(--fill); }
 .pop button:disabled { opacity: .4; cursor: default; }
 
-/* Tarjetas y listas */
+/* Cards and lists */
 .card { background: var(--card); border-radius: 16px; box-shadow: var(--shadow); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; margin-bottom: 1.6rem; }
 .tile { padding: 1.05rem 1.2rem; display: grid; gap: .3rem; align-content: start; }
@@ -107,7 +107,7 @@ details.menu > summary::-webkit-details-marker { display: none; }
 .state.paused::before, .state.busy::before { background: var(--warn); }
 .state.failed::before { background: var(--bad); }
 
-/* Consola */
+/* Console */
 .console { padding: .7rem; }
 .screen { background: #050606; border-radius: 10px; overflow: hidden; aspect-ratio: 16 / 10; max-height: 68dvh; width: 100%; display: grid; place-items: center; color: #9ea8a5; }
 .screen:fullscreen { max-height: none; border-radius: 0; }
@@ -115,7 +115,7 @@ details.menu > summary::-webkit-details-marker { display: none; }
 .screen:focus-within { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 60%, transparent); }
 .console footer { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .7rem .3rem .1rem .5rem; font-size: .9rem; }
 
-/* Formularios y diálogos */
+/* Forms and dialogs */
 label { display: grid; gap: .35rem; font-size: .88rem; font-weight: 500; color: var(--muted); }
 input, select { font: inherit; font-size: 1rem; color: var(--text); width: 100%; min-height: 40px; padding: .45rem .8rem; border: 1px solid transparent; border-radius: 10px; background: var(--fill); }
 select option { background: var(--card); color: var(--text); }

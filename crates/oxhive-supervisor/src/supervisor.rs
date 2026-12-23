@@ -15,12 +15,12 @@ use tokio::time::sleep;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
-    /// Lanzado, aún sin responder a healthz.
+    /// Started, not yet answering healthz.
     Starting,
     Running,
-    /// Esperando para reiniciarlo.
+    /// Waiting to restart it.
     Backoff,
-    /// Falla sin parar: se reintenta de tarde en tarde.
+    /// Keeps failing: retried once in a while.
     Failed,
     Stopping,
     Stopped,
@@ -31,17 +31,17 @@ pub struct ModuleStatus {
     pub name: String,
     pub state: State,
     pub pid: Option<u32>,
-    /// Última comprobación de healthz; nulo si no hay o aún no se ha hecho.
+    /// Last healthz check; null if there is none or it has not run yet.
     pub healthy: Option<bool>,
-    /// Lanzamientos posteriores al primero.
+    /// Starts after the first one.
     pub restarts: u64,
-    /// Fallos desde el último rato sano.
+    /// Failures since the last healthy period.
     pub failures: u32,
-    /// Momento del último cambio de estado (segundos Unix).
+    /// Time of the last state change (Unix seconds).
     pub since: u64,
-    /// Próximo intento (segundos Unix).
+    /// Next attempt (Unix seconds).
     pub retry_at: Option<u64>,
-    /// Cómo terminó el proceso anterior o por qué no se pudo lanzar.
+    /// How the previous process ended or why it could not be started.
     pub last_exit: Option<String>,
 }
 
@@ -69,7 +69,7 @@ impl StatusReader {
     }
 }
 
-/// Conjunto de módulos en marcha, cada uno con su propia tarea y sin estado común.
+/// Set of running modules, each with its own task and no shared state.
 pub struct Supervisor {
     status: StatusReader,
     stop: watch::Sender<bool>,
@@ -86,12 +86,12 @@ struct Job {
 }
 
 impl Supervisor {
-    /// Lanza los módulos. `data` es la carpeta de datos común; los registros van en `data/logs`.
+    /// Starts the modules. `data` is the common data folder; logs go in `data/logs`.
     pub fn start(cfg: Config, data: &Path) -> Result<Self> {
         cfg.validate()?;
         let data = std::path::absolute(data)?;
         let logs = data.join("logs");
-        std::fs::create_dir_all(&logs).with_context(|| format!("no puedo crear {}", logs.display()))?;
+        std::fs::create_dir_all(&logs).with_context(|| format!("cannot create {}", logs.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -124,7 +124,7 @@ impl Supervisor {
         self.status.clone()
     }
 
-    /// Cierra todos los módulos a la vez. Acaba siempre, aunque alguno no se deje matar.
+    /// Closes all modules at once. Always finishes, even if one cannot be killed.
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         let deadline = tokio::time::Instant::now() + self.stop_grace + Duration::from_secs(5);
@@ -136,16 +136,16 @@ impl Supervisor {
     }
 }
 
-/// Un error de programación al vigilar un módulo tampoco debe dejarlo sin vigilancia.
+/// A bug while watching a module must not leave it unwatched either.
 async fn guard(job: Arc<Job>, stop: watch::Receiver<bool>) {
     while let Err(e) = tokio::spawn(job.clone().supervise(stop.clone())).await {
-        note(format_args!("[{}] fallo interno del supervisor: {e}", job.module.name));
+        note(format_args!("[{}] internal supervisor failure: {e}", job.module.name));
         sleep(Duration::from_secs(1)).await;
     }
 }
 
 async fn stopped(stop: &mut watch::Receiver<bool>) {
-    // Si desaparece el emisor, también toca parar.
+    // If the sender disappears, it is also time to stop.
     let _ = stop.wait_for(|s| *s).await;
 }
 
@@ -162,20 +162,20 @@ impl Job {
             });
             first = false;
 
-            // En un hilo aparte: un disco o un antivirus lento no frena a los demás.
+            // In a separate thread: a slow disk or antivirus does not hold up the others.
             let job = self.clone();
             let launched = tokio::task::spawn_blocking(move || job.launch()).await;
             let reason = match launched {
                 Ok(Ok(mut child)) => {
                     let pid = child.id();
                     update(&self.status, |s| s.pid = pid);
-                    note(format_args!("[{name}] en marcha (PID {})", pid.unwrap_or_default()));
+                    note(format_args!("[{name}] running (PID {})", pid.unwrap_or_default()));
                     let reason = self.watch(&mut child, &mut backoff, &mut stop).await;
                     update(&self.status, |s| (s.pid, s.healthy) = (None, None));
                     reason
                 }
-                Ok(Err(e)) => format!("no se pudo lanzar: {e:#}"),
-                Err(e) => format!("no se pudo lanzar: {e}"),
+                Ok(Err(e)) => format!("could not start:{e:#}"),
+                Err(e) => format!("could not start:{e}"),
             };
             note(format_args!("[{name}] {reason}"));
             update(&self.status, |s| s.last_exit = Some(reason));
@@ -189,7 +189,7 @@ impl Job {
                 s.failures = backoff.streak();
                 s.retry_at = Some(unix_now() + retry.delay.as_secs_f64().ceil() as u64);
             });
-            note(format_args!("[{name}] nuevo intento en {:.1} s", retry.delay.as_secs_f64()));
+            note(format_args!("[{name}] retrying in {:.1} s", retry.delay.as_secs_f64()));
             tokio::select! {
                 _ = sleep(retry.delay) => {}
                 _ = stopped(&mut stop) => {}
@@ -203,9 +203,9 @@ impl Job {
 
     fn launch(&self) -> Result<Child> {
         if let Err(e) = self.log.rotate_if_needed() {
-            note(format_args!("[{}] no se pudo rotar el registro: {e}", self.module.name));
+            note(format_args!("[{}] could not rotate the log: {e}", self.module.name));
         }
-        let out = self.log.open().context("no puedo abrir su registro")?;
+        let out = self.log.open().context("cannot open its log")?;
         let mut cmd = Command::new(&self.module.command);
         cmd.args(&self.module.args)
             .arg("--supervised")
@@ -215,7 +215,7 @@ impl Job {
             .stdout(out.try_clone()?)
             .stderr(out)
             .kill_on_drop(false);
-        // Grupo propio: el Ctrl-C de la terminal llega solo al supervisor, que cierra en orden.
+        // Its own group: Ctrl-C from the terminal only reaches the supervisor, which closes cleanly.
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         #[cfg(unix)]
@@ -223,20 +223,20 @@ impl Job {
         Ok(cmd.spawn()?)
     }
 
-    /// Vigila el proceso hasta que termina, por su cuenta o porque lo paramos.
+    /// Watches the process until it ends, by itself or because we stop it.
     async fn watch(self: &Arc<Self>, child: &mut Child, backoff: &mut Backoff, stop: &mut watch::Receiver<bool>) -> String {
-        // `Child::wait` cerraría stdin, que para el módulo es la orden de parar.
+        // `Child::wait` would close stdin, which for the module is the order to stop.
         let stdin = child.stdin.take();
         let hung = tokio::select! {
             r = child.wait() => return ended(r),
             _ = stopped(stop) => None,
             why = self.health(backoff) => Some(why),
-            _ = self.rotate() => unreachable!("la rotación no termina"),
+            _ = self.rotate() => unreachable!("rotation never ends"),
         };
         update(&self.status, |s| s.state = State::Stopping);
         let how = terminate(child, stdin, self.policy.stop_grace()).await;
         match hung {
-            Some(why) => format!("colgado ({why}); {how}"),
+            Some(why) => format!("hung ({why}); {how}"),
             None => how,
         }
     }
@@ -248,13 +248,13 @@ impl Job {
             let job = self.clone();
             let Ok(r) = tokio::task::spawn_blocking(move || job.log.rotate_if_needed()).await else { continue };
             if let Err(e) = &r && !warned {
-                note(format_args!("[{}] no se pudo rotar el registro: {e}", self.module.name));
+                note(format_args!("[{}] could not rotate the log: {e}", self.module.name));
             }
             warned = r.is_err();
         }
     }
 
-    /// Solo vuelve si el módulo está colgado.
+    /// Only returns if the module is hung.
     async fn health(&self, backoff: &mut Backoff) -> String {
         let p = &self.policy;
         let reset_after = Duration::from_secs_f64(p.reset_after_secs);
@@ -268,7 +268,7 @@ impl Job {
         let started = Instant::now();
         let (mut answered, mut failures, mut good_since) = (false, 0, None);
         loop {
-            // Al arrancar se mira más a menudo para saber pronto que está listo.
+            // Checked more often at startup, to know soon that it is ready.
             sleep(if answered { interval } else { interval.min(Duration::from_millis(500)) }).await;
             match http::fetch(*addr, path, false, Duration::from_secs_f64(p.health_timeout_secs)).await {
                 Ok(_) => {
@@ -300,25 +300,25 @@ impl Job {
 
 fn ended(r: std::io::Result<std::process::ExitStatus>) -> String {
     match r {
-        Ok(s) => format!("terminó por su cuenta ({s})"),
-        Err(e) => format!("no se pudo vigilar el proceso: {e}"),
+        Ok(s) => format!("exited by itself ({s})"),
+        Err(e) => format!("could not watch the process: {e}"),
     }
 }
 
-/// Pide el cierre y, pasado el plazo, mata solo ese proceso: sus hijos (QEMU) deben seguir.
-/// No vuelve mientras siga vivo, para no lanzar nunca una segunda copia.
+/// Asks it to close and, after the grace period, kills only that process: its children (QEMU) must go on.
+/// Does not return while it is alive, so that a second copy is never started.
 async fn terminate(child: &mut Child, stdin: Option<ChildStdin>, grace: Duration) -> String {
     drop(stdin);
     if let Ok(r) = tokio::time::timeout(grace, child.wait()).await {
         return match r {
-            Ok(s) => format!("cierre ordenado ({s})"),
-            Err(e) => format!("no se pudo vigilar el proceso: {e}"),
+            Ok(s) => format!("clean shutdown ({s})"),
+            Err(e) => format!("could not watch the process: {e}"),
         };
     }
     let killed = child.start_kill();
     let _ = child.wait().await;
     match killed {
-        Ok(()) => "no se cerró a tiempo; proceso terminado a la fuerza".into(),
-        Err(e) => format!("no se cerró a tiempo y falló al terminarlo: {e}"),
+        Ok(()) => "did not close in time; process killed".into(),
+        Err(e) => format!("did not close in time and killing it failed: {e}"),
     }
 }

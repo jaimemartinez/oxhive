@@ -1,48 +1,48 @@
 # oxhive-supervisor
 
-El ejecutable `oxhive` lanza cada módulo como un proceso independiente y lo vigila. Si uno
-falla, los demás no se enteran.
+The `oxhive` executable starts each module as an independent process and watches it. If one
+fails, the others never notice.
 
 ```
-oxhive run                            # solo oxhive-vm, el que esté junto a oxhive
-oxhive run --config oxhive.toml       # los módulos del fichero
-oxhive status [--config F | --listen IP:PUERTO] [--json]
+oxhive run                            # only oxhive-vm, the one next to oxhive
+oxhive run --config oxhive.toml       # the modules in the file
+oxhive status [--config F | --listen IP:PORT] [--json]
 ```
 
-[oxhive.example.toml](oxhive.example.toml) documenta todas las opciones con sus valores por
-defecto. Cada módulo tiene `name`, `command` y, si hacen falta, `args`, `env` y `health_url`
-(solo `http://` en loopback).
+[oxhive.example.toml](oxhive.example.toml) documents every option with its default value.
+Each module has a `name`, a `command` and, if needed, `args`, `env` and `health_url`
+(only `http://` on loopback).
 
-## Comportamiento
+## Behaviour
 
-- **Reinicio.** La espera se duplica en cada fallo, con un límite y algo de azar. Con
-  `max_failures` fallos en la ventana, el módulo pasa a `failed` y solo se reintenta cada
-  `failed_retry_secs`. Tras `reset_after_secs` sano se olvida lo anterior. Cualquier salida que
-  no hayamos pedido cuenta como fallo, también con código 0.
-- **Cuelgues.** Si `health_url` deja de devolver `200` varias veces seguidas, se reinicia.
-- **Parada.** Al lanzar se añade `--supervised`; parar es cerrar la entrada estándar. Pasado
-  `stop_grace_secs` se mata solo ese proceso, nunca sus hijos: las VMs siguen en marcha.
-  Nunca se lanza una segunda copia mientras la primera siga viva.
-- **Registro.** `DATOS/logs/NOMBRE.log`, con rotación por tamaño. Ahí aparece la contraseña
-  inicial de `oxhive-vm`. El módulo escribe directamente en el fichero, sin tuberías, así que
-  una VM que herede la salida no bloquea nada.
-- **Estado.** `GET /status` y `GET /healthz` en `127.0.0.1:8090`, solo lectura. No muestra
-  argumentos ni variables de entorno. Si el puerto está ocupado, los módulos funcionan igual.
+- **Restart.** The wait doubles after each failure, with a cap and some randomness. After
+  `max_failures` failures within the window, the module becomes `failed` and is retried only
+  every `failed_retry_secs`. After `reset_after_secs` of good health, the past is forgotten.
+  Any exit we did not ask for counts as a failure, even with code 0.
+- **Hangs.** If `health_url` stops returning `200` several times in a row, it is restarted.
+- **Stop.** `--supervised` is added at launch; stopping means closing standard input. After
+  `stop_grace_secs` only that process is killed, never its children: VMs keep running.
+  A second copy is never started while the first is still alive.
+- **Log.** `DATA/logs/NAME.log`, rotated by size. The initial `oxhive-vm` password shows up
+  there. The module writes straight to the file, without pipes, so a VM that inherits the
+  output blocks nothing.
+- **Status.** `GET /status` and `GET /healthz` on `127.0.0.1:8090`, read-only. Arguments and
+  environment variables are not shown. If the port is taken, the modules work all the same.
 
-Los módulos reciben la carpeta de datos (`--data`) en `OXHIVE_DATA`.
+Modules receive the data folder (`--data`) in `OXHIVE_DATA`.
 
-## Limitaciones
+## Limitations
 
-- Se rota copiando y vaciando: puede perderse lo escrito en ese instante, y como se mira una vez
-  por segundo el fichero puede pasarse del límite. De cada rotación se guarda el final.
-- Si el supervisor muere de golpe, los módulos reciben el cierre de stdin y paran solos. Uno que
-  lo ignore queda huérfano: el supervisor nuevo no lo adopta.
-- Un cambio de configuración exige reiniciar `oxhive`.
-- Con systemd usa `KillMode=process`; con otro valor, systemd mataría también las VMs.
-- En Windows, si algo lanza `oxhive` dentro de un *job object* que mata a sus procesos al
-  cerrarse, las VMs caerán con él.
+- Rotation copies and truncates: whatever is written at that instant may be lost, and since it
+  is checked once per second the file can exceed the limit. Each rotation keeps the tail.
+- If the supervisor dies abruptly, the modules see stdin close and stop by themselves. One that
+  ignores it is orphaned: a new supervisor does not adopt it.
+- Configuration changes require restarting `oxhive`.
+- With systemd, use `KillMode=process`; with any other value, systemd would also kill the VMs.
+- On Windows, if something starts `oxhive` inside a *job object* that kills its processes when
+  closed, the VMs will go down with it.
 
-## Pruebas
+## Tests
 
-`cargo test -p oxhive-supervisor` usa procesos reales: `examples/modulo_falso.rs` puede salir,
-colgarse, ignorar el cierre o dejar un hijo vivo.
+`cargo test -p oxhive-supervisor` uses real processes: `examples/fake_module.rs` can exit,
+hang, ignore the shutdown request or leave a child running.

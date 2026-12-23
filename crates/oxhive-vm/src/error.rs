@@ -4,7 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-/// Error con el código HTTP que le corresponde.
+/// Error with its matching HTTP status code.
 #[derive(Debug)]
 pub struct Error {
     pub status: StatusCode,
