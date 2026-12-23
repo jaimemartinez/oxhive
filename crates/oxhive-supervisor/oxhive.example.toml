@@ -1,0 +1,26 @@
+# Todo es opcional salvo name y command. Los valores son los de por defecto.
+listen = "127.0.0.1:8090"
+
+[policy]
+restart_base_secs = 1.0      # primera espera; se duplica en cada fallo
+restart_max_secs = 30.0
+max_failures = 5             # fallos en la ventana para pasar a «failed»
+failure_window_secs = 600.0
+failed_retry_secs = 300.0    # reintento en «failed»
+reset_after_secs = 120.0     # rato sano tras el que se olvidan los fallos
+health_interval_secs = 5.0
+health_timeout_secs = 3.0
+health_failures = 3          # fallos seguidos para darlo por colgado
+start_grace_secs = 30.0      # margen para la primera respuesta
+stop_grace_secs = 15.0       # plazo de cierre ordenado antes de matar
+
+[log]
+max_bytes = 10485760
+keep = 3
+
+[[modules]]
+name = "vm"
+command = "oxhive-vm"
+args = ["serve"]
+env = {}
+health_url = "http://127.0.0.1:8080/healthz"

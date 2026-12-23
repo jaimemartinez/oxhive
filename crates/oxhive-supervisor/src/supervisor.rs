@@ -1,0 +1,324 @@
+use crate::backoff::{Backoff, jitter};
+use crate::config::{Config, HealthUrl, Module, Policy};
+use crate::{http, logs::ModuleLog, note};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::sleep;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    /// Lanzado, aún sin responder a healthz.
+    Starting,
+    Running,
+    /// Esperando para reiniciarlo.
+    Backoff,
+    /// Falla sin parar: se reintenta de tarde en tarde.
+    Failed,
+    Stopping,
+    Stopped,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModuleStatus {
+    pub name: String,
+    pub state: State,
+    pub pid: Option<u32>,
+    /// Última comprobación de healthz; nulo si no hay o aún no se ha hecho.
+    pub healthy: Option<bool>,
+    /// Lanzamientos posteriores al primero.
+    pub restarts: u64,
+    /// Fallos desde el último rato sano.
+    pub failures: u32,
+    /// Momento del último cambio de estado (segundos Unix).
+    pub since: u64,
+    /// Próximo intento (segundos Unix).
+    pub retry_at: Option<u64>,
+    /// Cómo terminó el proceso anterior o por qué no se pudo lanzar.
+    pub last_exit: Option<String>,
+}
+
+type Shared = Arc<Mutex<ModuleStatus>>;
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn update(s: &Shared, f: impl FnOnce(&mut ModuleStatus)) {
+    let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+    let before = s.state;
+    f(&mut s);
+    if s.state != before {
+        s.since = unix_now();
+    }
+}
+
+#[derive(Clone)]
+pub struct StatusReader(Arc<[Shared]>);
+
+impl StatusReader {
+    pub fn get(&self) -> Vec<ModuleStatus> {
+        self.0.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect()
+    }
+}
+
+/// Conjunto de módulos en marcha, cada uno con su propia tarea y sin estado común.
+pub struct Supervisor {
+    status: StatusReader,
+    stop: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+    stop_grace: Duration,
+}
+
+struct Job {
+    module: Module,
+    policy: Policy,
+    data: PathBuf,
+    log: ModuleLog,
+    status: Shared,
+}
+
+impl Supervisor {
+    /// Lanza los módulos. `data` es la carpeta de datos común; los registros van en `data/logs`.
+    pub fn start(cfg: Config, data: &Path) -> Result<Self> {
+        cfg.validate()?;
+        let data = std::path::absolute(data)?;
+        let logs = data.join("logs");
+        std::fs::create_dir_all(&logs).with_context(|| format!("no puedo crear {}", logs.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let (stop, stopped) = watch::channel(false);
+        let stop_grace = cfg.policy.stop_grace();
+        let (mut status, mut tasks) = (Vec::new(), Vec::new());
+        for module in cfg.modules {
+            let shared = Arc::new(Mutex::new(ModuleStatus {
+                name: module.name.clone(),
+                state: State::Starting,
+                pid: None,
+                healthy: None,
+                restarts: 0,
+                failures: 0,
+                since: unix_now(),
+                retry_at: None,
+                last_exit: None,
+            }));
+            status.push(shared.clone());
+            let log = ModuleLog::new(&logs, &module.name, cfg.log.clone());
+            let job = Arc::new(Job { module, policy: cfg.policy.clone(), data: data.clone(), log, status: shared });
+            tasks.push(tokio::spawn(guard(job, stopped.clone())));
+        }
+        Ok(Self { status: StatusReader(status.into()), stop, tasks, stop_grace })
+    }
+
+    pub fn status(&self) -> StatusReader {
+        self.status.clone()
+    }
+
+    /// Cierra todos los módulos a la vez. Acaba siempre, aunque alguno no se deje matar.
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(true);
+        let deadline = tokio::time::Instant::now() + self.stop_grace + Duration::from_secs(5);
+        for mut t in self.tasks {
+            if tokio::time::timeout_at(deadline, &mut t).await.is_err() {
+                t.abort();
+            }
+        }
+    }
+}
+
+/// Un error de programación al vigilar un módulo tampoco debe dejarlo sin vigilancia.
+async fn guard(job: Arc<Job>, stop: watch::Receiver<bool>) {
+    while let Err(e) = tokio::spawn(job.clone().supervise(stop.clone())).await {
+        note(format_args!("[{}] fallo interno del supervisor: {e}", job.module.name));
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    // Si desaparece el emisor, también toca parar.
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+impl Job {
+    async fn supervise(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let name = &self.module.name;
+        let mut backoff = Backoff::default();
+        let mut first = true;
+        while !*stop.borrow() {
+            update(&self.status, |s| {
+                s.state = State::Starting;
+                (s.healthy, s.retry_at) = (None, None);
+                s.restarts += u64::from(!first);
+            });
+            first = false;
+
+            // En un hilo aparte: un disco o un antivirus lento no frena a los demás.
+            let job = self.clone();
+            let launched = tokio::task::spawn_blocking(move || job.launch()).await;
+            let reason = match launched {
+                Ok(Ok(mut child)) => {
+                    let pid = child.id();
+                    update(&self.status, |s| s.pid = pid);
+                    note(format_args!("[{name}] en marcha (PID {})", pid.unwrap_or_default()));
+                    let reason = self.watch(&mut child, &mut backoff, &mut stop).await;
+                    update(&self.status, |s| (s.pid, s.healthy) = (None, None));
+                    reason
+                }
+                Ok(Err(e)) => format!("no se pudo lanzar: {e:#}"),
+                Err(e) => format!("no se pudo lanzar: {e}"),
+            };
+            note(format_args!("[{name}] {reason}"));
+            update(&self.status, |s| s.last_exit = Some(reason));
+            if *stop.borrow() {
+                break;
+            }
+
+            let retry = backoff.failure(&self.policy, Instant::now(), jitter());
+            update(&self.status, |s| {
+                s.state = if retry.failed { State::Failed } else { State::Backoff };
+                s.failures = backoff.streak();
+                s.retry_at = Some(unix_now() + retry.delay.as_secs_f64().ceil() as u64);
+            });
+            note(format_args!("[{name}] nuevo intento en {:.1} s", retry.delay.as_secs_f64()));
+            tokio::select! {
+                _ = sleep(retry.delay) => {}
+                _ = stopped(&mut stop) => {}
+            }
+        }
+        update(&self.status, |s| {
+            s.state = State::Stopped;
+            s.retry_at = None;
+        });
+    }
+
+    fn launch(&self) -> Result<Child> {
+        if let Err(e) = self.log.rotate_if_needed() {
+            note(format_args!("[{}] no se pudo rotar el registro: {e}", self.module.name));
+        }
+        let out = self.log.open().context("no puedo abrir su registro")?;
+        let mut cmd = Command::new(&self.module.command);
+        cmd.args(&self.module.args)
+            .arg("--supervised")
+            .env("OXHIVE_DATA", &self.data)
+            .envs(&self.module.env)
+            .stdin(Stdio::piped())
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .kill_on_drop(false);
+        // Grupo propio: el Ctrl-C de la terminal llega solo al supervisor, que cierra en orden.
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        #[cfg(unix)]
+        cmd.process_group(0);
+        Ok(cmd.spawn()?)
+    }
+
+    /// Vigila el proceso hasta que termina, por su cuenta o porque lo paramos.
+    async fn watch(self: &Arc<Self>, child: &mut Child, backoff: &mut Backoff, stop: &mut watch::Receiver<bool>) -> String {
+        // `Child::wait` cerraría stdin, que para el módulo es la orden de parar.
+        let stdin = child.stdin.take();
+        let hung = tokio::select! {
+            r = child.wait() => return ended(r),
+            _ = stopped(stop) => None,
+            why = self.health(backoff) => Some(why),
+            _ = self.rotate() => unreachable!("la rotación no termina"),
+        };
+        update(&self.status, |s| s.state = State::Stopping);
+        let how = terminate(child, stdin, self.policy.stop_grace()).await;
+        match hung {
+            Some(why) => format!("colgado ({why}); {how}"),
+            None => how,
+        }
+    }
+
+    async fn rotate(self: &Arc<Self>) {
+        let mut warned = false;
+        loop {
+            sleep(Duration::from_secs(1)).await;
+            let job = self.clone();
+            let Ok(r) = tokio::task::spawn_blocking(move || job.log.rotate_if_needed()).await else { continue };
+            if let Err(e) = &r && !warned {
+                note(format_args!("[{}] no se pudo rotar el registro: {e}", self.module.name));
+            }
+            warned = r.is_err();
+        }
+    }
+
+    /// Solo vuelve si el módulo está colgado.
+    async fn health(&self, backoff: &mut Backoff) -> String {
+        let p = &self.policy;
+        let reset_after = Duration::from_secs_f64(p.reset_after_secs);
+        let Some(HealthUrl { addr, path }) = &self.module.health_url else {
+            update(&self.status, |s| s.state = State::Running);
+            sleep(reset_after).await;
+            self.forget(backoff);
+            return std::future::pending().await;
+        };
+        let interval = Duration::from_secs_f64(p.health_interval_secs);
+        let started = Instant::now();
+        let (mut answered, mut failures, mut good_since) = (false, 0, None);
+        loop {
+            // Al arrancar se mira más a menudo para saber pronto que está listo.
+            sleep(if answered { interval } else { interval.min(Duration::from_millis(500)) }).await;
+            match http::fetch(*addr, path, false, Duration::from_secs_f64(p.health_timeout_secs)).await {
+                Ok(_) => {
+                    (answered, failures) = (true, 0);
+                    update(&self.status, |s| (s.state, s.healthy) = (State::Running, Some(true)));
+                    if good_since.get_or_insert_with(Instant::now).elapsed() >= reset_after {
+                        self.forget(backoff);
+                    }
+                }
+                Err(e) => {
+                    good_since = None;
+                    update(&self.status, |s| s.healthy = Some(false));
+                    if answered || started.elapsed().as_secs_f64() > p.start_grace_secs {
+                        failures += 1;
+                        if failures >= p.health_failures {
+                            return format!("healthz: {e:#}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn forget(&self, backoff: &mut Backoff) {
+        backoff.reset();
+        update(&self.status, |s| s.failures = 0);
+    }
+}
+
+fn ended(r: std::io::Result<std::process::ExitStatus>) -> String {
+    match r {
+        Ok(s) => format!("terminó por su cuenta ({s})"),
+        Err(e) => format!("no se pudo vigilar el proceso: {e}"),
+    }
+}
+
+/// Pide el cierre y, pasado el plazo, mata solo ese proceso: sus hijos (QEMU) deben seguir.
+/// No vuelve mientras siga vivo, para no lanzar nunca una segunda copia.
+async fn terminate(child: &mut Child, stdin: Option<ChildStdin>, grace: Duration) -> String {
+    drop(stdin);
+    if let Ok(r) = tokio::time::timeout(grace, child.wait()).await {
+        return match r {
+            Ok(s) => format!("cierre ordenado ({s})"),
+            Err(e) => format!("no se pudo vigilar el proceso: {e}"),
+        };
+    }
+    let killed = child.start_kill();
+    let _ = child.wait().await;
+    match killed {
+        Ok(()) => "no se cerró a tiempo; proceso terminado a la fuerza".into(),
+        Err(e) => format!("no se cerró a tiempo y falló al terminarlo: {e}"),
+    }
+}
