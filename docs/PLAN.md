@@ -92,3 +92,71 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Updates without stopping VMs | Module by module, with rollback | 5 | Pending |
 | Administration | Module supervision | Isolated restarts | 2 | Done |
 | Administration | CLI and documented API | The web interface uses only the public API, whose [reference](API.md) is written from the code | 3 | API done; no command for it yet |
+
+## What others have and Oxhive does not
+
+Reviewed on 2026-12-24 against what Proxmox VE and VMware vSphere (with vSAN, NSX and Site Recovery
+Manager) are known for, and against our own routes and code. The rows above that are pending are not
+repeated. Each wave starts when the one before leaves room for its tests.
+
+| Wave | Missing | How we want it |
+|---|---|---|
+| 1 | Linux containers | A machine like the others for whoever uses it: same page, networks, backups and permissions. Unprivileged always; also from OCI images |
+| 1 | Command line, and machines described in a file | One program for everything, with only the public API. The file says what must exist; it shows the difference first, and never deletes by surprise |
+| 1 | Restore single files, start a machine directly from its backup, backups in S3 or on another server, retention for each machine, backups that nobody can delete before their date | From the page, without mounting anything by hand. The machine runs in seconds while its disk arrives |
+| 1 | Replication to another site and recovery plans | The maximum loss is declared, and measured. A plan is rehearsed without touching production, and says how long it took |
+| 2 | Change a running machine: processors, memory, disks, cards, ISO image. Remove a disk and attach it again | It says what applies now and what waits for a restart, with nothing lost in between |
+| 2 | Limits, guarantees and shares of processor, memory, disk and network; memory returned by the guest | By purpose (critical, normal, background) with numbers for whoever wants them. A guarantee that cannot be kept is refused |
+| 2 | GPU, PCI and USB devices | Chosen by name and by what they do, with what is lost (migration, snapshots) said before |
+| 2 | Processor level shared by several nodes | Found by itself, so that a machine can always move back |
+| 2 | Snapshots with memory, and suspending to disk | One action, with the disks at the same instant |
+| 2 | Snapshots on a schedule | With the same policy as backups, and never forgotten until the drive is full |
+| 3 | Automatic balancing, machines together or apart, nodes switched off when they are not needed | It explains each move, does not go back and forth, and never lowers the protection of a machine |
+| 3 | Physical cards of the node, bonds, IPv6, names and DHCP reservations, load balancer, remote access by VPN, traffic seen by machine | A change that cuts the way to the node undoes itself |
+| 3 | Network drives, iSCSI and NVMe over TCP connected from the page; encryption of disks; images and templates shared by all nodes; an ISO image from its address | An image is checked against its published sum. The key never lies beside the disk |
+| 3 | LDAP and Active Directory, passkeys, roles of one's own, groups and tags, quotas and self-service, scheduled actions, certificates from ACME | Permissions can be asked "why can this person do this?" |
+| 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place; an image that installs a node | Node by node, stopping by itself at the first problem |
+| 4 | Advice: machines too large or too small, forgotten snapshots, when the space ends | Few, with the figures behind them and the action beside them |
+| 4 | Serial console, shared clipboard and folders, sound, several screens; export as OVA | The console in the page is enough for daily work |
+| 4 | Import straight from a running Proxmox or ESXi | The original is only read, and stays as it was |
+| 5 | A second copy that runs in step (fault tolerance) | Only if it can be done without a cost that nobody would accept. Measured first; it may end in "no" |
+
+### What others charge for
+
+Oxhive has one edition, under the Apache 2.0 licence, with everything in it. No function waits behind a
+key, a count of processors or an account.
+
+Read on 2026-12-24 in the feature tables of
+[VMware Cloud Foundation 9.1](https://www.vmware.com/docs/vmware-cloud-foundation-9-1-feature-comparison-and-upgrade-paths),
+its [list of services sold apart](https://www.vmware.com/docs/vmware-cloud-foundation-9-1-general-faqs)
+and the [prices of Proxmox VE](https://www.proxmox.com/en/products/proxmox-virtual-environment/pricing).
+Proxmox does not lock functions: it charges for its tested packages, support, updates without internet
+and its manager of several centres. What is already in a wave above is not repeated.
+
+| Wave | What | How we want it |
+|---|---|---|
+| 1 | Clean room against ransomware | The backup starts isolated, is compared with the one before, and shows since when files look encrypted. Nothing goes back to the network until a person says so |
+| 1 | Advice, forecasts, what each machine costs, "what if a node fails or I add ten machines?" | From the year of history that is already kept, with the figures behind each answer and how sure it is |
+| 2 | Copy of a machine while it runs, in seconds; more memory than the node has, on a fast drive | The copy has its own identity. It says what the slower memory costs before the guest suffers it |
+| 2 | Memory of a machine that not even the node can read (SEV-SNP, TDX) | Only where the processor can prove it, and the proof can be seen |
+| 2 | One graphics card for several machines, SR-IOV | What the card and its maker allow, said before buying or changing anything |
+| 3 | Rules for storage instead of places: copies, speed, encryption, two rooms or buildings with a witness, racks | Each disk says what it needs, and whether it is met now |
+| 3 | Shared folders (NFS, SMB), object storage and iSCSI served from the replicated storage | With the same users, limits and backups |
+| 3 | Dynamic routing (BGP, OSPF), VPN between sites, address management, service quality | A network says where it must be reachable; the protocol is a detail |
+| 3 | See the traffic: who talks with whom, follow a packet, capture it, copy it to another card | "Why does this not arrive?" is answered with the step where it stops |
+| 3 | Firewall by application, detection of attacks, and rules proposed from the traffic seen | Proposed rules are first only watched, and say what they would have blocked |
+| 3 | Load balancer with certificates and web protection | A service has a name and machines behind; the rest is derived |
+| 4 | Self-service: catalogue, projects isolated from each other, quotas, approval, machines with an end date, spending for each project | A person asks for "a web server for two weeks", not for processors. Nothing expires without notice and a way back |
+| 4 | Kubernetes clusters | Machines like any other underneath, replaced one by one in updates, with their volumes and load balancer |
+| 4 | Declared configuration of the nodes, drift, and checks against known guides (CIS) with a repair | It shows the difference before touching, and can be undone |
+| 4 | New nodes by network boot; the kernel patched or restarted without waiting for the hardware | One node is a test for the others |
+| 4 | Several centres in one view; updates without internet; a tested channel of packages | The same tested packages for everybody |
+| 4 | Secrets and certificates that renew themselves, external key servers (KMIP), access with a second person's approval, recorded sessions | A key that nobody can recover is said on the day it is made |
+| 4 | Reactions to events, scripts and integrations | Isolated, with a limit of time and only the permissions of whoever wrote them |
+| 5 | Machines ready for running language models at home; questions about the platform in plain words | Optional, with models of the user's choice, and never with permission to act alone |
+
+What cannot be given, whoever writes it: certificates such as FIPS 140 or Common Criteria, which a
+laboratory grants and charges for; the licences that some makers ask for sharing their graphics cards;
+a person who answers at night; and what needs hardware that we do not have for testing (Fibre Channel,
+network cards with their own processor), which will not be said to work until somebody tries it.
+Tape libraries are left out on purpose.
