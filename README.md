@@ -7,7 +7,8 @@ Independent project at an early stage: **do not use it in production yet**.
 
 A single node: create, start, pause, shut down and delete VMs; add and grow disks;
 snapshots and verified backups of running or stopped VMs; a console in the browser; ISO uploads; NAT networking
-with published ports (or a bridge on Linux); and an activity log.
+with published ports (or a bridge on Linux), with up to 8 network cards per VM; automatic start
+with the node, in order; and an activity log.
 
 The cluster, placement, network and storage modules exist and are tested on their own, but
 machines do not use them yet. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
@@ -35,6 +36,8 @@ Data is stored in `.oxhive` in your home folder (change it with `--data`).
   programs on the same machine could control the VMs. Linux uses a private socket.
 - On Windows, VMs with legacy BIOS run without acceleration, because WHPX stops with it.
   Use UEFI whenever you can.
+- Automatic start runs once per boot of the node, so restarting Oxhive never starts a VM you had
+  switched off. Windows does not count as a boot a shutdown with Fast Startup; a restart does.
 - Snapshots cover the disks, not the memory, the UEFI variables or the configuration. Going
   back to one needs the VM stopped.
 - A backup of a running VM is what a power cut would leave: the guest recovers as it would

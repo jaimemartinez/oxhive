@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
             let monitor = tokio::spawn(manager.clone().monitor());
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
+            let autostart = tokio::spawn(manager.clone().autostart(tasks.clone()));
 
             let listener = tokio::net::TcpListener::bind(listen).await?;
             println!("Oxhive at http://{}  (data: {})", listener.local_addr()?, data.display());
@@ -112,6 +113,7 @@ async fn main() -> Result<()> {
                     println!("Closing; running machines keep running.");
                 })
                 .await?;
+            autostart.abort();
             monitor.abort();
             manager.disconnect().await;
             drop(lock);

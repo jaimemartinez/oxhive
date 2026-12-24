@@ -250,3 +250,38 @@ async fn runs_a_real_machine() {
     assert_eq!(s.json("/api/vms/100").await["status"], "stopped");
     s.manager.delete(100).await.unwrap();
 }
+
+#[tokio::test]
+async fn several_network_cards() {
+    let s = Server::new().await;
+    let free = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let mut config = vm(100);
+    config["disks"] = json!([]);
+    // The single network of older clients is still understood.
+    config["settings"]["network"] = json!({ "mode": "user", "forwards": [{ "host": free(), "guest": 22 }] });
+    s.task("POST", "/api/vms", Some(config)).await.unwrap();
+    let mut v = s.json("/api/vms/100").await;
+    assert_eq!(v["macs"], json!(["52:54:00:00:00:64"]));
+
+    let cards = v["settings"]["networks"].as_array_mut().unwrap();
+    let repeated = cards[0].clone();
+    cards.push(json!({ "mode": "user", "forwards": [{ "host": free(), "guest": 80 }] }));
+    cards.push(json!({ "mode": "user" }));
+    s.task("PUT", "/api/vms/100", Some(v["settings"].clone())).await.unwrap();
+    s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
+    s.task("POST", "/api/vms/100/power/stop", None).await.unwrap();
+
+    let mut v = s.json("/api/vms/100").await;
+    assert_eq!(v["macs"], json!(["52:54:00:00:00:64", "52:54:00:10:00:64", "52:54:00:20:00:64"]));
+    v["settings"]["networks"].as_array_mut().unwrap().remove(0);
+    s.task("PUT", "/api/vms/100", Some(v["settings"].clone())).await.unwrap();
+    assert_eq!(s.json("/api/vms/100").await["macs"], json!(["52:54:00:10:00:64", "52:54:00:20:00:64"]));
+    s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
+    s.task("POST", "/api/vms/100/power/stop", None).await.unwrap();
+
+    let mut twice = repeated.clone();
+    twice["slot"] = json!(1);
+    v["settings"]["networks"] = json!([repeated, twice]);
+    let (status, body) = s.call("PUT", "/api/vms/100", Some(v["settings"].clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&body));
+}
