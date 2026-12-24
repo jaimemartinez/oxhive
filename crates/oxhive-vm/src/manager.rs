@@ -27,6 +27,7 @@ mod backup;
 mod guest;
 mod host;
 mod import;
+mod measure;
 mod migrate;
 mod move_disk;
 mod ports;
@@ -103,6 +104,7 @@ struct Entry {
     /// Set while it is being moved to or from another node.
     moving: Mutex<Option<Arc<migrate::Move>>>,
     guest: guest::Guest,
+    meter: measure::Meter,
 }
 
 /// A disk as the running QEMU sees it.
@@ -202,6 +204,8 @@ pub struct Manager {
     moves: Mutex<BTreeMap<String, Arc<migrate::Move>>>,
     ports: ports::Ports,
     on_release: std::sync::OnceLock<Release>,
+    meter: measure::Meter,
+    saving: measure::Saving,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -226,7 +230,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), guest: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), guest: Default::default(), meter: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -332,6 +336,8 @@ impl Manager {
             storage,
             ports: Default::default(),
             on_release: Default::default(),
+            meter: Default::default(),
+            saving: Default::default(),
         }))
     }
 
@@ -543,6 +549,7 @@ impl Manager {
         self.copies.cancel();
         self.trials.cancel();
         self.release_guests().await;
+        self.save_usage().await;
         for e in self.entries() {
             e.qmp.lock().await.close();
         }
@@ -669,6 +676,7 @@ impl Manager {
         let _held = self.hold_disks(&e.vm())?;
         self.cancel_autostart(id);
         tpm::settle(&self.vm_dir(id)).await;
+        let history = e.meter.history.hold().await?;
         // Removed from the list first so that nobody starts it half-deleted.
         self.vms.write().unwrap().remove(&id);
         if let Err(err) = self.release_id(id).await {
@@ -681,6 +689,7 @@ impl Manager {
             }
             return Err(err.into());
         }
+        history.end();
         self.check_ports();
         Ok(())
     }

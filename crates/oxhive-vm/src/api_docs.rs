@@ -1,0 +1,710 @@
+//! Writes `docs/API.md` and `openapi.json` from the code itself: the routes, `RULES`, `ACTIONS` and
+//! the types that the handlers take. A test fails if they are not up to date. What a read answers is
+//! the only thing said here, because its handlers build it by hand.
+//!
+//! After changing a route: `OXHIVE_WRITE_DOCS=1 cargo test -p oxhive-vm --lib api_docs`.
+
+use crate::audit::actions::ACTIONS;
+use crate::users::Role;
+use crate::users_api::{Need, RULES};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::path::Path;
+
+/// What each route that changes nothing answers.
+const ABOUT: &[(&str, &str)] = &[
+    ("GET /me", "Who is asking, and what they may do"),
+    ("GET /account/tokens", "The API tokens of whoever asks, without their secrets"),
+    ("GET /account/sign-ins", "The recent sign-ins of whoever asks"),
+    ("GET /audit", "The audit log, from new to old, by pages"),
+    ("GET /audit/verify", "Whether a record of the audit log was changed or removed"),
+    ("GET /audit/export", "The audit log as a file, in JSON lines or CSV"),
+    ("GET /users", "The users and their access"),
+    ("GET /oidc", "The settings of the company account, without its secret"),
+    ("GET /node", "The node: system, load, memory and what it supports"),
+    ("GET /history", "Processor and memory of the node and of each machine in the last 10 minutes, in percent"),
+    ("GET /metrics", "What is known now of the node and the machines, in the text format of Prometheus"),
+    ("GET /storage/pools", "The LVM and ZFS pools that the administrator of the node allows, for a new location"),
+    ("GET /node/metrics", "The use of the node over a time: average and highest of each point, null if it was not measured"),
+    ("GET /vms/{id}/metrics", "The use of the machine over a time: average and highest of each point, null if it was not measured"),
+    ("GET /openapi.json", "This API, described in OpenAPI 3.1"),
+    ("GET /cluster", "The state of the cluster module"),
+    ("GET /networks", "The virtual networks and what they are waiting for. Only their names for whoever sees some machines"),
+    ("POST /networks/preview", "What a change of the networks would do, without doing it"),
+    ("POST /networks/explain", "Whether a machine may reach another one, and why"),
+    ("GET /modules", "The modules, as the supervisor sees them"),
+    ("GET /alerts", "The alerts under way, the silences and the destinations"),
+    ("GET /vms", "The machines: settings, state and use"),
+    ("GET /vms/{id}", "A machine: settings, state and use"),
+    ("GET /vms/{id}/links", "The template of a machine, or the machines linked to it"),
+    ("GET /vms/{id}/snapshots", "The snapshots of a machine"),
+    ("GET /vms/{id}/screen", "What the machine has on screen, as a PNG image"),
+    ("POST /vms/{id}/migrate/check", "Whether the machine could move to another node, and what is against it"),
+    ("GET /nodes", "The paired nodes and the migrations"),
+    ("GET /fleet", "What is known now of the paired nodes, without waiting for them"),
+    ("GET /imports", "The images that were uploaded to import, and those being converted"),
+    ("GET /storage", "The storage locations, with their space. Only their names for whoever sees some machines"),
+    ("GET /backups", "The backups and how they are made"),
+    ("GET /backups/copy", "The second copies of the backups"),
+    ("GET /backups/{backup}/trial/screen", "The screen of the test of a backup, as a PNG image"),
+    ("GET /isos", "The ISO images"),
+    ("GET /tasks", "The last tasks, from new to old"),
+    ("GET /tasks/{id}", "A task: `state` is `running`, `ok` or `error`, and then `message` says why"),
+    ("POST /vms/{id}/input", "Type or use the mouse in the machine"),
+];
+
+const GROUPS: &[(&str, &[&str])] = &[
+    ("Machines", &["/vms"]),
+    ("Backups", &["/backups"]),
+    ("Images", &["/isos", "/imports"]),
+    ("Storage and networks", &["/storage", "/networks"]),
+    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/cluster", "/openapi.json"]),
+    ("Alerts", &["/alerts"]),
+    ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
+    ("Audit", &["/audit"]),
+    ("Users and accounts", &["/me", "/logout", "/account", "/users", "/oidc"]),
+];
+
+const INTRO: &str = r##"# API
+
+Everything the web interface does goes through this API, at `/api` of the address of the node. This
+page is written from the code by a test of `oxhive-vm`: do not edit it. The same, for programs, is at
+`/api/openapi.json`.
+
+## How to use it
+
+Create a token in *My account*, *API tokens*, with the least role that is enough and, if you can, only
+for some machines and for some days. Send it with each request:
+
+```sh
+export OXHIVE=https://node.example.com:8443 TOKEN=oxh_YOUR_TOKEN
+curl -H "Authorization: Bearer $TOKEN" $OXHIVE/api/vms
+```
+
+With the certificate that Oxhive makes for itself, give curl a copy of it that you have checked
+(`--cacert FILE`) instead of turning the check off.
+
+- What takes time answers `202` with the number of a task, `{"task": 12}`: ask for `/api/tasks/12` until
+  its `state` is `ok` or `error`.
+- Errors answer `{"error": "why"}`. `401` is that the token is not valid, `403` that its role is not
+  enough, `404` that it does not exist or that the token does not see it, `409` that it cannot be done
+  now, and `400` or `422` that something in the request is wrong.
+- A request that changes something with a cookie instead of a token needs the header `x-oxhive: 1`.
+- Sizes are in bytes, unless their name ends in `_mib` or `_gib`, and times in Unix seconds.
+- To ask another node that this one manages, put `/at/FINGERPRINT` before the route:
+  `/api/at/FINGERPRINT/vms` ([how](NODES.md)). *Not from another node* marks what does not go through.
+
+```sh
+# Create a machine and follow its task
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' $OXHIVE/api/vms \
+  -d '{"settings": {"name": "web-01", "cores": 2, "memory_mib": 2048}, "disks": [{"size_gib": 20}]}'
+curl -H "Authorization: Bearer $TOKEN" $OXHIVE/api/tasks/12
+
+# Start it, back it up and see what it used in the last day
+curl -X POST -H "Authorization: Bearer $TOKEN" $OXHIVE/api/vms/100/power/start
+curl -X POST -H "Authorization: Bearer $TOKEN" $OXHIVE/api/vms/100/backups
+curl -H "Authorization: Bearer $TOKEN" "$OXHIVE/api/vms/100/metrics?range=day"
+
+# Upload an ISO image
+curl -T debian.iso -H "Authorization: Bearer $TOKEN" $OXHIVE/api/isos/debian.iso
+```
+
+What a read answers is described in words: it is built by hand, and has no type to take it from.
+"##;
+
+// ---- Reading the code ----
+
+/// Every file by its path, without its tests.
+struct Code(BTreeMap<String, String>);
+
+/// A type of the code, named by its file too.
+#[derive(Clone, Debug)]
+struct Field {
+    name: String,
+    kind: String,
+    about: String,
+    optional: bool,
+    flat: bool,
+}
+#[derive(Debug)]
+enum Shape {
+    Object(Vec<Field>),
+    /// One of these words.
+    Words(Vec<(String, String)>),
+    /// An object whose field says which one it is.
+    Tagged(String, Vec<(String, String, Vec<Field>)>),
+}
+struct Type {
+    file: String,
+    about: String,
+    shape: Shape,
+}
+
+#[derive(Debug, Default)]
+struct Handler {
+    /// Types in the order of the parameters of the path.
+    path: Vec<String>,
+    query: Option<String>,
+    body: Option<String>,
+    upload: bool,
+    status: u16,
+}
+
+struct Route {
+    method: String,
+    path: String,
+    handler: Handler,
+    file: String,
+}
+
+/// Cuts at commas that are not inside anything.
+fn split(text: &str) -> Vec<String> {
+    let (mut out, mut depth, mut word) = (vec![], 0, String::new());
+    let mut in_text = false;
+    for (i, c) in text.char_indices() {
+        match c {
+            // The comments may have quotes of their own.
+            '"' if !text[..i].rsplit('\n').next().unwrap().trim_start().starts_with("//") => in_text = !in_text,
+            _ if in_text || text[..i].rsplit('\n').next().unwrap().trim_start().starts_with("//") => {}
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(std::mem::take(&mut word));
+                continue;
+            }
+            _ => {}
+        }
+        word.push(c);
+    }
+    out.push(word);
+    out.into_iter().map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()
+}
+
+/// What is inside the bracket where `text` begins.
+fn inside(text: &str) -> &str {
+    let mut depth = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return &text[1..i];
+        }
+    }
+    panic!("a bracket does not end: {:.80}", text)
+}
+
+/// Comments, attributes and what they are about.
+fn dress(mut text: &str) -> (String, String, &str) {
+    let (mut about, mut attributes) = (vec![], String::new());
+    loop {
+        text = text.trim_start();
+        if text.starts_with("//") {
+            let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
+            about.extend(line.strip_prefix("///").map(|l| l.trim().to_string()));
+            text = rest;
+        } else if text.starts_with("#[") {
+            let body = inside(&text[1..]);
+            attributes += body;
+            text = &text[body.len() + 3..];
+        } else {
+            return (about.join(" "), attributes, text);
+        }
+    }
+}
+
+fn quoted<'a>(attributes: &'a str, key: &str) -> Option<&'a str> {
+    let (_, rest) = attributes.split_once(&format!("{key} = \""))?;
+    rest.split('"').next()
+}
+
+fn fields(text: &str, attributes: &str) -> Vec<Field> {
+    let all = attributes.contains("default)");
+    let one = |t: String| {
+        let (about, attributes, rest) = dress(&t);
+        let (name, kind) = rest.trim_start_matches("pub ").split_once(':').unwrap_or_else(|| panic!("not a field: {rest}"));
+        let kind: String = kind.split_whitespace().collect();
+        // A field that can be null can also be left out, unless it asks to be there.
+        let optional = all || attributes.contains("default") || kind.starts_with("Option<") && !attributes.contains("deserialize_with");
+        (!attributes.contains("serde(skip)")).then(|| Field { name: name.trim().into(), kind, about, optional, flat: attributes.contains("flatten") })
+    };
+    split(text).into_iter().filter_map(one).collect()
+}
+
+fn renamed(name: &str, attributes: &str) -> String {
+    let words = |by: char| name.char_indices().fold(String::new(), |mut out, (i, c)| {
+        if i > 0 && c.is_uppercase() {
+            out.push(by);
+        }
+        out.extend(c.to_lowercase());
+        out
+    });
+    match quoted(attributes, "rename_all") {
+        None => name.into(),
+        Some("lowercase") => name.to_lowercase(),
+        Some("kebab-case") => words('-'),
+        Some("snake_case") => words('_'),
+        Some(other) => panic!("{other} is not known here"),
+    }
+}
+
+impl Code {
+    fn read() -> Self {
+        fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
+            for e in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                if e.is_dir() {
+                    walk(&e, root, out);
+                } else if e.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&e).unwrap().replace("\r\n", "\n");
+                    let text = text.split("#[cfg(test)]\nmod tests").next().unwrap().to_string();
+                    out.insert(e.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"), text);
+                }
+            }
+        }
+        let (root, mut out) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), BTreeMap::new());
+        walk(&root, &root, &mut out);
+        out.remove("api_docs.rs");
+        Self(out)
+    }
+
+    /// The routes behind `authorize`, with what their handlers take and answer.
+    fn routes(&self) -> Vec<Route> {
+        let mut out = vec![];
+        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}")] {
+            let text = &self.0[file];
+            let text = &text[text.find(from).unwrap()..];
+            for r in text[..text.find(to).unwrap()].split(".route").skip(1) {
+                let r = inside(r);
+                let path = r.split('"').nth(1).unwrap();
+                let mut calls = r[r.find("\",").unwrap() + 2..].trim_start();
+                while let Some(open) = calls.find('(') {
+                    let method = calls[..open].trim_start_matches('.').trim();
+                    // `=>` and `->` would close brackets that nobody opened.
+                    let body = arrows(&calls[open..]);
+                    let body = inside(&body).to_string();
+                    calls = &calls[open + body.len() + 2..];
+                    if !["layer", "disable"].contains(&method) {
+                        let (handler, file) = self.handler(&body, file);
+                        out.push(Route { method: method.to_uppercase(), path: path.into(), handler, file });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn handler(&self, call: &str, file: &str) -> (Handler, String) {
+        if let Some(rest) = call.trim().strip_prefix("async |") {
+            let (takes, body) = rest.split_once('|').unwrap();
+            let status = if body.contains("NO_CONTENT") { 204 } else if body.contains("ask(") { 202 } else { 200 };
+            return (Handler { status, ..takes_of(takes) }, file.into());
+        }
+        if call.contains('|') || call.trim().is_empty() {
+            return (Handler { status: 200, ..Default::default() }, file.into());
+        }
+        let (module, name) = call.trim().rsplit_once("::").unwrap_or(("", call.trim()));
+        let file = if module.is_empty() { file.to_string() } else { format!("{module}.rs") };
+        let text = &self.0[&file];
+        let at = text.find(&format!("async fn {name}(")).unwrap_or_else(|| panic!("{call} is not in {file}"));
+        let text = arrows(&text[at..text[at..].find("\n}").unwrap() + at]);
+        let takes = inside(&text[text.find('(').unwrap()..]);
+        let answer = text[text.find(takes).unwrap() + takes.len()..].split('{').next().unwrap();
+        // Uploads create a file.
+        let status = if answer.contains("Accepted") || answer.contains("(StatusCode, Json<Value>)") && !text.contains("StatusCode::OK") { 202 }
+            else if text.contains("receive(") { 201 }
+            else if answer.contains("Json") || !text.contains("NO_CONTENT") { 200 } else { 204 };
+        (Handler { status, ..takes_of(takes) }, file)
+    }
+
+    /// The type called `name` in `file`, which may come from another one.
+    fn find(&self, name: &str, file: &str) -> Type {
+        let found = |file: &String| {
+            let text = &self.0[file];
+            ["struct", "enum"].iter().find_map(|word| Some((text.find(&format!("{word} {name} {{"))?, *word)))
+        };
+        let good = |file: &String| found(file).is_some_and(|(at, _)| self.0[file][..at].rsplit("\n}").next().unwrap().contains("Deserialize"));
+        let all: Vec<&String> = self.0.keys().filter(|f| good(f)).collect();
+        let imported = |f: &&&String| {
+            let module = f.trim_end_matches(".rs").split('/').next().unwrap();
+            self.0[file].split("use ").skip(1).map(|u| u.split(';').next().unwrap()).any(|u| u.contains(&format!("{module}::")) && u.contains(name))
+        };
+        let from = all.iter().find(|f| **f == file).or_else(|| all.iter().find(imported)).or(all.first().filter(|_| all.len() == 1));
+        let from = *from.unwrap_or_else(|| panic!("which {name} does {file} use? {all:?}"));
+        let (text, (at, word)) = (&self.0[from], found(from).unwrap());
+        // Its comments and attributes are the lines before it.
+        let mut begin = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        while let Some(line) = text[..begin.saturating_sub(1)].rfind('\n').map(|i| i + 1).filter(|i| ["///", "#["].iter().any(|p| text[*i..].starts_with(p))) {
+            begin = line;
+        }
+        let (about, attributes, _) = dress(&text[begin..]);
+        // What is for whoever changes the code.
+        let about = about.split_inclusive(". ").filter(|s| !s.contains("Debug")).collect::<String>().trim().to_string();
+        let body = inside(&text[at + text[at..].find('{').unwrap()..]);
+        if word == "struct" {
+            return Type { file: from.clone(), about, shape: Shape::Object(fields(body, &attributes)) };
+        }
+        let variants: Vec<_> = split(body).into_iter().map(|v| {
+            let (about, _, rest) = dress(&v);
+            let (name, inner) = rest.split_once('{').map_or((rest, None), |(n, _)| (n.trim(), Some(inside(&rest[rest.find('{').unwrap()..]).to_string())));
+            (renamed(name.trim(), &attributes), about, inner)
+        }).collect();
+        let shape = match quoted(&attributes, "tag") {
+            Some(tag) => Shape::Tagged(tag.into(), variants.into_iter().map(|(n, a, i)| (n, a, fields(&i.unwrap_or_default(), ""))).collect()),
+            None => Shape::Words(variants.into_iter().map(|(n, a, _)| (n, a)).collect()),
+        };
+        Type { file: from.clone(), about, shape }
+    }
+}
+
+fn arrows(text: &str) -> String {
+    text.replace("=>", "==").replace("->", "--")
+}
+
+fn takes_of(text: &str) -> Handler {
+    let mut h = Handler::default();
+    for p in split(text) {
+        let Some((_, kind)) = p.split_once(": ") else { continue };
+        let inner = || inside(&kind[kind.find('<').unwrap()..]).to_string();
+        match kind.split('<').next().unwrap() {
+            "Path" => h.path = split(inner().trim_start_matches('(').trim_end_matches(')')),
+            "Query" => h.query = Some(inner()),
+            "Json" => h.body = Some(inner()),
+            "Body" => h.upload = true,
+            _ => {}
+        }
+    }
+    h
+}
+
+// ---- Writing it ----
+
+/// The types met on the way, and the file of each one.
+struct Book<'a> {
+    code: &'a Code,
+    types: BTreeMap<String, Type>,
+}
+
+const LISTS: [&str; 2] = ["Vec", "BTreeSet"];
+
+impl Book<'_> {
+    /// How a type is written in JSON, for a program.
+    fn schema(&mut self, kind: &str, file: &str) -> Value {
+        if let Some((outer, _)) = kind.split_once('<') {
+            let inner = self.schema(inside(&kind[outer.len()..]), file);
+            return match outer {
+                "Option" => match inner["type"].as_str() {
+                    Some(t) => { let mut v = inner.clone(); v["type"] = json!([t, "null"]); v }
+                    None => json!({ "anyOf": [inner, { "type": "null" }] }),
+                },
+                o if LISTS.contains(&o) => json!({ "type": "array", "items": inner }),
+                _ => panic!("{kind} is not known here"),
+            };
+        }
+        match kind {
+            "String" | "PathBuf" => json!({ "type": "string" }),
+            "Ipv4Addr" => json!({ "type": "string", "format": "ipv4" }),
+            "IpAddr" => json!({ "type": "string" }),
+            "bool" => json!({ "type": "boolean" }),
+            "u8" => json!({ "type": "integer", "minimum": 0, "maximum": u8::MAX }),
+            "u16" => json!({ "type": "integer", "minimum": 0, "maximum": u16::MAX }),
+            "u32" | "u64" | "usize" => json!({ "type": "integer", "minimum": 0 }),
+            "Value" => json!({}),
+            name => {
+                self.learn(name, file);
+                json!({ "$ref": format!("#/components/schemas/{name}") })
+            }
+        }
+    }
+
+    fn learn(&mut self, name: &str, file: &str) {
+        let t = self.code.find(name, file);
+        if let Some(old) = self.types.get(name) {
+            assert_eq!(old.file, t.file, "two types are called {name}");
+            return;
+        }
+        let kinds: Vec<String> = match &t.shape {
+            Shape::Object(f) => f.iter().map(|f| f.kind.clone()).collect(),
+            Shape::Words(_) => vec![],
+            Shape::Tagged(_, v) => v.iter().flat_map(|v| v.2.iter().map(|f| f.kind.clone())).collect(),
+        };
+        let from = t.file.clone();
+        self.types.insert(name.into(), t);
+        kinds.iter().for_each(|k| drop(self.schema(k, &from)));
+    }
+
+    fn object(&mut self, fields: &[Field], file: &str, tag: Option<(&str, &str)>) -> Value {
+        let (mut properties, mut required, mut all) = (Map::new(), vec![], vec![]);
+        if let Some((tag, value)) = tag {
+            properties.insert(tag.into(), json!({ "const": value }));
+            required.push(json!(tag));
+        }
+        for f in fields {
+            let mut s = self.schema(&f.kind, file);
+            if f.flat {
+                all.push(s);
+                continue;
+            }
+            if !f.about.is_empty() {
+                s["description"] = json!(f.about);
+            }
+            properties.insert(f.name.clone(), s);
+            if !f.optional {
+                required.push(json!(f.name));
+            }
+        }
+        let mut v = json!({ "type": "object", "properties": properties });
+        if !required.is_empty() {
+            v["required"] = json!(required);
+        }
+        if all.is_empty() {
+            return v;
+        }
+        all.push(v);
+        json!({ "allOf": all })
+    }
+
+    fn schemas(&mut self) -> Value {
+        let mut out = Map::new();
+        for name in self.types.keys().cloned().collect::<Vec<_>>() {
+            let t = self.types.remove(&name).unwrap();
+            let mut v = match &t.shape {
+                Shape::Object(f) => self.object(f, &t.file, None),
+                Shape::Words(w) => json!({ "type": "string", "enum": w.iter().map(|w| &w.0).collect::<Vec<_>>() }),
+                Shape::Tagged(tag, all) => {
+                    let list: Vec<_> = all.iter().map(|(n, about, f)| { let mut v = self.object(f, &t.file, Some((tag, n))); if !about.is_empty() { v["description"] = json!(about); } v }).collect();
+                    json!({ "oneOf": list })
+                }
+            };
+            if !t.about.is_empty() {
+                v["description"] = json!(t.about);
+            }
+            self.types.insert(name.clone(), t);
+            out.insert(name, v);
+        }
+        Value::Object(out)
+    }
+
+    /// The same for a person.
+    fn words(&self, kind: &str) -> String {
+        if let Some((outer, _)) = kind.split_once('<') {
+            let inner = self.words(inside(&kind[outer.len()..]));
+            return if outer == "Option" { format!("{inner} or null") } else { format!("list of {inner}") };
+        }
+        match kind {
+            "String" | "PathBuf" => "text".into(),
+            "Ipv4Addr" => "IPv4 address".into(),
+            "IpAddr" => "IP address".into(),
+            "bool" => "yes or no".into(),
+            "u8" | "u16" | "u32" | "u64" | "usize" => "number".into(),
+            "Value" => "anything".into(),
+            name => format!("[{name}](#{})", name.to_lowercase()),
+        }
+    }
+
+    fn rows(&self, fields: &[Field]) -> String {
+        let mut out = "| Field | Type | |\n|---|---|---|\n".to_string();
+        for f in fields {
+            let needed = if f.optional { "" } else { "Required. " };
+            let _ = if f.flat { writeln!(out, "| | | The fields of {} |", self.words(&f.kind)) } else { writeln!(out, "| `{}` | {} | {} |", f.name, self.words(&f.kind), format!("{needed}{}", f.about).trim()) };
+        }
+        out
+    }
+
+    fn describe(&self, name: &str) -> String {
+        let t = &self.types[name];
+        let mut out = format!("\n### {name}\n\n");
+        if !t.about.is_empty() {
+            let _ = writeln!(out, "{}\n", t.about);
+        }
+        match &t.shape {
+            Shape::Object(f) => out += &self.rows(f),
+            Shape::Words(w) => w.iter().for_each(|(n, about)| { let _ = writeln!(out, "- `{n}`{}{about}", if about.is_empty() { "" } else { ": " }); }),
+            Shape::Tagged(tag, all) => {
+                for (n, about, f) in all {
+                    let _ = writeln!(out, "With `\"{tag}\": \"{n}\"`{}{about}\n", if about.is_empty() { "" } else { ": " });
+                    if !f.is_empty() {
+                        let _ = writeln!(out, "{}", self.rows(f));
+                    }
+                }
+            }
+        }
+        out.trim_end().to_string() + "\n"
+    }
+}
+
+fn what(method: &str, path: &str) -> String {
+    let key = format!("{method} {path}");
+    if let Some((_, text)) = ABOUT.iter().find(|(k, _)| *k == key) {
+        return text.to_string();
+    }
+    let text = match path {
+        crate::audit::actions::ELSEWHERE => "ask another node for the route `path`, as if it was asked there".to_string(),
+        "/vms/{id}/power/{action}" => {
+            let all: Vec<_> = powers().map(|a| format!("`{a}`")).collect();
+            format!("change the power of machine {{vm}}: {}", all.join(", "))
+        }
+        _ => ACTIONS.iter().find(|a| a.method == method && a.path == path).map(|a| a.todo.to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| panic!("{key} needs a line in ABOUT")),
+    };
+    let text = text.replace("{vm}", "`id`").replace(['{', '}'], "`").replace("their own", "your own").replace("their ", "your ");
+    text[..1].to_uppercase() + &text[1..]
+}
+
+fn powers() -> impl Iterator<Item = &'static str> {
+    // Restarting has no line of its own in the catalogue: it is told by the general one.
+    ACTIONS.iter().filter_map(|a| a.path.strip_prefix("/vms/{id}/power/")).filter(|a| !a.starts_with('{')).chain(["reboot"])
+}
+
+fn needs(need: &Need) -> String {
+    let role = |r: &Role| match r { Role::Viewer => "Viewer", Role::Operator => "Operator", Role::Administrator => "Administrator" };
+    match need {
+        Need::Known => "Anyone".into(),
+        Need::Session => "Only from the browser".into(),
+        Need::Users => "Administrator, only from the browser".into(),
+        Need::Some(r) => format!("{}, with what they see", role(r)),
+        Need::Node(r) | Need::FromVm(r) => format!("{} of all", role(r)),
+        Need::Here(r) => format!("{} of all. Not from another node", role(r)),
+        Need::Vm(r) | Need::Backup(r) => format!("{} of the machine", role(r)),
+    }
+}
+
+fn written() -> (String, String) {
+    let code = Code::read();
+    let mut book = Book { code: &code, types: BTreeMap::new() };
+    let routes = code.routes();
+    let find = |m: &str, p: &str| routes.iter().find(|r| r.method == m && r.path == p).unwrap_or_else(|| panic!("{m} {p} is not in the router"));
+    let (mut page, mut paths) = (INTRO.to_string(), Map::new());
+    let mut told = 0;
+    for (title, starts) in GROUPS {
+        let _ = writeln!(page, "\n## {title}\n\n| Route | | Needs | Sends | Answers |\n|---|---|---|---|---|");
+        let mine = |p: &str| starts.iter().any(|s| p == *s || p.starts_with(&format!("{s}/")));
+        for (method, path, need) in RULES.iter().filter(|(_, p, _)| mine(p)) {
+            told += 1;
+            let (r, text) = (find(method, path), what(method, path));
+            let (h, picture) = (&r.handler, path.ends_with("/screen"));
+            let mut op = json!({ "summary": text, "description": format!("Needs: {}", needs(need)), "tags": [title] });
+            let mut sends = vec![];
+            let names: Vec<_> = path.split('/').filter_map(|p| p.strip_prefix('{')?.strip_suffix('}')).collect();
+            let mut parameters: Vec<Value> = names.iter().enumerate().map(|(i, name)| {
+                let mut schema = json!({ "type": if h.path.get(i).is_some_and(|k| k.starts_with('u')) { "integer" } else { "string" } });
+                if path.contains("/power/") && *name == "action" {
+                    schema["enum"] = json!(powers().collect::<Vec<_>>());
+                }
+                json!({ "name": name, "in": "path", "required": true, "schema": schema })
+            }).collect();
+            if let Some(q) = &h.query {
+                book.learn(q, &r.file);
+                sends.push(format!("`?` {}", book.words(q)));
+                let Type { shape: Shape::Object(list), file, .. } = book.code.find(q, &r.file) else { panic!("{q} is not a struct") };
+                for f in list {
+                    parameters.push(json!({ "name": f.name, "in": "query", "required": !f.optional, "description": f.about, "schema": book.schema(f.kind.trim_start_matches("Option<").trim_end_matches('>'), &file) }));
+                }
+            }
+            if let Some(b) = &h.body {
+                op["requestBody"] = json!({ "required": true, "content": { "application/json": { "schema": book.schema(b, &r.file) } } });
+                sends.push(book.words(b));
+            }
+            if h.upload {
+                op["requestBody"] = json!({ "required": true, "content": { "application/octet-stream": {} } });
+                sends.push("the file".into());
+            }
+            if !parameters.is_empty() {
+                op["parameters"] = json!(parameters);
+            }
+            let (kind, answers) = match (h.status, *path) {
+                (202, _) => ("application/json", "`202`, a task"),
+                (201, _) => ("", "`201`"),
+                (204, _) | (_, "/logout") => ("", "`204`"),
+                (_, "/metrics") => ("text/plain", "`200`, text"),
+                (_, "/audit/export") => ("application/x-ndjson", "`200`, a file"),
+                _ if picture => ("image/png", "`200`, PNG"),
+                _ => ("application/json", "`200`"),
+            };
+            let schema = if h.status == 202 { json!({ "$ref": "#/components/schemas/Task" }) } else { json!({}) };
+            let status = if answers == "`204`" { 204 } else { h.status };
+            let mut good = json!({ "description": if h.status == 202 { "Under way: ask for the task" } else { "Done" } });
+            if !kind.is_empty() {
+                good["content"] = json!({ kind: { "schema": schema } });
+            }
+            op["responses"] = json!({ status.to_string(): good, "default": { "$ref": "#/components/responses/Error" } });
+            let _ = writeln!(page, "| `{method} {path}` | {text} | {} | {} | {answers} |", needs(need), sends.join(", "));
+            // What follows is a whole path, which OpenAPI cannot say.
+            if !path.contains("{*") {
+                paths.entry(*path).or_insert(json!({}))[method.to_lowercase()] = op;
+            }
+        }
+    }
+    assert_eq!(told, RULES.len(), "a route is in no group, or in two");
+    assert_eq!(routes.len(), RULES.len());
+    page += "\n## What is sent\n\nWhat is not required has a usual value, or is left as it is.\n";
+    for name in book.types.keys() {
+        page += &book.describe(name);
+    }
+    let mut schemas = book.schemas();
+    assert!(schemas.get("Task").is_none());
+    schemas["Task"] = json!({ "type": "object", "required": ["task"], "properties": { "task": { "type": "integer", "description": "For /tasks/{id}" } } });
+    let all = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Oxhive", "version": env!("CARGO_PKG_VERSION"), "license": { "name": "Apache-2.0", "identifier": "Apache-2.0" }, "description": "Written from the code. Before a route, /at/FINGERPRINT asks another node that this one manages. What a read answers has no schema." },
+        "servers": [{ "url": "/api" }],
+        "security": [{ "token": [] }],
+        "tags": GROUPS.iter().map(|(t, _)| json!({ "name": t })).collect::<Vec<_>>(),
+        "paths": paths,
+        "components": {
+            "securitySchemes": { "token": { "type": "http", "scheme": "bearer" } },
+            "schemas": schemas,
+            "responses": { "Error": { "description": "It was not done", "content": { "application/json": { "schema": { "type": "object", "properties": { "error": { "type": "string" } } } } } } },
+        },
+    });
+    (page, serde_json::to_string_pretty(&all).unwrap() + "\n")
+}
+
+#[test]
+fn the_reference_says_what_the_code_does() {
+    let (page, all) = written();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let write = std::env::var_os("OXHIVE_WRITE_DOCS").is_some();
+    for (path, text) in [(root.join("../../docs/API.md"), page), (root.join("src/openapi.json"), all)] {
+        if write {
+            std::fs::write(&path, &text).unwrap();
+        }
+        let now = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
+        assert!(now == text, "{} is old: run `OXHIVE_WRITE_DOCS=1 cargo test -p oxhive-vm --lib api_docs`", path.display());
+    }
+}
+
+#[test]
+fn every_route_is_in_the_reference() {
+    // They are being written, and what was compiled in is the old ones.
+    if std::env::var_os("OXHIVE_WRITE_DOCS").is_some() {
+        return;
+    }
+    let page = include_str!("../../../docs/API.md");
+    let all: Value = serde_json::from_str(include_str!("openapi.json")).unwrap();
+    for (method, path, _) in RULES {
+        assert!(page.contains(&format!("| `{method} {path}` |")), "{method} {path} is not in docs/API.md");
+        assert!(path.contains("{*") || all["paths"][path][method.to_lowercase()].is_object(), "{method} {path} is not in openapi.json");
+    }
+    // Every name leads somewhere.
+    let mut left = vec![&all];
+    while let Some(v) = left.pop() {
+        if let Some(r) = v["$ref"].as_str() {
+            assert!(all.pointer(&r[1..]).is_some(), "{r}");
+        }
+        left.extend(v.as_array().into_iter().flatten());
+        left.extend(v.as_object().into_iter().flat_map(|o| o.values()));
+    }
+    // What is easy to read wrong: a card is one of its kinds, and null has to be written.
+    assert_eq!(all.pointer("/components/schemas/Access/required"), Some(&json!(["role", "vms"])));
+    assert_eq!(all.pointer("/components/schemas/Settings/required"), Some(&json!(["name", "cores", "memory_mib"])));
+    assert_eq!(all.pointer("/components/schemas/Network/oneOf").unwrap().as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn nothing_is_told_of_what_does_not_exist() {
+    for (key, _) in ABOUT {
+        assert!(RULES.iter().any(|(m, p, _)| format!("{m} {p}") == *key), "{key}");
+    }
+}

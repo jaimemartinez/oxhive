@@ -239,6 +239,9 @@ pub struct Info {
     pub kernel: Option<String>,
     pub hostname: Option<String>,
     pub addresses: Vec<Address>,
+    /// Bytes received and sent by its cards since it started, if it says so.
+    #[serde(skip)]
+    pub traffic: Option<(u64, u64)>,
 }
 
 /// Addresses in the cards that the machine really has, the IPv4 ones first. The rest (containers,
@@ -269,6 +272,20 @@ pub fn addresses(interfaces: &Value, macs: &[String]) -> Vec<Address> {
     out
 }
 
+/// Of the cards that the machine really has, each one once: a bridge inside the guest has the
+/// address of its card, and counts the same again.
+pub fn traffic(interfaces: &Value, macs: &[String]) -> Option<(u64, u64)> {
+    let mut found = vec![None; macs.len()];
+    for i in interfaces.as_array()? {
+        let mac = i["hardware-address"].as_str().unwrap_or_default().to_ascii_lowercase().replace('-', ":");
+        let Some(card) = macs.iter().position(|m| *m == mac).filter(|c| found[*c].is_none()) else { continue };
+        found[card] = i["statistics"]["rx-bytes"].as_u64().zip(i["statistics"]["tx-bytes"].as_u64());
+    }
+    // With one missing, the sum would be of something else each time.
+    let all = found.into_iter().collect::<Option<Vec<_>>>().filter(|a| !a.is_empty())?;
+    all.into_iter().try_fold((0u64, 0u64), |s, t| Some((s.0.checked_add(t.0)?, s.1.checked_add(t.1)?)))
+}
+
 /// Asks for everything there is to show. What the agent refuses is left empty.
 pub async fn describe(c: &mut Connection, ep: &Endpoint, macs: &[String]) -> Result<Info, Failure> {
     let mut ask = async |cmd: &str| match c.call(ep, cmd, None, SYNC).await {
@@ -277,11 +294,14 @@ pub async fn describe(c: &mut Connection, ep: &Endpoint, macs: &[String]) -> Res
     };
     let os = ask("guest-get-osinfo").await?;
     let name = text(&os["pretty-name"]).or_else(|| text(&os["name"])).or_else(|| text(&os["id"]));
+    let hostname = text(&ask("guest-get-host-name").await?["host-name"]);
+    let interfaces = ask("guest-network-get-interfaces").await?;
     Ok(Info {
         os: name,
         kernel: text(&os["kernel-release"]),
-        hostname: text(&ask("guest-get-host-name").await?["host-name"]),
-        addresses: addresses(&ask("guest-network-get-interfaces").await?, macs),
+        hostname,
+        addresses: addresses(&interfaces, macs),
+        traffic: traffic(&interfaces, macs),
     })
 }
 

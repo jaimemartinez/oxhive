@@ -164,7 +164,7 @@ async fn each_role_reaches_only_its_routes() {
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
         (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/audit") => "nnny",
-        ("GET", "/cluster" | "/modules" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet") | (_, "/networks/explain" | "/at/{node}/{*path}") => "yynn+",
+        ("GET", "/cluster" | "/modules" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics") | (_, "/networks/explain" | "/at/{node}/{*path}") => "yynn+",
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, p) if p.starts_with("/alerts/") => "nynn+",
         ("GET", "/backups/{backup}/trial/screen") => "nyhy",
@@ -612,4 +612,45 @@ async fn the_log_says_who_did_it() {
     assert_eq!((who("create snapshot"), who("create user op"), who("create")), (json!("op"), json!("admin"), json!("admin")));
     assert!(!log.to_string().contains(PASSWORD));
     assert!(s.manager.view(101).is_ok());
+}
+
+#[tokio::test]
+async fn the_use_of_the_others_is_not_told() {
+    let s = Server::new().await;
+    let work = tokio::spawn(s.manager.clone().follow_usage());
+    let few = s.user("few", "administrator", json!([100])).await;
+    let few = s.token(&few, PASSWORD, "prometheus", "viewer", json!([100])).await.1["token"].as_str().unwrap().to_string();
+    let all = s.token(&s.admin, &s.admin_password, "prometheus", "viewer", json!(null)).await.1["token"].as_str().unwrap().to_string();
+    let text = async |who: &str| s.get(who, "/metrics").await.as_str().unwrap().to_string();
+    let since = std::time::Instant::now();
+    while !text(&all).await.contains("oxhive_node_cpu_usage_ratio ") {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    work.abort();
+    let (few_see, all_see) = (text(&few).await, text(&all).await);
+    assert!(few_see.contains("oxhive_vm_info{vm=\"100\",name=\"mine\"} 1") && few_see.contains("oxhive_vm_state{vm=\"100\",state=\"stopped\"} 1"), "{few_see}");
+    assert!(!few_see.contains("101") && !few_see.contains("secret") && !few_see.contains("oxhive_node_"), "{few_see}");
+    assert!(all_see.contains("name=\"secret\"") && all_see.contains("oxhive_node_memory_used_bytes"), "{all_see}");
+    // Each name is explained once, before its values, and nothing has a value that Prometheus does not take.
+    let mut names = std::collections::BTreeSet::new();
+    for line in all_see.lines() {
+        match line.strip_prefix("# TYPE ") {
+            Some(t) => assert!(names.insert(t.split(' ').next().unwrap()), "{line}"),
+            None if line.starts_with('#') => {}
+            None => assert!(names.contains(line.split(['{', ' ']).next().unwrap()) && line.rsplit(' ').next().unwrap().parse::<f64>().is_ok_and(f64::is_finite), "{line}"),
+        }
+    }
+
+    // What was measured is shown at once, before it is on disk.
+    let node = s.get(&all, "/node/metrics?range=day").await;
+    assert_eq!((&node["step"], &node["count"]), (&json!(60), &json!(1440)));
+    assert!(node["series"]["cpu"]["average"].as_array().unwrap().iter().any(|v| v.is_number()));
+    assert!(node["series"]["cpu"]["highest"].as_array().unwrap()[0].is_null(), "nothing was measured yesterday");
+    assert_eq!(s.status(&few, "GET", "/node/metrics?range=day", None).await, 403);
+    assert_eq!(s.get(&few, "/vms/100/metrics?range=year").await["series"]["cpu"], json!(null));
+    assert_eq!(s.status(&few, "GET", "/vms/101/metrics?range=year", None).await, 404);
+    for bad in ["", "?range=", "?range=century", "?range=day&vm=101"] {
+        assert_eq!(s.status(&all, "GET", &format!("/vms/100/metrics{bad}"), None).await, 400, "{bad}");
+    }
 }

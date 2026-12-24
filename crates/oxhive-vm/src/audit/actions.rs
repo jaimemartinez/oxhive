@@ -136,7 +136,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/cluster", "/networks", "/modules", "/alerts", "/vms", "/vms/{id}", "/nodes",
+    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/networks", "/modules", "/alerts", "/vms", "/vms/{id}", "/nodes",
     "/vms/{id}/links", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
 ];
 

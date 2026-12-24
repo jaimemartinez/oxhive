@@ -739,3 +739,17 @@ async fn uploads_go_through_without_being_kept() {
 fn methods_of_the_table_are_the_ones_that_travel() {
     assert!(RULES.iter().all(|(m, ..)| [Method::GET, Method::POST, Method::PUT, Method::DELETE].iter().any(|x| x == m)));
 }
+
+#[tokio::test]
+async fn the_use_of_another_node_comes_through() {
+    let (a, b, at) = two(Some(Role::Viewer)).await;
+    let v = a.get(&format!("{at}/vms/100/metrics?range=week")).await;
+    assert_eq!((&v["step"], &v["count"]), (&json!(600), &json!(1008)));
+    assert_eq!(a.get(&format!("{at}/node/metrics?range=hour")).await["count"], 360);
+    let r = Request::get(format!("/api{at}/metrics")).header("cookie", &a.admin).body(Body::empty()).unwrap();
+    let r = a.app.clone().oneshot(r).await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers()["content-type"].to_str().unwrap()), (200, "text/plain; version=0.0.4; charset=utf-8"));
+    let text = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&text).contains("oxhive_vm_info{vm=\"100\""));
+    drop(b);
+}

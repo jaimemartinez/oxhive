@@ -1,0 +1,4977 @@
+{
+  "components": {
+    "responses": {
+      "Error": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "properties": {
+                "error": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          }
+        },
+        "description": "It was not done"
+      }
+    },
+    "schemas": {
+      "Access": {
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "vms": {
+            "description": "Null means every machine and the node itself. It has to be written out: forgetting it must not grant everything.",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "role",
+          "vms"
+        ],
+        "type": "object"
+      },
+      "Address": {
+        "oneOf": [
+          {
+            "properties": {
+              "mode": {
+                "const": "dhcp"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "address": {
+                "description": "With its prefix length: `192.0.2.10/24`.",
+                "type": "string"
+              },
+              "dns": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "gateway": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode": {
+                "const": "static"
+              }
+            },
+            "required": [
+              "mode",
+              "address"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Autostart": {
+        "description": "Start together with the node.",
+        "properties": {
+          "delay_secs": {
+            "description": "Wait before starting the next one.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "order": {
+            "description": "Lowest first; on a tie, by id.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "Boot": {
+        "enum": [
+          "disk",
+          "cdrom"
+        ],
+        "type": "string"
+      },
+      "Bus": {
+        "enum": [
+          "virtio",
+          "sata"
+        ],
+        "type": "string"
+      },
+      "Button": {
+        "enum": [
+          "left",
+          "middle",
+          "right",
+          "wheel-up",
+          "wheel-down"
+        ],
+        "type": "string"
+      },
+      "Card": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Network"
+          },
+          {
+            "properties": {
+              "slot": {
+                "description": "Its address comes from here and not from its position, so that it does not change when another card is removed. A new card has none until it is saved.",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "A network card."
+      },
+      "Config": {
+        "properties": {
+          "address": {
+            "description": "How browsers reach this server.",
+            "type": "string"
+          },
+          "ca": {
+            "description": "Certificates of the authority of the company, in PEM.",
+            "type": "string"
+          },
+          "claim": {
+            "description": "Where the groups are.",
+            "type": "string"
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "description": "Empty for a client without one. From the browser, null keeps the one there was.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "name": {
+            "description": "On the button to sign in.",
+            "type": "string"
+          },
+          "rules": {
+            "description": "The first one that matches counts; without any, there is no access.",
+            "items": {
+              "$ref": "#/components/schemas/Rule"
+            },
+            "type": "array"
+          },
+          "scopes": {
+            "description": "Besides `openid`.",
+            "type": "string"
+          },
+          "session_hours": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "name",
+          "issuer",
+          "client_id",
+          "address",
+          "claim",
+          "rules",
+          "session_hours"
+        ],
+        "type": "object"
+      },
+      "Confirm": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "Decision": {
+        "properties": {
+          "here": {
+            "description": "The machine stays on this node; otherwise, its copy here is deleted.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "here"
+        ],
+        "type": "object"
+      },
+      "Edit": {
+        "properties": {
+          "accept_risk": {
+            "type": "boolean"
+          },
+          "intent": {},
+          "revision": {
+            "description": "The one given by `GET /networks`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "intent"
+        ],
+        "type": "object"
+      },
+      "Filter": {
+        "properties": {
+          "action": {
+            "description": "Its id, or the start of several, like `vm.`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "From the `next` of the previous page.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "q": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "Unix seconds, both included.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "until": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vm": {
+            "description": "Number or name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Firmware": {
+        "enum": [
+          "bios",
+          "uefi"
+        ],
+        "type": "string"
+      },
+      "Forward": {
+        "properties": {
+          "guest": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "host",
+          "guest"
+        ],
+        "type": "object"
+      },
+      "Grant": {
+        "properties": {
+          "role": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Role"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null for nothing. It has to be written out."
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "type": "object"
+      },
+      "Input": {
+        "oneOf": [
+          {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "down": {
+                "type": "boolean"
+              },
+              "type": {
+                "const": "key"
+              }
+            },
+            "required": [
+              "type",
+              "code",
+              "down"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Absolute coordinates, 0..=32767.",
+            "properties": {
+              "type": {
+                "const": "move"
+              },
+              "x": {
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "y": {
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "type",
+              "x",
+              "y"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "button": {
+                "$ref": "#/components/schemas/Button"
+              },
+              "down": {
+                "type": "boolean"
+              },
+              "type": {
+                "const": "button"
+              }
+            },
+            "required": [
+              "type",
+              "button",
+              "down"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Maintenance": {
+        "properties": {
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "active"
+        ],
+        "type": "object"
+      },
+      "Move": {
+        "properties": {
+          "location": {
+            "description": "Null for the data folder. It must be said: by mistake a disk would move there.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "location"
+        ],
+        "type": "object"
+      },
+      "Network": {
+        "oneOf": [
+          {
+            "description": "User-space NAT; ports are published only on 127.0.0.1.",
+            "properties": {
+              "forwards": {
+                "items": {
+                  "$ref": "#/components/schemas/Forward"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "const": "user"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Existing host bridge (Linux only).",
+            "properties": {
+              "bridge": {
+                "type": "string"
+              },
+              "mode": {
+                "const": "bridge"
+              }
+            },
+            "required": [
+              "mode",
+              "bridge"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Network of `oxhive-net`, which filters what the card may send and receive.",
+            "properties": {
+              "addresses": {
+                "description": "The only ones it may use. Without any, those of the network that nobody has fixed.",
+                "items": {
+                  "format": "ipv4",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "any_address": {
+                "description": "Turns off the protection against false addresses: for routers and nested machines.",
+                "type": "boolean"
+              },
+              "dhcp_server": {
+                "description": "Turns off the protection against unexpected DHCP servers.",
+                "type": "boolean"
+              },
+              "mode": {
+                "const": "named"
+              },
+              "network": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode",
+              "network"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "NewClone": {
+        "properties": {
+          "guest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NewGuest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "By default, the one of the original with another host name."
+          },
+          "id": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "linked": {
+            "description": "Shares the disks of the template and stores only the differences.",
+            "type": "boolean"
+          },
+          "locations": {
+            "description": "One for all the disks or one for each; if empty, where those of the original are.",
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "NewDisk": {
+        "description": "What is asked for. Files are always chosen here, never by whoever asks.",
+        "properties": {
+          "bus": {
+            "$ref": "#/components/schemas/Bus"
+          },
+          "location": {
+            "description": "None for the data folder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_gib": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "size_gib"
+        ],
+        "type": "object"
+      },
+      "NewGuest": {
+        "description": "As requested.",
+        "properties": {
+          "agent": {
+            "type": "boolean"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "network": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "password": {
+            "description": "Absent, the one already set is kept; empty, it is removed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "hostname",
+          "user"
+        ],
+        "type": "object"
+      },
+      "NewImport": {
+        "description": "Whatever is absent comes from the image or, failing that, gets a common value.",
+        "properties": {
+          "bus": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Bus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "SATA by default: a system installed elsewhere may lack the VirtIO drivers."
+          },
+          "cores": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "firmware": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Firmware"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "guest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NewGuest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "locations": {
+            "description": "One for all the disks or one for each; if empty, the data folder.",
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "memory_mib": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "NewLocation": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "description": "One of the two: a folder, or a pool of `GET /storage/pools`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "NewPassword": {
+        "properties": {
+          "current": {
+            "type": "string"
+          },
+          "new": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "current",
+          "new"
+        ],
+        "type": "object"
+      },
+      "NewRepository": {
+        "description": "To create an encrypted repository where there is none. The recovery key is given only in the reply to the first request, and nothing is created until the second one brings it back.",
+        "properties": {
+          "again": {
+            "description": "Accepts that the repository there was before is lost.",
+            "type": "boolean"
+          },
+          "recovery": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "NewSnapshot": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "NewToken": {
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/Access"
+          },
+          "days": {
+            "description": "Null for one that does not expire.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "password",
+          "name",
+          "days",
+          "access"
+        ],
+        "type": "object"
+      },
+      "NewUser": {
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/Access"
+          },
+          "name": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "password",
+          "access"
+        ],
+        "type": "object"
+      },
+      "NewVm": {
+        "properties": {
+          "disks": {
+            "items": {
+              "$ref": "#/components/schemas/NewDisk"
+            },
+            "type": "array"
+          },
+          "guest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NewGuest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "settings": {
+            "$ref": "#/components/schemas/Settings"
+          }
+        },
+        "required": [
+          "settings"
+        ],
+        "type": "object"
+      },
+      "Password": {
+        "properties": {
+          "password": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "type": "object"
+      },
+      "Peer": {
+        "properties": {
+          "address": {
+            "description": "Where it listens. Without one it can send machines to this node but not receive them.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fingerprint": {
+            "description": "SHA-256 of its certificate, in hexadecimal: this is its identity.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "fingerprint"
+        ],
+        "type": "object"
+      },
+      "Policy": {
+        "properties": {
+          "every_hours": {
+            "description": "Hours between automatic backups; null turns them off.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "keep": {
+            "description": "Good automatic backups kept for each machine.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "keep"
+        ],
+        "type": "object"
+      },
+      "Proof": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Question": {
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "service": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "service"
+        ],
+        "type": "object"
+      },
+      "Range": {
+        "properties": {
+          "range": {
+            "description": "`hour`, `day`, `week`, `month` or `year`, up to now.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "range"
+        ],
+        "type": "object"
+      },
+      "Resize": {
+        "properties": {
+          "size_gib": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "size_gib"
+        ],
+        "type": "object"
+      },
+      "Restore": {
+        "properties": {
+          "id": {
+            "description": "Id of the new machine; by default the original one if it is free.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "locations": {
+            "description": "One for all the disks or one for each; if empty, where they were.",
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "new_address": {
+            "description": "Gives it a network address of its own instead of the one it had.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "Role": {
+        "description": "Each role includes the ones before it.",
+        "enum": [
+          "viewer",
+          "operator",
+          "administrator"
+        ],
+        "type": "string"
+      },
+      "Rule": {
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/Access"
+          },
+          "group": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "group",
+          "access"
+        ],
+        "type": "object"
+      },
+      "Security": {
+        "properties": {
+          "secure_boot": {
+            "type": "boolean"
+          },
+          "tpm": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "secure_boot",
+          "tpm"
+        ],
+        "type": "object"
+      },
+      "Settings": {
+        "description": "The part that can be edited while the VM is stopped (`autostart`, at any time).",
+        "properties": {
+          "autostart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Autostart"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "boot": {
+            "$ref": "#/components/schemas/Boot"
+          },
+          "cores": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "firmware": {
+            "$ref": "#/components/schemas/Firmware"
+          },
+          "iso": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "memory_mib": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "networks": {
+            "items": {
+              "$ref": "#/components/schemas/Card"
+            },
+            "type": "array"
+          },
+          "secure_boot": {
+            "description": "Firmware that only starts signed systems, with the keys of Microsoft.",
+            "type": "boolean"
+          },
+          "tpm": {
+            "description": "TPM 2.0, with its own identity and state.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "cores",
+          "memory_mib"
+        ],
+        "type": "object"
+      },
+      "Silence": {
+        "properties": {
+          "minutes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "minutes"
+        ],
+        "type": "object"
+      },
+      "Target": {
+        "properties": {
+          "location": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "node"
+        ],
+        "type": "object"
+      },
+      "Task": {
+        "properties": {
+          "task": {
+            "description": "For /tasks/{id}",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "type": "object"
+      },
+      "Template": {
+        "properties": {
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "active"
+        ],
+        "type": "object"
+      },
+      "TrialPolicy": {
+        "properties": {
+          "every_days": {
+            "description": "Days between the tests of each machine; null turns them off.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Trip": {
+        "properties": {
+          "limit_mib": {
+            "description": "MiB per second; without limit by default.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "location": {
+            "description": "Storage location of the target for its disks; none for its data folder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "description": "Fingerprint of the target.",
+            "type": "string"
+          },
+          "patience_secs": {
+            "description": "Seconds without getting closer to the end before giving up.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "node"
+        ],
+        "type": "object"
+      },
+      "UserChange": {
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/Access"
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "access",
+          "disabled"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "token": {
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Written from the code. Before a route, /at/FINGERPRINT asks another node that this one manages. What a read answers has no schema.",
+    "license": {
+      "identifier": "Apache-2.0",
+      "name": "Apache-2.0"
+    },
+    "title": "Oxhive",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/account/company": {
+      "delete": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Password"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Unlink your user from the company account",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "post": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Password"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Start linking your user to the company account",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/account/password": {
+      "put": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewPassword"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change your own password",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/account/sign-ins": {
+      "get": {
+        "description": "Needs: Only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The recent sign-ins of whoever asks",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/account/tokens": {
+      "get": {
+        "description": "Needs: Only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The API tokens of whoever asks, without their secrets",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "post": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create the API token `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/account/tokens/{token}": {
+      "delete": {
+        "description": "Needs: Only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Revoke the API token `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/account/totp": {
+      "delete": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Proof"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Turn off your second factor",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "post": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Proof"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Start setting up your second factor",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "put": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Proof"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Turn on your second factor",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/alerts": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The alerts under way, the silences and the destinations",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/alerts/destinations/{name}/test": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Send a test alert to `name`",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/alerts/silences": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Silence"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Silence the alert `target`",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/alerts/silences/{id}": {
+      "delete": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "End silence `id`",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/alerts/{key}/accept": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Accept the alert `key`",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/audit": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "description": "",
+            "in": "query",
+            "name": "user",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Its id, or the start of several, like `vm.`.",
+            "in": "query",
+            "name": "action",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number or name.",
+            "in": "query",
+            "name": "vm",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "result",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix seconds, both included.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "From the `next` of the previous page.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The audit log, from new to old, by pages",
+        "tags": [
+          "Audit"
+        ]
+      }
+    },
+    "/audit/export": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "description": "",
+            "in": "query",
+            "name": "user",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Its id, or the start of several, like `vm.`.",
+            "in": "query",
+            "name": "action",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number or name.",
+            "in": "query",
+            "name": "vm",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "result",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix seconds, both included.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "From the `next` of the previous page.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The audit log as a file, in JSON lines or CSV",
+        "tags": [
+          "Audit"
+        ]
+      }
+    },
+    "/audit/verify": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Whether a record of the audit log was changed or removed",
+        "tags": [
+          "Audit"
+        ]
+      }
+    },
+    "/backups": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The backups and how they are made",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/copy": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The second copies of the backups",
+        "tags": [
+          "Backups"
+        ]
+      },
+      "post": {
+        "description": "Needs: Operator of all",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Copy the backups to the second repository",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/copy/cancel": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the copies",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/copy/{backup}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete the second copy `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/copy/{backup}/restore": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Restore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Restore the second copy `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/copy/{backup}/verify": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Verify the second copy `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/key/{place}": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "place",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRepository"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "See a new recovery key for the backups (`place`)",
+        "tags": [
+          "Backups"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "place",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRepository"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create an encrypted repository (`place`)",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/policy": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Policy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the automatic backups",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/previous": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Leave the previous repository",
+        "tags": [
+          "Backups"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Bring the backups of the previous repository",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/trials": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrialPolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the automatic test restores",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}": {
+      "delete": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete backup `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/restore": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Restore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Restore backup `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/trial": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Test backup `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/trial/cancel": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the test of backup `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/trial/screen": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The screen of the test of a backup, as a PNG image",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/verify": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Verify backup `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/cluster": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The state of the cluster module",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/cluster/nodes/{id}/maintenance": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Maintenance"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the maintenance of node `id`",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/fleet": {
+      "get": {
+        "description": "Needs: Viewer of all. Not from another node",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What is known now of the paired nodes, without waiting for them",
+        "tags": [
+          "Other nodes"
+        ]
+      }
+    },
+    "/history": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Processor and memory of the node and of each machine in the last 10 minutes, in percent",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/imports": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The images that were uploaded to import, and those being converted",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/imports/{name}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete the image `name`",
+        "tags": [
+          "Images"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewImport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Import the image `name`",
+        "tags": [
+          "Images"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {}
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Upload the image `name`",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/imports/{name}/cancel": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the import of `name`",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/isos": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The ISO images",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/isos/{name}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete the ISO `name`",
+        "tags": [
+          "Images"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {}
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Upload the ISO `name`",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/logout": {
+      "post": {
+        "description": "Needs: Anyone",
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Log out",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/me": {
+      "get": {
+        "description": "Needs: Anyone",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Who is asking, and what they may do",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What is known now of the node and the machines, in the text format of Prometheus",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/modules": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The modules, as the supervisor sees them",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/moves/{id}/decide": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Decision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Settle the migration `id` by hand",
+        "tags": [
+          "Other nodes"
+        ]
+      }
+    },
+    "/networks": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The virtual networks and what they are waiting for. Only their names for whoever sees some machines",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Edit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the networks",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/confirm": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Confirm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Keep the network change",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/explain": {
+      "post": {
+        "description": "Needs: Viewer of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Question"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Whether a machine may reach another one, and why",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/preview": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Edit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What a change of the networks would do, without doing it",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/revert": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Undo the network change",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/node": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The node: system, load, memory and what it supports",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/node/metrics": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "parameters": [
+          {
+            "description": "`hour`, `day`, `week`, `month` or `year`, up to now.",
+            "in": "query",
+            "name": "range",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The use of the node over a time: average and highest of each point, null if it was not measured",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/nodes": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The paired nodes and the migrations",
+        "tags": [
+          "Other nodes"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Peer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Pair this node with `name`",
+        "tags": [
+          "Other nodes"
+        ]
+      }
+    },
+    "/nodes/{fingerprint}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "fingerprint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Unpair node `name`",
+        "tags": [
+          "Other nodes"
+        ]
+      }
+    },
+    "/nodes/{fingerprint}/manage": {
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "fingerprint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Grant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change what node `name` may do here",
+        "tags": [
+          "Other nodes"
+        ]
+      }
+    },
+    "/oidc": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove the settings of the company account",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "get": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The settings of the company account, without its secret",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Config"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the settings of the company account",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/oidc/check": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Config"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Try the settings of the company account",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "description": "Needs: Anyone",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "This API, described in OpenAPI 3.1",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/storage": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The storage locations, with their space. Only their names for whoever sees some machines",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewLocation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Add the storage location `name`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/storage/pools": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The LVM and ZFS pools that the administrator of the node allows, for a new location",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/storage/{name}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove the storage location `name`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/storage/{name}/unused/{volume}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "volume",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete volume `volume`, which no machine has, from location `name`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/tasks": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The last tasks, from new to old",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/tasks/{id}": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "A task: `state` is `running`, `ok` or `error`, and then `message` says why",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/users": {
+      "get": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The users and their access",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewUser"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create user `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/users/{name}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete user `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change user `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/users/{name}/company": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Unlink user `name` from the company account",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/users/{name}/totp": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Turn off the second factor of `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/vms": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The machines: settings, state and use",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewVm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create machine `settings.name`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}": {
+      "delete": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "A machine: settings, state and use",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Settings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Configure machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/backups": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Back up machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/backups/cancel": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the backup of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/clone": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewClone"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Copy machine `id` to `name`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/clone/cancel": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the copy of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/disks": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewDisk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Add a disk to machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/disks/{index}/move": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Move"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Move disk `index` of machine `id` to another location",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/disks/{index}/resize": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Resize"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Grow disk `index` of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/guest": {
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/NewGuest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the initial configuration of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/input": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "items": {
+                  "$ref": "#/components/schemas/Input"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Type or use the mouse in the machine",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/links": {
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The template of a machine, or the machines linked to it",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/metrics": {
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`hour`, `day`, `week`, `month` or `year`, up to now.",
+            "in": "query",
+            "name": "range",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The use of the machine over a time: average and highest of each point, null if it was not measured",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/migrate": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Trip"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Move machine `id` to `to`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/migrate/cancel": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the migration of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/migrate/check": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Target"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Whether the machine could move to another node, and what is against it",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/move/cancel": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel moving a disk of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/power/{action}": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "action",
+            "required": true,
+            "schema": {
+              "enum": [
+                "start",
+                "stop",
+                "shutdown",
+                "reset",
+                "pause",
+                "resume",
+                "reboot"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the power of machine `id`: `start`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/screen": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What the machine has on screen, as a PNG image",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/security": {
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Security"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change Secure Boot and TPM of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/snapshots": {
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The snapshots of a machine",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSnapshot"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create snapshot `name` of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/snapshots/{name}": {
+      "delete": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete snapshot `name` of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/snapshots/{name}/rollback": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Return machine `id` to snapshot `name`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/template": {
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Template"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change whether machine `id` is a template",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/trim": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Release the unused space of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "token": []
+    }
+  ],
+  "servers": [
+    {
+      "url": "/api"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Machines"
+    },
+    {
+      "name": "Backups"
+    },
+    {
+      "name": "Images"
+    },
+    {
+      "name": "Storage and networks"
+    },
+    {
+      "name": "The node"
+    },
+    {
+      "name": "Alerts"
+    },
+    {
+      "name": "Other nodes"
+    },
+    {
+      "name": "Audit"
+    },
+    {
+      "name": "Users and accounts"
+    }
+  ]
+}

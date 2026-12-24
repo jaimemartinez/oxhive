@@ -11,7 +11,7 @@ use crate::tls::Secured;
 use crate::users::{Access, Role::{self, *}};
 use axum::{
     Json,
-    extract::{ConnectInfo, MatchedPath, Path, RawPathParams, Request, State},
+    extract::{ConnectInfo, MatchedPath, Path, Query, RawPathParams, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -75,6 +75,11 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/oidc/check", Need::Users),
     ("GET", "/node", Need::Some(Viewer)),
     ("GET", "/history", Need::Some(Viewer)),
+    ("GET", "/metrics", Need::Some(Viewer)),
+    ("GET", "/node/metrics", Node(Viewer)),
+    ("GET", "/vms/{id}/metrics", Vm(Viewer)),
+    // The same for everybody, and it says nothing of this node.
+    ("GET", "/openapi.json", Known),
     // It lists machines of every node.
     ("GET", "/cluster", Node(Viewer)),
     ("PUT", "/cluster/nodes/{id}/maintenance", Node(Administrator)),
@@ -299,6 +304,28 @@ pub async fn history(State(app): State<App>) -> Json<Value> {
         }
     }
     Json(v)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Range {
+    /// `hour`, `day`, `week`, `month` or `year`, up to now.
+    range: String,
+}
+
+pub async fn node_usage(State(app): State<App>, Query(q): Query<Range>) -> Result<Json<Value>> {
+    Ok(Json(app.manager.usage(None, &q.range).await?))
+}
+
+pub async fn vm_usage(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<Range>) -> Result<Json<Value>> {
+    Ok(Json(app.manager.usage(Some(id), &q.range).await?))
+}
+
+/// For Prometheus, with an API token. The same as the pages show: whoever sees some machines does
+/// not learn of the others, nor of the load of the node.
+pub async fn metrics(State(app): State<App>) -> impl IntoResponse {
+    let access = &me().access;
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], app.manager.prometheus(access.everywhere(), |id| access.sees(id)))
 }
 
 fn show_vm(mut v: Value, access: &Access) -> Value {

@@ -1,7 +1,8 @@
 // Oxhive console: inventory on the left, the selected object in the middle, tasks below.
 
 import { api, ask, attempt, btn, bytes, clock, date, duration, fail, field, h, icon, mib, openDialog, pct, plural, run, select, state, statusClass, statusName, vmState, whenChanged, whenExpired } from "./lib.js";
-import { chart, menuButton, meter, palette, showMenu, spark, table } from "./widgets.js";
+import { menuButton, meter, palette, showMenu, spark, table } from "./widgets.js";
+import { usagePanel } from "./usage.js";
 import { createConsole } from "./console.js";
 import { accountPage, allow, can, everywhere, limitTo, loadMe, me, usersPage } from "./users.js";
 import { companyLogin, companyPage, sayEnding } from "./oidc.js";
@@ -217,10 +218,9 @@ const usage = (percent, text) => [h("span", {}, text), meter(percent)];
 function nodePage(S, all = false) {
   const vms = () => (all ? fleet.vms() : S.vms), nodes = all && nodesTable();
   const fresh = (v) => vms().find((x) => x.key === v.key) ?? v;
-  const charts = h("div", { class: "charts" });
   const idle = (v) => v.status === "stopped" || !reached(v.home);
   const title = h("h1"), detail = h("p", { class: "muted" });
-  const cpu = chart("Processor"), memory = chart("Memory");
+  const use = usagePanel(`${S.base}/node/metrics`, () => { const n = S.node; return { on: true, cpu: n.cpu_percent, coresText: `of ${plural(n.cores, "core")}`, memory: n.memory_used, total: n.memory_total, linux: n.bridge_supported }; });
   const selected = new Set();
   const filter = h("input", { type: "search", placeholder: "Filter", "aria-label": "Filter machines", oninput: () => draw() });
   const bulk = h("div", { class: "bulk", hidden: true });
@@ -275,7 +275,7 @@ function nodePage(S, all = false) {
   }
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, everywhere("administrator") && btn([icon("plus"), "New machine"], all ? chooseNode : () => newVm(S), "primary"))),
-      all ? nodes.el : charts,
+      all ? nodes.el : use.el,
       h("div", { class: "bar" }, h("h2", {}, "Machines"), count, h("span", { class: "grow" }), filter), bulk, list.el],
     update() {
       if (all) {
@@ -286,13 +286,12 @@ function nodePage(S, all = false) {
         draw();
         return;
       }
-      const n = S.node, past = S.history;
-      charts.hidden = !everywhere() || !reached(S);
+      const n = S.node;
+      // Limited users do not get the load of the node.
+      use.el.hidden = !everywhere() || !reached(S);
       title.textContent = S.base ? S.name : n.hostname ?? "This node";
       detail.textContent = `${n.os ?? ""}, up ${duration(n.uptime)}, Oxhive ${n.version}`;
-      // Limited users do not get the load of the node.
-      if (everywhere()) cpu.set(past.node.cpu, past.interval, n.cpu_percent, `of ${plural(n.cores, "core")}`);
-      if (everywhere()) memory.set(past.node.memory, past.interval, (n.memory_used / Math.max(1, n.memory_total)) * 100, `${bytes(n.memory_used)} of ${bytes(n.memory_total)}`);
+      if (!use.el.hidden) use.update();
       draw();
     },
   };
@@ -308,7 +307,10 @@ function vmPage(S, id) {
   let was = null, gone = 0;
   const title = h("h1"), status = h("span"), tools = h("div", { class: "tools" });
   const con = can("operator") ? createConsole(url) : { el: h("section", { class: "console" }, h("div", { class: "screen" }, "Your role does not include the console")), setRunning() {}, stop() {} };
-  const cpu = chart("Processor"), memory = chart("Memory");
+  const use = usagePanel(`${url}/metrics`, () => {
+    const vm = find() ?? was, on = Boolean(vm) && vm.status !== "stopped" && reached(S), m = vm?.settings;
+    return { machine: true, on, cpu: on ? vm.cpu_percent : null, coresText: `of ${plural(m?.cores ?? 0, "core")}`, memory: on ? vm.memory_used : null, total: (m?.memory_mib ?? 0) * 2 ** 20, cards: m?.networks.length ?? 0 };
+  });
   const copies = h("section", { class: "panel" });
   let copiesKey = "";
   const diskMove = h("div"), why = h("ul", { class: "notes" });
@@ -405,21 +407,19 @@ function vmPage(S, id) {
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), h("p", { class: "muted" }, `Machine ${id}${S.base ? ` on ${S.name}` : ""}`)), tools), why,
-      h("div", { class: "detail" }, con.el, h("aside", {}, move.el, cpu.el, memory.el, system, hardware, disks, snaps, copies))],
+      h("div", { class: "detail" }, h("div", {}, con.el, use.el), h("aside", {}, move.el, system, hardware, disks, snaps, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
       if (!vm) { follow(); return; }
       [was, gone] = [vm, 0];
-      const off = vm.status === "stopped" || !reached(S), past = S.history?.vms[id] ?? { cpu: [], memory: [] };
+      const off = vm.status === "stopped" || !reached(S);
       con.setRunning(!off, reached(S) ? "Powered off" : "Not reachable");
-      // Their time is counted up to now, and nothing is known of now.
-      cpu.el.hidden = memory.el.hidden = !reached(S);
+      use.el.hidden = !reached(S);
+      if (reached(S)) use.update();
       if (why.textContent !== (vm.problem ?? "")) why.replaceChildren(...(vm.problem ? [h("li", {}, vm.problem)] : []));
       const moved = vm.disk_move ? `${vm.disk_move.done} ${reached(S)}` : "";
       if (diskMove.dataset.key !== moved) { diskMove.dataset.key = moved; diskMove.replaceChildren(...(vm.disk_move ? [diskMoveProgress(vm, can("administrator") && reached(S))] : [])); }
-      cpu.set(past.cpu, S.history.interval, off ? null : vm.cpu_percent, `of ${plural(vm.settings.cores, "core")}`);
-      memory.set(past.memory, S.history.interval, off ? null : vmMemory(vm), off ? mib(vm.settings.memory_mib) : `${bytes(vm.memory_used)} of ${mib(vm.settings.memory_mib)}`);
       // Interactive parts are redrawn only if something changed, so focus is not lost.
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;

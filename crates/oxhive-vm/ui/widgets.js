@@ -130,7 +130,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
   };
 }
 
-// ---- Charts: one series each, 0 to 100 %, newest on the right ----
+// ---- Small lines for the tables, 0 to 100 %, newest on the right ----
 
 const SPAN = 120;
 const points = (values, w, ht, pad = 0) => values.map((v, i) => [w - (values.length - 1 - i) * (w / (SPAN - 1)), pad + (1 - v / 100) * (ht - 2 * pad)]);
@@ -139,60 +139,6 @@ const line = (p) => p.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.to
 export function spark(values) {
   const p = points(values.slice(-SPAN), 72, 18, 1);
   return svg("svg", { class: "spark", viewBox: "0 0 72 18", "aria-hidden": "true" }, svg("path", { d: line(p) }));
-}
-
-export function chart(title) {
-  const W = 480, H = 100;
-  const area = svg("path", { class: "area" }), stroke = svg("path", { class: "stroke" });
-  const grid = [0, 50, 100].map((y) => svg("path", { class: "grid", d: `M0 ${y}H${W}` }));
-  const value = h("b", {}, "–"), note = h("span", { class: "muted" });
-  const cross = h("i", { class: "cross", hidden: true }), tip = h("div", { class: "tip", hidden: true });
-  const start = h("span");
-  const plot = h("div", { class: "plot", tabindex: 0, role: "img" },
-    svg("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", "aria-hidden": "true" }, ...grid, area, stroke), cross, tip);
-  let values = [], every = 5, at = null;
-
-  function show(i) {
-    at = i;
-    cross.hidden = tip.hidden = i === null || !values.length;
-    if (cross.hidden) return;
-    const back = Math.max(0, Math.min(values.length - 1, i));
-    at = back;
-    const x = 100 - (back * 100) / (SPAN - 1);
-    const s = back * every;
-    cross.style.left = `${x}%`;
-    tip.style.left = `${Math.max(12, Math.min(88, x))}%`;
-    tip.replaceChildren(h("b", {}, `${values.at(-1 - back).toFixed(1)}%`), s ? ` ${s >= 60 ? `${Math.floor(s / 60)}m ` : ""}${s % 60}s ago` : " now");
-  }
-  plot.addEventListener("pointermove", (e) => {
-    const r = plot.getBoundingClientRect();
-    show(Math.round((1 - (e.clientX - r.left) / r.width) * (SPAN - 1)));
-  });
-  plot.addEventListener("pointerleave", () => show(null));
-  plot.addEventListener("focus", () => { if (plot.matches(":focus-visible")) show(0); });
-  plot.addEventListener("blur", () => show(null));
-  plot.addEventListener("keydown", (e) => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    e.preventDefault();
-    show((at ?? 0) + (e.key === "ArrowLeft" ? 1 : -1));
-  });
-  return {
-    el: h("figure", { class: "chart" }, h("figcaption", {}, h("span", {}, title), value, note), h("div", { class: "frame" }, plot,
-      h("div", { class: "axis", "aria-hidden": "true" }, h("span", {}, "100%"), h("span", {}, "50"), h("span", {}, "0"))),
-    h("div", { class: "times", "aria-hidden": "true" }, start, h("span", {}, "now"))),
-    set(list, interval, current, detail) {
-      [values, every] = [list, interval];
-      start.textContent = `${Math.round((SPAN * interval) / 60)} min ago`;
-      value.textContent = current === null ? "–" : pct(current);
-      note.textContent = detail;
-      const p = points(values, W, H);
-      stroke.setAttribute("d", p.length > 1 ? line(p) : "");
-      area.setAttribute("d", p.length > 1 ? `${line(p)}L${W} ${H}L${p[0][0].toFixed(1)} ${H}Z` : "");
-      const peak = values.length ? `, highest ${pct(Math.max(...values))}` : "";
-      plot.setAttribute("aria-label", `${title}: ${value.textContent} now${peak}. Use the left and right arrows to read earlier values.`);
-      if (at !== null) show(at);
-    },
-  };
 }
 
 export function meter(percent) {

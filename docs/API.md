@@ -1,0 +1,636 @@
+# API
+
+Everything the web interface does goes through this API, at `/api` of the address of the node. This
+page is written from the code by a test of `oxhive-vm`: do not edit it. The same, for programs, is at
+`/api/openapi.json`.
+
+## How to use it
+
+Create a token in *My account*, *API tokens*, with the least role that is enough and, if you can, only
+for some machines and for some days. Send it with each request:
+
+```sh
+export OXHIVE=https://node.example.com:8443 TOKEN=oxh_YOUR_TOKEN
+curl -H "Authorization: Bearer $TOKEN" $OXHIVE/api/vms
+```
+
+With the certificate that Oxhive makes for itself, give curl a copy of it that you have checked
+(`--cacert FILE`) instead of turning the check off.
+
+- What takes time answers `202` with the number of a task, `{"task": 12}`: ask for `/api/tasks/12` until
+  its `state` is `ok` or `error`.
+- Errors answer `{"error": "why"}`. `401` is that the token is not valid, `403` that its role is not
+  enough, `404` that it does not exist or that the token does not see it, `409` that it cannot be done
+  now, and `400` or `422` that something in the request is wrong.
+- A request that changes something with a cookie instead of a token needs the header `x-oxhive: 1`.
+- Sizes are in bytes, unless their name ends in `_mib` or `_gib`, and times in Unix seconds.
+- To ask another node that this one manages, put `/at/FINGERPRINT` before the route:
+  `/api/at/FINGERPRINT/vms` ([how](NODES.md)). *Not from another node* marks what does not go through.
+
+```sh
+# Create a machine and follow its task
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' $OXHIVE/api/vms \
+  -d '{"settings": {"name": "web-01", "cores": 2, "memory_mib": 2048}, "disks": [{"size_gib": 20}]}'
+curl -H "Authorization: Bearer $TOKEN" $OXHIVE/api/tasks/12
+
+# Start it, back it up and see what it used in the last day
+curl -X POST -H "Authorization: Bearer $TOKEN" $OXHIVE/api/vms/100/power/start
+curl -X POST -H "Authorization: Bearer $TOKEN" $OXHIVE/api/vms/100/backups
+curl -H "Authorization: Bearer $TOKEN" "$OXHIVE/api/vms/100/metrics?range=day"
+
+# Upload an ISO image
+curl -T debian.iso -H "Authorization: Bearer $TOKEN" $OXHIVE/api/isos/debian.iso
+```
+
+What a read answers is described in words: it is built by hand, and has no type to take it from.
+
+## Machines
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /vms/{id}/metrics` | The use of the machine over a time: average and highest of each point, null if it was not measured | Viewer of the machine | `?` [Range](#range) | `200` |
+| `GET /vms` | The machines: settings, state and use | Viewer, with what they see |  | `200` |
+| `POST /vms` | Create machine `settings.name` | Administrator of all | [NewVm](#newvm) | `202`, a task |
+| `GET /vms/{id}` | A machine: settings, state and use | Viewer of the machine |  | `200` |
+| `PUT /vms/{id}` | Configure machine `id` | Administrator of the machine | [Settings](#settings) | `202`, a task |
+| `DELETE /vms/{id}` | Delete machine `id` | Administrator of the machine |  | `202`, a task |
+| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/trim` | Release the unused space of machine `id` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/clone` | Copy machine `id` to `name` | Administrator of all | [NewClone](#newclone) | `202`, a task |
+| `POST /vms/{id}/clone/cancel` | Cancel the copy of machine `id` | Administrator of the machine |  | `204` |
+| `POST /vms/{id}/migrate` | Move machine `id` to `to` | Administrator of all | [Trip](#trip) | `202`, a task |
+| `POST /vms/{id}/migrate/check` | Whether the machine could move to another node, and what is against it | Administrator of all | [Target](#target) | `200` |
+| `POST /vms/{id}/migrate/cancel` | Cancel the migration of machine `id` | Administrator of all |  | `204` |
+| `GET /vms/{id}/links` | The template of a machine, or the machines linked to it | Viewer of the machine |  | `200` |
+| `PUT /vms/{id}/template` | Change whether machine `id` is a template | Administrator of the machine | [Template](#template) | `202`, a task |
+| `PUT /vms/{id}/guest` | Change the initial configuration of machine `id` | Administrator of the machine | [NewGuest](#newguest) or null | `202`, a task |
+| `PUT /vms/{id}/security` | Change Secure Boot and TPM of machine `id` | Administrator of the machine | [Security](#security) | `202`, a task |
+| `POST /vms/{id}/disks` | Add a disk to machine `id` | Administrator of the machine | [NewDisk](#newdisk) | `202`, a task |
+| `POST /vms/{id}/disks/{index}/resize` | Grow disk `index` of machine `id` | Administrator of the machine | [Resize](#resize) | `202`, a task |
+| `POST /vms/{id}/disks/{index}/move` | Move disk `index` of machine `id` to another location | Administrator of the machine | [Move](#move) | `202`, a task |
+| `POST /vms/{id}/move/cancel` | Cancel moving a disk of machine `id` | Administrator of the machine |  | `204` |
+| `GET /vms/{id}/snapshots` | The snapshots of a machine | Viewer of the machine |  | `200` |
+| `POST /vms/{id}/snapshots` | Create snapshot `name` of machine `id` | Operator of the machine | [NewSnapshot](#newsnapshot) | `202`, a task |
+| `DELETE /vms/{id}/snapshots/{name}` | Delete snapshot `name` of machine `id` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/backups` | Back up machine `id` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/backups/cancel` | Cancel the backup of machine `id` | Operator of the machine |  | `204` |
+| `GET /vms/{id}/screen` | What the machine has on screen, as a PNG image | Operator of the machine |  | `200`, PNG |
+| `POST /vms/{id}/input` | Type or use the mouse in the machine | Operator of the machine | list of [Input](#input) | `204` |
+
+## Backups
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /backups` | The backups and how they are made | Viewer, with what they see |  | `200` |
+| `PUT /backups/policy` | Change the automatic backups | Administrator of all | [Policy](#policy) | `202`, a task |
+| `DELETE /backups/{backup}` | Delete backup `backup` | Administrator of the machine |  | `202`, a task |
+| `POST /backups/{backup}/verify` | Verify backup `backup` | Operator of the machine |  | `202`, a task |
+| `POST /backups/{backup}/restore` | Restore backup `backup` | Operator of all | [Restore](#restore) | `202`, a task |
+| `POST /backups/{backup}/trial` | Test backup `backup` | Operator of all |  | `202`, a task |
+| `POST /backups/{backup}/trial/cancel` | Cancel the test of backup `backup` | Operator of all |  | `204` |
+| `GET /backups/{backup}/trial/screen` | The screen of the test of a backup, as a PNG image | Operator of the machine |  | `200`, PNG |
+| `PUT /backups/trials` | Change the automatic test restores | Administrator of all | [TrialPolicy](#trialpolicy) | `202`, a task |
+| `POST /backups/previous` | Bring the backups of the previous repository | Administrator of all |  | `202`, a task |
+| `DELETE /backups/previous` | Leave the previous repository | Administrator of all |  | `202`, a task |
+| `GET /backups/copy` | The second copies of the backups | Viewer of all |  | `200` |
+| `POST /backups/copy` | Copy the backups to the second repository | Operator of all |  | `202`, a task |
+| `POST /backups/copy/cancel` | Cancel the copies | Operator of all |  | `204` |
+| `DELETE /backups/copy/{backup}` | Delete the second copy `backup` | Administrator of all |  | `202`, a task |
+| `POST /backups/copy/{backup}/verify` | Verify the second copy `backup` | Operator of all |  | `202`, a task |
+| `POST /backups/copy/{backup}/restore` | Restore the second copy `backup` | Operator of all | [Restore](#restore) | `202`, a task |
+| `POST /backups/key/{place}` | See a new recovery key for the backups (`place`) | Administrator, only from the browser | [NewRepository](#newrepository) | `200` |
+| `PUT /backups/key/{place}` | Create an encrypted repository (`place`) | Administrator, only from the browser | [NewRepository](#newrepository) | `202`, a task |
+
+## Images
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /imports` | The images that were uploaded to import, and those being converted | Administrator of all |  | `200` |
+| `PUT /imports/{name}` | Upload the image `name` | Administrator of all | the file | `201` |
+| `POST /imports/{name}` | Import the image `name` | Administrator of all | [NewImport](#newimport) | `202`, a task |
+| `DELETE /imports/{name}` | Delete the image `name` | Administrator of all |  | `204` |
+| `POST /imports/{name}/cancel` | Cancel the import of `name` | Administrator of all |  | `204` |
+| `GET /isos` | The ISO images | Viewer, with what they see |  | `200` |
+| `PUT /isos/{name}` | Upload the ISO `name` | Administrator of all | the file | `201` |
+| `DELETE /isos/{name}` | Delete the ISO `name` | Administrator of all |  | `204` |
+
+## Storage and networks
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /networks` | The virtual networks and what they are waiting for. Only their names for whoever sees some machines | Viewer, with what they see |  | `200` |
+| `PUT /networks` | Change the networks | Administrator of all | [Edit](#edit) | `202`, a task |
+| `POST /networks/preview` | What a change of the networks would do, without doing it | Administrator of all | [Edit](#edit) | `200` |
+| `POST /networks/confirm` | Keep the network change | Administrator of all | [Confirm](#confirm) | `202`, a task |
+| `POST /networks/revert` | Undo the network change | Administrator of all |  | `202`, a task |
+| `POST /networks/explain` | Whether a machine may reach another one, and why | Viewer of all | [Question](#question) | `200` |
+| `GET /storage` | The storage locations, with their space. Only their names for whoever sees some machines | Viewer, with what they see |  | `200` |
+| `POST /storage` | Add the storage location `name` | Administrator of all | [NewLocation](#newlocation) | `202`, a task |
+| `GET /storage/pools` | The LVM and ZFS pools that the administrator of the node allows, for a new location | Administrator of all |  | `200` |
+| `DELETE /storage/{name}` | Remove the storage location `name` | Administrator of all |  | `202`, a task |
+| `DELETE /storage/{name}/unused/{volume}` | Delete volume `volume`, which no machine has, from location `name` | Administrator of all |  | `202`, a task |
+
+## The node
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /node` | The node: system, load, memory and what it supports | Viewer, with what they see |  | `200` |
+| `GET /history` | Processor and memory of the node and of each machine in the last 10 minutes, in percent | Viewer, with what they see |  | `200` |
+| `GET /metrics` | What is known now of the node and the machines, in the text format of Prometheus | Viewer, with what they see |  | `200`, text |
+| `GET /node/metrics` | The use of the node over a time: average and highest of each point, null if it was not measured | Viewer of all | `?` [Range](#range) | `200` |
+| `GET /openapi.json` | This API, described in OpenAPI 3.1 | Anyone |  | `200` |
+| `GET /cluster` | The state of the cluster module | Viewer of all |  | `200` |
+| `PUT /cluster/nodes/{id}/maintenance` | Change the maintenance of node `id` | Administrator of all | [Maintenance](#maintenance) | `202`, a task |
+| `GET /modules` | The modules, as the supervisor sees them | Viewer of all |  | `200` |
+| `GET /tasks` | The last tasks, from new to old | Viewer, with what they see |  | `200` |
+| `GET /tasks/{id}` | A task: `state` is `running`, `ok` or `error`, and then `message` says why | Viewer, with what they see |  | `200` |
+
+## Alerts
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /alerts` | The alerts under way, the silences and the destinations | Viewer of all |  | `200` |
+| `POST /alerts/silences` | Silence the alert `target` | Operator of all | [Silence](#silence) | `202`, a task |
+| `DELETE /alerts/silences/{id}` | End silence `id` | Operator of all |  | `202`, a task |
+| `POST /alerts/{key}/accept` | Accept the alert `key` | Operator of all |  | `202`, a task |
+| `POST /alerts/destinations/{name}/test` | Send a test alert to `name` | Administrator of all |  | `202`, a task |
+
+## Other nodes
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `POST /moves/{id}/decide` | Settle the migration `id` by hand | Administrator of all | [Decision](#decision) | `202`, a task |
+| `GET /nodes` | The paired nodes and the migrations | Viewer of all |  | `200` |
+| `POST /nodes` | Pair this node with `name` | Administrator, only from the browser | [Peer](#peer) | `202`, a task |
+| `DELETE /nodes/{fingerprint}` | Unpair node `name` | Administrator, only from the browser |  | `202`, a task |
+| `PUT /nodes/{fingerprint}/manage` | Change what node `name` may do here | Administrator, only from the browser | [Grant](#grant) | `202`, a task |
+| `GET /fleet` | What is known now of the paired nodes, without waiting for them | Viewer of all. Not from another node |  | `200` |
+| `GET /at/{node}/{*path}` | Ask another node for the route `path`, as if it was asked there | Viewer of all. Not from another node |  | `200` |
+| `POST /at/{node}/{*path}` | Ask another node for the route `path`, as if it was asked there | Viewer of all. Not from another node |  | `200` |
+| `PUT /at/{node}/{*path}` | Ask another node for the route `path`, as if it was asked there | Viewer of all. Not from another node |  | `200` |
+| `DELETE /at/{node}/{*path}` | Ask another node for the route `path`, as if it was asked there | Viewer of all. Not from another node |  | `200` |
+
+## Audit
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /audit` | The audit log, from new to old, by pages | Administrator of all | `?` [Filter](#filter) | `200` |
+| `GET /audit/verify` | Whether a record of the audit log was changed or removed | Administrator of all |  | `200` |
+| `GET /audit/export` | The audit log as a file, in JSON lines or CSV | Administrator of all | `?` [Filter](#filter) | `200`, a file |
+
+## Users and accounts
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /me` | Who is asking, and what they may do | Anyone |  | `200` |
+| `POST /logout` | Log out | Anyone |  | `204` |
+| `PUT /account/password` | Change your own password | Only from the browser | [NewPassword](#newpassword) | `204` |
+| `POST /account/totp` | Start setting up your second factor | Only from the browser | [Proof](#proof) | `200` |
+| `PUT /account/totp` | Turn on your second factor | Only from the browser | [Proof](#proof) | `200` |
+| `DELETE /account/totp` | Turn off your second factor | Only from the browser | [Proof](#proof) | `204` |
+| `GET /account/tokens` | The API tokens of whoever asks, without their secrets | Only from the browser |  | `200` |
+| `POST /account/tokens` | Create the API token `name` | Only from the browser | [NewToken](#newtoken) | `200` |
+| `DELETE /account/tokens/{token}` | Revoke the API token `name` | Only from the browser |  | `204` |
+| `GET /account/sign-ins` | The recent sign-ins of whoever asks | Only from the browser |  | `200` |
+| `POST /account/company` | Start linking your user to the company account | Only from the browser | [Password](#password) | `200` |
+| `DELETE /account/company` | Unlink your user from the company account | Only from the browser | [Password](#password) | `204` |
+| `GET /users` | The users and their access | Administrator, only from the browser |  | `200` |
+| `POST /users` | Create user `name` | Administrator, only from the browser | [NewUser](#newuser) | `204` |
+| `PUT /users/{name}` | Change user `name` | Administrator, only from the browser | [UserChange](#userchange) | `204` |
+| `DELETE /users/{name}` | Delete user `name` | Administrator, only from the browser |  | `204` |
+| `DELETE /users/{name}/totp` | Turn off the second factor of `name` | Administrator, only from the browser |  | `204` |
+| `DELETE /users/{name}/company` | Unlink user `name` from the company account | Administrator, only from the browser |  | `204` |
+| `GET /oidc` | The settings of the company account, without its secret | Administrator, only from the browser |  | `200` |
+| `PUT /oidc` | Change the settings of the company account | Administrator, only from the browser | [Config](#config) | `204` |
+| `DELETE /oidc` | Remove the settings of the company account | Administrator, only from the browser |  | `204` |
+| `POST /oidc/check` | Try the settings of the company account | Administrator, only from the browser | [Config](#config) | `200` |
+
+## What is sent
+
+What is not required has a usual value, or is left as it is.
+
+### Access
+
+| Field | Type | |
+|---|---|---|
+| `role` | [Role](#role) | Required. |
+| `vms` | list of number or null | Required. Null means every machine and the node itself. It has to be written out: forgetting it must not grant everything. |
+
+### Address
+
+With `"mode": "dhcp"`
+
+With `"mode": "static"`
+
+| Field | Type | |
+|---|---|---|
+| `address` | text | Required. With its prefix length: `192.0.2.10/24`. |
+| `gateway` | IP address or null |  |
+| `dns` | list of IP address |  |
+
+### Autostart
+
+Start together with the node.
+
+| Field | Type | |
+|---|---|---|
+| `order` | number | Lowest first; on a tie, by id. |
+| `delay_secs` | number | Wait before starting the next one. |
+
+### Boot
+
+- `disk`: Disk first; if it is empty, the firmware moves on to the CD.
+- `cdrom`
+
+### Bus
+
+- `virtio`
+- `sata`
+
+### Button
+
+- `left`
+- `middle`
+- `right`
+- `wheel-up`
+- `wheel-down`
+
+### Card
+
+A network card.
+
+| Field | Type | |
+|---|---|---|
+| `slot` | number or null | Its address comes from here and not from its position, so that it does not change when another card is removed. A new card has none until it is saved. |
+| | | The fields of [Network](#network) |
+
+### Config
+
+| Field | Type | |
+|---|---|---|
+| `enabled` | yes or no | Required. |
+| `name` | text | Required. On the button to sign in. |
+| `issuer` | text | Required. |
+| `client_id` | text | Required. |
+| `client_secret` | text or null | Empty for a client without one. From the browser, null keeps the one there was. |
+| `address` | text | Required. How browsers reach this server. |
+| `scopes` | text | Besides `openid`. |
+| `claim` | text | Required. Where the groups are. |
+| `rules` | list of [Rule](#rule) | Required. The first one that matches counts; without any, there is no access. |
+| `session_hours` | number | Required. |
+| `ca` | text | Certificates of the authority of the company, in PEM. |
+
+### Confirm
+
+| Field | Type | |
+|---|---|---|
+| `id` | text | Required. |
+
+### Decision
+
+| Field | Type | |
+|---|---|---|
+| `here` | yes or no | Required. The machine stays on this node; otherwise, its copy here is deleted. |
+
+### Edit
+
+| Field | Type | |
+|---|---|---|
+| `revision` | text | Required. The one given by `GET /networks`. |
+| `intent` | anything | Required. |
+| `accept_risk` | yes or no |  |
+
+### Filter
+
+| Field | Type | |
+|---|---|---|
+| `user` | text or null |  |
+| `action` | text or null | Its id, or the start of several, like `vm.`. |
+| `vm` | text or null | Number or name. |
+| `result` | text or null |  |
+| `since` | number or null | Unix seconds, both included. |
+| `until` | number or null |  |
+| `q` | text or null |  |
+| `before` | number or null | From the `next` of the previous page. |
+| `limit` | number or null |  |
+| `format` | text or null |  |
+
+### Firmware
+
+- `bios`
+- `uefi`
+
+### Forward
+
+| Field | Type | |
+|---|---|---|
+| `host` | number | Required. |
+| `guest` | number | Required. |
+
+### Grant
+
+| Field | Type | |
+|---|---|---|
+| `role` | [Role](#role) or null | Required. Null for nothing. It has to be written out. |
+
+### Input
+
+With `"type": "key"`
+
+| Field | Type | |
+|---|---|---|
+| `code` | text | Required. |
+| `down` | yes or no | Required. |
+
+With `"type": "move"`: Absolute coordinates, 0..=32767.
+
+| Field | Type | |
+|---|---|---|
+| `x` | number | Required. |
+| `y` | number | Required. |
+
+With `"type": "button"`
+
+| Field | Type | |
+|---|---|---|
+| `button` | [Button](#button) | Required. |
+| `down` | yes or no | Required. |
+
+### Maintenance
+
+| Field | Type | |
+|---|---|---|
+| `active` | yes or no | Required. |
+
+### Move
+
+| Field | Type | |
+|---|---|---|
+| `location` | text or null | Required. Null for the data folder. It must be said: by mistake a disk would move there. |
+
+### Network
+
+With `"mode": "user"`: User-space NAT; ports are published only on 127.0.0.1.
+
+| Field | Type | |
+|---|---|---|
+| `forwards` | list of [Forward](#forward) |  |
+
+With `"mode": "bridge"`: Existing host bridge (Linux only).
+
+| Field | Type | |
+|---|---|---|
+| `bridge` | text | Required. |
+
+With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may send and receive.
+
+| Field | Type | |
+|---|---|---|
+| `network` | text | Required. |
+| `addresses` | list of IPv4 address | The only ones it may use. Without any, those of the network that nobody has fixed. |
+| `any_address` | yes or no | Turns off the protection against false addresses: for routers and nested machines. |
+| `dhcp_server` | yes or no | Turns off the protection against unexpected DHCP servers. |
+
+### NewClone
+
+| Field | Type | |
+|---|---|---|
+| `id` | number or null |  |
+| `name` | text | Required. |
+| `linked` | yes or no | Shares the disks of the template and stores only the differences. |
+| `guest` | [NewGuest](#newguest) or null | By default, the one of the original with another host name. |
+| `locations` | list of text or null | One for all the disks or one for each; if empty, where those of the original are. |
+
+### NewDisk
+
+What is asked for. Files are always chosen here, never by whoever asks.
+
+| Field | Type | |
+|---|---|---|
+| `size_gib` | number | Required. |
+| `bus` | [Bus](#bus) |  |
+| `location` | text or null | None for the data folder. |
+
+### NewGuest
+
+As requested.
+
+| Field | Type | |
+|---|---|---|
+| `hostname` | text | Required. |
+| `user` | text | Required. |
+| `ssh_keys` | list of text |  |
+| `password` | text or null | Absent, the one already set is kept; empty, it is removed. |
+| `network` | [Address](#address) |  |
+| `agent` | yes or no |  |
+
+### NewImport
+
+Whatever is absent comes from the image or, failing that, gets a common value.
+
+| Field | Type | |
+|---|---|---|
+| `id` | number or null |  |
+| `name` | text or null |  |
+| `cores` | number or null |  |
+| `memory_mib` | number or null |  |
+| `firmware` | [Firmware](#firmware) or null |  |
+| `bus` | [Bus](#bus) or null | SATA by default: a system installed elsewhere may lack the VirtIO drivers. |
+| `guest` | [NewGuest](#newguest) or null |  |
+| `locations` | list of text or null | One for all the disks or one for each; if empty, the data folder. |
+
+### NewLocation
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `path` | text or null | One of the two: a folder, or a pool of `GET /storage/pools`. |
+| `pool` | text or null |  |
+
+### NewPassword
+
+| Field | Type | |
+|---|---|---|
+| `current` | text | Required. |
+| `new` | text | Required. |
+
+### NewRepository
+
+To create an encrypted repository where there is none. The recovery key is given only in the reply to the first request, and nothing is created until the second one brings it back.
+
+| Field | Type | |
+|---|---|---|
+| `recovery` | text |  |
+| `again` | yes or no | Accepts that the repository there was before is lost. |
+
+### NewSnapshot
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+
+### NewToken
+
+| Field | Type | |
+|---|---|---|
+| `password` | text | Required. |
+| `name` | text | Required. |
+| `days` | number or null | Required. Null for one that does not expire. |
+| `access` | [Access](#access) | Required. |
+
+### NewUser
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `password` | text | Required. |
+| `access` | [Access](#access) | Required. |
+
+### NewVm
+
+| Field | Type | |
+|---|---|---|
+| `id` | number or null |  |
+| `settings` | [Settings](#settings) | Required. |
+| `disks` | list of [NewDisk](#newdisk) |  |
+| `guest` | [NewGuest](#newguest) or null |  |
+
+### Password
+
+| Field | Type | |
+|---|---|---|
+| `password` | text | Required. |
+
+### Peer
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `fingerprint` | text | Required. SHA-256 of its certificate, in hexadecimal: this is its identity. |
+| `address` | text or null | Where it listens. Without one it can send machines to this node but not receive them. |
+
+### Policy
+
+| Field | Type | |
+|---|---|---|
+| `every_hours` | number or null | Hours between automatic backups; null turns them off. |
+| `keep` | number | Required. Good automatic backups kept for each machine. |
+
+### Proof
+
+| Field | Type | |
+|---|---|---|
+| `password` | text |  |
+| `code` | text |  |
+
+### Question
+
+| Field | Type | |
+|---|---|---|
+| `from` | text | Required. |
+| `to` | text | Required. |
+| `service` | text | Required. |
+
+### Range
+
+| Field | Type | |
+|---|---|---|
+| `range` | text | Required. `hour`, `day`, `week`, `month` or `year`, up to now. |
+
+### Resize
+
+| Field | Type | |
+|---|---|---|
+| `size_gib` | number | Required. |
+
+### Restore
+
+| Field | Type | |
+|---|---|---|
+| `id` | number or null | Id of the new machine; by default the original one if it is free. |
+| `new_address` | yes or no | Gives it a network address of its own instead of the one it had. |
+| `locations` | list of text or null | One for all the disks or one for each; if empty, where they were. |
+
+### Role
+
+Each role includes the ones before it.
+
+- `viewer`
+- `operator`
+- `administrator`
+
+### Rule
+
+| Field | Type | |
+|---|---|---|
+| `group` | text | Required. |
+| `access` | [Access](#access) | Required. |
+
+### Security
+
+| Field | Type | |
+|---|---|---|
+| `secure_boot` | yes or no | Required. |
+| `tpm` | yes or no | Required. |
+
+### Settings
+
+The part that can be edited while the VM is stopped (`autostart`, at any time).
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `cores` | number | Required. |
+| `memory_mib` | number | Required. |
+| `iso` | text or null |  |
+| `firmware` | [Firmware](#firmware) |  |
+| `boot` | [Boot](#boot) |  |
+| `secure_boot` | yes or no | Firmware that only starts signed systems, with the keys of Microsoft. |
+| `tpm` | yes or no | TPM 2.0, with its own identity and state. |
+| `networks` | list of [Card](#card) |  |
+| `autostart` | [Autostart](#autostart) or null |  |
+
+### Silence
+
+| Field | Type | |
+|---|---|---|
+| `target` | text | Required. |
+| `minutes` | number | Required. |
+| `reason` | text |  |
+
+### Target
+
+| Field | Type | |
+|---|---|---|
+| `node` | text | Required. |
+| `location` | text or null |  |
+
+### Template
+
+| Field | Type | |
+|---|---|---|
+| `active` | yes or no | Required. |
+
+### TrialPolicy
+
+| Field | Type | |
+|---|---|---|
+| `every_days` | number or null | Days between the tests of each machine; null turns them off. |
+
+### Trip
+
+| Field | Type | |
+|---|---|---|
+| `node` | text | Required. Fingerprint of the target. |
+| `limit_mib` | number or null | MiB per second; without limit by default. |
+| `patience_secs` | number or null | Seconds without getting closer to the end before giving up. |
+| `location` | text or null | Storage location of the target for its disks; none for its data folder. |
+
+### UserChange
+
+| Field | Type | |
+|---|---|---|
+| `access` | [Access](#access) | Required. |
+| `disabled` | yes or no | Required. |
+| `password` | text or null |  |

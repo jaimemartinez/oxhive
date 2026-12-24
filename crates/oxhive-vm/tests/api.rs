@@ -455,3 +455,44 @@ async fn pairs_with_other_nodes_and_checks_before_migrating() {
     s.task("DELETE", &format!("/api/nodes/{other}"), None).await.unwrap();
     assert_eq!(s.json("/api/nodes").await["nodes"], json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_machine_used_is_kept_and_goes_with_it() {
+    let s = Server::new().await;
+    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
+    let work = tokio::spawn(s.manager.clone().follow_usage());
+    let last = |v: &Value, name: &str| v["series"][name]["average"].as_array().and_then(|l| l.iter().rev().find(|v| v.is_number()).cloned());
+    let since = std::time::Instant::now();
+    let seen = loop {
+        let v = s.json("/api/vms/100/metrics?range=hour").await;
+        if ["cpu", "memory", "space", "disk_read"].iter().all(|n| last(&v, n).is_some()) {
+            break v;
+        }
+        assert!(since.elapsed() < Duration::from_secs(60), "{:?}", ["cpu", "memory", "space", "disk_read"].map(|n| last(&v, n)));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert!(last(&seen, "memory").unwrap().as_u64().unwrap() > 1 << 20);
+    assert_eq!(seen["series"]["net_in"], Value::Null, "it has no card");
+    let text = String::from_utf8(s.call("GET", "/api/metrics", None).await.1).unwrap();
+    assert!(text.contains("oxhive_vm_disk_read_bytes_total{vm=\"100\"} ") && text.contains("oxhive_vm_cpu_usage_ratio{vm=\"100\"} "), "{text}");
+
+    // Closing writes it, and the next server goes on.
+    s.task("POST", "/api/vms/100/power/stop", None).await.unwrap();
+    work.abort();
+    s.manager.disconnect().await;
+    let file = s.data.join("vms/100/metrics.bin");
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), oxhive_vm::metrics::FILE_SIZE);
+    let (_, next, _) = open(&s.data);
+    let kept = next.usage(Some(100), "hour").await.unwrap();
+    assert_eq!(last(&kept, "memory"), last(&s.json("/api/vms/100/metrics?range=hour").await, "memory"));
+    drop(next);
+
+    // The next machine with its number does not inherit it.
+    s.task("DELETE", "/api/vms/100", None).await.unwrap();
+    s.manager.disconnect().await;
+    assert!(!s.data.join("vms/100").exists());
+    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    let new = s.json("/api/vms/100/metrics?range=year").await;
+    assert!(new["series"].as_object().unwrap().values().all(Value::is_null), "{new}");
+}

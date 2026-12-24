@@ -13,7 +13,9 @@ them even while the VM runs; Secure Boot and TPM 2.0 for Windows 11 (Linux only,
 `ovmf`; not yet tested with a real Windows); initial guest configuration through cloud-init; import of disk images and OVA files; a
 console in the browser; ISO uploads; NAT networking with published ports (or a bridge on Linux),
 with up to 8 network cards per VM; automatic start with the node, in order; an activity log and an
-[audit log](docs/AUDIT.md); and metrics for Prometheus and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
+[audit log](docs/AUDIT.md); what each machine and the node used in the last hour, day, week, month and year
+([how it is kept](docs/METRICS.md)); metrics for Prometheus; and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
+Everything goes through a [documented API](docs/API.md).
 
 Machines can be moved to another node, running or stopped, without shared storage. Tested between two
 servers with KVM; with slow hard drives and a busy machine it stopped for almost 3 seconds, which we want

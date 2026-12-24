@@ -1,10 +1,13 @@
 pub mod agent;
 pub mod api;
+#[cfg(test)]
+mod api_docs;
 pub mod audit;
 pub mod audit_api;
 pub mod auth;
 pub mod error;
 pub mod manager;
+pub mod metrics;
 pub mod model;
 pub mod modules;
 pub mod networks;

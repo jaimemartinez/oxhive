@@ -9,7 +9,8 @@ use crate::agent::{self, Connection, Failure, Info, Line};
 use std::collections::HashSet;
 use tokio::sync::{OwnedMutexGuard, oneshot};
 
-const EVERY: Duration = Duration::from_secs(10);
+/// A little less than the finest step of the history, which so always finds something new.
+const EVERY: Duration = Duration::from_secs(9);
 /// For a guest that may be frozen, and for the first moments of the server.
 const SOON: Duration = Duration::from_secs(2);
 const QUICK: Duration = Duration::from_secs(3);
@@ -39,6 +40,8 @@ struct Seen {
     pid: u32,
     state: &'static str,
     info: Info,
+    /// When it said it.
+    at: Option<Instant>,
 }
 
 /// A guest with its file systems at rest. It goes on when this is dropped, or after `HOLD`.
@@ -127,6 +130,13 @@ impl Entry {
         Some(v)
     }
 
+    /// Bytes received and sent as the guest counts them, and when it said so.
+    pub(super) fn guest_traffic(&self, pid: u32) -> Option<(Instant, (u64, u64))> {
+        let s = self.guest.seen.lock().unwrap();
+        (s.pid == pid).then_some(())?;
+        s.at.zip(s.info.traffic)
+    }
+
     /// Puts the file systems of the guest at rest. Do as little as possible until `thaw`.
     async fn freeze(&self, dir: &Path) -> std::result::Result<Frozen, String> {
         let (ep, mut line) = self.agent(dir).await?;
@@ -198,7 +208,7 @@ impl Manager {
                 }
                 let macs: Vec<_> = vm.settings.networks.iter().map(|c| vm.mac(c)).collect();
                 match agent::describe(&mut c, &ep, &macs).await {
-                    Ok(info) => { seen.info = info; "up" }
+                    Ok(info) => { (seen.info, seen.at) = (info, Some(Instant::now())); "up" }
                     Err(_) => "quiet",
                 }
             }
