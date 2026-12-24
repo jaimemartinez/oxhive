@@ -211,6 +211,26 @@ async fn each_role_reaches_only_its_routes() {
     assert_eq!(s.status(&who[0], "HEAD", "/vms/100/screen", None).await, 403);
 }
 
+/// Whether a number is anywhere in it, alone or as a word of a text. Not as part of another: a
+/// time such as 1798101017 has a 101.
+fn names(v: &Value, id: u64) -> bool {
+    match v {
+        Value::Number(n) => n.as_u64() == Some(id),
+        Value::String(s) => s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == id.to_string()),
+        Value::Array(l) => l.iter().any(|v| names(v, id)),
+        Value::Object(m) => m.iter().any(|(k, v)| names(&json!(k), id) || names(v, id)),
+        _ => false,
+    }
+}
+
+#[test]
+fn a_number_is_found_only_when_it_is_that_one() {
+    for v in [json!({ "vm": 101 }), json!([{ "action": "verify backup 101-1798000000" }]), json!({ "101": 1 }), json!("oxhive-101.") ] {
+        assert!(names(&v, 101), "{v}");
+    }
+    assert!(!names(&json!({ "started": 1798101017, "action": "back up 100-1798101017", "used": 1.101 }), 101));
+}
+
 #[tokio::test]
 async fn a_limited_user_cannot_tell_that_other_machines_exist() {
     let s = Server::new().await;
@@ -254,7 +274,7 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
     let mut seen = String::new();
     for path in ["/vms", "/history", "/tasks", "/backups", "/node", "/isos", "/me", "/storage"] {
         let v = s.get(&ana, path).await;
-        assert!(!v.to_string().contains("101"), "{path}: {v}");
+        assert!(!names(&v, 101), "{path}: {v}");
         seen += &v.to_string();
     }
     assert!(seen.contains("mine"));
@@ -268,7 +288,7 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
     assert_eq!(s.get(&s.admin, "/vms/100/links").await["machines"], json!([102]));
     assert_eq!(s.get(&ana, "/vms/100/links").await["machines"], json!([]));
     let (_, refused) = s.call(&ana, "DELETE", "/vms/100/snapshots/none", None).await;
-    assert!(!refused.to_string().contains("102"));
+    assert!(!names(&refused, 102));
     // Nor can they be guessed by asking for a token.
     let (hidden, free) = (s.token(&ana, PASSWORD, "t", "viewer", json!([101])).await, s.token(&ana, PASSWORD, "t", "viewer", json!([999])).await);
     assert_eq!((hidden.0, hidden.1.to_string().replace("101", "999")), (free.0, free.1.to_string()));
