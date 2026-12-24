@@ -7,6 +7,7 @@ use crate::model::{Disk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::seed::NewGuest;
 use crate::tasks::Tasks;
+use crate::tls::Secured;
 use crate::users_api::{self, authorize, bearer, me, session_token};
 use crate::watch;
 use axum::{
@@ -68,6 +69,7 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/links", get(users_api::links))
         .route("/vms/{id}/template", put(set_template))
         .route("/vms/{id}/guest", put(set_guest))
+        .route("/vms/{id}/security", put(set_security))
         .route("/vms/{id}/disks", post(add_disk))
         .route("/vms/{id}/disks/{index}/resize", post(resize_disk))
         .route("/vms/{id}/snapshots", get(list_snapshots).post(create_snapshot))
@@ -116,6 +118,7 @@ pub fn router(app: App) -> Router {
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
+        .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
         .layer(middleware::from_fn(security_headers))
@@ -163,6 +166,7 @@ struct Credentials {
 async fn login(
     State(app): State<App>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    secure: Secured,
     Json(c): Json<Credentials>,
 ) -> Result<Response> {
     let auth = app.auth.clone();
@@ -170,7 +174,7 @@ async fn login(
     let result = tokio::task::spawn_blocking(move || auth.login(addr.ip(), &c.user, &c.password, &c.code)).await??;
     Ok(match result {
         Login::Ok(token) => {
-            let cookie = format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECS}");
+            let cookie = secure.set_cookie(&token, SESSION_SECS);
             ([(header::SET_COOKIE, cookie)], Json(json!({ "user": user }))).into_response()
         }
         Login::NeedsCode => {
@@ -180,12 +184,11 @@ async fn login(
     })
 }
 
-async fn logout(State(app): State<App>, headers: HeaderMap) -> impl IntoResponse {
-    if let Some(t) = session_token(&headers) {
+async fn logout(State(app): State<App>, secure: Secured, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(t) = session_token(&headers, secure) {
         app.auth.logout(t);
     }
-    let cookie = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
-    ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT)
+    ([(header::SET_COOKIE, secure.set_cookie("", 0))], StatusCode::NO_CONTENT)
 }
 
 // ---- Backups ----
@@ -277,6 +280,20 @@ async fn set_guest(State(app): State<App>, Path(id): Path<u32>, Json(g): Json<Op
     app.manager.view(id)?;
     g.iter().try_for_each(NewGuest::validate)?;
     Ok(app.run("change initial configuration", Some(id), |m| async move { m.set_guest(id, g).await }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Security {
+    secure_boot: bool,
+    tpm: bool,
+}
+
+async fn set_security(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Security>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    let word = |on| if on { "on" } else { "off" };
+    let action = format!("set Secure Boot {} and TPM {}", word(s.secure_boot), word(s.tpm));
+    Ok(app.run(&action, Some(id), |m| async move { m.set_security(id, s.secure_boot, s.tpm).await }))
 }
 
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Accepted> {

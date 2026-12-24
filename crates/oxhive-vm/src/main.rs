@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use oxhive_vm::{api, auth, manager::Manager, modules::Modules, qemu::{self, Tools}, tasks::Tasks};
+use oxhive_vm::{api, auth, manager::Manager, modules::Modules, qemu::{self, Tools}, tasks::Tasks, tls};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,12 +16,31 @@ struct Cli {
     command: Cmd,
 }
 
+// There is only one, read at the start.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Start the web server and the API
     Serve {
+        /// Address without encryption, for this machine and the supervisor
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
+        /// Address for HTTPS, to reach it from other machines (for example 0.0.0.0:8443)
+        #[arg(long, env = "OXHIVE_HTTPS")]
+        https: Option<SocketAddr>,
+        /// Certificate chain in PEM; read again when it changes (default: a self-signed one)
+        #[arg(long, env = "OXHIVE_HTTPS_CERT", requires = "https_key", requires = "https")]
+        https_cert: Option<PathBuf>,
+        /// Private key of the certificate in PEM
+        #[arg(long, env = "OXHIVE_HTTPS_KEY", requires = "https_cert")]
+        https_key: Option<PathBuf>,
+        /// Name or address to include in the self-signed certificate; can be repeated
+        #[arg(long, value_parser = tls::check_name, requires = "https", conflicts_with = "https_cert")]
+        https_name: Vec<String>,
+        /// Allows --listen on an address that other machines reach. Only for an HTTPS proxy in
+        /// front: passwords travel unencrypted from it to here
+        #[arg(long)]
+        plain_http_behind_proxy: bool,
         /// Folder containing qemu-system-x86_64 and qemu-img
         #[arg(long, env = "OXHIVE_QEMU_DIR")]
         qemu_dir: Option<PathBuf>,
@@ -87,8 +106,9 @@ async fn main() -> Result<()> {
             auth::set_password(&data, &user, p.trim_end_matches(['\r', '\n']), drop_second_factor).map_err(|e| anyhow::anyhow!(e.message))?;
             eprintln!("Password changed; the API tokens of {user} are revoked.");
         }
-        Cmd::Serve { listen, qemu_dir, accel, cluster_dir, backup_dir, supervisor, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, supervisor, supervised } => {
             qemu::keep_stdio_private();
+            tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
             let lock = std::fs::File::create(data.join("lock"))?;
             lock.try_lock().context("another Oxhive is already using this data folder")?;
@@ -108,20 +128,33 @@ async fn main() -> Result<()> {
                 println!("First start. User: admin  Password: {p}");
                 println!("Write it down: it will not be shown again. Change it in \"My account\".");
             }
-            if !listen.ip().is_loopback() {
-                eprintln!("WARNING: listening beyond this machine without encryption. Put an HTTPS proxy in front.");
-            }
             let modules = Modules { cluster_dir: cluster_dir.unwrap_or_else(|| data.join("cluster")), supervisor };
             let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth), modules: Arc::new(modules) });
+            let (stop, mut stopped) = tokio::sync::watch::channel(false);
+            let secure = https.map(|addr| {
+                let mut names = https_name;
+                names.extend((!addr.ip().is_unspecified()).then(|| addr.ip().to_string()));
+                let options = tls::Options { own: https_cert.zip(https_key), folder: data.join("tls"), names };
+                tokio::spawn(tls::serve(addr, options, app.clone(), stopped.clone()))
+            });
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = stdin_closed(), if supervised => {}
+                }
+                println!("Closing; running machines keep running.");
+                let _ = stop.send(true);
+            });
+            // The proxy speaks HTTPS with the browsers even if it does not say so.
+            let app = if plain_http_behind_proxy { app.layer(axum::Extension(tls::Secured(true))) } else { app };
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(async move {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = stdin_closed(), if supervised => {}
-                    }
-                    println!("Closing; running machines keep running.");
+                    let _ = stopped.wait_for(|s| *s).await;
                 })
                 .await?;
+            if let Some(s) = secure {
+                s.await??;
+            }
             autostart.abort();
             monitor.abort();
             manager.disconnect().await;

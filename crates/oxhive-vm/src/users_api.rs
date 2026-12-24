@@ -4,6 +4,7 @@ use crate::api::App;
 use crate::auth::{Auth, Identity};
 use crate::error::{Error, Result};
 use crate::tasks::Task;
+use crate::tls::Secured;
 use crate::users::{Access, Role::{self, *}};
 use axum::{
     Json,
@@ -76,6 +77,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/vms/{id}/links", Vm(Viewer)),
     ("PUT", "/vms/{id}/template", Vm(Administrator)),
     ("PUT", "/vms/{id}/guest", Vm(Administrator)),
+    ("PUT", "/vms/{id}/security", Vm(Administrator)),
     ("GET", "/imports", Node(Administrator)),
     ("PUT", "/imports/{name}", Node(Administrator)),
     ("POST", "/imports/{name}", Node(Administrator)),
@@ -115,12 +117,14 @@ pub fn me() -> Arc<Identity> {
     ME.with(Arc::clone)
 }
 
-pub fn session_token(h: &HeaderMap) -> Option<&str> {
+/// Only the cookie of its kind counts: one set without encryption could come from anybody on the
+/// way.
+pub fn session_token(h: &HeaderMap, secure: Secured) -> Option<&str> {
     h.get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(crate::api::COOKIE)?.strip_prefix('='))
+        .find_map(|c| c.trim().strip_prefix(secure.cookie())?.strip_prefix('='))
 }
 
 pub fn bearer(h: &HeaderMap) -> Option<&str> {
@@ -129,15 +133,15 @@ pub fn bearer(h: &HeaderMap) -> Option<&str> {
 }
 
 /// With a token the cookie is not even looked at: it skipped the check against other sites.
-fn identify(auth: &Auth, h: &HeaderMap) -> Option<Identity> {
+fn identify(auth: &Auth, h: &HeaderMap, secure: Secured) -> Option<Identity> {
     match bearer(h) {
         Some(t) => auth.by_token(t),
-        None => auth.by_session(session_token(h)?),
+        None => auth.by_session(session_token(h, secure)?),
     }
 }
 
 pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPathParams, req: Request, next: Next) -> Response {
-    let Some(who) = identify(&app.auth, req.headers()) else {
+    let Some(who) = identify(&app.auth, req.headers(), Secured::of(req.extensions(), req.headers())) else {
         return Error { status: StatusCode::UNAUTHORIZED, message: "Log in first".into() }.into_response();
     };
     let param = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| v);

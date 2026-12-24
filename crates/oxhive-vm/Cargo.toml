@@ -16,7 +16,11 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 oxhive-backup = { path = "../oxhive-backup" }
 getrandom = "0.3"
 hmac = "0.13"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 roxmltree = "0.21"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha-crypt = "0.6"
@@ -24,7 +28,11 @@ sha1 = "0.11"
 sha2 = "0.11"
 subtle = "2"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+time = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tower = "0.5"
+x509-parser = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

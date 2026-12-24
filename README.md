@@ -7,7 +7,8 @@ Independent project at an early stage: **do not use it in production yet**.
 
 A single node: create, start, pause, shut down and delete VMs; add and grow disks;
 snapshots and verified backups of running or stopped VMs; copies and templates, with full or linked
-disks; initial guest configuration through cloud-init; import of disk images and OVA files; a
+disks; Secure Boot and TPM 2.0 for Windows 11 (Linux only, with `swtpm` and `ovmf`; not yet tested
+with a real Windows); initial guest configuration through cloud-init; import of disk images and OVA files; a
 console in the browser; ISO uploads; NAT networking with published ports (or a bridge on Linux),
 with up to 8 network cards per VM; automatic start with the node, in order; an activity log; and
 metrics for Prometheus and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
@@ -32,6 +33,14 @@ Open http://127.0.0.1:8080. On first start, the `admin` password is printed to
 Add other users in "Users"; the second factor and the API tokens (`Authorization: Bearer`) are in
 "My account". If you lose access, stop Oxhive and run
 `oxhive-vm passwd --user NAME --drop-second-factor`.
+
+To reach it from other machines, turn on HTTPS with `--https 0.0.0.0:8443` in `oxhive-vm serve`, or
+with the variable `OXHIVE_HTTPS=0.0.0.0:8443` in `oxhive run`. Without a certificate of your own
+(`--https-cert` and `--https-key`, or `OXHIVE_HTTPS_CERT` and `OXHIVE_HTTPS_KEY`), it makes one and
+prints its fingerprint in the log: check that the browser shows the same one the first time. Your
+own files are read again when they change. Port 8080 stays for this machine only; with an HTTPS
+proxy on another machine in front, use `--listen` together with `--plain-http-behind-proxy`.
+
 Data is stored in `.oxhive` in your home folder (change it with `--data`).
 
 On Debian and Ubuntu there is also a [package](packaging/README.md) that installs it as a
@@ -43,14 +52,21 @@ service. It has been tried on Ubuntu 24.04.
   There is no single sign-on (OIDC), and groups do not exist yet. The key of the second factor is
   shown as text, without a QR code.
 - Login attempts are limited by address: behind a proxy, everyone shares the same limit.
-- No built-in HTTPS: use a proxy to reach it from other machines.
+- The self-signed certificate lasts a bit over two years and is replaced a month before it ends:
+  the browser then warns again, and the new fingerprint is in the log.
+- The TPM of a machine is a file in its folder, and it is also in its backups: whoever has them can
+  open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. The
+  TPM has no manufacturer certificate, so remote attestation does not work. If AppArmor confines
+  `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`.
+- Windows has no driver for the network card: install it from the ISO of the VirtIO drivers.
 - On Windows, QEMU is controlled through a 127.0.0.1 port without a password, so other
   programs on the same machine could control the VMs. Linux uses a private socket.
 - On Windows, VMs with legacy BIOS run without acceleration, because WHPX stops with it.
   Use UEFI whenever you can.
 - Automatic start runs once per boot of the node, so restarting Oxhive never starts a VM you had
   switched off. Windows does not count as a boot a shutdown with Fast Startup; a restart does.
-- Snapshots cover the disks, not the memory, the UEFI variables or the configuration. Going
+- Snapshots cover the disks, not the memory or the configuration; the UEFI variables, only in
+  machines with a TPM, together with it. Going
   back to one needs the VM stopped.
 - A backup of a running VM is what a power cut would leave: the guest recovers as it would
   after one. A restored VM is always a new one and keeps the network address it had, unless you

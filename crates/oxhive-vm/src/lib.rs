@@ -8,6 +8,8 @@ pub mod qemu;
 pub mod qmp;
 pub mod seed;
 pub mod tasks;
+pub mod tls;
+pub mod tpm;
 pub mod users;
 pub mod users_api;
 pub mod users_totp;

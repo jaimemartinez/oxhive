@@ -126,6 +126,12 @@ pub struct Settings {
     pub firmware: Firmware,
     #[serde(default)]
     pub boot: Boot,
+    /// Firmware that only starts signed systems, with the keys of Microsoft.
+    #[serde(default)]
+    pub secure_boot: bool,
+    /// TPM 2.0, with its own identity and state.
+    #[serde(default)]
+    pub tpm: bool,
     #[serde(default = "one_card", alias = "network", deserialize_with = "cards")]
     pub networks: Vec<Card>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +224,9 @@ impl Settings {
         if self.autostart.is_some_and(|a| a.delay_secs > MAX_DELAY_SECS) {
             return Err(Error::bad(format!("The wait before the next machine is at most {MAX_DELAY_SECS} seconds")));
         }
+        if (self.secure_boot || self.tpm) && self.firmware != Firmware::Uefi {
+            return Err(Error::bad("Secure Boot and the TPM need UEFI firmware"));
+        }
         if self.networks.len() > MAX_CARDS {
             return Err(Error::bad(format!("At most {MAX_CARDS} network cards")));
         }
@@ -281,6 +290,9 @@ mod tests {
         assert!(Settings { cores: 0, ..settings() }.validate().is_err());
         assert!(Settings { memory_mib: 1, ..settings() }.validate().is_err());
         assert!(Disk { size_gib: 0, bus: Bus::Sata }.validate().is_err());
+        assert!(Settings { tpm: true, ..settings() }.validate().is_err());
+        assert!(Settings { secure_boot: true, ..settings() }.validate().is_err());
+        Settings { tpm: true, secure_boot: true, firmware: Firmware::Uefi, ..settings() }.validate().unwrap();
         let f = Forward { host: 2222, guest: 22 };
         let nat = |forwards| Card { slot: None, network: Network::User { forwards } };
         assert!(Settings { networks: vec![nat(vec![f.clone(), f.clone()])], ..settings() }.validate().is_err());

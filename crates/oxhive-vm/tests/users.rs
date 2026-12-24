@@ -165,7 +165,7 @@ async fn each_role_reaches_only_its_routes() {
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, p) if p.starts_with("/alerts/") => "nynn+",
         ("GET", "/imports") | ("POST", "/vms/{id}/clone") => "nnny",
-        (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest") => "nnyy",
+        (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen") => "nyyy",
         ("GET", _) => "yyyy",
         ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize") => "nnyy",

@@ -298,6 +298,8 @@ impl Manager {
         {
             write_atomic(&qemu::vars_path(&dir.0), &vars)?;
         }
+        // The state of the TPM stays behind: it is the identity of the original. The copy gets a
+        // new one on its first start.
         if new.linked {
             for i in 0..old.disks.len() {
                 // Relative, so that the data folder can be moved.

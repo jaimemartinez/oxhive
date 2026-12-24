@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// Longest a write of the guest may wait for the old contents to be set aside.
 const GUEST_WAIT_SECS: u32 = 10;
 const VARS: &str = "efi-vars";
+const TPM: &str = "tpm-state";
 const RETRY: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -247,10 +248,11 @@ impl Manager {
             .into_iter()
             .map(|l| {
                 let b = l.backup;
-                let size: u64 = b.disks.iter().filter(|d| d.name != VARS).map(|d| d.size).sum();
+                let size: u64 = b.disks.iter().filter(|d| is_disk(&d.name)).map(|d| d.size).sum();
                 json!({
                     "id": b.id, "vm": b.meta.owner.parse::<u32>().ok(), "name": b.meta.label, "created": b.created,
                     "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
+                    "tpm": b.disks.iter().any(|d| d.name == TPM),
                 })
             })
             .collect();
@@ -447,7 +449,7 @@ impl Manager {
         Ok(zeros)
     }
 
-    async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, vars: Option<Vec<u8>>, automatic: bool, busy: Arc<Busy>) -> anyhow::Result<Backup> {
+    async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, extra: Vec<(&'static str, Vec<u8>)>, automatic: bool, busy: Arc<Busy>) -> anyhow::Result<Backup> {
         let zeros = try_join_all((0..vm.disks.len()).map(|i| self.zeros(&address, i))).await?;
         let meta = Meta { owner: vm.id.to_string(), label: vm.settings.name.clone(), automatic, config: serde_json::to_value(vm)? };
         self.repo(move |repo| {
@@ -456,7 +458,7 @@ impl Manager {
                 let mut c = nbd::Client::connect(&address, &format!("disk{i}"))?;
                 sources.push(Source { name: format!("disk-{i}"), size: c.size, zeros, read: Box::new(move |at, buf| c.read(at, buf)) });
             }
-            sources.extend(vars.map(|v| bytes_source(VARS, v)));
+            sources.extend(extra.into_iter().map(|(name, v)| bytes_source(name, v)));
             busy.total.store(sources.iter().map(Source::data).sum(), Ordering::Relaxed);
             repo.create(meta, sources, &mut |done| busy.step(done))
         })
@@ -490,12 +492,17 @@ impl Manager {
         let (_occupied, busy) = Occupied::new(e, Job::Backup);
         let dir = self.vm_dir(vm.id);
         let vars = std::fs::read(qemu::vars_path(&dir)).ok().filter(|_| vm.settings.firmware == Firmware::Uefi);
+        let mut extra: Vec<_> = vars.into_iter().map(|v| (VARS, v)).collect();
+        if vm.settings.tpm {
+            // Failing is better than a backup that cannot open the disks it holds.
+            extra.extend(tpm::read(&dir)?.map(|t| (TPM, t)));
+        }
 
         let Some(rt) = e.runtime() else {
             drop(op);
             let images: Vec<_> = (0..vm.disks.len()).map(|i| disk_path(&dir, i)).collect();
             let (helper, address) = self.helper(&dir, &images, false).await?;
-            let saved = self.save_disks(&vm, address, vars, automatic, busy).await;
+            let saved = self.save_disks(&vm, address, extra, automatic, busy).await;
             let closed = helper.close().await;
             let saved = saved?;
             closed?;
@@ -505,7 +512,7 @@ impl Manager {
         // From here on the machine can be shut down or stopped as usual.
         drop(op);
         let saved = match tapped {
-            Ok(address) => self.save_disks(&vm, address, vars, automatic, busy.clone()).await.map_err(Error::from),
+            Ok(address) => self.save_disks(&vm, address, extra, automatic, busy.clone()).await.map_err(Error::from),
             Err(err) => Err(err),
         };
         let _op = e.op.lock().await;
@@ -560,7 +567,7 @@ impl Manager {
     }
 
     async fn fill(self: &Arc<Self>, dir: &Path, b: &Backup, vm: &Vm) -> anyhow::Result<()> {
-        let disks: Vec<_> = b.disks.iter().filter(|d| d.name != VARS).cloned().collect();
+        let disks: Vec<_> = b.disks.iter().filter(|d| is_disk(&d.name)).cloned().collect();
         ensure!(disks.len() == vm.disks.len(), "the backup does not contain all the disks");
         let mut images = vec![];
         for (i, d) in disks.iter().enumerate() {
@@ -570,7 +577,8 @@ impl Manager {
         }
         let (helper, address) = self.helper(dir, &images, true).await?;
         let vars = b.disks.iter().find(|d| d.name == VARS).cloned();
-        let vars_path = qemu::vars_path(dir);
+        let state = b.disks.iter().find(|d| d.name == TPM).cloned();
+        let (vars_path, own) = (qemu::vars_path(dir), dir.to_path_buf());
         let written = self
             .repo(move |repo| {
                 for (i, d) in disks.iter().enumerate() {
@@ -580,6 +588,9 @@ impl Manager {
                 }
                 if let Some(v) = vars {
                     write_atomic(&vars_path, &repo.read_all(&v)?)?;
+                }
+                if let Some(s) = state {
+                    tpm::write(&own, &repo.read_all(&s)?)?;
                 }
                 Ok(())
             })
@@ -669,6 +680,11 @@ impl Manager {
     }
 }
 
+/// The rest is what goes with them: UEFI variables and TPM.
+fn is_disk(name: &str) -> bool {
+    name.starts_with("disk-")
+}
+
 fn is_good(v: &Option<Verified>) -> bool {
     v.as_ref().is_some_and(|v| v.damaged == 0)
 }
@@ -696,8 +712,14 @@ pub(super) mod tests {
         }
 
         pub fn open(data: &Path) -> Arc<Manager> {
+            Self::open_with(data, |_| ())
+        }
+
+        pub fn open_with(data: &Path, change: impl FnOnce(&mut Tools)) -> Arc<Manager> {
             let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
-            Manager::new(data.into(), data.join("backups"), Tools::find(None).unwrap(), vec![accel]).unwrap()
+            let mut tools = Tools::find(None).unwrap();
+            change(&mut tools);
+            Manager::new(data.into(), data.join("backups"), tools, vec![accel]).unwrap()
         }
 
         /// Writes to a disk as the guest would: `write -P 1 0 1M`. QEMU does not report failures

@@ -6,6 +6,7 @@ import { createConsole } from "./console.js";
 import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./users.js";
 import { alarming, alertsPage } from "./alerts.js";
 import { guestLines, importsPage, templateActions } from "./templates.js";
+import { editSecurity, followFirmware, presetField, readSecurity, restoreNote, securityFields, securityLines, securityMark, snapshotNote } from "./security.js";
 
 const root = document.getElementById("app");
 /** Last data received; every view draws from here. */
@@ -85,8 +86,9 @@ const readAutostart = (f) => (f.get("autostart") ? { order: Number(f.get("order"
 async function settingsFields(vm, disk) {
   const [isos, node] = await Promise.all([api("/isos"), api("/node")]);
   const s = vm?.settings;
-  return [
+  return followFirmware([
     group("Machine",
+      disk && presetField(node),
       field("Name", "name", { maxlength: 63, ...NAME, value: s?.name ?? "", autocomplete: "off" }),
       field("Processor", "cores", { type: "number", min: 1, max: 128, value: s?.cores ?? 2 }, `cores, of ${node.cores}`),
       field("Memory", "memory", { type: "number", min: 64, max: 1048576, value: s?.memory_mib ?? 2048 }, `MiB, of ${bytes(node.memory_total)}`)),
@@ -94,17 +96,18 @@ async function settingsFields(vm, disk) {
     group("Startup",
       select("ISO image", "iso", [["", "None"], ...isos.map((i) => [i.name, i.name])], s?.iso ?? ""),
       select("Boot first from", "boot", [["disk", "Disk"], ["cdrom", "ISO image"]], s?.boot ?? "disk"),
-      select("Firmware", "firmware", [...(node.uefi_supported ? [["uefi", "UEFI"]] : []), ["bios", "Legacy BIOS"]], s?.firmware ?? (node.uefi_supported ? "uefi" : "bios"))),
+      select("Firmware", "firmware", [...(node.uefi_supported ? [["uefi", "UEFI"]] : []), ["bios", "Legacy BIOS"]], s?.firmware ?? (node.uefi_supported ? "uefi" : "bios")),
+      node.uefi_supported && [securityMark(vm?.security_fixed), securityFields(s, node.security, vm?.security_fixed)]),
     networkGroup(s?.networks ?? [{ mode: "user" }], vm?.macs ?? [], node.bridge_supported),
     autostartGroup(s?.autostart),
-  ];
+  ]);
 }
 
-function readSettings(f) {
+function readSettings(f, old) {
   return {
     name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")),
     iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"),
-    networks: readCards(f), autostart: readAutostart(f),
+    networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old),
   };
 }
 
@@ -119,7 +122,7 @@ const newVm = () => attempt((async () => openDialog("New machine", await setting
 const saveVm = (vm, settings) => run(`/vms/${vm.id}`, { method: "PUT", body: settings });
 /** While it runs, only its automatic start can be changed. */
 const editVm = (vm) => (vm.status === "stopped"
-  ? attempt((async () => openDialog(`Settings of ${vm.settings.name}`, await settingsFields(vm), "Save", (f) => saveVm(vm, readSettings(f)), { wide: true }))())
+  ? attempt((async () => openDialog(`Settings of ${vm.settings.name}`, await settingsFields(vm), "Save", (f) => saveVm(vm, readSettings(f, vm.settings)), { wide: true }))())
   : openDialog(`Settings of ${vm.settings.name}`, [h("p", { class: "muted" }, "Shut the machine down to change the rest."), autostartGroup(vm.settings.autostart)],
     "Save", (f) => saveVm(vm, { ...vm.settings, autostart: readAutostart(f) })));
 
@@ -142,6 +145,7 @@ const restore = (b) => openDialog(`Restore ${b.name}`, [
   field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
   h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
+  restoreNote(b),
 ], "Restore", (f) => post(`/backups/${b.id}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new" }));
 const backupMenu = (b) => [
   { label: "Restore…", icon: "reset", enabled: everywhere("operator"), run: () => restore(b) },
@@ -218,13 +222,14 @@ function actions(vm) {
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`/vms/${vm.id}/backups/cancel`, { method: "POST" })) }
       : { label: "Back up now", icon: "save", enabled: vm.disks.length > 0, run: () => backUp(vm) },
     edit: { label: "Settings…", icon: "edit", enabled: !vm.template, run: () => editVm(vm) },
+    ...(vm.security_fixed && vm.settings.firmware === "uefi" && { security: { label: "Firmware security…", icon: "edit", enabled: off && !vm.backup && !vm.clone, run: () => editSecurity(vm, S.node) } }),
     ...templateActions(vm),
     remove: { label: "Delete…", icon: "trash", enabled: !live, danger: true, run: () => deleteVm(vm) },
   });
 }
 function vmMenu(vm) {
   const a = actions(vm);
-  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.pause, a.reset, a.stop, null, a.clone, a.linked, a.template, null, a.backup, a.guest, a.edit, a.remove].filter((x) => x !== undefined);
+  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.pause, a.reset, a.stop, null, a.clone, a.linked, a.template, null, a.backup, a.guest, a.edit, a.security, a.remove].filter((x) => x !== undefined);
 }
 
 // ---- Pages. Each one returns { el, update, stop } ----
@@ -324,7 +329,7 @@ function vmPage(id) {
     status.replaceChildren(vmLabel(vm));
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm).slice(2)));
     hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(vm), "plain", { disabled: vm.template || !can("administrator"), title: vm.template ? "Turn it back into a machine to edit it" : null })), lines([
-      ["Processor", plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"],
+      ["Processor", plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"], ...securityLines(vm),
       ["ISO image", s.iso ?? "None"], ["Boots from", s.boot === "disk" ? "Disk" : "ISO image"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
       ...s.networks.flatMap((c, i) => [
@@ -362,7 +367,7 @@ function vmPage(id) {
     const items = (x) => {
       const url = `/vms/${id}/snapshots/${encodeURIComponent(x.name)}`;
       return [
-        { label: off || vm.template ? "Restore…" : "Restore (shut down first)", icon: "reset", enabled: off && can("operator"), run: () => ask(`Restore ${x.name}`, "The disks return to that point and everything written since then is lost.", "Restore", () => post(`${url}/rollback`)) },
+        { label: off || vm.template ? "Restore…" : "Restore (shut down first)", icon: "reset", enabled: off && can("operator"), run: () => ask(`Restore ${x.name}`, `The disks return to that point and everything written since then is lost.${snapshotNote(vm)}`, "Restore", () => post(`${url}/rollback`)) },
         { label: "Delete…", icon: "trash", danger: true, enabled: !vm.template && can("operator"), run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(url, { method: "DELETE" })) },
       ];
     };
@@ -386,7 +391,7 @@ function vmPage(id) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`/vms/${id}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm), vm.template, vm.guest, Boolean(vm.clone), links]);
+      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm), vm.template, vm.guest, Boolean(vm.clone), links, vm.tpm_lost, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawCopies(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;

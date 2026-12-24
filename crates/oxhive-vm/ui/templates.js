@@ -1,6 +1,7 @@
 // Copies, templates, initial guest configuration and imported images.
 
 import { api, ask, attempt, btn, bytes, fail, field, h, icon, openDialog, pct, run, select } from "./lib.js";
+import { copyNote } from "./security.js";
 import { everywhere } from "./users.js";
 import { meter, table } from "./widgets.js";
 
@@ -70,7 +71,8 @@ function copy(vm, linked) {
   return openDialog(vm.template ? `New machine from ${vm.settings.name}` : `Copy ${vm.settings.name}`, [
     group("Machine", field("Name", "name", NAME), field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
       vm.template && select("Disks", "disks", [["linked", "Linked, stores only the differences"], ["full", "Full copy, independent"]], linked ? "linked" : "full"),
-      h("p", { class: "muted" }, vm.template ? "While there are machines linked to a template, it cannot be deleted or changed." : "It gets its own network address. Snapshots and published ports are not copied.")),
+      h("p", { class: "muted" }, vm.template ? "While there are machines linked to a template, it cannot be deleted or changed." : "It gets its own network address. Snapshots and published ports are not copied."),
+      copyNote(vm)),
     guestFields(guest, inherit ? "Same as the original, with a new host name" : "None", fixed),
   ], "Create", (f) => {
     if (fixed && f.get("guest") !== "set") throw new Error("The original has a fixed address: set the configuration of the copy");

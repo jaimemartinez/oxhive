@@ -2,6 +2,7 @@
 
 use crate::model::{Boot, Bus, Firmware, Network, Vm};
 use crate::qmp::Endpoint;
+use crate::tpm;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,16 @@ pub struct Tools {
     pub img: PathBuf,
     /// UEFI code and variables template, if installed.
     pub uefi: Option<(PathBuf, PathBuf)>,
+    /// The same with Secure Boot, its variables already with the keys of Microsoft.
+    pub secure: Option<(PathBuf, PathBuf)>,
+    pub swtpm: Option<PathBuf>,
 }
+
+pub const NO_SECURE_BOOT: &str = if cfg!(target_os = "linux") {
+    "This node cannot provide Secure Boot: install the UEFI firmware with the keys of Microsoft (package ovmf or edk2-ovmf) and restart Oxhive"
+} else {
+    "This node cannot provide Secure Boot: here QEMU does not include firmware with the keys of Microsoft"
+};
 
 impl Tools {
     /// Looks for QEMU in `dir`, or else in the PATH and then in the usual Windows location.
@@ -27,7 +37,7 @@ impl Tools {
                 .collect(),
         };
         dirs.iter()
-            .map(|d| Tools { system: d.join(exe("qemu-system-x86_64")), img: d.join(exe("qemu-img")), uefi: find_uefi(d) })
+            .map(|d| Tools { system: d.join(exe("qemu-system-x86_64")), img: d.join(exe("qemu-img")), uefi: find_uefi(d), secure: find_secure(Path::new("/usr/share")), swtpm: tpm::find() })
             .find(|t| t.system.is_file() && t.img.is_file())
             .context("Cannot find qemu-system-x86_64 and qemu-img; pass their folder with --qemu-dir")
     }
@@ -42,8 +52,25 @@ fn find_uefi(bin: &Path) -> Option<(PathBuf, PathBuf)> {
         (PathBuf::from("/usr/share/OVMF"), ("OVMF_CODE.fd", "OVMF_VARS.fd")),
     ]
     .into_iter()
-    .map(|(d, (code, vars))| (d.join(code), d.join(vars)))
-    .find(|(code, vars)| code.is_file() && vars.is_file())
+    .find_map(|(d, names)| both(&d, names))
+}
+
+fn both(dir: &Path, (code, vars): (&str, &str)) -> Option<(PathBuf, PathBuf)> {
+    Some((dir.join(code), dir.join(vars))).filter(|(code, vars)| code.is_file() && vars.is_file())
+}
+
+/// Firmware without keys does not count: it would start anything while claiming to be secure.
+fn find_secure(share: &Path) -> Option<(PathBuf, PathBuf)> {
+    [
+        // Debian and Ubuntu; the second one, older versions.
+        ("OVMF", ("OVMF_CODE_4M.secboot.fd", "OVMF_VARS_4M.ms.fd")),
+        ("OVMF", ("OVMF_CODE.secboot.fd", "OVMF_VARS.ms.fd")),
+        // Fedora and its family.
+        ("edk2/ovmf", ("OVMF_CODE.secboot.fd", "OVMF_VARS.secboot.fd")),
+        ("OVMF", ("OVMF_CODE.secboot.fd", "OVMF_VARS.secboot.fd")),
+    ]
+    .into_iter()
+    .find_map(|(d, names)| both(&share.join(d), names))
 }
 
 /// UEFI variables of each VM (boot order, keys...).
@@ -95,7 +122,15 @@ pub fn build_args(
     let mut opt = |k: &str, v: String| a.extend([format!("-{k}"), v]);
 
     opt("name", process_name(vm.id));
-    opt("machine", "q35".into());
+    if s.secure_boot {
+        // Without this the guest could write the variables directly and turn it off.
+        opt("machine", "q35,smm=on".into());
+        opt("global", "driver=cfi.pflash01,property=secure,value=on".into());
+        // Required by the firmware together with SMM; the guest cannot suspend to memory.
+        opt("global", "ICH9-LPC.disable_s3=1".into());
+    } else {
+        opt("machine", "q35".into());
+    }
     // Several -accel: QEMU uses the first one that works.
     // WHPX does not emulate well the real mode used by the BIOS: the VM stops when keys are pressed.
     let bios_on_whpx = |x: &str| s.firmware == Firmware::Bios && accel.len() > 1 && x == "whpx";
@@ -105,6 +140,11 @@ pub fn build_args(
     if let (Firmware::Uefi, Some(code)) = (s.firmware, uefi_code) {
         opt("drive", format!("if=pflash,unit=0,format=raw,readonly=on,file={}", esc(code)));
         opt("drive", format!("if=pflash,unit=1,format=raw,file={}", esc(&vars_path(vm_dir))));
+    }
+    if s.tpm {
+        opt("chardev", format!("socket,id=tpm,path={}", esc(&tpm::socket_path(vm_dir))));
+        opt("tpmdev", "emulator,id=tpm0,chardev=tpm".into());
+        opt("device", "tpm-crb,tpmdev=tpm0".into());
     }
     if accel.first().is_some_and(|x| x == "kvm") {
         opt("cpu", "max".into());
@@ -235,6 +275,38 @@ mod tests {
         let uefi = args(&vm, &["whpx", "tcg"]);
         assert!(uefi.contains("-accel whpx -accel tcg"));
         assert!(uefi.contains("readonly=on,file=code.fd") && uefi.contains("efi-vars.fd"));
+    }
+
+    #[test]
+    fn secure_boot_protects_its_variables() {
+        let mut vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"firmware":"uefi"}}"#);
+        let args = |vm: &Vm| build_args(vm, Path::new("d,e"), Path::new("i"), &Endpoint::Tcp(9), &["kvm".into()], Some(Path::new("code.fd"))).join(" ");
+        let plain = args(&vm);
+        assert!(plain.contains("-machine q35 ") && !plain.contains("smm") && !plain.contains("tpm"));
+        (vm.settings.secure_boot, vm.settings.tpm) = (true, true);
+        let s = args(&vm);
+        assert!(s.contains("-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on"), "{s}");
+        assert!(s.contains("-tpmdev emulator,id=tpm0,chardev=tpm -device tpm-crb,tpmdev=tpm0") && s.contains("path=d,,e"), "{s}");
+    }
+
+    #[test]
+    fn finds_the_secure_firmware_of_each_system() {
+        let share = std::env::temp_dir().join(format!("oxhive-share-{}", crate::auth::random_hex(6).unwrap()));
+        let put = |f: &str| {
+            let p = share.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+        };
+        let found = || find_secure(&share).map(|(c, v)| (c.strip_prefix(&share).unwrap().to_owned(), v.strip_prefix(&share).unwrap().to_owned()));
+        put("OVMF/OVMF_CODE_4M.secboot.fd");
+        put("OVMF/OVMF_VARS_4M.fd");
+        assert_eq!(found(), None, "variables without keys are not enough");
+        put("edk2/ovmf/OVMF_CODE.secboot.fd");
+        put("edk2/ovmf/OVMF_VARS.secboot.fd");
+        assert_eq!(found().unwrap().1, Path::new("edk2/ovmf/OVMF_VARS.secboot.fd"));
+        put("OVMF/OVMF_VARS_4M.ms.fd");
+        assert_eq!(found().unwrap(), ("OVMF/OVMF_CODE_4M.secboot.fd".into(), "OVMF/OVMF_VARS_4M.ms.fd".into()));
+        std::fs::remove_dir_all(share).unwrap();
     }
 
     #[test]

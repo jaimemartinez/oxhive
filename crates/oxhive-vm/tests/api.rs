@@ -252,6 +252,55 @@ async fn runs_a_real_machine() {
 }
 
 #[tokio::test]
+async fn the_session_of_https_is_not_the_one_without_it() {
+    let s = Server::new().await;
+    s.manager.disconnect().await;
+    auth::set_password(&s.data, "admin", "correct horse", false).unwrap();
+    let (app, _, _) = open(&s.data);
+    let secure = app.clone().layer(axum::Extension(oxhive_vm::tls::Secured(true)));
+    let body = json!({ "user": "admin", "password": "correct horse" });
+    let res = secure.clone().oneshot(request("POST", "/api/login", "", Some(body))).await.unwrap();
+    let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap().to_string();
+    assert!(cookie.starts_with("__Host-oxhive_session=") && cookie.ends_with("; Secure") && cookie.contains("; Path=/;"), "{cookie}");
+    let session = cookie.split(';').next().unwrap();
+    let me = async |app: &Router, cookie: &str| app.clone().oneshot(request("GET", "/api/me", cookie, None)).await.unwrap().status();
+    assert_eq!(me(&secure, session).await, StatusCode::OK);
+    // The same one, planted by somebody without encryption.
+    assert_eq!(me(&secure, session.trim_start_matches("__Host-")).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(me(&app, session).await, StatusCode::UNAUTHORIZED);
+    // A proxy on this machine that says how the browser came.
+    let mut req = request("GET", "/api/me", session, None);
+    req.headers_mut().insert("x-forwarded-proto", "https".parse().unwrap());
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let res = secure.oneshot(request("POST", "/api/logout", session, None)).await.unwrap();
+    assert!(res.headers()[header::SET_COOKIE].to_str().unwrap().starts_with("__Host-oxhive_session=; "));
+    assert_eq!(app.oneshot(request("GET", "/healthz", "", None)).await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn firmware_security() {
+    let s = Server::new().await;
+    let node = s.json("/api/node").await["security"].clone();
+    let mut v = vm(100);
+    v["disks"] = json!([]);
+    v["settings"]["firmware"] = json!("uefi");
+    v["settings"]["tpm"] = json!(true);
+    if cfg!(not(target_os = "linux")) {
+        assert!(node["tpm_missing"].as_str().unwrap().contains("only available on Linux"));
+        assert!(s.task("POST", "/api/vms", Some(v.clone())).await.unwrap_err().contains("only available on Linux"));
+    }
+    v["settings"]["firmware"] = json!("bios");
+    assert_eq!(s.call("POST", "/api/vms", Some(v.clone())).await.0, StatusCode::BAD_REQUEST);
+    v["settings"]["tpm"] = json!(false);
+    s.task("POST", "/api/vms", Some(v)).await.unwrap();
+    let vm = s.json("/api/vms/100").await;
+    assert_eq!((&vm["security_fixed"], &vm["tpm_lost"]), (&json!(false), &json!(false)));
+    let url = "/api/vms/100/security";
+    assert!(s.task("PUT", url, Some(json!({ "secure_boot": false, "tpm": true }))).await.unwrap_err().contains("UEFI"));
+    s.task("PUT", url, Some(json!({ "secure_boot": false, "tpm": false }))).await.unwrap();
+}
+
+#[tokio::test]
 async fn several_network_cards() {
     let s = Server::new().await;
     let free = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();

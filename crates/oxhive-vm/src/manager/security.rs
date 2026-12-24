@@ -1,0 +1,312 @@
+//! Secure Boot and TPM of the machines: what they need from the node, how they are changed and
+//! what happens to their state with snapshots and copies.
+
+use super::*;
+use crate::tpm;
+
+/// State of the TPM and UEFI variables, where there are any.
+type Kept = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+impl Manager {
+    /// UEFI code and variables template that a machine needs.
+    pub(super) fn firmware(&self, s: &Settings) -> Result<&(PathBuf, PathBuf)> {
+        if s.secure_boot {
+            return self.tools.secure.as_ref().ok_or_else(|| Error::bad(qemu::NO_SECURE_BOOT));
+        }
+        self.tools.uefi.as_ref().ok_or_else(|| Error::bad("Cannot find the QEMU UEFI firmware on this machine"))
+    }
+
+    /// Says what is missing before there is a machine that cannot start.
+    pub(super) fn check_security(&self, s: &Settings) -> Result<()> {
+        if s.secure_boot {
+            self.firmware(s)?;
+        }
+        if s.tpm && self.tools.swtpm.is_none() {
+            return Err(Error::bad(tpm::MISSING));
+        }
+        Ok(())
+    }
+
+    /// Why this node cannot provide each one, or null.
+    pub(super) fn security_support(&self) -> Value {
+        json!({
+            "secure_boot_missing": self.tools.secure.is_none().then_some(qemu::NO_SECURE_BOOT),
+            "tpm_missing": self.tools.swtpm.is_none().then_some(tpm::MISSING),
+        })
+    }
+
+    /// Whether it has already started, so what is installed may depend on them.
+    pub(super) fn security_fixed(&self, id: u32) -> bool {
+        let dir = self.vm_dir(id);
+        qemu::vars_path(&dir).exists() || tpm::state_path(&dir).exists()
+    }
+
+    /// The only way to change them after the first start. Nothing is destroyed: the TPM keeps its
+    /// state for when it is turned on again, and the previous variables are set aside.
+    pub async fn set_security(&self, id: u32, secure_boot: bool, tpm: bool) -> Result<()> {
+        let e = self.entry(id)?;
+        let _op = e.op.lock().await;
+        e.require_stopped()?;
+        self.entry(id)?;
+        self.require_free(&e)?;
+        let vm = e.vm();
+        let settings = Settings { secure_boot, tpm, ..vm.settings.clone() };
+        settings.validate()?;
+        self.check_security(&settings)?;
+        let vars = qemu::vars_path(&self.vm_dir(id));
+        if secure_boot != vm.settings.secure_boot && vars.exists() {
+            // Before saving: with Secure Boot on and variables without keys it would not protect.
+            std::fs::rename(&vars, vars.with_extension("old.fd"))?;
+        }
+        self.save(&e, Vm { settings, ..vm })
+    }
+
+    // ---- Snapshots ----
+    //
+    // What the guest encrypts with the TPM opens only with the TPM and the UEFI variables of the
+    // same moment, so on machines with a TPM they go back together with the disks.
+
+    fn kept(&self, id: u32, snapshot: &str) -> PathBuf {
+        self.vm_dir(id).join("tpm-snapshots").join(snapshot)
+    }
+
+    /// Variables from before Secure Boot was turned on would turn it off without saying so.
+    fn kept_vars(s: &Settings) -> &'static str {
+        if s.secure_boot { "efi-vars-secure" } else { "efi-vars" }
+    }
+
+    pub(super) async fn keep_security(&self, vm: &Vm, snapshot: &str) -> Result<()> {
+        if !vm.settings.tpm {
+            return Ok(());
+        }
+        let (dir, to) = (self.vm_dir(vm.id), self.kept(vm.id, snapshot));
+        std::fs::create_dir_all(&to)?;
+        if let Some(state) = tpm::read(&dir)? {
+            write_atomic(&to.join("tpm"), &state)?;
+        }
+        if let Ok(vars) = std::fs::read(qemu::vars_path(&dir)) {
+            write_atomic(&to.join(Self::kept_vars(&vm.settings)), &vars)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn forget_security(&self, id: u32, snapshot: &str) {
+        let _ = std::fs::remove_dir_all(self.kept(id, snapshot));
+    }
+
+    /// Read before touching the disks. Empty in snapshots from before there was a TPM.
+    pub(super) fn kept_security(&self, vm: &Vm, snapshot: &str) -> Result<Kept> {
+        let from = self.kept(vm.id, snapshot);
+        let read = |name: &str| match std::fs::read(from.join(name)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+        if !vm.settings.tpm {
+            return Ok((None, None));
+        }
+        Ok((read("tpm")?, read(Self::kept_vars(&vm.settings))?))
+    }
+
+    pub(super) async fn restore_security(&self, id: u32, (state, vars): Kept) -> Result<()> {
+        let dir = self.vm_dir(id);
+        if let Some(state) = state {
+            tpm::settle(&dir).await;
+            tpm::write(&dir, &state)?;
+        }
+        if let Some(vars) = vars {
+            write_atomic(&qemu::vars_path(&dir), &vars)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::backup::tests::Lab;
+    use super::*;
+
+    /// The lab, with firmware and programs that exist even where the real ones do not.
+    async fn lab(tools: impl FnOnce(&mut Tools)) -> Lab {
+        let mut lab = Lab::new().await;
+        lab.0 = Lab::open_with(&lab.1, |t| {
+            t.secure = t.uefi.clone();
+            t.swtpm = Some("swtpm".into());
+            tools(t);
+        });
+        lab
+    }
+
+    /// As if it had been installed with everything on.
+    fn install(lab: &Lab, state: &[u8], vars: &[u8]) {
+        let e = lab.0.entry(100).unwrap();
+        let mut vm = e.vm();
+        (vm.settings.firmware, vm.settings.secure_boot, vm.settings.tpm) = (Firmware::Uefi, true, true);
+        lab.0.save(&e, vm).unwrap();
+        let dir = lab.0.vm_dir(100);
+        tpm::write(&dir, state).unwrap();
+        std::fs::write(qemu::vars_path(&dir), vars).unwrap();
+    }
+
+    fn files(lab: &Lab, id: u32) -> Kept {
+        let dir = lab.0.vm_dir(id);
+        (tpm::read(&dir).unwrap(), std::fs::read(qemu::vars_path(&dir)).ok())
+    }
+
+    fn pair(a: &str, b: &str) -> Kept {
+        (Some(a.into()), Some(b.into()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn says_what_the_node_lacks_before_creating_anything() {
+        let lab = lab(|t| (t.secure, t.swtpm) = (None, None)).await;
+        let new = |v: Value| {
+            let mut s = json!({ "name": "w", "cores": 1, "memory_mib": 64, "firmware": "uefi" });
+            s.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            serde_json::from_value::<Settings>(s).unwrap()
+        };
+        let e = lab.0.create(None, new(json!({ "tpm": true })), vec![]).await.unwrap_err().message;
+        assert_eq!(e, tpm::MISSING);
+        let e = lab.0.create(None, new(json!({ "secure_boot": true })), vec![]).await.unwrap_err().message;
+        assert_eq!(e, qemu::NO_SECURE_BOOT);
+        assert!(!lab.0.vm_dir(101).exists());
+        let id = lab.0.create(None, new(json!({})), vec![]).await.unwrap();
+        assert_eq!(lab.0.update(id, new(json!({ "tpm": true }))).await.unwrap_err().message, tpm::MISSING);
+        assert_eq!(lab.0.set_security(id, true, false).await.unwrap_err().message, qemu::NO_SECURE_BOOT);
+        // One that came from another node says it when it is started.
+        install(&lab, b"t", b"v");
+        assert!(lab.0.start(100).await.is_err());
+        assert!(lab.0.entry(100).unwrap().runtime().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn are_not_changed_by_accident_once_installed() {
+        let lab = lab(|_| ()).await;
+        let e = lab.0.entry(100).unwrap();
+        // Before the first start they are settings like any other.
+        let on = Settings { firmware: Firmware::Uefi, secure_boot: true, tpm: true, ..e.vm().settings };
+        lab.0.update(100, on.clone()).await.unwrap();
+        lab.0.update(100, Settings { tpm: false, ..on.clone() }).await.unwrap();
+        install(&lab, b"identity", b"keys");
+        // As sent by a client that does not know about them.
+        for s in [Settings { tpm: false, ..on.clone() }, Settings { secure_boot: false, ..on.clone() }] {
+            assert!(lab.0.update(100, s).await.unwrap_err().message.contains("already started"));
+        }
+        lab.0.update(100, Settings { cores: 2, ..on }).await.unwrap();
+
+        lab.0.set_security(100, true, false).await.unwrap();
+        assert_eq!(files(&lab, 100), pair("identity", "keys"), "it is still there if it is turned on again");
+        lab.0.set_security(100, false, true).await.unwrap();
+        assert_eq!(files(&lab, 100), (Some(b"identity".to_vec()), None));
+        assert_eq!(std::fs::read(lab.0.vm_dir(100).join("efi-vars.old.fd")).unwrap(), b"keys");
+        assert_eq!((e.vm().settings.secure_boot, e.vm().settings.tpm), (false, true));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restored_machine_keeps_its_tpm_and_a_copy_does_not() {
+        let lab = lab(|_| ()).await;
+        install(&lab, b"identity", b"keys");
+        lab.0.backup(100, false).await.unwrap();
+        let b = lab.newest().await;
+        assert_eq!((&b["tpm"], &b["size"]), (&json!(true), &json!(2u64 << 30)), "only the disks count");
+        let id = lab.0.restore_backup(b["id"].as_str().unwrap().into(), None, false).await.unwrap();
+        assert_eq!(files(&lab, id), pair("identity", "keys"));
+
+        let new = serde_json::from_value(json!({ "name": "copy" })).unwrap();
+        let id = lab.0.clone_vm(100, new).await.unwrap();
+        assert_eq!(files(&lab, id), (None, Some(b"keys".to_vec())), "a new identity on its first start");
+        assert!(lab.0.entry(id).unwrap().vm().settings.tpm);
+
+        // Turned off, its state stays here and does not go anywhere else.
+        lab.0.set_security(100, true, false).await.unwrap();
+        lab.0.backup(100, false).await.unwrap();
+        assert_eq!(lab.newest().await["tpm"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshots_go_back_together_with_the_tpm() {
+        let lab = lab(|_| ()).await;
+        lab.0.snapshot_create(100, "before").await.unwrap();
+        install(&lab, b"one", b"vars one");
+        lab.0.snapshot_create(100, "with").await.unwrap();
+        install(&lab, b"two", b"vars two");
+        lab.0.snapshot_rollback(100, "with").await.unwrap();
+        assert_eq!(files(&lab, 100), pair("one", "vars one"));
+        install(&lab, b"three", b"vars three");
+        lab.0.snapshot_rollback(100, "before").await.unwrap();
+        assert_eq!(files(&lab, 100), pair("three", "vars three"), "there was nothing to go back to");
+
+        // Its variables belong to the time without Secure Boot.
+        lab.0.set_security(100, false, true).await.unwrap();
+        std::fs::write(qemu::vars_path(&lab.0.vm_dir(100)), b"open").unwrap();
+        lab.0.snapshot_rollback(100, "with").await.unwrap();
+        assert_eq!(files(&lab, 100), pair("one", "open"));
+        lab.0.snapshot_delete(100, "with").await.unwrap();
+        assert!(!lab.0.kept(100, "with").exists());
+    }
+
+    /// Needs the packages swtpm and ovmf (or edk2-ovmf).
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs swtpm and the UEFI firmware with the keys of Microsoft"]
+    async fn a_real_tpm_lives_and_dies_with_its_machine() {
+        let lab = Lab::new().await;
+        assert!(lab.0.tools.swtpm.is_some() && lab.0.tools.secure.is_some(), "install swtpm and ovmf");
+        let e = lab.0.entry(100).unwrap();
+        let on = Settings { firmware: Firmware::Uefi, secure_boot: true, tpm: true, memory_mib: 256, ..e.vm().settings };
+        lab.0.update(100, on).await.unwrap();
+        let dir = lab.0.vm_dir(100);
+        lab.0.start(100).await.unwrap();
+        assert!(tpm::alive(&dir));
+        let models = e.qmp("query-tpm", None).await.unwrap();
+        assert_eq!(models[0]["model"], "tpm-crb", "{models}");
+        // The firmware talks to it while it starts, and only then is there a state.
+        for _ in 0..200 {
+            if tpm::read(&dir).unwrap().is_some() { break }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(tpm::read(&dir).unwrap().is_some(), "the TPM has a state");
+        lab.0.backup(100, false).await.unwrap();
+        assert_eq!(lab.newest().await["tpm"], true);
+
+        // It outlives the server, and the next one finds it.
+        lab.0.disconnect().await;
+        let second = Lab::open(&lab.1);
+        second.adopt().await;
+        assert!(tpm::alive(&dir) && second.entry(100).unwrap().runtime().is_some());
+        second.stop(100).await.unwrap();
+        assert!(!tpm::alive(&dir), "it ends with the machine");
+        // The first server finds out by itself.
+        while e.runtime().is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(tpm::read(&dir).unwrap().is_some_and(|s| !s.is_empty()));
+
+        // One that is lost is noticed and does not take the machine with it.
+        lab.0.start(100).await.unwrap();
+        let pid = std::fs::read_to_string(dir.join("tpm.pid")).unwrap();
+        std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        lab.0.refresh(&e).await;
+        let v = serde_json::to_value(lab.0.view(100).unwrap()).unwrap();
+        assert_eq!((&v["tpm_lost"], &v["status"]), (&json!(true), &json!("running")));
+        lab.0.stop(100).await.unwrap();
+
+        // Nobody connects to this one.
+        let alone = tpm::start(lab.0.tools.swtpm.as_ref().unwrap(), &dir).await.unwrap();
+        assert!(tpm::alive(&dir));
+        drop(alone);
+        tpm::settle(&dir).await;
+        assert!(!tpm::alive(&dir));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tpm_that_does_not_start_stops_nothing_else() {
+        let lab = lab(|t| t.swtpm = Some("does-not-exist".into())).await;
+        install(&lab, b"identity", b"keys");
+        let e = lab.0.start(100).await.unwrap_err().message;
+        assert!(e.contains("swtpm"), "{e}");
+        assert!(lab.0.entry(100).unwrap().runtime().is_none());
+        assert_eq!(files(&lab, 100).0.unwrap(), b"identity");
+    }
+}

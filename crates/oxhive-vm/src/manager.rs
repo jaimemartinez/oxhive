@@ -7,12 +7,14 @@ use crate::error::{Error, Result};
 use crate::model::{Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, Settings, Vm, is_safe_name};
 use crate::qemu::{self, Tools, build_args, disk_path, port_taken, process_name};
 use crate::qmp::{self, Endpoint};
+use crate::tpm;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -21,6 +23,7 @@ use tokio::process::Command;
 mod autostart;
 mod backup;
 mod import;
+mod security;
 mod template;
 pub use backup::Policy;
 pub use import::{NewImport, check_image_name};
@@ -75,6 +78,8 @@ struct Entry {
     usage: Mutex<Usage>,
     /// Set while a backup or a copy uses the disks.
     busy: Mutex<Option<Arc<backup::Busy>>>,
+    /// It is running, but the process of its TPM is not.
+    tpm_lost: AtomicBool,
 }
 
 /// A disk as the running QEMU sees it.
@@ -105,6 +110,9 @@ pub struct VmView {
     clone: Option<Value>,
     /// Initial guest configuration, without secrets.
     guest: Option<Value>,
+    /// It has started before: Secure Boot and the TPM only change through their own route.
+    security_fixed: bool,
+    tpm_lost: bool,
 }
 
 #[derive(Serialize)]
@@ -169,7 +177,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), tpm_lost: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -296,6 +304,8 @@ impl Manager {
             backup: progress(backup::Job::Backup),
             clone: progress(backup::Job::Clone),
             guest,
+            security_fixed: self.security_fixed(vm.id),
+            tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
             vm,
         }
     }
@@ -321,6 +331,7 @@ impl Manager {
             "version": env!("CARGO_PKG_VERSION"),
             "uefi_supported": self.tools.uefi.is_some(),
             "bridge_supported": cfg!(target_os = "linux"),
+            "security": self.security_support(),
         })
     }
 
@@ -360,8 +371,13 @@ impl Manager {
         let mut rt = entry.runtime.write().unwrap();
         // It may have been restarted with another process in the meantime.
         if rt.as_ref().is_some_and(|r| r.pid == pid) {
-            let _ = std::fs::remove_file(self.vm_dir(entry.vm().id).join("runtime.json"));
+            let dir = self.vm_dir(entry.vm().id);
+            let _ = std::fs::remove_file(dir.join("runtime.json"));
             *rt = None;
+            entry.tpm_lost.store(false, Ordering::Relaxed);
+            if entry.vm().settings.tpm {
+                tokio::spawn(async move { tpm::settle(&dir).await });
+            }
         }
     }
 
@@ -371,6 +387,8 @@ impl Manager {
         let Some((cpu, memory, started)) = self.probe(rt.pid) else {
             return self.clear_runtime(entry, rt.pid);
         };
+        let vm = entry.vm();
+        let no_tpm = vm.settings.tpm && !tpm::alive(&self.vm_dir(vm.id));
         // If QEMU is busy with a long command, the last status stays: the other VMs do not wait.
         let status = match entry.qmp.try_lock() {
             Err(_) => rt.status,
@@ -379,6 +397,11 @@ impl Manager {
                 Err(_) => unknown(),
             },
         };
+        // If QEMU still answers, it did not end with it. It cannot connect to another one, so all
+        // that can be done is to say it.
+        if no_tpm && status != unknown() && !entry.tpm_lost.swap(true, Ordering::Relaxed) {
+            eprintln!("Warning: the TPM of machine {} has stopped; restart the machine", vm.id);
+        }
         if let Some(r) = entry.runtime.write().unwrap().as_mut()
             && r.pid == rt.pid
         {
@@ -467,6 +490,7 @@ impl Manager {
     pub async fn create(&self, id: Option<u32>, mut settings: Settings, disks: Vec<Disk>) -> Result<u32> {
         settings.validate()?;
         self.check_iso(&settings)?;
+        self.check_security(&settings)?;
         if disks.len() > MAX_DISKS {
             return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
@@ -512,6 +536,13 @@ impl Manager {
             self.check_iso(&settings)?;
             e.require_stopped()?;
         }
+        let security = |s: &Settings| (s.secure_boot, s.tpm);
+        if security(&settings) != security(&vm.settings) {
+            if self.security_fixed(id) {
+                return Err(Error::conflict("The machine has already started: change Secure Boot and the TPM separately, in its firmware security"));
+            }
+            self.check_security(&settings)?;
+        }
         if settings.autostart.is_none() {
             self.cancel_autostart(id);
         }
@@ -524,6 +555,7 @@ impl Manager {
         e.require_stopped()?;
         self.require_unlinked(id)?;
         self.cancel_autostart(id);
+        tpm::settle(&self.vm_dir(id)).await;
         // Removed from the list first so that nobody starts it half-deleted.
         self.vms.write().unwrap().remove(&id);
         if let Err(err) = tokio::fs::remove_dir_all(self.vm_dir(id)).await {
@@ -613,6 +645,7 @@ impl Manager {
         self.require_free(&e)?;
         let vm = e.vm();
         self.check_iso(&vm.settings)?;
+        self.check_security(&vm.settings)?;
         for f in vm.settings.forwards() {
             if std::net::TcpListener::bind(("127.0.0.1", f.host)).is_err() {
                 return Err(Error::conflict(format!("Host port {} is in use", f.host)));
@@ -626,8 +659,7 @@ impl Manager {
 
         let dir = self.vm_dir(id);
         if vm.settings.firmware == Firmware::Uefi {
-            let (_, template) =
-                self.tools.uefi.as_ref().ok_or_else(|| Error::bad("Cannot find the QEMU UEFI firmware on this machine"))?;
+            let (_, template) = self.firmware(&vm.settings)?;
             let vars = qemu::vars_path(&dir);
             if !vars.exists() {
                 // By content rather than copy(): the template may be read-only.
@@ -651,12 +683,16 @@ impl Manager {
         let log_path = dir.join("qemu.log");
         let log = std::fs::File::create(&log_path)?;
         let mut cmd = Command::new(&self.tools.system);
-        let code = self.tools.uefi.as_ref().map(|(code, _)| code.as_path());
+        let code = self.firmware(&vm.settings).ok().map(|(code, _)| code.as_path());
         cmd.args(build_args(vm, dir, &self.iso_dir(), &endpoint, &self.accel, code))
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
         qemu::detach(&mut cmd);
+        let tpm = match &self.tools.swtpm {
+            Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, dir).await?),
+            _ => None,
+        };
         let mut child = cmd.spawn().context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
         let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0 };
@@ -675,6 +711,9 @@ impl Manager {
             }
             // By name: if its port was taken, whoever answers there may be another machine.
             if e.qmp("query-name", None).await.is_ok_and(|v| v["name"] == process_name(vm.id)) {
+                if let Some(t) = tpm {
+                    t.keep();
+                }
                 let (this, e2) = (self.clone(), e.clone());
                 tokio::spawn(async move {
                     let _ = child.wait().await;
@@ -708,6 +747,7 @@ impl Manager {
         for i in 0..100 {
             if self.probe(rt.pid).is_none() {
                 self.clear_runtime(&e, rt.pid);
+                tpm::settle(&self.vm_dir(id)).await;
                 return Ok(());
             }
             if i == 50
@@ -811,6 +851,15 @@ impl Manager {
         if disks.iter().any(|(_, has)| *has) {
             return Err(Error::conflict(format!("Snapshot {name} already exists")));
         }
+        self.keep_security(&e.vm(), name).await?;
+        let taken = self.snapshot_disks(&e, name, &disks).await;
+        if taken.is_err() {
+            self.forget_security(id, name);
+        }
+        taken
+    }
+
+    async fn snapshot_disks(&self, e: &Entry, name: &str, disks: &[(PathBuf, bool)]) -> Result<()> {
         if e.runtime().is_some() {
             let take = |i| json!({ "type": "blockdev-snapshot-internal-sync", "data": { "device": format!("disk{i}"), "name": name } });
             let actions: Vec<_> = (0..disks.len()).map(take).collect();
@@ -836,9 +885,11 @@ impl Manager {
         if !disks.iter().all(|(_, has)| *has) {
             return Err(Error::conflict(format!("Snapshot {name} does not exist on all disks")));
         }
+        let kept = self.kept_security(&e.vm(), name)?;
         for (p, _) in &disks {
             self.snapshot_cmd("-a", name, p).await?;
         }
+        self.restore_security(id, kept).await?;
         // Rolling back may change the disk size if it was grown afterwards.
         let mut vm = e.vm();
         for (d, (p, _)) in vm.disks.iter_mut().zip(&disks) {
@@ -864,6 +915,7 @@ impl Manager {
             }
             self.snapshot_cmd("-d", name, p).await?;
         }
+        self.forget_security(id, name);
         Ok(())
     }
 

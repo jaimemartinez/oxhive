@@ -77,7 +77,7 @@ Architecture: $(dpkg --print-architecture)
 Maintainer: Oxhive contributors <oxhive@localhost>
 Installed-Size: $size
 Depends: $libs, adduser, ca-certificates, init-system-helpers, qemu-system-x86, qemu-utils
-Recommends: ovmf
+Recommends: ovmf, swtpm
 Suggests: iproute2, nftables
 Section: admin
 Priority: optional

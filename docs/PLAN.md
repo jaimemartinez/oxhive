@@ -49,7 +49,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 |---|---|---|---|---|
 | Compute | Lifecycle, console, UEFI and BIOS | QEMU processes that outlive the server | 1 | Done |
 | Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
-| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them | 4 | Pending |
+| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored machine keeps the one it had | 4 | Partial: Linux only, and untested with `swtpm` and with Windows |
 | Compute | Automatic start | Order and delay between VMs, once per boot of the node; failures are retried without holding up the rest | 4 | Done |
 | Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |
 | Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Done |
@@ -75,7 +75,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Protection | Automatic test restore | Boots the backup in isolation and confirms it | 4 | Pending |
 | Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place; a route without a declared permission is refused | 5 | Done |
-| Administration | Built-in HTTPS | Remote access without a separate proxy | 5 | Pending |
+| Administration | Built-in HTTPS | Remote access without a separate proxy; own certificate, reloaded when it changes, or a self-signed one that renews itself | 5 | Done |
 | Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design | 5 | Signed notifications: done; audit log pending |
 | Administration | Second factor | A single authentication path; codes work once and there are recovery codes | 5 | Done |
 | Administration | Single sign-on (OIDC) | Through the same path | 5 | Pending |
