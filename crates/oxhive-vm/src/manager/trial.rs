@@ -401,7 +401,7 @@ impl Manager {
             let (code, template) = self.firmware(&vm.settings).map_err(|e| anyhow::anyhow!(e.message))?;
             let vars = qemu::vars_path(&dir.0);
             if !vars.exists() {
-                write_atomic(&vars, &std::fs::read(template)?)?;
+                write_atomic(&vars, &qemu::template(template)?)?;
             }
             Some(code.as_path())
         } else {

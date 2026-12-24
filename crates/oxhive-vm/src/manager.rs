@@ -817,7 +817,7 @@ impl Manager {
             let vars = qemu::vars_path(&dir);
             if !vars.exists() {
                 // By content rather than copy(): the template may be read-only.
-                write_atomic(&vars, &std::fs::read(template)?)?;
+                write_atomic(&vars, &qemu::template(template)?)?;
             }
         }
         if let Some(g) = &vm.guest {

@@ -53,7 +53,52 @@ fn find_uefi(bin: &Path) -> Option<(PathBuf, PathBuf)> {
         (PathBuf::from("/usr/share/OVMF"), ("OVMF_CODE.fd", "OVMF_VARS.fd")),
     ]
     .into_iter()
-    .find_map(|(d, names)| both(&d, names))
+    .find_map(|(d, names)| both(&d, names).or_else(|| without_vars(&d, names)))
+}
+
+/// QEMU 11.2 for Windows forgot the variables template: `template` makes it, for firmware of that size.
+fn without_vars(dir: &Path, (code, vars): (&str, &str)) -> Option<(PathBuf, PathBuf)> {
+    let fits = std::fs::metadata(dir.join(code)).is_ok_and(|m| m.is_file() && m.len() == (FLASH - EMPTY_LEN) as u64);
+    fits.then(|| (dir.join(code), dir.join(vars)))
+}
+
+/// The firmware of OVMF of 4 MiB with its variables, and these alone.
+const FLASH: usize = 4 << 20;
+const EMPTY_LEN: usize = 0x84000;
+
+/// The variables of a new machine: those of the file, or none at all if it does not exist.
+pub fn template(path: &Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(empty_vars()),
+        r => r,
+    }
+}
+
+pub fn template_len(path: &Path) -> u64 {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => EMPTY_LEN as u64,
+        r => r.map_or(0, |m| m.len()),
+    }
+}
+
+/// An empty store of variables as OVMF of 4 MiB lays it out: 256 KiB of them, 4 of log, 4 of
+/// control and 264 where it writes before replacing.
+fn empty_vars() -> Vec<u8> {
+    let mut v = vec![0xff; EMPTY_LEN];
+    let mut put = |at: usize, hex: &str| {
+        let hex: Vec<u8> = hex.bytes().filter(|b| *b != b' ').collect();
+        for (i, b) in hex.chunks(2).enumerate() {
+            v[at + i] = u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap();
+        }
+    };
+    // Volume: zeros, type (NVRAM), length, "_FVH", attributes, header length, sum, revision, blocks.
+    put(0x00, "00000000 00000000 00000000 00000000 8d2bf1ff 96768b4c a9852747 075b4f50");
+    put(0x20, "00400800 00000000 5f465648 fffe0400 4800afb8 00000002 84000000 00100000 00000000 00000000");
+    // Store: authenticated variables, length, formatted, healthy.
+    put(0x48, "782cf3aa 7b949a43 a1802e14 4ec37792 b8ff0300 5afe0000 00000000");
+    // Control: signature, sum, valid, length.
+    put(0x41000, "2b29589e 687c7d49 a0ce6500 fd9f1b95 2caf2c64 feffffff e00f0000 00000000");
+    v
 }
 
 fn both(dir: &Path, (code, vars): (&str, &str)) -> Option<(PathBuf, PathBuf)> {
@@ -318,6 +363,27 @@ mod tests {
         let s = args(&vm);
         assert!(s.contains("-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on"), "{s}");
         assert!(s.contains("-tpmdev emulator,id=tpm0,chardev=tpm -device tpm-crb,tpmdev=tpm0") && s.contains("path=d,,e"), "{s}");
+    }
+
+    #[test]
+    fn makes_the_variables_that_qemu_forgot() {
+        let v = empty_vars();
+        let sum = |b: &[u8]| b.chunks(2).fold(0u16, |a, x| a.wrapping_add(u16::from_le_bytes([x[0], x[1]])));
+        assert_eq!((v.len(), sum(&v[..0x48])), (EMPTY_LEN, 0));
+        // Where QEMU brings it, it is the same.
+        if let Some((_, vars)) = Tools::find(None).unwrap().uefi.filter(|(_, v)| v.ends_with("edk2-i386-vars.fd") && v.exists()) {
+            assert!(std::fs::read(vars).unwrap() == v);
+        }
+        let bin = std::env::temp_dir().join(format!("oxhive-qemu-{}", crate::auth::random_hex(6).unwrap()));
+        std::fs::create_dir_all(bin.join("share")).unwrap();
+        let code = std::fs::File::create(bin.join("share/edk2-x86_64-code.fd")).unwrap();
+        // Of another size, its variables are not these.
+        code.set_len(100).unwrap();
+        assert!(find_uefi(&bin).is_none_or(|(c, _)| !c.starts_with(&bin)));
+        code.set_len((FLASH - EMPTY_LEN) as u64).unwrap();
+        let (_, vars) = find_uefi(&bin).unwrap();
+        assert!(template(&vars).unwrap() == v && template_len(&vars) == EMPTY_LEN as u64);
+        std::fs::remove_dir_all(bin).unwrap();
     }
 
     #[test]

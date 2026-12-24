@@ -839,7 +839,7 @@ impl Manager {
             let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
             match self.firmware(s) {
                 Err(e) if !s.secure_boot => no.push(e.message),
-                Ok((c, v)) if vars.is_some_and(|vars| (code, vars) != (size(c), size(v))) => no.push("The UEFI firmware is of a different kind".into()),
+                Ok((c, v)) if vars.is_some_and(|vars| (code, vars) != (size(c), qemu::template_len(v))) => no.push("The UEFI firmware is of a different kind".into()),
                 _ => {}
             }
         }

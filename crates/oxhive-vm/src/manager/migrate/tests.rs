@@ -551,7 +551,7 @@ fn uefi_variables_travel() {
         lab.a.m().update(VM, s, false).await.unwrap();
         lab.a.m().start(VM).await.unwrap();
         // The firmware writes its variables during the first seconds: until it has been quiet for a while.
-        let empty = std::fs::read(&lab.a.m().tools.uefi.as_ref().unwrap().1).unwrap();
+        let empty = qemu::template(&lab.a.m().tools.uefi.as_ref().unwrap().1).unwrap();
         let (mut before, mut quiet) = (empty.clone(), 0);
         for _ in 0..90 {
             tokio::time::sleep(Duration::from_secs(1)).await;
