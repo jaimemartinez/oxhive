@@ -1,5 +1,6 @@
 //! Builds the QEMU command line and runs qemu-img.
 
+use crate::agent;
 use crate::model::{Boot, Bus, Firmware, Network, Vm};
 use crate::qmp::Endpoint;
 use crate::tpm;
@@ -221,6 +222,12 @@ pub fn build_args(
         opt("drive", format!("if=none,id=seed,format=raw,readonly=on,file={}", esc(&seed_path(vm_dir))));
         opt("device", "virtio-blk-pci,drive=seed,addr=0xf".into());
     }
+    // For the agent of the guest, whether it has one or not. It has a slot of its own for the same
+    // reason. On Windows QEMU chooses the port, and says which when asked.
+    let at = if cfg!(unix) { format!("path={}", esc(&agent::socket_path(vm_dir))) } else { "host=127.0.0.1,port=0".into() };
+    opt("chardev", format!("socket,id={},{at},server=on,wait=off", agent::CHARDEV));
+    opt("device", "virtio-serial-pci,id=serial,max_ports=2,addr=0xe".into());
+    opt("device", format!("virtserialport,bus=serial.0,chardev={},name=org.qemu.guest_agent.0", agent::CHARDEV));
     a
 }
 
@@ -282,6 +289,7 @@ mod tests {
         assert!(s.contains("hostfwd=tcp:127.0.0.1:2222-:22"));
         assert!(s.contains("mac=52:54:00:00:01:02"));
         assert!(s.contains("tcp:127.0.0.1:9,server=on"));
+        assert!(s.contains("-device virtio-serial-pci,id=serial,max_ports=2,addr=0xe -device virtserialport,bus=serial.0,chardev=agent,name=org.qemu.guest_agent.0"), "{s}");
     }
 
     #[test]

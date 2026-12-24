@@ -16,15 +16,21 @@ if [ "$1" = configure ]; then
 fi
 
 if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigure ] || [ "$1" = abort-remove ]; then
-    deb-systemd-helper unmask oxhive.service >/dev/null || true
-    # Respects the administrator who disabled it.
-    if deb-systemd-helper --quiet was-enabled oxhive.service; then
-        deb-systemd-helper enable oxhive.service >/dev/null || true
-    else
-        deb-systemd-helper update-state oxhive.service >/dev/null || true
-    fi
+    for unit in oxhive.service oxhive-machines.service; do
+        deb-systemd-helper unmask "$unit" >/dev/null || true
+        # Respects the administrator who disabled it.
+        if deb-systemd-helper --quiet was-enabled "$unit"; then
+            deb-systemd-helper enable "$unit" >/dev/null || true
+        else
+            deb-systemd-helper update-state "$unit" >/dev/null || true
+        fi
+    done
     if [ -d /run/systemd/system ]; then
         systemctl --system daemon-reload >/dev/null || true
+        # Never restarted: it only matters that it is active when the node shuts down.
+        if deb-systemd-helper --quiet was-enabled oxhive-machines.service; then
+            deb-systemd-invoke start oxhive-machines.service >/dev/null || true
+        fi
         if [ -z "$2" ]; then
             deb-systemd-invoke start oxhive.service >/dev/null || true
             echo "Oxhive is at http://127.0.0.1:8080. The first password of the user admin is in"

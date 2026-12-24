@@ -44,6 +44,9 @@ pub struct Guest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password_hash: Option<String>,
     pub network: Address,
+    /// cloud-init installs the QEMU agent. Those from before it could be chosen go without it.
+    #[serde(default)]
+    agent: bool,
 }
 
 impl std::fmt::Debug for Guest {
@@ -65,6 +68,12 @@ pub struct NewGuest {
     password: Option<String>,
     #[serde(default)]
     network: Address,
+    #[serde(default = "yes")]
+    agent: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn new_instance() -> anyhow::Result<String> {
@@ -159,7 +168,7 @@ impl NewGuest {
             }
         };
         let (hostname, user, ssh_keys, network) = (self.hostname, self.user, self.ssh_keys, self.network);
-        Ok(Guest { instance_id: new_instance()?, hostname, user, ssh_keys, password_hash, network })
+        Ok(Guest { instance_id: new_instance()?, hostname, user, ssh_keys, password_hash, network, agent: self.agent })
     }
 }
 
@@ -178,7 +187,7 @@ impl Guest {
     pub fn view(&self) -> Value {
         json!({
             "instance_id": self.instance_id, "hostname": self.hostname, "user": self.user, "ssh_keys": self.ssh_keys,
-            "password_set": self.password_hash.is_some(), "network": self.network,
+            "password_set": self.password_hash.is_some(), "network": self.network, "agent": self.agent,
         })
     }
 
@@ -194,6 +203,12 @@ impl Guest {
             if self.ssh_keys.is_empty() {
                 user["ssh_pwauth"] = json!(true);
             }
+        }
+        if self.agent {
+            user["package_update"] = json!(true);
+            user["packages"] = json!(["qemu-guest-agent"]);
+            // Some distributions leave it stopped until the next start.
+            user["runcmd"] = json!(["systemctl start qemu-guest-agent || rc-service qemu-guest-agent start || true"]);
         }
         let mut config = vec![];
         if let Some(mac) = first_card(vm) {
@@ -390,7 +405,18 @@ mod tests {
         assert_eq!(net[1]["address"][1], "2001:db8::53");
         assert_eq!((&doc(2)["user"], &doc(2)["ssh_authorized_keys"][0]), (&json!("ana"), &json!(key(" ana@laptop"))));
         assert!(doc(2)["ssh_pwauth"].is_null(), "there is a key to log in with");
+        assert_eq!(doc(2)["packages"], json!(["qemu-guest-agent"]), "unless told otherwise");
         assert!(!disc.windows(8).any(|w| w == "s3cret-é".as_bytes().get(..8).unwrap()));
+    }
+
+    #[test]
+    fn the_agent_is_optional_and_never_added_to_what_there_was() {
+        let packages = |g: &Guest| files(&g.disc(&vm()), true)[2].1.contains("packages");
+        let without = request(json!({ "agent": false })).unwrap().build(None).unwrap();
+        assert!(!packages(&without) && without.view()["agent"] == false);
+        let mut old = serde_json::to_value(request(json!({})).unwrap().build(None).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("agent");
+        assert!(!packages(&serde_json::from_value(old).unwrap()));
     }
 
     #[test]

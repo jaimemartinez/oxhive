@@ -7,8 +7,8 @@ fi
 
 if [ "$1" = purge ]; then
     if command -v deb-systemd-helper >/dev/null; then
-        deb-systemd-helper purge oxhive.service oxhive-net.service >/dev/null || true
-        deb-systemd-helper unmask oxhive.service oxhive-net.service >/dev/null || true
+        deb-systemd-helper purge oxhive.service oxhive-machines.service oxhive-net.service >/dev/null || true
+        deb-systemd-helper unmask oxhive.service oxhive-machines.service oxhive-net.service >/dev/null || true
     fi
     # Machines and backups are never deleted from here, nor the user that owns them.
     if [ -e /var/lib/oxhive ]; then

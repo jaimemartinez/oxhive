@@ -170,7 +170,7 @@ async fn each_role_reaches_only_its_routes() {
         ("GET", "/backups/{backup}/trial/screen") => "nyhy",
         ("GET", "/imports") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
-        ("GET", "/vms/{id}/screen") => "nyyy",
+        ("GET", "/vms/{id}/screen") | ("POST", "/vms/{id}/trim") => "nyyy",
         ("GET", _) => "yyyy",
         ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/move/cancel") => "nnyy",
         (_, p) if p.starts_with("/vms/") => "nyyy",

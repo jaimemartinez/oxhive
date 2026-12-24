@@ -1,0 +1,36 @@
+// What the system inside a machine says about itself, through its agent. It is text from the guest:
+// it is only ever shown.
+
+import { attempt, h, run } from "./lib.js";
+
+/** The first address of each card, to fit in a table. */
+export const guestAddress = (vm) => {
+  const all = vm.agent?.addresses ?? [];
+  return all.filter((a, i) => all.findIndex((b) => b.card === a.card) === i).map((a) => a.ip).join(", ");
+};
+/** To find a machine by it. */
+export const guestWords = (vm) => [vm.agent?.hostname, vm.agent?.os, ...(vm.agent?.addresses ?? []).map((a) => a.ip)].filter(Boolean).join(" ");
+
+const MISSING = "This machine was started without the connection for it. Restart it from here to add it: from inside is not enough.";
+const QUIET = "Not answering. Install qemu-guest-agent in the system to see its addresses here and to back it up with its files at rest.";
+
+/** Rows and note for the panel of the system. */
+export function systemLines(vm) {
+  const a = vm.agent;
+  if (!a) return { rows: [], note: "Nothing is known yet" };
+  const card = (x) => (vm.settings.networks.length > 1 ? h("small", {}, `Network card ${x.card + 1}`) : "");
+  return {
+    rows: [
+      ...(a.os ? [["System", [a.os, a.kernel ? h("small", {}, a.kernel) : ""]]] : []),
+      ...(a.hostname ? [["Host name", a.hostname]] : []),
+      ...a.addresses.map((x, i) => [i ? "" : "Addresses", [h("span", { class: "num" }, x.ip), card(x)]]),
+      ...(a.state === "up" ? [["Guest agent", "Answering"]] : []),
+    ],
+    note: a.state === "missing" ? MISSING : a.state === "up" ? null : a.os ? "The guest agent has stopped answering: this is the last that it said." : QUIET,
+  };
+}
+
+export const trimAction = (vm) => ({
+  label: "Release unused space", icon: "iso", enabled: vm.status === "running" && vm.agent?.state === "up" && !vm.backup && !vm.clone,
+  run: () => attempt(run(`/vms/${vm.id}/trim`, { method: "POST" })),
+});

@@ -44,6 +44,13 @@ pub(super) struct Queue {
     waiting: Vec<u32>,
 }
 
+/// Those that start with the node.
+fn in_order(vms: impl Iterator<Item = Vm>) -> Vec<u32> {
+    let mut list: Vec<_> = vms.filter_map(|v| Some((v.settings.autostart?.order, v.id))).collect();
+    list.sort_unstable();
+    list.into_iter().map(|(_, id)| id).collect()
+}
+
 impl Manager {
     fn save_queue(&self, q: &Queue) {
         let written = serde_json::to_vec(q).map_err(Into::into).and_then(|b| write_atomic(&self.data.join("autostart.json"), &b));
@@ -65,20 +72,30 @@ impl Manager {
         true
     }
 
-    fn plan_autostart(&self, boot: Boot) {
-        let saved = match std::fs::read(self.data.join("autostart.json")) {
-            Ok(b) => serde_json::from_slice::<Queue>(&b).map(Some).map_err(anyhow::Error::from),
+    fn saved_queue(&self) -> anyhow::Result<Option<Queue>> {
+        match std::fs::read(self.data.join("autostart.json")) {
+            Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
-        };
-        let waiting = match saved {
+        }
+    }
+
+    /// Before the node switches these off. After another boot everything starts as always; but if
+    /// the boot turns out to be the same (some restarts keep the kernel), the next server would
+    /// take them for switched off by somebody.
+    pub(super) fn start_again(&self, running: &[Vm]) {
+        let Ok(Some(q)) = self.saved_queue() else { return };
+        if q.boot.is_same(&Boot::current()) {
+            let vms = self.entries().into_iter().map(|e| e.vm());
+            let waiting = in_order(vms.filter(|v| q.waiting.contains(&v.id) || running.iter().any(|r| r.id == v.id)));
+            self.save_queue(&Queue { waiting, ..q });
+        }
+    }
+
+    fn plan_autostart(&self, boot: Boot) {
+        let waiting = match self.saved_queue() {
             Ok(Some(q)) if q.boot.is_same(&boot) => q.waiting,
-            Ok(_) => {
-                let mut list: Vec<_> =
-                    self.entries().iter().map(|e| e.vm()).filter_map(|v| Some((v.settings.autostart?.order, v.id))).collect();
-                list.sort_unstable();
-                list.into_iter().map(|(_, id)| id).collect()
-            }
+            Ok(_) => in_order(self.entries().iter().map(|e| e.vm())),
             // Better not to start anything than to start what somebody switched off.
             Err(e) => {
                 eprintln!("Warning: automatic start skipped, its record cannot be read: {e:#}");
@@ -157,6 +174,19 @@ impl Manager {
             Ok(e) if e.runtime().is_some() => Ok(()),
             _ => Err(Error::conflict("Automatic start cancelled")),
         }
+    }
+}
+
+#[cfg(test)]
+impl Manager {
+    pub(super) fn pretend_all_started(&self) {
+        self.save_queue(&Queue { boot: Boot::current(), waiting: vec![] });
+    }
+
+    /// What a server that begins now would start.
+    pub(super) fn planned(&self) -> Vec<u32> {
+        self.plan_autostart(Boot::current());
+        self.autostart.lock().unwrap().waiting.clone()
     }
 }
 

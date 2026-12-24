@@ -31,6 +31,8 @@ function guestFields(g, off, on = Boolean(g)) {
     field("Host name", "hostname", { required: false, maxlength: 253, placeholder: "Same as the machine", value: g?.hostname ?? "", autocomplete: "off" }),
     field("User", "user", { maxlength: 32, pattern: "[a-z_][a-z0-9_\\-]*", title: "Lowercase letters, digits, hyphen or underscore", value: g?.user ?? "", autocomplete: "off" }),
     h("label", {}, h("span", {}, "SSH public keys"), keys), password, secret, mode, ...fixed,
+    h("label", { class: "check" }, h("input", { type: "checkbox", name: "agent", checked: g?.agent ?? true }), h("span", {}, "Install the QEMU guest agent",
+      h("small", {}, "Shows the addresses of the machine and lets it be backed up with its files at rest. It is downloaded on the first start."))),
     h("p", { class: "muted" }, "Read by cloud-init on the first start. It only works in systems that include it, such as the cloud images of most distributions."),
   ];
   // Hidden fields are disabled, so that they are neither required nor sent.
@@ -51,7 +53,7 @@ function guestFields(g, off, on = Boolean(g)) {
 function readGuest(f, name) {
   if (f.get("guest") !== "set") return null;
   const list = (k, by) => f.get(k).split(by).map((x) => x.trim()).filter(Boolean);
-  const g = { hostname: f.get("hostname").trim() || host(name), user: f.get("user"), ssh_keys: list("keys", "\n"), network: { mode: f.get("address_mode") } };
+  const g = { hostname: f.get("hostname").trim() || host(name), user: f.get("user"), ssh_keys: list("keys", "\n"), network: { mode: f.get("address_mode") }, agent: f.has("agent") };
   if (g.network.mode === "static") Object.assign(g.network, { address: f.get("address").trim(), gateway: f.get("gateway").trim() || null, dns: list("dns", ",") });
   if (f.get("secret") !== "keep") g.password = f.get("secret") === "set" ? f.get("password") : "";
   return g;

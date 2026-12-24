@@ -18,6 +18,7 @@ checks are at the end.
 | Configuration | `/etc/oxhive/oxhive.toml` (modules) and `/etc/oxhive/watch.toml` (alerts, optional) |
 | Machines, backups and logs | `/var/lib/oxhive`, only for the user `oxhive` |
 | Service | `oxhive.service`; its own messages are in `journalctl -u oxhive` |
+| Shutdown of the machines with the node | `oxhive-machines.service`; what it did is in `journalctl -u oxhive-machines -b -1` |
 
 The first password of `admin` is in `/var/lib/oxhive/logs/vm.log`. To change it:
 
@@ -38,9 +39,37 @@ The alternative was a systemd scope for each machine, with its own limits. It is
 unprivileged user needs polkit rules to create them, and with those it could manage other units.
 
 - `systemctl kill oxhive` does reach every process, machines included: do not use it.
-- **When the node shuts down, the machines are switched off like in a power cut.** Shut them
-  down first.
 - The limits of the unit apply to Oxhive and all the machines together.
+
+## Shutting down the node
+
+`oxhive-machines.service` does nothing while the node runs. When the node shuts down or restarts,
+systemd stops `oxhive.service` first, which lets go of the machines, and then this unit, whose
+`ExecStop` shuts them down one group after another: first those started by hand, and then the
+opposite of the automatic start, those with the same order at once. Each guest is asked through its
+agent or, without one, with the power button, and again every 15 seconds: one that is still
+starting misses the first ones. A paused machine is resumed to do it.
+
+- Each machine has 90 seconds and all of them 300, shared so that one that hangs does not leave
+  the others without time. Those that take longer are switched off, with their disks closed properly
+  by QEMU but as after a power cut for the guest. To change it, with `sudo systemctl edit oxhive-machines`:
+
+  ```ini
+  [Service]
+  Environment=OXHIVE_LEAVE_EACH=180 OXHIVE_LEAVE_ALL=600
+  TimeoutStopSec=660
+  ```
+
+- It does not need the server: it works with the data folder, also if `oxhive.service` was stopped or
+  had died. If the server hangs and keeps the folder, it is ended after 10 seconds.
+- What was done with each machine is in the activity log of the web interface.
+- After the restart, the machines with automatic start are started, as always, and those without it
+  stay off, even if they were running. If the kernel did not change (`systemctl soft-reboot`), only those
+  that were running are started again.
+- Stopping it by hand does not touch the machines: it asks systemd whether the node is shutting down.
+  But then nobody will shut them down with the node until it is started again.
+- `systemctl reboot --force`, a power cut or a kernel that hangs give no time for any of this.
+- After `apt remove` nothing shuts down the machines that were left running.
 
 ## Privileges
 
@@ -62,6 +91,8 @@ even if that one is missing.
 
 **Cards connected to a bridge do not work with this unit**: QEMU needs for that a helper
 that runs as root, and the unit forbids it. NAT and published ports do work.
+
+`oxhive-machines.service` runs as the same user, without capabilities, network or devices.
 
 `oxhive-net` does need to change the network of the node, so it has its own unit,
 `oxhive-net.service`, which runs as root with only `CAP_NET_ADMIN`. It is **not enabled**: the
@@ -89,7 +120,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-net.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm and watch: running
@@ -123,6 +154,7 @@ sudo apt install -y ./target/deb/oxhive_0.1.1~test2_*.deb; sleep 5; check
 sudo apt install -y nftables && sudo systemctl start oxhive-net && systemctl status oxhive-net --no-pager
 curl -s http://127.0.0.1:8084/healthz; sudo systemctl stop oxhive-net
 
-# After restarting the node: automatic start works
+# With several machines running, some with automatic start: they shut down cleanly and in order
 sudo reboot
+sudo journalctl -u oxhive-machines -b -1 --no-pager   # after it, and the automatic start works
 ```

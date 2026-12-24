@@ -74,6 +74,7 @@ pub fn router(app: App) -> Router {
         .route("/vms", get(users_api::vms).post(create_vm))
         .route("/vms/{id}", get(users_api::vm).put(update_vm).delete(delete_vm))
         .route("/vms/{id}/power/{action}", post(power))
+        .route("/vms/{id}/trim", post(trim))
         .route("/vms/{id}/clone", post(clone_vm))
         .route("/vms/{id}/clone/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_clone(id).map(|_| StatusCode::NO_CONTENT)))
         .route("/vms/{id}/links", get(users_api::links))
@@ -154,6 +155,7 @@ pub fn router(app: App) -> Router {
         .route("/networks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/networks.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
         .route("/oidc.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/oidc.js"))))
+        .route("/guest.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/guest.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
         .route("/storage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/storage.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
@@ -457,11 +459,17 @@ async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) 
         "start" => app.run("start", vm, |m| async move { m.start(id).await }),
         "stop" => app.run("force stop", vm, |m| async move { m.stop(id).await }),
         "shutdown" => app.run("shut down", vm, |m| async move { m.shutdown(id).await }),
+        "reboot" => app.run("restart", vm, |m| async move { m.reboot(id).await }),
         "reset" => app.run("reset", vm, |m| async move { m.command(id, "system_reset").await }),
         "pause" => app.run("pause", vm, |m| async move { m.command(id, "stop").await }),
         "resume" => app.run("resume", vm, |m| async move { m.command(id, "cont").await }),
         _ => return Err(Error::not_found("Unknown action")),
     })
+}
+
+async fn trim(State(app): State<App>, Path(id): Path<u32>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    Ok(app.run("release unused space", Some(id), |m| async move { m.trim(id).await }))
 }
 
 async fn add_disk(State(app): State<App>, Path(id): Path<u32>, Json(d): Json<NewDisk>) -> Result<Accepted> {

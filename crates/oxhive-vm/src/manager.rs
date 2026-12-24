@@ -24,6 +24,8 @@ use tokio::process::Command;
 
 mod autostart;
 mod backup;
+mod guest;
+mod host;
 mod import;
 mod migrate;
 mod move_disk;
@@ -35,12 +37,14 @@ mod template;
 mod trial;
 mod vault;
 pub use backup::Policy;
+pub use host::Limits;
 pub use import::{NewImport, check_image_name};
 pub use migrate::Trip;
 pub use storage::free_space;
 pub use template::NewClone;
 pub use trial::TrialPolicy;
 pub use vault::{Place, Places};
+use guest::{Resting, describe_rest};
 use vault::Vault;
 
 const SAMPLE_SECS: u64 = 5;
@@ -98,6 +102,7 @@ struct Entry {
     tpm_lost: AtomicBool,
     /// Set while it is being moved to or from another node.
     moving: Mutex<Option<Arc<migrate::Move>>>,
+    guest: guest::Guest,
 }
 
 /// A disk as the running QEMU sees it.
@@ -132,6 +137,8 @@ pub struct VmView {
     problem: Option<String>,
     /// Initial guest configuration, without secrets.
     guest: Option<Value>,
+    /// What the system inside says about itself, if it has an agent. It may say anything.
+    agent: Option<Value>,
     /// It has started before: Secure Boot and the TPM only change through their own route.
     security_fixed: bool,
     tpm_lost: bool,
@@ -219,7 +226,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), guest: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -368,6 +375,7 @@ impl Manager {
             disk_move: progress(backup::Job::Move),
             problem: rt.as_ref().and_then(|_| entry.problem.lock().unwrap().clone()),
             guest,
+            agent: entry.guest_view(),
             security_fixed: self.security_fixed(vm.id),
             tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
             migration: entry.migration(self),
@@ -439,6 +447,7 @@ impl Manager {
             let dir = self.vm_dir(entry.vm().id);
             let _ = std::fs::remove_file(dir.join("runtime.json"));
             *rt = None;
+            entry.forget_guest();
             self.check_ports();
             entry.tpm_lost.store(false, Ordering::Relaxed);
             if entry.vm().settings.tpm {
@@ -531,6 +540,7 @@ impl Manager {
     pub async fn disconnect(&self) {
         self.copies.cancel();
         self.trials.cancel();
+        self.release_guests().await;
         for e in self.entries() {
             e.qmp.lock().await.close();
         }
@@ -725,6 +735,7 @@ impl Manager {
     pub async fn start(self: &Arc<Self>, id: u32) -> Result<()> {
         // From now on whether it runs is up to the user.
         self.cancel_autostart(id);
+        self.entry(id)?.guest.returning.store(false, Ordering::SeqCst);
         self.power_on(id, false).await
     }
 
@@ -838,6 +849,7 @@ impl Manager {
     pub async fn stop(&self, id: u32) -> Result<()> {
         let e = self.entry(id)?;
         let was_waiting = self.cancel_autostart(id);
+        e.guest.returning.store(false, Ordering::SeqCst);
         let _op = e.op.lock().await;
         e.require_not_handed()?;
         let rt = match e.runtime() {
@@ -867,10 +879,11 @@ impl Manager {
         Err(anyhow::anyhow!("QEMU process {} does not exit", rt.pid).into())
     }
 
-    /// Requests an ACPI shutdown and waits for the guest to complete it.
+    /// Asks the guest to shut down and waits for it to complete it.
     pub async fn shutdown(&self, id: u32) -> Result<()> {
         let e = self.entry(id)?;
         let was_waiting = self.cancel_autostart(id);
+        e.guest.returning.store(false, Ordering::SeqCst);
         // An automatic start under way has to finish before we know whether it runs.
         let runtime = { let _op = e.op.lock().await; e.runtime() };
         let pid = match runtime {
@@ -878,32 +891,32 @@ impl Manager {
             None if was_waiting => return Ok(()),
             None => return Err(Error::conflict("The machine is already stopped")),
         };
-        self.command(id, "system_powerdown").await?;
-        // Without holding `op`, so a forced stop is possible in the meantime.
-        for _ in 0..120 {
-            if e.runtime().is_none_or(|r| r.pid != pid) {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        if self.leave(&e, pid, Duration::from_secs(60)).await? {
+            return Ok(());
         }
         Err(anyhow::anyhow!("The guest did not shut down within 60 s; you can force it to stop").into())
     }
 
-    /// Simple QMP commands: `stop`, `cont`, `system_reset`, `system_powerdown`.
-    pub async fn command(&self, id: u32, cmd: &str) -> Result<()> {
+    /// Simple QMP commands: `stop`, `cont`, `system_reset`.
+    pub async fn command(self: &Arc<Self>, id: u32, cmd: &str) -> Result<()> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         // Pausing or resuming would confuse who has to do it when the machine is handed over.
         if matches!(cmd, "stop" | "cont") { e.require_here() } else { e.require_not_handed() }?;
         e.qmp(cmd, None).await?;
         self.refresh(&e).await;
+        if cmd == "cont" {
+            let (this, e) = (self.clone(), e.clone());
+            tokio::spawn(async move { this.set_clock(&e).await });
+        }
         Ok(())
     }
 
     // ---- Snapshots ----
     //
     // On a running machine QEMU takes them itself, on all disks at the same instant. They hold
-    // the disks as a power cut would leave them, not the memory.
+    // the disks, not the memory: with an agent in the guest, with its file systems at rest, and
+    // without it, as a power cut would leave them.
 
     async fn disk_snapshots(&self, path: &Path) -> Result<Vec<Snapshot>> {
         let out = qemu::img(&self.tools, ["info".as_ref(), "--output=json".as_ref(), path.as_os_str()]).await?;
@@ -953,7 +966,8 @@ impl Manager {
         Ok(out)
     }
 
-    pub async fn snapshot_create(&self, id: u32, name: &str) -> Result<()> {
+    /// For a running machine it says how its disks were caught.
+    pub async fn snapshot_create(&self, id: u32, name: &str) -> Result<Option<String>> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         let disks = self.snapshot_presence(&e, name).await?;
@@ -961,11 +975,16 @@ impl Manager {
             return Err(Error::conflict(format!("Snapshot {name} already exists")));
         }
         self.keep_security(&e.vm(), name).await?;
+        let resting = if e.runtime().is_some() { Some(Resting::new(&e, &self.vm_dir(id)).await) } else { None };
         let taken = self.snapshot_disks(&e, name, &disks).await;
+        let rest = match resting {
+            Some(r) => Some(r.end().await),
+            None => None,
+        };
         if taken.is_err() {
             self.forget_security(id, name);
         }
-        taken
+        taken.map(|_| rest.as_ref().map(describe_rest))
     }
 
     async fn snapshot_disks(&self, e: &Entry, name: &str, disks: &[(PathBuf, bool)]) -> Result<()> {

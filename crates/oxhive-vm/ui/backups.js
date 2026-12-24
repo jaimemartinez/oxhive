@@ -9,7 +9,10 @@ import { menuButton, meter, table } from "./widgets.js";
 const post = (path, body) => run(path, { method: "POST", body });
 export const backUp = (vm) => attempt(post(`/vms/${vm.id}/backups`));
 export const progress = (b) => (b.total ? Math.min(99, (b.done / b.total) * 100) : 0);
-export const checked = (b) => (!b.verified ? state("stopped", "Not verified") : b.verified.damaged ? state("failed", "Damaged") : state("running", "Verified"));
+/** A copy of a running machine whose guest could not be put at rest. */
+const CUT = "Consistent as after a power cut";
+const verdict = (b) => (!b.verified ? state("stopped", "Not verified") : b.verified.damaged ? state("failed", "Damaged") : state("running", "Verified"));
+export const checked = (b) => [verdict(b), b.at_rest === false && h("small", {}, CUT)].filter(Boolean);
 /** Something about the backups needs somebody's attention. */
 export const backupsAlert = (b) => {
   const copy = b.repositories?.copy;
@@ -24,6 +27,7 @@ const restore = (b, url) => openDialog(`Restore ${b.name}`, [
   h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
   copiedField("Where they were"),
   restoreNote(b),
+  b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
 ], "Restore", (f) => post(`${url}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }));
 
 /** Only to be read. */

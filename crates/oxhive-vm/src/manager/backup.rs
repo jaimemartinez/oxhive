@@ -4,6 +4,7 @@
 //! guest overwrites (`copy-before-write`) and, if that fails or takes too long, what breaks is
 //! the backup, not the guest's write. A stopped machine is read through an auxiliary QEMU.
 
+use super::guest::Rest;
 use super::*;
 use crate::tasks::{Tasks, now};
 use anyhow::{bail, ensure};
@@ -16,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const GUEST_WAIT_SECS: u32 = 10;
 const VARS: &str = "efi-vars";
 const TPM: &str = "tpm-state";
+/// In the configuration kept with the backup of a running machine: whether its file systems were at rest.
+pub(super) const AT_REST: &str = "at_rest";
 const RETRY: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -207,7 +210,7 @@ pub(super) fn item(l: Listed) -> Value {
     json!({
         "id": b.id, "vm": b.meta.owner.parse::<u32>().ok(), "name": b.meta.label, "created": b.created,
         "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
-        "tpm": b.disks.iter().any(|d| d.name == TPM),
+        "tpm": b.disks.iter().any(|d| d.name == TPM), "at_rest": b.meta.config[AT_REST],
     })
 }
 
@@ -370,8 +373,8 @@ impl Manager {
     }
 
     /// Freezes the current contents of every disk, all at the same instant, and shares them.
-    /// Whatever happens, `release` must be called afterwards.
-    async fn tap(&self, e: &Entry) -> Result<nbd::Address> {
+    /// Whatever happens, `release` must be called afterwards. Also says whether the guest was at rest.
+    async fn tap(&self, e: &Entry) -> Result<(nbd::Address, Rest)> {
         self.release(e).await?;
         let vm = e.vm();
         let mut taps = Tapped { disks: vec![], resume: false };
@@ -385,6 +388,8 @@ impl Manager {
         let running = e.qmp("query-status", None).await?["status"] == "running";
         taps.resume = running && taps.disks.len() > 1;
         self.save_taps(vm.id, &taps)?;
+        // Everything slow is done already: from here until the filters are in place it holds still.
+        let resting = Resting::new(e, &self.vm_dir(vm.id)).await;
         if taps.resume {
             e.qmp("stop", None).await?;
         }
@@ -406,6 +411,7 @@ impl Manager {
             taps.resume = false;
             self.save_taps(vm.id, &taps)?;
         }
+        let rest = resting.end().await;
         inserted?;
         let mut nodes = vec![];
         for i in 0..taps.disks.len() {
@@ -425,7 +431,7 @@ impl Manager {
                     done => done?,
                 };
             }
-            return Ok(address);
+            return Ok((address, rest));
         }
     }
 
@@ -487,9 +493,13 @@ impl Manager {
         Ok(zeros)
     }
 
-    async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, extra: Vec<(&'static str, Vec<u8>)>, automatic: bool, busy: Arc<Busy>) -> anyhow::Result<Backup> {
+    async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, extra: Vec<(&'static str, Vec<u8>)>, rest: Option<&Rest>, automatic: bool, busy: Arc<Busy>) -> anyhow::Result<Backup> {
         let zeros = try_join_all((0..vm.disks.len()).map(|i| self.zeros(&address, i))).await?;
-        let meta = Meta { owner: vm.id.to_string(), label: vm.settings.name.clone(), automatic, config: serde_json::to_value(vm)? };
+        let mut config = serde_json::to_value(vm)?;
+        if let Some(r) = rest {
+            config[AT_REST] = json!(r.is_ok());
+        }
+        let meta = Meta { owner: vm.id.to_string(), label: vm.settings.name.clone(), automatic, config };
         self.repo(move |repo| {
             let mut sources = vec![];
             for (i, zeros) in zeros.into_iter().enumerate() {
@@ -505,22 +515,23 @@ impl Manager {
 
     // ---- Backup and restore ----
 
-    /// Copies the machine and then reads the copy back: it only succeeds if it is verified.
-    pub async fn backup(self: &Arc<Self>, id: u32, automatic: bool) -> Result<()> {
+    /// Copies the machine and then reads the copy back: it only succeeds if it is verified. For a
+    /// running one it says how its disks were caught.
+    pub async fn backup(self: &Arc<Self>, id: u32, automatic: bool) -> Result<Option<String>> {
         // One at a time, so as not to saturate the disks of the node.
         let _turn = self.backup_turn.lock().await;
         let e = self.entry(id)?;
-        let backup = self.copy(&e, automatic).await?;
+        let (backup, rest) = self.copy(&e, automatic).await?;
         let bid = backup.id.clone();
         self.verify_backup(Place::First, bid).await?;
         self.copies.wake.notify_one();
         if automatic {
             self.prune(id).await?;
         }
-        Ok(())
+        Ok(rest.as_ref().map(describe_rest))
     }
 
-    async fn copy(self: &Arc<Self>, e: &Arc<Entry>, automatic: bool) -> Result<Backup> {
+    async fn copy(self: &Arc<Self>, e: &Arc<Entry>, automatic: bool) -> Result<(Backup, Option<Rest>)> {
         let op = e.op.lock().await;
         e.require_idle()?;
         let vm = e.vm();
@@ -541,17 +552,17 @@ impl Manager {
             drop(op);
             let images: Vec<_> = self.drives(&vm).await?.into_iter().map(|d| d.path).collect();
             let (helper, address) = self.helper(&dir, &images, false).await?;
-            let saved = self.save_disks(&vm, address, extra, automatic, busy).await;
+            let saved = self.save_disks(&vm, address, extra, None, automatic, busy).await;
             let closed = helper.close().await;
             let saved = saved?;
             closed?;
-            return Ok(saved);
+            return Ok((saved, None));
         };
         let tapped = self.tap(e).await;
         // From here on the machine can be shut down or stopped as usual.
         drop(op);
         let saved = match tapped {
-            Ok(address) => self.save_disks(&vm, address, extra, automatic, busy.clone()).await.map_err(Error::from),
+            Ok((address, rest)) => self.save_disks(&vm, address, extra, Some(&rest), automatic, busy.clone()).await.map(|b| (b, Some(rest))).map_err(Error::from),
             Err(err) => Err(err),
         };
         let _op = e.op.lock().await;
@@ -804,7 +815,7 @@ pub(super) mod tests {
         /// What the disk of the running machine contains now, in the MiB that starts at `at`.
         async fn now(&self, disk: usize, at: usize) -> u8 {
             let e = self.0.entry(100).unwrap();
-            let address = self.0.tap(&e).await.unwrap();
+            let (address, _) = self.0.tap(&e).await.unwrap();
             let value = tokio::task::spawn_blocking(move || read(&address, disk, at)).await.unwrap();
             self.0.release(&e).await.unwrap();
             value
@@ -861,7 +872,8 @@ pub(super) mod tests {
         lab.guest(1, "write -P 2 0 2M").await;
         let e = lab.0.entry(100).unwrap();
         let before: Vec<_> = e.block_devices(2).await.unwrap().into_iter().map(|d| d.node).collect();
-        let address = lab.0.tap(&e).await.unwrap();
+        let (address, rest) = lab.0.tap(&e).await.unwrap();
+        assert!(rest.unwrap_err().contains("no guest agent"));
         assert_eq!(e.qmp("query-status", None).await.unwrap()["status"], "running");
         lab.guest(0, "write -P 9 0 8M").await;
         lab.guest(1, "write -z 0 1M").await;
@@ -889,7 +901,7 @@ pub(super) mod tests {
         let e = lab.0.entry(100).unwrap();
         let nodes = |e: Arc<Entry>| async move { e.block_devices(2).await.unwrap().into_iter().map(|d| d.node).collect::<Vec<_>>() };
         let before = nodes(e.clone()).await;
-        lab.0.tap(&e).await.unwrap();
+        let _ = lab.0.tap(&e).await.unwrap();
         lab.guest(0, "write -P 5 0 1M").await;
         // The worst moment: with the machine paused by us.
         e.qmp("stop", None).await.unwrap();

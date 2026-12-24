@@ -88,6 +88,8 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("PUT", "/vms/{id}", Vm(Administrator)),
     ("DELETE", "/vms/{id}", Vm(Administrator)),
     ("POST", "/vms/{id}/power/{action}", Vm(Operator)),
+    // It only runs in a guest that they can already type into.
+    ("POST", "/vms/{id}/trim", Vm(Operator)),
     ("POST", "/vms/{id}/clone", FromVm(Administrator)),
     ("POST", "/vms/{id}/clone/cancel", Vm(Administrator)),
     // It creates a machine on another node and deletes this one.

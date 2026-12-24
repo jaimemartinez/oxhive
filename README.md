@@ -6,7 +6,8 @@ Independent project at an early stage: **do not use it in production yet**.
 ## What works today
 
 A single node: create, start, pause, shut down and delete VMs; add and grow disks;
-snapshots and verified backups of running or stopped VMs; copies and templates, with full or linked
+snapshots and verified backups of running or stopped VMs; addresses and system of each VM, and a
+clean shutdown, through the QEMU guest agent; copies and templates, with full or linked
 disks; disks in several storage locations (other drives, or mounted network drives), moved between
 them even while the VM runs; Secure Boot and TPM 2.0 for Windows 11 (Linux only, with `swtpm` and
 `ovmf`; not yet tested with a real Windows); initial guest configuration through cloud-init; import of disk images and OVA files; a
@@ -129,12 +130,17 @@ machines on NAT or on a bridge work all the same.
   Use UEFI whenever you can.
 - Automatic start runs once per boot of the node, so restarting Oxhive never starts a VM you had
   switched off. Windows does not count as a boot a shutdown with Fast Startup; a restart does.
+- The guest agent is never needed for anything. VMs started by an earlier version connect it the
+  next time that they are shut down and started, not when they restart from inside.
 - Snapshots cover the disks, not the memory or the configuration; the UEFI variables, only in
   machines with a TPM, together with it. Going
   back to one needs the VM stopped.
-- A backup of a running VM is what a power cut would leave: the guest recovers as it would
-  after one. A restored VM is always a new one and keeps the network address it had, unless you
-  ask for another. By default backups are not encrypted and are stored next to the VMs: see above.
+- A backup or snapshot of a running VM is taken with the file systems of the guest at rest if it has
+  `qemu-guest-agent`. Without it, or if it does not answer, it is what a power cut would leave, and
+  it is marked as such: the guest recovers as it would after one. Databases may still need their own
+  copy. Tried with Ubuntu 24.04; not with Windows. A restored VM is always a new one and keeps the
+  network address it had, unless you ask for another. By default backups are not encrypted and are
+  stored next to the VMs: see above.
 - Storage locations are folders: there are no LVM or ZFS volumes. A VM whose drive fills up or fails
   is paused until you fix it and resume it. Moving a disk of a running VM is refused if it has
   snapshots. Tested on Windows and Linux, with a real NFS drive also cut

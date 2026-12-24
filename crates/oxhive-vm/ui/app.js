@@ -8,6 +8,7 @@ import { companyLogin, companyPage, sayEnding } from "./oidc.js";
 import { alarming, alertsPage } from "./alerts.js";
 import { migrateAction, moveLabel, movePanel, moveProgress, nodesPage } from "./migrate.js";
 import { cardLines, namedFields, networkNames, networksPage, readNamed } from "./networks.js";
+import { guestAddress, guestWords, systemLines, trimAction } from "./guest.js";
 import { guestLines, importsPage, templateActions } from "./templates.js";
 import { canMove, diskMoveProgress, diskPlace, loadStorage, locationField, moveDisk, readLocation, storagePage, storageProblem } from "./storage.js";
 import { editSecurity, followFirmware, presetField, readSecurity, securityFields, securityLines, securityMark, snapshotNote } from "./security.js";
@@ -156,22 +157,25 @@ async function each(vms, action) {
 
 /** The guest was asked to shut down and has not finished. */
 const leaving = (vm) => vm.status !== "stopped" && S.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "shut down");
+const returning = (vm) => S.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "restart");
 /** Its automatic start has not come yet, or failed and will be tried again. */
 const waiting = (vm) => vm.waiting && vm.status === "stopped";
-const vmLabel = (vm) => moveLabel(vm) ?? (vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
+const vmLabel = (vm) => moveLabel(vm) ?? (vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
 
 function actions(vm) {
   const live = vm.status !== "stopped", off = !live && !vm.template, paused = vm.status === "paused";
   return allow({
     start: paused ? { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) }
       : { label: "Start", icon: "play", enabled: off, run: () => attempt(power(vm, "start")) },
-    shutdown: { label: "Shut down", icon: "power", enabled: live && !paused && !leaving(vm), run: () => attempt(power(vm, "shutdown")) },
+    shutdown: { label: "Shut down", icon: "power", enabled: live && !paused && !leaving(vm) && !returning(vm), run: () => attempt(power(vm, "shutdown")) },
+    reboot: { label: "Restart", icon: "reset", enabled: live && !paused && !leaving(vm) && !returning(vm), run: () => attempt(power(vm, "reboot")) },
     pause: { label: "Pause", icon: "pause", enabled: vm.status === "running", run: () => attempt(power(vm, "pause")) },
-    reset: { label: "Reset", icon: "reset", enabled: live, run: () => attempt(power(vm, "reset")) },
+    reset: { label: "Reset…", icon: "reset", enabled: live, danger: true, run: () => ask(`Reset ${vm.settings.name}`, "This is like pressing its reset button: anything unsaved is lost. \"Restart\" shuts it down first.", "Reset", () => power(vm, "reset")) },
     stop: waiting(vm) ? { label: "Cancel automatic start", icon: "stop", run: () => attempt(power(vm, "stop")) }
       : { label: "Force stop…", icon: "stop", enabled: live, danger: true, run: () => forceStop([vm]) },
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`/vms/${vm.id}/backups/cancel`, { method: "POST" })) }
       : { label: "Back up now", icon: "save", enabled: vm.disks.length > 0, run: () => backUp(vm) },
+    trim: trimAction(vm),
     ...(everywhere("administrator") && { migrate: migrateAction(vm) }),
     edit: { label: "Settings…", icon: "edit", enabled: !vm.template, run: () => editVm(vm) },
     ...(vm.security_fixed && vm.settings.firmware === "uefi" && { security: { label: "Firmware security…", icon: "edit", enabled: off && !vm.backup && !vm.clone, run: () => editSecurity(vm, S.node) } }),
@@ -181,7 +185,7 @@ function actions(vm) {
 }
 function vmMenu(vm) {
   const a = actions(vm);
-  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.pause, a.reset, a.stop, null, a.clone, a.linked, a.template, null, a.backup, a.migrate, a.guest, a.edit, a.security, a.remove].filter((x) => x !== undefined);
+  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.reboot, a.pause, a.reset, a.stop, null, a.clone, a.linked, a.template, null, a.backup, a.trim, a.migrate, a.guest, a.edit, a.security, a.remove].filter((x) => x !== undefined);
 }
 
 // ---- Pages. Each one returns { el, update, stop } ----
@@ -204,7 +208,7 @@ function nodePage() {
     columns: [
       { id: "name", label: "Name", value: (v) => v.settings.name, cell: (v) => h("a", { href: `#/vm/${v.id}` }, v.settings.name) },
       { id: "id", label: "ID", num: true, value: (v) => v.id },
-      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${leaving(v)} ${Boolean(v.clone)} ${v.migration?.stage} ${v.migration?.decide} ${moveProgress(v)} ${v.backup ?? v.clone ? Math.round(progress(v.backup ?? v.clone)) : ""}`, cell: (v) => (v.backup ?? v.clone ? [vmLabel(v), h("span", { class: "muted" }, ` ${v.backup ? "backing up" : "copying"} ${pct(progress(v.backup ?? v.clone))}`)] : [vmLabel(v), h("span", { class: "muted" }, ` ${moveProgress(v)}`)]) },
+      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${leaving(v)} ${returning(v)} ${Boolean(v.clone)} ${v.migration?.stage} ${v.migration?.decide} ${moveProgress(v)} ${v.backup ?? v.clone ? Math.round(progress(v.backup ?? v.clone)) : ""}`, cell: (v) => (v.backup ?? v.clone ? [vmLabel(v), h("span", { class: "muted" }, ` ${v.backup ? "backing up" : "copying"} ${pct(progress(v.backup ?? v.clone))}`)] : [vmLabel(v), h("span", { class: "muted" }, ` ${moveProgress(v)}`)]) },
       { id: "cpu", label: "Processor", value: (v) => (v.status === "stopped" ? -1 : v.cpu_percent), hide: "narrow", sig: (v) => (v.status === "stopped" ? "" : `${recent(v)}`),
         cell: (v) => (v.status === "stopped" ? "" : h("span", { class: "use" }, spark(recent(v)), h("span", {}, pct(v.cpu_percent)))) },
       { id: "cores", label: "Cores", num: true, hide: "medium", value: (v) => v.settings.cores },
@@ -212,6 +216,7 @@ function nodePage() {
         cell: (v) => h("span", { class: "use" }, v.status === "stopped" ? h("span", {}, mib(v.settings.memory_mib)) : usage(vmMemory(v), `${bytes(v.memory_used)} of ${mib(v.settings.memory_mib)}`)) },
       { id: "disk", label: "Disk", num: true, hide: "medium", value: (v) => v.disks.reduce((n, d) => n + d.size_gib, 0), cell: (v) => (v.disks.length ? `${v.disks.reduce((n, d) => n + d.size_gib, 0)} GiB` : "–") },
       { id: "network", label: "Network", hide: "wide", value: (v) => networks(v.settings) },
+      { id: "address", label: "Address", hide: "medium", value: guestAddress, cell: (v) => h("span", { class: "num" }, guestAddress(v)) },
       { id: "uptime", label: "Uptime", num: true, hide: "medium", value: (v) => (v.started ? Date.now() / 1000 - v.started : 0), sig: (v) => (v.started ? Math.floor((Date.now() / 1000 - v.started) / 60) : ""), cell: (v) => (v.started ? minutes(v.started) : "") },
       { id: "more", label: "", value: () => 0, cell: (v) => menuButton(() => vmMenu(S.vms.find((x) => x.id === v.id) ?? v), `Actions for ${v.settings.name}`) },
     ],
@@ -233,7 +238,7 @@ function nodePage() {
   let key = "";
   function draw() {
     const words = filter.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const vms = S.vms.filter((v) => words.every((w) => `${v.id} ${v.settings.name} ${statusName(v.status)} ${networks(v.settings)}`.toLowerCase().includes(w)));
+    const vms = S.vms.filter((v) => words.every((w) => `${v.id} ${v.settings.name} ${statusName(v.status)} ${networks(v.settings)} ${guestWords(v)}`.toLowerCase().includes(w)));
     for (const id of selected) if (!vms.some((v) => v.id === id)) selected.delete(id);
     count.textContent = vms.length === S.vms.length ? plural(vms.length, "machine") : `${vms.length} of ${S.vms.length}`;
     list.set(vms);
@@ -269,6 +274,8 @@ function vmPage(id) {
   let copiesKey = "";
   const diskMove = h("div"), why = h("ul", { class: "notes" });
   const move = movePanel();
+  const system = h("section", { class: "panel" });
+  let systemKey = "";
   const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = h("section", { class: "panel" });
   let last = "", snapKey = "", list = [], links = null, linkKey = "";
   const find = () => S.vms.find((v) => v.id === id);
@@ -305,6 +312,15 @@ function vmPage(id) {
         can("administrator") && menuButton(() => diskMenu(d, i), `Actions for disk ${i}`)))) : h("p", { class: "muted" }, "No disks"), diskMove);
   }
 
+  function drawSystem(vm) {
+    system.hidden = vm.status === "stopped";
+    const key = JSON.stringify([vm.agent, vm.settings.networks.length]);
+    if (system.hidden || key === systemKey) return;
+    systemKey = key;
+    const { rows, note } = systemLines(vm);
+    system.replaceChildren(panel("Guest"), rows.length ? lines(rows) : "", note ? h("p", { class: "muted" }, note) : "");
+  }
+
   function drawCopies(vm) {
     const mine = S.backups.items.filter((b) => b.vm === id), b = vm.backup;
     const key = JSON.stringify([b, mine.map((x) => [x.id, x.verified, x.trial?.outcome, x.copy]), vm.disks.length]);
@@ -337,7 +353,7 @@ function vmPage(id) {
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), h("p", { class: "muted" }, `Machine ${id}`)), tools), why,
-      h("div", { class: "detail" }, con.el, h("aside", {}, move.el, cpu.el, memory.el, hardware, disks, snaps, copies))],
+      h("div", { class: "detail" }, con.el, h("aside", {}, move.el, cpu.el, memory.el, system, hardware, disks, snaps, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
@@ -353,8 +369,9 @@ function vmPage(id) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`/vms/${id}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm), vm.template, vm.guest, Boolean(vm.clone), Boolean(vm.disk_move), canMove(), links, vm.tpm_lost, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, Boolean(vm.clone), Boolean(vm.disk_move), canMove(), links, vm.tpm_lost, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
+      drawSystem(vm);
       drawCopies(vm);
       move.update(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;

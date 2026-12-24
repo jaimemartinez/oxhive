@@ -3,7 +3,7 @@ set -e
 
 # In an upgrade nothing stops here: the new version restarts the service at the end.
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-    deb-systemd-invoke stop oxhive.service oxhive-net.service >/dev/null || true
+    deb-systemd-invoke stop oxhive.service oxhive-machines.service oxhive-net.service >/dev/null || true
     if command -v pgrep >/dev/null; then
         running=$(pgrep -c -u oxhive qemu-system || true)
         if [ "${running:-0}" -gt 0 ]; then

@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 
 /// For what somebody is waiting to see, or has another way out.
 const QUICK: Duration = Duration::from_secs(5);
-const QUICK_COMMANDS: [&str; 5] = ["query-status", "query-name", "screendump", "input-send-event", "quit"];
+const QUICK_COMMANDS: [&str; 6] = ["query-status", "query-name", "query-chardev", "screendump", "input-send-event", "quit"];
 /// Anything else may have to wait for the disks, which on a busy node take their time.
 const PATIENT: Duration = Duration::from_secs(60);
 

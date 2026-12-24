@@ -51,7 +51,7 @@ for b in "${binaries[@]}"; do
 done
 # The supervisor looks for the modules next to its real file.
 ln -s ../lib/oxhive/oxhive "$root/usr/bin/oxhive"
-for unit in oxhive.service oxhive-net.service; do
+for unit in oxhive.service oxhive-machines.service oxhive-net.service; do
     install -D -m 0644 "$here/systemd/$unit" "$root/usr/lib/systemd/system/$unit"
 done
 install -m 0644 "$here/etc/oxhive.toml" "$root/etc/oxhive/oxhive.toml"

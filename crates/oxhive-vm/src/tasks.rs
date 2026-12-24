@@ -42,6 +42,12 @@ impl Summary for () {
     }
 }
 
+impl Summary for Option<String> {
+    fn text(self) -> Option<String> {
+        self
+    }
+}
+
 impl Summary for String {
     fn text(self) -> Option<String> {
         Some(self)

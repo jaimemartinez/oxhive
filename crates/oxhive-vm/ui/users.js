@@ -16,7 +16,7 @@ export const can = (role) => RANK.indexOf(current.access.role) >= RANK.indexOf(r
 /** On every machine and on the node itself. */
 export const everywhere = (role = "viewer") => current.access.vms === null && can(role);
 
-const OPERATOR = ["start", "shutdown", "pause", "reset", "stop", "backup"];
+const OPERATOR = ["start", "shutdown", "reboot", "trim", "pause", "reset", "stop", "backup"];
 /** Disables the actions on a machine that are beyond the role; an unknown one needs an administrator. */
 export function allow(actions) {
   for (const [key, a] of Object.entries(actions)) if (!can(OPERATOR.includes(key) ? "operator" : "administrator")) a.enabled = false;

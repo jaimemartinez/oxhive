@@ -3,11 +3,13 @@
 //!
 //! Without an agent in the guest, all that can be known is that a system took control of the
 //! processor and went on using its disks without restarting. That is called "started": it does
-//! not say that its services work, so the last screen is kept for a person to look at.
+//! not say that its services work, so the last screen is kept for a person to look at. If the
+//! guest has an agent, it is asked how its start went; what it says only adds detail.
 
-use super::backup::{Busy, Helper, Job, blocking, is_good};
+use super::backup::{AT_REST, Busy, Helper, Job, blocking, is_good};
 use super::template::RESERVE;
 use super::*;
+use crate::agent::{self, Connection, Line, Services};
 use crate::tasks::{Tasks, now};
 use std::sync::atomic::Ordering;
 
@@ -64,6 +66,8 @@ pub(super) struct Trials {
     /// The backup being tested.
     running: Mutex<Option<(String, Arc<Busy>)>>,
     turn: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    fake: Mutex<Option<Line>>,
 }
 
 /// How long to wait for each thing.
@@ -74,15 +78,52 @@ struct Patience {
     /// Without a system or any use of the disks.
     idle: Duration,
     total: Duration,
+    /// For its services, once it has started, if there is an agent to ask.
+    services: Duration,
 }
 
-const PATIENCE: Patience = Patience { settle: Duration::from_secs(20), idle: Duration::from_secs(120), total: Duration::from_secs(900) };
+const PATIENCE: Patience = Patience { settle: Duration::from_secs(20), idle: Duration::from_secs(120), total: Duration::from_secs(900), services: Duration::from_secs(180) };
+
+const STARTED: &str = "An operating system took control and went on using its disks without restarting";
+
+/// The agent of the machine being tested.
+#[derive(Default)]
+struct Witness {
+    /// It had one when the backup was made.
+    expected: bool,
+    line: Connection,
+    #[cfg(test)]
+    fake: Option<Line>,
+}
+
+impl Witness {
+    /// What to say about the services, or nothing if it is worth waiting. `last`: there will not
+    /// be another chance.
+    async fn ask(&mut self, q: &mut Helper, last: bool) -> anyhow::Result<Option<&'static str>> {
+        let at = agent::line(&q.exec("query-chardev", None).await?, q.dir());
+        #[cfg(test)]
+        let at = self.fake.clone().unwrap_or(at);
+        let services = match at {
+            Line::Open(ep) => agent::services(&mut self.line, &ep).await.ok(),
+            _ if !self.expected => return Ok(Some("Whether its services work is not known")),
+            _ => None,
+        };
+        Ok(match services {
+            Some(Services::Up) => Some("Its guest agent answers and says that all its services are up"),
+            Some(Services::Degraded) => Some("Its guest agent answers and says that it finished starting, but some services failed; without a network that may be normal"),
+            Some(Services::Unknown) => Some("Its guest agent answers, so part of its services are up"),
+            Some(Services::Starting) if last => Some("Its guest agent answers, but its services had not finished starting"),
+            None if last => Some("Its guest agent did not answer, so whether its services work is not known"),
+            Some(Services::Starting) | None => None,
+        })
+    }
+}
 
 impl Trials {
     pub(super) fn load(data: &Path) -> Self {
         let dir = data.join("trials");
         let results = std::fs::read(dir.join("results.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { dir, results: Mutex::new(results), running: Default::default(), turn: Default::default() }
+        Self { dir, results: Mutex::new(results), running: Default::default(), turn: Default::default(), #[cfg(test)] fake: Default::default() }
     }
 
     fn save(&self, r: &Results) -> anyhow::Result<()> {
@@ -141,13 +182,14 @@ async fn disk_use(q: &mut Helper) -> anyhow::Result<Use> {
 }
 
 /// Watches the machine until it is clear whether a system starts.
-async fn watch(q: &mut Helper, busy: &Busy, wait: Patience) -> anyhow::Result<(Outcome, String)> {
+async fn watch(q: &mut Helper, busy: &Busy, wait: Patience, witness: &mut Witness) -> anyhow::Result<(Outcome, String)> {
     let failed = |m: &str| Ok((Outcome::Failed, m.to_string()));
     let unfinished = |m: &str| Ok((Outcome::Unfinished, m.to_string()));
     let start = Instant::now();
     let (mut last, mut moved, mut restarts) = (Use::default(), Instant::now(), 0);
     // When the system took control, and what the firmware and its boot loader had done until then.
     let mut system: Option<(Instant, Use)> = None;
+    let mut settled: Option<Instant> = None;
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         anyhow::ensure!(!busy.cancelled(), "Cancelled");
@@ -167,7 +209,7 @@ async fn watch(q: &mut Helper, busy: &Busy, wait: Patience) -> anyhow::Result<(O
                     return failed("It restarted or switched itself off again and again");
                 }
                 q.exec("system_reset", None).await?;
-                (system, moved) = (None, Instant::now());
+                (system, settled, moved) = (None, None, Instant::now());
                 continue;
             }
             // Reset, which QEMU does on its own time, and ready to go on.
@@ -194,9 +236,11 @@ async fn watch(q: &mut Helper, busy: &Busy, wait: Patience) -> anyhow::Result<(O
             Some((since, before)) => {
                 let working = used.read - before.read >= READ_MORE || used.writes - before.writes >= WRITE_MORE;
                 if working && since.elapsed() >= wait.settle {
-                    return Ok((Outcome::Started, "An operating system took control and went on using its disks without restarting. Whether its services work is not known".into()));
-                }
-                if over {
+                    let last = settled.get_or_insert_with(Instant::now).elapsed() >= wait.services || start.elapsed() >= wait.total;
+                    if let Some(services) = witness.ask(q, last).await? {
+                        return Ok((Outcome::Started, format!("{STARTED}. {services}")));
+                    }
+                } else if over {
                     return failed("An operating system began to start, but it hardly used its disks: it may have stopped at an error or be waiting for something");
                 }
             }
@@ -376,7 +420,12 @@ impl Manager {
             a
         };
         let mut q = self.launch_helper(&dir.0, args).await?;
-        let seen = watch(&mut q, &busy, wait).await;
+        let mut witness = Witness { expected: b.meta.config[AT_REST] == true, ..Default::default() };
+        #[cfg(test)]
+        {
+            witness.fake = self.trials.fake.lock().unwrap().clone();
+        }
+        let seen = watch(&mut q, &busy, wait, &mut witness).await;
         let file = dir.0.join("screen.png");
         let shot = q.exec("screendump", Some(json!({ "filename": file.to_string_lossy(), "format": "png" }))).await;
         let picture = shot.ok().and_then(|_| std::fs::read(&file).ok());
@@ -422,6 +471,7 @@ impl Manager {
 mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
+    use crate::agent::fake::{Agent, Mood};
 
     // The smallest thing that looks like an operating system from outside: with its interrupt
     // table in high memory, it goes on reading the disk. The BIOS reads for it, so it leaves
@@ -513,7 +563,7 @@ mod tests {
         lab.newest().await["id"].as_str().unwrap().into()
     }
 
-    const SHORT: Patience = Patience { settle: Duration::from_secs(3), idle: Duration::from_secs(8), total: Duration::from_secs(90) };
+    const SHORT: Patience = Patience { settle: Duration::from_secs(3), idle: Duration::from_secs(8), total: Duration::from_secs(90), services: Duration::from_secs(6) };
 
     fn folders(lab: &Lab) -> Vec<String> {
         std::fs::read_dir(lab.1.join("vms")).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect()
@@ -541,7 +591,18 @@ mod tests {
         lab.0.try_with(good.clone(), SHORT).await.unwrap();
         let b = lab.newest().await;
         assert_eq!((&b["trial"]["outcome"], &b["trial"]["vm"]), (&json!("started"), &json!(100)));
+        assert!(b["trial"]["detail"].as_str().unwrap().ends_with("Whether its services work is not known"));
         assert!(lab.0.trial_screen(&good).await.unwrap().starts_with(b"\x89PNG"));
+
+        // What an agent says is only more detail, also when it hangs.
+        for (mood, says) in [(Mood::Good, "some services failed"), (Mood::Garbage, "did not answer"), (Mood::Mute, "did not answer")] {
+            let agent = Agent::new(mood).await;
+            *lab.0.trials.fake.lock().unwrap() = Some(Line::Open(agent.endpoint()));
+            lab.0.try_with(good.clone(), SHORT).await.unwrap();
+            let t = lab.0.trial_state(&good);
+            assert!(t["detail"].as_str().unwrap().contains(says), "{mood:?}: {t}");
+        }
+        *lab.0.trials.fake.lock().unwrap() = None;
 
         // Nothing to start, something that is not a system, and one that restarts for ever.
         let sectors = [(vec![0; 512], "no operating system"), (boot_sector(&[0xfa, 0xf4, 0xeb, 0xfd]), "no operating system"), (boot_sector(&[0xea, 0xf0, 0xff, 0x00, 0xf0]), "restarted")];

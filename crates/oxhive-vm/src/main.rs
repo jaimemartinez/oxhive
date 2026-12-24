@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use oxhive_vm::{api, auth, manager::{Manager, Places}, modules::Modules, networks::Net, qemu::{self, Tools}, tasks::Tasks, tls};
+use oxhive_vm::{api, auth, manager::{Limits, Manager, Places}, modules::Modules, networks::Net, qemu::{self, Tools}, tasks::Tasks, tls};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Oxhive: QEMU virtual machine manager.
 #[derive(Parser)]
@@ -80,6 +81,19 @@ enum Cmd {
         #[arg(long)]
         supervised: bool,
     },
+    /// Shut down every running machine because the node is shutting down, once the server is
+    /// closed. If the node is not shutting down it does nothing
+    LeaveWithNode {
+        /// Seconds for each machine; those that take longer are switched off
+        #[arg(long, env = "OXHIVE_LEAVE_EACH", default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        each: u64,
+        /// Seconds for all of them
+        #[arg(long, env = "OXHIVE_LEAVE_ALL", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=7200))]
+        all: u64,
+        /// Do it even if the node is not shutting down
+        #[arg(long)]
+        now: bool,
+    },
     /// Change the password of a user (read from standard input), with the server stopped
     Passwd {
         #[arg(long, default_value = oxhive_vm::users::FIRST)]
@@ -100,6 +114,60 @@ async fn stdin_closed() {
     let _ = rx.await;
 }
 
+/// Two on the same data would damage it. The PID is for whoever has to close a server that hangs.
+fn lock(data: &Path) -> std::io::Result<std::fs::File> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
+    f.try_lock()?;
+    f.set_len(0)?;
+    write!(f, "{}", std::process::id())?;
+    Ok(f)
+}
+
+/// Waits for the server to close and, if it hangs, ends it: the machines are not its children.
+async fn lock_after_server(data: &Path) -> Result<std::fs::File> {
+    let begun = Instant::now();
+    let mut ended = false;
+    loop {
+        let e = match lock(data) {
+            Ok(f) => return Ok(f),
+            Err(e) => e,
+        };
+        if begun.elapsed() > Duration::from_secs(20) {
+            anyhow::bail!("the server does not let go of {}: {e}", data.display());
+        }
+        if begun.elapsed() > Duration::from_secs(10) && !ended {
+            ended = true;
+            let pid = std::fs::read_to_string(data.join("lock")).ok().and_then(|t| t.trim().parse().ok()).map(sysinfo::Pid::from_u32);
+            let mut sys = sysinfo::System::new();
+            if let Some(pid) = pid {
+                sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+                if let Some(p) = sys.process(pid).filter(|p| p.name().to_string_lossy().starts_with("oxhive-vm")) {
+                    println!("The server does not close; ending it");
+                    p.kill();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Whether systemd is stopping the whole node. If it cannot be known, it is taken for granted:
+/// shutting a machine down cleanly is better than having it killed.
+async fn node_is_leaving() -> bool {
+    let ask = tokio::process::Command::new("systemctl").arg("is-system-running").stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+    match tokio::time::timeout(Duration::from_secs(10), ask).await {
+        Ok(Ok(out)) => match String::from_utf8_lossy(&out.stdout).trim() {
+            "stopping" | "unknown" | "offline" | "" => true,
+            other => {
+                println!("The node is not shutting down ({other}): the machines keep running.");
+                false
+            }
+        },
+        _ => true,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -116,10 +184,21 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
+        Cmd::LeaveWithNode { each, all, now } => {
+            if !now && !node_is_leaving().await {
+                return Ok(());
+            }
+            let _lock = lock_after_server(&data).await?;
+            // It creates nothing, so it needs neither QEMU nor the drive of the backups.
+            let tools = Tools { system: PathBuf::new(), img: PathBuf::new(), uefi: None, secure: None, swtpm: None };
+            let manager = Manager::new(data.clone(), data.join("backups"), tools, vec![])?;
+            let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
+            manager.leave_with_node(&tasks, Limits { each: Duration::from_secs(each), all: Duration::from_secs(all) }).await;
+            println!("Done.");
+        }
         Cmd::Passwd { user, drop_second_factor } => {
             // A running server would overwrite the change.
-            let lock = std::fs::File::create(data.join("lock"))?;
-            lock.try_lock().context("stop Oxhive first: it is using this data folder")?;
+            let _lock = lock(&data).context("stop Oxhive first: it is using this data folder")?;
             eprintln!("New password (it will be visible as you type):");
             let mut p = String::new();
             std::io::stdin().read_line(&mut p)?;
@@ -130,8 +209,7 @@ async fn main() -> Result<()> {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
-            let lock = std::fs::File::create(data.join("lock"))?;
-            lock.try_lock().context("another Oxhive is already using this data folder")?;
+            let lock = lock(&data).context("another Oxhive is already using this data folder")?;
 
             let tools = Tools::find(qemu_dir.as_deref())?;
             let (auth, generated) = auth::Auth::load(&data)?;
@@ -149,6 +227,7 @@ async fn main() -> Result<()> {
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
             let monitor = tokio::spawn(manager.clone().monitor());
             tokio::spawn(manager.clone().watch_ports());
+            tokio::spawn(manager.clone().follow_guests());
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             let watch = tokio::spawn(manager.clone().watch_storage());
             tokio::spawn(manager.clone().keep_copies(tasks.clone()));

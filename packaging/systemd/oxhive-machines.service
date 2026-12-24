@@ -1,0 +1,52 @@
+# Shuts the machines down when the node does. While the node runs, this unit is only marked as
+# active: all it does is on its way out. Stopping, restarting or upgrading oxhive.service does not
+# reach it, and stopping it by hand does nothing, because the program checks that systemd is
+# stopping the whole node.
+[Unit]
+Description=Clean shutdown of the Oxhive machines with the node
+Documentation=file:///usr/share/doc/oxhive/README.md
+# systemd stops units in the opposite order. First oxhive.service, which lets go of the machines;
+# then this one, with the network, the disks and D-Bus still there for the guests.
+Before=oxhive.service
+After=network.target network-online.target remote-fs.target dbus.service oxhive-net.service
+RequiresMountsFor=/var/lib/oxhive
+# Going to rescue mode does not switch anything off.
+IgnoreOnIsolate=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStop=/usr/lib/oxhive/oxhive-vm --data /var/lib/oxhive leave-with-node
+# Seconds for each machine and for all of them. Those that take longer are switched off. If you
+# change the second one, leave TimeoutStopSec a minute above it.
+Environment=OXHIVE_LEAVE_EACH=90 OXHIVE_LEAVE_ALL=300
+TimeoutStopSec=360
+
+# The same user as the machines, which is all it needs to reach their sockets.
+User=oxhive
+Group=oxhive
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/oxhive
+ProtectHome=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
