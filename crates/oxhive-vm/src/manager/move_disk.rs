@@ -1,0 +1,815 @@
+//! Moves the disk of a machine to another location, running or stopped.
+//!
+//! What decides which of the two files is the disk is always the configuration of the machine,
+//! which changes in a single step and only once both are equal. The other one is deleted later,
+//! and until then it is on the list of leftovers, so a crash at any point leaves one valid disk.
+//!
+//! In a running machine QEMU makes both equal and waits, holding the writes of the guest, until
+//! the configuration is saved. `moving.json` lets a new server finish what one that died began.
+
+use super::backup::{Busy, Job, Occupied};
+use super::storage::{aside, capital};
+use super::template::RESERVE;
+use super::*;
+use crate::model::Place;
+use anyhow::ensure;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::atomic::Ordering;
+
+/// Longest a drive may take to answer before the move is given up.
+const STALL: Duration = Duration::from_secs(120);
+const PIECE: usize = 64 << 10;
+/// Written out every so often, or at the end the drive would have to take it all at once.
+const FLUSH_EVERY: u64 = 256 << 20;
+const GIVEN_UP: &str = "Move cancelled";
+
+/// A move in a running machine that is not settled yet.
+#[derive(Serialize, Deserialize)]
+struct Moving {
+    disk: usize,
+    from: Option<Place>,
+    to: Option<Place>,
+    /// Names of both files inside QEMU.
+    old_node: String,
+    new_node: String,
+}
+
+impl Moving {
+    fn job(&self) -> String {
+        format!("move{}", self.disk)
+    }
+}
+
+/// Copies a file exactly, whatever is in it, and reads the copy back. Empty pieces are left as holes.
+fn copy_file(from: &Path, to: &Path, busy: &Busy) -> anyhow::Result<()> {
+    let mut a = File::open(from)?;
+    let mut b = File::options().read(true).write(true).create_new(true).open(to)?;
+    let len = a.metadata()?.len();
+    busy.total.store(len * 2, Ordering::Relaxed);
+    b.set_len(len)?;
+    let (mut buf, mut other) = (vec![0; 16 * PIECE], vec![0; 16 * PIECE]);
+    let mut pending = 0;
+    let step = |done: u64| {
+        busy.done.store(done, Ordering::Relaxed);
+        ensure!(!busy.cancelled(), GIVEN_UP);
+        Ok(())
+    };
+    let mut at = 0;
+    while at < len {
+        let n = buf.len().min((len - at) as usize);
+        a.read_exact(&mut buf[..n])?;
+        for (i, piece) in buf[..n].chunks(PIECE).enumerate() {
+            if piece.iter().any(|x| *x != 0) {
+                b.seek(SeekFrom::Start(at + (i * PIECE) as u64))?;
+                b.write_all(piece)?;
+                pending += piece.len() as u64;
+            }
+        }
+        at += n as u64;
+        if pending >= FLUSH_EVERY {
+            b.sync_data()?;
+            pending = 0;
+        }
+        step(at)?;
+    }
+    b.sync_all()?;
+    storage::sync_folder(to)?;
+    // So that it is read from the drive, and not from what is still in memory.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::fs::fadvise(&b, 0, None, rustix::fs::Advice::DontNeed);
+    a.rewind()?;
+    b.rewind()?;
+    let mut at = 0;
+    while at < len {
+        let n = buf.len().min((len - at) as usize);
+        a.read_exact(&mut buf[..n])?;
+        b.read_exact(&mut other[..n])?;
+        ensure!(buf[..n] == other[..n], "the copy is not equal to the original: the new drive does not keep what is written to it");
+        at += n as u64;
+        step(len + at)?;
+    }
+    ensure!(a.metadata()?.len() == len, "the original changed during the copy: something else is using it");
+    Ok(())
+}
+
+impl Manager {
+    fn journal(&self, id: u32) -> PathBuf {
+        self.vm_dir(id).join("moving.json")
+    }
+
+    pub(super) fn has_disk_move(&self, id: u32) -> bool {
+        self.journal(id).exists()
+    }
+
+    /// Whether the file is one of the two of a move that is not settled.
+    pub(super) fn in_disk_move(&self, id: u32, spot: &storage::Spot) -> bool {
+        let Ok(text) = std::fs::read(self.journal(id)) else { return self.has_disk_move(id) };
+        let Ok(m) = serde_json::from_slice::<Moving>(&text) else { return true };
+        [&m.from, &m.to].into_iter().any(|p| Self::spot(id, m.disk, p) == *spot)
+    }
+
+    pub fn cancel_disk_move(&self, id: u32) -> Result<()> {
+        match &*self.entry(id)?.busy.lock().unwrap() {
+            Some(b) if b.job == Job::Move => b.cancel(),
+            _ => return Err(Error::conflict("No disk of this machine is being moved")),
+        }
+        Ok(())
+    }
+
+    /// `location` is none for the data folder.
+    pub async fn move_disk(self: &Arc<Self>, id: u32, index: usize, location: Option<String>) -> Result<()> {
+        // One full copy at a time, so as not to saturate the disks of the node.
+        let _turn = self.copy_turn.lock().await;
+        let e = self.entry(id)?;
+        let op = e.op.lock().await;
+        e.require_idle()?;
+        self.entry(id)?;
+        self.require_unlinked(id)?;
+        self.release(&e).await?;
+        let vm = e.vm();
+        let source = self.disk_file(&vm, index)?;
+        if vm.disks[index].place.as_ref().map(|p| &p.location) == location.as_ref() {
+            return Err(Error::bad("The disk is already there"));
+        }
+        self.drive(index, source.clone()).await?;
+        let base = match &vm.disks[index].place {
+            Some(p) => p.base,
+            None => match storage::made_from(&source).await? {
+                Some(b) => Some(self.owner_of(&b).ok_or_else(|| Error::conflict("This disk depends on another that belongs to no machine"))?),
+                None => None,
+            },
+        };
+        let (_occupied, busy) = Occupied::new(&e, Job::Move);
+        let mut new = self.allot(&self.vm_dir(id), index, &vm.settings.name, location.as_deref()).await?;
+        if let Some(p) = &mut new.place {
+            p.base = base;
+        }
+        // Whichever of the two is not the disk at the end is deleted.
+        let _old = self.hold(vec![Self::spot(id, index, &vm.disks[index].place)])?;
+        let file = source.clone();
+        let size = aside(Duration::from_secs(10), move || storage::allocated(&file)).await.context("the storage location does not answer")??;
+        if self.free_beside(&new.path).await? < size.saturating_add(RESERVE) {
+            return Err(Error::conflict(format!("Not enough free space there: {} MiB are needed", (size + RESERVE) >> 20)));
+        }
+        if e.runtime().is_some() {
+            return self.move_running(&e, op, index, &source, &new, &busy).await;
+        }
+        drop(op);
+        self.copy_stopped(&source, &new.path, &busy).await?;
+        let _op = e.op.lock().await;
+        let mut vm = e.vm();
+        vm.disks[index].place = new.place.clone();
+        self.save(&e, vm)
+    }
+
+    async fn copy_stopped(&self, source: &Path, target: &Path, busy: &Arc<Busy>) -> Result<()> {
+        // It refuses if another QEMU, maybe in another computer, is writing to it.
+        qemu::img(&self.tools, ["info".as_ref(), source.as_os_str()]).await?;
+        let (from, to, b) = (source.to_path_buf(), target.to_path_buf(), busy.clone());
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || drop(tx.send(copy_file(&from, &to, &b))));
+        let (mut seen, mut since) = (0, Instant::now());
+        loop {
+            tokio::select! {
+                done = &mut rx => match done.context("internal failure")? {
+                    Err(e) if busy.cancelled() => return Err(Error::conflict(format!("{e:#}"))),
+                    done => break done?,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            let done = busy.done.load(Ordering::Relaxed);
+            if done != seen {
+                (seen, since) = (done, Instant::now());
+            }
+            if since.elapsed() > if busy.cancelled() { Duration::from_secs(10) } else { STALL } {
+                // The thread stops by itself if the drive ever answers.
+                busy.cancel();
+                return Err(Error::conflict("A drive stopped answering, so the disk was not moved. It stays where it was"));
+            }
+        }
+        // The path to the disk it is made from may be another one from here.
+        let Some(base) = storage::made_from(source).await? else { return Ok(()) };
+        let name = self.base_name(&base, target);
+        let args = ["rebase", "-u", "-f", "qcow2", "-F", "qcow2", "-b", &name].map(AsRef::<std::ffi::OsStr>::as_ref);
+        qemu::img(&self.tools, args.into_iter().chain([target.as_os_str()])).await?;
+        if storage::made_from(target).await? != Some(base) {
+            return Err(anyhow::anyhow!("the copy does not find the disk of its template").into());
+        }
+        let file = target.to_path_buf();
+        aside(Duration::from_secs(30), move || storage::sync_folder(&file)).await.context("the storage location does not answer")??;
+        Ok(())
+    }
+
+    // ---- Running machines ----
+
+    async fn move_running(&self, e: &Arc<Entry>, op: tokio::sync::MutexGuard<'_, ()>, index: usize, source: &Path, new: &storage::NewFile, busy: &Arc<Busy>) -> Result<()> {
+        let pid = e.runtime().map_or(0, |r| r.pid);
+        let begun = self.begin_mirror(e, index, source, new).await;
+        // From here on the machine can be shut down or stopped as usual.
+        drop(op);
+        let mirrored = match begun {
+            Ok(m) => self.follow_mirror(e, &m, &new.path, busy).await.map(|_| m),
+            Err(err) => Err(err),
+        };
+        let _op = e.op.lock().await;
+        let finished = match mirrored {
+            Ok(m) => self.finish_mirror(e, m).await,
+            Err(err) => Err(err),
+        };
+        let gone = self.probe(pid).is_none();
+        let settled = self.settle_disk_move(e).await;
+        let moved = e.vm().disks[index].place == new.place;
+        match (finished, settled) {
+            (Err(_), Ok(())) if moved => Ok(()),
+            (Err(_), _) if busy.cancelled() => Err(Error::conflict(GIVEN_UP)),
+            (Err(_), _) if gone => Err(Error::conflict("The machine was switched off during the move. The disk stays where it was")),
+            (Err(err), _) => Err(Error { message: format!("The disk was not moved, and the machine was not affected. {}", err.message), ..err }),
+            (Ok(()), Err(err)) => Err(err),
+            (Ok(()), Ok(())) if moved => Ok(()),
+            (Ok(()), Ok(())) => Err(anyhow::anyhow!("QEMU did not switch to the new disk, so it stays where it was").into()),
+        }
+    }
+
+    async fn begin_mirror(&self, e: &Entry, index: usize, source: &Path, new: &storage::NewFile) -> Result<Moving> {
+        let id = e.vm().id;
+        let disk = e.block_devices(e.vm().disks.len()).await?.remove(index);
+        if !disk.snapshots.is_empty() {
+            return Err(Error::conflict("This disk has snapshots, which can only be moved with the machine stopped: shut it down or delete them"));
+        }
+        let base = storage::made_from(source).await?.map(|b| self.base_name(&b, &new.path));
+        self.create_image(&new.path, Some(disk.size), base.as_deref()).await?;
+        let direct = self.drive(index, new.path.clone()).await?.direct;
+        let m = Moving {
+            disk: index,
+            from: e.vm().disks[index].place.clone(),
+            to: new.place.clone(),
+            old_node: disk.node,
+            new_node: format!("disk{index}-{}", crate::auth::random_hex(4)?),
+        };
+        write_atomic(&self.journal(id), &serde_json::to_vec(&m)?)?;
+        e.qmp("blockdev-add", Some(json!({
+            "driver": "qcow2", "node-name": m.new_node, "discard": "unmap", "cache": { "direct": direct, "no-flush": false },
+            "file": { "driver": "file", "filename": new.path.to_string_lossy() },
+        }))).await?;
+        e.qmp("blockdev-mirror", Some(json!({
+            "job-id": m.job(), "device": format!("disk{index}"), "target": m.new_node, "sync": if base.is_some() { "top" } else { "full" },
+            // If the new drive fails, what ends is the move.
+            "on-source-error": "report", "on-target-error": "report", "auto-finalize": false, "auto-dismiss": false,
+        }))).await?;
+        Ok(m)
+    }
+
+    async fn job(&self, e: &Entry, job: &str) -> Result<Option<Value>> {
+        let all = e.qmp("query-jobs", None).await?;
+        Ok(all.as_array().and_then(|l| l.iter().find(|j| j["id"] == job)).cloned())
+    }
+
+    /// Waits until both files are equal and QEMU holds the writes of the guest.
+    async fn follow_mirror(&self, e: &Entry, m: &Moving, target: &Path, busy: &Busy) -> Result<()> {
+        let mut looked = Instant::now();
+        let mut wait = Duration::from_millis(200);
+        loop {
+            let j = self.job(e, &m.job()).await?.ok_or_else(|| Error::conflict("QEMU gave up the copy"))?;
+            let number = |k: &str| j[k].as_u64().unwrap_or(0);
+            busy.done.store(number("current-progress"), Ordering::Relaxed);
+            busy.total.store(number("total-progress"), Ordering::Relaxed);
+            if busy.cancelled() {
+                return Err(Error::conflict(GIVEN_UP));
+            }
+            match j["status"].as_str().unwrap_or_default() {
+                "pending" => return Ok(()),
+                "concluded" | "aborting" => return Err(Error::conflict(capital(j["error"].as_str().unwrap_or("QEMU gave up the copy")))),
+                "ready" if wait.as_millis() > 20 => {
+                    // Until now the new drive could lag behind without holding the guest back. From
+                    // here each write waits for both, or a busy guest would never let it end.
+                    let both = json!({ "id": m.job(), "type": "mirror", "copy-mode": "write-blocking" });
+                    let _ = e.qmp("block-job-change", Some(both)).await;
+                    e.qmp("job-complete", Some(json!({ "id": m.job() }))).await?;
+                    // The guest will be waiting for us.
+                    wait = Duration::from_millis(20);
+                }
+                _ => {}
+            }
+            if looked.elapsed() > Duration::from_secs(2) {
+                looked = Instant::now();
+                if self.free_beside(target).await? < RESERVE / 4 {
+                    return Err(Error::conflict("Not enough free space there"));
+                }
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// With both files equal and nobody writing: this is where the disk becomes the new one.
+    async fn finish_mirror(&self, e: &Entry, m: Moving) -> Result<()> {
+        // It may have been switched off while we waited for our turn.
+        if self.job(e, &m.job()).await?.is_none_or(|j| j["status"] != "pending") {
+            return Err(Error::conflict("QEMU gave up the copy"));
+        }
+        let mut vm = e.vm();
+        vm.disks[m.disk].place = m.to;
+        self.save(e, vm)
+    }
+
+    /// Leaves a move finished or undone, according to the configuration, with one file in use and
+    /// nothing else open. It can be repeated and called at any point, with `op` locked.
+    pub(super) async fn settle_disk_move(&self, e: &Entry) -> Result<()> {
+        let id = e.vm().id;
+        let file = self.journal(id);
+        let text = match std::fs::read(&file) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            text => text?,
+        };
+        let m: Moving = serde_json::from_slice(&text).with_context(|| format!("damaged file: {}", file.display()))?;
+        let runs = || e.runtime().is_some_and(|r| self.probe(r.pid).is_some());
+        // Switched off, its configuration is right: when it changed, both files were equal.
+        if runs()
+            && let Err(err) = self.settle_in_qemu(e, &m).await
+            && runs()
+        {
+            return Err(err);
+        }
+        Ok(std::fs::remove_file(file)?)
+    }
+
+    async fn settle_in_qemu(&self, e: &Entry, m: &Moving) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let id = json!({ "id": m.job() });
+        while let Some(j) = self.job(e, &m.job()).await? {
+            let order = match j["status"].as_str().unwrap_or_default() {
+                "concluded" => "job-dismiss",
+                "pending" if e.vm().disks[m.disk].place == m.to => "job-finalize",
+                "aborting" | "waiting" | "null" => "",
+                _ => "job-cancel",
+            };
+            if !order.is_empty() {
+                // It may have moved on by itself: the next look decides.
+                let _ = e.qmp(order, Some(id.clone())).await;
+            }
+            if Instant::now() > deadline {
+                return Err(Error::conflict("QEMU does not finish the move of a disk: one of the drives does not answer. It will be tried again"));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // What QEMU has open is what counts, whatever we meant to do.
+        let mut vm = e.vm();
+        let moved = e.block_devices(vm.disks.len()).await?.get(m.disk).is_some_and(|d| d.node == m.new_node);
+        let (place, unused) = if moved { (&m.to, &m.old_node) } else { (&m.from, &m.new_node) };
+        if vm.disks[m.disk].place != *place {
+            vm.disks[m.disk].place = place.clone();
+            self.save(e, vm)?;
+        }
+        // The one the machine started with goes away by itself, and then this fails.
+        let _ = e.qmp("blockdev-del", Some(json!({ "node-name": unused }))).await;
+        let open = e.qmp("query-named-block-nodes", Some(json!({ "flat": true }))).await?;
+        if open.as_array().is_some_and(|l| l.iter().any(|n| n["node-name"] == *unused)) {
+            return Err(anyhow::anyhow!("QEMU still has open the disk it no longer uses").into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::backup::tests::Lab;
+    use super::super::storage::tests::{Drives, message};
+    use super::*;
+
+    const A: Option<&str> = Some("a");
+
+    impl Drives {
+        fn file(&self, m: &Manager, disk: usize) -> PathBuf {
+            m.disk_file(&m.entry(100).unwrap().vm(), disk).unwrap()
+        }
+
+        /// Fails unless the disk of the machine, stopped, holds each value in the MiB that it says.
+        async fn holds(&self, disk: usize, wanted: &[(usize, u8)]) {
+            let raw = self.root.0.join("contents.raw");
+            let file = self.file(&self.lab.0, disk);
+            qemu::img(&self.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
+            let mut f = File::open(&raw).unwrap();
+            let mut buf = vec![0; 1 << 20];
+            for (at, value) in wanted {
+                f.seek(SeekFrom::Start((*at as u64) << 20)).unwrap();
+                f.read_exact(&mut buf).unwrap();
+                assert!(buf.iter().all(|b| b == value), "MiB {at} should hold {value} and holds {}", buf[0]);
+            }
+            drop(f);
+            std::fs::remove_file(raw).unwrap();
+        }
+
+        /// The disk is in a single file, which is the one the configuration says.
+        async fn one_file(&self, disk: usize, elsewhere: bool) {
+            assert_eq!(self.count("a").await, usize::from(elsewhere));
+            assert_eq!(disk_path(&self.lab.0.vm_dir(100), disk).exists(), !elsewhere);
+            assert_eq!(self.places(100)[disk].is_some(), elsewhere);
+            assert!(self.file(&self.lab.0, disk).exists() && !self.lab.0.has_disk_move(100));
+        }
+    }
+
+    fn to(place: Option<&str>) -> Option<String> {
+        place.map(Into::into)
+    }
+
+    async fn until_busy(m: &Manager, id: u32, task: &tokio::task::JoinHandle<Result<()>>) {
+        while m.entry(id).unwrap().busy.lock().unwrap().as_ref().is_none_or(|b| b.done.load(Ordering::Relaxed) == 0) {
+            assert!(!task.is_finished(), "it ended too soon");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moves_the_disk_of_a_stopped_machine() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        m.start(100).await.unwrap();
+        d.lab.guest(0, "write -P 1 0 2M").await;
+        m.snapshot_create(100, "old").await.unwrap();
+        d.lab.guest(0, "write -P 2 1M 2M").await;
+        m.stop(100).await.unwrap();
+        assert!(message(m.move_disk(100, 0, None)).await.contains("already there"));
+        assert!(message(m.move_disk(100, 7, to(A))).await.contains("does not exist"));
+        m.move_disk(100, 0, to(A)).await.unwrap();
+        d.one_file(0, true).await;
+        d.holds(0, &[(0, 1), (1, 2), (2, 2), (3, 0)]).await;
+        m.move_disk(100, 0, to(Some("b"))).await.unwrap();
+        m.move_disk(100, 0, to(A)).await.unwrap();
+        assert_eq!(d.count("b").await, 0);
+        // With its snapshots.
+        m.snapshot_rollback(100, "old").await.unwrap();
+        d.holds(0, &[(0, 1), (1, 1), (2, 0)]).await;
+        m.move_disk(100, 0, None).await.unwrap();
+        d.one_file(0, false).await;
+        d.holds(0, &[(0, 1), (1, 1), (2, 0)]).await;
+
+        // A linked one goes on finding its template, from anywhere.
+        m.set_template(100, true).await.unwrap();
+        let linked = m.clone_vm(100, serde_json::from_value(json!({ "name": "linked", "linked": true })).unwrap()).await.unwrap();
+        assert!(message(m.move_disk(100, 0, to(A))).await.contains("linked"));
+        for place in [A, Some("b"), None] {
+            m.move_disk(linked, 0, to(place)).await.unwrap();
+            assert_eq!(m.links(linked).await.unwrap()["template"], 100);
+            assert_eq!(m.links(100).await.unwrap()["machines"], json!([linked]));
+            let file = m.disk_file(&m.entry(linked).unwrap().vm(), 0).unwrap();
+            assert!(std::fs::metadata(&file).unwrap().len() < 1 << 20, "it only stores differences");
+            qemu::img(&m.tools, ["compare".as_ref(), d.file(&m, 0).as_os_str(), file.as_os_str()]).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_or_interrupted_copy_changes_nothing() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        m.start(100).await.unwrap();
+        d.lab.fill(0, 3, 512).await;
+        m.stop(100).await.unwrap();
+        let moving = { let m = m.clone(); tokio::spawn(async move { m.move_disk(100, 0, to(A)).await }) };
+        until_busy(&m, 100, &moving).await;
+        for text in [message(m.start(100)).await, message(m.delete(100)).await, message(m.backup(100, false)).await, message(m.move_disk_now(100)).await] {
+            assert!(text.contains("being moved"), "{text}");
+        }
+        m.cancel_disk_move(100).unwrap();
+        assert!(moving.await.unwrap().unwrap_err().message.contains("cancelled"));
+        d.one_file(0, false).await;
+
+        // The server dies in the middle, and also right after deciding.
+        let new = m.allot(&m.vm_dir(100), 0, "x", A).await.unwrap();
+        let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
+        std::fs::copy(d.file(&m, 0), &new.path).unwrap();
+        let place = new.place.clone();
+        std::mem::forget((new, old));
+        m.disconnect().await;
+        let second = Lab::open(&d.lab.1);
+        second.clean_leftovers().await;
+        assert_eq!((d.files("a").len(), disk_path(&m.vm_dir(100), 0).exists()), (0, true), "before the change, the old one stays");
+        second.disconnect().await;
+
+        let new = m.allot(&m.vm_dir(100), 0, "x", A).await.unwrap();
+        let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
+        std::fs::copy(d.file(&m, 0), &new.path).unwrap();
+        assert_ne!(place, new.place);
+        let e = m.entry(100).unwrap();
+        let mut vm = e.vm();
+        vm.disks[0].place = new.place.clone();
+        m.save(&e, vm).unwrap();
+        std::mem::forget((new, old));
+        m.disconnect().await;
+        let second = Lab::open(&d.lab.1);
+        second.clean_leftovers().await;
+        second.disconnect().await;
+        d.one_file(0, true).await;
+        d.holds(0, &[(0, 3), (511, 3), (512, 0)]).await;
+    }
+
+    impl Manager {
+        /// Without waiting for the turn of the copies.
+        async fn move_disk_now(&self, id: u32) -> Result<()> {
+            self.entry(id)?.require_idle()
+        }
+    }
+
+    #[test]
+    fn notices_a_copy_that_is_not_equal() {
+        let dir = std::env::temp_dir().join(format!("oxhive-copy-{}", crate::auth::random_hex(6).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut data = vec![0u8; 3 * 16 * PIECE + 77];
+        data[5 * PIECE + 3] = 1;
+        *data.last_mut().unwrap() = 9;
+        std::fs::write(dir.join("a"), &data).unwrap();
+        let busy = Busy::new(Job::Move);
+        copy_file(&dir.join("a"), &dir.join("b"), &busy).unwrap();
+        assert!(std::fs::read(dir.join("b")).unwrap() == data);
+        assert_eq!(busy.done.load(Ordering::Relaxed), 2 * data.len() as u64);
+        assert!(copy_file(&dir.join("a"), &dir.join("b"), &busy).is_err(), "nothing is overwritten");
+        busy.cancel();
+        assert!(copy_file(&dir.join("a"), &dir.join("c"), &busy).unwrap_err().to_string().contains("cancelled"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moves_the_disk_of_a_running_machine() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        m.start(100).await.unwrap();
+        d.lab.fill(0, 1, 256).await;
+        d.lab.guest(1, "write -P 7 0 1M").await;
+        m.move_disk(100, 0, to(A)).await.unwrap();
+        d.one_file(0, true).await;
+        d.lab.guest(0, "write -P 5 300M 1M").await;
+        assert_eq!(serde_json::to_value(m.view(100).unwrap()).unwrap()["status"], "running");
+        // What comes later finds the disk where it is now.
+        m.backup(100, false).await.unwrap();
+        m.snapshot_create(100, "x").await.unwrap();
+        assert!(message(m.move_disk(100, 0, None)).await.contains("snapshots"));
+        m.snapshot_delete(100, "x").await.unwrap();
+        m.move_disk(100, 0, None).await.unwrap();
+        d.one_file(0, false).await;
+        m.move_disk(100, 1, to(A)).await.unwrap();
+        d.lab.guest(0, "write -P 6 301M 1M").await;
+        m.stop(100).await.unwrap();
+        d.holds(0, &[(0, 1), (128, 1), (255, 1), (256, 0), (299, 0), (300, 5), (301, 6), (302, 0)]).await;
+        d.holds(1, &[(0, 7), (1, 0)]).await;
+        assert!(std::fs::metadata(d.file(&m, 0)).unwrap().len() < 400 << 20, "the empty parts take up nothing");
+        m.start(100).await.unwrap();
+        m.stop(100).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_disk_stays_linked_when_moved_while_running() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        m.start(100).await.unwrap();
+        d.lab.guest(0, "write -P 1 0 64M").await;
+        m.stop(100).await.unwrap();
+        m.set_template(100, true).await.unwrap();
+        let id = m.clone_vm(100, serde_json::from_value(json!({ "name": "linked", "linked": true })).unwrap()).await.unwrap();
+        let full = m.clone_vm(id, serde_json::from_value(json!({ "name": "full" })).unwrap()).await.unwrap();
+        m.start(id).await.unwrap();
+        for place in [A, Some("b"), None, A] {
+            m.move_disk(id, 0, to(place)).await.unwrap();
+        }
+        assert!(message(m.delete(100)).await.contains("linked"));
+        m.stop(id).await.unwrap();
+        let file = |id: u32| m.disk_file(&m.entry(id).unwrap().vm(), 0).unwrap();
+        assert!(std::fs::metadata(file(id)).unwrap().len() < 1 << 20, "it only stores differences");
+        qemu::img(&m.tools, ["compare".as_ref(), file(id).as_os_str(), file(full).as_os_str()]).await.unwrap();
+        assert_eq!((d.count("a").await, d.count("b").await), (1, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_or_switching_off_leaves_the_disk_where_it_was() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        m.start(100).await.unwrap();
+        d.lab.fill(0, 4, 512).await;
+        for stop in [false, true] {
+            let moving = { let m = m.clone(); tokio::spawn(async move { m.move_disk(100, 0, to(A)).await }) };
+            until_busy(&m, 100, &moving).await;
+            assert!(message(m.snapshot_create(100, "x")).await.contains("being moved"));
+            let why = if stop {
+                m.stop(100).await.unwrap();
+                "switched off"
+            } else {
+                m.cancel_disk_move(100).unwrap();
+                "cancelled"
+            };
+            let text = moving.await.unwrap().unwrap_err().message;
+            assert!(text.contains(why), "{text}");
+            d.one_file(0, false).await;
+        }
+        d.holds(0, &[(0, 4), (511, 4), (512, 0)]).await;
+    }
+
+    /// The server dies at each step, with the machine going on or falling too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_crash_at_any_step_leaves_one_good_disk() {
+        for machine_dies in [false, true] {
+            for step in 0..5 {
+                let d = Drives::new().await;
+                let m = d.lab.0.clone();
+                m.start(100).await.unwrap();
+                d.lab.fill(0, 1, 32).await;
+                // What a guest does not flush may be lost if QEMU dies, with a move or without it.
+                d.lab.guest(0, "flush").await;
+                let e = m.entry(100).unwrap();
+                let new = m.allot(&m.vm_dir(100), 0, "x", A).await.unwrap();
+                let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
+                let journal = m.begin_mirror(&e, 0, &d.file(&m, 0), &new).await.unwrap();
+                let id = json!({ "id": journal.job() });
+                if step >= 1 {
+                    m.follow_mirror(&e, &journal, &new.path, &Busy::new(Job::Move)).await.unwrap();
+                    // The user may pause it at the worst moment.
+                    e.qmp("stop", None).await.unwrap();
+                    e.qmp("cont", None).await.unwrap();
+                }
+                if step >= 2 {
+                    m.finish_mirror(&e, journal).await.unwrap();
+                }
+                if step >= 3 {
+                    e.qmp("job-finalize", Some(id)).await.unwrap();
+                }
+                if step >= 4 {
+                    // Only the new one has this.
+                    while m.job(&e, "move0").await.unwrap().unwrap()["status"] != "concluded" {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    d.lab.guest(0, "write -P 9 40M 1M").await;
+                    d.lab.guest(0, "flush").await;
+                }
+                std::mem::forget((new, old));
+                m.clean_leftovers().await;
+                assert!(d.files("a").len() == 1 && disk_path(&m.vm_dir(100), 0).exists(), "nothing is deleted before it is settled");
+                if machine_dies {
+                    let pid = Pid::from_u32(e.runtime().unwrap().pid);
+                    m.probe(pid.as_u32()).unwrap();
+                    m.sys.lock().unwrap().process(pid).unwrap().kill();
+                    while m.probe(pid.as_u32()).is_some() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                m.disconnect().await;
+
+                let second = Lab::open(&d.lab.1);
+                second.adopt().await;
+                second.clean_leftovers().await;
+                let moved = step >= 2;
+                assert!(!second.has_disk_move(100), "step {step}");
+                assert_eq!((d.files("a").len() == 1, disk_path(&m.vm_dir(100), 0).exists()), (moved, !moved), "step {step}, {machine_dies}");
+                // It goes on writing, to the one that is left.
+                if machine_dies {
+                    second.start(100).await.unwrap();
+                }
+                second.disconnect().await;
+                let mut vm = e.vm();
+                vm.disks = second.entry(100).unwrap().vm().disks;
+                *e.vm.write().unwrap() = vm;
+                *e.runtime.write().unwrap() = second.entry(100).unwrap().runtime();
+                d.lab.guest(0, "write -P 8 50M 1M").await;
+                m.stop(100).await.unwrap();
+                let late = if step == 4 { 9 } else { 0 };
+                // Shown only if it fails.
+                println!("step {step}, the machine dies: {machine_dies}");
+                d.holds(0, &[(0, 1), (31, 1), (40, late), (50, 8)]).await;
+            }
+        }
+    }
+
+    const SECTORS: u32 = 6000;
+
+    /// A real guest, in the boot sector of the first disk: it fills each one of the next
+    /// `SECTORS` with its own number.
+    async fn install_guest(d: &Drives) {
+        #[rustfmt::skip]
+        let mut boot = vec![
+            0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c, // segments and stack to zero
+            0x66, 0xbb, 0x01, 0x00, 0x00, 0x00,                   // mov ebx, 1
+            // next:
+            0x66, 0x89, 0xd8,                                     // mov eax, ebx
+            0xbf, 0x00, 0x80, 0xb9, 0x80, 0x00,                   // mov di, 0x8000; mov cx, 128
+            0xf3, 0x66, 0xab,                                     // rep stosd
+            0x66, 0x89, 0x1e, 0x08, 0x06,                         // mov [0x608], ebx
+            0xbe, 0x00, 0x06, 0xb8, 0x00, 0x43, 0xb2, 0x80,       // mov si, 0x600; mov ax, 0x4300; mov dl, 0x80
+            0xcd, 0x13,                                           // int 0x13
+            0x72, 0x0b,                                           // jc end
+            0x66, 0x43,                                           // inc ebx
+            0x66, 0x81, 0xfb, 0x00, 0x00, 0x00, 0x00,             // cmp ebx, SECTORS
+            0x76, 0xd4,                                           // jbe next
+            // end:
+            0xf4, 0xeb, 0xfd,                                     // hlt; jmp end
+        ];
+        let limit = boot.windows(3).position(|w| w == [0x66, 0x81, 0xfb]).unwrap() + 3;
+        boot[limit..limit + 4].copy_from_slice(&SECTORS.to_le_bytes());
+        let next = 17i32;
+        let jump = boot.iter().position(|b| *b == 0x76).unwrap();
+        boot[jump + 1] = (next - (jump as i32 + 2)) as i8 as u8;
+        let carry = boot.iter().position(|b| *b == 0x72).unwrap();
+        boot[carry + 1] = (jump - carry) as u8;
+        // The request for the BIOS, at 0x600.
+        let mut setup = vec![
+            0xc7, 0x06, 0x00, 0x06, 0x10, 0x00, 0xc7, 0x06, 0x02, 0x06, 0x01, 0x00, // 16 bytes, 1 sector
+            0xc7, 0x06, 0x04, 0x06, 0x00, 0x80, 0xc7, 0x06, 0x06, 0x06, 0x00, 0x00, // from 0:0x8000
+            0x66, 0xc7, 0x06, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00,                   // high half of the address
+        ];
+        let rest = boot.split_off(11);
+        boot.append(&mut setup);
+        boot.extend(rest);
+        boot.resize(510, 0);
+        boot.extend([0x55, 0xaa]);
+        let raw = d.root.0.join("boot.raw");
+        std::fs::write(&raw, &boot).unwrap();
+        let mut f = File::options().write(true).open(&raw).unwrap();
+        // Something else to copy, so that a move takes a while.
+        f.seek(SeekFrom::Start(64 << 20)).unwrap();
+        for _ in 0..192 {
+            f.write_all(&[7; 1 << 20]).unwrap();
+        }
+        f.set_len(1 << 30).unwrap();
+        drop(f);
+        let disk = d.file(&d.lab.0, 0);
+        qemu::img(&d.lab.0.tools, ["convert".as_ref(), "-f".as_ref(), "raw".as_ref(), "-O".as_ref(), "qcow2".as_ref(), raw.as_os_str(), disk.as_os_str()]).await.unwrap();
+        std::fs::remove_file(&raw).unwrap();
+    }
+
+    async fn writes(m: &Manager) -> u64 {
+        let all = m.entry(100).unwrap().qmp("query-blockstats", None).await.unwrap();
+        all.as_array().unwrap().iter().find(|b| b["device"] == "disk0").unwrap()["stats"]["wr_operations"].as_u64().unwrap()
+    }
+
+    /// Waits until the guest has written this much.
+    async fn until_written(m: &Manager, sectors: u32) {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while writes(m).await < sectors.into() {
+            assert!(Instant::now() < deadline, "it does not go on: {}", writes(m).await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// With the machine stopped: nothing the guest wrote is missing.
+    async fn check_guest(d: &Drives) {
+        let raw = d.root.0.join("boot.raw");
+        qemu::img(&d.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), d.file(&d.lab.0, 0).as_os_str(), raw.as_os_str()]).await.unwrap();
+        let mut start = vec![0; (SECTORS as usize + 1) * 512];
+        File::open(&raw).unwrap().read_exact(&mut start).unwrap();
+        std::fs::remove_file(raw).unwrap();
+        for n in 1..=SECTORS {
+            let at = n as usize * 512;
+            assert!(start[at..at + 512].chunks(4).all(|c| c == n.to_le_bytes()), "sector {n} is wrong");
+        }
+        d.holds(0, &[(63, 0), (64, 7), (255, 7), (256, 0)]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_guest_goes_on_writing_during_the_move() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        install_guest(&d).await;
+        m.start(100).await.unwrap();
+        until_written(&m, 100).await;
+        let before = writes(&m).await;
+        m.move_disk(100, 0, to(A)).await.unwrap();
+        let after = writes(&m).await;
+        assert!(before < after && after < SECTORS.into(), "it must be writing all the time: {before}, {after}");
+        m.move_disk(100, 0, to(Some("b"))).await.unwrap();
+        m.move_disk(100, 0, None).await.unwrap();
+        until_written(&m, SECTORS).await;
+        d.one_file(0, false).await;
+        m.stop(100).await.unwrap();
+        check_guest(&d).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_without_space_waits_and_loses_nothing() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        install_guest(&d).await;
+        m.start(100).await.unwrap();
+        let e = m.entry(100).unwrap();
+        e.qmp("stop", None).await.unwrap();
+        // The drive fills up at the sector 1000 of the guest.
+        let device = e.block_devices(1).await.unwrap().remove(0);
+        e.qmp("blockdev-add", Some(json!({ "driver": "blkdebug", "node-name": "full", "image": device.node,
+            "inject-error": [{ "event": "none", "iotype": "write", "errno": 28, "sector": 1000, "once": true, "immediately": false }] }))).await.unwrap();
+        e.qmp("qom-set", Some(json!({ "path": device.qdev, "property": "drive", "value": "full" }))).await.unwrap();
+        e.qmp("cont", None).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let view = || serde_json::to_value(m.view(100).unwrap()).unwrap();
+        while view()["problem"].is_null() {
+            assert!(Instant::now() < deadline, "it never fills up: {}", view());
+            m.refresh(&e).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let v = view();
+        assert_eq!(v["status"], "paused");
+        assert!(v["problem"].as_str().unwrap().contains("no space left in the data folder for disk 0"), "{v}");
+        // To where there is space, as the message says. The guest never knew, and nothing is missing.
+        m.move_disk(100, 0, to(A)).await.unwrap();
+        d.one_file(0, true).await;
+        assert_eq!(e.qmp("query-status", None).await.unwrap()["status"], "io-error");
+        m.command(100, "cont").await.unwrap();
+        assert_eq!((view()["status"].as_str(), &view()["problem"]), (Some("running"), &Value::Null));
+        until_written(&m, SECTORS).await;
+        m.stop(100).await.unwrap();
+        check_guest(&d).await;
+    }
+}

@@ -2,6 +2,7 @@
 
 import { api, ask, attempt, btn, bytes, date, field, h, openDialog, pct, plural, run, select, state } from "./lib.js";
 import { restoreNote } from "./security.js";
+import { copiedField, readCopied } from "./storage.js";
 import { can, everywhere } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 
@@ -21,8 +22,9 @@ const restore = (b, url) => openDialog(`Restore ${b.name}`, [
   field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
   h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
+  copiedField("Where they were"),
   restoreNote(b),
-], "Restore", (f) => post(`${url}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new" }));
+], "Restore", (f) => post(`${url}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }));
 
 /** Only to be read. */
 function show(title, ...content) {

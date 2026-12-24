@@ -7,8 +7,9 @@ Independent project at an early stage: **do not use it in production yet**.
 
 A single node: create, start, pause, shut down and delete VMs; add and grow disks;
 snapshots and verified backups of running or stopped VMs; copies and templates, with full or linked
-disks; Secure Boot and TPM 2.0 for Windows 11 (Linux only, with `swtpm` and `ovmf`; not yet tested
-with a real Windows); initial guest configuration through cloud-init; import of disk images and OVA files; a
+disks; disks in several storage locations (other drives, or mounted network drives), moved between
+them even while the VM runs; Secure Boot and TPM 2.0 for Windows 11 (Linux only, with `swtpm` and
+`ovmf`; not yet tested with a real Windows); initial guest configuration through cloud-init; import of disk images and OVA files; a
 console in the browser; ISO uploads; NAT networking with published ports (or a bridge on Linux),
 with up to 8 network cards per VM; automatic start with the node, in order; an activity log; and
 metrics for Prometheus and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
@@ -106,6 +107,12 @@ machines on NAT or on a bridge work all the same.
 - A backup of a running VM is what a power cut would leave: the guest recovers as it would
   after one. A restored VM is always a new one and keeps the network address it had, unless you
   ask for another. By default backups are not encrypted and are stored next to the VMs: see above.
+- Storage locations are folders: there are no LVM or ZFS volumes. A VM whose drive fills up or fails
+  is paused until you fix it and resume it. Moving a disk of a running VM is refused if it has
+  snapshots. Tested on Windows and Linux, with a real NFS drive also cut
+  off, but not with SMB nor with two computers sharing a drive.
+  See [storage locations](docs/STORAGE.md).
+- On Windows nothing stops another program or computer from opening a disk that is in use.
 - The second copy is made after each backup. Nothing is ever deleted there automatically, because
   the folder may be shared with other servers: old copies are deleted by hand. A copy is only read
   back when you ask for it.

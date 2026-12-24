@@ -463,7 +463,7 @@ mod tests {
         assert_eq!((&b["vm"], &b["verified"]["damaged"]), (&json!(100), &json!(0)));
         assert_eq!(lab.0.first.previous(), None);
         assert!(lab.1.join("backups/format.json").exists(), "the old one is left as it was");
-        assert_eq!(lab.0.restore_backup(b["id"].as_str().unwrap().into(), None, false).await.unwrap(), 101);
+        assert_eq!(lab.0.restore_backup(b["id"].as_str().unwrap().into(), None, false, vec![]).await.unwrap(), 101);
         lab.same_disks(100, 101).await;
     }
 
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(copies["items"].as_array().unwrap().len(), 3);
         let id = copies["items"][0]["id"].as_str().unwrap().to_string();
         lab.0.verify_backup(Place::Copy, id.clone()).await.unwrap();
-        assert_eq!(lab.0.restore_from(Place::Copy, id, None, false).await.unwrap(), 101);
+        assert_eq!(lab.0.restore_from(Place::Copy, id, None, false, vec![]).await.unwrap(), 101);
         lab.same_disks(100, 101).await;
     }
 

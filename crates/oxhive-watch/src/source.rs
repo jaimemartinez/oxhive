@@ -42,6 +42,9 @@ pub struct Store {
     pub name: String,
     pub total: u64,
     pub free: u64,
+    /// Why it cannot be used, and then its space is not known.
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

@@ -59,7 +59,10 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | Linux containers | Separate module, unprivileged by default | 5 | Pending |
 | Storage | Disks and snapshots | qcow2; running or stopped, all disks at the same instant | 1 | Done |
 | Storage | Snapshots with memory | To return to a running machine | 4 | Pending |
-| Storage | Several stores: folder, NFS, LVM, ZFS | One module per type | 5 | Pending |
+| Storage | Several locations: folders and mounted network drives | [An identity checked before each use](STORAGE.md), and never waited for; tested on Windows, and on Linux with ext4, XFS, tmpfs and NFS 4.2, also cut off. SMB and two real computers are untested | 5 | Done |
+| Storage | Move a disk, running or stopped | The original is deleted only once the new one is in use; interrupted at each step in the tests, on Windows and on Linux with KVM | 5 | Done |
+| Storage | Pause instead of failing when a drive fills up | It says why and goes on where it was; tested with a file system that was really full, on Linux | 5 | Done |
+| Storage | LVM and ZFS volumes | Through a [small helper with root](STORAGE.md#lvm-and-zfs-volumes-not-done), designed and not written | 5 | Pending |
 | Storage | Storage replicated across nodes | Each VM declares copies and failures to tolerate | 2 and 6 | In progress |
 | Network | NAT and published ports | Loopback only by default | 1 | Done |
 | Network | Several network cards per VM | Up to 8, each one on its own network and with an address that does not change | 3 | Done |

@@ -189,6 +189,17 @@ async fn running(own: bool, limits: Limits) -> Running {
     Running { addr, certs, stop, task, folder }
 }
 
+/// What is left to read. Without the flush, the end of a large request may stay in the client.
+async fn rest(s: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) -> String {
+    let mut out = String::new();
+    let read = async {
+        s.flush().await?;
+        s.read_to_string(&mut out).await
+    };
+    tokio::time::timeout(Duration::from_secs(60), read).await.expect("no answer").unwrap();
+    out
+}
+
 impl Running {
     /// Trusts exactly the certificate, or its authority, that the server has now.
     async fn connect(&self) -> std::io::Result<TlsStream<TcpStream>> {
@@ -203,17 +214,13 @@ impl Running {
     async fn get(&self, path: &str, host: &str) -> String {
         let mut s = self.connect().await.unwrap();
         s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).await.unwrap();
-        out
+        rest(&mut s).await
     }
 
     async fn plain(&self, request: &str) -> String {
         let mut s = TcpStream::connect(self.addr).await.unwrap();
         s.write_all(request.as_bytes()).await.unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).await.unwrap();
-        out
+        rest(&mut s).await
     }
 }
 
@@ -246,8 +253,7 @@ async fn a_new_certificate_is_used_without_a_restart() {
     assert!(r.certs.reload().await.is_err());
     assert!(r.get("/", "node.example").await.starts_with("HTTP/1.1 200"));
     old.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").await.unwrap();
-    let mut out = String::new();
-    old.read_to_string(&mut out).await.unwrap();
+    let out = rest(&mut old).await;
     assert!(out.starts_with("HTTP/1.1 200"), "what was open goes on");
 }
 
@@ -298,8 +304,7 @@ async fn large_uploads_go_through_and_outlast_the_limits() {
         }
         s.write_all(&mib).await.unwrap();
     }
-    let mut out = String::new();
-    s.read_to_string(&mut out).await.unwrap();
+    let out = rest(&mut s).await;
     assert!(out.ends_with(&(count << 20).to_string()), "{out}");
 }
 
@@ -311,8 +316,7 @@ async fn finishes_what_it_is_answering_before_closing() {
     s.write_all(b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     r.stop.send(true).unwrap();
-    let mut out = String::new();
-    s.read_to_string(&mut out).await.unwrap();
+    let out = rest(&mut s).await;
     assert!(out.ends_with("done"), "{out}");
     tokio::time::timeout(Duration::from_secs(5), r.task).await.expect("an idle connection does not hold it up").unwrap();
     assert!(TcpStream::connect(r.addr).await.is_err());

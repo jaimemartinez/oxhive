@@ -209,7 +209,7 @@ mod tests {
         lab.0.backup(100, false).await.unwrap();
         let b = lab.newest().await;
         assert_eq!((&b["tpm"], &b["size"]), (&json!(true), &json!(2u64 << 30)), "only the disks count");
-        let id = lab.0.restore_backup(b["id"].as_str().unwrap().into(), None, false).await.unwrap();
+        let id = lab.0.restore_backup(b["id"].as_str().unwrap().into(), None, false, vec![]).await.unwrap();
         assert_eq!(files(&lab, id), pair("identity", "keys"));
 
         let new = serde_json::from_value(json!({ "name": "copy" })).unwrap();

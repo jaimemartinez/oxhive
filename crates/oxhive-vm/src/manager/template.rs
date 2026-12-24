@@ -28,6 +28,9 @@ pub struct NewClone {
     /// By default, the one of the original with another host name.
     #[serde(default)]
     pub guest: Option<NewGuest>,
+    /// One for all the disks or one for each; if empty, where those of the original are.
+    #[serde(default)]
+    pub locations: Vec<Option<String>>,
 }
 
 /// A machine being built. Unless it is adopted, nothing is left of it.
@@ -39,39 +42,18 @@ impl Drop for Building {
     }
 }
 
-/// Free bytes for us in the file system of `path`.
-pub fn free_space(path: &Path) -> anyhow::Result<u64> {
-    #[cfg(unix)]
-    {
-        let s = rustix::fs::statvfs(path)?;
-        Ok(s.f_bavail.saturating_mul(s.f_frsize))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut free = 0;
-        // SAFETY: the path ends in zero and `free` outlives the call; the other results are optional.
-        let ok = unsafe {
-            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
-        };
-        anyhow::ensure!(ok != 0, std::io::Error::last_os_error());
-        Ok(free)
-    }
-}
-
 /// Closes a qemu-img left behind by a server that died: it would go on reading the original.
 pub(super) fn kill_stray_copy(dir: &Path) {
-    let Some(pid) = std::fs::read_to_string(dir.join("copy.pid")).ok().and_then(|t| t.trim().parse().ok()).map(Pid::from_u32) else {
-        return;
-    };
+    let text = std::fs::read_to_string(dir.join("copy.pid")).unwrap_or_default();
+    let (pid, target) = text.split_once('\n').unwrap_or((&text, ""));
+    let Some(pid) = pid.trim().parse().ok().map(Pid::from_u32) else { return };
     let mut sys = System::new();
     let kind = ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
     let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     if let Some(p) = sys.process(pid)
         && p.name().to_string_lossy().starts_with("qemu-img")
-        && p.cmd().iter().any(|a| a.to_string_lossy().contains(&name))
+        && p.cmd().iter().any(|a| a.to_string_lossy().contains(&name) || (!target.is_empty() && a.to_string_lossy() == target))
     {
         p.kill();
         p.wait();
@@ -79,7 +61,7 @@ pub(super) fn kill_stray_copy(dir: &Path) {
 }
 
 /// The disk that `disk` was made from, if its header names one.
-fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
+pub(super) fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut f = std::fs::File::open(disk)?;
     let mut head = vec![];
     f.by_ref().take(20).read_to_end(&mut head)?;
@@ -98,7 +80,7 @@ fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(Some(disk.parent().unwrap_or(Path::new("")).join(String::from_utf8_lossy(&name).as_ref())))
 }
 
-/// Folders that hold the disks that those in `dir` were made from.
+/// The disks that those in `dir` were made from.
 fn bases(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = vec![];
     for f in std::fs::read_dir(dir)? {
@@ -106,18 +88,15 @@ fn bases(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         if path.extension().is_none_or(|x| x != "qcow2") {
             continue;
         }
-        // Both forms are understood, relative and absolute. If it is gone, it is nobody's.
-        if let Some(base) = backing(&path)?.and_then(|b| std::fs::canonicalize(b.parent()?).ok()) {
-            out.push(base);
-        }
+        out.extend(backing(&path)?);
     }
     Ok(out)
 }
 
-/// An image to copy to disk number `disk`, given as qemu-img options. They always name the
+/// An image to copy to the file `to`, given as qemu-img options. They always name the
 /// format: guessing it would let the contents choose.
 pub(super) struct Copy {
-    pub(super) disk: usize,
+    pub(super) to: PathBuf,
     pub(super) source: String,
     pub(super) size: u64,
 }
@@ -148,13 +127,22 @@ impl Manager {
     /// Machines whose disks need those of `id`.
     fn dependents(&self, id: u32) -> anyhow::Result<Vec<u32>> {
         let own = std::fs::canonicalize(self.vm_dir(id))?;
-        let mut out = vec![];
+        let vms: Vec<Vm> = self.entries().iter().map(|e| e.vm()).collect();
+        let files = vms.iter().find(|v| v.id == id).and_then(|v| self.disk_files(v).ok()).unwrap_or_default();
+        // Those in other locations are not looked at, because they may be absent.
+        let recorded = |v: &&Vm| v.id != id && v.disks.iter().any(|d| d.place.as_ref().is_some_and(|p| p.base == Some(id)));
+        let mut out: Vec<u32> = vms.iter().filter(recorded).map(|v| v.id).collect();
+        // Both forms are understood, relative and absolute. If it is gone, it is nobody's.
+        let is_ours = |base: &PathBuf| {
+            let base = storage::normal(base);
+            files.contains(&base) || (!self.is_elsewhere(&base) && base.parent().and_then(|b| std::fs::canonicalize(b).ok()).is_some_and(|b| b == own))
+        };
         for f in std::fs::read_dir(self.data.join("vms"))? {
             let dir = f?.path();
             // By folder rather than by machine: one with a damaged configuration still counts.
             let Some(other) = dir.file_name().and_then(|n| n.to_str()?.parse().ok()).filter(|o| *o != id) else { continue };
             match bases(&dir) {
-                Ok(b) if b.contains(&own) => out.push(other),
+                Ok(b) if b.iter().any(is_ours) => out.push(other),
                 Ok(_) => {}
                 // Deleted meanwhile.
                 Err(_) if !dir.exists() => {}
@@ -165,6 +153,7 @@ impl Manager {
             }
         }
         out.sort();
+        out.dedup();
         Ok(out)
     }
 
@@ -187,10 +176,10 @@ impl Manager {
 
     /// The template this machine is linked to and the machines linked to it.
     pub async fn links(self: &Arc<Self>, id: u32) -> Result<Value> {
-        self.entry(id)?;
-        let this = self.clone();
+        let (this, vm) = (self.clone(), self.entry(id)?.vm());
         let links = blocking(move || {
-            let base = bases(&this.vm_dir(id))?.first().and_then(|b| b.file_name()?.to_str()?.parse::<u32>().ok());
+            let recorded = vm.disks.iter().find_map(|d| d.place.as_ref()?.base);
+            let base = recorded.or(bases(&this.vm_dir(id))?.first().and_then(|b| this.owner_of(b)));
             Ok(json!({ "template": base, "machines": this.dependents(id)? }))
         });
         Ok(links.await?)
@@ -256,10 +245,11 @@ impl Manager {
     }
 
     /// Turns what was built into a machine, in a single step.
-    pub(super) async fn adopt_new(&self, dir: Building, vm: Vm, id: Option<u32>) -> Result<u32> {
+    pub(super) async fn adopt_new(self: &Arc<Self>, dir: Building, vm: Vm, id: Option<u32>) -> Result<u32> {
         let _guard = self.create.lock().await;
         let id = self.pick_new_id(id)?;
         let vm = Vm { id, address_of: None, template: false, ..vm };
+        let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;
         self.vms.write().unwrap().insert(id, Entry::new(vm, None));
@@ -283,6 +273,7 @@ impl Manager {
         }
         let settings = settings_for_copy(&old.settings, new.name);
         settings.validate()?;
+        storage::check_choice(&new.locations, old.disks.len())?;
         let guest = match (new.guest, old.guest.clone()) {
             (Some(g), before) => Some(blocking(move || Ok(g.build(before.as_ref()))).await??),
             (None, Some(g)) if g.network != Address::Dhcp => {
@@ -303,21 +294,29 @@ impl Manager {
         }
         // The state of the TPM stays behind: it is the identity of the original. The copy gets a
         // new one on its first start.
+        let originals = self.drives(&old).await?;
+        let (mut files, mut disks) = (vec![], old.disks.clone());
+        for (i, d) in disks.iter_mut().enumerate() {
+            let same = d.place.as_ref().map(|p| p.location.clone());
+            let location = storage::choice(&new.locations, i).cloned().unwrap_or(same);
+            let mut file = self.allot(&dir.0, i, &settings.name, location.as_deref()).await?;
+            if new.linked && let Some(p) = &mut file.place {
+                p.base = Some(id);
+            }
+            d.place = file.place.clone();
+            files.push(file);
+        }
         if new.linked {
-            for i in 0..old.disks.len() {
-                // Relative, so that the data folder can be moved.
-                let base = format!("../{id}/disk-{i}.qcow2");
-                let to = disk_path(&dir.0, i);
-                let args = ["create", "-q", "-f", "qcow2", "-b", &base, "-F", "qcow2"].map(AsRef::<std::ffi::OsStr>::as_ref);
-                qemu::img(&self.tools, args.into_iter().chain([to.as_os_str()])).await?;
+            for (original, file) in originals.iter().zip(&files) {
+                self.create_image(&file.path, None, Some(&self.base_name(&original.path, &file.path))).await?;
             }
         } else {
-            let sources: Vec<_> = (0..old.disks.len())
-                .map(|i| Copy { disk: i, source: format!("driver=qcow2,file.driver=file,file.filename={}", qemu::esc(&disk_path(&from, i))), size: old.disks[i].size_gib << 30 })
-                .collect();
+            let source = |p: &Path| format!("driver=qcow2,file.driver=file,file.filename={}", qemu::esc(p));
+            let copies = originals.iter().zip(&files).zip(&disks);
+            let sources: Vec<_> = copies.map(|((o, f), d)| Copy { to: f.path.clone(), source: source(&o.path), size: d.size_gib << 30 }).collect();
             self.copy_images(&sources, &dir.0, &busy).await?;
         }
-        self.adopt_new(dir, Vm { settings, guest, ..old }, new.id).await
+        self.adopt_new(dir, Vm { settings, guest, disks, ..old }, new.id).await
     }
 
     pub fn cancel_clone(&self, id: u32) -> Result<()> {
@@ -328,29 +327,32 @@ impl Manager {
         Ok(())
     }
 
-    /// Copies images to disks in `dir`, only if they fit.
+    /// Copies images, only if they fit. `dir` is the folder of the machine being built.
     pub(super) async fn copy_images(&self, sources: &[Copy], dir: &Path, busy: &Busy) -> Result<()> {
-        let mut needed = RESERVE;
+        let mut needed: BTreeMap<&Path, u64> = BTreeMap::new();
         for c in sources {
             let measure = qemu::img(&self.tools, ["measure", "--output=json", "-O", "qcow2", "--image-opts", &c.source]);
             let out = tokio::time::timeout(Duration::from_secs(300), measure).await.context("measuring the image takes too long")??;
-            needed = needed.saturating_add(serde_json::from_str::<Value>(&out)?["required"].as_u64().unwrap_or(0));
+            let sum = needed.entry(c.to.parent().context("no folder")?).or_insert(RESERVE);
+            *sum = sum.saturating_add(serde_json::from_str::<Value>(&out)?["required"].as_u64().unwrap_or(0));
         }
-        let free = free_space(dir)?;
-        if needed > free {
-            return Err(Error::conflict(format!("Not enough free space: {} MiB are needed and there are {} MiB", needed >> 20, free >> 20)));
+        for (folder, needed) in needed {
+            let free = self.free_beside(&folder.join("disk")).await?;
+            if needed > free {
+                return Err(Error::conflict(format!("Not enough free space: {} MiB are needed and there are {} MiB", needed >> 20, free >> 20)));
+            }
         }
         busy.total.store(sources.iter().map(|c| c.size).sum(), Ordering::Relaxed);
         let mut before = 0;
         for c in sources {
-            self.copy_image(&c.source, c.size, &disk_path(dir, c.disk), before, busy).await?;
+            self.copy_image(c, dir, before, busy).await?;
             before += c.size;
         }
         Ok(())
     }
 
-    async fn copy_image(&self, source: &str, size: u64, to: &Path, before: u64, busy: &Busy) -> Result<()> {
-        let dir = to.parent().context("no folder")?;
+    async fn copy_image(&self, copy: &Copy, dir: &Path, before: u64, busy: &Busy) -> Result<()> {
+        let Copy { to, source, size } = copy;
         let (log, pid) = (dir.join("copy.log"), dir.join("copy.pid"));
         let mut cmd = Command::new(&self.tools.img);
         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
@@ -362,9 +364,9 @@ impl Manager {
             .kill_on_drop(true);
         qemu::detach(&mut cmd);
         let mut child = cmd.spawn().context("could not run qemu-img")?;
-        std::fs::write(&pid, child.id().unwrap_or(0).to_string())?;
+        std::fs::write(&pid, format!("{}\n{}", child.id().unwrap_or(0), to.display()))?;
         let mut out = child.stdout.take().context("no output")?;
-        let (mut text, mut buf, mut open) = (String::new(), [0; 256], true);
+        let (mut text, mut buf, mut open, mut silent) = (String::new(), [0; 256], true, None);
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let status = loop {
             let stop = tokio::select! {
@@ -373,7 +375,7 @@ impl Manager {
                     open = n > 0;
                     text.push_str(&String::from_utf8_lossy(&buf[..n]));
                     if let Some(p) = percent(&text) {
-                        busy.done.store(before + (size as f64 * p / 100.0) as u64, Ordering::Relaxed);
+                        busy.done.store(before + (*size as f64 * p / 100.0) as u64, Ordering::Relaxed);
                         text.clear();
                     }
                     continue;
@@ -381,11 +383,19 @@ impl Manager {
                 s = child.wait() => break s?,
                 _ = tick.tick() => {
                     // A compressed image may turn out to be much larger than it said.
-                    if busy.cancelled() { "Copy cancelled" } else if free_space(dir)? < RESERVE { "Not enough free space" } else { continue }
+                    match self.free_beside(to).await {
+                        _ if busy.cancelled() => "Copy cancelled".into(),
+                        Ok(free) if free >= RESERVE => { silent = None; continue }
+                        Ok(_) => "Not enough free space".into(),
+                        // It may be only a moment.
+                        Err(_) if silent.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(60) => continue,
+                        Err(e) => e.message,
+                    }
                 }
             };
-            // Waits for it to exit: its files can be deleted afterwards.
-            child.kill().await?;
+            // Waits for it to exit: its files can be deleted afterwards. Unless its drive does not
+            // answer: then not even that is possible, and others are waiting for their turn.
+            let _ = tokio::time::timeout(Duration::from_secs(20), child.kill()).await;
             return Err(Error::conflict(stop));
         };
         let message = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).trim().to_string();
@@ -534,7 +544,7 @@ mod tests {
             for (i, text) in [
                 message(m.start(100)).await,
                 message(m.update(100, settings.clone())).await,
-                message(m.add_disk(100, Disk { size_gib: 1, bus: Default::default() })).await,
+                message(m.add_disk(100, NewDisk { size_gib: 1, ..Default::default() })).await,
                 message(m.resize_disk(100, 0, 5)).await,
                 message(m.snapshot_create(100, "x")).await,
                 message(m.snapshot_rollback(100, "old")).await,
@@ -589,7 +599,7 @@ mod tests {
 
         // The links survive moving the data folder.
         let moved = lab.1.with_extension("moved");
-        std::fs::rename(&lab.1, &moved).unwrap();
+        super::super::storage::tests::rename(&lab.1, &moved);
         lab.1 = moved;
         lab.0 = Lab::open(&lab.1);
         let m = lab.0.clone();
@@ -608,7 +618,7 @@ mod tests {
         let stopped = lab.newest().await;
         assert_eq!((&stopped["read"], &stopped["added"]), (&json!(4 << 20), &json!(0)), "both copies hold the same");
         for id in m.backups().await.unwrap()["items"].as_array().unwrap() {
-            let restored = m.restore_backup(id["id"].as_str().unwrap().into(), None, false).await.unwrap();
+            let restored = m.restore_backup(id["id"].as_str().unwrap().into(), None, false, vec![]).await.unwrap();
             lab.same_disks(101, restored).await;
             assert_eq!(m.links(restored).await.unwrap(), json!({ "template": null, "machines": [] }), "it depends on nobody");
         }
@@ -657,7 +667,7 @@ mod tests {
 
         m.backup(100, false).await.unwrap();
         let backup = lab.newest().await["id"].as_str().unwrap().to_string();
-        let restored = m.restore_backup(backup, None, false).await.unwrap();
+        let restored = m.restore_backup(backup, None, false, vec![]).await.unwrap();
         assert_eq!(shown(restored), shown(100), "it is the same installation");
         let copy = m.clone_vm(100, new(json!({ "name": "web_2" }))).await.unwrap();
         assert_ne!(shown(copy)["instance_id"], shown(100)["instance_id"]);

@@ -150,6 +150,7 @@ async fn main() -> Result<()> {
             let monitor = tokio::spawn(manager.clone().monitor());
             tokio::spawn(manager.clone().watch_ports());
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
+            let watch = tokio::spawn(manager.clone().watch_storage());
             tokio::spawn(manager.clone().keep_copies(tasks.clone()));
             tokio::spawn(manager.clone().schedule_trials(tasks.clone()));
             let autostart = tokio::spawn(manager.clone().autostart(tasks.clone()));
@@ -195,6 +196,7 @@ async fn main() -> Result<()> {
             }
             autostart.abort();
             monitor.abort();
+            watch.abort();
             moves.abort();
             manager.disconnect().await;
             drop(lock);

@@ -34,6 +34,9 @@ pub struct NewImport {
     pub bus: Option<Bus>,
     #[serde(default)]
     pub guest: Option<NewGuest>,
+    /// One for all the disks or one for each; if empty, the data folder.
+    #[serde(default)]
+    pub locations: Vec<Option<String>>,
 }
 
 /// A file, or a piece of one.
@@ -376,31 +379,32 @@ impl Manager {
             Some(g) => Some(blocking(move || Ok(g.build(None))).await??),
             None => None,
         };
-        let (mut copies, mut disks) = (vec![], vec![]);
+        storage::check_choice(&new.locations, plan.disks.len())?;
+        let dir = self.building()?;
+        let (mut copies, mut disks, mut files) = (vec![], vec![], vec![]);
         for (i, d) in plan.disks.iter().enumerate() {
-            let size = match d {
+            let source = d.as_ref().map(|(driver, part)| part.options(driver));
+            let size = match &source {
                 None => plan.machine.disks[i].1,
-                Some((driver, part)) => {
-                    let source = part.options(driver);
-                    let size = self.image_size(&source).await?;
-                    copies.push(Copy { disk: i, source, size });
-                    size
-                }
+                Some(source) => self.image_size(source).await?,
             };
             // Our disks are measured in whole GiB: it grows up to the next one.
-            let disk = Disk { size_gib: size.div_ceil(1 << 30), bus: new.bus.unwrap_or(Bus::Sata) };
-            disk.validate()?;
-            disks.push(disk);
+            let location = storage::choice(&new.locations, i).cloned().flatten();
+            let disk = NewDisk { size_gib: size.div_ceil(1 << 30), bus: new.bus.unwrap_or(Bus::Sata), location };
+            disk.at(None).validate()?;
+            let file = self.allot(&dir.0, i, &settings.name, disk.location.as_deref()).await?;
+            copies.extend(source.map(|source| Copy { to: file.path.clone(), source, size }));
+            disks.push(disk.at(file.place.clone()));
+            files.push(file);
         }
 
-        let dir = self.building()?;
         self.copy_images(&copies, &dir.0, &busy).await?;
-        for (i, (from, disk)) in plan.disks.iter().zip(&disks).enumerate() {
+        for ((from, disk), file) in plan.disks.iter().zip(&disks).zip(&files) {
             if from.is_none() {
-                self.create_disk(&dir.0, i, disk).await?;
+                self.create_image(&file.path, Some(disk.size_gib << 30), None).await?;
                 continue;
             }
-            let (path, size) = (disk_path(&dir.0, i), format!("{}G", disk.size_gib));
+            let (path, size) = (&file.path, format!("{}G", disk.size_gib));
             qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
         }
         let vm = Vm { id: 0, settings, disks, address_of: None, template: false, guest };
@@ -536,7 +540,7 @@ mod tests {
             let id = lab.import(name, json!({})).await.unwrap_or_else(|e| panic!("{name}: {e}"));
             lab.check(id).await;
             let vm = lab.0.0.entry(id).unwrap().vm();
-            assert_eq!((vm.settings.name.as_str(), &vm.disks[0]), (name.rsplit_once('.').unwrap().0, &Disk { size_gib: 1, bus: Bus::Sata }));
+            assert_eq!((vm.settings.name.as_str(), &vm.disks[0]), (name.rsplit_once('.').unwrap().0, &Disk { size_gib: 1, bus: Bus::Sata, place: None }));
             assert!(!path.exists(), "the upload is no longer needed");
             lab.0.0.delete(id).await.unwrap();
         }

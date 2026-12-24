@@ -97,4 +97,6 @@ what was decided; if the machine was started on both, it says so and touches nei
   also limited: after 60 seconds the machine goes on at the source.
 - If the server of the source dies during that stop, the guest stays stopped until the server starts again.
 - Connections through NAT are cut, because the address of the node changes. Backups stay at the source.
+- The disks arrive in the data folder of the target, wherever they were. They can be moved to another of
+  its [storage locations](STORAGE.md) afterwards. A machine is not migrated while one of its disks is being moved.
 - ISO images are compared by name and size only.

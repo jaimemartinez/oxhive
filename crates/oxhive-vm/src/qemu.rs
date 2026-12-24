@@ -92,6 +92,14 @@ pub fn disk_path(vm_dir: &Path, index: usize) -> PathBuf {
     vm_dir.join(format!("disk-{index}.qcow2"))
 }
 
+/// A disk file, ready to be opened.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drive {
+    pub path: PathBuf,
+    /// Past the cache of the host, if everything it consists of allows it.
+    pub direct: bool,
+}
+
 /// On Windows the ports to control QEMU are chosen before it opens them, and in between another
 /// program may take one. Its own words, for its control and disk ports; published ones say otherwise.
 pub fn port_taken(error: &str) -> bool {
@@ -112,6 +120,7 @@ pub fn qmp_option(e: &Endpoint) -> String {
 pub fn build_args(
     vm: &Vm,
     vm_dir: &Path,
+    drives: &[Drive],
     iso_dir: &Path,
     qmp: &Endpoint,
     accel: &[String],
@@ -161,9 +170,11 @@ pub fn build_args(
         Boot::Disk => (1, 100),
         Boot::Cdrom => (2, 1),
     };
-    for (i, d) in vm.disks.iter().enumerate() {
-        let file = esc(&disk_path(vm_dir, i));
-        opt("drive", format!("if=none,id=disk{i},format=qcow2,discard=unmap,file={file}"));
+    for (i, (d, drive)) in vm.disks.iter().zip(drives).enumerate() {
+        // On any error the machine is paused with the request pending, instead of telling a guest
+        // that would go on with a damaged file system. The reasons are in docs/STORAGE.md.
+        let (file, direct) = (esc(&drive.path), if drive.direct { "on" } else { "off" });
+        opt("drive", format!("if=none,id=disk{i},format=qcow2,discard=unmap,cache.direct={direct},cache.no-flush=off,werror=stop,rerror=stop,file={file}"));
         let dev = match d.bus {
             Bus::Virtio => "virtio-blk-pci".to_string(),
             Bus::Sata => format!("ide-hd,bus=ide.{i}"),
@@ -259,10 +270,12 @@ mod tests {
         let vm = vm(r#"{"id":258,"disks":[{"size_gib":4},{"size_gib":1,"bus":"sata"}],"settings":{
             "name":"a","cores":3,"memory_mib":512,"iso":"x.iso","boot":"cdrom",
             "network":{"mode":"user","forwards":[{"host":2222,"guest":22}]}}}"#);
-        let args = build_args(&vm, Path::new("a,b"), Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None);
+        let drives = ["a,b/0", "c/1"].map(|p| Drive { path: p.into(), direct: p == "c/1" });
+        let args = build_args(&vm, Path::new("x"), &drives, Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None);
         let s = args.join(" ");
         assert!(s.contains("-smp 3 -m 512M"));
         assert!(s.contains("file=a,,b"), "the comma in the path must be escaped: {s}");
+        assert!(s.contains("cache.direct=off,cache.no-flush=off,werror=stop,rerror=stop,file=a") && s.contains("cache.direct=on,cache.no-flush=off,werror=stop,rerror=stop,file=c"));
         assert!(s.contains("virtio-blk-pci,drive=disk0,bootindex=2"));
         assert!(s.contains("ide-hd,bus=ide.1,drive=disk1,bootindex=3"));
         assert!(s.contains("drive=cd,bootindex=1"));
@@ -276,7 +289,7 @@ mod tests {
         let mut vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64}}"#);
         let args = |vm: &Vm, accel: &[&str]| {
             let accel: Vec<String> = accel.iter().map(|x| x.to_string()).collect();
-            build_args(vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &accel, Some(Path::new("code.fd"))).join(" ")
+            build_args(vm, Path::new("d"), &[], Path::new("i"), &Endpoint::Tcp(9), &accel, Some(Path::new("code.fd"))).join(" ")
         };
         let bios = args(&vm, &["whpx", "tcg"]);
         assert!(!bios.contains("whpx") && bios.contains("-accel tcg") && !bios.contains("pflash"));
@@ -290,7 +303,7 @@ mod tests {
     #[test]
     fn secure_boot_protects_its_variables() {
         let mut vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"firmware":"uefi"}}"#);
-        let args = |vm: &Vm| build_args(vm, Path::new("d,e"), Path::new("i"), &Endpoint::Tcp(9), &["kvm".into()], Some(Path::new("code.fd"))).join(" ");
+        let args = |vm: &Vm| build_args(vm, Path::new("d,e"), &[], Path::new("i"), &Endpoint::Tcp(9), &["kvm".into()], Some(Path::new("code.fd"))).join(" ");
         let plain = args(&vm);
         assert!(plain.contains("-machine q35 ") && !plain.contains("smm") && !plain.contains("tpm"));
         (vm.settings.secure_boot, vm.settings.tpm) = (true, true);
@@ -322,14 +335,14 @@ mod tests {
     #[test]
     fn no_network_adds_no_card() {
         let vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"network":{"mode":"none"}}}"#);
-        let s = build_args(&vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
+        let s = build_args(&vm, Path::new("d"), &[], Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
         assert!(s.contains("-nic none") && !s.contains("netdev") && !s.contains("seed"));
     }
 
     #[test]
     fn a_named_network_uses_the_interface_it_was_given() {
         let mut vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"networks":[{"slot":0,"mode":"named","network":"lan"}]}}"#);
-        let args = |vm: &Vm| build_args(vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
+        let args = |vm: &Vm| build_args(vm, Path::new("d"), &[], Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
         assert!(args(&vm).contains("ifname=unplugged"));
         let Network::Named { tap, .. } = &mut vm.settings.networks[0].network else { panic!() };
         *tap = Some(crate::model::Tap { name: "oxt1".into(), mtu: 1450 });
@@ -341,7 +354,7 @@ mod tests {
     fn each_card_has_its_own_network_and_place() {
         let vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"networks":[
             {"slot":1,"mode":"bridge","bridge":"br0"},{"slot":15,"mode":"user","forwards":[{"host":8000,"guest":80}]}]}}"#);
-        let s = build_args(&vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
+        let s = build_args(&vm, Path::new("d"), &[], Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
         assert!(s.contains("bridge,id=net1,br=br0 -device virtio-net-pci,netdev=net1,mac=52:54:00:10:00:64,addr=0x10"), "{s}");
         assert!(s.contains("user,id=net15,hostfwd=tcp:127.0.0.1:8000-:80 -device virtio-net-pci,netdev=net15,mac=52:54:00:f0:00:64,addr=0x1e"), "{s}");
         assert!(!s.contains("-nic"));

@@ -24,6 +24,7 @@ pub(super) enum Job {
     Backup,
     Clone,
     Import,
+    Move,
 }
 
 #[derive(Default)]
@@ -226,6 +227,7 @@ impl Entry {
         match self.busy.lock().unwrap().as_ref().map(|b| b.job) {
             None => Ok(()),
             Some(Job::Backup) => Err(Error::conflict("A backup is reading the disks of this machine: wait for it or cancel it")),
+            Some(Job::Move) => Err(Error::conflict("A disk of this machine is being moved: wait for it or cancel it")),
             Some(_) => Err(Error::conflict("The disks of this machine are being copied: wait for the copy or cancel it")),
         }
     }
@@ -429,6 +431,7 @@ impl Manager {
 
     /// Leaves the disks connected as they were. It can be repeated and called at any point.
     pub(super) async fn release(&self, e: &Entry) -> Result<()> {
+        self.settle_disk_move(e).await?;
         let id = e.vm().id;
         let file = self.vm_dir(id).join("tapped.json");
         let Ok(text) = std::fs::read(&file) else { return Ok(()) };
@@ -536,7 +539,7 @@ impl Manager {
 
         let Some(rt) = e.runtime() else {
             drop(op);
-            let images: Vec<_> = (0..vm.disks.len()).map(|i| disk_path(&dir, i)).collect();
+            let images: Vec<_> = self.drives(&vm).await?.into_iter().map(|d| d.path).collect();
             let (helper, address) = self.helper(&dir, &images, false).await?;
             let saved = self.save_disks(&vm, address, extra, automatic, busy).await;
             let closed = helper.close().await;
@@ -580,12 +583,13 @@ impl Manager {
     }
 
     /// Creates a new machine from a backup. An existing one is never overwritten.
-    pub async fn restore_backup(self: &Arc<Self>, backup: String, id: Option<u32>, new_address: bool) -> Result<u32> {
-        self.restore_from(Place::First, backup, id, new_address).await
+    /// `locations` says where its disks go; if empty, where they were.
+    pub async fn restore_backup(self: &Arc<Self>, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>) -> Result<u32> {
+        self.restore_from(Place::First, backup, id, new_address, locations).await
     }
 
     /// The second copy is enough by itself, even if the first repository is lost.
-    pub async fn restore_from(self: &Arc<Self>, place: Place, backup: String, id: Option<u32>, new_address: bool) -> Result<u32> {
+    pub async fn restore_from(self: &Arc<Self>, place: Place, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>) -> Result<u32> {
         if let Some(id) = id {
             self.pick_id(Some(id))?;
         }
@@ -597,10 +601,12 @@ impl Manager {
         if self.check_iso(&vm.settings).is_err() {
             vm.settings.iso = None;
         }
+        storage::check_choice(&locations, vm.disks.len())?;
         // Built in a separate folder: it only becomes a machine once it is complete.
         let dir = self.data.join("vms").join(format!(".restore-{}", crate::auth::random_hex(6)?));
         std::fs::create_dir(&dir)?;
-        let done = self.fill(&dir, repo, &b, &vm, Default::default()).await;
+        let mut files = vec![];
+        let done = self.fill(&dir, repo, &b, &mut vm, &locations, &mut files, Default::default()).await;
         let done = match done {
             Ok(()) => self.adopt_restored(&dir, vm, id).await,
             Err(e) => Err(e.into()),
@@ -612,14 +618,21 @@ impl Manager {
         done
     }
 
-    pub(super) async fn fill(self: &Arc<Self>, dir: &Path, repo: Arc<Repo>, b: &Backup, vm: &Vm, busy: Arc<Busy>) -> anyhow::Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn fill(self: &Arc<Self>, dir: &Path, repo: Arc<Repo>, b: &Backup, vm: &mut Vm, locations: &[Option<String>], files: &mut Vec<storage::NewFile>, busy: Arc<Busy>) -> anyhow::Result<()> {
         let disks: Vec<_> = b.disks.iter().filter(|d| is_disk(&d.name)).cloned().collect();
         ensure!(disks.len() == vm.disks.len(), "the backup does not contain all the disks");
         let mut images = vec![];
         for (i, d) in disks.iter().enumerate() {
             ensure!(d.size == vm.disks[i].size_gib << 30, "disk {i} of the backup has an unexpected size");
-            self.create_disk(dir, i, &vm.disks[i]).await.map_err(|e| anyhow::anyhow!(e.message))?;
-            images.push(disk_path(dir, i));
+            // One that this server does not know is of another: it goes to the data folder.
+            let was = || vm.disks[i].place.as_ref().map(|p| p.location.clone()).filter(|l| self.storage.site(Some(l)).is_ok());
+            let location = storage::choice(locations, i).cloned().unwrap_or_else(was);
+            let disk = NewDisk { size_gib: vm.disks[i].size_gib, bus: vm.disks[i].bus, location };
+            let new = self.create_disk(dir, i, &vm.settings.name, &disk).await.map_err(|e| anyhow::anyhow!(e.message))?;
+            vm.disks[i] = disk.at(new.place.clone());
+            images.push(new.path.clone());
+            files.push(new);
         }
         let (helper, address) = self.helper(dir, &images, true).await?;
         let vars = b.disks.iter().find(|d| d.name == VARS).cloned();
@@ -651,7 +664,7 @@ impl Manager {
         closed
     }
 
-    async fn adopt_restored(&self, dir: &Path, vm: Vm, id: Option<u32>) -> Result<u32> {
+    async fn adopt_restored(self: &Arc<Self>, dir: &Path, vm: Vm, id: Option<u32>) -> Result<u32> {
         let _guard = self.create.lock().await;
         let original = vm.id;
         let id = match id {
@@ -669,6 +682,7 @@ impl Manager {
             name.truncate(63 - 9 - id.to_string().len());
             vm.settings.name = format!("{name}-restored{id}");
         }
+        let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         std::fs::rename(dir, self.vm_dir(id))?;
         self.vms.write().unwrap().insert(id, Entry::new(vm, None));
@@ -756,7 +770,7 @@ pub(super) mod tests {
             let m = Self::open(&data);
             let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "iso": "gone.iso", "networks": [{ "mode": "user" }, { "mode": "user" }], "autostart": {} });
             std::fs::write(data.join("iso/gone.iso"), b"x").unwrap();
-            let disks = vec![Disk { size_gib: 1, bus: Bus::Virtio }, Disk { size_gib: 1, bus: Bus::Sata }];
+            let disks = vec![NewDisk { size_gib: 1, ..Default::default() }, NewDisk { size_gib: 1, bus: Bus::Sata, location: None }];
             m.create(None, serde_json::from_value(settings).unwrap(), disks).await.unwrap();
             Self(m, data)
         }
@@ -910,7 +924,7 @@ pub(super) mod tests {
         // The disc it had is gone, so the new machine starts without one.
         std::fs::remove_file(lab.1.join("iso/gone.iso")).unwrap();
         let id = live["id"].as_str().unwrap().to_string();
-        let new = lab.0.restore_backup(id.clone(), None, false).await.unwrap();
+        let new = lab.0.restore_backup(id.clone(), None, false, vec![]).await.unwrap();
         assert_eq!(new, 101, "the original is never overwritten");
         lab.same_disks(100, 101).await;
         let (original, mut copy) = (lab.0.entry(100).unwrap().vm(), lab.0.entry(101).unwrap().vm());
@@ -931,20 +945,20 @@ pub(super) mod tests {
         *e.runtime.write().unwrap() = None;
         *e.vm.write().unwrap() = original;
         assert_eq!(lab.0.address_clash(&copy), None);
-        let other = lab.0.restore_backup(id.clone(), None, true).await.unwrap();
+        let other = lab.0.restore_backup(id.clone(), None, true, vec![]).await.unwrap();
         let other_macs = macs(&lab.0.entry(other).unwrap().vm());
         assert!(other_macs.iter().all(|m| !macs(&copy).contains(m)));
         lab.0.delete(other).await.unwrap();
         let copy = lab.0.entry(101).unwrap().vm().settings;
         assert_eq!((copy.iso, copy.name.as_str()), (None, "lab-restored101"));
-        assert!(lab.0.restore_backup(id.clone(), Some(100), false).await.is_err());
+        assert!(lab.0.restore_backup(id.clone(), Some(100), false, vec![]).await.is_err());
         lab.0.start(101).await.unwrap();
         lab.0.stop(101).await.unwrap();
 
         lab.0.backup(100, false).await.unwrap();
         assert_eq!(lab.newest().await["added"], 0, "nothing changed since the previous one");
         lab.0.delete(100).await.unwrap();
-        assert_eq!(lab.0.restore_backup(id, None, true).await.unwrap(), 100, "its old id is free again");
+        assert_eq!(lab.0.restore_backup(id, None, true, vec![]).await.unwrap(), 100, "its old id is free again");
         assert_eq!(lab.0.entry(100).unwrap().vm().settings.name, "lab");
         lab.same_disks(100, 101).await;
         let left: Vec<_> = std::fs::read_dir(lab.1.join("vms")).unwrap().map(|f| f.unwrap().file_name()).collect();
@@ -958,7 +972,7 @@ pub(super) mod tests {
             "network": { "mode": "user", "forwards": [{ "host": 2222, "guest": 22 }] } } });
         let meta = Meta { owner: "258".into(), label: "old".into(), automatic: false, config };
         let id = lab.0.repo(move |r| r.create(meta, vec![], &mut |_| Ok(()))).await.unwrap().id;
-        assert_eq!(lab.0.restore_backup(id, Some(300), false).await.unwrap(), 300);
+        assert_eq!(lab.0.restore_backup(id, Some(300), false, vec![]).await.unwrap(), 300);
         let vm = lab.0.entry(300).unwrap().vm();
         assert_eq!(vm.mac(&vm.settings.networks[0]), "52:54:00:00:01:02");
         assert_eq!(vm.settings.forwards().next().unwrap().host, 2222);

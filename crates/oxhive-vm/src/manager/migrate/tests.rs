@@ -217,7 +217,7 @@ impl Lab {
         let peer = |name: &str, s: &Side, address: Option<String>| Peer { name: name.into(), fingerprint: s.m().nodes.fingerprint.clone(), address };
         a.m().nodes.pair(peer("b", &b, Some(format!("127.0.0.1:{port}")))).unwrap();
         b.m().nodes.pair(peer("a", &a, None)).unwrap();
-        let disk = |bus| Disk { size_gib: 1, bus };
+        let disk = |bus| NewDisk { size_gib: 1, bus, location: None };
         let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "user" }], "autostart": { "order": 7 } });
         a.run(a.m().create(None, serde_json::from_value(settings).unwrap(), vec![disk(crate::model::Bus::Virtio), disk(crate::model::Bus::Sata)])).unwrap();
         let mut sector = [0; 512];
@@ -380,6 +380,123 @@ fn moves_a_running_machine_that_never_stops_writing() {
     lab.b.run(lab.b.m().start(VM)).unwrap();
 }
 
+/// Another "drive" of a side, outside its data folder.
+struct Drive(PathBuf);
+
+impl Drive {
+    fn new(s: &Side) -> Self {
+        let path = s.data.with_extension("drive");
+        std::fs::create_dir(&path).unwrap();
+        s.run(s.m().add_location("fast", path.to_str().unwrap())).unwrap();
+        Self(path)
+    }
+
+    fn disks(&self) -> usize {
+        let servers = std::fs::read_dir(self.0.join("oxhive-disks")).unwrap().flatten();
+        servers.flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten()).filter(|f| f.path().extension().is_some_and(|x| x == "qcow2")).count()
+    }
+}
+
+impl Drop for Drive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Everything arrives in the data folder, whole, and nothing stays in the locations of the source,
+/// also when its server dies just before cleaning them.
+fn from_another_location(live: bool, dies: Option<&'static str>) {
+    let mut lab = Lab::new();
+    let drive = Drive::new(&lab.a);
+    // Also at the target, so that the name would mean something there.
+    let other = Drive::new(&lab.b);
+    let (m, fast) = (lab.a.m().clone(), || Some("fast".to_string()));
+    // 100 becomes a linked copy of 200, with its first disk far from that of its template.
+    let new = |v: Value| serde_json::from_value(v).unwrap();
+    lab.a.run(async {
+        m.clone_vm(VM, new(json!({ "id": 200, "name": "template" }))).await.unwrap();
+        m.set_template(200, true).await.unwrap();
+        m.delete(VM).await.unwrap();
+        m.clone_vm(200, new(json!({ "id": VM, "name": "lab", "linked": true, "locations": ["fast", null] }))).await.unwrap();
+    });
+    assert_eq!(drive.disks(), 1);
+    let mut last = 0;
+    if live {
+        lab.start();
+        // And it has changed place while it ran.
+        lab.a.run(m.move_disk(VM, 0, None)).unwrap();
+        lab.a.run(m.move_disk(VM, 0, fast())).unwrap();
+        last = lab.a.number();
+    }
+    drop(m);
+    let gate = dies.map(|point| lab.a.gate(point));
+    let task = lab.launch(lab.trip());
+    if let Some(g) = gate {
+        until("the source gets there", || *g.here.borrow());
+        lab.a.kill();
+        assert_eq!(drive.disks(), 1, "it is not deleted before the machine is gone from the list");
+        lab.a.open();
+    } else {
+        let (state, text) = lab.result(task);
+        assert_eq!(state, State::Ok, "{text}");
+    }
+    until("both sides agree", || lab.a.unsettled() == 0 && lab.b.unsettled() == 0 && lab.b.has_machine() && !lab.a.has_machine());
+    until("the location is clean", || { lab.a.run(lab.a.m().clean_leftovers()); drive.disks() == 0 });
+    assert_eq!(other.disks(), 0);
+    let vm = lab.b.m().view(VM).unwrap().vm;
+    assert!(vm.disks.iter().all(|d| d.place.is_none()) && vm.disks.len() == 2);
+    for i in 0..2 {
+        assert_eq!(lab.b.run(storage::made_from(&disk_path(&lab.b.dir(), i))).unwrap(), None, "it does not depend on what stayed behind");
+    }
+    // The template is free, and as it was.
+    let template = lab.a.m().clone();
+    assert_eq!(lab.a.run(template.links(200)).unwrap()["machines"], json!([]));
+    assert!(disk_path(&lab.a.data.join("vms/200"), 0).exists() && disk_path(&lab.a.data.join("vms/200"), 1).exists());
+    if !live {
+        lab.b.run(lab.b.m().start(VM)).unwrap();
+        until("the guest writes", || lab.b.number() > 50);
+    }
+    lab.check_numbers(&lab.b, last);
+    lab.b.run(lab.b.m().move_disk(VM, 0, fast())).unwrap();
+    assert_eq!(other.disks(), 1, "and it can go to a location of its new node");
+}
+
+#[test]
+fn a_running_machine_leaves_its_location() {
+    from_another_location(true, None);
+}
+
+#[test]
+fn a_stopped_machine_leaves_its_location() {
+    from_another_location(false, None);
+}
+
+#[test]
+fn a_dead_source_still_cleans_its_locations() {
+    from_another_location(true, Some("source moved"));
+    from_another_location(false, Some("source gone"));
+}
+
+#[test]
+fn a_move_at_a_time() {
+    let lab = Lab::new();
+    let _drive = Drive::new(&lab.a);
+    let (m, e) = (lab.a.m().clone(), lab.a.m().entry(VM).unwrap());
+    let there = || Some("fast".to_string());
+    {
+        let _busy = super::super::backup::Occupied::new(&e, super::super::backup::Job::Move);
+        assert!(lab.a.run(m.migrate(VM, lab.trip())).unwrap_err().message.contains("A disk of this machine is being moved"));
+        let check = lab.a.run(m.check_migration(VM, &lab.b_print())).unwrap();
+        assert!(check["reasons"][0].as_str().unwrap().contains("being moved"), "{check}");
+    }
+    let gate = lab.a.gate("source copying");
+    let task = lab.launch(lab.trip());
+    until("the copy begins", || *gate.here.borrow());
+    assert!(lab.a.run(m.move_disk(VM, 0, there())).unwrap_err().message.contains("to another node"));
+    gate.open.send_replace(true);
+    assert_eq!(lab.result(task).0, State::Ok);
+}
+
 #[test]
 fn moves_stopped_and_paused_machines() {
     let lab = Lab::new();
@@ -417,10 +534,20 @@ fn uefi_variables_travel() {
     lab.a.run(async {
         lab.a.m().update(VM, s).await.unwrap();
         lab.a.m().start(VM).await.unwrap();
-        // The firmware writes its variables during the first seconds.
-        tokio::time::sleep(Duration::from_secs(12)).await;
-        let before = std::fs::read(qemu::vars_path(&lab.a.dir())).unwrap();
-        assert!(before != std::fs::read(&lab.a.m().tools.uefi.as_ref().unwrap().1).unwrap(), "nothing was written");
+        // The firmware writes its variables during the first seconds: until it has been quiet for a while.
+        let empty = std::fs::read(&lab.a.m().tools.uefi.as_ref().unwrap().1).unwrap();
+        let (mut before, mut quiet) = (empty.clone(), 0);
+        for _ in 0..90 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let read = std::fs::read(qemu::vars_path(&lab.a.dir())).unwrap();
+            quiet = if read == before { quiet + 1 } else { 0 };
+            before = read;
+            if before != empty && quiet >= 10 {
+                break;
+            }
+        }
+        assert!(before != empty, "nothing was written");
+        assert!(quiet >= 10, "it never stops writing");
         let text = lab.a.m().migrate(VM, lab.trip()).await.unwrap();
         println!("{text}");
         assert!(before == std::fs::read(qemu::vars_path(&lab.b.dir())).unwrap());

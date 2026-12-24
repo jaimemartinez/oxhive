@@ -391,6 +391,39 @@ async fn image_upload_and_import() {
     assert_eq!(s.call("DELETE", "/api/imports/b.img", None).await.0, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn disks_in_other_locations() {
+    let s = Server::new().await;
+    let folder = s.data.with_extension("drive");
+    std::fs::create_dir(&folder).unwrap();
+    let list = s.json("/api/storage").await;
+    assert_eq!((list.as_array().unwrap().len(), &list[0]["name"], &list[0]["ready"]), (1, &Value::Null, &json!(true)));
+    s.task("POST", "/api/storage", Some(json!({ "name": "fast", "path": folder }))).await.unwrap();
+    assert!(s.task("POST", "/api/storage", Some(json!({ "name": "other", "path": s.data }))).await.is_err());
+
+    let mut v = vm(100);
+    v["disks"] = json!([{ "size_gib": 1, "location": "fast" }]);
+    s.task("POST", "/api/vms", Some(v.clone())).await.unwrap();
+    // The file is never chosen from outside, nor a location that does not exist.
+    v["disks"] = json!([{ "size_gib": 1, "place": { "location": "fast", "file": "../../x" } }]);
+    assert_eq!(s.call("POST", "/api/vms", Some(v)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(s.task("POST", "/api/vms/100/disks", Some(json!({ "size_gib": 1, "location": "../x" }))).await.unwrap_err().contains("no storage location"));
+    assert_eq!(s.json("/api/vms/100").await["disks"][0]["place"]["location"], "fast");
+    let fast = s.json("/api/storage").await[1].clone();
+    assert_eq!((&fast["disks"], &fast["promised"], &fast["machines"], &fast["problem"]), (&json!(1), &json!(1 << 30), &json!([100]), &Value::Null));
+    assert!(fast["free"].as_u64().unwrap() > 0 && fast["free"].as_u64() < fast["total"].as_u64() && fast["written"].as_u64().unwrap() > 0);
+    assert!(s.task("DELETE", "/api/storage/fast", None).await.unwrap_err().contains("1 disks"));
+
+    assert_eq!(s.call("POST", "/api/vms/100/disks/0/move", Some(json!({}))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "the data folder must be asked for");
+    assert_eq!(s.call("POST", "/api/vms/100/move/cancel", None).await.0, StatusCode::CONFLICT);
+    s.task("POST", "/api/vms/100/disks/0/move", Some(json!({ "location": null }))).await.unwrap();
+    assert_eq!(s.json("/api/vms/100").await["disks"], json!([{ "size_gib": 1, "bus": "virtio" }]));
+    s.task("DELETE", "/api/storage/fast", None).await.unwrap();
+    assert_eq!(s.json("/api/storage").await.as_array().unwrap().len(), 1);
+    s.manager.disconnect().await;
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pairs_with_other_nodes_and_checks_before_migrating() {
     let s = Server::new().await;

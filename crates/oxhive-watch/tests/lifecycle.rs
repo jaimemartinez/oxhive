@@ -15,7 +15,7 @@ fn vm(status: &str) -> Vm {
 
 fn feed(vms: Vec<Vm>) -> Feed {
     let node = Node { hostname: Some("hive1".into()), version: "1".into(), uptime: 5, cores: 4, cpu_percent: 50.0, memory_total: 8 * GIB, memory_used: GIB };
-    let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB }];
+    let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB, problem: None }];
     Feed { node, stores, vms, backups: Some(Backups::default()), backups_error: None, tasks: vec![] }
 }
 
@@ -328,6 +328,21 @@ fn disk_space() {
     free(&mut l, 130);
     l.pass(900);
     assert_eq!(l.mail(), [[ev("disk_space:machines", "ended")]]);
+}
+
+#[test]
+fn storage_locations() {
+    let mut l = Lab::new(vec![]);
+    l.feed().stores.push(Store { name: "location-nas".into(), total: 0, free: 0, problem: Some("Location nas does not answer".into()) });
+    l.pass(600);
+    assert_eq!(l.firing(), ["disk_space:location-nas"], "without its figures there is still an alert");
+    let s = l.feed().stores.last_mut().unwrap();
+    (s.problem, s.total, s.free) = (None, 100 * GIB, 50 * GIB);
+    l.pass(900);
+    assert!(l.firing().is_empty());
+    l.feed().stores.last_mut().unwrap().free = 5 * GIB;
+    l.pass(600);
+    assert_eq!(l.firing(), ["disk_space:location-nas"]);
 }
 
 #[test]

@@ -343,7 +343,13 @@ impl Manager {
         // next server closes and deletes both.
         let dir = self.building().map_err(|e| anyhow::anyhow!(e.message))?;
         let repo = { let first = self.first.clone(); blocking(move || first.get()).await? };
-        self.fill(&dir.0, repo, b, &vm, busy.clone()).await?;
+        // Always in the data folder, wherever the original has them: that is where there was room.
+        let mut files = vec![];
+        self.fill(&dir.0, repo, b, &mut vm, &[None], &mut files, busy.clone()).await?;
+        let mut drives = vec![];
+        for (i, f) in files.iter().enumerate() {
+            drives.push(self.drive(i, f.path.clone()).await.map_err(|e| anyhow::anyhow!(e.message))?);
+        }
         if let Err(e) = self.check_security(&vm.settings) {
             return Ok((Outcome::Unfinished, e.message, None));
         }
@@ -364,7 +370,7 @@ impl Manager {
         };
         let args = |qmp: &Endpoint| {
             // Without its name, which is the one of the original.
-            let mut a = build_args(&vm, &dir.0, &self.iso_dir(), qmp, &self.accel, code).split_off(2);
+            let mut a = build_args(&vm, &dir.0, &drives, &self.iso_dir(), qmp, &self.accel, code).split_off(2);
             // The last card lets a system that knows it say that its kernel gave up.
             a.extend(["-action", "reboot=shutdown,shutdown=pause,panic=pause", "-device", "pvpanic-pci"].map(String::from));
             a
@@ -555,6 +561,21 @@ mod tests {
         again.delete_backup(Place::First, good.clone()).await.unwrap();
         assert!(again.trial_state(&good).is_null() && again.trial_screen(&good).await.is_err());
         assert_eq!(std::fs::read_dir(lab.1.join("trials")).unwrap().count(), 4, "three pictures and the results");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_test_does_not_touch_the_location_of_the_original() {
+        let d = super::super::storage::tests::Drives::new().await;
+        let m = &d.lab.0;
+        m.move_disk(100, 0, Some("a".into())).await.unwrap();
+        let id = backup_with(&d.lab, &system()).await;
+        let original = d.files("a");
+        let before = std::fs::read(&original[0]).unwrap();
+        m.try_with(id, SHORT).await.unwrap();
+        assert_eq!((d.count("a").await, d.files("a")), (1, original.clone()));
+        assert!(std::fs::read(&original[0]).unwrap() == before);
+        assert_eq!(folders(&d.lab), ["100"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -47,6 +47,39 @@ pub struct Disk {
     pub size_gib: u64,
     #[serde(default)]
     pub bus: Bus,
+    /// None while it is in the folder of its machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
+}
+
+/// Where a disk is, in a storage location.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    pub location: String,
+    /// Inside the folder of the location for disks, with `/`.
+    pub file: String,
+    /// Machine whose disk this one was made from. The disk says so too, but its location may be
+    /// absent, and then nobody could tell whether that machine may change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<u32>,
+}
+
+/// What is asked for. Files are always chosen here, never by whoever asks.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewDisk {
+    pub size_gib: u64,
+    #[serde(default)]
+    pub bus: Bus,
+    /// None for the data folder.
+    #[serde(default)]
+    pub location: Option<String>,
+}
+
+impl NewDisk {
+    pub fn at(&self, place: Option<Place>) -> Disk {
+        Disk { size_gib: self.size_gib, bus: self.bus, place }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -335,7 +368,7 @@ mod tests {
     fn rejects_out_of_range_and_duplicate_ports() {
         assert!(Settings { cores: 0, ..settings() }.validate().is_err());
         assert!(Settings { memory_mib: 1, ..settings() }.validate().is_err());
-        assert!(Disk { size_gib: 0, bus: Bus::Sata }.validate().is_err());
+        assert!(NewDisk::default().at(None).validate().is_err());
         assert!(Settings { tpm: true, ..settings() }.validate().is_err());
         assert!(Settings { secure_boot: true, ..settings() }.validate().is_err());
         Settings { tpm: true, secure_boot: true, firmware: Firmware::Uefi, ..settings() }.validate().unwrap();

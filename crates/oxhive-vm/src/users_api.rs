@@ -102,6 +102,11 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/imports/{name}/cancel", Node(Administrator)),
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
+    ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
+    ("POST", "/vms/{id}/move/cancel", Vm(Administrator)),
+    ("GET", "/storage", Need::Some(Viewer)),
+    ("POST", "/storage", Node(Administrator)),
+    ("DELETE", "/storage/{name}", Node(Administrator)),
     ("GET", "/vms/{id}/snapshots", Vm(Viewer)),
     ("POST", "/vms/{id}/snapshots", Vm(Operator)),
     ("DELETE", "/vms/{id}/snapshots/{name}", Vm(Operator)),
@@ -283,6 +288,15 @@ pub async fn links(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<V
         list.retain(|m| !hidden(m));
     }
     Ok(Json(v))
+}
+
+/// Space and disks would give away the other machines: only what is needed to choose one.
+pub async fn storage(State(app): State<App>) -> Json<Vec<Value>> {
+    let all = app.manager.storage().await;
+    if me().access.everywhere() {
+        return Json(all);
+    }
+    Json(all.into_iter().map(|s| json!({ "name": s["name"], "ready": s["ready"] })).collect())
 }
 
 pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {

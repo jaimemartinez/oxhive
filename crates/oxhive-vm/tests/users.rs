@@ -172,7 +172,7 @@ async fn each_role_reaches_only_its_routes() {
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen") => "nyyy",
         ("GET", _) => "yyyy",
-        ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize") => "nnyy",
+        ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/move/cancel") => "nnyy",
         (_, p) if p.starts_with("/vms/") => "nyyy",
         ("POST", p) if p == "/backups/{backup}/restore" || p.starts_with("/backups/{backup}/trial") || p.starts_with("/backups/copy") => "nynn+",
         // The one made up belongs to nobody.
@@ -252,7 +252,7 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
     assert_eq!(s.get(&ana, "/vms/200").await["address_of"], json!(null));
 
     let mut seen = String::new();
-    for path in ["/vms", "/history", "/tasks", "/backups", "/node", "/isos", "/me"] {
+    for path in ["/vms", "/history", "/tasks", "/backups", "/node", "/isos", "/me", "/storage"] {
         let v = s.get(&ana, path).await;
         assert!(!v.to_string().contains("101"), "{path}: {v}");
         seen += &v.to_string();
@@ -261,6 +261,7 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
     let v = s.get(&ana, "/vms").await;
     assert_eq!(v.as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>(), [100, 200]);
     assert_eq!(s.get(&ana, "/node").await["memory_used"], json!(null), "it would show the load of the others");
+    assert_eq!(s.get(&ana, "/storage").await, json!([{ "name": null, "ready": true }]), "the space would show the disks of the others");
     // Machines linked to one of theirs, or the template of theirs, may belong to others.
     s.done(&s.admin, "PUT", "/vms/100/template", Some(json!({ "active": true }))).await;
     s.done(&s.admin, "POST", "/vms/100/clone", Some(json!({ "name": "linked", "id": 102, "linked": true }))).await;

@@ -3,7 +3,7 @@
 use crate::auth::{Auth, Login, SESSION_SECS};
 use crate::error::{Error, Result};
 use crate::manager::{Input, Manager, NewClone, NewImport, Place, Policy, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
-use crate::model::{Disk, Settings, check_iso_name};
+use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
 use crate::nodes::Peer;
@@ -79,6 +79,10 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/security", put(set_security))
         .route("/vms/{id}/disks", post(add_disk))
         .route("/vms/{id}/disks/{index}/resize", post(resize_disk))
+        .route("/vms/{id}/disks/{index}/move", post(move_disk))
+        .route("/vms/{id}/move/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_disk_move(id).map(|_| StatusCode::NO_CONTENT)))
+        .route("/storage", get(users_api::storage).post(add_location))
+        .route("/storage/{name}", delete(remove_location))
         .route("/vms/{id}/snapshots", get(list_snapshots).post(create_snapshot))
         .route("/vms/{id}/snapshots/{name}", delete(delete_snapshot))
         .route("/vms/{id}/snapshots/{name}/rollback", post(rollback_snapshot))
@@ -142,6 +146,7 @@ pub fn router(app: App) -> Router {
         .route("/networks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/networks.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
+        .route("/storage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/storage.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
         .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
@@ -240,10 +245,13 @@ struct Restore {
     /// Gives it a network address of its own instead of the one it had.
     #[serde(default)]
     new_address: bool,
+    /// One for all the disks or one for each; if empty, where they were.
+    #[serde(default)]
+    locations: Vec<Option<String>>,
 }
 
 async fn restore_backup(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
-    app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address).await.map(|_| ()) })
+    app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address, r.locations).await.map(|_| ()) })
 }
 
 async fn try_backup(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
@@ -279,7 +287,7 @@ async fn delete_copy(State(app): State<App>, Path(backup): Path<String>) -> Acce
 }
 
 async fn restore_copy(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
-    app.run(&format!("restore second copy {backup}"), None, |m| async move { m.restore_from(Place::Copy, backup, r.id, r.new_address).await.map(|_| ()) })
+    app.run(&format!("restore second copy {backup}"), None, |m| async move { m.restore_from(Place::Copy, backup, r.id, r.new_address, r.locations).await.map(|_| ()) })
 }
 
 /// To create an encrypted repository where there is none. The recovery key is given only in the
@@ -369,7 +377,7 @@ struct NewVm {
     id: Option<u32>,
     settings: Settings,
     #[serde(default)]
-    disks: Vec<Disk>,
+    disks: Vec<NewDisk>,
     #[serde(default)]
     guest: Option<NewGuest>,
 }
@@ -451,7 +459,7 @@ async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) 
     })
 }
 
-async fn add_disk(State(app): State<App>, Path(id): Path<u32>, Json(d): Json<Disk>) -> Result<Accepted> {
+async fn add_disk(State(app): State<App>, Path(id): Path<u32>, Json(d): Json<NewDisk>) -> Result<Accepted> {
     app.manager.view(id)?;
     Ok(app.run("add disk", Some(id), |m| async move { m.add_disk(id, d).await }))
 }
@@ -468,6 +476,38 @@ async fn resize_disk(
 ) -> Result<Accepted> {
     app.manager.view(id)?;
     Ok(app.run("grow disk", Some(id), |m| async move { m.resize_disk(id, index, b.size_gib).await }))
+}
+
+// ---- Storage locations ----
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Move {
+    /// Null for the data folder. It must be said: by mistake a disk would move there.
+    #[serde(deserialize_with = "Option::deserialize")]
+    location: Option<String>,
+}
+
+async fn move_disk(State(app): State<App>, Path((id, index)): Path<(u32, usize)>, Json(b): Json<Move>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    Ok(app.run(&format!("move disk {index}"), Some(id), |m| async move { m.move_disk(id, index, b.location).await }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewLocation {
+    name: String,
+    path: String,
+}
+
+async fn add_location(State(app): State<App>, Json(b): Json<NewLocation>) -> Accepted {
+    let action = format!("add storage location {}", b.name.escape_debug());
+    app.run(&action, None, |m| async move { m.add_location(&b.name, &b.path).await })
+}
+
+async fn remove_location(State(app): State<App>, Path(name): Path<String>) -> Accepted {
+    let action = format!("remove storage location {}", name.escape_debug());
+    app.run(&action, None, |m| async move { m.remove_location(&name).await })
 }
 
 #[derive(Deserialize)]

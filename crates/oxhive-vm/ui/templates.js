@@ -2,6 +2,7 @@
 
 import { api, ask, attempt, btn, bytes, fail, field, h, icon, openDialog, pct, run, select } from "./lib.js";
 import { copyNote } from "./security.js";
+import { copiedField, locationField, readCopied, readLocation } from "./storage.js";
 import { everywhere } from "./users.js";
 import { meter, table } from "./widgets.js";
 
@@ -71,13 +72,14 @@ function copy(vm, linked) {
   return openDialog(vm.template ? `New machine from ${vm.settings.name}` : `Copy ${vm.settings.name}`, [
     group("Machine", field("Name", "name", NAME), field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
       vm.template && select("Disks", "disks", [["linked", "Linked, stores only the differences"], ["full", "Full copy, independent"]], linked ? "linked" : "full"),
+      copiedField("The same place as the original"),
       h("p", { class: "muted" }, vm.template ? "While there are machines linked to a template, it cannot be deleted or changed." : "It gets its own network address. Snapshots and published ports are not copied."),
       copyNote(vm)),
     guestFields(guest, inherit ? "Same as the original, with a new host name" : "None", fixed),
   ], "Create", (f) => {
     if (fixed && f.get("guest") !== "set") throw new Error("The original has a fixed address: set the configuration of the copy");
     const g = readGuest(f, f.get("name"));
-    return post(`/vms/${vm.id}/clone`, { name: f.get("name"), id: f.get("id") ? Number(f.get("id")) : null, linked: f.get("disks") === "linked", ...(g && { guest: g }) });
+    return post(`/vms/${vm.id}/clone`, { name: f.get("name"), id: f.get("id") ? Number(f.get("id")) : null, linked: f.get("disks") === "linked", locations: readCopied(f), ...(g && { guest: g }) });
   }, { wide: true });
 }
 
@@ -85,7 +87,7 @@ const setTemplate = (vm, active) => run(`/vms/${vm.id}/template`, { method: "PUT
 
 /** Actions for the menu of a machine; the ones that do not apply are left out. */
 export function templateActions(vm) {
-  const off = vm.status === "stopped", idle = off && !vm.backup && !vm.clone;
+  const off = vm.status === "stopped", idle = off && !vm.backup && !vm.clone && !vm.disk_move;
   return {
     clone: vm.clone ? { label: "Cancel copy", icon: "stop", run: () => attempt(api(`/vms/${vm.id}/clone/cancel`, { method: "POST" })) }
       : { label: vm.template ? "Full copy…" : "Copy…", icon: "vm", enabled: idle && everywhere("administrator"), run: () => copy(vm, false) },
@@ -125,13 +127,14 @@ const importDialog = async (image) => {
       field("Memory", "memory", { type: "number", min: 64, max: 1048576, required: !ova, placeholder: absent, value: ova ? "" : 2048 }, "MiB"),
       select("Firmware", "firmware", [...(ova ? [["", "From the image"]] : []), ["bios", "Legacy BIOS"], ...(node.uefi_supported ? [["uefi", "UEFI"]] : [])], ova ? "" : "bios"),
       select("Disk bus", "bus", [["sata", "SATA, most compatible"], ["virtio", "VirtIO, fastest"]], "sata"),
+      locationField(),
       h("p", { class: "muted" }, "Choose the firmware the system was installed with. The disks are converted and the uploaded file is deleted at the end.")),
     guestFields(null, "None"),
   ], "Import", (f) => {
     const number = (k) => (f.get(k) ? Number(f.get(k)) : null);
     // Without waiting for it: the progress is on the page.
     attempt(post(`/imports/${encodeURIComponent(image.name)}`, {
-      name: f.get("name") || null, cores: number("cores"), memory_mib: number("memory"), firmware: f.get("firmware") || null, bus: f.get("bus"), guest: readGuest(f, f.get("name") || stem),
+      name: f.get("name") || null, cores: number("cores"), memory_mib: number("memory"), firmware: f.get("firmware") || null, bus: f.get("bus"), locations: [readLocation(f)], guest: readGuest(f, f.get("name") || stem),
     }));
   }, { wide: true });
 };

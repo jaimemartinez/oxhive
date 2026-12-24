@@ -286,6 +286,10 @@ fn plain(e: Error) -> anyhow::Error {
     anyhow::anyhow!(e.message)
 }
 
+fn without_places(vm: &mut Vm) {
+    vm.disks.iter_mut().for_each(|d| d.place = None);
+}
+
 fn mirror(disk: usize) -> String {
     format!("mirror{disk}")
 }
@@ -339,7 +343,7 @@ fn is_known(name: &str) -> bool {
     let numbered = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)).is_some_and(|n| n.parse::<usize>().is_ok())
     };
-    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "seed.iso", "efi-vars.old.fd"].contains(&name)
+    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "seed.iso", "efi-vars.old.fd", "moving.json"].contains(&name)
         || name.ends_with(".sock")
         || name.ends_with(".tmp")
         || numbered("disk-", ".qcow2")
@@ -651,8 +655,11 @@ impl Manager {
 
     /// Describes the machine, with everything on this side that prevents moving it. Changes nothing.
     async fn offer(&self, e: &Entry) -> Result<(Offer, Vec<String>)> {
-        let (vm, dir) = (e.vm(), self.vm_dir(e.vm().id));
+        let (mut vm, dir) = (e.vm(), self.vm_dir(e.vm().id));
         let mut no = vec![];
+        if self.has_disk_move(vm.id) {
+            no.push("A disk of it is being moved to another storage location".into());
+        }
         if let Err(linked) = self.require_unlinked(vm.id) {
             no.push(format!("{}, so they would stop working", linked.message));
         }
@@ -673,11 +680,13 @@ impl Manager {
                 images.push(b.map(|b| b["inserted"]["image"].clone()).unwrap_or_default());
             }
         } else {
-            for i in 0..vm.disks.len() {
-                let out = qemu::img(&self.tools, ["info".as_ref(), "--output=json".as_ref(), disk_path(&dir, i).as_os_str()]).await?;
+            for d in self.drives(&vm).await? {
+                let out = qemu::img(&self.tools, ["info".as_ref(), "--output=json".as_ref(), d.path.as_os_str()]).await?;
                 images.push(serde_json::from_str(&out)?);
             }
         }
+        // The locations of this node mean nothing there.
+        without_places(&mut vm);
         let mut offer = Offer { disks: vec![], used: 0, iso: None, uefi: None, live: None, vm };
         let mut names = std::collections::BTreeSet::new();
         for (i, image) in images.iter().enumerate() {
@@ -746,7 +755,7 @@ impl Manager {
         if let Err(e) = self.check_security(s) {
             no.push(e.message);
         }
-        if vm.disks.len() > MAX_DISKS || vm.disks.len() != o.disks.len() || vm.disks.iter().any(|d| d.validate().is_err()) {
+        if vm.disks.iter().any(|d| d.place.is_some()) || vm.disks.len() > MAX_DISKS || vm.disks.len() != o.disks.len() || vm.disks.iter().any(|d| d.validate().is_err()) {
             no.push("Its disks are not valid here".into());
         }
         if let Err(e) = self.pick_id(Some(vm.id)) {
@@ -958,7 +967,7 @@ impl Manager {
         reached(&self.data, "source prepared").await;
 
         let engine = if r.live { Engine::Vm(e.clone()) } else {
-            let images: Vec<_> = (0..count).map(|i| disk_path(&dir, i)).collect();
+            let images: Vec<_> = self.drives(&e.vm()).await.map_err(plain)?.into_iter().map(|d| d.path).collect();
             Engine::Helper(Box::new(tokio::sync::Mutex::new(self.helper(&dir, &images, false).await?.0)))
         };
         let mut tunnels = JoinSet::new();
@@ -1023,7 +1032,8 @@ impl Manager {
             e.op.lock().await
         };
         m.phase("handing over", 0, 0);
-        let vm = e.vm();
+        let mut vm = e.vm();
+        without_places(&mut vm);
         let switch = async {
             for i in 0..count {
                 engine.exec("block-job-set-speed", json!({ "device": mirror(i), "speed": 0 })).await?;
@@ -1230,12 +1240,17 @@ impl Manager {
             }
             // Out of the way in one step, because the id may be used again.
             if self.vm_dir(id).exists() {
+                // Read from disk: a previous attempt may have taken it off the list already.
+                if let Ok(b) = std::fs::read(self.vm_dir(id).join("config.json")) {
+                    self.forget_disks(&serde_json::from_slice(&b)?).map_err(plain)?;
+                }
                 std::fs::rename(self.vm_dir(id), &trash)?;
             }
             self.mark(m, |r| r.stage = Gone)?;
             reached(&self.data, "source gone").await;
         }
         remove_dir(&trash)?;
+        self.clean_leftovers().await;
         // The machine is already where it must be: the rest can wait for the next round.
         if self.ask_node(&r.node, Ask::Forget { id: r.id.clone() }).await.is_ok() {
             self.drop_move(m)?;
@@ -1408,7 +1423,7 @@ impl Manager {
         }
     }
 
-    async fn arrive(&self, peer: &Peer, id: String, offer: Offer, vars: Vec<u8>, mine: &mut Option<Arc<Move>>) -> anyhow::Result<()> {
+    async fn arrive(self: &Arc<Self>, peer: &Peer, id: String, offer: Offer, vars: Vec<u8>, mine: &mut Option<Arc<Move>>) -> anyhow::Result<()> {
         // It becomes the name of a file.
         ensure!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && self.find_move(&id).is_none(), "invalid migration");
         let guard = self.create.lock().await;
@@ -1433,9 +1448,10 @@ impl Manager {
 
         let mut images = vec![];
         for (i, size) in offer.disks.iter().enumerate() {
-            let (path, size) = (disk_path(&dir, i), size.to_string());
-            qemu::img(&self.tools, ["create".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
-            images.push(path);
+            // In the data folder, wherever they were. It waits if a file with that name is being cleaned.
+            let new = self.allot(&dir, i, &vm.settings.name, None).await.map_err(plain)?;
+            self.create_image(&new.path, Some(*size), None).await.map_err(plain)?;
+            images.push(new.path.clone());
         }
         if !vars.is_empty() {
             write_atomic(&qemu::vars_path(&dir), &vars)?;
@@ -1469,7 +1485,7 @@ impl Manager {
         // From here on it counts among the machines that are arriving, which keep their ports.
         let mut plugged = vm.clone();
         let _ports = self.plug(&mut plugged).await.map_err(plain)?;
-        let mut args = build_args(&plugged, dir, &self.iso_dir(), &endpoint, std::slice::from_ref(&live.accel), code);
+        let mut args = build_args(&plugged, dir, &self.drives(vm).await.map_err(plain)?, &self.iso_dir(), &endpoint, std::slice::from_ref(&live.accel), code);
         for (option, value) in [("-machine", &live.machine), ("-cpu", &live.cpu)] {
             // Values from another node: they must not carry more options with them.
             ensure!(crate::model::is_safe_name(value, 64), "invalid {option} from the source");
@@ -1663,6 +1679,8 @@ impl Manager {
             ensure!(e.runtime().is_none(), "The machine is running here");
             self.mark(m, |r| r.stage = Refused)?;
             self.vms.write().unwrap().remove(&r.vm.id);
+            // It may have been given disks in other locations since it arrived.
+            self.forget_disks(&e.vm()).map_err(plain)?;
         } else if remember && r.stage != Refused {
             self.mark(m, |r| r.stage = Refused)?;
         }

@@ -237,6 +237,11 @@ fn space(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed, a
         m.space.retain(|name, _| feed.stores.iter().any(|s| s.name == *name));
     }
     for s in &feed.stores {
+        let of = s.name.strip_prefix("location-").map_or(format!("the {}", s.name), |l| format!("storage location {l}"));
+        if let Some(why) = &s.problem {
+            f.problems.push(Problem { rule: Rule::DiskSpace, subject: s.name.clone(), title: format!("The drive of {of} is not available"), detail: format!("{why}."), acceptable: false });
+            continue;
+        }
         let history = m.space.entry(s.name.clone()).or_default();
         history.add(now, s.total, s.free);
         // It takes more to end than to start, so that it does not go back and forth.
@@ -252,7 +257,7 @@ fn space(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed, a
                 detail += &format!(" At the present rate it will be full in about {:.0} hours.", h.max(1.0));
             }
             detail += " A machine that cannot write is paused.";
-            f.problems.push(Problem { rule: Rule::DiskSpace, subject: s.name.clone(), title: format!("The drive of the {} is running out of space", s.name), detail, acceptable: false });
+            f.problems.push(Problem { rule: Rule::DiskSpace, subject: s.name.clone(), title: format!("The drive of {of} is running out of space"), detail, acceptable: false });
         }
     }
 }

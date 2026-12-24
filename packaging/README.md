@@ -56,6 +56,10 @@ RequiresMountsFor=/mnt/backups
 ReadWritePaths=/mnt/backups
 ```
 
+Storage locations on other drives need `ReadWritePaths` too, with a hyphen
+(`ReadWritePaths=-/mnt/disks`) and without `RequiresMountsFor`, so that the machines on other drives start
+even if that one is missing.
+
 **Cards connected to a bridge do not work with this unit**: QEMU needs for that a helper
 that runs as root, and the unit forbids it. NAT and published ports do work.
 

@@ -48,6 +48,7 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
     let vms = serde_json::to_value(app.manager.list())?;
     let vms: Vec<Value> = vms.as_array().into_iter().flatten().map(|v| machine(v, &tasks)).collect();
     let mut stores: Vec<Value> = space("machines", app.manager.data.clone()).into_iter().collect();
+    stores.extend(app.manager.storage_seen().iter().filter_map(location));
     let (backups, error) = match backups(&app, &pending).await {
         Ok((b, drive)) => {
             stores.extend(drive);
@@ -62,10 +63,18 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
     Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "backups": backups, "backups_error": error, "tasks": tasks })))
 }
 
+/// One that is not there has no space, but it has a reason.
+fn location(l: &Value) -> Option<Value> {
+    let n = |k: &str| l[k].as_u64().unwrap_or(0);
+    Some(json!({ "name": format!("location-{}", l["name"].as_str()?), "total": n("total"), "free": n("free"), "problem": l["problem"] }))
+}
+
 fn machine(v: &Value, tasks: &[Task]) -> Value {
     let id = v["id"].as_u64().unwrap_or(0) as u32;
+    // The interface shows it as paused, but nobody paused it.
+    let status = if v["problem"].is_null() { &v["status"] } else { &json!("io-error") };
     json!({
-        "id": id, "name": v["settings"]["name"], "status": v["status"], "waiting": v["waiting"],
+        "id": id, "name": v["settings"]["name"], "status": status, "waiting": v["waiting"],
         "cores": v["settings"]["cores"], "cpu_percent": v["cpu_percent"], "memory": v["settings"]["memory_mib"].as_u64().unwrap_or(0) << 20,
         "memory_used": v["memory_used"], "started": v["started"], "disks": v["disks"].as_array().map_or(0, Vec::len),
         "stop_asked": stop_asked(id, tasks, now()),
@@ -225,6 +234,12 @@ mod tests {
         assert!(asked(&[task(1, "shut down", Some(1900), TaskState::Error)]));
         assert!(!asked(&[task(1, "shut down", Some(1000), TaskState::Error)]));
         assert!(!stop_asked(101, &[ok("shut down")], 2000));
+    }
+
+    #[test]
+    fn a_disk_error_is_not_a_pause() {
+        let v = |problem: Value| machine(&json!({ "id": 100, "status": "paused", "problem": problem }), &[])["status"].clone();
+        assert_eq!((v(Value::Null), v(json!("no space"))), (json!("paused"), json!("io-error")));
     }
 
     #[test]

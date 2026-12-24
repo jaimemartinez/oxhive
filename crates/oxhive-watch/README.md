@@ -19,7 +19,7 @@ documents every option. Without destinations, alerts only show in the interface.
 | Rule | When | Must last |
 |---|---|---|
 | `vm_stopped` | A machine that was running is stopped and nobody asked Oxhive for it, or QEMU halted it | 30 s |
-| `disk_space` | Less than 10% free, or full within 24 hours at the rate of the last 6 hours and of the last one | 5 min |
+| `disk_space` | In the drive of the machines, of the backups or of a storage location: it is not available, less than 10% free, or full within 24 hours at the rate of the last 6 hours and of the last one | 5 min |
 | `backup` | A damaged backup or, with automatic backups on, none good for one and a half intervals (between 2 and 24 hours of margin) | 1 min |
 | `backup_store` | The backups, or some record, cannot be read | 10 min |
 | `module` | The supervisor gave up on a module, it failed 3 times in a row or it does not answer | 1 min |
