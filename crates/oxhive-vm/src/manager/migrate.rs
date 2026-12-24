@@ -1240,6 +1240,7 @@ impl Manager {
             }
             // Out of the way in one step, because the id may be used again.
             if self.vm_dir(id).exists() {
+                self.release_id(id).await.map_err(plain)?;
                 // Read from disk: a previous attempt may have taken it off the list already.
                 if let Ok(b) = std::fs::read(self.vm_dir(id).join("config.json")) {
                     self.forget_disks(&serde_json::from_slice(&b)?).map_err(plain)?;
@@ -1677,6 +1678,7 @@ impl Manager {
             let e = self.entry(r.vm.id).map_err(plain)?;
             let _op = e.op.lock().await;
             ensure!(e.runtime().is_none(), "The machine is running here");
+            self.release_id(r.vm.id).await.map_err(plain)?;
             self.mark(m, |r| r.stage = Refused)?;
             self.vms.write().unwrap().remove(&r.vm.id);
             // It may have been given disks in other locations since it arrived.

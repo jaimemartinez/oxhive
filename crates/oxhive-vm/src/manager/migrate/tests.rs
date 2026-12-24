@@ -51,6 +51,8 @@ enum Wire {
 }
 
 struct Side {
+    /// The ids that could be used again, on disk: whoever does this may die too.
+    released: PathBuf,
     data: PathBuf,
     rt: Option<Tokio>,
     m: Option<Arc<Manager>>,
@@ -62,7 +64,7 @@ impl Side {
     fn new(name: &str) -> Self {
         let data = std::env::temp_dir().join(format!("oxhive-move-{name}-{}", crate::auth::random_hex(6).unwrap()));
         std::fs::create_dir_all(&data).unwrap();
-        let mut s = Self { tasks: Arc::new(Tasks::load(data.join("tasks.jsonl"))), data, rt: None, m: None, port: 0 };
+        let mut s = Self { released: data.join("released"), tasks: Arc::new(Tasks::load(data.join("tasks.jsonl"))), data, rt: None, m: None, port: 0 };
         s.open();
         s
     }
@@ -73,6 +75,10 @@ impl Side {
         let (m, port) = rt.block_on(async move {
             let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
             let m = Manager::new(data.clone(), data.join("backups"), Tools::find(None).unwrap(), vec![accel]).unwrap();
+            m.on_release(Arc::new(move |id| {
+                assert!(data.join("vms").join(id.to_string()).exists(), "the id was already free");
+                Ok(std::fs::write(data.join("released"), id.to_string())?)
+            }));
             let l = loop {
                 match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
                     Ok(l) => break l,
@@ -333,8 +339,12 @@ async fn carry_wire(mut a: tokio::net::TcpStream, to: u16, mut state: watch::Rec
             let mut buf = vec![0; 1 << 16];
             while let Ok(n @ 1..) = r.read(&mut buf).await {
                 // What was on its way when the wire went silent is lost, not late.
-                if *s.borrow_and_update() == Wire::Silent {
-                    std::future::pending::<()>().await;
+                let now = *s.borrow_and_update();
+                match now {
+                    Wire::Silent => std::future::pending::<()>().await,
+                    // Nothing sent after the cut arrives, even if this task hears of both at once.
+                    Wire::Cut => return,
+                    Wire::Up => {}
                 }
                 if w.write_all(&buf[..n]).await.is_err() {
                     break;
@@ -350,6 +360,7 @@ async fn carry_wire(mut a: tokio::net::TcpStream, to: u16, mut state: watch::Rec
     }
 }
 
+#[track_caller]
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let since = Instant::now();
     while !f() {
@@ -671,7 +682,11 @@ fn fault(point: &'static str, fault: Fault, expect: Expect) {
     let at_source = point.starts_with("source");
     let gate = if at_source { lab.a.gate(point) } else { lab.b.gate(point) };
     let id = lab.launch(lab.trip());
-    until(&name, || *gate.here.borrow());
+    until(&name, || {
+        let done = lab.a.tasks.get(id).filter(|t| t.ended.is_some() && !*gate.here.borrow());
+        assert!(done.is_none(), "{name}: it ended before getting there: {:?}", done.unwrap().message);
+        *gate.here.borrow()
+    });
     assert!(lab.running() <= 1, "{name}: both run");
     match fault {
         KillSource => lab.a.kill(),
@@ -715,6 +730,7 @@ fn fault(point: &'static str, fault: Fault, expect: Expect) {
     }
     let has = lab.settled();
     assert_eq!(std::ptr::eq(has, &lab.b), expect == Target, "{name}");
+    assert_eq!(lab.a.released.exists(), expect == Target, "{name}: who had access to the machine");
     if fault != KillSource {
         let (state, text) = lab.result(id);
         assert!(expect == Target || state == State::Error, "{name}: {text}");

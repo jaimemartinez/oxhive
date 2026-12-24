@@ -170,6 +170,9 @@ pub enum Button {
     WheelDown,
 }
 
+/// What to do before an id may be used again.
+pub type Release = Arc<dyn Fn(u32) -> Result<()> + Send + Sync>;
+
 pub struct Manager {
     pub data: PathBuf,
     first: Arc<Vault>,
@@ -191,6 +194,7 @@ pub struct Manager {
     pub nodes: Nodes,
     moves: Mutex<BTreeMap<String, Arc<migrate::Move>>>,
     ports: ports::Ports,
+    on_release: std::sync::OnceLock<Release>,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -318,6 +322,7 @@ impl Manager {
             autostart: Default::default(),
             storage,
             ports: Default::default(),
+            on_release: Default::default(),
         }))
     }
 
@@ -557,6 +562,19 @@ impl Manager {
         }
     }
 
+    pub fn on_release(&self, f: Release) {
+        let _ = self.on_release.set(f);
+    }
+
+    /// To be called while the folder of the machine still keeps its id: whoever had access to
+    /// this machine must not get it to the next one, even if the server dies here.
+    async fn release_id(&self, id: u32) -> Result<()> {
+        match self.on_release.get().cloned() {
+            Some(f) => tokio::task::spawn_blocking(move || f(id)).await?,
+            None => Ok(()),
+        }
+    }
+
     pub async fn create(self: &Arc<Self>, id: Option<u32>, mut settings: Settings, disks: Vec<NewDisk>) -> Result<u32> {
         settings.validate()?;
         self.check_iso(&settings)?;
@@ -635,6 +653,10 @@ impl Manager {
         tpm::settle(&self.vm_dir(id)).await;
         // Removed from the list first so that nobody starts it half-deleted.
         self.vms.write().unwrap().remove(&id);
+        if let Err(err) = self.release_id(id).await {
+            self.vms.write().unwrap().insert(id, e.clone());
+            return Err(err);
+        }
         if let Err(err) = tokio::fs::remove_dir_all(self.vm_dir(id)).await {
             if self.vm_dir(id).join("config.json").exists() {
                 self.vms.write().unwrap().insert(id, e.clone());

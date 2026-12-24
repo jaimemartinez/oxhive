@@ -155,12 +155,6 @@ async fn main() -> Result<()> {
             tokio::spawn(manager.clone().schedule_trials(tasks.clone()));
             let autostart = tokio::spawn(manager.clone().autostart(tasks.clone()));
 
-            let moves = tokio::spawn(manager.clone().follow_moves(tasks.clone()));
-            if let Some(address) = node_listen {
-                let l = tokio::net::TcpListener::bind(address).await.with_context(|| format!("could not listen at {address} for other nodes"))?;
-                tokio::spawn(manager.clone().serve_nodes(l, tasks.clone()));
-            }
-
             let listener = tokio::net::TcpListener::bind(listen).await?;
             println!("Oxhive at http://{}  (data: {})", listener.local_addr()?, data.display());
             if let Some(p) = generated {
@@ -168,7 +162,13 @@ async fn main() -> Result<()> {
                 println!("Write it down: it will not be shown again. Change it in \"My account\".");
             }
             let modules = Modules { cluster_dir: cluster_dir.unwrap_or_else(|| data.join("cluster")), supervisor };
-            let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth), modules: Arc::new(modules) });
+            let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) });
+            // Only now: finishing a move frees an id, and the router says what that takes.
+            let moves = tokio::spawn(manager.clone().follow_moves(tasks.clone()));
+            if let Some(address) = node_listen {
+                let l = tokio::net::TcpListener::bind(address).await.with_context(|| format!("could not listen at {address} for other nodes"))?;
+                tokio::spawn(manager.clone().serve_nodes(l, tasks.clone()));
+            }
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let secure = https.map(|addr| {
                 let mut names = https_name;

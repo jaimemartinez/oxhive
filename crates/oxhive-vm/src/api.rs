@@ -55,6 +55,8 @@ impl App {
 }
 
 pub fn router(app: App) -> Router {
+    let auth = app.auth.clone();
+    app.manager.on_release(Arc::new(move |id| auth.forget_vm(id)));
     // Each one needs its line in `users_api::RULES`, or it is refused.
     let private = Router::new()
         .route("/me", get(async |State(a): State<App>| Json(a.auth.me(&me()))))
@@ -445,11 +447,7 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Se
 
 async fn delete_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Accepted> {
     app.manager.view(id)?;
-    let auth = app.auth.clone();
-    Ok(app.run("delete", Some(id), |m| async move {
-        m.delete(id).await?;
-        tokio::task::spawn_blocking(move || auth.forget_vm(id)).await?
-    }))
+    Ok(app.run("delete", Some(id), |m| async move { m.delete(id).await }))
 }
 
 async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) -> Result<Accepted> {
