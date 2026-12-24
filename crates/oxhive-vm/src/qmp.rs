@@ -7,9 +7,11 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
-/// Commands that write to the disks and wait for them.
-const SLOW: [&str; 3] = ["transaction", "blockdev-snapshot-delete-internal-sync", "stop"];
+/// For what somebody is waiting to see, or has another way out.
+const QUICK: Duration = Duration::from_secs(5);
+const QUICK_COMMANDS: [&str; 5] = ["query-status", "query-name", "screendump", "input-send-event", "quit"];
+/// Anything else may have to wait for the disks, which on a busy node take their time.
+const PATIENT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -86,7 +88,7 @@ impl Connection {
         // Taken out of `self` while in use: if the request is cancelled halfway, the connection
         // is closed instead of being left with a pending reply.
         let mut client = self.0.take();
-        let limit = if SLOW.contains(&cmd) { TIMEOUT * 12 } else { TIMEOUT };
+        let limit = if QUICK_COMMANDS.contains(&cmd) { QUICK } else { PATIENT };
         let reply = tokio::time::timeout(limit, async {
             let c = match &mut client {
                 Some(c) => c,
@@ -95,7 +97,7 @@ impl Connection {
             c.execute(cmd, args).await
         })
         .await
-        .context("QEMU did not answer in time")??;
+        .with_context(|| format!("QEMU did not answer {cmd} in time"))??;
         self.0 = client;
         reply.map_err(|e| anyhow::anyhow!("{cmd}: {e}"))
     }

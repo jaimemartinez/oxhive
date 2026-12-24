@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::model::{Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, Settings, Vm, is_safe_name};
-use crate::qemu::{self, Tools, build_args, disk_path, process_name};
+use crate::qemu::{self, Tools, build_args, disk_path, port_taken, process_name};
 use crate::qmp::{self, Endpoint};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -371,9 +371,13 @@ impl Manager {
         let Some((cpu, memory, started)) = self.probe(rt.pid) else {
             return self.clear_runtime(entry, rt.pid);
         };
-        let status = match entry.qmp("query-status", None).await {
-            Ok(v) => v["status"].as_str().unwrap_or("unknown").to_string(),
-            Err(_) => unknown(),
+        // If QEMU is busy with a long command, the last status stays: the other VMs do not wait.
+        let status = match entry.qmp.try_lock() {
+            Err(_) => rt.status,
+            Ok(mut c) => match c.execute(&rt.qmp, "query-status", None).await {
+                Ok(v) => v["status"].as_str().unwrap_or("unknown").to_string(),
+                Err(_) => unknown(),
+            },
         };
         if let Some(r) = entry.runtime.write().unwrap().as_mut()
             && r.pid == rt.pid
@@ -633,12 +637,22 @@ impl Manager {
         if let Some(g) = &vm.guest {
             write_atomic(&qemu::seed_path(&dir), &g.disc(&vm))?;
         }
-        let endpoint = Self::endpoint_in(&dir, "qmp.sock")?;
+        for _ in 0..4 {
+            match self.launch(&e, &vm, &dir).await {
+                Err(err) if port_taken(&err.message) => {}
+                done => return done,
+            }
+        }
+        self.launch(&e, &vm, &dir).await
+    }
+
+    async fn launch(self: &Arc<Self>, e: &Arc<Entry>, vm: &Vm, dir: &Path) -> Result<()> {
+        let endpoint = Self::endpoint_in(dir, "qmp.sock")?;
         let log_path = dir.join("qemu.log");
         let log = std::fs::File::create(&log_path)?;
         let mut cmd = Command::new(&self.tools.system);
         let code = self.tools.uefi.as_ref().map(|(code, _)| code.as_path());
-        cmd.args(build_args(&vm, &dir, &self.iso_dir(), &endpoint, &self.accel, code))
+        cmd.args(build_args(vm, dir, &self.iso_dir(), &endpoint, &self.accel, code))
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -659,13 +673,14 @@ impl Manager {
                 let text = std::fs::read(&log_path).unwrap_or_default();
                 break format!("QEMU exited on startup: {}", String::from_utf8_lossy(&text).trim());
             }
-            if e.qmp("query-status", None).await.is_ok() {
+            // By name: if its port was taken, whoever answers there may be another machine.
+            if e.qmp("query-name", None).await.is_ok_and(|v| v["name"] == process_name(vm.id)) {
                 let (this, e2) = (self.clone(), e.clone());
                 tokio::spawn(async move {
                     let _ = child.wait().await;
                     this.clear_runtime(&e2, pid);
                 });
-                self.refresh(&e).await;
+                self.refresh(e).await;
                 return Ok(());
             }
             if Instant::now() > deadline {
@@ -674,7 +689,7 @@ impl Manager {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        self.clear_runtime(&e, pid);
+        self.clear_runtime(e, pid);
         Err(anyhow::anyhow!(failure).into())
     }
 
@@ -688,7 +703,8 @@ impl Manager {
             None if was_waiting => return Ok(()),
             None => return Err(Error::conflict("The machine is already stopped")),
         };
-        let _ = e.qmp("quit", None).await;
+        // Not behind a command that never ends: below there is a harder way.
+        let _ = tokio::time::timeout(Duration::from_secs(5), e.qmp("quit", None)).await;
         for i in 0..100 {
             if self.probe(rt.pid).is_none() {
                 self.clear_runtime(&e, rt.pid);

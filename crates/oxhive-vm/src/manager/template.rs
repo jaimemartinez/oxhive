@@ -479,7 +479,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_or_interrupted_copy_leaves_nothing() {
         let lab = Lab::new().await;
-        write(&lab, &["write -P 1 0 512M", "write -P 2 512M 512M"]).await;
+        lab.0.start(100).await.unwrap();
+        lab.fill(0, 1, 1024).await;
+        lab.0.stop(100).await.unwrap();
         let m = lab.0.clone();
         let task = tokio::spawn(async move { m.clone_vm(100, new(json!({ "name": "copy" }))).await });
         while lab.0.entry(100).unwrap().busy.lock().unwrap().is_none() {
@@ -507,7 +509,9 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
         let second = Lab::open(&lab.1);
         assert_eq!((folders(&lab), second.list().len()), (vec!["100".into()], 1));
-        assert!(!tokio::time::timeout(Duration::from_secs(5), child.wait()).await.unwrap().unwrap().success());
+        // Here it is a child of ours, and on Linux whoever killed it has already collected its end.
+        let ended = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.expect("qemu-img is still at work");
+        assert!(ended.map_or(true, |s| !s.success()));
         lab.0.clone_vm(100, new(json!({ "name": "copy" }))).await.unwrap();
         lab.same_disks(100, 101).await;
     }

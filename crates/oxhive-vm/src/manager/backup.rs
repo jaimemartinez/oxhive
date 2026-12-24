@@ -276,6 +276,16 @@ impl Manager {
     // ---- Reading the disks ----
 
     async fn helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
+        for _ in 0..4 {
+            match self.open_helper(dir, images, writable).await {
+                Err(e) if port_taken(&format!("{e:#}")) => {}
+                done => return done,
+            }
+        }
+        self.open_helper(dir, images, writable).await
+    }
+
+    async fn open_helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
         kill_stray_helper(dir);
         let endpoint = Self::endpoint_in(dir, "helper.sock")?;
         let log = std::fs::File::create(dir.join("helper.log"))?;
@@ -292,9 +302,9 @@ impl Manager {
         let mut h = Helper { child, endpoint, qmp: Default::default(), dir: dir.into() };
         std::fs::write(dir.join("helper.pid"), pid.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(20);
-        while let Err(e) = h.exec("query-status", None).await {
+        while !h.exec("query-name", None).await.is_ok_and(|v| v["name"] == name) {
             if h.child.try_wait()?.is_some() || Instant::now() > deadline {
-                bail!("the auxiliary QEMU did not start: {} {e:#}", h.log());
+                bail!("the auxiliary QEMU did not start: {}", h.log());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -364,11 +374,20 @@ impl Manager {
             e.qmp("blockdev-add", Some(json!({ "driver": "snapshot-access", "node-name": node, "file": format!("filter{i}") }))).await?;
             nodes.push(node);
         }
-        let address = share_address(&self.vm_dir(vm.id))?;
-        for (cmd, args) in share_commands(&address, &nodes, false) {
-            e.qmp(cmd, Some(args)).await?;
+        let mut tries = 0;
+        'port: loop {
+            let address = share_address(&self.vm_dir(vm.id))?;
+            for (cmd, args) in share_commands(&address, &nodes, false) {
+                match e.qmp(cmd, Some(args)).await {
+                    Err(err) if port_taken(&err.message) && tries < 4 => {
+                        tries += 1;
+                        continue 'port;
+                    }
+                    done => done?,
+                };
+            }
+            return Ok(address);
         }
-        Ok(address)
     }
 
     /// Leaves the disks connected as they were. It can be repeated and called at any point.
@@ -689,6 +708,13 @@ pub(super) mod tests {
             e.qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
         }
 
+        /// Fills the first MiB of a disk, in pieces so that a busy computer answers in time.
+        pub async fn fill(&self, disk: usize, value: u8, mib: usize) {
+            for at in (0..mib).step_by(8) {
+                self.guest(disk, &format!("write -P {value} {at}M 8M")).await;
+            }
+        }
+
         /// What the disk of the running machine contains now, in the MiB that starts at `at`.
         async fn now(&self, disk: usize, at: usize) -> u8 {
             let e = self.0.entry(100).unwrap();
@@ -870,7 +896,7 @@ pub(super) mod tests {
     async fn the_machine_can_be_stopped_during_a_backup() {
         let lab = Lab::new().await;
         lab.0.start(100).await.unwrap();
-        lab.guest(0, "write -P 6 0 512M").await;
+        lab.fill(0, 6, 512).await;
         let m = lab.0.clone();
         let task = tokio::spawn(async move { m.backup(100, false).await });
         let e = lab.0.entry(100).unwrap();
@@ -894,7 +920,7 @@ pub(super) mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(task.await.unwrap().unwrap_err().message.contains("cancelled"));
-        lab.guest(0, "write -P 7 0 512M").await;
+        lab.fill(0, 7, 512).await;
         lab.0.backup(100, false).await.unwrap();
         lab.end().await;
     }

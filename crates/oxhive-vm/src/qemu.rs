@@ -65,6 +65,12 @@ pub fn disk_path(vm_dir: &Path, index: usize) -> PathBuf {
     vm_dir.join(format!("disk-{index}.qcow2"))
 }
 
+/// On Windows the ports to control QEMU are chosen before it opens them, and in between another
+/// program may take one. Its own words, for its control and disk ports; published ones say otherwise.
+pub fn port_taken(error: &str) -> bool {
+    error.contains("Failed to find an available port")
+}
+
 pub fn process_name(id: u32) -> String {
     format!("oxhive-{id}")
 }
