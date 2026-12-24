@@ -117,7 +117,8 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 3 | LDAP and Active Directory, passkeys, roles of one's own, groups and tags, quotas and self-service, scheduled actions, certificates from ACME | Permissions can be asked "why can this person do this?" |
 | 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place; an image that installs a node | Node by node, stopping by itself at the first problem |
 | 4 | Advice: machines too large or too small, forgotten snapshots, when the space ends | Few, with the figures behind them and the action beside them |
-| 4 | Serial console, shared clipboard and folders, sound, several screens; export as OVA | The console in the page is enough for daily work |
+| 1 | A live screen instead of pictures: fluid, any keyboard, shared clipboard, the size of the window, sound, several screens, text console, phone | It feels like sitting in front of it. No drivers of our own: Oxhive says which one the guest lacks and offers it |
+| 4 | Shared folders with the node; export as OVA | Only the folder that was given, and read-only unless asked |
 | 4 | Import straight from a running Proxmox or ESXi | The original is only read, and stays as it was |
 | 5 | A second copy that runs in step (fault tolerance) | Only if it can be done without a cost that nobody would accept. Measured first; it may end in "no" |
 
