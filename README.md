@@ -13,12 +13,13 @@ console in the browser; ISO uploads; NAT networking with published ports (or a b
 with up to 8 network cards per VM; automatic start with the node, in order; an activity log; and
 metrics for Prometheus and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
 
-Machines can be moved to another node, running or stopped, without shared storage. Tested with two
-servers on one Windows machine and emulation; **not yet on Linux, with KVM or over a real network**.
+Machines can be moved to another node, running or stopped, without shared storage. Tested between two
+servers with KVM; with slow hard drives and a busy machine it stopped for almost 3 seconds, which we want
+to bring under one.
 
 On Linux, also virtual switches, VLANs and tunnels between nodes, with a firewall written as "web
-may reach db on tcp/5432" and protection against false addresses and DHCP servers. The connection
-with the VM manager is tested on a simulated node only, **not yet with real machines**.
+may reach db on tcp/5432" and protection against false addresses and DHCP servers. Tried on
+Ubuntu 24.04 with two machines, whose traffic goes on even if both processes of Oxhive are killed.
 
 The cluster, placement and storage modules exist and are tested on their own, but
 machines do not use them yet. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.

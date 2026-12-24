@@ -49,7 +49,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 |---|---|---|---|---|
 | Compute | Lifecycle, console, UEFI and BIOS | QEMU processes that outlive the server | 1 | Done |
 | Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
-| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored machine keeps the one it had | 4 | Partial: Linux only, and untested with `swtpm` and with Windows |
+| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored machine keeps the one it had | 4 | Partial: Linux only, tested with `swtpm` but not yet with Windows |
 | Compute | Automatic start | Order and delay between VMs, once per boot of the node; failures are retried without holding up the rest | 4 | Done |
 | Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |
 | Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Done |
@@ -63,12 +63,12 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Storage | Storage replicated across nodes | Each VM declares copies and failures to tolerate | 2 and 6 | In progress |
 | Network | NAT and published ports | Loopback only by default | 1 | Done |
 | Network | Several network cards per VM | Up to 8, each one on its own network and with an address that does not change | 3 | Done |
-| Network | Per-node and shared switches, VLANs | Intent-based networks. Machines use them from the web interface, on each node; not tried with real machines yet, nor shared by the cluster | 2 and 3 | In progress |
+| Network | Per-node and shared switches, VLANs | Intent-based networks. Machines use them from the web interface, on each node. Tried with two real machines; not shared by the cluster yet | 2 and 3 | In progress |
 | Network | Group-based firewall | Explains why something is allowed or blocked. Against false MACs, IPs and DHCP servers by default. Groups do not span nodes yet | 2 and 3 | In progress |
 | Cluster | Membership and consensus | Losing quorum does not reboot machines | 2 | In progress |
 | Cluster | Placement and load balancing | Decides and explains; no flapping | 2 and 3 | In progress |
 | Cluster | Maintenance mode | Simulated first; refused if unsafe | 3 | Pending |
-| Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)) | 4 | Done with emulation on Windows; untested on Linux, with KVM and between two real servers |
+| Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)) | 4 | Tested between two real servers with KVM. The pause was 2.9 s with slow hard drives and a busy guest, which is too long: being shortened |
 | Cluster | High availability | Leases with epochs, no double start | 4 | Pending |
 | Protection | Backups | Always complete, deduplicated, verified by reading them back; manual or scheduled | 4 | Done |
 | Protection | Backup encryption and second copies | With the key outside the repository; a second repository with its own key, after each backup. Not tested yet with a real network drive | 4 | Done |
