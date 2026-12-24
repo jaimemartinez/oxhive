@@ -288,10 +288,8 @@ impl Manager {
                 "pending" => return Ok(()),
                 "concluded" | "aborting" => return Err(Error::conflict(capital(j["error"].as_str().unwrap_or("QEMU gave up the copy")))),
                 "ready" if wait.as_millis() > 20 => {
-                    // Until now the new drive could lag behind without holding the guest back. From
-                    // here each write waits for both, or a busy guest would never let it end.
-                    let both = json!({ "id": m.job(), "type": "mirror", "copy-mode": "write-blocking" });
-                    let _ = e.qmp("block-job-change", Some(both)).await;
+                    // Never with "write-blocking", although a busy guest would let it end sooner: if
+                    // that copy is interrupted, QEMU 8.2 can crash, and the guest with it.
                     e.qmp("job-complete", Some(json!({ "id": m.job() }))).await?;
                     // The guest will be waiting for us.
                     wait = Duration::from_millis(20);
