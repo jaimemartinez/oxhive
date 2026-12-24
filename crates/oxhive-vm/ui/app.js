@@ -3,10 +3,12 @@
 import { api, ask, attempt, btn, bytes, clock, date, duration, fail, field, h, icon, mib, openDialog, pct, plural, run, select, state, statusClass, statusName, vmState, whenChanged, whenExpired } from "./lib.js";
 import { chart, menuButton, meter, palette, showMenu, spark, table } from "./widgets.js";
 import { createConsole } from "./console.js";
+import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./users.js";
 
 const root = document.getElementById("app");
 /** Last data received; every view draws from here. */
-const S = { node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" } };
+const blank = () => ({ node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" } });
+const S = blank();
 const nameOf = (id) => S.vms.find((v) => v.id === id)?.settings.name;
 const vmMemory = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
 const go = (hash) => { location.hash = hash; };
@@ -140,9 +142,9 @@ const restore = (b) => openDialog(`Restore ${b.name}`, [
   h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
 ], "Restore", (f) => post(`/backups/${b.id}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new" }));
 const backupMenu = (b) => [
-  { label: "Restore…", icon: "reset", run: () => restore(b) },
-  { label: "Verify again", icon: "search", run: () => attempt(post(`/backups/${b.id}/verify`)) },
-  { label: "Delete…", icon: "trash", danger: true, run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected.`, "Delete", () => run(`/backups/${b.id}`, { method: "DELETE" })) },
+  { label: "Restore…", icon: "reset", enabled: everywhere("operator"), run: () => restore(b) },
+  { label: "Verify again", icon: "search", enabled: can("operator"), run: () => attempt(post(`/backups/${b.id}/verify`)) },
+  { label: "Delete…", icon: "trash", danger: true, enabled: can("administrator"), run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected.`, "Delete", () => run(`/backups/${b.id}`, { method: "DELETE" })) },
 ];
 
 function backupsPage() {
@@ -162,17 +164,17 @@ function backupsPage() {
       { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.automatic ? "Automatic" : "Manual") },
       { id: "size", label: "Disks", num: true, hide: "medium", value: (b) => b.size, cell: (b) => bytes(b.size) },
       { id: "read", label: "Data", num: true, hide: "narrow", value: (b) => b.read, cell: (b) => bytes(b.read) },
-      { id: "added", label: "Space added", num: true, hide: "narrow", value: (b) => b.added, cell: (b) => bytes(b.added) },
+      { id: "added", label: "Space added", num: true, hide: "narrow", value: (b) => b.added, cell: (b) => (b.added === null ? "" : bytes(b.added)) },
       { id: "more", label: "", value: () => 0, cell: (b) => menuButton(() => backupMenu(b), `Actions for ${b.id}`) },
     ],
     empty: () => h("p", {}, "There are no backups yet. Open a machine to make its first one."),
   });
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Backups"), detail)), notes,
-      h("div", { class: "bar" }, h("h2", {}, "Automatic"), rule, btn("Change", edit, "plain")), list.el],
+      h("div", { class: "bar" }, h("h2", {}, "Automatic"), rule, everywhere("administrator") && btn("Change", edit, "plain")), list.el],
     update() {
       const b = S.backups;
-      detail.textContent = b.error ? "Not available" : `Stored in ${b.location}`;
+      detail.textContent = b.error ? "Not available" : b.location ? `Stored in ${b.location}` : "Of the machines you can use";
       const warnings = b.error ? [b.error] : [
         ...(b.beside_machines ? ["The backups are in the same folder as the machines, so a broken drive would take both. Choose another drive with --backup-dir."] : []),
         ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
@@ -203,7 +205,7 @@ const vmLabel = (vm) => (waiting(vm) ? state("busy", "Waiting to start") : leavi
 
 function actions(vm) {
   const off = vm.status === "stopped", paused = vm.status === "paused";
-  return {
+  return allow({
     start: paused ? { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) }
       : { label: "Start", icon: "play", enabled: off, run: () => attempt(power(vm, "start")) },
     shutdown: { label: "Shut down", icon: "power", enabled: !off && !paused && !leaving(vm), run: () => attempt(power(vm, "shutdown")) },
@@ -215,7 +217,7 @@ function actions(vm) {
       : { label: "Back up now", icon: "save", enabled: vm.disks.length > 0, run: () => backUp(vm) },
     edit: { label: "Settings…", icon: "edit", run: () => editVm(vm) },
     remove: { label: "Delete…", icon: "trash", enabled: off, danger: true, run: () => deleteVm(vm) },
-  };
+  });
 }
 function vmMenu(vm) {
   const a = actions(vm);
@@ -254,14 +256,14 @@ function nodePage() {
       { id: "more", label: "", value: () => 0, cell: (v) => menuButton(() => vmMenu(S.vms.find((x) => x.id === v.id) ?? v), `Actions for ${v.settings.name}`) },
     ],
     empty: () => S.vms.length ? h("p", {}, "No machine matches the filter.")
-      : [h("p", {}, "There are no machines on this node yet."), btn("New machine", newVm)],
+      : [h("p", {}, "There are no machines on this node yet."), everywhere("administrator") && btn("New machine", newVm)].filter(Boolean),
   });
 
   function tools() {
     const vms = chosen();
     bulk.hidden = !vms.length;
     const some = (test) => vms.filter(test);
-    const act = (label, targets, fn) => btn(label, () => fn(targets), "", { disabled: !targets.length });
+    const act = (label, targets, fn) => btn(label, () => fn(targets), "", { disabled: !targets.length || !can("operator") });
     bulk.replaceChildren(h("span", {}, `${vms.length} selected`),
       act("Start", some((v) => v.status === "stopped"), (t) => attempt(each(t, "start"))),
       act("Shut down", some((v) => v.status === "running"), (t) => attempt(each(t, "shutdown"))),
@@ -279,15 +281,16 @@ function nodePage() {
     if (now !== key) { key = now; tools(); }
   }
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, btn([icon("plus"), "New machine"], newVm, "primary"))),
-      h("div", { class: "charts" }, cpu.el, memory.el),
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, everywhere("administrator") && btn([icon("plus"), "New machine"], newVm, "primary"))),
+      h("div", { class: "charts", hidden: !everywhere() }, cpu.el, memory.el),
       h("div", { class: "bar" }, h("h2", {}, "Machines"), count, h("span", { class: "grow" }), filter), bulk, list.el],
     update() {
       const n = S.node, past = S.history;
       title.textContent = n.hostname ?? "This node";
       detail.textContent = `${n.os ?? ""}, up ${duration(n.uptime)}, Oxhive ${n.version}`;
-      cpu.set(past.node.cpu, past.interval, n.cpu_percent, `of ${plural(n.cores, "core")}`);
-      memory.set(past.node.memory, past.interval, (n.memory_used / n.memory_total) * 100, `${bytes(n.memory_used)} of ${bytes(n.memory_total)}`);
+      // Limited users do not get the load of the node.
+      if (everywhere()) cpu.set(past.node.cpu, past.interval, n.cpu_percent, `of ${plural(n.cores, "core")}`);
+      if (everywhere()) memory.set(past.node.memory, past.interval, (n.memory_used / n.memory_total) * 100, `${bytes(n.memory_used)} of ${bytes(n.memory_total)}`);
       draw();
     },
   };
@@ -300,7 +303,7 @@ const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(
 
 function vmPage(id) {
   const title = h("h1"), status = h("span"), tools = h("div", { class: "tools" });
-  const con = createConsole(id);
+  const con = can("operator") ? createConsole(id) : { el: h("section", { class: "console" }, h("div", { class: "screen" }, "Your role does not include the console")), setRunning() {}, stop() {} };
   const cpu = chart("Processor"), memory = chart("Memory");
   const copies = h("section", { class: "panel" });
   let copiesKey = "";
@@ -317,7 +320,7 @@ function vmPage(id) {
     title.textContent = s.name;
     status.replaceChildren(vmLabel(vm));
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm).slice(2)));
-    hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(vm), "plain")), lines([
+    hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(vm), "plain", { disabled: !can("administrator") })), lines([
       ["Processor", plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"],
       ["ISO image", s.iso ?? "None"], ["Boots from", s.boot === "disk" ? "Disk" : "ISO image"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
@@ -329,9 +332,9 @@ function vmPage(id) {
     const grow = (d, i) => openDialog(`Grow disk ${i}`, [h("p", {}, "Afterwards, grow the partition from inside the machine."),
       field("New size", "size", { type: "number", min: d.size_gib + 1, max: 16384, value: d.size_gib + 10 }, "GiB")], "Grow",
     (f) => post(`/vms/${id}/disks/${i}/resize`, { size_gib: Number(f.get("size")) }));
-    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { disabled: !off || vm.disks.length >= 5, title: off ? null : "Shut the machine down to change its disks" })),
+    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { disabled: !off || vm.disks.length >= 5 || !can("administrator"), title: off ? null : "Shut the machine down to change its disks" })),
       vm.disks.length ? h("ul", {}, vm.disks.map((d, i) => h("li", {}, h("span", { class: "grow" }, `Disk ${i}`, h("small", {}, d.bus === "sata" ? "SATA" : "VirtIO")), h("span", { class: "num" }, `${d.size_gib} GiB`),
-        btn("Grow", () => grow(d, i), "plain", { disabled: !off })))) : h("p", { class: "muted" }, "No disks"));
+        btn("Grow", () => grow(d, i), "plain", { disabled: !off || !can("administrator") })))) : h("p", { class: "muted" }, "No disks"));
   }
 
   function drawCopies(vm) {
@@ -355,11 +358,11 @@ function vmPage(id) {
     const items = (x) => {
       const url = `/vms/${id}/snapshots/${encodeURIComponent(x.name)}`;
       return [
-        { label: off ? "Restore…" : "Restore (shut down first)", icon: "reset", enabled: off, run: () => ask(`Restore ${x.name}`, "The disks return to that point and everything written since then is lost.", "Restore", () => post(`${url}/rollback`)) },
-        { label: "Delete…", icon: "trash", danger: true, run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(url, { method: "DELETE" })) },
+        { label: off ? "Restore…" : "Restore (shut down first)", icon: "reset", enabled: off && can("operator"), run: () => ask(`Restore ${x.name}`, "The disks return to that point and everything written since then is lost.", "Restore", () => post(`${url}/rollback`)) },
+        { label: "Delete…", icon: "trash", danger: true, enabled: can("operator"), run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(url, { method: "DELETE" })) },
       ];
     };
-    snaps.replaceChildren(panel("Snapshots", btn("Take", add, "plain", { disabled: !vm.disks.length })),
+    snaps.replaceChildren(panel("Snapshots", btn("Take", add, "plain", { disabled: !vm.disks.length || !can("operator") })),
       list.length ? h("ul", {}, list.map((x) => h("li", {}, h("span", { class: "grow" }, x.name, h("small", {}, date(x.created))), menuButton(() => items(x), `Actions for ${x.name}`))))
         : h("p", { class: "muted" }, "None yet"));
   }
@@ -392,7 +395,7 @@ function vmPage(id) {
 function isosPage() {
   const input = h("input", { type: "file", accept: ".iso", hidden: true, onchange: () => { if (input.files[0]) upload(input.files[0]); input.value = ""; } });
   const progress = h("div", { class: "bulk", role: "status", hidden: true });
-  const pick = btn([icon("plus"), "Upload ISO"], () => input.click(), "primary");
+  const pick = btn([icon("plus"), "Upload ISO"], () => input.click(), "primary", { hidden: !everywhere("administrator") });
   let isos = [];
   const used = (name) => S.vms.filter((v) => v.settings.iso === name).map((v) => v.settings.name).join(", ");
   const remove = (i) => ask(`Delete ${i.name}`, "The file is deleted from this node.", "Delete", async () => { await api(`/isos/${encodeURIComponent(i.name)}`, { method: "DELETE" }); await load(); });
@@ -402,9 +405,9 @@ function isosPage() {
       { id: "name", label: "Name", value: (i) => i.name },
       { id: "used", label: "Used by", hide: "narrow", value: (i) => used(i.name) },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
-      { id: "act", label: "", value: () => 0, cell: (i) => btn("Delete", () => remove(i), "plain") },
+      { id: "act", label: "", value: () => 0, cell: (i) => everywhere("administrator") && btn("Delete", () => remove(i), "plain") },
     ],
-    empty: () => h("p", {}, "Upload the ISO of the system you want to install, or drop it here."),
+    empty: () => h("p", {}, everywhere("administrator") ? "Upload the ISO of the system you want to install, or drop it here." : "There are no ISO images yet."),
   });
   const load = async () => { isos = await api("/isos"); list.set(isos); };
 
@@ -436,7 +439,7 @@ function isosPage() {
   const zone = h("div", { class: "zone", ondragover: (e) => e.preventDefault(), ondrop: (e) => {
     e.preventDefault();
     const f = e.dataTransfer.files[0];
-    if (f && !pick.disabled) f.name.toLowerCase().endsWith(".iso") ? upload(f) : fail(new Error(`${f.name} is not an ISO image`));
+    if (f && !pick.disabled && !pick.hidden) f.name.toLowerCase().endsWith(".iso") ? upload(f) : fail(new Error(`${f.name} is not an ISO image`));
   } }, progress, list.el);
   let first = true;
   return {
@@ -465,7 +468,7 @@ function clusterPage() {
       { id: "domain", label: "Failure domain", hide: "medium", value: (n) => n.domain },
       { id: "cpus", label: "Cores", num: true, hide: "medium", value: (n) => n.capacity.cpus },
       { id: "memory", label: "Memory", num: true, hide: "narrow", value: (n) => n.capacity.memory_mib, cell: (n) => mib(n.capacity.memory_mib) },
-      { id: "act", label: "", value: () => 0, sig: (n) => n.maintenance, cell: (n) => btn(n.maintenance ? "End maintenance" : "Maintenance…", () => maintain(n), "plain") },
+      { id: "act", label: "", value: () => 0, sig: (n) => n.maintenance, cell: (n) => everywhere("administrator") && btn(n.maintenance ? "End maintenance" : "Maintenance…", () => maintain(n), "plain") },
     ],
     empty: () => h("p", {}, "No nodes"),
   });
@@ -565,7 +568,8 @@ function sidebar() {
   const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
   const node = h("a", { href: "#/" }), vms = h("ul");
   const place = (href, name, text) => h("li", {}, h("a", { href }, icon(name), h("span", { class: "grow" }, text), h("i", { class: "badge" })));
-  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"));
+  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/users", "user", "Users"));
+  for (const [i, shown] of [[2, everywhere()], [3, everywhere()], [4, everywhere("administrator")]]) more.children[i].hidden = !shown;
   let last = "";
   function draw(force) {
     const text = filter.value.trim().toLowerCase();
@@ -581,11 +585,11 @@ function sidebar() {
         : [h("li", { class: "muted" }, S.vms.length ? "No match" : "No machines")]));
       if (focused) vms.querySelector(`a[href="${focused}"]`)?.focus();
     }
-    const [, backups, cluster, modules] = [...more.querySelectorAll(".badge")];
+    const [, backups, cluster, modules, users] = [...more.querySelectorAll(".badge")];
     backups.hidden = !(S.backups.error || S.backups.unreadable.length || S.backups.items.some((b) => b.verified?.damaged));
     cluster.hidden = !(S.cluster.state === "error" || S.cluster.data?.quorum === false);
     modules.hidden = !(S.modules.state === "error" || S.modules.data?.modules.some((m) => m.state === "failed"));
-    more.querySelector(".badge").hidden = true;
+    more.querySelector(".badge").hidden = users.hidden = true;
     for (const a of el.querySelectorAll("a")) (a.getAttribute("href") === (location.hash || "#/")) ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
   }
   const el = h("aside", { class: "side", id: "side" }, h("div", { class: "find" }, filter),
@@ -595,9 +599,9 @@ function sidebar() {
 
 function commands() {
   const list = [
-    { label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
-    { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, { label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
-    { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
+    ...(everywhere("administrator") ? [{ label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "Users", hint: "Go to", icon: "user", run: () => go("#/users") }] : []), { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
+    { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, ...(everywhere() ? [{ label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
+    { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }] : []), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
   const open = S.vms.map((v) => ({ label: v.settings.name, hint: `${statusName(v.status)}, ${v.id}`, icon: "vm", run: () => go(`#/vm/${v.id}`) }));
   const acts = S.vms.flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled !== false).map((a) => ({ label: `${a.label.replace("…", "")} ${v.settings.name}`, hint: String(v.id), icon: a.icon, run: a.run })));
   return [...open, ...list, ...acts];
@@ -616,7 +620,7 @@ async function refresh() {
   try {
     const side = Date.now() - slow > 6000;
     if (side) slow = Date.now();
-    const keys = ["node", "vms", "tasks", "history", ...(side ? ["cluster", "modules"] : [])];
+    const keys = ["node", "vms", "tasks", "history", ...(side && everywhere() ? ["cluster", "modules"] : [])];
     // Without the drive of the backups everything else keeps working.
     const extra = side ? api("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })) : null;
     const got = await Promise.all(keys.map((k) => api(`/${k}`)));
@@ -643,7 +647,7 @@ function route() {
   page?.stop?.();
   const hash = location.hash || "#/";
   const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" ? clusterPage() : hash === "#/modules" ? modulesPage() : nodePage();
+  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");
@@ -662,7 +666,7 @@ function start() {
     btn(icon("menu"), () => el.classList.toggle("open"), "square drawer", { "aria-label": "Inventory", "aria-controls": "side" }),
     h("a", { class: "brand", href: "#/" }, icon("hive"), "Oxhive"),
     h("button", { type: "button", class: "search", onclick: () => palette(commands) }, icon("search"), h("span", { class: "grow" }, "Search or run an action"), h("kbd", {}, "Ctrl K")),
-    btn("Log out", logout, "plain")), side.el, h("div", { class: "center" }, lost, main, tasks.el));
+    h("a", { class: "btn plain", href: "#/account", title: "My account" }, icon("user"), me().user), btn("Log out", logout, "plain")), side.el, h("div", { class: "center" }, lost, main, tasks.el));
   main.addEventListener("pointerdown", () => el.classList.remove("open"));
   shell = { el, side, dock: tasks, main, lost };
   root.replaceChildren(el);
@@ -672,21 +676,28 @@ function start() {
 function showLogin() {
   page?.stop?.();
   page = shell = null;
-  S.node = null;
+  // The next user may see less than this one.
+  Object.assign(S, blank());
   document.querySelectorAll("dialog").forEach((d) => d.close());
   const error = h("p", { class: "error", role: "alert" });
+  const code = field("Code", "code", { required: false, autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" });
+  code.hidden = true;
   const form = h("form", {
     onsubmit: async (e) => {
       e.preventDefault();
       const f = new FormData(form);
       try {
-        await api("/login", { method: "POST", body: { user: f.get("user"), password: f.get("password") } });
+        await api("/login", { method: "POST", body: { user: f.get("user"), password: f.get("password"), code: f.get("code") } });
+        await loadMe();
         start();
-      } catch (err) { error.textContent = err.message; }
+      } catch (err) {
+        error.textContent = err.message;
+        if (err.data?.second_factor) { code.hidden = false; code.querySelector("input").focus(); }
+      }
     },
   }, h("h1", {}, icon("hive"), "Oxhive"), h("div", { class: "fields" },
     field("User", "user", { value: "admin", autocomplete: "username" }),
-    field("Password", "password", { type: "password", autocomplete: "current-password", autofocus: true })),
+    field("Password", "password", { type: "password", autocomplete: "current-password", autofocus: true }), code),
   error, h("div", { class: "actions" }, h("button", { class: "btn primary" }, "Log in")));
   root.replaceChildren(h("div", { class: "login" }, form));
   form.querySelector("[type=password]").focus();
@@ -700,4 +711,4 @@ addEventListener("keydown", (e) => {
 addEventListener("hashchange", route);
 setInterval(() => { if (!document.hidden) refresh(); }, 2500);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
-api("/me").then(start, () => { if (!root.hasChildNodes()) showLogin(); });
+loadMe().then(start, () => { if (!root.hasChildNodes()) showLogin(); });

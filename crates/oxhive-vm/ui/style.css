@@ -265,3 +265,8 @@ label > span:first-child { color: var(--muted); }
   label { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+
+/* Users */
+.choices { max-height: 180px; overflow: auto; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.choices label { grid-template-columns: 18px minmax(0, 1fr); min-height: 26px; gap: 8px; }
+.secret { white-space: pre-wrap; overflow-wrap: anywhere; }

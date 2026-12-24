@@ -73,10 +73,11 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Protection | Backup encryption and second copies | With the key outside the repository; library and command, not in the interface yet | 4 | In progress |
 | Protection | Automatic test restore | Boots the backup in isolation and confirms it | 4 | Pending |
 | Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
-| Administration | Users, roles and API tokens | Least privilege, checked in a single place | 5 | Pending |
+| Administration | Users, roles and API tokens | Least privilege, checked in a single place; a route without a declared permission is refused | 5 | Done |
 | Administration | Built-in HTTPS | Remote access without a separate proxy | 5 | Pending |
 | Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design | 5 | Pending |
-| Administration | Second factor and single sign-on (OIDC) | A single authentication path | 5 | Pending |
+| Administration | Second factor | A single authentication path; codes work once and there are recovery codes | 5 | Done |
+| Administration | Single sign-on (OIDC) | Through the same path | 5 | Pending |
 | Administration | Metrics, history and alerts | Built in, and exportable to Prometheus | 5 | Pending |
 | Administration | Import VMs from other platforms | From VMDK, OVA or qcow2 | 5 | Pending |
 | Administration | Updates without stopping VMs | Module by module, with rollback | 5 | Pending |

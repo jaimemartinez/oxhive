@@ -590,8 +590,9 @@ impl Manager {
             }
         }
 
-        if let Some((other, mac)) = self.address_clash(&vm) {
-            return Err(Error::conflict(format!("Machine {other} is running with the same network address, {mac}")));
+        // Without saying which: whoever starts this one may not be allowed to know about it.
+        if let Some((_, mac)) = self.address_clash(&vm) {
+            return Err(Error::conflict(format!("Another running machine has the same network address, {mac}")));
         }
 
         let dir = self.vm_dir(id);

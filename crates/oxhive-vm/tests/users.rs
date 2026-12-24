@@ -1,0 +1,528 @@
+//! Who gets in and what each one may do, through the whole API. The machines never start.
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::connect_info::MockConnectInfo,
+    http::{Request, StatusCode, header},
+};
+use oxhive_vm::{api, auth, manager::Manager, modules::Modules, qemu::Tools, tasks::{Tasks, now}, users_api::RULES, users_totp as totp};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
+
+const PASSWORD: &str = "only for these tests";
+
+struct Server {
+    app: Router,
+    manager: Arc<Manager>,
+    data: PathBuf,
+    admin: String,
+    admin_password: String,
+}
+
+fn folder() -> PathBuf {
+    let data = std::env::temp_dir().join(format!("oxhive-users-{}", auth::random_hex(6).unwrap()));
+    std::fs::create_dir_all(&data).unwrap();
+    data
+}
+
+fn open(data: &Path) -> (Router, Arc<Manager>, Option<String>) {
+    let (auth, password) = auth::Auth::load(data).unwrap();
+    let manager = Manager::new(data.into(), data.join("backups"), Tools::find(None).expect("these tests need QEMU installed"), vec!["tcg".into()]).unwrap();
+    let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
+    let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
+    let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth), modules: Arc::new(modules) });
+    (app, manager, password)
+}
+
+/// `who` is a cookie or, if it starts with `oxh_`, a token without the header against other sites.
+async fn send(app: &Router, ip: u8, who: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value, String) {
+    let mut r = Request::builder().method(method).uri(format!("/api{path}"));
+    r = if who.starts_with("oxh_") { r.header("authorization", format!("Bearer {who}")) } else { r.header("cookie", who).header(api::CSRF_HEADER, "1") };
+    if body.is_some() {
+        r = r.header("content-type", "application/json");
+    }
+    let r = r.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
+    let res = app.clone().layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, ip], 1)))).oneshot(r).await.unwrap();
+    let cookie = res.headers().get(header::SET_COOKIE).map(|c| c.to_str().unwrap().split(';').next().unwrap().to_string());
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
+    (status, body, cookie.unwrap_or_default())
+}
+
+impl Server {
+    /// With machines 100 and 101.
+    async fn new() -> Self {
+        let data = folder();
+        let (app, manager, password) = open(&data);
+        let mut s = Self { app, manager, data, admin: String::new(), admin_password: password.unwrap() };
+        s.admin = s.login("admin", &s.admin_password).await;
+        for (id, name) in [(100, "mine"), (101, "secret")] {
+            let settings = json!({ "name": name, "cores": 1, "memory_mib": 64, "network": { "mode": "none" } });
+            s.done(&s.admin, "POST", "/vms", Some(json!({ "id": id, "settings": settings, "disks": [{ "size_gib": 1 }] }))).await;
+        }
+        s
+    }
+
+    async fn call(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, body, _) = send(&self.app, 1, who, method, path, body).await;
+        (status, body)
+    }
+
+    async fn status(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> u16 {
+        self.call(who, method, path, body).await.0.as_u16()
+    }
+
+    async fn get(&self, who: &str, path: &str) -> Value {
+        let (status, body) = self.call(who, "GET", path, None).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
+    async fn done(&self, who: &str, method: &str, path: &str, body: Option<Value>) {
+        let (status, body) = self.call(who, method, path, body).await;
+        assert_eq!(status, 202, "{path}: {body}");
+        loop {
+            let t = self.get(who, &format!("/tasks/{}", body["task"])).await;
+            match t["state"].as_str().unwrap() {
+                "ok" => return,
+                "running" => tokio::time::sleep(Duration::from_millis(30)).await,
+                _ => panic!("{path}: {t}"),
+            }
+        }
+    }
+
+    async fn try_login(&self, ip: u8, user: &str, password: &str, code: &str) -> (u16, Value, String) {
+        let (status, body, cookie) = send(&self.app, ip, "", "POST", "/login", Some(json!({ "user": user, "password": password, "code": code }))).await;
+        (status.as_u16(), body, cookie)
+    }
+
+    async fn login(&self, user: &str, password: &str) -> String {
+        let (status, body, cookie) = self.try_login(2, user, password, "").await;
+        assert_eq!(status, 200, "{body}");
+        cookie
+    }
+
+    /// Creates the user and returns a session.
+    async fn user(&self, name: &str, role: &str, vms: Value) -> String {
+        let body = json!({ "name": name, "password": PASSWORD, "access": { "role": role, "vms": vms } });
+        assert_eq!(self.status(&self.admin, "POST", "/users", Some(body)).await, 204);
+        self.login(name, PASSWORD).await
+    }
+
+    async fn token(&self, who: &str, password: &str, name: &str, role: &str, vms: Value) -> (StatusCode, Value) {
+        let body = json!({ "password": password, "name": name, "days": null, "access": { "role": role, "vms": vms } });
+        self.call(who, "POST", "/account/tokens", Some(body)).await
+    }
+
+    fn saved(&self) -> String {
+        std::fs::read_to_string(self.data.join("users.json")).unwrap()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+fn change(role: &str, vms: Value, disabled: bool) -> Option<Value> {
+    Some(json!({ "access": { "role": role, "vms": vms }, "disabled": disabled }))
+}
+
+#[tokio::test]
+async fn nothing_answers_without_logging_in() {
+    let s = Server::new().await;
+    for who in ["", "oxhive_session=", "oxhive_session=fake", "oxh_fake"] {
+        for (method, path, _) in RULES {
+            let path = path.replace("{id}", "100").replace("{index}", "0");
+            assert_eq!(s.status(who, method, &path, None).await, 401, "{method} {path} as {who:?}");
+        }
+    }
+}
+
+/// Which routes let each kind of user through. Any answer other than a refusal counts: the
+/// ids and bodies are made up so that nothing really happens.
+#[tokio::test]
+async fn each_role_reaches_only_its_routes() {
+    let s = Server::new().await;
+    let who = [
+        s.user("viewer", "viewer", json!(null)).await,
+        s.user("operator", "operator", json!(null)).await,
+        s.user("few", "administrator", json!([100])).await,
+        s.admin.clone(),
+    ];
+    // viewer, operator, administrator of one machine, administrator
+    let expected = |method: &str, path: &str| match (method, path) {
+        (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
+        (_, p) if p.starts_with("/users") => "nnny",
+        ("GET", "/cluster" | "/modules") => "yynn+",
+        ("GET", "/vms/{id}/screen") => "nyyy",
+        ("GET", _) => "yyyy",
+        ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize") => "nnyy",
+        (_, p) if p.starts_with("/vms/") => "nyyy",
+        ("POST", "/backups/{backup}/restore") => "nynn+",
+        // The one made up belongs to nobody.
+        ("POST", "/backups/{backup}/verify") => "nyhy",
+        ("DELETE", "/backups/{backup}") => "nnhy",
+        _ => "nnny",
+    };
+    for (method, path, _) in RULES.iter().filter(|(_, p, _)| *p != "/logout") {
+        let mut want = expected(method, path).to_string();
+        if want.ends_with("n+") {
+            want = format!("{}y", &want[..3]);
+        }
+        // An unknown power action and an unreadable body keep the machine as it is.
+        let url = path.replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{backup}", "none");
+        if *method == "DELETE" && (*path == "/vms/{id}") {
+            continue;
+        }
+        let got: String = {
+            let mut got = String::new();
+            for w in &who {
+                let (status, body) = s.call(w, method, &url, (*method != "GET").then(|| json!("not what it expects"))).await;
+                assert_ne!(status, 401, "{method} {path}");
+                got.push(match status.as_u16() {
+                    403 => 'n',
+                    404 if body["error"] == "That backup does not exist" => 'h',
+                    _ => 'y',
+                });
+            }
+            got
+        };
+        assert_eq!(got, want, "{method} {path}");
+    }
+    assert_eq!(s.status(&who[1], "DELETE", "/vms/100", None).await, 403);
+    // A method nobody declared is refused even to the administrator.
+    assert_eq!(s.status(&s.admin, "PATCH", "/vms/100", None).await, 403);
+    assert_eq!(s.status(&who[0], "HEAD", "/vms/100/screen", None).await, 403);
+}
+
+#[tokio::test]
+async fn a_limited_user_cannot_tell_that_other_machines_exist() {
+    let s = Server::new().await;
+    for id in [100, 101] {
+        s.done(&s.admin, "POST", &format!("/vms/{id}/backups"), None).await;
+    }
+    let ana = s.user("ana", "administrator", json!([100])).await;
+
+    // The hidden one and one that does not exist answer the same, whatever is asked.
+    for (method, path, _) in RULES.iter().filter(|(_, p, _)| p.starts_with("/vms/{id}")) {
+        let ask = |id: &'static str| {
+            let path = path.replace("{id}", id).replace("{action}", "start").replace("{index}", "0");
+            let (s, ana) = (&s, &ana);
+            async move {
+                let (status, body) = s.call(ana, method, &path, None).await;
+                (status, body.to_string().replace(id, "ID"))
+            }
+        };
+        let hidden = ask("101").await;
+        assert_eq!(hidden.0, 404, "{method} {path}");
+        assert_eq!(hidden, ask("999").await, "{method} {path}");
+    }
+
+    let all = s.get(&s.admin, "/backups").await;
+    let of = |vm: u32| all["items"].as_array().unwrap().iter().find(|b| b["vm"] == vm).unwrap()["id"].as_str().unwrap().to_string();
+    let hidden = s.call(&ana, "DELETE", &format!("/backups/{}", of(101)), None).await;
+    assert_eq!(hidden.0, 404);
+    assert_eq!(hidden, s.call(&ana, "DELETE", "/backups/none", None).await);
+    s.done(&ana, "POST", &format!("/backups/{}/verify", of(100)), None).await;
+
+    let hidden_task = s.get(&s.admin, "/tasks").await.as_array().unwrap().iter().find(|t| t["vm"] == 101).unwrap()["id"].clone();
+    assert_eq!(s.status(&ana, "GET", &format!("/tasks/{hidden_task}"), None).await, 404);
+
+    // A copy of the hidden one that ana does see: nothing in it points back.
+    s.done(&s.admin, "POST", &format!("/backups/{}/restore", of(101)), Some(json!({ "id": 200 }))).await;
+    assert_eq!(s.get(&s.admin, "/vms/200").await["address_of"], 101);
+    assert_eq!(s.status(&s.admin, "PUT", "/users/ana", change("administrator", json!([100, 200]), false)).await, 204);
+    let ana = s.login("ana", PASSWORD).await;
+    assert_eq!(s.get(&ana, "/vms/200").await["address_of"], json!(null));
+
+    let mut seen = String::new();
+    for path in ["/vms", "/history", "/tasks", "/backups", "/node", "/isos", "/me"] {
+        let v = s.get(&ana, path).await;
+        assert!(!v.to_string().contains("101"), "{path}: {v}");
+        seen += &v.to_string();
+    }
+    assert!(seen.contains("mine"));
+    let v = s.get(&ana, "/vms").await;
+    assert_eq!(v.as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>(), [100, 200]);
+    assert_eq!(s.get(&ana, "/node").await["memory_used"], json!(null), "it would show the load of the others");
+    // Nor can they be guessed by asking for a token.
+    let (hidden, free) = (s.token(&ana, PASSWORD, "t", "viewer", json!([101])).await, s.token(&ana, PASSWORD, "t", "viewer", json!([999])).await);
+    assert_eq!((hidden.0, hidden.1.to_string().replace("101", "999")), (free.0, free.1.to_string()));
+    assert_eq!(hidden.0, 400);
+}
+
+#[tokio::test]
+async fn the_next_machine_with_the_same_id_is_not_inherited() {
+    let s = Server::new().await;
+    let ana = s.user("ana", "administrator", json!([100])).await;
+    s.done(&ana, "DELETE", "/vms/100", None).await;
+    let settings = json!({ "name": "another", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } });
+    s.done(&s.admin, "POST", "/vms", Some(json!({ "id": 100, "settings": settings }))).await;
+    assert_eq!(s.status(&ana, "GET", "/vms/100", None).await, 404);
+    assert_eq!(s.get(&ana, "/vms").await, json!([]));
+    // Nor can one that does not exist yet be granted by mistake.
+    assert_eq!(s.status(&s.admin, "PUT", "/users/ana", change("viewer", json!([500]), false)).await, 400);
+}
+
+#[tokio::test]
+async fn tokens_never_exceed_their_owner() {
+    let s = Server::new().await;
+    let ana = s.user("ana", "operator", json!([100])).await;
+    assert_eq!(s.token(&ana, PASSWORD, "t", "administrator", json!([100])).await.0, 403);
+    assert_eq!(s.token(&ana, PASSWORD, "t", "viewer", json!(null)).await.0, 403);
+    assert_eq!(s.token(&ana, "not the password", "t", "viewer", json!([100])).await.0, 403);
+    let no_list = json!({ "password": PASSWORD, "name": "t", "days": null, "access": { "role": "viewer" } });
+    assert_eq!(s.status(&ana, "POST", "/account/tokens", Some(no_list)).await, 422);
+
+    let made = s.token(&ana, PASSWORD, "ci", "operator", json!([100])).await.1;
+    let token = made["token"].as_str().unwrap();
+    assert!(!s.saved().contains(token) && !s.saved().contains(&token[4..]), "only the hash is kept");
+    assert!(!s.get(&ana, "/account/tokens").await.to_string().contains("hash"));
+    assert_eq!(s.token(&ana, PASSWORD, "ci", "viewer", json!([100])).await.0, 409);
+
+    assert_eq!(s.get(token, "/vms").await.as_array().unwrap().len(), 1);
+    // Changes need no header against other sites, and are logged under the owner.
+    s.done(token, "POST", "/vms/100/snapshots", Some(json!({ "name": "by-token" }))).await;
+    let t = s.get(&s.admin, "/tasks").await[0].clone();
+    assert_eq!((&t["user"], &t["action"]), (&json!("ana"), &json!("create snapshot")));
+    // It cannot make itself permanent.
+    for (method, path) in [("GET", "/account/tokens"), ("POST", "/account/tokens"), ("PUT", "/account/password"), ("POST", "/account/totp")] {
+        assert_eq!(s.status(token, method, path, None).await, 403, "{path}");
+    }
+    let root = s.token(&s.admin, &s.admin_password, "root", "administrator", json!(null)).await.1["token"].as_str().unwrap().to_string();
+    assert_eq!(s.status(&root, "GET", "/users", None).await, 403);
+    assert_eq!(s.status(&root, "GET", "/cluster", None).await, 200);
+
+    // Less access for the owner is less for the token at once, and more is not more.
+    assert_eq!(s.status(&s.admin, "PUT", "/users/ana", change("viewer", json!([100]), false)).await, 204);
+    assert_eq!(s.status(&ana, "GET", "/vms", None).await, 401, "the session ends");
+    assert_eq!(s.status(token, "POST", "/vms/100/power/start", None).await, 403);
+    s.call(&s.admin, "PUT", "/users/ana", change("administrator", json!(null), false)).await;
+    assert_eq!(s.status(token, "DELETE", "/vms/100", None).await, 403);
+    assert_eq!(s.status(token, "GET", "/vms/101", None).await, 404);
+
+    // The cookie is ignored next to a bad token, or it would skip the header check.
+    let r = Request::post("/api/logout").header("cookie", &s.admin).header("authorization", "Bearer oxh_bad").body(Body::empty()).unwrap();
+    assert_eq!(s.app.clone().oneshot(r).await.unwrap().status(), 401);
+    let r = Request::post("/api/logout").header("cookie", &s.admin).header("authorization", "Basic x").body(Body::empty()).unwrap();
+    assert_eq!(s.app.clone().oneshot(r).await.unwrap().status(), 403);
+
+    // Others cannot revoke it; the owner can, and it stops working.
+    let ana = s.login("ana", PASSWORD).await;
+    let id = s.get(&ana, "/account/tokens").await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.status(&s.admin, "DELETE", &format!("/account/tokens/{id}"), None).await, 404);
+    assert_eq!(s.status(&ana, "DELETE", &format!("/account/tokens/{id}"), None).await, 204);
+    assert_eq!(s.status(token, "GET", "/me", None).await, 401);
+}
+
+#[tokio::test]
+async fn an_expired_token_stops_working() {
+    let s = Server::new().await;
+    let body = json!({ "password": s.admin_password, "name": "short", "days": 1, "access": { "role": "viewer", "vms": null } });
+    let token = s.call(&s.admin, "POST", "/account/tokens", Some(body)).await.1["token"].as_str().unwrap().to_string();
+    assert_eq!(s.status(&token, "GET", "/me", None).await, 200);
+    let mut saved: Value = serde_json::from_str(&s.saved()).unwrap();
+    let expires = &mut saved["admin"]["tokens"][0]["expires"];
+    assert!(expires.as_u64().unwrap().abs_diff(now() + 86400) < 60);
+    *expires = json!(now() - 1);
+    std::fs::write(s.data.join("users.json"), saved.to_string()).unwrap();
+    let (app, ..) = open(&s.data);
+    assert_eq!(send(&app, 1, &token, "GET", "/me", None).await.0, 401);
+}
+
+#[tokio::test]
+async fn changing_or_disabling_a_user_ends_what_was_open() {
+    let s = Server::new().await;
+    let ana = s.user("ana", "operator", json!(null)).await;
+    let other = s.login("ana", PASSWORD).await;
+    let token = async |who: &str, password: &str| s.token(who, password, "t", "viewer", json!(null)).await.1["token"].as_str().unwrap().to_string();
+
+    // Her own password: this session stays, the rest goes.
+    let first = token(&ana, PASSWORD).await;
+    let new = "another one for tests";
+    let body = |current: &str, new: &str| Some(json!({ "current": current, "new": new }));
+    assert_eq!(s.status(&ana, "PUT", "/account/password", body("wrong", new)).await, 403);
+    assert_eq!(s.status(&ana, "PUT", "/account/password", body(PASSWORD, "short")).await, 400);
+    assert_eq!(s.status(&ana, "PUT", "/account/password", body(PASSWORD, new)).await, 204);
+    assert_eq!((s.status(&ana, "GET", "/me", None).await, s.status(&other, "GET", "/me", None).await, s.status(&first, "GET", "/me", None).await), (200, 401, 401));
+    assert_eq!(s.try_login(2, "ana", PASSWORD, "").await.0, 401);
+
+    // Set by the administrator: everything goes.
+    let second = token(&ana, new).await;
+    let mut reset = change("operator", json!(null), false).unwrap();
+    reset["password"] = json!(PASSWORD);
+    assert_eq!(s.status(&s.admin, "PUT", "/users/ana", Some(reset.clone())).await, 204);
+    assert_eq!((s.status(&ana, "GET", "/me", None).await, s.status(&second, "GET", "/me", None).await), (401, 401));
+
+    // Disabled: nothing works, and tokens do not come back later.
+    let ana = s.login("ana", PASSWORD).await;
+    let third = token(&ana, PASSWORD).await;
+    assert_eq!(s.status(&s.admin, "PUT", "/users/ana", change("operator", json!(null), true)).await, 204);
+    assert_eq!((s.status(&ana, "GET", "/me", None).await, s.status(&third, "GET", "/me", None).await), (401, 401));
+    assert_eq!(s.try_login(2, "ana", PASSWORD, "").await.1, s.try_login(2, "nobody", PASSWORD, "").await.1, "it does not say who exists");
+    s.call(&s.admin, "PUT", "/users/ana", change("operator", json!(null), false)).await;
+    assert_eq!(s.status(&third, "GET", "/me", None).await, 401);
+
+    // Deleted and created again: the old session is not of the new one.
+    let ana = s.login("ana", PASSWORD).await;
+    assert_eq!(s.status(&s.admin, "DELETE", "/users/ana", None).await, 204);
+    s.user("ana", "viewer", json!(null)).await;
+    assert_eq!(s.status(&ana, "GET", "/me", None).await, 401);
+
+    // Administrators do not skip the question about their own password.
+    reset["access"]["role"] = json!("administrator");
+    assert_eq!(s.status(&s.admin, "PUT", "/users/admin", Some(reset)).await, 400);
+    assert_eq!(s.status(&s.admin, "DELETE", "/users/admin/totp", None).await, 400);
+}
+
+#[tokio::test]
+async fn the_last_administrator_stays() {
+    let s = Server::new().await;
+    // None of these counts: limited, disabled or of another role.
+    s.user("few", "administrator", json!([100])).await;
+    s.user("off", "administrator", json!(null)).await;
+    assert_eq!(s.status(&s.admin, "PUT", "/users/off", change("administrator", json!(null), true)).await, 204);
+    s.user("op", "operator", json!(null)).await;
+    let before = s.saved();
+    assert_eq!(s.status(&s.admin, "DELETE", "/users/admin", None).await, 409);
+    for c in [change("operator", json!(null), false), change("administrator", json!([100]), false), change("administrator", json!(null), true)] {
+        assert_eq!(s.status(&s.admin, "PUT", "/users/admin", c).await, 409);
+    }
+    assert_eq!(s.saved(), before);
+    assert_eq!(s.status(&s.admin, "GET", "/users", None).await, 200, "and the session is still open");
+
+    let second = s.user("second", "administrator", json!(null)).await;
+    assert_eq!(s.status(&second, "DELETE", "/users/admin", None).await, 204);
+    assert_eq!(s.status(&s.admin, "GET", "/users", None).await, 401);
+    assert_eq!(s.status(&second, "DELETE", "/users/second", None).await, 409);
+}
+
+#[tokio::test]
+async fn second_factor_from_start_to_end() {
+    let s = Server::new().await;
+    let ana = s.user("ana", "viewer", json!(null)).await;
+    let begin = async |password: &str| s.call(&ana, "POST", "/account/totp", Some(json!({ "password": password }))).await;
+    assert_eq!(s.status(&ana, "PUT", "/account/totp", Some(json!({ "code": "000000" }))).await, 409, "not started");
+    assert_eq!(begin("wrong").await.0, 403);
+    let (_, started) = begin(PASSWORD).await;
+    let secret = started["secret"].as_str().unwrap();
+    assert!(started["uri"].as_str().unwrap().contains(secret));
+    let step = totp::step(now());
+    let code = |step| totp::code(secret, step).unwrap();
+    assert_eq!(s.status(&ana, "PUT", "/account/totp", Some(json!({ "code": code(step - 50) }))).await, 400);
+    s.login("ana", PASSWORD).await; // still off
+    let (status, body) = s.call(&ana, "PUT", "/account/totp", Some(json!({ "code": code(step) }))).await;
+    assert_eq!(status, 200, "{body}");
+    let recovery: Vec<&str> = body["recovery"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+    assert_eq!(recovery.len(), 10);
+    assert!(!s.saved().contains(&recovery[0].replace('-', "")), "stored hashed");
+    assert_eq!(s.status(&ana, "GET", "/me", None).await, 200);
+
+    // The password alone gives nothing.
+    let (status, body, cookie) = s.try_login(3, "ana", PASSWORD, "").await;
+    assert_eq!((status, &body["second_factor"], cookie.as_str()), (401, &json!(true), ""));
+    // With the wrong password nothing is said about the second factor.
+    assert!(s.try_login(3, "ana", "wrong", &code(step)).await.1["second_factor"].is_null());
+    assert_eq!(s.try_login(3, "ana", PASSWORD, &code(step)).await.0, 401, "spent when it was turned on");
+    let next = code(step + 1);
+    assert_eq!(s.try_login(3, "ana", PASSWORD, &next).await.0, 200);
+    assert_eq!(s.try_login(3, "ana", PASSWORD, &next).await.0, 401, "each code works once");
+    let lower = recovery[0].to_lowercase();
+    assert_eq!(s.try_login(3, "ana", PASSWORD, &lower).await.0, 200);
+    assert_eq!(s.try_login(3, "ana", PASSWORD, &lower).await.0, 401);
+    // Also after a restart.
+    let (app, ..) = open(&s.data);
+    for used in [&next, &lower] {
+        let body = json!({ "user": "ana", "password": PASSWORD, "code": used });
+        assert_eq!(send(&app, 1, "", "POST", "/login", Some(body)).await.0, 401);
+    }
+    assert_eq!(s.get(&ana, "/me").await["recovery_left"], 9);
+    assert_eq!(begin(PASSWORD).await.0, 409, "it cannot be replaced without turning it off");
+
+    // Turning it off takes both, and so does nothing less.
+    let off = |password: &str, code: &str| Some(json!({ "password": password, "code": code }));
+    assert_eq!(s.status(&ana, "DELETE", "/account/totp", off(PASSWORD, "")).await, 403);
+    assert_eq!(s.status(&ana, "DELETE", "/account/totp", off("wrong", recovery[1])).await, 403);
+    assert_eq!(s.status(&ana, "DELETE", "/account/totp", off(PASSWORD, recovery[1])).await, 204);
+    s.login("ana", PASSWORD).await;
+}
+
+#[tokio::test]
+async fn guessing_is_limited() {
+    let s = Server::new().await;
+    s.user("ana", "viewer", json!(null)).await;
+    // Logging in with an account of one's own does not start the count again.
+    for _ in 0..7 {
+        assert_eq!(s.try_login(9, "admin", "wrong", "").await.0, 401);
+        assert_eq!(s.try_login(9, "ana", PASSWORD, "").await.0, 200);
+    }
+    assert_eq!(s.try_login(9, "admin", "wrong", "").await.0, 401);
+    assert_eq!(s.try_login(9, "admin", &s.admin_password, "").await.0, 429, "not even with the right one");
+    s.login("admin", &s.admin_password).await; // from another address
+
+    // Codes are counted by user, whatever the address, for whoever has the password.
+    let (_, started) = s.call(&s.admin, "POST", "/account/totp", Some(json!({ "password": s.admin_password }))).await;
+    let code = totp::code(started["secret"].as_str().unwrap(), totp::step(now())).unwrap();
+    assert_eq!(s.status(&s.admin, "PUT", "/account/totp", Some(json!({ "code": code }))).await, 200);
+    for ip in 20..28 {
+        assert_eq!(s.try_login(ip, "admin", &s.admin_password, "not a code").await.0, 401);
+    }
+    assert_eq!(s.try_login(28, "admin", &s.admin_password, "not a code").await.0, 429);
+}
+
+#[tokio::test]
+async fn an_installation_with_one_user_keeps_working() {
+    let data = folder();
+    let (app, _, password) = open(&data);
+    let password = password.unwrap();
+    // As the previous version left it: only the hash of the password.
+    let users: Value = serde_json::from_slice(&std::fs::read(data.join("users.json")).unwrap()).unwrap();
+    std::fs::write(data.join("admin.hash"), users["admin"]["hash"].as_str().unwrap()).unwrap();
+    std::fs::remove_file(data.join("users.json")).unwrap();
+    drop(app);
+
+    let (app, _, generated) = open(&data);
+    assert!(generated.is_none());
+    assert!(!data.join("admin.hash").exists(), "an old password must not come back");
+    let login = |app: Router, user: &'static str, password: String| async move { send(&app, 1, "", "POST", "/login", Some(json!({ "user": user, "password": password }))).await };
+    let (status, _, cookie) = login(app.clone(), "admin", password.clone()).await;
+    assert_eq!(status, 200);
+    let me = send(&app, 1, &cookie, "GET", "/me", None).await.1;
+    assert_eq!(me["access"], json!({ "role": "administrator", "vms": null }));
+
+    // From the command line, with the server stopped.
+    assert!(auth::set_password(&data, "nobody", PASSWORD, false).is_err());
+    assert!(auth::set_password(&data, "admin", "short", false).is_err());
+    auth::set_password(&data, "admin", PASSWORD, true).unwrap();
+    let (app, ..) = open(&data);
+    assert_eq!(login(app.clone(), "admin", password).await.0, 401);
+    assert_eq!(login(app, "admin", PASSWORD.into()).await.0, 200);
+
+    // A damaged file is never taken for a first start, which would show a new password.
+    for bad in ["", "{}", r#"{"admin":{"hash":"x","access":{"role":"administrator","vms":null}}}"#] {
+        std::fs::write(data.join("users.json"), bad).unwrap();
+        assert!(auth::Auth::load(&data).is_err(), "{bad}");
+        assert_eq!(std::fs::read_to_string(data.join("users.json")).unwrap(), bad);
+    }
+    std::fs::remove_dir_all(&data).unwrap();
+}
+
+#[tokio::test]
+async fn the_log_says_who_did_it() {
+    let s = Server::new().await;
+    let op = s.user("op", "operator", json!(null)).await;
+    s.done(&op, "POST", "/vms/101/snapshots", Some(json!({ "name": "x" }))).await;
+    let log = s.get(&s.admin, "/tasks").await;
+    let who = |action: &str| log.as_array().unwrap().iter().find(|t| t["action"] == action).unwrap()["user"].clone();
+    assert_eq!((who("create snapshot"), who("create user op"), who("create")), (json!("op"), json!("admin"), json!("admin")));
+    assert!(!log.to_string().contains(PASSWORD));
+    assert!(s.manager.view(101).is_ok());
+}

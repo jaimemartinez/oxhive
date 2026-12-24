@@ -41,8 +41,14 @@ enum Cmd {
         #[arg(long)]
         supervised: bool,
     },
-    /// Change the admin password (read from standard input)
-    Passwd,
+    /// Change the password of a user (read from standard input), with the server stopped
+    Passwd {
+        #[arg(long, default_value = oxhive_vm::users::FIRST)]
+        user: String,
+        /// Also turn off the second factor, for someone who lost it
+        #[arg(long)]
+        drop_second_factor: bool,
+    },
 }
 
 /// In its own thread: a pending stdin read must not hold up the runtime shutdown.
@@ -71,12 +77,15 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Cmd::Passwd => {
+        Cmd::Passwd { user, drop_second_factor } => {
+            // A running server would overwrite the change.
+            let lock = std::fs::File::create(data.join("lock"))?;
+            lock.try_lock().context("stop Oxhive first: it is using this data folder")?;
             eprintln!("New password (it will be visible as you type):");
             let mut p = String::new();
             std::io::stdin().read_line(&mut p)?;
-            auth::set_password(&data, p.trim_end_matches(['\r', '\n']))?;
-            eprintln!("Password changed. Restart the server if it is running.");
+            auth::set_password(&data, &user, p.trim_end_matches(['\r', '\n']), drop_second_factor).map_err(|e| anyhow::anyhow!(e.message))?;
+            eprintln!("Password changed; the API tokens of {user} are revoked.");
         }
         Cmd::Serve { listen, qemu_dir, accel, cluster_dir, backup_dir, supervisor, supervised } => {
             qemu::keep_stdio_private();
@@ -97,7 +106,7 @@ async fn main() -> Result<()> {
             println!("Oxhive at http://{}  (data: {})", listener.local_addr()?, data.display());
             if let Some(p) = generated {
                 println!("First start. User: admin  Password: {p}");
-                println!("Write it down: it will not be shown again. Change it with `oxhive-vm passwd`.");
+                println!("Write it down: it will not be shown again. Change it in \"My account\".");
             }
             if !listen.ip().is_loopback() {
                 eprintln!("WARNING: listening beyond this machine without encryption. Put an HTTPS proxy in front.");
