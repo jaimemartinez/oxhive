@@ -52,7 +52,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /vms` | The machines: settings, state and use | Viewer, with what they see |  | `200` |
 | `POST /vms` | Create machine `settings.name` | Administrator of all | [NewVm](#newvm) | `202`, a task |
 | `GET /vms/{id}` | A machine: settings, state and use | Viewer of the machine |  | `200` |
-| `PUT /vms/{id}` | Configure machine `id` | Administrator of the machine | [Settings](#settings) | `202`, a task |
+| `PUT /vms/{id}` | Configure machine `id` | Administrator of the machine | `?` [UpdateWhen](#updatewhen), [Settings](#settings) | `202`, a task |
 | `DELETE /vms/{id}` | Delete machine `id` | Administrator of the machine |  | `202`, a task |
 | `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/trim` | Release the unused space of machine `id` | Operator of the machine |  | `202`, a task |
@@ -626,7 +626,7 @@ Each role includes the ones before it.
 
 ### Settings
 
-The part that can be edited while the VM is stopped (`autostart`, at any time).
+The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).
 
 | Field | Type | |
 |---|---|---|
@@ -640,6 +640,8 @@ The part that can be edited while the VM is stopped (`autostart`, at any time).
 | `tpm` | yes or no | TPM 2.0, with its own identity and state. |
 | `networks` | list of [Card](#card) |  |
 | `autostart` | [Autostart](#autostart) or null |  |
+| `tags` | list of text | Words to find it and to group it with others. They give no permission. |
+| `note` | text | What whoever looks after it should know. |
 
 ### SharedChange
 
@@ -700,6 +702,16 @@ What a person may change.
 | `limit_mib` | number or null | MiB per second; without limit by default. |
 | `patience_secs` | number or null | Seconds without getting closer to the end before giving up. |
 | `location` | text or null | Storage location of the target for its disks; none for its data folder. |
+
+### UpdateAt
+
+- `next-start`
+
+### UpdateWhen
+
+| Field | Type | |
+|---|---|---|
+| `at` | [UpdateAt](#updateat) or null | `next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. |
 
 ### UserChange
 

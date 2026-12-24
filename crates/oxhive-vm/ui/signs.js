@@ -5,18 +5,21 @@ import { date, plural } from "./lib.js";
 import { everywhere, limitTo } from "./users.js";
 import { alertSigns } from "./alerts.js";
 import { backupSigns } from "./backups.js";
-import { storageSigns } from "./storage.js";
+import { cure, storageSigns } from "./storage.js";
 import { reached } from "./nodes.js";
+import { actions } from "./machines.js";
 import { PAGES } from "./pages.js";
 
+/** What cures it goes first; looking at it, second. Without a cure, looking at it is what there is. */
+const first = (cure, look) => (cure && !cure.why ? { act: cure, also: look } : { act: look });
 const LEVELS = ["bad", "warn", "note"];
 
 function machineSigns(N) {
   return N.vms.flatMap((v) => {
-    const name = v.settings.name, act = { label: "Open", href: v.href }, one = (level, title, detail, label) => ({ key: `vm:${v.key}:${title}`, level, title, detail, vm: v.id, act: label ? { ...act, label } : act });
-    if (v.migration?.decide) return [one("bad", `${name}: a person has to settle its migration`, v.migration.note ?? "The other node does not answer", "Decide")];
-    if (v.problem) return [one("bad", `${name} is paused by an error`, v.problem.replace(/^Paused: ./, (x) => x.at(-1).toUpperCase()))];
-    if (v.tpm_lost) return [one("warn", `The TPM of ${name} stopped`, "Restart the machine to have it back.")];
+    const name = v.settings.name, look = { label: "Open", href: v.href }, a = actions(v), one = (level, title, detail, fix) => ({ key: `vm:${v.key}:${title}`, level, title, detail, vm: v.id, ...first(fix, look) });
+    if (v.migration?.decide) return [one("bad", `${name}: a person has to settle its migration`, v.migration.note ?? "The other node does not answer", { label: "Decide", href: v.href })];
+    if (v.problem) return [one("bad", `${name} is paused by an error`, v.problem.replace(/^Paused: ./, (x) => x.at(-1).toUpperCase()), cure(v) ?? a.start)];
+    if (v.tpm_lost) return [one("warn", `The TPM of ${name} stopped`, "Restart the machine to have it back.", a.reboot)];
     return [];
   });
 }

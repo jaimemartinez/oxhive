@@ -1,0 +1,182 @@
+// A new machine: what only the person knows is asked, and the rest is chosen from the system and
+// said before accepting. The disc can be uploaded on the way.
+
+import { api, attempt, btn, bytes, fail, field, h, openDialog, plural, select } from "./lib.js";
+import { adopt, fleet, reached } from "./nodes.js";
+import { networkNames } from "./networks.js";
+import { readyStorage } from "./storage.js";
+import { copy } from "./templates.js";
+import { everywhere, limitTo } from "./users.js";
+import { fileName, sendFile } from "./upload.js";
+import { NAME, autostartGroup, diskFields, group, networkGroup, post, readDisk, readSettings, sizeFields, startupFields, tagsField } from "./settings.js";
+
+/** The nodes where a machine can be created now. */
+export const makers = () => fleet.list().filter((N) => reached(N) && limitTo(N.limit, () => everywhere("administrator")));
+
+const SYSTEMS = {
+  linux: { label: "Linux or BSD", cores: 2, memory: 2, size: 32, bus: "virtio" },
+  // Its installer has no VirtIO drivers and refuses less than this.
+  win11: { label: "Windows 11", cores: 4, memory: 8, size: 80, bus: "sata", secure: true, tpm: true },
+  server: { label: "Windows Server", cores: 4, memory: 8, size: 80, bus: "sata", secure: true },
+  win10: { label: "Windows 10", cores: 2, memory: 4, size: 64, bus: "sata" },
+  old: { label: "Another, or an old one", cores: 1, memory: 1, size: 16, bus: "sata", firmware: "bios" },
+};
+const windows = (s) => !["linux", "old"].includes(s);
+/** What a disc carries, by its name: a guess that can be corrected. */
+function guess(disc) {
+  const n = disc.toLowerCase();
+  if (/win.*server|server.*20(16|19|22|25)|20(16|19|22|25).*server/.test(n) && !/ubuntu|debian|suse/.test(n)) return "server";
+  if (/^win.{0,8}11|windows.{0,4}11/.test(n)) return "win11";
+  return /^win|windows/.test(n) ? "win10" : "linux";
+}
+const KNOWN = /ubuntu|debian|fedora|rocky|almalinux|centos|opensuse|archlinux|alpine|nixos|freebsd|openbsd|opnsense|pfsense|truenas|kali|mint/;
+/** A name nobody has, from the disc. */
+function suggest(disc, system, taken) {
+  const base = windows(system) ? { win11: "windows-11", server: "windows-server", win10: "windows-10" }[system] : KNOWN.exec(disc.toLowerCase())?.[0].replace("almalinux", "alma").replace("archlinux", "arch");
+  if (!base) return "";
+  for (let i = 1; ; i++) { const name = i === 1 ? base : `${base}-${i}`; if (!taken.has(name)) return name; }
+}
+
+async function about(N) {
+  const [isos, node, names] = await Promise.all([api(`${N.base}/isos`), api(`${N.base}/node`), networkNames(N), readyStorage(N)]);
+  return { isos, node, names };
+}
+
+/** `at` is where it is proposed; with several nodes another can be chosen there. */
+export const newVm = (at) => attempt((async () => {
+  const nodes = makers();
+  let N = nodes.includes(at) ? at : nodes[0];
+  if (!N) throw new Error("There is no node where you can create a machine now");
+  let read = await about(N), sending = null, typed = false, turn = 0;
+  const body = h("div", { class: "fields inner" });
+
+  const dialog = openDialog("New machine", body, "Create and start", async (f) => {
+    const [kind, ...rest] = f.get("source").split(":"), id = rest.join(":");
+    if (kind === "template") { setTimeout(() => attempt(copy(N.vms.find((v) => v.id === Number(id)), true, f.get("name")))); return; }
+    if (kind === "import") { location.hash = `${N.link}/imports`; return; }
+    let iso = kind === "iso" ? id : null;
+    if (kind === "upload") {
+      if (!sending) throw new Error("Choose the file of the disc first");
+      if (!await sending.done) throw new Error("The upload was cancelled");
+      iso = sending.name;
+    }
+    const list = () => api(`${N.base}/vms`), before = new Set((await list()).map((v) => v.id)), settings = { ...readSettings(f), iso };
+    await post(`${N.base}/vms`, { settings, disks: [readDisk(f)] });
+    const now = await list(), vm = now.find((v) => !before.has(v.id) && v.settings.name === settings.name);
+    if (!vm) return;
+    // Its page is opened now, without waiting for the next refresh to know it.
+    N.vms = now;
+    adopt(N);
+    // It is already there: if it does not start, its own page is the place to see it.
+    if (f.get("start")) await post(`${N.base}/vms/${vm.id}/power/start`).catch(fail);
+    location.hash = `${N.link}/vm/${vm.id}`;
+  }, { wide: true, onclose: () => sending?.cancel() });
+
+  function nodeField() {
+    const el = select("Node", "node", nodes.map((x, i) => [String(i), `${x.name}, ${bytes(Math.max(0, x.node.memory_total - x.node.memory_used))} of memory free`]), String(nodes.indexOf(N)));
+    el.querySelector("select").addEventListener("change", async (e) => {
+      const mine = ++turn, to = nodes[Number(e.target.value)];
+      dialog.ok.disabled = true;
+      try {
+        const r = await about(to);
+        if (mine !== turn) return;
+        sending?.cancel();
+        const name = dialog.form.elements.name.value;
+        [N, read, sending] = [to, r, null];
+        draw(name);
+      } catch (err) { if (mine === turn) { dialog.error.textContent = err.message; e.target.value = String(nodes.indexOf(N)); } }
+      if (mine === turn) dialog.ok.disabled = false;
+    });
+    return el;
+  }
+
+  function draw(old = "") {
+    const { isos, node, names } = read, { form } = dialog, get = (k) => form.elements[k];
+    const templates = N.vms.filter((v) => v.template), taken = new Set(fleet.vms().map((v) => v.settings.name));
+    const opt = (v, t) => h("option", { value: v }, t);
+    const source = h("select", { name: "source" }, isos.length > 0 && h("optgroup", { label: "Installation discs" }, isos.map((i) => opt(`iso:${i.name}`, i.name))),
+      templates.length > 0 && h("optgroup", { label: "Templates" }, templates.map((v) => opt(`template:${v.id}`, v.settings.name))),
+      h("optgroup", { label: "Something else" }, opt("upload", "A disc on this computer…"), opt("import", "A disk or machine from another platform…"), opt("none", "Nothing for now")));
+    const file = h("input", { type: "file", accept: ".iso", hidden: true, onchange: () => { if (file.files[0]) take(file.files[0]); file.value = ""; } });
+    const progress = h("span", { class: "grow", role: "status" }, "An ISO file. It can also be dropped here"), pick = btn("Choose…", () => file.click());
+    const upload = h("div", { class: "row", hidden: true }, h("span", {}, "File"), h("div", { class: "line" }, pick, progress, file));
+    const system = select("System", "system", Object.entries(SYSTEMS).map(([k, s]) => [k, s.label]), "linux");
+    const warn = h("div", { class: "hints", role: "status" }), whole = h("p", { class: "muted", hidden: true }), summary = h("span", { class: "muted" });
+    const more = h("details", { class: "more" }, h("summary", {}, "More settings ", summary), h("div", { class: "fields inner" },
+      group("Disk", diskFields(N)), group("Startup", startupFields(null, node)), networkGroup([{ mode: "user" }], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
+    const start = h("label", { class: "check" }, h("input", { type: "checkbox", name: "start", value: "1", checked: true }), h("span", {}, "Start it when it is created"));
+    const own = [system, sizeFields(null, node, 32), warn, more, start].flat();
+    const name = field("Name", "name", { maxlength: 63, ...NAME, value: old, autocomplete: "off", oninput: (e) => { typed = Boolean(e.target.value); } });
+    body.replaceChildren(...[nodes.length > 1 && nodeField(), h("label", {}, h("span", {}, "Install from"), h("span", { class: "control" }, source)), upload, whole, name, ...own].filter(Boolean));
+
+    /** The best values for a system, never more than the node can give. */
+    function propose(key) {
+      const s = SYSTEMS[key], put = (k, v) => { const e = get(k); if (e && !e.disabled) e.value = v; };
+      put("cores", Math.min(s.cores, node.cores));
+      put("memory", Math.min(s.memory, Math.max(1, Math.floor(node.memory_total / 2 ** 31))));
+      put("size", s.size);
+      put("bus", s.bus);
+      put("firmware", node.uefi_supported ? s.firmware ?? "uefi" : "bios");
+      put("secure_boot", s.secure ? "on" : "");
+      put("tpm", s.tpm ? "on" : "");
+      get("firmware").dispatchEvent(new Event("change"));
+    }
+    const rename = (disc) => { if (!typed) get("name").value = suggest(disc, get("system").value, taken); };
+    function insert(disc) { get("system").value = guess(disc); propose(get("system").value); rename(disc); }
+    async function take(f) {
+      if (!f.name.toLowerCase().endsWith(".iso")) { progress.replaceChildren(h("span", { class: "error" }, `${f.name} is not an ISO file`)); return; }
+      sending?.cancel();
+      sending = null;
+      if (isos.some((i) => i.name === fileName(f))) { source.value = `iso:${fileName(f)}`; chosen(); return; }
+      const mine = sending = sendFile(`${N.base}/isos`, f, (n, all) => { if (mine === sending) progress.textContent = `${mine.name}, ${Math.floor((n / all) * 100)}% of ${bytes(all)}`; });
+      progress.textContent = mine.name;
+      insert(mine.name);
+      sync();
+      try { if (await mine.done && mine === sending) progress.textContent = `${mine.name}, uploaded`; } catch (e) { if (mine === sending) { sending = null; progress.replaceChildren(h("span", { class: "error" }, e.message)); } }
+    }
+
+    function sync() {
+      const [kind] = source.value.split(":"), other = kind === "template" || kind === "import", v = (k) => get(k)?.value;
+      upload.hidden = kind !== "upload";
+      whole.hidden = !other;
+      whole.textContent = kind === "template" ? "It gets the size and the settings of the template. Next, its user and its address can be set." : "Disks and exported machines (OVA, VMDK, VHD, QCOW2) are uploaded in Images, and become machines there.";
+      own.forEach((el) => { el.hidden = other; el.querySelectorAll("input, select, textarea").forEach((x) => { if (other) { x.dataset.was ??= String(x.disabled); x.disabled = true; } else if (x.dataset.was) { x.disabled = x.dataset.was === "true"; delete x.dataset.was; } }); });
+      name.hidden = get("name").disabled = kind === "import";
+      const empty = kind === "none";
+      if (!other) { start.hidden = get("start").disabled = empty; }
+      dialog.ok.textContent = kind === "template" ? "Continue" : kind === "import" ? "Go to Import" : !empty && get("start").checked ? "Create and start" : "Create";
+      if (other) return;
+      const left = node.memory_total - node.memory_used, free = N.storage.find((l) => (l.name ?? "") === (v("location") ?? ""))?.free, sec = node.security, uefi = v("firmware") === "uefi";
+      const lacks = v("system") === "win11" ? [sec.secure_boot_missing && "Secure Boot", sec.tpm_missing && "a TPM"].filter(Boolean) : [];
+      const hints = [
+        lacks.length && `The Windows 11 installer will refuse this machine: this node cannot provide ${lacks.join(" or ")}. More settings says why.`,
+        windows(v("system")) && "When the screen asks to press a key to boot from the disc, press one. Windows has no driver for this network card: when it asks for a network, change the disc for the one with the VirtIO drivers.",
+        Number(v("cores")) > node.cores && `The node has ${plural(node.cores, "core")}, less than that.`,
+        v("memory") * 2 ** 30 > node.memory_total ? `The node has ${bytes(node.memory_total)} of memory: with more than that it will not start.` : v("memory") * 2 ** 30 > left && `Only ${bytes(left)} of memory are free now.`,
+        free != null && v("size") * 2 ** 30 > free && `Only ${bytes(free)} are free where the disk goes. It takes up space as it is written to, and the machine is paused if none is left.`,
+        empty && "Without a disc there is nothing to start yet. It can be put in later, in its settings.",
+      ].filter(Boolean);
+      if (warn.dataset.key !== hints.join()) { warn.dataset.key = hints.join(); warn.replaceChildren(...hints.map((t) => h("p", {}, t))); }
+      const nets = [...form.querySelectorAll("[name=net]")].map((e) => e.selectedOptions[0].textContent);
+      summary.textContent = [uefi ? "UEFI" : "Legacy BIOS", uefi && v("secure_boot") === "on" && "Secure Boot", uefi && v("tpm") === "on" && "TPM", `${v("bus") === "sata" ? "SATA" : "VirtIO"} disk`,
+        nets.length ? `network by ${[...new Set(nets)].join(" and ")}` : "no network", v("autostart") ? "starts with the node" : "started by hand"].filter(Boolean).join(", ");
+    }
+    function chosen() {
+      if (source.value.startsWith("iso:")) insert(source.value.slice(4));
+      sync();
+    }
+    source.addEventListener("change", chosen);
+    system.querySelector("select").addEventListener("change", (e) => { propose(e.target.value); if (source.value.startsWith("iso:")) rename(source.value.slice(4)); sync(); });
+    body.oninput = body.onchange = body.onclick = () => sync();
+    // A field that is wrong inside a closed part would stop everything without saying where.
+    more.addEventListener("invalid", () => { more.open = true; }, true);
+    body.ondragover = (e) => e.preventDefault();
+    body.ondrop = (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) { source.value = "upload"; sync(); take(f); } };
+    propose("linux");
+    source.value = isos.length ? `iso:${isos[0].name}` : "upload";
+    chosen();
+    (isos.length ? get("name") : pick).focus();
+    if (isos.length) get("name").select();
+  }
+  draw();
+})());

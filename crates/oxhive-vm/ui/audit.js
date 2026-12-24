@@ -3,7 +3,7 @@
 import { api, btn, date, h, icon, plural, select, state } from "./lib.js";
 import { showMenu, table } from "./widgets.js";
 
-const RESULT = { ok: ["running", "Done"], refused: ["paused", "Refused"], failed: ["failed", "Failed"], running: ["busy", "In progress"], unknown: ["paused", "Unknown"] };
+const RESULT = { ok: ["running", "Done"], refused: ["warn", "Refused"], failed: ["failed", "Failed"], running: ["busy", "In progress"], unknown: ["unknown", "Unknown"] };
 const KIND = { user: "In the browser", token: "With an API token", node: "From another node", system: "Oxhive, on its own", command: "On the command line", nobody: "Did not prove who they are" };
 /** What is only sent to another node ends there. Its log says how. */
 const ended = (e) => (e.action === "node.ask" && e.result === "ok" ? state("running", "Sent") : state(...(RESULT[e.result] ?? RESULT.unknown)));
@@ -137,7 +137,7 @@ export function signIns() {
     columns: [
       { id: "at", label: "When", sig: (e) => e.at, cell: (e) => h("div", {}, date(e.at), h("small", { class: "when" }, e.from ?? ""), told(e) && h("div", { class: "muted" }, told(e))) },
       { id: "from", label: "Address", hide: "narrow", sig: (e) => e.from, cell: (e) => e.from ?? "" },
-      { id: "result", label: "Result", sig: (e) => e.result, cell: (e) => (e.result !== "ok" ? state("failed", "Failed") : e.action !== "session.login" ? state("paused", "Not yet") : state("running", "Logged in")) },
+      { id: "result", label: "Result", sig: (e) => e.result, cell: (e) => (e.result !== "ok" ? state("failed", "Failed") : e.action !== "session.login" ? state("stopped", "Not yet") : state("running", "Logged in")) },
     ],
     empty: () => h("p", {}, "None is recorded."),
   });

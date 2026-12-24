@@ -47,12 +47,12 @@ export function sharedNetworks(S) {
     return m.contact.connected ? ["running", "Connected"] : ["failed", "Not connected"];
   }
   function health(n) {
-    if (!n.accepted) return ["paused", `Invitation from ${n.from}`];
+    if (!n.accepted) return ["warn", `Invitation from ${n.from}`];
     if (!n.member) return ["failed", "This node was taken out"];
     if (n.conflicts.length) return ["failed", "Two versions"];
     if (n.problems.length) return ["failed", "Needs attention"];
     const all = others(n), up = all.filter((m) => connection(n, m)[1] === "Connected").length;
-    return [up === all.length ? "running" : "paused", all.length ? `${up} of ${plural(all.length, "node")} connected` : "Only this node"];
+    return [up === all.length ? "running" : "warn", all.length ? `${up} of ${plural(all.length, "node")} connected` : "Only this node"];
   }
 
   const nodeChoices = (chosen) => {

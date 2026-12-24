@@ -48,7 +48,12 @@ One menu, always the same, in groups that are only separated by space:
 | | **Users** | People, company account, audit |
 
 Below it are the machines, which can be grouped by node, tag or state, folded and filtered. The count
-of each group is always seen, folded or not.
+of each group is always seen, folded or not. On the first screen that list is folded, because the page
+is the same list with more in it; it is unfolded on the others, to go from one machine to another. Whoever
+folds or unfolds it is remembered, apart for each of the two.
+
+Each machine is in one and only one of: with problems, on, off, template, not known. The counts of the
+filters add up to all of them.
 
 Pages that are looked at together are tabs of one entry (`Images`: discs and disk images. `Nodes`: nodes,
 cluster, services. `Users`: users, company account, audit). The bar above has the search, what is going
@@ -63,6 +68,34 @@ One entry in `ui/pages.js`: its address, its name, its group, who may see it, th
 and, optionally, `sign(N)`, which returns what a person has to know (`bad`, `warn` or `note`, a title, a
 detail and an action); `load(N)` reads what `sign` needs while the page is not open. The menu, the tabs, the search and the first screen come from there. A page is
 `{ el, update, stop }`: `update` is called on each refresh and must only touch what changed.
+
+### Marks
+
+One shape for each meaning, the same in the menu, in the tables and in the lists: a disc is on, an empty
+circle is off, two bars are paused, a diamond is a problem, a triangle is something to look at, a dashed
+circle is not known, and a moving ring is on its way.
+
+The button beside a problem is its cure, or the first step of it ("Free space", "Start"), and "Open" is the
+second. If the cure cannot be done now, "Open" is the only one.
+
+### What cannot be done from here
+
+What changes how the node starts (another folder for the backups, a passphrase, listening to other nodes)
+is never done from the browser, and passphrases never go through it. `ui/steps.js` gives the exact steps
+instead, with the values of the person already in them and a button to copy each one. `off()` is for the
+page of a service that is not running: why it matters, what still works, how to turn it on.
+
+### Settings of a machine
+
+Name, tags, note and automatic start change at once. The rest of a running machine is kept and used at
+its next start, and its page says what is waiting, with "Restart now" and "Forget the change". Tags give no
+permission; they are to find, sort and group.
+
+### Keyboard
+
+Ctrl+K searches machines, pages and actions. The best answer goes first, what was used last wins among
+equals, and what loses something is always apart, at the end, and never chosen beforehand. Alt+N is a new
+machine and Alt+A the activity. None of them works while the screen of a machine has the keyboard.
 
 ## Words
 
@@ -87,14 +120,15 @@ else is asked before it is done. No exclamation marks, no "please", no "successf
 ## What the common tasks cost
 
 Clicks from the first screen until nothing more has to be decided, without counting typing. For Oxhive
-they are counted in the browser. **For Proxmox VE and vSphere Client they are counted from memory of
+they are counted in the browser, on two real nodes with the usual case (one node to choose, a name already
+proposed). **For Proxmox VE and vSphere Client they are counted from memory of
 their usual path, not measured**, and may be one or two off or change with the version.
 
-| Task | Oxhive before | Oxhive, target | Proxmox VE | vSphere Client |
+| Task | Oxhive before | Oxhive now | Proxmox VE | vSphere Client |
 |---|---|---|---|---|
 | Know if something is wrong, and what to do | 1 to 4, page by page | 0 | 1 to 3 | 1 to 2 |
-| New machine from a disc that is there | 4 | 4 | 11 | 12 |
-| New machine from a disc that is not there | 8, in two pages | 5 | 15, in two pages | 17, in two pages |
+| New machine from a disc that is there | 4 | 2 | 11 | 12 |
+| New machine from a disc that is not there | 8, in two pages | 4 | 15, in two pages | 17, in two pages |
 | Start a machine | 2 | 1 | 2 | 2 |
 | Reach the console of a machine | 1 | 1 | 2 | 2 |
 | Shut a machine down | 2 | 2 | 3 | 4 |

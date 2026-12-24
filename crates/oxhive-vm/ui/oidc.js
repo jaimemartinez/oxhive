@@ -94,7 +94,7 @@ export function companyPanel(reload) {
 
 // ---- Settings ----
 
-const STATES = { ok: ["running", "Good"], warning: ["paused", "Not sure"], failed: ["failed", "Wrong"] };
+const STATES = { ok: ["running", "Good"], warning: ["warn", "Not sure"], failed: ["failed", "Wrong"] };
 
 const EMPTY = { enabled: true, name: "", issuer: "", client_id: "", secret_set: false, address: "", scopes: "profile email", claim: "groups", rules: [], session_hours: 12, ca: "" };
 

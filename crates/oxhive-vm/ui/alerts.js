@@ -4,8 +4,11 @@
 import { ask, attempt, btn, date, field, h, openDialog, plural, run, select, state } from "./lib.js";
 import { everywhere } from "./users.js";
 import { menuButton, table } from "./widgets.js";
+import { actions } from "./machines.js";
+import { freeSpace } from "./storage.js";
+import { RESTART, guide, off, onLinux } from "./steps.js";
 
-const SOURCE = { vm: "the machines", supervisor: "the modules", cluster: "the cluster" };
+const SOURCE = { vm: "the machines", supervisor: "the services", cluster: "the cluster" };
 
 /** What keeps us from trusting an empty list. */
 function blind(a) {
@@ -26,8 +29,10 @@ export function alertSigns(N) {
   const why = a.data.checked && blind(a);
   return [
     ...a.data.alerts.filter((x) => !x.silenced_until).map((x) => {
-      const vm = N.vms.find((v) => /^(vm_stopped|backup):/.test(x.key) && x.key.endsWith(`:${v.id}`));
-      return one(x.critical ? "bad" : "warn", x.title, x.stale ? `${x.detail} There is no news of it.` : x.detail, { alert: x.key, ...(vm && { act: { label: `Open ${vm.settings.name}`, href: vm.href } }) });
+      const [rule, id] = [x.key.split(":")[0], x.key.split(":").at(-1)], vm = ["vm_stopped", "backup"].includes(rule) && N.vms.find((v) => String(v.id) === id);
+      const a = vm && actions(vm), cure = a && (rule === "backup" ? a.backup : vm.status === "stopped" && a.start), look = vm ? { label: "Open", href: vm.href } : act;
+      return one(x.critical ? "bad" : "warn", x.title, x.stale ? `${x.detail} There is no news of it.` : x.detail, { alert: x.key, act: look,
+        ...(cure && !cure.why && { act: { label: cure.label, run: cure.run }, also: look }), ...(rule === "disk_space" && id !== "backups" && !/not available$/.test(x.title) && { act: { label: "Free space…", run: () => freeSpace(N, id.startsWith("location-") ? id.slice(9) : null) }, also: act }) });
     }),
     ...(why ? [one("warn", why, "Something may be wrong without showing here.")] : []),
     ...a.data.destinations.filter((d) => d.error).map((d) => one("warn", `Alerts do not reach ${d.name}`, d.error)),
@@ -57,7 +62,7 @@ export function alertsPage(S) {
     label: "Alerts", id: (a) => a.key, sort: "since", menu: everywhere("operator") ? menu : undefined,
     columns: [
       { id: "state", label: "State", value: (a) => (a.stale ? 2 : a.critical ? 0 : 1), sig: (a) => `${a.stale} ${a.critical} ${a.silenced_until}`,
-        cell: (a) => [a.stale ? state("paused", "No news") : a.critical ? state("failed", "Critical") : state("paused", "Warning"), a.silenced_until && h("small", {}, `Silenced until ${date(a.silenced_until)}`)] },
+        cell: (a) => [a.stale ? state("warn", "No news") : a.critical ? state("failed", "Critical") : state("warn", "Warning"), a.silenced_until && h("small", {}, `Silenced until ${date(a.silenced_until)}`)] },
       { id: "title", label: "Alert", value: (a) => a.title, sig: (a) => `${a.title} ${a.detail}`, cell: (a) => h("div", { class: "alert-text" }, a.title, h("small", {}, a.detail)) },
       { id: "since", label: "Since", hide: "narrow", value: (a) => a.since, cell: (a) => date(a.since) },
       { id: "more", label: "", value: () => 0, cell: (a) => everywhere("operator") && menuButton(() => menu(S.alerts.data?.alerts.find((x) => x.key === a.key) ?? a), `Actions for ${a.title}`) },
@@ -87,7 +92,7 @@ export function alertsPage(S) {
       { id: "dropped", label: "Lost", num: true, hide: "medium", value: (d) => d.dropped },
       { id: "act", label: "", value: () => 0, cell: (d) => everywhere("administrator") && btn("Send a test", () => ask("Send a test", `A test message is sent to ${d.target}.`, "Send", () => run(`${S.base}/alerts/destinations/${encodeURIComponent(d.name)}/test`, { method: "POST" })), "plain") },
     ],
-    empty: () => h("p", {}, "Alerts are only shown here: nobody is told. Add a webhook or a mail server to ", h("b", {}, S.alerts.data?.config_file ?? "watch.toml"), " and restart the module."),
+    empty: () => h("p", {}, "Nobody is told: alerts are only seen on this page.", admin && [" ", btn("Send them by mail or to a webhook…", () => tell(S), "plain")]),
   });
   const ended = table({
     label: "Ended", id: (a) => `${a.key} ${a.since}`,
@@ -98,8 +103,9 @@ export function alertsPage(S) {
     ],
     empty: () => h("p", {}, "No alert has ended yet."),
   });
-  const bar = (text) => h("div", { class: "bar" }, h("h2", {}, text));
-  const missing = (head, text, command) => h("div", { class: "missing" }, h("h2", {}, head), h("p", {}, text), command && h("pre", {}, command));
+  const bar = (text, ...tools) => h("div", { class: "bar" }, h("h2", {}, text), tools.length > 0 && [h("span", { class: "grow" }), tools]);
+  const admin = everywhere("administrator");
+  const quiet = h("div", {}, bar("Silences"), silences.el), past = h("div", {}, bar("Ended"), ended.el);
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Alerts"), title)), notes, out],
@@ -109,12 +115,13 @@ export function alertsPage(S) {
       const d = a.data, why = blind(a);
       if (a.state !== shown) {
         shown = a.state;
-        out.replaceChildren(...(a.state === "ok" ? [bar("Now"), alerts.el, bar("Destinations"), destinations.el, bar("Silences"), silences.el, bar("Ended"), ended.el]
-          : a.state === "absent" ? [missing("Nobody is watching this node", "If something goes wrong, nobody will be told. The supervisor starts the alerts module by default; to start it by hand:", "oxhive-watch serve")]
-            : [missing("The alerts module is not answering", a.message)]));
+        out.replaceChildren(...(a.state === "ok" ? [bar("Now"), alerts.el, bar("Who is told", admin && btn("Add…", () => tell(S), "plain")), destinations.el, quiet, past]
+          : a.state === "absent" ? [off("Nobody is watching this node", "A machine that stops, a drive that fills up or a backup that fails would only be noticed by whoever looks.", "What this page cannot know now, the first page still checks each time it is open.",
+            onLinux(S) ? [["With the package installed, the alerts start with the service of the system.", "sudo systemctl enable --now oxhive"], ["Without the package, leave it running next to this server.", "oxhive-watch serve"]] : [["Leave it running next to this server, or start everything together with: oxhive run", "oxhive-watch serve"]])]
+            : [off("The alerts service is not answering", a.message, "Something may be wrong without showing here. The machines are not affected.")]));
       }
       const loud = d?.alerts.filter((x) => !x.silenced_until).length ?? 0;
-      title.textContent = a.state !== "ok" ? "Not available" : why && !d.alerts.length ? "Unknown: see below"
+      title.textContent = a.state !== "ok" ? "" : why && !d.alerts.length ? "Unknown: see below"
         : `${d.alerts.length ? plural(loud, "alert") : "Nothing wrong"}${d.alerts.length > loud ? `, ${d.alerts.length - loud} silenced` : ""}, checked ${date(d.checked)}`;
       const warnings = a.state !== "ok" ? [] : [
         ...(why ? [`${why}, so something may be wrong without showing here.`] : []), ...d.notes,
@@ -124,11 +131,25 @@ export function alertsPage(S) {
       if (notes.dataset.key !== warnings.join("\n")) { notes.dataset.key = warnings.join("\n"); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
       if (a.state !== "ok") return;
       alerts.set(d.alerts, why ? unknownNow : allWell);
+      quiet.hidden = !d.silences.length;
+      past.hidden = !d.ended.length;
       silences.set(d.silences);
       destinations.set(d.destinations);
       ended.set(d.ended);
     },
   };
 }
+/** The destinations are in a file with its secrets, which this server cannot read: the text for it is made here. */
+export const tell = (S) => guide("Send the alerts to somebody", ["Mail goes through a server of yours. A webhook is the address of a program of yours that receives each alert, signed."],
+  [["By", "kind", "email", [["email", "Mail"], ["webhook", "Webhook"]]], ["Name", "name", "admins"], ["Sent to", "to", "admins@example.com", { placeholder: "admins@example.com or https://…" }], ["Mail server", "server", "smtp.example.com", { placeholder: "Only for mail" }]],
+  ({ kind, name, to, server }) => {
+    const linux = onLinux(S), file = S.alerts.data?.config_file ?? (linux ? "/etc/oxhive/watch.toml" : "watch.toml"), q = (t) => JSON.stringify(t), secret = `${name.replace(/[^A-Za-z0-9._-]/g, "-")}.secret`, folder = file.replace(/[^\\/]*$/, "");
+    const text = kind === "email" ? `[[email]]\nname = ${q(name)}\nserver = ${q(server)}\ntls = "implicit"   # port 465; "starttls" uses 587\nfrom = ${q(`Oxhive <${to.split(",")[0].trim()}>`)}\nto = [${to.split(",").map((t) => q(t.trim())).join(", ")}]\nuser = ${q(to.split(",")[0].trim())}\npassword_file = ${q(secret)}`
+      : `[[webhooks]]\nname = ${q(name)}\nurl = ${q(/^https?:/.test(to) ? to : "https://hooks.example.com/oxhive")}\nsecret_file = ${q(secret)}`;
+    const what = kind === "email" ? "the password of that account" : "a secret of at least 16 characters, with which the messages are signed";
+    return [["Add these lines to the file of the alerts.", linux ? `sudoedit ${file}` : `notepad ${q(file)}`, text], [`Write ${what} in the file ${secret}, next to it.${linux ? "" : " Only your user should be able to read it."}`, linux ? `sudoedit ${folder}${secret}` : null],
+      linux && ["Only the service may read both.", `sudo chown root:oxhive ${file} ${folder}${secret} && sudo chmod 640 ${file} ${folder}${secret}`],
+      linux ? RESTART : ["Start the alerts again."], ["Come back here: it will be in the list, with a button to send a test."]];
+  });
 const allWell = () => h("p", {}, "Everything that is watched is fine.");
 const unknownNow = () => h("p", {}, "No alert, but not everything could be checked.");

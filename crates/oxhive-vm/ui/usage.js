@@ -1,7 +1,7 @@
 // What a machine or a node used over an hour, a day, a week, a month or a year. Four charts with
 // one cursor. The line is the average of each stretch of time and the band reaches its highest.
 
-import { api, btn, bytes, h, pct, save, saved, svg } from "./lib.js";
+import { api, btn, bytes, h, pct, save, saved, svg, usedOf } from "./lib.js";
 
 const RANGES = [["hour", "Hour"], ["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]];
 /** How many points make a row of the table: 5 minutes, an hour, 6 hours, a day and a week. */
@@ -203,7 +203,7 @@ export function usagePanel(url, about) {
   /** Only once it is known what is measured there: what never is has no place on the page. */
   const build = () => (charts = [
     plot("Processor", [{ name: "cpu", series: [["cpu", "Processor"]], text: finer, top: () => 100, now: now((a) => a.cpu, pct, (a) => a.coresText) }], share),
-    plot("Memory", [{ name: "memory", series: [["memory", "Memory"]], text: bytes, unit: 1024, least: 1024, top: () => about().total, now: now((a) => a.memory, bytes, (a) => `of ${bytes(a.total)}`) }], share),
+    plot("Memory", [{ name: "memory", series: [["memory", "Memory"]], text: bytes, unit: 1024, least: 1024, top: () => about().total, now: now((a) => a.memory, (v) => usedOf(v, about().total).split(" of ")[0], (a) => `of ${bytes(a.total)}`) }], share),
     plot("Disk", [
       ...(about().machine || about().linux ? [{ name: "speed", label: "Speed", series: [["disk_read", "Read"], ["disk_write", "Write"]], text: speed, unit: 1024, least: 1024, now: latest(["disk_read", "disk_write"], speed) },
       { name: "wait", label: "Latency", average: false, series: [["read_ms", "Read"], ["write_ms", "Write"]], text: ms, least: 1, now: latest(["read_ms", "write_ms"], ms) }] : []),

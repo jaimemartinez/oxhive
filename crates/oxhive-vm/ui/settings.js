@@ -1,12 +1,10 @@
-// The settings of a machine: the form to create one and to change it.
+// The settings of a machine: the pieces of the form that creates one, and the one that changes it.
 
-import { api, attempt, btn, bytes, field, h, openDialog, run, select } from "./lib.js";
-import { showMenu } from "./widgets.js";
-import { everywhere, limitTo } from "./users.js";
-import { fleet, reached } from "./nodes.js";
+import { api, attempt, btn, bytes, field, h, mib, openDialog, plural, run, select } from "./lib.js";
+import { fleet } from "./nodes.js";
 import { namedFields, networkNames, readNamed } from "./networks.js";
-import { locationField, readLocation, readyStorage } from "./storage.js";
-import { followFirmware, presetField, readSecurity, securityFields, securityMark } from "./security.js";
+import { locationField, readLocation } from "./storage.js";
+import { followFirmware, readSecurity, securityFields, securityMark } from "./security.js";
 
 export const post = (path, body) => run(path, { method: "POST", body });
 export const NAME = { pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore" };
@@ -33,7 +31,7 @@ function cardFields(card, mac, bridges, names, remove) {
   return el;
 }
 
-function networkGroup(cards, macs, bridges, names) {
+export function networkGroup(cards, macs, bridges, names) {
   const list = h("div", { class: "cards" }), none = h("p", { class: "muted" }, "Not connected");
   const add = btn("Add card", () => { list.append(make({ mode: "user" })); count(); list.lastChild.querySelector("select").focus(); });
   const make = (card, mac) => cardFields(card, mac, bridges, names, (el) => { el.remove(); count(); add.focus(); });
@@ -58,7 +56,7 @@ const readCards = (f) => f.getAll("net").map((mode, i) => {
   return { ...card, forwards };
 });
 
-function autostartGroup(rule) {
+export function autostartGroup(rule) {
   const on = select("Start", "autostart", [["", "By hand"], ["on", "Together with the node"]], rule ? "on" : "");
   const more = [
     field("Order", "order", { type: "number", min: 0, max: 9999, value: rule?.order ?? 0 }, "lowest first"),
@@ -76,52 +74,88 @@ function autostartGroup(rule) {
 }
 const readAutostart = (f) => (f.get("autostart") ? { order: Number(f.get("order")), delay_secs: Number(f.get("delay")) } : null);
 
-async function settingsFields(vm, disk, N = vm.home) {
-  const [isos, node, names] = await Promise.all([api(`${N.base}/isos`), api(`${N.base}/node`), networkNames(N), disk && readyStorage(N)]);
-  const s = vm?.settings;
-  return followFirmware([
-    group("Machine",
-      disk && presetField(node),
-      field("Name", "name", { maxlength: 63, ...NAME, value: s?.name ?? "", autocomplete: "off" }),
-      field("Processor", "cores", { type: "number", min: 1, max: 128, value: s?.cores ?? 2 }, `cores, of ${node.cores}`),
-      field("Memory", "memory", { type: "number", min: 64, max: 1048576, value: s?.memory_mib ?? 2048 }, `MiB, of ${bytes(node.memory_total)}`)),
-    disk && group("Disk", diskFields(32, N)),
-    group("Startup",
-      select("ISO image", "iso", [["", "None"], ...isos.map((i) => [i.name, i.name])], s?.iso ?? ""),
-      select("Boot first from", "boot", [["disk", "Disk"], ["cdrom", "ISO image"]], s?.boot ?? "disk"),
-      select("Firmware", "firmware", [...(node.uefi_supported ? [["uefi", "UEFI"]] : []), ["bios", "Legacy BIOS"]], s?.firmware ?? (node.uefi_supported ? "uefi" : "bios")),
-      node.uefi_supported && [securityMark(vm?.security_fixed), securityFields(s, node.security, vm?.security_fixed)]),
-    networkGroup(s?.networks ?? [{ mode: "user" }], vm?.macs ?? [], node.bridge_supported, names),
-    autostartGroup(s?.autostart),
-  ]);
-}
+/** In GiB, as people say it. The server counts in MiB. */
+const memoryField = (mib) => field("Memory", "memory", { type: "number", min: 0.0625, max: 1024, step: "any", value: Math.round((mib / 1024) * 1000) / 1000 }, "GiB");
+export const sizeFields = (s, node, disk) => [
+  field("Processor", "cores", { type: "number", min: 1, max: 128, value: s?.cores ?? 2 }, `cores, of ${node.cores}`),
+  withUnit(memoryField(s?.memory_mib ?? 2048), `GiB, ${bytes(Math.max(0, node.memory_total - node.memory_used))} free of ${bytes(node.memory_total)}`),
+  disk && field("Disk", "size", { type: "number", min: 1, max: 16384, value: disk }, "GiB")].filter(Boolean);
+const withUnit = (el, text) => { el.querySelector(".unit").textContent = text; return el; };
 
-function readSettings(f, old) {
+export const startupFields = (vm, node, isos) => {
+  const s = vm && (vm.next ?? vm.settings);
+  return followFirmware([
+    isos && select("Disc in the drive", "iso", [["", "None"], ...isos.map((i) => [i.name, i.name])], s?.iso ?? ""),
+    select("Boot first from", "boot", [["disk", "Disk"], ["cdrom", "Installation disc"]], s?.boot ?? "disk"),
+    select("Firmware", "firmware", [...(node.uefi_supported ? [["uefi", "UEFI"]] : []), ["bios", "Legacy BIOS"]], s?.firmware ?? (node.uefi_supported ? "uefi" : "bios")),
+    node.uefi_supported && [securityMark(vm?.security_fixed), securityFields(s, node.security, vm?.security_fixed)]]);
+};
+
+const words = (text) => [...new Set(text.split(",").map((t) => t.trim()).filter(Boolean))];
+/** Written with commas, with the ones in use at hand so that the same thing is not called two ways. */
+export function tagsField(tags, label = "Tags") {
+  const el = field(label, "tags", { required: false, value: tags.join(", "), placeholder: "web, production", autocomplete: "off" }), input = el.querySelector("input");
+  const known = [...new Set(fleet.vms().flatMap((v) => v.settings.tags ?? []))].sort((a, b) => a.localeCompare(b, "en", { numeric: true })).slice(0, 12);
+  const list = h("div", { class: "line picks", role: "group", "aria-label": "Tags in use" });
+  const draw = () => list.replaceChildren(...known.map((t) => btn(t, (e) => {
+    const now = words(input.value), at = known.indexOf(t);
+    input.value = (now.includes(t) ? now.filter((x) => x !== t) : [...now, t]).join(", ");
+    draw();
+    list.children[at].focus();
+    e.stopPropagation();
+  }, "plain", { "aria-pressed": String(words(input.value).includes(t)) })));
+  input.addEventListener("input", draw);
+  draw();
+  return [el, known.length > 0 && list];
+}
+const readTags = (f) => words(f.get("tags") ?? "");
+/** Adds or takes away tags of several machines at once. */
+export const tagAll = (vms) => openDialog(`Tags of ${plural(vms.length, "machine")}`, [
+  tagsField([], "Tags"), select("What to do", "how", [["add", "Add them"], ["remove", "Take them away"]], "add")], "Save", async (f) => {
+  const tags = readTags(f), add = f.get("how") === "add";
+  if (!tags.length) throw new Error("Write at least one tag");
+  const done = await Promise.allSettled(vms.map((v) => { const old = v.settings.tags ?? []; return saveVm(v, { ...v.settings, tags: add ? [...new Set([...old, ...tags])] : old.filter((t) => !tags.includes(t)) }); }));
+  const bad = done.map((r, i) => r.reason && `${vms[i].settings.name}: ${r.reason.message}`).filter(Boolean);
+  if (bad.length) throw new Error(bad.join(". "));
+});
+
+export function readSettings(f, old) {
   return {
-    name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")),
-    iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"),
+    name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Math.round(Number(f.get("memory")) * 1024),
+    iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"), tags: readTags(f), ...(f.get("note")?.trim() && { note: f.get("note").replaceAll("\r\n", "\n").trim() }),
     networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old),
   };
 }
 
-export const diskFields = (size, N) => [
-  field("Size", "size", { type: "number", min: 1, max: 16384, value: size }, "GiB"),
-  select("Bus", "bus", [["virtio", "VirtIO, fastest"], ["sata", "SATA, most compatible"]], "virtio"), locationField(N)];
+export const diskFields = (N, size) => [
+  size && field("Size", "size", { type: "number", min: 1, max: 16384, value: size }, "GiB"),
+  select("Connected as", "bus", [["virtio", "VirtIO, fastest"], ["sata", "SATA, most compatible"]], "virtio"), locationField(N)];
 export const readDisk = (f) => ({ size_gib: Number(f.get("size")), bus: f.get("bus"), location: readLocation(f) });
 
-export const newVm = (N) => attempt((async () => openDialog(fleet.several() ? `New machine on ${N.name}` : "New machine", await settingsFields(null, true, N), "Create", (f) =>
-  post(`${N.base}/vms`, { settings: readSettings(f), disks: [readDisk(f)] }), { wide: true }))());
-/** The nodes where a machine can be created now. */
-export const makers = () => fleet.list().filter((N) => reached(N) && limitTo(N.limit, () => everywhere("administrator")));
-/** Asks where first, if there is more than one place. */
-export function chooseNode(e) {
-  const r = e.currentTarget.getBoundingClientRect(), list = makers();
-  if (list.length === 1) newVm(list[0]);
-  else showMenu(r.right - 200, r.bottom + 4, list.map((N) => ({ label: `On ${N.name}…`, icon: "node", run: () => newVm(N) })), e.currentTarget);
+const saveVm = (vm, settings, wait) => run(`${vm.url}${wait ? "?at=next-start" : ""}`, { method: "PUT", body: settings });
+/** What was going to change at the next start is forgotten. */
+export const dropNext = (vm) => saveVm(vm, vm.settings, vm.status !== "stopped");
+/** What will be different at the next start, in words. */
+export function changes(vm) {
+  const { settings: a, next: b } = vm;
+  if (!b) return [];
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y), firmware = (s) => (s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"), disc = (s) => s.iso ?? "no disc";
+  return [a.cores !== b.cores && `${plural(b.cores, "core")} instead of ${a.cores}`, a.memory_mib !== b.memory_mib && `${mib(b.memory_mib)} of memory instead of ${mib(a.memory_mib)}`,
+    a.iso !== b.iso && `${disc(b)} in the drive instead of ${disc(a)}`, a.boot !== b.boot && `boots first from ${b.boot === "disk" ? "the disk" : "the disc"}`, a.firmware !== b.firmware && `${firmware(b)} instead of ${firmware(a)}`,
+    !same(a.networks, b.networks) && "other network cards"].filter(Boolean);
 }
-const saveVm = (vm, settings) => run(vm.url, { method: "PUT", body: settings });
-/** While it runs, only its automatic start can be changed. */
-export const editVm = (vm) => (vm.status === "stopped"
-  ? attempt((async () => openDialog(`Settings of ${vm.settings.name}`, await settingsFields(vm), "Save", (f) => saveVm(vm, readSettings(f, vm.settings)), { wide: true }))())
-  : openDialog(`Settings of ${vm.settings.name}`, [h("p", { class: "muted" }, "Shut the machine down to change the rest."), autostartGroup(vm.settings.autostart)],
-    "Save", (f) => saveVm(vm, { ...vm.settings, autostart: readAutostart(f) })));
+/** Also while it runs: what cannot change then waits for its next start. */
+export const editVm = (vm) => attempt((async () => {
+  const N = vm.home, [isos, node, names] = await Promise.all([api(`${N.base}/isos`), api(`${N.base}/node`), networkNames(N)]);
+  const live = vm.status !== "stopped", now = vm.settings, s = live ? vm.next ?? now : now;
+  const note = h("textarea", { name: "note", rows: 3, maxlength: 2000, class: "prose", placeholder: "Who to ask, what it is for" });
+  note.value = now.note ?? "";
+  openDialog(`Settings of ${now.name}`, [
+    group("Machine", field("Name", "name", { maxlength: 63, ...NAME, value: now.name, autocomplete: "off" }), tagsField(now.tags ?? []), h("label", { class: "tall" }, h("span", {}, "Note"), note)),
+    autostartGroup(now.autostart),
+    live && h("p", { class: "next" }, h("b", {}, "From its next start."), ` It is running with ${plural(now.cores, "core")} and ${mib(now.memory_mib)}. What you change below is kept, and used when it is shut down and started from here. Restarting from inside its system is not enough.`),
+    group("Size", sizeFields(s, node)),
+    group("Startup", startupFields(live ? vm : { ...vm, next: null }, node, isos)),
+    networkGroup(s.networks, vm.macs, node.bridge_supported, names),
+  ], "Save", (f) => saveVm(vm, readSettings(f, s), live), { wide: true });
+})());

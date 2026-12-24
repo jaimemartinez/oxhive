@@ -4,6 +4,7 @@ import { api, ask, attempt, btn, bytes, fail, field, h, icon, openDialog, pct, r
 import { copyNote } from "./security.js";
 import { copiedField, locationField, readCopied, readLocation, readyStorage } from "./storage.js";
 import { everywhere } from "./users.js";
+import { sendFile } from "./upload.js";
 import { meter, table } from "./widgets.js";
 
 const NAME = { maxlength: 63, pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore", autocomplete: "off" };
@@ -66,14 +67,14 @@ const editGuest = (vm) => openDialog(`Initial configuration of ${vm.settings.nam
 
 // ---- Copies and templates ----
 
-async function copy(vm, linked) {
+export async function copy(vm, linked, name = "") {
   await readyStorage(vm.home);
   const fixed = vm.guest?.network.mode === "static";
   const inherit = vm.guest && !fixed;
   // A fixed address cannot be in two machines, so it starts empty.
   const guest = vm.guest && { ...vm.guest, hostname: "", network: fixed ? { ...vm.guest.network, address: "" } : vm.guest.network };
   return openDialog(vm.template ? `New machine from ${vm.settings.name}` : `Copy ${vm.settings.name}`, [
-    group("Machine", field("Name", "name", NAME), field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
+    group("Machine", field("Name", "name", { ...NAME, value: name }), field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
       vm.template && select("Disks", "disks", [["linked", "Linked, stores only the differences"], ["full", "Full copy, independent"]], linked ? "linked" : "full"),
       copiedField(vm.home, "The same place as the original"),
       h("p", { class: "muted" }, vm.template ? "While there are machines linked to a template, it cannot be deleted or changed." : "It gets its own network address. Snapshots and published ports are not copied."),
@@ -128,7 +129,7 @@ const importDialog = async (image, S) => {
     group("Machine",
       field("Name", "name", { ...NAME, required: !ova, placeholder: absent, value: ova ? "" : stem }),
       field("Processor", "cores", { type: "number", min: 1, max: 128, required: !ova, placeholder: absent, value: ova ? "" : 2 }, "cores"),
-      field("Memory", "memory", { type: "number", min: 64, max: 1048576, required: !ova, placeholder: absent, value: ova ? "" : 2048 }, "MiB"),
+      field("Memory", "memory", { type: "number", min: 0.0625, max: 1024, required: !ova, placeholder: absent, value: ova ? "" : 2, step: "any" }, "GiB"),
       select("Firmware", "firmware", [...(ova ? [["", "From the image"]] : []), ["bios", "Legacy BIOS"], ...(node.uefi_supported ? [["uefi", "UEFI"]] : [])], ova ? "" : "bios"),
       select("Disk bus", "bus", [["sata", "SATA, most compatible"], ["virtio", "VirtIO, fastest"]], "sata"),
       locationField(S),
@@ -138,7 +139,7 @@ const importDialog = async (image, S) => {
     const number = (k) => (f.get(k) ? Number(f.get(k)) : null);
     // Without waiting for it: the progress is on the page.
     attempt(post(`${S.base}/imports/${encodeURIComponent(image.name)}`, {
-      name: f.get("name") || null, cores: number("cores"), memory_mib: number("memory"), firmware: f.get("firmware") || null, bus: f.get("bus"), locations: [readLocation(f)], guest: readGuest(f, f.get("name") || stem),
+      name: f.get("name") || null, cores: number("cores"), memory_mib: number("memory") && Math.round(number("memory") * 1024), firmware: f.get("firmware") || null, bus: f.get("bus"), locations: [readLocation(f)], guest: readGuest(f, f.get("name") || stem),
     }));
   }, { wide: true });
 };
@@ -156,36 +157,24 @@ export function importsPage(S) {
       { id: "name", label: "Name", value: (i) => i.name },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
       { id: "act", label: "", value: () => 0, sig: (i) => (i.progress ? Math.round(share(i.progress)) : ""), cell: (i) => (i.progress
-        ? h("span", { class: "use" }, `Importing, ${pct(share(i.progress))}`, meter(share(i.progress)), btn("Cancel", () => attempt(api(`${url(i)}/cancel`, { method: "POST" })), "plain"))
+        ? h("span", { class: "use" }, `Importing, ${pct(share(i.progress))}`, meter(share(i.progress), true), btn("Cancel", () => attempt(api(`${url(i)}/cancel`, { method: "POST" })), "plain"))
         : [btn("Create machine…", () => attempt(importDialog(i, S)), "plain"), btn("Delete", () => remove(i), "plain")]) },
     ],
     empty: () => h("p", {}, `Upload a disk or an exported machine (${KINDS.join(", ")}), or drop it here.`),
   });
   const load = async () => list.set(await api(`${S.base}/imports`));
 
-  // XMLHttpRequest because fetch does not report upload progress.
-  function upload(file) {
-    const name = file.name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
-    const x = new XMLHttpRequest();
-    const text = h("span", {}, `Uploading ${name}`), bar = h("span");
-    x.open("PUT", `/api${S.base}/imports/${encodeURIComponent(name)}`);
-    x.setRequestHeader("x-oxhive", "1");
-    x.upload.onprogress = (e) => { const p = (e.loaded / e.total) * 100; text.textContent = `Uploading ${name}, ${pct(p)} of ${bytes(e.total)}`; bar.replaceChildren(meter(p)); };
-    x.onloadend = () => {
-      pick.disabled = false;
-      status.hidden = true;
-      if (x.status !== 201 && x.status !== 0) {
-        let m = "the upload was interrupted";
-        try { m = JSON.parse(x.responseText).error; } catch { /* no response */ }
-        fail(new Error(`${name}: ${m}`));
-      }
-      attempt(load());
-    };
-    x.onerror = () => fail(new Error(`${name}: the upload was interrupted`));
+  async function upload(file) {
+    const text = h("span", {}), bar = h("span");
+    const mine = sendFile(`${S.base}/imports`, file, (n, all) => { text.textContent = `Uploading ${mine.name}, ${pct((n / all) * 100)} of ${bytes(all)}`; bar.replaceChildren(meter((n / all) * 100, true)); });
+    text.textContent = `Uploading ${mine.name}`;
     pick.disabled = true;
     status.hidden = false;
-    status.replaceChildren(text, bar, h("span", { class: "grow" }), btn("Cancel", () => x.abort(), "plain"));
-    x.send(file);
+    status.replaceChildren(text, bar, h("span", { class: "grow" }), btn("Cancel", mine.cancel, "plain"));
+    await mine.done.catch(fail);
+    pick.disabled = false;
+    status.hidden = true;
+    attempt(load());
   }
   const zone = h("div", { class: "zone", ondragover: (e) => e.preventDefault(), ondrop: (e) => {
     e.preventDefault();

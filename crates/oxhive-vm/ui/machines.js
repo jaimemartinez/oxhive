@@ -19,6 +19,9 @@ export const memoryShare = (v) => (v.memory_used / (v.settings.memory_mib * 2 **
 export const minutes = (started) => { const s = Date.now() / 1000 - started; return s < 60 ? "< 1m" : duration(s).replace(/ \d+s$/, ""); };
 export const network = (n) => (n.mode === "bridge" ? `Bridge ${n.bridge}` : n.mode === "named" ? n.network : "NAT");
 export const networks = (s) => [...new Set(s.networks.map(network))].join(", ") || "Not connected";
+/** Each machine is in one of these and only one, so that their counts add up to all of them. */
+export const KINDS = [["trouble", "With problems"], ["on", "On"], ["off", "Off"], ["templates", "Templates"], ["away", "Not known"]];
+export const kindOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
 export const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(a.delay_secs)} wait` : ""}`;
 
 const deleteVm = (vm) => {

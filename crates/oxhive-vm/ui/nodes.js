@@ -1,9 +1,9 @@
 // The nodes managed from here: what is known of each one, where it is in the addresses, and what
 // is shown of all of them together. With a single node nothing of this is seen.
 
-import { bytes, duration, h, openDialog, pct, plural, run, select, state } from "./lib.js";
+import { duration, h, openDialog, pct, plural, run, select, state, usedOf } from "./lib.js";
 import { problems, signsOf } from "./signs.js";
-import { meter, table } from "./widgets.js";
+import { menuButton, meter, table } from "./widgets.js";
 
 const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
 const LOST = { lost: "Not reachable", version: "Another version", bad: "Not understood", waiting: "Connecting" };
@@ -67,29 +67,34 @@ function health(N) {
   if (!reached(N) || !list) return h("span", { class: "muted" }, "Not known");
   const mine = problems(list);
   if (!mine.length) return state("running", "No problems found");
-  return h("span", { class: `state ${mine.some((s) => s.level === "bad") ? "failed" : "paused"}` }, mine.length === 1 ? h("span", { class: "cut", title: mine[0].title }, mine[0].title) : `${mine.length} problems`);
+  return h("span", { class: `state ${mine.some((s) => s.level === "bad") ? "failed" : "warn"}` }, mine.length === 1 ? h("span", { class: "cut", title: mine[0].title }, mine[0].title) : `${mine.length} problems`);
 }
 
-/** One line for each node, for the page that shows them together. */
-export function nodesTable() {
+/** One line for each node that is known: this one, those managed from here and those only paired.
+ * `menu` gives what can be done with a paired one. */
+export function nodesTable(nodes, menu) {
+  let paired = nodes.nodes;
   const running = (N) => N.vms.filter((v) => v.status === "running").length;
-  const load = (N) => (reached(N) ? N.node : null);
-  const share = (n) => (n.memory_used / Math.max(1, n.memory_total)) * 100;
+  const load = (x) => (x.N && reached(x.N) ? x.N.node : null), use = (percent, text) => h("span", { class: "use fixed" }, h("span", {}, text), meter(percent));
+  const share = (n) => (n.memory_used / Math.max(1, n.memory_total)) * 100, quiet = (text, title) => h("span", { class: "muted", title }, text);
+  const rows = () => [{ id: "this", name: fleet.own().name, N: fleet.own(), here: true }, ...paired.map((p) => ({ id: p.fingerprint, name: p.name, p, a: fleet.about(p.fingerprint), N: fleet.find(p.fingerprint) }))];
+  const acts = (x) => [x.N && { label: "Open", icon: "open", run: () => { location.hash = x.here ? "#/local" : x.N.home; } }, null, ...(x.p ? menu(x.p) : [])].filter((i, k) => i || x.p);
   const list = table({
-    label: "Nodes", id: (N) => N.base || "this",
+    label: "Nodes", id: (x) => x.id, menu: acts,
     columns: [
-      { id: "name", label: "Node", value: (N) => N.name, cell: (N) => [h("a", { href: N.home }, N.name), !N.base && h("span", { class: "muted" }, " this node")] },
-      { id: "state", label: "State", value: (N) => LOST[N.state] ?? "Reachable", sig: (N) => `${N.state} ${N.message} ${N.at && !reached(N) ? ago(N) : ""}`,
-        cell: (N) => [nodeState(N), !reached(N) && N.at && h("span", { class: "muted", title: N.message }, ` seen ${ago(N)}`)] },
-      { id: "vms", label: "Machines", hide: "narrow", value: (N) => N.vms.length, sig: (N) => `${N.state} ${running(N)} ${N.vms.length}`, cell: (N) => (reached(N) ? `${running(N)} of ${N.vms.length} running` : N.at ? h("span", { class: "muted" }, plural(N.vms.length, "machine")) : "") },
-      { id: "cpu", label: "Processor", hide: "narrow", value: (N) => load(N)?.cpu_percent ?? -1, sig: (N) => (load(N) ? `${Math.round(load(N).cpu_percent)} ${load(N).cores}` : ""), cell: (N) => (load(N) ? `${pct(load(N).cpu_percent)} of ${plural(load(N).cores, "core")}` : "") },
-      { id: "memory", label: "Memory", hide: "medium", value: (N) => (load(N) ? share(load(N)) : -1), sig: (N) => (load(N) ? Math.round(share(load(N))) : ""), cell: (N) => (load(N) ? h("span", { class: "use" }, h("span", {}, `${bytes(load(N).memory_used)} of ${bytes(load(N).memory_total)}`), meter(share(load(N)))) : "") },
-      { id: "health", label: "Health", value: (N) => signsOf(N)?.length ?? 99, sig: (N) => `${N.state} ${signsOf(N)?.map((s) => s.title)}`, cell: health },
-      { id: "version", label: "Version", hide: "wide", value: (N) => N.node?.version ?? "" },
+      { id: "name", label: "Node", value: (x) => x.name, sig: (x) => `${x.name} ${Boolean(x.N)} ${x.p?.address}`, cell: (x) => [x.N ? h("a", { class: "name", href: x.here ? "#/local" : x.N.home }, x.name) : x.name, h("small", {}, x.here ? "This node" : x.p.address ?? "Only sends machines here")] },
+      { id: "state", label: "State", value: (x) => (x.N ? LOST[x.N.state] ?? "Reachable" : "Paired"), sig: (x) => `${x.N?.state} ${x.N?.message} ${x.a?.state} ${x.a?.message} ${x.N?.at && !reached(x.N) ? ago(x.N) : ""}`,
+        cell: (x) => (x.N ? [nodeState(x.N), !reached(x.N) && x.N.at && h("small", { title: x.N.message }, `seen ${ago(x.N)}`)] : !x.p.address ? quiet("No address") : x.a?.state === "denied" ? [state("stopped", "Paired"), h("small", {}, "Does not let itself be managed from here")] : x.a ? nodeState(x.a) : quiet("Not known")) },
+      { id: "vms", label: "Machines", hide: "narrow", value: (x) => x.N?.vms.length ?? -1, sig: (x) => (x.N ? `${x.N.state} ${running(x.N)} ${x.N.vms.length}` : ""), cell: (x) => (!x.N ? "" : reached(x.N) ? `${running(x.N)} of ${x.N.vms.length} running` : x.N.at ? quiet(plural(x.N.vms.length, "machine")) : "") },
+      { id: "cpu", label: "Processor", hide: "medium", value: (x) => load(x)?.cpu_percent ?? -1, sig: (x) => (load(x) ? `${Math.round(load(x).cpu_percent)} ${load(x).cores}` : ""), cell: (x) => (load(x) ? use(load(x).cpu_percent, `${pct(load(x).cpu_percent)} of ${plural(load(x).cores, "core")}`) : "") },
+      { id: "memory", label: "Memory", hide: "medium", value: (x) => (load(x) ? share(load(x)) : -1), sig: (x) => (load(x) ? Math.round(share(load(x))) : ""), cell: (x) => (load(x) ? use(share(load(x)), usedOf(load(x).memory_used, load(x).memory_total)) : "") },
+      { id: "health", label: "Health", hide: "narrow", value: (x) => (x.N && signsOf(x.N)?.length) ?? 99, sig: (x) => (x.N ? `${x.N.state} ${signsOf(x.N)?.map((s) => s.title)}` : ""), cell: (x) => (x.N ? health(x.N) : "") },
+      { id: "role", label: "Allowed", hide: "wide", value: (x) => `${x.a?.role} ${x.p?.manage}`, sig: (x) => `${x.a?.state} ${x.a?.role} ${x.p?.manage}`, cell: (x) => (x.here ? "" : [x.a?.state === "ok" ? `You there: ${ROLES[x.a.role] ?? "Viewer"}` : "You there: nothing", h("small", {}, `It here: ${x.p.manage ? ROLES[x.p.manage] : "only moves machines"}`)]) },
+      { id: "more", label: "", value: () => 0, sig: (x) => JSON.stringify([x.p, Boolean(x.N)]), cell: (x) => menuButton(() => acts(rows().find((r) => r.id === x.id) ?? x), `Actions for ${x.name}`) },
     ],
     empty: () => h("p", {}, "No nodes"),
   });
-  return { el: list.el, update: () => list.set(fleet.list()) };
+  return { el: list.el, update(now) { paired = now.nodes; list.set(rows()); } };
 }
 
 /** Above a page about one node, when there are several: which one, with the choice of another, and
@@ -126,7 +131,7 @@ export function waitingPage(name, retry) {
       const N = fleet.byName(name);
       if (N?.node && N.history) retry();
       else if (N) text.textContent = N.message ?? "Connecting";
-      else if (Date.now() - since > 3000) text.textContent = "No node with this name is managed from here. Paired nodes shows which ones can be.";
+      else if (Date.now() - since > 3000) text.textContent = "No node with this name is managed from here. Nodes shows which ones can be.";
     },
   };
 }
@@ -145,13 +150,6 @@ export function whereItWent(S, id, last) {
 
 // ---- Who manages this node ----
 
-export const manageLabel = (n) => (n.manage ? ROLES[n.manage] : "No");
-export const managedState = (n) => {
-  const a = fleet.about(n.fingerprint), quiet = (text) => h("span", { class: "muted" }, text);
-  if (!n.address || !a) return quiet("No address");
-  if (a.state === "denied") return quiet("Not allowed there");
-  return a.state === "ok" ? ROLES[a.role] ?? "Viewer" : h("span", { title: a.message }, nodeState(a));
-};
 export const editManager = (n) => openDialog(`What ${n.name} may do here`, [
   select("Manage this node", "role", [["", "No"], ["viewer", "As a viewer"], ["operator", "As an operator"], ["administrator", "As an administrator"]], n.manage ?? ""),
   h("p", {}, `Whoever uses the web interface of ${n.name} may then use this node too, with their own role there and never beyond this one. What they do is recorded here as name@${n.name}.`),

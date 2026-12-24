@@ -5,6 +5,8 @@ import { restoreNote } from "./security.js";
 import { copiedField, readCopied, readyStorage } from "./storage.js";
 import { can, everywhere } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
+import { actions } from "./machines.js";
+import { guide, onLinux, withOptions } from "./steps.js";
 
 const post = (path, body) => run(path, { method: "POST", body });
 export const backUp = (vm) => attempt(post(`${vm.url}/backups`));
@@ -18,9 +20,11 @@ export function backupSigns(N) {
   const one = (key, level, title, detail, more) => ({ key, level, path: "/backups", title, detail, act, ...more });
   if (b.error) return [one("backups", b.repositories?.first.state === "new" ? "warn" : "bad", b.repositories?.first.state === "new" ? "The backup repository has not been created yet" : "Backups are not available", b.error)];
   const bad = b.items.filter((x) => x.verified?.damaged), dead = b.items.filter((x) => x.trial?.outcome === "failed"), late = b.items.filter((x) => x.copy?.state === "failed");
+  /** Another copy of the machines of these, if they are still here. */
+  const again = (list) => { const vms = N.vms.filter((v) => list.some((x) => x.vm === v.id) && !actions(v).backup.why && !v.backup); return vms.length ? { act: { label: "Back up now", run: () => vms.forEach(backUp) }, also: act } : {}; };
   const of = (list) => [...new Set(list.map((x) => x.name))].join(", ");
   return [
-    ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.")] : []),
+    ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.", again(bad))] : []),
     ...(b.unreadable.length ? [one("backups:unreadable", "warn", `The record of ${plural(b.unreadable.length, "backup")} cannot be read`, "Nothing old is cleaned up until it is deleted.")] : []),
     ...(dead.length ? [one("backups:trial", "bad", `A restored copy of ${of(dead)} did not start`, "It was tried without network. The original machine is not affected.")] : []),
     ...(copy && ["absent", "error"].includes(copy.state) ? [one("backups:copy", "warn", "The second copy of the backups is not available", copy.message)] : copy?.error || late.length ? [one("backups:copy", "warn", "The second copy of the backups is not complete", copy?.error ?? `Of ${of(late)}`)] : []),
@@ -59,7 +63,7 @@ function show(title, ...content) {
 
 // ---- Test restores ----
 
-const TRIAL = { started: ["running", "Started"], failed: ["failed", "Did not start"], unfinished: ["paused", "Not done"] };
+const TRIAL = { started: ["running", "Started"], failed: ["failed", "Did not start"], unfinished: ["warn", "Not done"] };
 const trialState = (t) => (!t ? "" : t.outcome === "running" ? h("span", { class: "use" }, `Testing, ${pct(progress(t))}`) : state(...TRIAL[t.outcome]));
 const tryIt = (b) => openDialog(`Test the backup of ${b.name}`, [
   h("p", {}, "It is restored to a temporary machine that nobody sees, without network, and started for a while. The original is not touched, and the temporary one is always deleted."),
@@ -102,16 +106,16 @@ const create = (place, repo, again) => openDialog(place === "copy" ? "Create the
   }, { wide: true });
 }, { danger: again });
 
-const howToEncrypt = () => show("Encrypt the backups",
-  h("p", {}, "Write a long passphrase in a file with a single line, outside the folder of the backups, that only the user of the server can read. Then start Oxhive with another folder:"),
-  h("pre", {}, "oxhive-vm serve --backup-dir NEW_FOLDER --backup-key-file FILE"),
-  h("p", {}, "This page will then offer to create the encrypted repository, and to bring these backups to it."),
-  h("p", { class: "muted" }, `${LOSE} Keep a copy of both away from this machine.`));
-const howToCopy = () => show("Keep a second copy",
-  h("p", {}, "Give Oxhive a folder on another drive, or on a network share that is already mounted, and a file with a passphrase of its own:"),
-  h("pre", {}, "oxhive-vm serve --backup-copy-dir FOLDER --backup-copy-key-file FILE"),
-  h("p", {}, "The backups are copied there after each one. If that drive is missing, the first backups go on as usual and this page says so."),
-  h("p", { class: "muted" }, SPACE));
+/** The passphrase is written by the person on the node: it never passes through the browser. */
+const passphrase = (N, file) => (onLinux(N) ? [`Write a long passphrase, in a single line, in a file that only the service can read. Run this, type it, and press Enter and Ctrl+D.`, `sudo install -o oxhive -g oxhive -m 400 /dev/stdin ${file}`] : [`Write a long passphrase, in a single line, in the file ${file}. Only the user of the server should be able to read it.`]);
+const own = (N, folder) => onLinux(N) && ["Make the folder on that drive, which has to be mounted, and give it to the service.", `sudo install -d -o oxhive -g oxhive -m 700 ${folder}`];
+const place = (N, name) => (onLinux(N) ? `/mnt/${name}` : `D:\\${name}`), keyFile = (N, name) => (onLinux(N) ? `/etc/oxhive/${name}.key` : `C:\\ProgramData\\oxhive\\${name}.key`);
+const howToMove = (N) => guide("Keep the backups on another drive", ["Where they are now, a broken drive would take the machines and their backups at once. The ones already made stay in the old folder, and this page then offers to bring them."],
+  [["New folder", "folder", place(N, "backups")]], ({ folder }) => [own(N, folder), ...withOptions(N, ["--backup-dir", folder], folder)]);
+const howToEncrypt = (N) => guide("Encrypt the backups", ["An encrypted repository is a new one, in another folder. This page then offers to create it and to bring these backups to it.", `${LOSE} Keep a copy of both away from this machine.`],
+  [["New folder", "folder", place(N, "backups")], ["Passphrase file", "key", keyFile(N, "backups")]], ({ folder, key }) => [own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-dir", folder, "--backup-key-file", key], folder)]);
+const howToCopy = (N) => guide("Keep a second copy", ["Each backup is copied, encrypted, to another drive or to a network share that the system has mounted. If that drive is missing, the first backups go on as usual and this page says so.", SPACE],
+  [["Folder", "folder", place(N, "second-copy")], ["Passphrase file", "key", keyFile(N, "second-copy")]], ({ folder, key }) => [own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-copy-dir", folder, "--backup-copy-key-file", key], folder)]);
 const SPACE = "Nothing is ever deleted there automatically, not even what is deleted here, because the folder may be shared with other servers. When space runs short, delete old copies by hand.";
 
 // ---- Pages ----
@@ -146,22 +150,23 @@ export function backupsPage(S, nameOf) {
       { id: "added", label: "Space added", num: true, hide: "wide", value: (b) => b.added, cell: (b) => (b.added === null ? "" : bytes(b.added)) },
       { id: "more", label: "", value: () => 0, cell: (b) => menuButton(() => backupMenu(S.backups.items.find((x) => x.id === b.id) ?? b), `Actions for ${b.id}`) },
     ],
-    empty: () => h("p", {}, S.backups.error ? "The backups cannot be listed now." : "There are no backups yet. Open a machine to make its first one."),
+    empty: () => h("p", {}, S.backups.error ? "The backups cannot be listed now." : ["There are no backups yet.", everyone().length > 0 && [" ", btn(`Back up ${plural(everyone().length, "machine")} now`, () => everyone().forEach(backUp), "plain")]]),
   });
 
+  const everyone = () => S.vms.filter((v) => !v.template && !v.backup && !actions(v).backup.why);
   const row = (title, text, ...tools) => h("div", {}, h("h2", {}, title), h("span", { class: "grow" }, text), tools);
-  const running = (p) => h("span", { class: "use" }, `${p.backup || "Preparing"}, ${bytes(p.done)} of ${bytes(p.total)}`, meter(progress(p)));
+  const running = (p) => h("span", { class: "use" }, `${p.backup || "Preparing"}, ${bytes(p.done)} of ${bytes(p.total)}`, meter(progress(p), true));
   const cancel = () => btn("Cancel", () => attempt(api(`${S.base}/backups/copy/cancel`, { method: "POST" })), "plain");
 
   function encryption(first) {
     const again = first.state === "absent";
     const text = { plain: "Off. Anyone who can read the folder can read the disks", ready: "On. Keep the passphrase and the recovery key away from this machine: without both, the backups are lost",
       new: "Ready to start: the encrypted repository has not been created yet", absent: "The repository is not there", error: "The repository cannot be opened" }[first.state];
-    return row("Encryption", `${text}${there(first.state)}`, admin && first.state === "plain" && btn("Set up", howToEncrypt, "plain"),
+    return row("Encryption", `${text}${there(first.state)}`, admin && first.state === "plain" && btn("Set up…", () => howToEncrypt(S), "plain"),
       admin && !S.base && ["new", "absent"].includes(first.state) && first.encrypted && btn(again ? "Create another…" : "Create…", () => create("first", { ...first, location: S.backups.location }, again), "plain"));
   }
   function second(copy, items) {
-    if (!copy) return row("Second copy", "None. Whatever destroys this folder takes every backup", admin && btn("Set up", howToCopy, "plain"));
+    if (!copy) return row("Second copy", "None. Whatever destroys this folder takes every backup", admin && btn("Set up…", () => howToCopy(S), "plain"));
     if (copy.running) return row("Second copy", running(copy.running), everywhere("operator") && cancel());
     const done = items.filter((b) => b.copy?.state === "copied").length;
     const text = { ready: `${S.backups.error ? "Connected, in" : `${done} of ${items.length} copied to`} ${copy.location}${copy.free === null ? "" : `, ${bytes(copy.free)} free`}${copy.last ? `, up to date on ${date(copy.last)}` : ""}`,
@@ -190,7 +195,7 @@ export function backupsPage(S, nameOf) {
       const warnings = [
         ...(b.error && r?.first.state !== "new" ? [b.error] : []),
         ...(b.error && copy?.state === "ready" ? ["The second copy is connected: machines can be restored from it."] : []),
-        ...(b.beside_machines ? ["The backups are in the same folder as the machines, so a broken drive would take both. Choose another drive with --backup-dir."] : []),
+        ...(b.beside_machines ? [["The backups are on the same drive as the machines: if it broke, both would be lost.", admin && btn("Use another drive…", () => howToMove(S), "plain")]] : []),
         ...(copy && ["absent", "error"].includes(copy.state) ? [`Second copy: ${copy.message}`] : copy?.error ? [`Second copy: ${copy.error}`] : []),
         ...(copy?.same_drive ? ["The second copy is on the same drive as the first, or its drive is not mounted: a broken drive would take both."] : []),
         ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
@@ -198,7 +203,7 @@ export function backupsPage(S, nameOf) {
       if (now !== key) {
         const at = [...rules.querySelectorAll(".btn")].indexOf(document.activeElement);
         key = now;
-        notes.replaceChildren(...warnings.map((w) => h("li", {}, w)));
+        notes.replaceChildren(...warnings.map((w) => h("li", {}, h("div", { class: "line" }, w))));
         rules.replaceChildren(...[
           row("Automatic", b.policy.every_hours ? `Every machine, ${every(b.policy.every_hours)}, keeping ${b.policy.keep}` : "Off", admin && btn("Change", edit, "plain")),
           r && encryption(r.first), r && previous(r.first), r && second(copy, b.items),

@@ -252,7 +252,7 @@ mod tests {
             let mut s = self.0.entry(id).unwrap().vm().settings;
             let host = port.local_addr().unwrap().port();
             s.networks = serde_json::from_value(json!([{ "mode": "user", "forwards": [{ "host": host, "guest": 22 }] }])).unwrap();
-            self.0.update(id, s).await.unwrap();
+            self.0.update(id, s, false).await.unwrap();
             port
         }
     }
@@ -352,13 +352,25 @@ mod tests {
         assert_eq!(lab.1.list().len(), 3);
         second.disconnect().await;
 
-        // Automatic start is the only thing that can be changed on a running machine.
+        // Automatic start and the labels can be changed on a running machine; the rest waits, if asked to.
         let mut s = lab.0.entry(101).unwrap().vm().settings;
         s.autostart = None;
-        lab.0.update(101, s.clone()).await.unwrap();
+        lab.0.update(101, s.clone(), false).await.unwrap();
         assert_eq!(lab.0.entry(101).unwrap().vm().settings.autostart, None);
         s.cores = 2;
-        assert!(lab.0.update(101, s).await.is_err());
+        assert!(lab.0.update(101, s.clone(), false).await.is_err());
+        let vm = || lab.0.entry(101).unwrap().vm();
+        lab.0.update(101, s.clone(), true).await.unwrap();
+        assert_eq!((vm().settings.cores, vm().next.unwrap().cores), (1, 2));
+        let tagged = Settings { tags: vec!["web".into()], note: "Ask Ana".into(), ..vm().settings };
+        lab.0.update(101, tagged.clone(), false).await.unwrap();
+        assert_eq!((vm().settings.tags, vm().next), (tagged.tags.clone(), Some(Settings { cores: 2, ..tagged.clone() })), "what was waiting is still there");
+        lab.0.update(101, tagged.clone(), true).await.unwrap();
+        assert_eq!(vm().next, None, "the same it has now: nothing to wait for");
+        lab.0.update(101, Settings { cores: 2, ..tagged.clone() }, true).await.unwrap();
+        lab.0.stop(101).await.unwrap();
+        lab.0.start(101).await.unwrap();
+        assert_eq!((vm().settings, vm().next), (Settings { cores: 2, ..tagged }, None));
         lab.0.stop(101).await.unwrap();
     }
 
@@ -376,7 +388,7 @@ mod tests {
         lab.0.stop(103).await.unwrap();
         let mut s = lab.0.entry(104).unwrap().vm().settings;
         s.autostart = None;
-        lab.0.update(104, s).await.unwrap();
+        lab.0.update(104, s, false).await.unwrap();
         lab.0.delete(105).await.unwrap();
         run.await.unwrap();
         let log = lab.log().await;

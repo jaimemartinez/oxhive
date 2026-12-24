@@ -9,46 +9,56 @@
 //   sign   optional, (N) => what a person has to know: null or { level: "bad"|"warn"|"note", title, detail, act }
 //   load   optional, (N) => reads what `sign` needs and keeps it in N, each `every` seconds; it must not throw
 //   find   other words for the search
+//   acts   optional, (N) => what is done there, also from the search: [{ label, find, run }]
 
-import { everywhere } from "./users.js";
+import { attempt } from "./lib.js";
+import { can, everywhere } from "./users.js";
 import { activityPage } from "./activity.js";
-import { alertsPage } from "./alerts.js";
+import { alertsPage, tell } from "./alerts.js";
 import { auditPage } from "./audit.js";
-import { backupsPage, copiesPage } from "./backups.js";
+import { backupsPage, copiesPage, editPolicy } from "./backups.js";
 import { clusterPage, modulesPage } from "./cluster.js";
 import { isosPage } from "./images.js";
+import { screenPage } from "./machine.js";
 import { nameOf } from "./machines.js";
-import { nodesPage } from "./migrate.js";
+import { nodesPage, pair } from "./migrate.js";
 import { networksPage } from "./networks.js";
 import { companyPage } from "./oidc.js";
 import { overviewPage } from "./overview.js";
-import { storagePage } from "./storage.js";
+import { addLocation, storagePage } from "./storage.js";
 import { importsPage } from "./templates.js";
 import { accountPage, usersPage } from "./users.js";
 
 const all = () => everywhere(), admin = () => everywhere("administrator"), anyone = () => true;
+/** What only an administrator does. */
+const acts = (...list) => () => (admin() ? list : []);
 /** Only about the node that serves this page. */
 const here = (test) => (N) => !N.base && test();
 
 export const PAGES = [
   { path: "/", label: "Overview", icon: "list", group: 0, needs: here(anyone), fleet: true, make: () => overviewPage(), find: "home start machines problems" },
 
-  { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space" },
+  { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space",
+    acts: (N) => acts({ label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
   { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, find: "firewall vlan bridge rules groups switch" },
   { path: "/isos", label: "Images", tab: "Installation discs", icon: "iso", group: 1, needs: anyone, make: isosPage, find: "iso upload cd dvd" },
   { path: "/imports", label: "Import", tab: "Disk images", under: "/isos", needs: admin, make: importsPage, find: "ova vmdk qcow2 vhd vmware import upload" },
 
-  { path: "/backups", label: "Backups", icon: "past", group: 2, needs: anyone, make: (N) => backupsPage(N, (id) => nameOf(id, N)), find: "restore copy schedule encryption" },
+  { path: "/backups", label: "Backups", icon: "past", group: 2, needs: anyone, make: (N) => backupsPage(N, (id) => nameOf(id, N)), find: "restore copy schedule encryption",
+    acts: (N) => acts({ label: "Automatic backups…", find: "schedule keep policy", run: () => editPolicy(N) })() },
   { path: "/backups/copy", label: "Second copy", under: "/backups", hidden: true, needs: all, make: copiesPage },
-  { path: "/alerts", label: "Alerts", icon: "alert", group: 2, needs: all, make: alertsPage, find: "notifications mail webhook silence" },
+  { path: "/alerts", label: "Alerts", icon: "alert", group: 2, needs: all, make: alertsPage, find: "notifications mail webhook silence",
+    acts: (N) => acts({ label: "Send alerts to somebody…", find: "webhook mail email destination", run: () => tell(N) })() },
 
-  { path: "/nodes", label: "Nodes", icon: "node", group: 3, needs: here(all), fleet: true, make: nodesPage, find: "pair servers hosts" },
+  { path: "/nodes", label: "Nodes", icon: "node", group: 3, needs: here(all), fleet: true, make: nodesPage, find: "pair servers hosts",
+    acts: acts({ label: "Pair with a node…", find: "add server host", run: () => pair() }) },
   { path: "/cluster", label: "Cluster", under: "/nodes", needs: all, make: clusterPage, find: "quorum maintenance leader" },
   { path: "/modules", label: "Services", under: "/nodes", needs: all, make: modulesPage, find: "modules supervisor processes" },
   { path: "/users", label: "Users", icon: "user", group: 3, needs: here(admin), fleet: true, make: usersPage, find: "people roles access permissions" },
   { path: "/users/company", label: "Company account", under: "/users", needs: here(admin), fleet: true, make: companyPage, find: "sso oidc single sign-on" },
   { path: "/audit", label: "Audit", under: "/users", needs: admin, make: auditPage, find: "log who did history" },
 
+  { path: "/screen", match: /^\/screen\/(\d+)$/, label: "Screen", hidden: true, needs: () => can("operator"), make: screenPage },
   { path: "/activity", label: "Activity", needs: here(anyone), fleet: true, make: () => activityPage(), find: "tasks jobs failed log" },
   { path: "/account", label: "My account", needs: here(anyone), fleet: true, make: accountPage, find: "password second factor api tokens" },
 ];

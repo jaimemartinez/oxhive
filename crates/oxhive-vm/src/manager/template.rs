@@ -92,6 +92,11 @@ fn bases(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         match bases_now(dir) {
             // One was deleted, or got its name, after listing them: what a move leaves goes on its own.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && tries < 10 && dir.exists() => tries += 1,
+            // Windows denies access to a file for as long as its deletion lasts.
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && tries < 10 && dir.exists() => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
             r => return r,
         }
     }
@@ -126,6 +131,7 @@ fn percent(text: &str) -> Option<f64> {
 fn settings_for_copy(old: &Settings, name: String) -> Settings {
     let mut s = Settings { name, ..old.clone() };
     s.autostart = None;
+    s.note.clear();
     for c in &mut s.networks {
         match &mut c.network {
             Network::User { forwards } => forwards.clear(),
@@ -211,7 +217,7 @@ impl Manager {
             return Err(Error::bad("A machine without disks cannot be a template"));
         }
         self.require_unlinked(id)?;
-        let mut vm = Vm { template, ..vm };
+        let mut vm = Vm { template, next: None, ..vm };
         if template {
             self.cancel_autostart(id);
             vm.settings.autostart = None;
@@ -264,7 +270,7 @@ impl Manager {
     pub(super) async fn adopt_new(self: &Arc<Self>, dir: Building, vm: Vm, id: Option<u32>) -> Result<u32> {
         let _guard = self.create.lock().await;
         let id = self.pick_new_id(id)?;
-        let vm = Vm { id, address_of: None, template: false, ..vm };
+        let vm = Vm { id, address_of: None, template: false, next: None, ..vm };
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;
@@ -559,7 +565,7 @@ mod tests {
         let refused = async |why: &str| {
             for (i, text) in [
                 message(m.start(100)).await,
-                message(m.update(100, settings.clone())).await,
+                message(m.update(100, settings.clone(), false)).await,
                 message(m.add_disk(100, NewDisk { size_gib: 1, ..Default::default() })).await,
                 message(m.resize_disk(100, 0, 5)).await,
                 message(m.snapshot_create(100, "x")).await,

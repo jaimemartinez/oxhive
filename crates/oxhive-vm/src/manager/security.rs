@@ -58,7 +58,7 @@ impl Manager {
             // Before saving: with Secure Boot on and variables without keys it would not protect.
             std::fs::rename(&vars, vars.with_extension("old.fd"))?;
         }
-        self.save(&e, Vm { settings, ..vm })
+        self.save(&e, Vm { settings, next: vm.next.map(|n| Settings { secure_boot, tpm, ..n }), ..vm })
     }
 
     // ---- Snapshots ----
@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(e, qemu::NO_SECURE_BOOT);
         assert!(!lab.0.vm_dir(101).exists());
         let id = lab.0.create(None, new(json!({})), vec![]).await.unwrap();
-        assert_eq!(lab.0.update(id, new(json!({ "tpm": true }))).await.unwrap_err().message, tpm::MISSING);
+        assert_eq!(lab.0.update(id, new(json!({ "tpm": true })), false).await.unwrap_err().message, tpm::MISSING);
         assert_eq!(lab.0.set_security(id, true, false).await.unwrap_err().message, qemu::NO_SECURE_BOOT);
         // One that came from another node says it when it is started.
         install(&lab, b"t", b"v");
@@ -185,14 +185,14 @@ mod tests {
         let e = lab.0.entry(100).unwrap();
         // Before the first start they are settings like any other.
         let on = Settings { firmware: Firmware::Uefi, secure_boot: true, tpm: true, ..e.vm().settings };
-        lab.0.update(100, on.clone()).await.unwrap();
-        lab.0.update(100, Settings { tpm: false, ..on.clone() }).await.unwrap();
+        lab.0.update(100, on.clone(), false).await.unwrap();
+        lab.0.update(100, Settings { tpm: false, ..on.clone() }, false).await.unwrap();
         install(&lab, b"identity", b"keys");
         // As sent by a client that does not know about them.
         for s in [Settings { tpm: false, ..on.clone() }, Settings { secure_boot: false, ..on.clone() }] {
-            assert!(lab.0.update(100, s).await.unwrap_err().message.contains("already started"));
+            assert!(lab.0.update(100, s, false).await.unwrap_err().message.contains("already started"));
         }
-        lab.0.update(100, Settings { cores: 2, ..on }).await.unwrap();
+        lab.0.update(100, Settings { cores: 2, ..on }, false).await.unwrap();
 
         lab.0.set_security(100, true, false).await.unwrap();
         assert_eq!(files(&lab, 100), pair("identity", "keys"), "it is still there if it is turned on again");
@@ -254,7 +254,7 @@ mod tests {
         assert!(lab.0.tools.swtpm.is_some() && lab.0.tools.secure.is_some(), "install swtpm and ovmf");
         let e = lab.0.entry(100).unwrap();
         let on = Settings { firmware: Firmware::Uefi, secure_boot: true, tpm: true, memory_mib: 256, ..e.vm().settings };
-        lab.0.update(100, on).await.unwrap();
+        lab.0.update(100, on, false).await.unwrap();
         let dir = lab.0.vm_dir(100);
         lab.0.start(100).await.unwrap();
         assert!(tpm::alive(&dir));

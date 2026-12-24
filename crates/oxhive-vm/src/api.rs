@@ -19,7 +19,7 @@ use crate::watch;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -181,6 +181,9 @@ pub fn router(app: App) -> Router {
         .route("/settings.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/settings.js"))))
         .route("/images.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/images.js"))))
         .route("/cluster.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cluster.js"))))
+        .route("/create.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/create.js"))))
+        .route("/upload.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/upload.js"))))
+        .route("/steps.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/steps.js"))))
         .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
         .route("/networks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/networks.js"))))
@@ -487,10 +490,25 @@ async fn set_security(State(app): State<App>, Path(id): Path<u32>, Json(s): Json
     Ok(app.run(&action, Some(id), |m| async move { m.set_security(id, s.secure_boot, s.tpm).await }))
 }
 
-async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Accepted> {
+#[derive(Deserialize)]
+struct UpdateWhen {
+    /// `next-start` keeps for the next start what cannot change while the machine runs. It has to be
+    /// shut down and started from here: restarting from inside is not enough. The same settings it
+    /// has now forget what was waiting.
+    at: Option<UpdateAt>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum UpdateAt {
+    NextStart,
+}
+
+async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(s): Json<Settings>) -> Result<Accepted> {
     networks::check_protection(app.manager.view(id)?.settings(), &s)?;
     s.validate()?;
-    Ok(app.run("configure", Some(id), |m| async move { m.update(id, s).await }))
+    let wait = matches!(q.at, Some(UpdateAt::NextStart));
+    Ok(app.run("configure", Some(id), move |m| async move { m.update(id, s, wait).await }))
 }
 
 async fn delete_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Accepted> {

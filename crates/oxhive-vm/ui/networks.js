@@ -1,5 +1,6 @@
 // Networks of the node, its firewall and the choice of network for a card.
 
+import { off, onLinux } from "./steps.js";
 import { api, attempt, btn, field, h, icon, openDialog, plural, run, select, state } from "./lib.js";
 import { menuButton, table } from "./widgets.js";
 import { everywhere } from "./users.js";
@@ -287,7 +288,7 @@ export function networksPage(S) {
 
   // ---- May A talk to B? ----
 
-  const VERDICT = { allowed: ["running", "Yes"], depends_on_ip: ["paused", "It depends"], blocked: ["failed", "No"] };
+  const VERDICT = { allowed: ["running", "Yes"], depends_on_ip: ["warn", "It depends"], blocked: ["failed", "No"] };
   const answer = h("div", { class: "answer", "aria-live": "polite" });
   const ends = h("datalist", { id: "ends" });
   const input = (name, label, placeholder, list) => h("input", { name, required: true, "aria-label": label, placeholder, list, autocomplete: "off" });
@@ -315,7 +316,19 @@ export function networksPage(S) {
     section("Who may reach whom", newRule), ruleList.el,
     section("Groups", add("New group", () => groupDialog())), groupList.el,
     section("Check a connection"), question, answer, between.el];
-  const missing = (title, text) => h("div", { class: "missing" }, h("h2", {}, title), h("p", {}, text));
+  // Without the service, what is still true: how each machine reaches the outside.
+  const cards = table({
+    label: "Network cards", id: (c) => c.key, sort: "name",
+    columns: [
+      { id: "name", label: "Machine", value: (c) => c.v.settings.name, cell: (c) => h("a", { href: c.v.href }, c.v.settings.name) },
+      { id: "kind", label: "Connected by", value: (c) => ({ user: "NAT", bridge: `Bridge ${c.n.bridge}`, named: `Network ${c.n.name}` })[c.n.mode] ?? c.n.mode },
+      { id: "ports", label: "Published ports", hide: "narrow", value: (c) => (c.n.forwards ?? []).map((f) => `${f.host} to ${f.guest}`).join(", ") },
+      { id: "mac", label: "Address of the card", hide: "medium", value: (c) => c.v.macs[c.i] ?? "", cell: (c) => h("span", { class: "num" }, c.v.macs[c.i] ?? "") },
+      { id: "ip", label: "Addresses", hide: "narrow", value: (c) => (c.v.agent?.addresses ?? []).filter((a) => a.card === c.i).map((a) => a.ip).join(", ") },
+    ],
+    empty: () => h("p", {}, "No machine has a network card yet"),
+  });
+  const allCards = () => S.vms.flatMap((v) => v.settings.networks.map((n, i) => ({ key: `${v.id}-${i}`, v, n, i })));
 
   function drawNotes() {
     const wrong = [...N.networks.flatMap((n) => (n.here ? n.problems.map((p) => `${n.name}: ${p}`) : [])), ...N.problems];
@@ -340,10 +353,13 @@ export function networksPage(S) {
     if (kind !== shown) {
       shown = kind;
       out.replaceChildren(...(v.state === "ok" ? content : [v.state === "absent"
-        ? missing("The network module is not running", "Machines on NAT or on a bridge work all the same. Those on networks of this page keep their traffic while they run, but cannot start until oxhive-net is back.")
-        : missing("The network module is not answering", v.message)]));
+        ? !onLinux(S) ? off("Networks of your own need Linux", "Their service only exists for it. On this node, machines go out by NAT, and their ports can be published in the settings of each one.")
+        : off("Networks of your own are turned off", "With them, machines have switches with addresses and names of their own, VLAN, a firewall by groups, and networks that reach other nodes.",
+          "Machines on NAT or on a bridge work all the same. Those on a network of this page keep their traffic while they run, but cannot start.",
+          admin && [["Their service changes the network of the node, so it is apart and has to be allowed.", "sudo apt install nftables\nsudo systemctl enable --now oxhive-net"]])
+        : off("The network service is not answering", v.message, "The machines that run keep their traffic.", onLinux(S) && [["See what it says.", "journalctl -u oxhive-net -n 50 --no-pager"]]), section("How the machines are connected now"), cards.el]));
     }
-    if (!N) return;
+    if (!N) { cards.set(allCards()); return; }
     drawNotes();
     nets.set(N.intent.networks);
     ruleList.set(N.intent.rules);

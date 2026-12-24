@@ -1162,7 +1162,7 @@
         "type": "object"
       },
       "Settings": {
-        "description": "The part that can be edited while the VM is stopped (`autostart`, at any time).",
+        "description": "The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).",
         "properties": {
           "autostart": {
             "anyOf": [
@@ -1203,9 +1203,20 @@
             },
             "type": "array"
           },
+          "note": {
+            "description": "What whoever looks after it should know.",
+            "type": "string"
+          },
           "secure_boot": {
             "description": "Firmware that only starts signed systems, with the keys of Microsoft.",
             "type": "boolean"
+          },
+          "tags": {
+            "description": "Words to find it and to group it with others. They give no permission.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "tpm": {
             "description": "TPM 2.0, with its own identity and state.",
@@ -1389,6 +1400,28 @@
         "required": [
           "node"
         ],
+        "type": "object"
+      },
+      "UpdateAt": {
+        "enum": [
+          "next-start"
+        ],
+        "type": "string"
+      },
+      "UpdateWhen": {
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UpdateAt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting."
+          }
+        },
         "type": "object"
       },
       "UserChange": {
@@ -4365,6 +4398,15 @@
             "required": true,
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting.",
+            "in": "query",
+            "name": "at",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/UpdateAt"
             }
           }
         ],

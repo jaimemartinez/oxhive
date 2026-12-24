@@ -1,0 +1,53 @@
+// What cannot be done from here because it changes how the node starts: the exact steps, with the
+// values of the person already in them, ready to be copied.
+
+import { btn, field, h, openDialog, select } from "./lib.js";
+
+export async function copyText(text, near = document.body) {
+  // The clipboard is only offered over https or on this computer.
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* the old way */ }
+  const t = h("textarea", { class: "sr", value: text });
+  near.append(t);
+  t.select();
+  const ok = document.execCommand("copy");
+  t.remove();
+  return ok;
+}
+/** It says that it did it in its own label. */
+export const copyButton = (text, label = "Copy", props = {}) => {
+  const b = btn(label, async () => {
+    b.textContent = await copyText(typeof text === "function" ? text() : text, b.parentElement) ? "Copied" : "Select it and copy it";
+    b.focus();
+    setTimeout(() => { b.textContent = label; }, 2000);
+  }, "plain", props);
+  return b;
+};
+const code = (text) => h("div", { class: "code" }, h("pre", { tabindex: 0 }, text), copyButton(text));
+/** Each one is [what to do, what to type, what to write in the file that it opens]. */
+export const steps = (list) => h("ol", { class: "guide" }, list.filter(Boolean).map(([text, ...blocks]) => h("li", {}, h("p", {}, text), blocks.filter(Boolean).map(code))));
+
+/** `fields` are [label, name, value, props] or [label, name, value, choices]; `make` gives the steps from their values. */
+export function guide(title, intro, fields, make) {
+  const out = h("div"), content = h("div", { class: "fields inner" }, intro.map((t) => h("p", {}, t)),
+    fields.map(([label, name, value, more = {}]) => (Array.isArray(more) ? select(label, name, more, value) : field(label, name, { value, autocomplete: "off", spellcheck: "false", required: false, ...more }))), out);
+  const draw = () => {
+    const values = Object.fromEntries(fields.map(([, name, value]) => [name, content.querySelector(`[name="${name}"]`).value.trim() || value]));
+    out.replaceChildren(steps(make(values)));
+  };
+  content.addEventListener("input", draw);
+  draw();
+  openDialog(title, content, "Close", () => {}, { wide: true, only: true });
+}
+
+/** Where the package of Linux puts things. Without it, the same options go in the command that starts Oxhive. */
+export const onLinux = (N) => !/windows/i.test(N.node?.os ?? "");
+export const EDIT = "sudoedit /etc/oxhive/oxhive.toml", quote = (t) => JSON.stringify(t);
+export const RESTART = ["Restart Oxhive. The machines go on running.", "sudo systemctl restart oxhive"];
+/** To start the server of the machines with more options; `args` is ["--option", "value", …]. */
+export const withOptions = (N, args, folder) => (onLinux(N) ? [
+  folder && ["Let the service write there. In the editor that opens, write these lines.", "sudo systemctl edit oxhive", `[Unit]\nRequiresMountsFor=${folder}\n[Service]\nReadWritePaths=${folder}`],
+  [`Open the configuration and add this to the "args" of the module "vm".`, EDIT, args.map(quote).join(", ")], RESTART]
+  : [["Close Oxhive and start it with these options. The machines go on running.", `oxhive-vm serve ${args.map((a) => (/\s/.test(a) ? quote(a) : a)).join(" ")}`]]);
+
+/** A page of which the service is off: why it matters, what still works and how to turn it on. */
+export const off = (title, why, works, list, ...tools) => h("div", { class: "missing" }, h("h2", {}, title), h("p", {}, why), works && h("p", { class: "muted" }, works), tools.length > 0 && h("div", { class: "line" }, tools), list && [h("h3", {}, "To turn it on"), steps(list)]);

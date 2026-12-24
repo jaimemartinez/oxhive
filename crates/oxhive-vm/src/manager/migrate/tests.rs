@@ -548,7 +548,7 @@ fn uefi_variables_travel() {
     let mut s = lab.a.m().entry(VM).unwrap().vm().settings;
     s.firmware = Firmware::Uefi;
     lab.a.run(async {
-        lab.a.m().update(VM, s).await.unwrap();
+        lab.a.m().update(VM, s, false).await.unwrap();
         lab.a.m().start(VM).await.unwrap();
         // The firmware writes its variables during the first seconds: until it has been quiet for a while.
         let empty = std::fs::read(&lab.a.m().tools.uefi.as_ref().unwrap().1).unwrap();
@@ -588,7 +588,7 @@ fn the_prior_check_gives_every_reason() {
     s.iso = Some("x.iso".into());
     s.networks = serde_json::from_value(json!([{ "slot": 0, "mode": "user", "forwards": [{ "host": port.local_addr().unwrap().port(), "guest": 22 }] }])).unwrap();
     lab.a.run(async {
-        lab.a.m().update(VM, s).await.unwrap();
+        lab.a.m().update(VM, s, false).await.unwrap();
         lab.a.m().snapshot_create(VM, "before").await.unwrap();
     });
     let other = serde_json::from_value(json!({ "name": "other", "cores": 1, "memory_mib": 64 })).unwrap();

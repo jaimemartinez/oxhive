@@ -6,14 +6,12 @@ import { limitTo } from "./users.js";
 import { fleet, reached } from "./nodes.js";
 import { entries, family, pageAt } from "./pages.js";
 import { markOf, signsOf } from "./signs.js";
-import { fullName, vmMenu } from "./machines.js";
+import { KINDS, fullName, kindOf, vmMenu } from "./machines.js";
 
 /** The address of a page for the node that is being looked at, if it is about one. */
 export const pathFor = (p, N) => `${p.fleet || !N ? "#" : N.link}${p.path}`;
 
 const GROUPS = { node: "Node", tag: "Tag", state: "State", none: "Nothing" };
-const STATES = [["trouble", "With problems"], ["on", "On"], ["off", "Off"], ["templates", "Templates"], ["away", "Not reachable"]];
-const stateOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
 const on = (v) => v.status !== "stopped" && reached(v.home);
 
 /** `where()` gives { N, path }: the node and the page that are being shown. */
@@ -54,7 +52,10 @@ export function nav(where) {
     ...Object.entries(GROUPS).filter(([k]) => k !== "tag" || tagged()).map(([k, text]) => ({ label: k === "none" ? "Do not group" : `Group by ${text.toLowerCase()}`, on: by() === k, run: () => pick("group", k),
       why: k === "node" && !several() ? "There is only one node" : null })),
     null, { label: "Sort by name", on: order() === "name", run: () => pick("order", "name") }, { label: "Those that are on first", on: order() === "state", run: () => pick("order", "state") }], "How the machines are listed");
-  const section = h("section", { class: "machines", "aria-label": "Machines" }, h("div", { class: "find" }, filter, how), tree);
+  // The overview is already the list of machines, so there it is folded until somebody unfolds it.
+  const memory = () => (where().path === "/" ? "machines-home" : "machines"), folded = () => saved(memory(), where().path === "/" ? "shut" : "open") === "shut";
+  const count = h("small", { class: "num" }), total = h("button", { type: "button", class: "title", onclick: () => { save(memory(), folded() ? "open" : "shut"); draw(true); } }, icon("down"), h("span", { class: "grow" }, "Machines"), count);
+  const find = h("div", { class: "find" }, filter, how), section = h("section", { class: "machines", "aria-label": "Machines" }, total, find, tree);
 
   const label = (v) => (reached(v.home) ? statusName(v.status) : "Not reachable");
   const item = (v) => h("li", {}, h("a", { href: v.href, title: `${fullName(v)}, ${label(v)}`,
@@ -64,20 +65,24 @@ export function nav(where) {
   /** [key, name, machines, link, note] */
   function grouped(vms) {
     if (by() === "node") return fleet.list().map((N) => [`node:${N.name}`, N.name ?? "This node", vms.filter((v) => v.home === N), N.home, reached(N) ? "" : N.state === "waiting" ? "Connecting" : "Not reachable"]);
-    if (by() === "state") return STATES.map(([k, text]) => [`state:${k}`, text, vms.filter((v) => stateOf(v) === k)]).filter(([, , l]) => l.length);
+    if (by() === "state") return KINDS.map(([k, text]) => [`state:${k}`, text, vms.filter((v) => kindOf(v) === k)]).filter(([, , l]) => l.length);
     const tags = [...new Set(vms.flatMap((v) => v.settings.tags ?? []))].sort((a, b) => a.localeCompare(b, "en", { numeric: true })), bare = vms.filter((v) => !v.settings.tags?.length);
     return [...tags.map((t) => [`tag:${t}`, t, vms.filter((v) => v.settings.tags?.includes(t))]), ...(bare.length ? [["tag:", "Without tags", bare]] : [])];
   }
   let last = "";
   function draw(force) {
     drawPages();
-    const words = filter.value.trim().toLowerCase().split(/\s+/).filter(Boolean), total = fleet.vms(), { hash } = location;
-    const key = JSON.stringify([hash, several(), fleet.list().map((N) => [N.name, N.state]), total.map((v) => [v.key, v.settings.name, v.settings.tags, stateOf(v), v.status])]);
+    const words = filter.value.trim().toLowerCase().split(/\s+/).filter(Boolean), all = fleet.vms(), shut = folded(), { hash } = location;
+    const key = JSON.stringify([hash, shut, several(), fleet.list().map((N) => [N.name, N.state]), all.map((v) => [v.key, v.settings.name, v.settings.tags, kindOf(v), v.status])]);
     if (key === last && !force) return;
     last = key;
-    section.hidden = !total.length && !several();
-    const rank = (v) => (order() === "state" ? STATES.findIndex(([k]) => k === stateOf(v)) : 0);
-    const vms = total.filter((v) => words.every((w) => `${v.settings.name} ${v.id} ${(v.settings.tags ?? []).join(" ")}`.toLowerCase().includes(w)))
+    section.hidden = !all.length && !several();
+    find.hidden = tree.hidden = shut;
+    total.setAttribute("aria-expanded", String(!shut));
+    count.textContent = String(all.length);
+    if (shut) return;
+    const rank = (v) => (order() === "state" ? KINDS.findIndex(([k]) => k === kindOf(v)) : 0);
+    const vms = all.filter((v) => words.every((w) => `${v.settings.name} ${v.id} ${(v.settings.tags ?? []).join(" ")}`.toLowerCase().includes(w)))
       .sort((a, b) => rank(a) - rank(b) || a.settings.name.localeCompare(b.settings.name, "en", { numeric: true }));
     const at = tree.contains(document.activeElement) ? document.activeElement : null, focused = at?.getAttribute("href"), fold = at?.dataset.fold;
     const nothing = (text) => h("li", { class: "muted" }, text);
@@ -85,7 +90,7 @@ export function nav(where) {
     else {
       const groups = grouped(vms).filter(([, , l]) => l.length || !words.length);
       tree.replaceChildren(...(groups.length ? groups.map(([id, name, list, href, note]) => {
-        const shut = !words.length && closed.has(id), bad = list.filter((v) => stateOf(v) === "trouble").length;
+        const shut = !words.length && closed.has(id), bad = list.filter((v) => kindOf(v) === "trouble").length;
         const toggle = h("button", { type: "button", class: "fold", "aria-expanded": String(!shut), "aria-label": `Machines of ${name}`, "data-fold": id, onclick: () => {
           closed.has(id) ? closed.delete(id) : closed.add(id);
           save("closed", [...closed].join("/"));

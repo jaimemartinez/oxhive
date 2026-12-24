@@ -703,7 +703,7 @@ impl Manager {
             Some(id) => self.pick_id(Some(id))?,
             None => self.pick_id(Some(vm.id)).or_else(|_| self.pick_id(None))?,
         };
-        let mut vm = Vm { id, address_of: vm.address_of.filter(|a| *a != id), ..vm };
+        let mut vm = Vm { id, address_of: vm.address_of.filter(|a| *a != id), next: None, ..vm };
         if id != original {
             // The machine it was copied from may still be here, and both would start with the node.
             vm.settings.autostart = None;

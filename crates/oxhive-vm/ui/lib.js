@@ -56,6 +56,7 @@ const ICONS = {
   up: "M4 10l4-4 4 4",
   menu: "M2.5 4h11M2.5 8h11M2.5 12h11",
   open: "M6 3l5 5-5 5",
+  copy: "M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3",
   camera: "M2 5h3l1-1.5h4L11 5h3v8H2zM8 7a2 2 0 100 4 2 2 0 000-4z",
 };
 export const icon = (name) => svg("svg", { viewBox: "0 0 16 16", class: "icon", "aria-hidden": "true" }, svg("path", { d: ICONS[name] }));
@@ -78,6 +79,8 @@ export function say(at, text) {
 addEventListener("pointerdown", () => said?.remove(), true);
 
 export const head = (title, detail, ...tools) => h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, title), detail), h("div", { class: "tools" }, tools));
+/** A long path or key: shortened in the middle, because its end says as much as its beginning. */
+export const middle = (text, end = 14) => (text.length <= end * 2 ? h("span", {}, text) : h("span", { class: "middle", title: text }, h("span", {}, text.slice(0, -end)), h("span", {}, text.slice(-end))));
 /** For a page that has nothing to show: why, what still works and what to do. */
 export const missing = (title, text, command) => h("div", { class: "missing" }, h("h2", {}, title), h("p", {}, text), command && h("pre", {}, command));
 export const capital = (t) => t.charAt(0).toUpperCase() + t.slice(1);
@@ -155,6 +158,11 @@ export const bytes = (n) => {
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return `${n.toLocaleString("en", { maximumFractionDigits: i > 2 && n < 100 ? 1 : 0 })} ${u[i]}`;
 };
+/** What is used of something, in the unit of the whole. */
+export function usedOf(used, total) {
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"], i = Math.min(4, Math.floor(Math.log2(Math.max(1, total)) / 10)), n = (v) => (v / 1024 ** i).toLocaleString("en", { maximumFractionDigits: v / 1024 ** i < 100 ? 1 : 0 });
+  return `${n(used)} of ${n(total)} ${u[i]}`;
+}
 export const mib = (n) => bytes(n * 2 ** 20);
 export const pct = (n) => `${Math.round(n)}%`;
 export const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -176,7 +184,7 @@ export const vmState = (s) => state(statusClass(s), statusName(s));
 // ---- Dialogs ----
 
 /** `onsubmit` gets the FormData; the dialog closes unless it throws. */
-export function openDialog(title, content, submit, onsubmit, { danger = false, wide = false } = {}) {
+export function openDialog(title, content, submit, onsubmit, { danger = false, wide = false, only = false, onclose } = {}) {
   const error = h("p", { class: "error", role: "alert" });
   const ok = h("button", { class: `btn ${danger ? "destructive" : "primary"}` }, submit);
   const form = h("form", {
@@ -190,11 +198,12 @@ export function openDialog(title, content, submit, onsubmit, { danger = false, w
       } catch (err) { error.textContent = err.message; }
       ok.disabled = false;
     },
-  }, h("h2", {}, title), h("div", { class: "fields" }, content), error,
-  h("div", { class: "actions" }, btn("Cancel", () => dlg.close()), ok));
-  const dlg = h("dialog", { class: wide && "wide", "aria-label": title, onclose: () => dlg.remove() }, form);
+  }, h("h2", {}, title), h("div", { class: "fields" }, content),
+  h("div", { class: "actions" }, error, !only && btn("Cancel", () => dlg.close()), ok));
+  const dlg = h("dialog", { class: wide && "wide", "aria-label": title, onclose: () => { dlg.remove(); onclose?.(); } }, form);
   document.body.append(dlg);
   dlg.showModal();
+  return { dlg, form, ok, error };
 }
 export const ask = (title, text, label, action) => openDialog(title, h("p", {}, text), label, action, { danger: true });
 

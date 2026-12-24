@@ -1,6 +1,6 @@
 // Menus, tables, charts and the command palette.
 
-import { btn, h, icon, pct, svg } from "./lib.js";
+import { btn, h, icon, save, saved } from "./lib.js";
 
 // ---- Menu ----
 
@@ -143,57 +143,81 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
   };
 }
 
-// ---- Small lines for the tables, 0 to 100 %, newest on the right ----
+// ---- Meter ----
 
-const SPAN = 120;
-const points = (values, w, ht, pad = 0) => values.map((v, i) => [w - (values.length - 1 - i) * (w / (SPAN - 1)), pad + (1 - v / 100) * (ht - 2 * pad)]);
-const line = (p) => p.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join("");
-
-export function spark(values) {
-  const p = points(values.slice(-SPAN), 72, 18, 1);
-  return svg("svg", { class: "spark", viewBox: "0 0 72 18", "aria-hidden": "true" }, svg("path", { d: line(p) }));
-}
-
-export function meter(percent) {
-  const bar = h("i", { class: percent > 90 && "high" });
+/** Warns when what it measures is almost full. With `going` it is work that advances, whose end is good. */
+export function meter(percent, going) {
+  const bar = h("i", { class: !going && percent > 90 && "high" });
   bar.style.width = `${Math.min(100, Math.max(0, percent))}%`;
   return h("span", { class: "meter", "aria-hidden": "true" }, bar);
 }
 
 // ---- Command palette ----
 
-/** `entries()`: [{ label, hint, icon, run }] */
+const KINDS = ["Machines", "Actions", "Pages", "With loss"];
+/** How well something answers to what was typed; 0 if it does not. Its name counts more than what else is known of it. */
+function answers(e, words) {
+  const label = e.label.toLowerCase(), all = `${label} ${e.hint} ${e.find ?? ""}`.toLowerCase();
+  let n = 0;
+  for (const w of words) {
+    if (!all.includes(w)) return 0;
+    n += label === w ? 6 : label.startsWith(w) ? 4 : ` ${label.replace(/[^\p{L}\p{N}]+/gu, " ")}`.includes(` ${w}`) ? 3 : label.includes(w) ? 2 : 1;
+  }
+  return n / words.length;
+}
+
+/** `entries()`: [{ kind, label, hint, find, keys, icon, run, id }], and `of` if it is about one machine. What loses
+ * something goes apart, at the end, and is never what Enter does without having chosen it. */
 export function palette(entries) {
   if (document.querySelector("dialog")) return;
-  const list = entries();
-  let found = [], at = 0;
-  const input = h("input", { type: "text", placeholder: "Search machines and actions", "aria-label": "Search machines and actions",
+  const list = entries(), name = (e) => e.id ?? `${e.label}/${e.hint}`;
+  let recent = [], found = [], at = 0;
+  try { recent = JSON.parse(saved("recent", "[]")); } catch { /* written by something else */ }
+  const input = h("input", { type: "text", placeholder: "Search machines, pages and actions", "aria-label": "Search machines, pages and actions",
     role: "combobox", "aria-expanded": "true", "aria-controls": "found", autocomplete: "off", spellcheck: "false" });
-  const out = h("div", { id: "found", role: "listbox" });
+  const out = h("div", { id: "found", role: "listbox", "aria-label": "Found" });
   const dlg = h("dialog", { class: "palette", "aria-label": "Search", onclose: () => dlg.remove() }, h("div", { class: "query" }, icon("search"), input), out);
-  const go = (e) => { dlg.close(); e.run(); };
+  const go = (e) => { save("recent", JSON.stringify([name(e), ...recent.filter((r) => r !== name(e))].slice(0, 8))); dlg.close(); e.run(); };
+  const options = () => [...out.querySelectorAll("[role=option]")];
   function mark() {
-    [...out.children].forEach((c, i) => c.setAttribute("aria-selected", String(i === at)));
-    const on = out.children[at];
+    options().forEach((c, i) => c.setAttribute("aria-selected", String(i === at)));
+    const on = options()[at];
     on?.scrollIntoView({ block: "nearest" });
-    on?.id ? input.setAttribute("aria-activedescendant", on.id) : input.removeAttribute("aria-activedescendant");
+    on ? input.setAttribute("aria-activedescendant", on.id) : input.removeAttribute("aria-activedescendant");
   }
   function search() {
-    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
-    found = list.filter((e) => words.every((w) => `${e.label} ${e.hint ?? ""}`.toLowerCase().includes(w))).slice(0, 40);
-    at = 0;
-    out.replaceChildren(...(found.length ? found.map((e, i) => h("div", { role: "option", id: `found-${i}`, onclick: () => go(e), onpointermove: () => { if (at !== i) { at = i; mark(); } } },
-      icon(e.icon), h("span", { class: "grow" }, e.label), h("span", { class: "muted" }, e.hint ?? "")))
-      : [h("p", { class: "muted" }, "Nothing matches")]));
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean), groups = [];
+    // Used before counts a little, so that it goes first among equals.
+    const used = (e) => { const i = recent.indexOf(name(e)); return i < 0 ? 0 : 0.9 - i / 10; };
+    if (words.length) {
+      const good = list.map((e) => ({ e, n: answers(e, words) })).filter((x) => x.n).map((x) => ({ ...x, n: x.n + used(x.e) }));
+      for (const kind of KINDS) {
+        const mine = good.filter((x) => x.e.kind === kind).sort((a, b) => b.n - a.n).slice(0, 12);
+        if (mine.length) groups.push({ kind, best: kind === "With loss" ? -1 : mine[0].n, rows: mine.map((x) => x.e) });
+      }
+      groups.sort((a, b) => b.best - a.best);
+    } else {
+      const last = recent.map((r) => list.find((e) => name(e) === r)).filter((e) => e && e.kind !== "With loss").slice(0, 5), rest = (kind, n) => list.filter((e) => e.kind === kind && !e.of && !last.includes(e)).slice(0, n);
+      for (const [kind, rows] of [["Used last", last], ["Actions", rest("Actions", 8)], ["Pages", rest("Pages", 40)], ["Machines", rest("Machines", 20)]]) if (rows.length) groups.push({ kind, rows });
+    }
+    found = groups.flatMap((g) => g.rows);
+    at = groups[0]?.kind === "With loss" ? -1 : 0;
+    let i = 0;
+    out.replaceChildren(...(found.length ? groups.map((g) => h("div", { role: "group", "aria-label": g.kind }, h("p", { "aria-hidden": "true" }, g.kind), g.rows.map((e) => {
+      const mine = i++;
+      return h("div", { role: "option", id: `found-${mine}`, class: g.kind === "With loss" && "danger", onclick: () => go(e), onpointermove: () => { if (at !== mine) { at = mine; mark(); } } },
+        icon(e.icon), h("span", { class: "grow" }, e.label), e.hint && h("span", { class: "muted" }, e.hint), e.keys && h("kbd", {}, e.keys));
+    }))) : [h("p", { class: "muted", role: "status" }, "Nothing matches. Machines are found by their name, number, state or tags")]));
+    out.scrollTop = 0;
     mark();
   }
   input.addEventListener("input", search);
   input.addEventListener("keydown", (e) => {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      if (found.length) at = (at + (e.key === "ArrowDown" ? 1 : -1) + found.length) % found.length;
+      if (found.length) at = at < 0 ? (e.key === "ArrowDown" ? 0 : found.length - 1) : (at + (e.key === "ArrowDown" ? 1 : -1) + found.length) % found.length;
       mark();
-    } else if (e.key === "Enter" && found[at]) { e.preventDefault(); go(found[at]); }
+    } else if (e.key === "Enter") { e.preventDefault(); if (found[at]) go(found[at]); }
   });
   dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
   document.body.append(dlg);

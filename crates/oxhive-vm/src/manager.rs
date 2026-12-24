@@ -627,7 +627,7 @@ impl Manager {
                 files.push(self.create_disk(&dir, i, &settings.name, d).await?);
             }
             let disks = disks.iter().zip(&files).map(|(d, f)| d.at(f.place.clone())).collect();
-            let vm = Vm { id, settings, disks, address_of: None, template: false, guest: None };
+            let vm = Vm { id, settings, disks, address_of: None, template: false, guest: None, next: None };
             let entry = Entry::new(vm.clone(), None);
             self.save(&entry, vm)?;
             Ok(entry)
@@ -645,7 +645,8 @@ impl Manager {
         }
     }
 
-    pub async fn update(&self, id: u32, mut settings: Settings) -> Result<()> {
+    /// With `wait`, what cannot change while it runs is kept for its next start.
+    pub async fn update(&self, id: u32, mut settings: Settings, wait: bool) -> Result<()> {
         settings.validate()?;
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
@@ -654,10 +655,14 @@ impl Manager {
         let vm = e.vm();
         settings.number_cards(&vm.settings.networks);
         self.give_macs(vm.address_of.unwrap_or(id), &mut settings, &vm.settings.networks);
-        // Automatic start does not concern QEMU, so it can be changed at any time.
-        if settings != (Settings { autostart: settings.autostart, ..vm.settings.clone() }) {
+        // The name, automatic start, tags and note do not concern QEMU, so they can be changed at any time.
+        let labels = vm.settings.with_labels_of(&settings);
+        let wait = wait && e.runtime().is_some();
+        if settings != labels {
             self.check_iso(&settings)?;
-            e.require_stopped()?;
+            if !wait {
+                e.require_stopped()?;
+            }
         }
         let security = |s: &Settings| (s.secure_boot, s.tpm);
         if security(&settings) != security(&vm.settings) {
@@ -669,7 +674,13 @@ impl Manager {
         if settings.autostart.is_none() {
             self.cancel_autostart(id);
         }
-        self.save(&e, Vm { settings, ..vm })
+        // Changing only its tags forgets nothing that was waiting.
+        let next = match vm.next {
+            _ if wait => (settings != labels).then_some(settings.clone()),
+            Some(n) if e.runtime().is_some() => Some(n.with_labels_of(&settings)),
+            _ => None,
+        };
+        self.save(&e, Vm { settings: if wait { labels } else { settings }, next, ..vm })
     }
 
     pub async fn delete(self: &Arc<Self>, id: u32) -> Result<()> {
@@ -779,6 +790,12 @@ impl Manager {
         self.entry(id)?;
         self.require_free(&e)?;
         let mut vm = e.vm();
+        if let Some(next) = vm.next.take() {
+            let ready = next.validate().and_then(|_| self.check_iso(&next)).and_then(|_| self.check_security(&next));
+            ready.map_err(|e| Error { message: format!("The settings that were waiting for this start cannot be used: {}. Change them in its settings", e.message), ..e })?;
+            vm.settings = next;
+            self.save(&e, vm.clone())?;
+        }
         self.settle_macs(&e, &mut vm)?;
         self.check_iso(&vm.settings)?;
         self.check_security(&vm.settings)?;
@@ -1115,6 +1132,6 @@ impl Manager {
     }
 
     pub fn iso_in_use(&self, name: &str) -> Option<u32> {
-        self.entries().iter().map(|e| e.vm()).find(|v| v.settings.iso.as_deref() == Some(name)).map(|v| v.id)
+        self.entries().iter().map(|e| e.vm()).find(|v| [Some(&v.settings), v.next.as_ref()].into_iter().flatten().any(|s| s.iso.as_deref() == Some(name))).map(|v| v.id)
     }
 }

@@ -1,6 +1,7 @@
 // The cluster this node belongs to, and the services that run on it.
 
-import { ask, attempt, btn, date, h, head, mib, missing, plural, run, state } from "./lib.js";
+import { ask, attempt, btn, date, h, head, mib, plural, run, state } from "./lib.js";
+import { EDIT, RESTART, guide, off, onLinux } from "./steps.js";
 import { table } from "./widgets.js";
 import { everywhere } from "./users.js";
 
@@ -31,6 +32,14 @@ export function clusterPage(S) {
     columns: [{ id: "vm", label: "Machine", value: (l) => l.vm }, { id: "node", label: "Held by", value: (l) => nameOfNode(l.node) }, { id: "epoch", label: "Epoch", num: true, value: (l) => l.epoch }],
     empty: () => h("p", {}, "No machine is protected by the cluster yet."),
   });
+  const form = () => guide("Make a cluster", ["On the first node it is created; the others join it with an invitation that is used once."],
+    [["This is", "first", "yes", [["yes", "The first node"], ["", "One that joins"]]], ["Name", "name", S.node.hostname ?? "node"], ["Address", "address", "192.0.2.10:8700", { placeholder: "HOST:8700" }]],
+    ({ first, name, address }) => {
+      const linux = onLinux(S), prefix = linux ? "sudo -u oxhive /usr/lib/oxhive/oxhive-cluster --data /var/lib/oxhive/cluster" : "oxhive-cluster", self = `--name ${name} --address ${address} --memory-mib ${Math.floor(S.node.memory_total / 2 ** 20)}`;
+      return [!first && ["On a node that is already in the cluster, ask for an invitation. It is valid for ten minutes.", `${prefix} invite`],
+        [first ? "Create it on this node. The address has to be the one where the others reach it, and cannot be changed later." : "Join with it. It is asked for, so that it does not stay in the history of the terminal.", first ? `${prefix} init ${self}` : `${prefix} join - ${self}`],
+        ...(linux ? [["Open the configuration and add the service.", EDIT, `[[modules]]\nname = "cluster"\ncommand = "oxhive-cluster"\nargs = ["--data", "/var/lib/oxhive/cluster", "serve"]\nhealth_url = "http://127.0.0.1:8701/healthz"`], RESTART] : [["Leave it running.", "oxhive-cluster serve"]])];
+    });
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Cluster"), title)), notes, out],
     update() {
@@ -39,10 +48,11 @@ export function clusterPage(S) {
       if (kind !== shown) {
         shown = kind;
         out.replaceChildren(...(kind === "ok" ? [h("div", { class: "bar" }, h("h2", {}, "Nodes")), nodes.el, h("div", { class: "bar" }, h("h2", {}, "Leases")), leases.el]
-          : kind === "absent" ? [missing("This node works on its own", "To join several nodes, start the cluster service on this machine. Everything else keeps working without it.", "oxhive-cluster init --name NAME --address HOST:8700 --memory-mib MIB\noxhive-cluster serve")]
-            : [missing("The cluster service is not answering", "The machines on this node are not affected.")]));
+          : kind === "absent" ? [off("This node is not in a cluster", "A cluster keeps an agreement between three or more nodes about who is there and which one holds each machine. It is what starting machines elsewhere after a failure will need.",
+            "It is not needed to manage several nodes from one place, nor to move machines between them: pairing them is enough.", null, h("a", { class: "btn", href: "#/nodes" }, "Pair nodes"), everywhere("administrator") && btn("How to make a cluster…", form, "plain"))]
+            : [off("The cluster service is not answering", c.message, "The machines on this node are not affected.")]));
       }
-      title.textContent = kind === "ok" ? `${d.quorum ? "Has quorum" : "No quorum"}, ${plural(d.nodes.length, "node")}, tolerates ${plural(d.failures_tolerated, "failure")}` : kind === "error" ? c.message : "Not configured";
+      title.textContent = kind === "ok" ? `${d.quorum ? "Has quorum" : "No quorum"}, ${plural(d.nodes.length, "node")}, tolerates ${plural(d.failures_tolerated, "failure")}` : "";
       const warnings = d?.warnings ?? [];
       if (notes.dataset.key !== warnings.join()) { notes.dataset.key = warnings.join(); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
       if (kind === "ok") { nodes.set(d.nodes); leases.set(d.leases); }
@@ -58,7 +68,7 @@ export function modulesPage(S) {
     label: "Services", id: (m) => m.name, sort: "name",
     columns: [
       { id: "name", label: "Service", value: (m) => m.name },
-      { id: "state", label: "State", value: (m) => (MODULE[m.state] ?? ["", m.state])[1], sig: (m) => `${m.state} ${m.healthy}`, cell: (m) => (m.state === "running" && m.healthy === false ? state("busy", "Not answering") : state(...(MODULE[m.state] ?? ["busy", m.state]))) },
+      { id: "state", label: "State", value: (m) => (MODULE[m.state] ?? ["", m.state])[1], sig: (m) => `${m.state} ${m.healthy}`, cell: (m) => (m.state === "running" && m.healthy === false ? state("warn", "Not answering") : state(...(MODULE[m.state] ?? ["busy", m.state]))) },
       { id: "restarts", label: "Restarts", num: true, value: (m) => m.restarts },
       { id: "since", label: "Since", hide: "narrow", value: (m) => m.since, cell: (m) => date(m.since) },
       { id: "pid", label: "Process", num: true, hide: "medium", value: (m) => m.pid ?? "–" },
@@ -73,8 +83,9 @@ export function modulesPage(S) {
       if (m.state !== shown) {
         shown = m.state;
         out.replaceChildren(m.state === "ok" ? list.el : m.state === "absent"
-          ? missing("The supervisor is not running", "Nobody restarts the services if they fail. Machines and this console work all the same.")
-          : missing("The supervisor is not answering", m.message));
+          ? off("Nobody restarts the services if they fail", "This server was started on its own. The supervisor starts it together with the alerts, and starts again whatever fails.", "The machines and this page work all the same.",
+            onLinux(S) ? [["With the package installed, it is the service of the system.", "sudo systemctl enable --now oxhive"], ["Without the package, close this server and start this instead. The machines go on running.", "oxhive run"]] : [["Close this server and start this instead. The machines go on running.", "oxhive run"]])
+          : off("The supervisor is not answering", m.message, "The machines and this page work all the same.", onLinux(S) && [["See what it says.", "journalctl -u oxhive -n 50 --no-pager"]]));
       }
       if (m.state === "ok") list.set(m.data.modules);
     },

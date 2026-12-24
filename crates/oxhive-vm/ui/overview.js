@@ -1,25 +1,26 @@
 // The first screen: is everything all right and, if not, what to do. Then the machines.
 // Also the page of one node, with its use over time and its machines.
 
-import { attempt, btn, bytes, date, duration, h, icon, mib, pct, plural, save, saved, statusName } from "./lib.js";
-import { menuButton, meter, spark, table } from "./widgets.js";
+import { attempt, btn, bytes, date, duration, h, icon, mib, pct, plural, save, saved, statusName, usedOf } from "./lib.js";
+import { menuButton, meter, table } from "./widgets.js";
 import { usagePanel } from "./usage.js";
-import { everywhere } from "./users.js";
+import { can, everywhere, limitTo } from "./users.js";
 import { moveProgress } from "./migrate.js";
 import { fleet, lastSeen, reached } from "./nodes.js";
 import { guestAddress, guestWords } from "./guest.js";
 import { progress } from "./backups.js";
 import { signsOf } from "./signs.js";
-import { chooseNode, makers, newVm } from "./settings.js";
-import { actions, each, forceStop, fullName, go, leaving, mayOperate, memoryShare, minutes, networks, returning, vmLabel, vmMenu, waiting } from "./machines.js";
+import { makers, newVm } from "./create.js";
+import { changes, tagAll } from "./settings.js";
+import { KINDS, actions, each, forceStop, fullName, go, kindOf, leaving, mayOperate, memoryShare, minutes, networks, returning, vmLabel, vmMenu, waiting } from "./machines.js";
 
 const idle = (v) => v.status === "stopped" || !reached(v.home);
-const using = (percent, text) => [h("span", {}, text), meter(percent)];
-const newButton = (N) => btn([icon("plus"), "New machine"], N ? () => newVm(N) : chooseNode, "primary");
+const using = (percent, text) => h("span", { class: "use fixed" }, h("span", {}, text), meter(percent));
+const newButton = (N) => btn([icon("plus"), "New machine"], N ? () => newVm(N) : () => newVm(fleet.own()), "primary");
 
 // ---- The machines of one node or of all ----
 
-const KINDS = [["", "All", () => true], ["on", "On", (v) => !idle(v)], ["off", "Off", (v) => v.status === "stopped" && !v.template && reached(v.home)], ["trouble", "With problems", (v) => Boolean(v.problem || v.migration?.decide || v.tpm_lost)], ["templates", "Templates", (v) => v.template]];
+const SHOWN = [["", "All"], ...KINDS];
 
 function machineList(vms, { all, empty }) {
   const fresh = (v) => vms().find((x) => x.key === v.key) ?? v;
@@ -29,7 +30,6 @@ function machineList(vms, { all, empty }) {
   const bulk = h("div", { class: "bulk", hidden: true });
   const kinds = h("div", { class: "ranges", role: "group", "aria-label": "Show" });
   const chosen = () => vms().filter((v) => selected.has(v.key));
-  const recent = (v) => v.home.history?.vms[v.id]?.cpu ?? [];
   const work = (v) => v.backup ?? v.clone;
   const aside = (v) => (!reached(v.home) ? lastSeen(v, statusName(v.status).toLowerCase()) : work(v) ? `${v.backup ? "backing up" : "copying"} ${pct(progress(work(v)))}` : moveProgress(v));
   /** The one action that makes sense on a machine that is off, without opening anything. */
@@ -38,19 +38,19 @@ function machineList(vms, { all, empty }) {
   const list = table({
     label: "Machines", id: (v) => v.key, sort: "name", selected, onselect: tools, menu: (v) => vmMenu(fresh(v)), open: (v) => go(v.href), name: (v) => fullName(v),
     columns: [
-      { id: "name", label: "Name", value: (v) => v.settings.name, sig: (v) => `${v.settings.name} ${v.href}`, cell: (v) => h("a", { class: "name", href: v.href }, v.settings.name) },
+      { id: "name", label: "Name", value: (v) => v.settings.name, sig: (v) => `${v.settings.name} ${v.href} ${v.settings.note}`, cell: (v) => h("a", { class: "name", href: v.href, title: v.settings.note || null }, v.settings.name) },
+      { id: "tags", label: "Tags", hide: "medium roomy of-tag", value: (v) => (v.settings.tags ?? []).join(", ") || "\uffff", cell: (v) => h("span", { class: "cut tags", title: (v.settings.tags ?? []).join(", ") }, (v.settings.tags ?? []).join(", ")) },
       ...(all ? [{ id: "node", label: "Node", hide: "narrow of-node", value: (v) => v.home.name ?? "", cell: (v) => h("a", { href: v.home.home }, v.home.name) }] : []),
-      { id: "id", label: "ID", num: true, hide: "narrow", value: (v) => v.id },
-      { id: "status", label: "State", value: (v) => (reached(v.home) ? statusName(v.status) : "Not reachable"), sig: (v) => `${reached(v.home)} ${v.status} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${leaving(v)} ${returning(v)} ${v.migration?.stage} ${v.migration?.decide} ${aside(v)}`, cell: (v) => [vmLabel(v), aside(v) && h("span", { class: "muted narrow" }, `, ${aside(v)}`)] },
-      { id: "cpu", label: "Processor", value: (v) => (idle(v) ? -1 : v.cpu_percent), hide: "medium", sig: (v) => (idle(v) ? "" : `${recent(v)}`),
-        cell: (v) => (idle(v) ? "" : h("span", { class: "use" }, spark(recent(v)), h("span", {}, pct(v.cpu_percent)))) },
-      { id: "cores", label: "Cores", num: true, hide: "medium", value: (v) => v.settings.cores },
+      { id: "id", label: "ID", num: true, hide: "narrow slim", value: (v) => v.id },
+      { id: "status", label: "State", value: (v) => (reached(v.home) ? statusName(v.status) : "Not reachable"), sig: (v) => `${reached(v.home)} ${v.status} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${changes(v).length} ${leaving(v)} ${returning(v)} ${v.migration?.stage} ${v.migration?.decide} ${aside(v)}`, cell: (v) => [vmLabel(v), aside(v) && h("span", { class: "muted narrow" }, `, ${aside(v)}`)] },
+      { id: "cpu", label: "Processor", value: (v) => (idle(v) ? -1 : v.cpu_percent), hide: "medium", sig: (v) => `${idle(v)} ${Math.round(v.cpu_percent)} ${v.settings.cores}`,
+        cell: (v) => (idle(v) ? plural(v.settings.cores, "core") : using(v.cpu_percent, `${pct(v.cpu_percent)} of ${plural(v.settings.cores, "core")}`)) },
       { id: "memory", label: "Memory", hide: "narrow", value: (v) => v.settings.memory_mib, sig: (v) => `${idle(v)} ${Math.round(memoryShare(v))} ${v.settings.memory_mib}`,
-        cell: (v) => h("span", { class: "use" }, idle(v) ? h("span", {}, mib(v.settings.memory_mib)) : using(memoryShare(v), `${bytes(v.memory_used)} of ${mib(v.settings.memory_mib)}`)) },
-      { id: "disk", label: "Disk", num: true, hide: "medium", value: (v) => v.disks.reduce((n, d) => n + d.size_gib, 0), cell: (v) => (v.disks.length ? `${v.disks.reduce((n, d) => n + d.size_gib, 0)} GiB` : "–") },
+        cell: (v) => (idle(v) ? mib(v.settings.memory_mib) : using(memoryShare(v), usedOf(v.memory_used, v.settings.memory_mib * 2 ** 20))) },
+      { id: "disk", label: "Disk", num: true, hide: "medium roomy", value: (v) => v.disks.reduce((n, d) => n + d.size_gib, 0), cell: (v) => (v.disks.length ? `${v.disks.reduce((n, d) => n + d.size_gib, 0)} GiB` : "–") },
       { id: "network", label: "Network", hide: "wide", value: (v) => networks(v.settings) },
       { id: "address", label: "Address", hide: "wide", value: guestAddress, cell: (v) => h("span", { class: "num" }, guestAddress(v)) },
-      { id: "uptime", label: "On for", num: true, hide: "medium", value: (v) => (v.started && !idle(v) ? Date.now() / 1000 - v.started : 0), sig: (v) => (v.started && !idle(v) ? Math.floor((Date.now() / 1000 - v.started) / 60) : ""), cell: (v) => (v.started && !idle(v) ? minutes(v.started) : "") },
+      { id: "uptime", label: "On for", num: true, hide: "medium of-time", value: (v) => (v.started && !idle(v) ? Date.now() / 1000 - v.started : 0), sig: (v) => (v.started && !idle(v) ? Math.floor((Date.now() / 1000 - v.started) / 60) : ""), cell: (v) => (v.started && !idle(v) ? minutes(v.started) : "") },
       { id: "more", label: "", value: () => 0, sig: (v) => `${reached(v.home)} ${v.status} ${v.template} ${v.home.limit}`, cell: (v) => h("span", { class: "acts" }, quick(v), menuButton(() => vmMenu(fresh(v)), `Actions for ${fullName(v)}`)) },
     ],
     empty: () => (vms().length ? h("p", {}, "No machine matches.") : empty()),
@@ -67,23 +67,24 @@ function machineList(vms, { all, empty }) {
       act("Start", some((v) => v.status === "stopped" && !v.template), (t) => attempt(each(t, "start")), "None of them can be started now"),
       act("Shut down", some((v) => v.status === "running"), (t) => attempt(each(t, "shutdown")), "None of them can be shut down now"),
       act("Force stop…", some((v) => v.status !== "stopped"), forceStop, "None of them is on, or you may not stop them"),
+      act("Tags…", vms.filter((v) => reached(v.home) && limitTo(v.home.limit, () => can("administrator"))), tagAll, "You may not change them"),
       btn("Clear", () => { selected.clear(); draw(); }, "plain"));
   }
   let key = "", tabs = "";
   function draw() {
     const words = filter.value.toLowerCase().split(/\s+/).filter(Boolean), total = vms();
-    const counts = KINDS.map(([, , test]) => total.filter(test).length);
-    if (kind && !counts[KINDS.findIndex(([k]) => k === kind)]) kind = "";
+    const counts = SHOWN.map(([k]) => (k ? total.filter((v) => kindOf(v) === k).length : total.length));
+    if (kind && !counts[SHOWN.findIndex(([k]) => k === kind)]) kind = "";
     const now = JSON.stringify([counts, kind]);
     if (now !== tabs) {
       tabs = now;
       const at = [...kinds.children].findIndex((b) => b === document.activeElement), k = at >= 0 && kinds.children[at].dataset.k;
-      kinds.replaceChildren(...KINDS.flatMap(([k, text], i) => (counts[i] || !i ? [btn([text, h("span", { class: "num" }, String(counts[i]))], () => { kind = k; draw(); }, "plain", { "aria-pressed": String(kind === k), "data-k": k })] : [])));
+      kinds.replaceChildren(...SHOWN.flatMap(([k, text], i) => (counts[i] || !i ? [btn([text, h("span", { class: "num" }, String(counts[i]))], () => { kind = k; draw(); }, "plain", { "aria-pressed": String(kind === k), "data-k": k })] : [])));
       if (at >= 0) kinds.querySelector(`[data-k="${k}"]`)?.focus();
     }
-    const test = KINDS.find(([k]) => k === kind)[2];
-    const some = total.filter((v) => test(v) && words.every((w) => `${v.id} ${v.settings.name} ${all ? v.home.name : ""} ${reached(v.home) ? statusName(v.status) : "not reachable"} ${networks(v.settings)} ${guestWords(v)}`.toLowerCase().includes(w)));
+    const some = total.filter((v) => (!kind || kindOf(v) === kind) && words.every((w) => `${v.id} ${v.settings.name} ${v.settings.tags ?? ""} ${all ? v.home.name : ""} ${reached(v.home) ? statusName(v.status) : "not reachable"} ${networks(v.settings)} ${guestWords(v)}`.toLowerCase().includes(w)));
     for (const key of selected) if (!some.some((v) => v.key === key)) selected.delete(key);
+    list.el.classList.toggle("untagged", !total.some((v) => v.settings.tags?.length));
     list.set(some);
     const mine = JSON.stringify(chosen().map((v) => [v.key, v.status, v.home.state, v.home.limit]));
     if (mine !== key) { key = mine; tools(); }
@@ -94,23 +95,27 @@ function machineList(vms, { all, empty }) {
 
 // ---- What there is to know ----
 
-const LEVEL = { bad: ["failed", "Problem"], warn: ["paused", "Take a look"], note: ["stopped", "Worth doing"] };
+const LEVEL = { bad: ["failed", "Problem"], warn: ["warn", "Take a look"], note: ["stopped", "Worth doing"] };
 const hidden = () => new Set(saved("hidden", "").split("\n").filter(Boolean));
 
 /** Every sign with its action. The ones that are only advice can be put away, in this browser. */
 export function signList() {
   const list = h("ul", { class: "signs" });
   let key = "";
-  const act = (a) => (!a ? null : a.run ? btn(a.label, a.run) : h("a", { class: "btn", href: a.href }, a.label));
+  const act = (a, kind = "") => (!a ? null : a.run ? btn(a.label, a.run, kind) : h("a", { class: `btn ${kind}`, href: a.href }, a.label));
   return { el: list, set(signs) {
     const away = hidden(), shown = signs.filter((s) => s.level !== "note" || !away.has(s.id));
-    const now = JSON.stringify(shown.map((s) => [s.id, s.level, s.title, s.detail, s.act?.label]));
+    // The same advice for several nodes is one line: following it begins with the first.
+    const same = (s) => (s.level === "note" ? signs.filter((x) => x.level === "note" && x.title === s.title && !away.has(x.id)) : [s]);
+    for (let i = shown.length; i--;) if (same(shown[i])[0] !== shown[i]) shown.splice(i, 1);
+    const names = (s) => { const all = same(s).map((x) => x.home.name); return all.length > 3 ? plural(all.length, "node") : all.join(", ").replace(/, ([^,]*)$/, " and $1"); };
+    const now = JSON.stringify(shown.map((s) => [names(s), s.id, s.level, s.title, s.detail, s.act?.label, s.also?.label]));
     if (now === key) return;
     key = now;
     const at = [...list.querySelectorAll(".btn")].indexOf(document.activeElement);
     list.replaceChildren(...shown.map((s) => h("li", { class: s.level }, h("span", { class: `state ${LEVEL[s.level][0]}` }, h("span", { class: "sr" }, `${LEVEL[s.level][1]}: `)),
-      h("div", { class: "grow" }, h("b", {}, s.title), fleet.several() && s.key !== "node" && h("span", { class: "muted" }, ` on ${s.home.name}`), s.detail && h("p", {}, s.detail)),
-      h("div", { class: "line" }, s.level === "note" && btn("Not now", () => { save("hidden", [...hidden(), s.id].join("\n")); key = ""; this.set(signs); }, "plain", { "aria-label": `Not now: ${s.title}` }), act(s.act)))));
+      h("div", { class: "grow" }, h("b", {}, s.title), fleet.several() && s.key !== "node" && h("span", { class: "muted" }, ` on ${names(s)}`), s.detail && h("p", {}, s.detail)),
+      h("div", { class: "line" }, s.level === "note" && btn("Not now", () => { save("hidden", [...hidden(), ...same(s).map((x) => x.id)].join("\n")); key = ""; this.set(signs); }, "plain", { "aria-label": `Not now: ${s.title}` }), act(s.also, "plain"), act(s.act)))));
     if (at >= 0) (list.querySelectorAll(".btn")[at] ?? list.querySelector(".btn"))?.focus();
   } };
 }
@@ -163,7 +168,7 @@ export function overviewPage() {
       title.textContent = S.lost ? "Not known now" : verdict(found, all.every(Boolean) && (!everywhere() || S.known));
       const away = nodes.filter((N) => !reached(N)).length;
       detail.textContent = S.lost ? `This is how it was at ${date(S.lost / 1000)}` : [fleet.several() && `${plural(nodes.length, "node")}${away ? `, ${away} not reachable` : ""}`,
-        vms.length > 0 && `${vms.filter((v) => !idle(v)).length} of ${plural(vms.length, "machine")} on`].filter(Boolean).join(", ") || S.node.hostname || "";
+        vms.length > 0 && plural(vms.length, "machine")].filter(Boolean).join(", ") || S.node.hostname || "";
       make.hidden = !vms.length || !makers().length;
       signs.set(found);
       space.update(S);

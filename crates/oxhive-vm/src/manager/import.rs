@@ -407,7 +407,7 @@ impl Manager {
             let (path, size) = (&file.path, format!("{}G", disk.size_gib));
             qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
         }
-        let vm = Vm { id: 0, settings, disks, address_of: None, template: false, guest };
+        let vm = Vm { id: 0, settings, disks, address_of: None, template: false, guest, next: None };
         let id = self.adopt_new(dir, vm, new.id).await?;
         let _ = std::fs::remove_file(path);
         Ok(id)

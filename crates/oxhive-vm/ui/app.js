@@ -11,7 +11,7 @@ import { activity } from "./activity.js";
 import { nav, pathFor, subnav } from "./nav.js";
 import { nodePage } from "./overview.js";
 import { vmPage } from "./machine.js";
-import { makers, newVm } from "./settings.js";
+import { makers, newVm } from "./create.js";
 import { actions, go } from "./machines.js";
 
 const root = document.getElementById("app");
@@ -23,12 +23,16 @@ fleet.begin(S, blank);
 
 function commands() {
   const several = fleet.several(), N = page?.of ?? S;
-  const places = PAGES.filter((p) => !p.hidden).flatMap((p) => (p.fleet ? [S] : fleet.list()).filter((n) => limitTo(n.limit, () => p.needs(n))).map((n) => ({ label: p.tab ?? p.label, hint: several && !p.fleet ? `Page, ${n.name}` : "Page", icon: p.icon ?? pageAt(p.under)?.icon ?? "open", run: () => go(pathFor(p, n)) })));
+  const places = PAGES.filter((p) => !p.hidden).flatMap((p) => (p.fleet ? [S] : fleet.list()).filter((n) => limitTo(n.limit, () => p.needs(n))).flatMap((n) => {
+    const at = several && !p.fleet ? n.name : "", sign = p.icon ?? pageAt(p.under)?.icon ?? "open", here = pageAt(p.under)?.label;
+    return [{ kind: "Pages", label: p.tab ?? p.label, hint: at || (here ?? ""), find: `${p.label} ${p.find ?? ""}`, icon: sign, keys: p.path === "/activity" && "Alt A", run: () => go(pathFor(p, n)) },
+      ...(reached(n) ? limitTo(n.limit, () => p.acts?.(n) ?? []) : []).map((a) => ({ kind: "Actions", hint: at, icon: sign, ...a }))];
+  }));
   const where = (v) => (several ? `${v.id}, ${v.home.name}` : String(v.id));
-  const open = fleet.vms().map((v) => ({ label: v.settings.name, hint: `${reached(v.home) ? statusName(v.status) : "Not reachable"}, ${where(v)}`, icon: "vm", run: () => go(v.href) }));
-  const acts = fleet.vms().flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled).map((a) => ({ label: `${a.label.replace("…", "")} ${v.settings.name}`, hint: where(v), icon: a.icon, run: a.run })));
-  const make = makers().map((n) => ({ label: "New machine", hint: several ? `Action, ${n.name}` : "Action", icon: "plus", run: () => newVm(n) }));
-  return [...open, ...make, ...places, { label: "Log out", hint: "Action", icon: "exit", run: logout }, ...acts];
+  const open = fleet.vms().map((v) => ({ kind: "Machines", label: v.settings.name, id: v.href, hint: [reached(v.home) ? statusName(v.status) : "Not reachable", where(v), ...(v.settings.tags ?? [])].join(", "), icon: "vm", run: () => go(v.href) }));
+  const acts = fleet.vms().flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled).map((a) => ({ kind: a.danger ? "With loss" : "Actions", of: true, label: `${a.label.replace("…", "")}: ${v.settings.name}`, hint: where(v), icon: a.icon, run: a.run })));
+  const make = makers().length ? [{ kind: "Actions", label: "New machine…", find: "create vm install", hint: "", keys: "Alt N", icon: "plus", run: () => newVm(N) }] : [];
+  return [...make, ...places, ...open, ...acts, { kind: "Actions", label: "Log out", hint: "", icon: "exit", run: logout }];
 }
 
 // ---- Shell and refresh ----
@@ -123,6 +127,7 @@ async function redraw() {
     console.error(e);
   }
   page.shown = true;
+  if (!page.bare) { const t = shell.main.querySelector("h1")?.textContent; document.title = t && page.path !== "/" ? `${t} · Oxhive` : "Oxhive"; }
   shell.main.classList.remove("loading");
 }
 
@@ -171,6 +176,7 @@ function route() {
   else page = pageOf(N, path);
   page.of = N ?? S;
   page.path = path;
+  shell.el.classList.toggle("bare", Boolean(page.bare));
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.drawn(false);
@@ -250,6 +256,10 @@ function showLogin() {
 whenExpired(() => { if (shell || !root.hasChildNodes()) showLogin(); });
 whenChanged(() => { slow = 0; refresh(); });
 addEventListener("keydown", (e) => {
+  // The place of the key and not its letter: with Alt, some keyboards write something else.
+  const alt = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && shell && !e.target.closest?.(".console") && !document.querySelector("dialog");
+  if (alt && e.code === "KeyN" && makers().length) { e.preventDefault(); newVm(page?.of ?? S); }
+  if (alt && e.code === "KeyA") { e.preventDefault(); go("#/activity"); }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k" && shell && !e.target.closest?.(".screen")) { e.preventDefault(); palette(commands); }
 });
 addEventListener("hashchange", route);

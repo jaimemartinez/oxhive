@@ -1,0 +1,27 @@
+// Sending a file to a node, with its progress. XMLHttpRequest because fetch does not report it.
+
+/** The name that it will have there: only what is harmless in a folder. */
+export const fileName = (file) => file.name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
+
+/** `path` is the folder in the API. `progress(sent, total)`. Gives { name, done, cancel }: `done` says
+ * whether it ended, false if it was cancelled, and fails if it could not. */
+export function sendFile(path, file, progress) {
+  const name = fileName(file), x = new XMLHttpRequest();
+  const done = new Promise((ok, no) => {
+    x.open("PUT", `/api${path}/${encodeURIComponent(name)}`);
+    x.setRequestHeader("x-oxhive", "1");
+    x.upload.onprogress = (e) => progress(e.loaded, e.total);
+    x.onabort = () => ok(false);
+    x.onerror = () => no(new Error(`${name}: the upload was interrupted`));
+    x.onload = () => {
+      if (x.status === 201) { ok(true); return; }
+      let m = "the upload was interrupted";
+      try { m = JSON.parse(x.responseText).error; } catch { /* no response */ }
+      no(new Error(`${name}: ${m}`));
+    };
+    x.send(file);
+  });
+  // Whoever waits for it hears of the failure; nobody waiting is no error of the page.
+  done.catch(() => {});
+  return { name, done, cancel: () => x.abort() };
+}

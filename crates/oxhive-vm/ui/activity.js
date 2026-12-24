@@ -63,7 +63,7 @@ export function activity() {
     const where = [fleet.several() && t.home.name, t.user, when(t.started), t.ended && t.ended - t.started > 1 && `took ${duration(t.ended - t.started)}`].filter(Boolean).join(", ");
     return h("li", { class: t.state }, state(TASK[t.state][0], ""), h("div", { class: "grow" },
       h("div", {}, h("span", { class: "sr" }, `${TASK[t.state][1]}: `), words(t)), t.message && h("p", { class: t.state === "error" ? "error" : "muted" }, t.message), h("small", {}, where),
-      w && w.share !== null && h("div", { class: "use" }, meter(w.share), pct(w.share)),
+      w && w.share !== null && h("div", { class: "use" }, meter(w.share, true), pct(w.share)),
       (w || t.state === "error") && h("div", { class: "line" }, w?.can && btn("Cancel", w.cancel, "plain"), redo && btn("Try again", () => { close(); redo.run(); }, "plain"), t.state === "error" && vm && h("a", { class: "btn plain", href: vm.href, onclick: () => close() }, `Open ${vm.settings.name}`))));
   }
 

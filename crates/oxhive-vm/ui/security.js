@@ -36,32 +36,6 @@ export function followFirmware(content) {
   return content;
 }
 
-// ---- Presets ----
-
-const PRESETS = {
-  "": { cores: 2, memory: 2048, size: 32, bus: "virtio" },
-  // Its installer has no VirtIO drivers and refuses less than this.
-  win11: { cores: 4, memory: 8192, size: 80, bus: "sata", firmware: "uefi", secure_boot: "on", tpm: "on" },
-};
-
-export function presetField(node) {
-  const el = select("System", "preset", [["", "Linux or other"], ["win11", "Windows 11"]], "");
-  const note = h("div", { hidden: true });
-  const choice = el.querySelector("select");
-  choice.addEventListener("change", () => {
-    const form = choice.form, values = { ...PRESETS[choice.value] };
-    if (!node.uefi_supported) delete values.firmware;
-    if (!values.secure_boot) Object.assign(values, { secure_boot: "", tpm: "" });
-    for (const [name, value] of Object.entries(values)) if (!form.elements[name].disabled) form.elements[name].value = value;
-    form.elements.firmware.dispatchEvent(new Event("change"));
-    const { secure_boot_missing: boot, tpm_missing: tpm } = node.security;
-    note.hidden = choice.value !== "win11";
-    note.replaceChildren(boot || tpm ? h("p", { class: "error" }, `The Windows 11 installer will refuse this machine: this node cannot provide ${[boot && "Secure Boot", tpm && "a TPM"].filter(Boolean).join(" or ")}. The reasons are under Startup.`) : "",
-      muted("Choose the Windows ISO below and press a key in the console when it asks to boot from it. Windows has no driver for the network card: when it asks for a network, shut down, change the ISO for the one with the VirtIO drivers and install the driver from there."));
-  });
-  return [el, note];
-}
-
 // ---- After the installation ----
 
 export const editSecurity = (vm, node) => {
