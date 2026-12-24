@@ -50,6 +50,6 @@ function decide(vm) {
   return [h("li", {}, h("p", {}, `${what} restored on ${date(r.at)} to how it was on ${date(r.created)}. What it had before is still kept. Start it, check that it is well, and decide.`),
     can("administrator") && h("div", { class: "tools" },
       btn("Keep the restored one…", () => ask(`Keep ${name} as restored`, "What it had before the restore is deleted for good.", "Keep it", () => run(`${vm.url}/restored/keep`, { method: "POST" }))),
-      btn("Go back…", () => ask(`Go back to before the restore`, `${name} is again as it was before it was restored. What it did since then is lost.`, "Go back", () => run(`${vm.url}/restored/back`, { method: "POST" })), "", { why: off ? null : "Shut the machine down first" })))];
+      btn("Go back…", () => ask(`Go back to before the restore`, `${name} is again as it was before it was restored. What it did since then is lost, with the disks that were added. Its other settings stay as they are now, but firmware, Secure Boot and TPM are again those of before.`, "Go back", () => run(`${vm.url}/restored/back`, { method: "POST" })), "", { why: off ? null : "Shut the machine down first" })))];
 }
 export const restoredKey = (vm) => JSON.stringify([vm.restored, vm.restoring?.done, vm.arriving, vm.status === "stopped"]);

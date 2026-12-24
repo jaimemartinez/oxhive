@@ -279,6 +279,16 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
     let ana = s.login("ana", PASSWORD).await;
     assert_eq!(s.get(&ana, "/vms/200").await["address_of"], json!(null));
 
+    // Both have a backup that looks like an attack.
+    for id in [100, 101] {
+        let config: Value = serde_json::from_slice(&std::fs::read(s.data.join(format!("vms/{id}/config.json"))).unwrap()).unwrap();
+        let held = s.data.join("backups/holds");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join(format!("{}.json", config["identity"].as_str().unwrap())), json!({ "backup": format!("{id}-1"), "created": 1, "at": 2, "reasons": ["It looks encrypted"] }).to_string()).unwrap();
+    }
+    let held = async |who: &str| s.get(who, "/backups").await["held"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!((held(&s.admin).await, held(&ana).await), (vec!["100".to_string(), "101".into()], vec!["100".to_string()]));
+
     let mut seen = String::new();
     for path in ["/vms", "/history", "/tasks", "/backups", "/node", "/isos", "/me", "/storage"] {
         let v = s.get(&ana, path).await;
@@ -301,6 +311,27 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
     let (hidden, free) = (s.token(&ana, PASSWORD, "t", "viewer", json!([101])).await, s.token(&ana, PASSWORD, "t", "viewer", json!([999])).await);
     assert_eq!((hidden.0, hidden.1.to_string().replace("101", "999")), (free.0, free.1.to_string()));
     assert_eq!(hidden.0, 400);
+}
+
+#[tokio::test]
+async fn connecting_an_isolated_machine_does_not_turn_off_the_protection_of_a_card() {
+    let s = Server::new().await;
+    s.user("ana", "administrator", json!([100, 101])).await;
+    // As a start without network from a backup leaves them.
+    for (id, any) in [(100, false), (101, true)] {
+        let file = s.data.join(format!("vms/{id}/config.json"));
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        (config["isolated"], config["settings"]["networks"]) = (json!([{ "slot": 0, "mode": "named", "network": "lan", "any_address": any }]), json!([]));
+        std::fs::write(&file, config.to_string()).unwrap();
+    }
+    let (app, ..) = open(&s.data);
+    let enter = async |user: &str, password: &str| send(&app, 3, "", "POST", "/login", Some(json!({ "user": user, "password": password }))).await.2;
+    let (ana, admin) = (enter("ana", PASSWORD).await, enter("admin", &s.admin_password).await);
+    let connect = async |who: &str, id: u32| send(&app, 3, who, "POST", &format!("/vms/{id}/connect"), None).await.0.as_u16();
+    assert_eq!((connect(&ana, 100).await, connect(&ana, 101).await), (204, 403));
+    let left = send(&app, 3, &admin, "GET", "/vms/101", None).await.1;
+    assert_eq!(left["settings"]["networks"], json!([]), "it is still isolated");
+    assert_eq!(connect(&admin, 101).await, 204);
 }
 
 #[tokio::test]

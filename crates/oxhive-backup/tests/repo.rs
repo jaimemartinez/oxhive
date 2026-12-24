@@ -4,7 +4,7 @@ pub mod common;
 
 use anyhow::{Result, bail};
 use common::*;
-use oxhive_backup::{CHUNK, Reader, Selection, Source};
+use oxhive_backup::{CHUNK, Reader, Repo, Selection, Source};
 use std::fs;
 use std::sync::Arc;
 
@@ -92,8 +92,19 @@ fn cancelling_leaves_no_backup() {
     let mut stop = |done: u64| -> Result<()> { if done > CHUNK as u64 { bail!("cancelled") } else { Ok(()) } };
     assert!(r.create(meta(), vec![source(&data)], &mut stop).is_err());
     assert!(r.list().unwrap().0.is_empty());
-    assert!(r.clean().unwrap().unwrap() > 0);
+    assert!(clean(&r) > 0);
     assert!(d.chunks().is_empty());
+}
+
+/// Another test that starts a program holds a copy of the lock for an instant, until that program begins.
+fn clean(r: &Repo) -> u64 {
+    for _ in 0..200 {
+        if let Some(freed) = r.clean().unwrap() {
+            return freed;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the repository stays in use");
 }
 
 #[test]
@@ -102,9 +113,9 @@ fn cleaning_removes_only_what_nobody_uses() {
     let r = open(&d.0);
     let mixed = [&one[..CHUNK], &two[..]].concat();
     let (a, b) = (save(&r, &one), save(&r, &mixed));
-    assert_eq!(r.clean().unwrap(), Some(0));
+    assert_eq!(clean(&r), 0);
     r.delete(&a.id).unwrap();
-    assert!(r.clean().unwrap().unwrap() >= 2 * CHUNK as u64);
+    assert!(clean(&r) >= 2 * CHUNK as u64);
     assert_eq!(r.read_all(&b.disks[0]).unwrap(), mixed);
     assert_eq!(verify(&r, &b.id), 0);
 }
@@ -184,7 +195,7 @@ fn nobody_deletes_a_protected_backup() {
     for r in [&r, &open(&d.0)] {
         assert!(error(r.delete(&b.id)).contains("protected for 30 days"));
     }
-    assert_eq!(r.clean().unwrap(), Some(0));
+    assert_eq!(clean(&r), 0);
     assert_eq!(r.read_all(&b.disks[0]).unwrap(), data);
     // It can be put off, not brought forward, and not for ever.
     let until = r.guard(&b.id).unwrap().until.unwrap();
@@ -222,7 +233,7 @@ fn a_hold_is_beside_the_backups_and_goes_with_them() {
     assert_eq!(other.holds().unwrap()["m1"], Some("files with another ending".into()), "the first one stays");
     assert!(r.hold("../m1", &1).is_err() && r.is_held("../m1").is_err());
     // Cleaning leaves them, and the copies have them.
-    r.clean().unwrap();
+    clean(&r);
     let copy = open(&e.0);
     r.sync(&copy, &Selection::default(), &mut |_| Ok(())).unwrap();
     assert_eq!(copy.holds().unwrap(), r.holds().unwrap());
@@ -268,9 +279,9 @@ fn says_how_much_would_be_freed() {
     let (first, both) = (of(&[&a.id]), of(&[&a.id, &b.id]));
     assert_eq!(of(&[]), 0);
     r.delete(&a.id).unwrap();
-    assert_eq!(r.clean().unwrap(), Some(first));
+    assert_eq!(clean(&r), first);
     r.delete(&b.id).unwrap();
-    assert_eq!(r.clean().unwrap(), Some(both - first));
+    assert_eq!(clean(&r), both - first);
 }
 
 #[test]
@@ -280,7 +291,7 @@ fn a_repository_of_an_earlier_version_can_protect() {
     let b = save(&r, &data);
     fs::remove_dir(d.0.join("guards")).unwrap();
     assert!(r.list().unwrap().0[0].guard.reason().is_none());
-    r.clean().unwrap();
+    clean(&r);
     r.protect(&b.id, soon() + DAY).unwrap();
     assert!(r.delete(&b.id).is_err());
 }
@@ -370,7 +381,7 @@ fn killed_at_any_moment_it_loses_nothing_finished() {
     assert!(most > 1, "it had time to make some");
     // What was left halfway is freed, and nothing else.
     let r = open(&d.0);
-    r.clean().unwrap();
+    clean(&r);
     for l in r.list().unwrap().0 {
         assert_eq!(verify(&r, &l.backup.id), 0);
     }
@@ -402,7 +413,7 @@ fn two_writers_and_a_cleaner_do_not_hurt_each_other() {
         a.join().unwrap().into_iter().chain(b.join().unwrap()).collect()
     });
     let r = open(&d.0);
-    r.clean().unwrap();
+    clean(&r);
     assert_eq!((made.len(), r.list().unwrap().0.len()), (12, 12));
     for (id, data) in &made {
         assert_eq!(&r.read_all(&r.get(id).unwrap().disks[0]).unwrap(), data);
@@ -425,7 +436,7 @@ fn a_full_drive_loses_nothing() {
         assert_eq!((all.len(), bad.len(), verify(&r, &good.id)), (1, 0, 0));
     }
     // What the failed ones left is freed even with the drive full, and there is room again.
-    r.clean().unwrap();
+    clean(&r);
     let next = save(&r, &noise(10, 3));
     assert_eq!((verify(&r, &good.id), verify(&r, &next.id)), (0, 0));
     fs::remove_dir_all(dir).unwrap();

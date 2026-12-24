@@ -98,6 +98,12 @@ either the one from before or the restored one, never a mixture. Until somebody 
 up space, and it is not moved to another node. Single disks are not restored if the machine has
 snapshots: they are of all its disks at once.
 
+Going back brings the disks, and with them what their system was installed with: firmware, Secure
+Boot and TPM, and a change of those that was waiting for the next start. Every other setting stays as
+it is now, also what somebody changed or left waiting after the restore. What the restored machine
+wrote, the disks added to it, and its firmware, Secure Boot and TPM are lost, and the page says so
+before going back.
+
 ## Starting directly from a backup
 
 **Backups, Start from the backup** creates a machine that runs at once and reads from the backup

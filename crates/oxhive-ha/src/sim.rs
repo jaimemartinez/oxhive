@@ -6,7 +6,7 @@
 use crate::clock::Ms;
 use crate::core::{Action, Core, Done, Reply, Weak};
 use crate::driver::{Ask, Failure, Got, Local, Off, State};
-use crate::model::{Answer, Machine, Settings, Wanted, machine_key};
+use crate::model::{Answer, COORDINATOR, Machine, Settings, Wanted, machine_key, node_key};
 use crate::shared::{Capacity, Heard, LeaseView, NodeView, Record, Say, Snapshot};
 use crate::simulated::{Host, hand_over, machine};
 use oxhive_cluster::model::{Command, Data, NodeSpec, Outcome, PublicKey};
@@ -300,6 +300,11 @@ impl World {
     fn ask(&mut self, n: usize, action: Action) {
         if let Action::Driver(Ask::Shutdown { id }) = &action
             && let Some(e) = self.uncalled(n, *id)
+        {
+            self.wrong.get_or_insert(e);
+        }
+        if let Action::Shared(Say::Put { key, value: Some(v), expect }) = &action
+            && let Some(e) = self.gone_for_itself(n, key, v, *expect)
         {
             self.wrong.get_or_insert(e);
         }
@@ -789,6 +794,16 @@ impl World {
                 self.at(long, Ev::Mended(n));
             }
         }
+    }
+
+    /// A node gives away what it has because it does not answer, says the node itself. What it writes later
+    /// keeps the note of when another one said it, and what comes from an older record is refused.
+    fn gone_for_itself(&self, n: usize, key: &str, value: &str, expect: u64) -> Option<String> {
+        let me = Some(n as u64 + 1);
+        let had: Machine = serde_json::from_str(&self.nodes[n].data.records.get(key).filter(|r| key.starts_with("ha-vm-") && r.version == expect)?.value).unwrap();
+        let new: Machine = serde_json::from_str(value).unwrap();
+        let gone = had.target == me && new.target != me && new.note.contains(&format!("n{} stopped answering", n + 1));
+        gone.then(|| format!("n{} takes itself for gone and gives away {key}: {had:?}, {value}", n + 1))
     }
 
     /// A healthy machine is about to be shut down to empty its node, and nobody accepted it.
@@ -1505,6 +1520,33 @@ fn what_runs_on_a_node_in_maintenance_is_not_given_to_another() {
         w.until(w.t + 5_130);
         assert!(w.wrong.is_none() && (1..=MACHINES).all(|m| w.copies(m) == [1] && w.record(m).target == Some(1)), "{:?}", w.wrong);
     }
+}
+
+/// It decides for the cluster while it is emptied, and the renewals of its own lease do not arrive.
+#[test]
+fn a_node_in_maintenance_does_not_take_itself_for_gone() {
+    let mut w = quiet();
+    w.prompt = true;
+    let lost = |w: &mut World, until: u64, lost: &dyn Fn(usize, &str) -> bool| {
+        while w.t < until {
+            w.queue.retain(|_, e| !matches!(e, Ev::AtCluster(Op { node, action: Action::Shared(Say::Acquire { lease, .. } | Say::Renew { lease, .. }), .. }, _) if lost(*node, lease)));
+            w.until(w.t + 1);
+        }
+    };
+    let t = w.t;
+    lost(&mut w, t + 60_000, &|n, lease| n != 0 && lease == COORDINATOR);
+    let now = w.clock(0);
+    w.nodes[0].ha.as_mut().unwrap().want_plan(now);
+    w.until(w.t + 8_000);
+    let (core, now) = (w.nodes[0].ha.as_ref().unwrap(), w.clock(0));
+    let say = core.start_maintenance(&core.plan(now).unwrap().id, false, now).unwrap();
+    w.hosts.get_mut(&1).unwrap().stays = true;
+    w.ask(0, Action::Shared(say));
+    let t = w.t;
+    lost(&mut w, t + 60_000, &|_, lease| lease == node_key(1));
+    let status = w.nodes[0].ha.as_ref().unwrap().status(w.clock(0));
+    assert!(status.coordinator.as_deref() == Some("n1") && !status.nodes[0].alive, "{status:?}");
+    assert!(w.wrong.is_none() && (1..=MACHINES).all(|m| w.copies(m) == [1] && w.record(m).target == Some(1)), "{:?}", w.wrong);
 }
 
 /// The first node is being emptied, and dies with a machine on its way. Returns it.

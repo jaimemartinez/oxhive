@@ -184,6 +184,11 @@ impl VmView {
     pub fn settings(&self) -> &Settings {
         &self.vm.settings
     }
+
+    /// The cards that were taken from it when it was isolated.
+    pub fn isolated(&self) -> Option<&Vec<crate::model::Card>> {
+        self.vm.isolated.as_ref()
+    }
 }
 
 #[derive(Serialize)]

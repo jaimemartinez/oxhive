@@ -350,7 +350,11 @@ impl Manager {
         let mut after = vm.clone();
         if about.whole {
             (after.settings.firmware, after.settings.secure_boot, after.settings.tpm) = (before.settings.firmware, before.settings.secure_boot, before.settings.tpm);
-            after.next = before.next.clone();
+            // The restore took nothing else from what waited: it is there still, was applied, or was changed by somebody.
+            let was = before.next.as_ref().unwrap_or(&before.settings);
+            let mut next = after.next.take().unwrap_or_else(|| after.settings.clone());
+            (next.firmware, next.secure_boot, next.tpm) = (was.firmware, was.secure_boot, was.tpm);
+            after.next = (next != after.settings).then_some(next);
             after.disks = before.disks.clone();
         } else {
             for i in &about.disks {
@@ -513,6 +517,55 @@ mod tests {
         assert_eq!(m.snapshots(100).await.unwrap().len(), 1, "they come back too");
         holds(&m, [3, 2]).await;
         assert!(std::fs::read_dir(lab.1.join("vms")).unwrap().count() == 1, "nothing is left behind");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn going_back_loses_no_setting_of_anybody() {
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        write(&lab, 0, 1).await;
+        let b = saved(&lab).await;
+        write(&lab, 0, 3).await;
+        let now = || m.entry(100).unwrap().vm();
+        let old = now().settings;
+        let other = if old.firmware == Firmware::Uefi { Firmware::Bios } else { Firmware::Uefi };
+        let wait = async |s: Settings| {
+            m.start(100).await.unwrap();
+            m.update(100, s, true).await.unwrap();
+            m.stop(100).await.unwrap();
+        };
+
+        // What waited still waits, if nobody touched it.
+        let waited = Settings { firmware: other, cores: 2, ..old.clone() };
+        wait(waited.clone()).await;
+        m.put_back(b.clone(), vec![], false).await.unwrap();
+        assert_eq!(now().next, Some(Settings { firmware: old.firmware, ..waited.clone() }));
+        m.go_back(100).await.unwrap();
+        assert_eq!((now().settings, now().next), (old.clone(), Some(waited.clone())));
+
+        // The restored one starts and takes the processors; the firmware goes on waiting for the disks of before.
+        m.put_back(b.clone(), vec![], false).await.unwrap();
+        write(&lab, 0, 9).await;
+        assert_eq!((now().settings.cores, now().next), (2, None));
+        let mut changed = now().settings;
+        (changed.name, changed.memory_mib) = ("after".into(), 128);
+        m.update(100, changed.clone(), false).await.unwrap();
+        m.go_back(100).await.unwrap();
+        assert_eq!((now().settings, now().next), (changed.clone(), Some(Settings { firmware: other, ..changed.clone() })), "nor is what was changed later undone");
+        holds(&m, [3, 0]).await;
+
+        // It starts, with all that was asked for.
+        m.start(100).await.unwrap();
+        assert_eq!((now().settings, now().next), (Settings { firmware: other, ..changed }, None));
+        m.stop(100).await.unwrap();
+
+        // What waits in the restored one goes on waiting, and with the firmware of before.
+        let own = now().settings;
+        m.put_back(b, vec![], false).await.unwrap();
+        assert_eq!(now().settings.firmware, old.firmware);
+        wait(Settings { cores: 1, ..now().settings }).await;
+        m.go_back(100).await.unwrap();
+        assert_eq!((now().settings, now().next), (own.clone(), Some(Settings { cores: 1, ..own })));
     }
 
     #[tokio::test(flavor = "multi_thread")]

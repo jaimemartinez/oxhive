@@ -426,8 +426,10 @@ pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
         if v.get("error").is_some() {
             v["error"] = json!("The backups are not available now");
         }
-        if let Some(own) = v["own_rules"].as_object_mut() {
-            own.retain(|id, _| id.parse().is_ok_and(|id| access.sees(id)));
+        for of in ["own_rules", "held"] {
+            if let Some(all) = v[of].as_object_mut() {
+                all.retain(|id, _| id.parse().is_ok_and(|id| access.sees(id)));
+            }
         }
         if let Some(items) = v["items"].as_array_mut() {
             items.retain(|b| own_machine(b).is_some_and(|id| access.sees(id)));

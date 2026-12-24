@@ -137,7 +137,7 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/looks", get(async |State(a): State<App>, Path(id): Path<u32>| a.manager.looks(id).await.map(Json)).post(look_at_backups))
         .route("/vms/{id}/looks/accept", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.accept_looks(id).await.map(|_| StatusCode::NO_CONTENT)))
         .route("/vms/{id}/backups/claim", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.claim_backups(id).await.map(|_| StatusCode::NO_CONTENT)))
-        .route("/vms/{id}/connect", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.connect_isolated(id).await.map(|_| StatusCode::NO_CONTENT)))
+        .route("/vms/{id}/connect", post(connect))
         .route("/vms/{id}/restored/keep", post(keep_restored))
         .route("/vms/{id}/restored/back", post(go_back))
         .route("/backups/{backup}/verify", post(verify_backup))
@@ -374,6 +374,18 @@ struct PutBack {
 
 async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): Json<PutBack>) -> Accepted {
     app.run(&format!("restore backup {backup} over its machine"), None, |m| async move { m.put_back(backup, p.disks, p.start).await })
+}
+
+/// It gets back the cards that it had: whoever asks has to be able to give them to it.
+async fn connect(State(app): State<App>, Path(id): Path<u32>) -> Result<StatusCode> {
+    let now = app.manager.view(id)?;
+    if let Some(cards) = now.isolated() {
+        let mut then = now.settings().clone();
+        then.networks = cards.clone();
+        networks::check_protection(now.settings(), &then)?;
+    }
+    app.manager.connect_isolated(id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn look_at_backups(State(app): State<App>, Path(id): Path<u32>) -> Accepted {

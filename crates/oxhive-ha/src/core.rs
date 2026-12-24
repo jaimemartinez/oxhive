@@ -1082,7 +1082,8 @@ impl Core {
                 continue;
             }
             let m = self.machines[&id].0.clone();
-            let there = m.target.is_some_and(|t| self.alive(t, now));
+            // In maintenance it may decide without the lease of its node, but it is not gone for itself.
+            let there = m.target.is_some_and(|t| t == self.me() || self.alive(t, now));
             if m.leaving {
                 if there && !weak!(self, DeleteWithoutLease) {
                     self.taking.remove(&id);
