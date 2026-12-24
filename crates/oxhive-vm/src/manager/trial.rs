@@ -611,8 +611,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_backup_that_starts_is_told_from_those_that_do_not() {
         let lab = Lab::new().await;
-        let before = std::fs::read(lab.1.join("vms/100/config.json")).unwrap();
         let good = backup_with(&lab, &system()).await;
+        // After the first backup, which gives the machine its identity.
+        let before = std::fs::read(lab.1.join("vms/100/config.json")).unwrap();
         lab.0.try_with(good.clone(), SHORT).await.unwrap();
         let b = lab.newest().await;
         assert_eq!((&b["trial"]["outcome"], &b["trial"]["vm"]), (&json!("started"), &json!(100)));

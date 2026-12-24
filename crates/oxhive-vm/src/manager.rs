@@ -686,6 +686,10 @@ impl Manager {
     pub async fn delete(self: &Arc<Self>, id: u32) -> Result<()> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
+        // Another deletion may have gone first, and its number may be of another machine by now.
+        if !Arc::ptr_eq(&self.entry(id)?, &e) {
+            return Err(Error::conflict(format!("Machine {id} was deleted, and another one has its number now")));
+        }
         e.require_stopped()?;
         self.require_unlinked(id)?;
         e.require_settled()?;

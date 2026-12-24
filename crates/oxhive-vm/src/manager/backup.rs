@@ -1129,7 +1129,7 @@ pub(super) mod tests {
             m.backup(100, true).await.unwrap();
         }
         let all = m.backups().await.unwrap();
-        assert_eq!(ids(&all, |b| b["unlimited"] == true), [old.clone()]);
+        assert_eq!(ids(&all, |b| b["unlimited"] == true), [old.as_str()]);
         assert_eq!(ids(&all, |b| b["unlimited"] == false).len(), 1, "its own are limited as always");
         assert!(m.due().await.unwrap().is_empty());
 
@@ -1140,6 +1140,25 @@ pub(super) mod tests {
         assert!(ids(&m.backups().await.unwrap(), |b| b["id"] == old.as_str()).len() == 1);
         m.delete_backup(Place::First, old.clone()).await.unwrap();
         assert!(ids(&m.backups().await.unwrap(), |b| b["id"] == old.as_str()).is_empty(), "by hand it can be deleted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_deletion_does_not_take_the_machine_that_came_after() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        let old = m.entry(100).unwrap();
+        let first = old.op.lock().await;
+        let mut second = Box::pin(m.delete(100));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut second).await.is_err(), "it waits for the first one");
+        // What the first one does.
+        m.vms.write().unwrap().remove(&100);
+        std::fs::remove_dir_all(m.vm_dir(100)).unwrap();
+        let settings = serde_json::from_value(json!({ "name": "other", "cores": 1, "memory_mib": 64, "networks": [] })).unwrap();
+        assert_eq!(m.create(None, settings, vec![NewDisk { size_gib: 1, ..Default::default() }]).await.unwrap(), 100);
+        drop(first);
+        assert!(second.await.is_err());
+        assert_eq!(m.entry(100).unwrap().vm().settings.name, "other");
+        assert!(m.vm_dir(100).join("config.json").exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]
