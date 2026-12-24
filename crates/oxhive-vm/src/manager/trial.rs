@@ -565,6 +565,17 @@ mod tests {
 
     const SHORT: Patience = Patience { settle: Duration::from_secs(3), idle: Duration::from_secs(8), total: Duration::from_secs(90), services: Duration::from_secs(6) };
 
+    /// The temporary ones are gone, at once or as soon as the system lets go of their files.
+    async fn only_the_machine(lab: &Lab) {
+        for _ in 0..40 {
+            if folders(lab).len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(folders(lab), ["100"]);
+    }
+
     fn folders(lab: &Lab) -> Vec<String> {
         std::fs::read_dir(lab.1.join("vms")).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect()
     }
@@ -612,7 +623,7 @@ mod tests {
             assert!(e.contains("did not start") && e.contains(why), "{e}");
             assert_eq!(lab.0.trial_state(&id)["outcome"], "failed");
         }
-        assert_eq!(folders(&lab), ["100"], "the temporary machines are gone");
+        only_the_machine(&lab).await;
         assert_eq!(std::fs::read(lab.1.join("vms/100/config.json")).unwrap(), before);
         assert_eq!(lab.0.list().len(), 1);
 
@@ -670,7 +681,9 @@ mod tests {
         assert!(lab.0.probe(left).is_some());
         let second = Lab::open(&lab.1);
         assert!(second.probe(left).is_none(), "closed by the next server");
-        assert_eq!(folders(&lab), ["100"]);
+        // Another program that has the same number now is left alone: here, this one.
+        assert!(super::super::backup::end_stray(Pid::from_u32(std::process::id()), "qemu-system", |_| true));
+        only_the_machine(&lab).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

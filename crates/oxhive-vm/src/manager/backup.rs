@@ -122,24 +122,45 @@ pub(super) fn helper_name(dir: &Path) -> String {
     format!("oxhive-helper-{}", dir.file_name().unwrap_or_default().to_string_lossy())
 }
 
-/// Closes an auxiliary QEMU left behind by a server that died.
-pub(super) fn kill_stray_helper(dir: &Path) {
-    let file = dir.join("helper.pid");
-    let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse().ok()).map(Pid::from_u32) else {
-        return;
-    };
+/// Ends a process left behind by a server that died, if it is still the one we started: `program`
+/// is its name and `ours` recognises one of its arguments. False if it may still be there.
+pub(super) fn end_stray(pid: Pid, program: &str, ours: impl Fn(&str) -> bool) -> bool {
     let mut sys = System::new();
     let kind = ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-    let name = helper_name(dir);
-    if let Some(p) = sys.process(pid)
-        && p.name().to_string_lossy().starts_with("qemu-system")
-        && p.cmd().iter().any(|a| a.to_string_lossy() == name)
-    {
-        p.kill();
-        p.wait();
+    for i in 0..100 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
+        let Some(p) = sys.process(pid).filter(|p| p.status() != sysinfo::ProcessStatus::Zombie && p.name().to_string_lossy().starts_with(program)) else {
+            return true;
+        };
+        // A process that is starting or ending may not tell its arguments: it is asked again.
+        if !p.cmd().is_empty() {
+            if !p.cmd().iter().any(|a| ours(&a.to_string_lossy())) {
+                return true;
+            }
+            p.kill();
+            p.wait();
+        }
     }
-    let _ = std::fs::remove_file(file);
+    eprintln!("Warning: process {pid} ({program}) was left by an earlier server and does not end");
+    false
+}
+
+/// Closes an auxiliary QEMU left behind by a server that died. False if it may still be there.
+pub(super) fn kill_stray_helper(dir: &Path) -> bool {
+    let file = dir.join("helper.pid");
+    let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse().ok()).map(Pid::from_u32) else {
+        return true;
+    };
+    let name = helper_name(dir);
+    // The note is kept until it is gone: without it, nobody would find it again.
+    let ended = end_stray(pid, "qemu-system", |a| a == name);
+    if ended {
+        let _ = std::fs::remove_file(file);
+    }
+    ended
 }
 
 pub(super) fn share_address(dir: &Path) -> anyhow::Result<nbd::Address> {
@@ -338,7 +359,7 @@ impl Manager {
     }
 
     async fn launch_helper_once(&self, dir: &Path, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
-        kill_stray_helper(dir);
+        ensure!(kill_stray_helper(dir), "an auxiliary QEMU of an earlier server is still open");
         let endpoint = Self::endpoint_in(dir, "helper.sock")?;
         let log = std::fs::File::create(dir.join("helper.log"))?;
         let mut cmd = Command::new(&self.tools.system);

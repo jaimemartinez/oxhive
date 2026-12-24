@@ -283,11 +283,13 @@ impl Manager {
         let mut vms = BTreeMap::new();
         for e in std::fs::read_dir(data.join("vms"))? {
             let dir = e?.path();
-            backup::kill_stray_helper(&dir);
+            let ended = backup::kill_stray_helper(&dir);
             // A restore, a clone or an import that was cut short: it never became a machine.
             if dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with(template::HIDDEN)) {
-                template::kill_stray_copy(&dir);
-                let _ = std::fs::remove_dir_all(&dir);
+                // Its folder says which process it is, for the next time.
+                if template::kill_stray_copy(&dir) && ended {
+                    drop(template::Building(dir));
+                }
                 continue;
             }
             let Some(id) = dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<u32>().ok()) else {

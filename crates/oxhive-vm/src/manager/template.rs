@@ -3,7 +3,7 @@
 //! What a linked disk depends on is written in the disk itself, and that is where it is read
 //! from every time: a separate record could say something else.
 
-use super::backup::{Busy, Job, Occupied, blocking};
+use super::backup::{Busy, Job, Occupied, blocking, end_stray};
 use super::*;
 use crate::seed::{Address, NewGuest, hostname_from};
 use anyhow::bail;
@@ -38,26 +38,31 @@ pub(super) struct Building(pub(super) PathBuf);
 
 impl Drop for Building {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if gone(&self.0) {
+            return;
+        }
+        // On Windows, whoever is looking at a file, such as an antivirus, holds it for a moment.
+        let dir = std::mem::take(&mut self.0);
+        std::thread::spawn(move || {
+            if !(0..60).any(|_| { std::thread::sleep(Duration::from_millis(500)); gone(&dir) }) {
+                eprintln!("Warning: {} could not be deleted; it will be when Oxhive starts again", dir.display());
+            }
+        });
     }
 }
 
+fn gone(dir: &Path) -> bool {
+    std::fs::remove_dir_all(dir).is_ok() || !dir.exists()
+}
+
 /// Closes a qemu-img left behind by a server that died: it would go on reading the original.
-pub(super) fn kill_stray_copy(dir: &Path) {
+/// False if it may still be there.
+pub(super) fn kill_stray_copy(dir: &Path) -> bool {
     let text = std::fs::read_to_string(dir.join("copy.pid")).unwrap_or_default();
     let (pid, target) = text.split_once('\n').unwrap_or((&text, ""));
-    let Some(pid) = pid.trim().parse().ok().map(Pid::from_u32) else { return };
-    let mut sys = System::new();
-    let kind = ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
+    let Some(pid) = pid.trim().parse().ok().map(Pid::from_u32) else { return true };
     let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    if let Some(p) = sys.process(pid)
-        && p.name().to_string_lossy().starts_with("qemu-img")
-        && p.cmd().iter().any(|a| a.to_string_lossy().contains(&name) || (!target.is_empty() && a.to_string_lossy() == target))
-    {
-        p.kill();
-        p.wait();
-    }
+    end_stray(pid, "qemu-img", |a| a.contains(&name) || (!target.is_empty() && a == target))
 }
 
 /// The disk that `disk` was made from, if its header names one.
