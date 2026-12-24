@@ -19,7 +19,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-cluster` | Membership, consensus and HA leases | — |
 | `oxhive-placement` | Decides and explains which node each VM goes to | — |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
-| `oxhive-backup` | Deduplicated and verified backup repository; library and command | — |
+| `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
 | `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
 
 ### Module contract
@@ -70,7 +70,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Cluster | Live migration | Prior check and rollback | 4 | Pending |
 | Cluster | High availability | Leases with epochs, no double start | 4 | Pending |
 | Protection | Backups | Always complete, deduplicated, verified by reading them back; manual or scheduled | 4 | Done |
-| Protection | Backup encryption and remote copies | With the key outside the repository | 4 | Pending |
+| Protection | Backup encryption and second copies | With the key outside the repository; library and command, not in the interface yet | 4 | In progress |
 | Protection | Automatic test restore | Boots the backup in isolation and confirms it | 4 | Pending |
 | Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place | 5 | Pending |
