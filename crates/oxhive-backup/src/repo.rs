@@ -1,23 +1,30 @@
+use crate::key::{Confirmed, Cost, Header, Keys, Secret, hex, random};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CHUNK: usize = 1 << 20;
-const FORMAT: u32 = 1;
+const PLAIN: u32 = 1;
+const ENCRYPTED: u32 = 2;
+const MARK: &str = "format.json";
+/// Without the wrapped key not even the passphrase opens anything, so there are two copies.
+const SPARE: &str = "format.copy.json";
+const DIRS: [&str; 5] = ["chunks", "backups", "verified", "tmp", "damaged"];
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
 
-/// BLAKE3 of the plain contents. All zeros means "a chunk full of zeros", which is not stored.
+/// BLAKE3 of the plain contents, with a key if the repository is encrypted. All zeros means "a chunk full of zeros", which is not stored.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Id([u8; 32]);
+pub struct Id(pub(crate) [u8; 32]);
 
 impl Id {
-    const ZERO: Id = Id([0; 32]);
+    pub(crate) const ZERO: Id = Id([0; 32]);
 
     fn of(data: &[u8]) -> Self {
         Self(*blake3::hash(data).as_bytes())
@@ -46,7 +53,7 @@ impl<'de> Deserialize<'de> for Id {
 pub struct Disk {
     pub name: String,
     pub size: u64,
-    index: Vec<Id>,
+    pub(crate) index: Vec<Id>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,7 +68,7 @@ pub struct Meta {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Backup {
-    format: u32,
+    pub(crate) format: u32,
     pub id: String,
     /// Unix seconds.
     pub created: u64,
@@ -72,6 +79,9 @@ pub struct Backup {
     pub read: u64,
     /// Bytes this backup added to the repository.
     pub added: u64,
+    /// Only in copies: which backup it was, the same in every repository it reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -122,7 +132,7 @@ impl Source<'_> {
     }
 }
 
-fn chunks(size: u64) -> impl Iterator<Item = (u64, u64)> {
+pub(crate) fn chunks(size: u64) -> impl Iterator<Item = (u64, u64)> {
     (0..size.div_ceil(CHUNK as u64)).map(move |i| (i * CHUNK as u64, ((i + 1) * CHUNK as u64).min(size)))
 }
 
@@ -144,39 +154,134 @@ fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Can be kept open and shared between threads.
 pub struct Repo {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) keys: Option<Keys>,
+}
+
+fn header(path: &Path) -> Result<Header> {
+    let h: Header = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(h.format == ENCRYPTED, "unknown format");
+    Ok(h)
 }
 
 impl Repo {
-    /// Opens the repository, creating it if the folder is missing or empty.
+    /// Opens an unencrypted repository, creating it if the folder is missing or empty.
     pub fn open(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        let repo = Self { dir: dir.to_path_buf() };
-        let mark = dir.join("format.json");
-        match fs::read(&mark) {
-            Ok(b) => {
-                let v: serde_json::Value = serde_json::from_slice(&b).context("damaged format.json")?;
-                ensure!(v["format"] == FORMAT, "this repository uses a format that this version does not know");
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                ensure!(!dir.join("backups").exists(), "{} has backups but no format.json", dir.display());
-                for d in ["chunks", "backups", "verified", "tmp", "damaged"] {
-                    fs::create_dir_all(dir.join(d))?;
-                }
-                repo.write(&mark, &serde_json::to_vec(&serde_json::json!({ "format": FORMAT }))?)?;
-            }
-            Err(e) => return Err(e).context("cannot read format.json"),
+        if dir.join(MARK).exists() {
+            return Self::open_existing(dir, None);
         }
+        ensure!(!dir.join("backups").exists(), "{} has backups but no format.json", dir.display());
+        let repo = Self { dir: dir.to_path_buf(), keys: None };
+        for d in DIRS {
+            fs::create_dir_all(dir.join(d))?;
+        }
+        repo.write(&dir.join(MARK), &serde_json::to_vec(&serde_json::json!({ "format": PLAIN }))?)?;
         Ok(repo)
+    }
+
+    /// Opens a repository that must be there, and never creates anything: an empty folder is
+    /// probably a drive that is not mounted. `secret` says whether it has to be encrypted, so
+    /// nobody can put an unencrypted one in its place and receive the next backups.
+    pub fn open_existing(dir: &Path, secret: Option<&Secret>) -> Result<Self> {
+        let (mark, spare) = (dir.join(MARK), dir.join(SPARE));
+        let format = match fs::read(&mark) {
+            Ok(b) => serde_json::from_slice::<serde_json::Value>(&b).ok().and_then(|v| v["format"].as_u64()),
+            Err(e) if e.kind() == ErrorKind::NotFound && !spare.exists() => {
+                bail!("{} is not a backup repository: is its drive connected?", dir.display())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", mark.display())),
+        };
+        let encrypted = format == Some(ENCRYPTED.into()) || (format.is_none() && spare.exists());
+        ensure!(encrypted || format.is_some(), "damaged format.json");
+        ensure!(encrypted || format == Some(PLAIN.into()), "this repository uses a format that this version does not know");
+        let keys = match (encrypted, secret) {
+            (false, None) => None,
+            (false, Some(_)) => bail!("{} is not encrypted, but a key was given for it", dir.display()),
+            (true, None) => bail!("{} is encrypted: its passphrase or its recovery key is needed", dir.display()),
+            (true, Some(secret)) => match header(&mark).context("damaged format.json").and_then(|h| h.unlock(secret)) {
+                Ok(keys) => Some(keys),
+                Err(_) if header(&spare).and_then(|h| h.unlock(secret)).is_ok() => {
+                    bail!("format.json is damaged or out of date, but {SPARE} works: copy it over format.json")
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        Ok(Self { dir: dir.to_path_buf(), keys })
+    }
+
+    /// Creates an encrypted repository, never over another one. Without the passphrase and
+    /// without the recovery key nobody can ever read it, hence the proof that it was kept.
+    pub fn create_encrypted(dir: &Path, passphrase: &Secret, recovery: &Confirmed, cost: Cost) -> Result<Self> {
+        ensure!(![MARK, SPARE].iter().any(|f| dir.join(f).exists()), "there is already a repository in {}", dir.display());
+        let keys = Keys::generate()?;
+        let header = Header::new(ENCRYPTED, &keys, passphrase, recovery, cost)?;
+        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        // Fails if it exists, so of two at once only one goes on.
+        fs::create_dir(dir.join("backups")).with_context(|| format!("{} is already in use", dir.display()))?;
+        for d in DIRS {
+            fs::create_dir_all(dir.join(d))?;
+        }
+        let repo = Self { dir: dir.to_path_buf(), keys: Some(keys) };
+        repo.write_header(&header)?;
+        Ok(repo)
+    }
+
+    pub fn encrypted(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    /// The copy goes first: at any moment at least one of the two is whole.
+    fn write_header(&self, h: &Header) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(h)?;
+        self.write(&self.dir.join(SPARE), &bytes)?;
+        self.write(&self.dir.join(MARK), &bytes)
+    }
+
+    fn change_header(&self, change: impl FnOnce(&mut Header, &Keys) -> Result<()>) -> Result<()> {
+        let keys = self.keys.as_ref().context("this repository is not encrypted")?;
+        self.present()?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("keys.lock"))?;
+        lock.lock().context("cannot lock the keys")?;
+        let mut h = header(&self.dir.join(MARK)).context("damaged format.json")?;
+        change(&mut h, keys)?;
+        self.write_header(&h)
+    }
+
+    /// Only wraps the key again: the data does not change, and neither does the recovery key.
+    pub fn set_passphrase(&self, new: &Secret, cost: Cost) -> Result<()> {
+        self.change_header(|h, keys| h.set_passphrase(keys, new, cost))
+    }
+
+    /// The previous recovery key stops working.
+    pub fn set_recovery(&self, new: &Confirmed) -> Result<()> {
+        self.change_header(|h, keys| h.set_recovery(keys, new))
+    }
+
+    pub(crate) fn format(&self) -> u32 {
+        if self.keys.is_some() { ENCRYPTED } else { PLAIN }
+    }
+
+    pub(crate) fn name(&self, data: &[u8]) -> Id {
+        self.keys.as_ref().map_or_else(|| Id::of(data), |k| Id(k.name(data)))
+    }
+
+    /// The drive may have been unmounted since the repository was opened.
+    fn present(&self) -> Result<()> {
+        ensure!(self.dir.join(MARK).is_file(), "the repository is no longer in {}: is its drive connected?", self.dir.display());
+        Ok(())
     }
 
     /// Shared by whoever adds or reads; exclusive for whoever deletes chunks.
     fn lock_file(&self) -> Result<File> {
+        self.present()?;
         Ok(OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("lock"))?)
     }
 
-    fn shared(&self) -> Result<File> {
+    pub(crate) fn shared(&self) -> Result<File> {
         let f = self.lock_file()?;
         f.lock_shared().context("cannot lock the repository")?;
         Ok(f)
@@ -184,7 +289,10 @@ impl Repo {
 
     fn tmp(&self) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
-        self.dir.join("tmp").join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+        // Several machines may share the folder, so the process number is not enough.
+        static PROCESS: OnceLock<String> = OnceLock::new();
+        let process = PROCESS.get_or_init(|| random::<8>().map_or_else(|_| std::process::id().to_string(), |r| hex(&r)));
+        self.dir.join("tmp").join(format!("{process}-{}", N.fetch_add(1, Ordering::Relaxed)))
     }
 
     /// Durable and atomic: afterwards there is either the old file or the whole new one.
@@ -198,24 +306,27 @@ impl Repo {
         sync_dir(path.parent().expect("always inside the repository"))
     }
 
-    fn chunk_path(&self, id: &Id) -> PathBuf {
+    pub(crate) fn chunk_path(&self, id: &Id) -> PathBuf {
         let hex = id.hex();
         self.dir.join("chunks").join(&hex[..2]).join(hex)
     }
 
     /// Reads a chunk and checks that it is exactly what was saved.
-    fn load(&self, id: &Id) -> Result<Vec<u8>> {
-        let stored = fs::read(self.chunk_path(id))?;
+    pub(crate) fn load(&self, id: &Id) -> Result<Vec<u8>> {
+        let mut stored = fs::read(self.chunk_path(id))?;
+        if let Some(k) = &self.keys {
+            stored = k.open_chunk(&id.0, &stored)?;
+        }
         let data = match stored.split_first() {
             Some((&RAW, d)) => d.to_vec(),
             Some((&LZ4, d)) => lz4_flex::block::decompress(d, CHUNK)?,
             _ => bail!("unknown chunk type"),
         };
-        ensure!(Id::of(&data) == *id, "the contents do not match their checksum");
+        ensure!(self.name(&data) == *id, "the contents do not match their checksum");
         Ok(data)
     }
 
-    fn index(&self, disk: &Disk) -> Result<Vec<Id>> {
+    pub(crate) fn index(&self, disk: &Disk) -> Result<Vec<Id>> {
         let mut ids = Vec::new();
         for id in &disk.index {
             let block = self.load(id).with_context(|| format!("the index of {} is damaged", disk.name))?;
@@ -225,21 +336,52 @@ impl Repo {
         Ok(ids)
     }
 
-    fn manifest_path(&self, id: &str) -> Result<PathBuf> {
+    pub(crate) fn manifest_path(&self, id: &str) -> Result<PathBuf> {
         ensure!(safe(id), "invalid backup id");
         Ok(self.dir.join("backups").join(format!("{id}.json")))
     }
 
     pub fn get(&self, id: &str) -> Result<Backup> {
-        let text = fs::read_to_string(self.manifest_path(id)?).with_context(|| format!("backup {id} does not exist"))?;
-        let (sum, body) = text.split_once('\n').context("incomplete backup record")?;
-        ensure!(sum == Id::of(body.as_bytes()).hex(), "the record of backup {id} is damaged");
-        let b: Backup = serde_json::from_str(body)?;
-        ensure!(b.format == FORMAT && b.id == id, "the record of backup {id} does not belong to it");
-        Ok(b)
+        self.record(id).map(|(b, _)| b)
     }
 
-    fn ids(&self) -> Result<Vec<String>> {
+    /// A backup and its origin, which tells it apart from any other in any repository.
+    pub(crate) fn record(&self, id: &str) -> Result<(Backup, String)> {
+        let stored = fs::read(self.manifest_path(id)?).with_context(|| format!("backup {id} does not exist"))?;
+        let body = match &self.keys {
+            Some(k) => k.open_record("backups", id, &stored).with_context(|| format!("the record of backup {id} is damaged"))?,
+            None => {
+                let at = stored.iter().position(|b| *b == b'\n').context("incomplete backup record")?;
+                let body = &stored[at + 1..];
+                ensure!(stored[..at] == *Id::of(body).hex().as_bytes(), "the record of backup {id} is damaged");
+                body.to_vec()
+            }
+        };
+        let b: Backup = serde_json::from_slice(&body)?;
+        ensure!(b.format == self.format() && b.id == id, "the record of backup {id} does not belong to it");
+        let origin = b.origin.clone().unwrap_or_else(|| hex(&blake3::derive_key("oxhive-backup origin of a copy", &body)));
+        Ok((b, origin))
+    }
+
+    /// Everything the backup needs must be safely on disk already.
+    pub(crate) fn write_record(&self, b: &Backup) -> Result<()> {
+        let body = serde_json::to_string(b)?;
+        let bytes = match &self.keys {
+            Some(k) => k.seal_record("backups", &b.id, body.as_bytes())?,
+            None => format!("{}\n{body}", Id::of(body.as_bytes()).hex()).into_bytes(),
+        };
+        self.write(&self.manifest_path(&b.id)?, &bytes)
+    }
+
+    fn verified(&self, id: &str) -> Option<Verified> {
+        let mut b = fs::read(self.dir.join("verified").join(format!("{id}.json"))).ok()?;
+        if let Some(k) = &self.keys {
+            b = k.open_record("verified", id, &b).ok()?;
+        }
+        serde_json::from_slice(&b).ok()
+    }
+
+    pub(crate) fn ids(&self) -> Result<Vec<String>> {
         let mut ids = vec![];
         for e in fs::read_dir(self.dir.join("backups"))? {
             let name = e?.file_name().to_string_lossy().into_owned();
@@ -255,8 +397,7 @@ impl Repo {
         for id in self.ids()? {
             match self.get(&id) {
                 Ok(backup) => {
-                    let verified = fs::read(self.dir.join("verified").join(format!("{id}.json")));
-                    let verified = verified.ok().and_then(|b| serde_json::from_slice(&b).ok());
+                    let verified = self.verified(&id);
                     good.push(Listed { backup, verified });
                 }
                 // Deleted while we were listing.
@@ -270,7 +411,7 @@ impl Repo {
 
     /// Chunks that finished backups rely on. Those were on disk before their record was written,
     /// so only they may be reused: any other file could be the remains of a power cut.
-    fn referenced(&self, strict: bool) -> Result<HashSet<Id>> {
+    pub(crate) fn referenced(&self, strict: bool) -> Result<HashSet<Id>> {
         let mut set = HashSet::new();
         for id in self.ids()? {
             let found = self.get(&id).and_then(|b| {
@@ -290,7 +431,7 @@ impl Repo {
     pub fn create(&self, meta: Meta, sources: Vec<Source>, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Backup> {
         ensure!(safe(&meta.owner), "invalid owner");
         let _lock = self.shared()?;
-        let mut w = Writer { repo: self, known: self.referenced(false)?, new: vec![], added: 0 };
+        let mut w = Writer { repo: self, known: self.referenced(false)?, listed: false, new: vec![], added: 0 };
         let (mut read, mut disks) = (0, vec![]);
         let mut buf = vec![0; CHUNK];
         for mut s in sources {
@@ -312,16 +453,19 @@ impl Repo {
         }
         w.sync()?;
         let created = now();
-        let mut id = format!("{}-{created}", meta.owner);
+        // The name of a file cannot be encrypted, so it must not tell whose backup it is.
+        let mut id = match &self.keys {
+            Some(_) => format!("{created}-{}", hex(&random::<8>()?)),
+            None => format!("{}-{created}", meta.owner),
+        };
         for n in 2.. {
             if !self.manifest_path(&id)?.exists() {
                 break;
             }
             id = format!("{}-{created}-{n}", meta.owner);
         }
-        let b = Backup { format: FORMAT, id, created, meta, disks, read, added: w.added };
-        let body = serde_json::to_string(&b)?;
-        self.write(&self.manifest_path(&b.id)?, format!("{}\n{body}", Id::of(body.as_bytes()).hex()).as_bytes())?;
+        let b = Backup { format: self.format(), id, created, meta, disks, read, added: w.added, origin: None };
+        self.write_record(&b)?;
         Ok(b)
     }
 
@@ -355,7 +499,11 @@ impl Repo {
             }
         }
         let v = Verified { at: now(), damaged: damage.len() as u64 };
-        self.write(&self.dir.join("verified").join(format!("{id}.json")), &serde_json::to_vec(&v)?)?;
+        let mut bytes = serde_json::to_vec(&v)?;
+        if let Some(k) = &self.keys {
+            bytes = k.seal_record("verified", id, &bytes)?;
+        }
+        self.write(&self.dir.join("verified").join(format!("{id}.json")), &bytes)?;
         Ok(Report { damage })
     }
 
@@ -427,38 +575,52 @@ impl Repo {
     }
 }
 
-struct Writer<'a> {
-    repo: &'a Repo,
-    known: HashSet<Id>,
-    new: Vec<PathBuf>,
-    added: u64,
+/// Every chunk in `known` is in a finished backup or in `new`, waiting to be fsynced.
+pub(crate) struct Writer<'a> {
+    pub repo: &'a Repo,
+    pub known: HashSet<Id>,
+    /// For copies: `known` was compared with the files that exist, and the remains of a previous
+    /// attempt are used if they read back well.
+    pub listed: bool,
+    pub new: Vec<PathBuf>,
+    pub added: u64,
 }
 
 impl Writer<'_> {
-    fn put(&mut self, data: &[u8]) -> Result<Id> {
-        let id = Id::of(data);
+    pub fn put(&mut self, data: &[u8]) -> Result<Id> {
+        let id = self.repo.name(data);
         let path = self.repo.chunk_path(&id);
         // It must also be there: verification sets the damaged ones aside.
-        if self.known.contains(&id) && path.is_file() {
+        if self.known.contains(&id) && (self.listed || path.is_file()) {
+            return Ok(id);
+        }
+        if self.listed && self.repo.load(&id).is_ok() {
+            self.new.push(path);
+            self.known.insert(id);
             return Ok(id);
         }
         let packed = lz4_flex::block::compress(data);
         let (kind, body) = if packed.len() < data.len() { (LZ4, &packed[..]) } else { (RAW, data) };
-        fs::create_dir_all(path.parent().expect("chunks have a folder"))?;
+        let mut body = [&[kind], body].concat();
+        if let Some(k) = &self.repo.keys {
+            body = k.seal_chunk(&id.0, &body)?;
+        }
         let tmp = self.repo.tmp();
-        let mut f = File::create(&tmp)?;
-        f.write_all(&[kind])?;
-        f.write_all(body)?;
-        drop(f);
+        fs::write(&tmp, &body)?;
+        // Not its parents: if the drive is gone, they must not appear where it was mounted.
+        match fs::create_dir(path.parent().expect("chunks have a folder")) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
         fs::rename(&tmp, &path)?;
-        self.added += body.len() as u64 + 1;
+        self.added += body.len() as u64;
         self.new.push(path);
         self.known.insert(id);
         Ok(id)
     }
 
     /// All the new chunks reach the disk together, which is much faster than one by one.
-    fn sync(&self) -> Result<()> {
+    pub fn sync(&mut self) -> Result<()> {
         std::thread::scope(|s| {
             let jobs: Vec<_> = self
                 .new
@@ -472,6 +634,8 @@ impl Writer<'_> {
         .context("cannot save the backup to disk")?;
         let dirs: HashSet<_> = self.new.iter().filter_map(|p| p.parent()).collect();
         dirs.into_iter().try_for_each(sync_dir)?;
-        sync_dir(&self.repo.dir.join("chunks"))
+        sync_dir(&self.repo.dir.join("chunks"))?;
+        self.new.clear();
+        Ok(())
     }
 }
