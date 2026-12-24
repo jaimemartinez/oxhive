@@ -43,7 +43,7 @@ impl Lab {
         let token = net_api::load_token(&token_file).unwrap();
         let host: net_api::DynHost = Box::<Simulated>::default();
         let engine = Arc::new(Engine { host, dir: data.join("net"), node: "a".into() });
-        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None } });
+        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None, ..Limits::default() } });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let module = tokio::spawn(async move { axum::serve(l, module).await.unwrap() });
@@ -197,7 +197,7 @@ async fn limited_users_choose_a_network_but_do_not_see_who_uses_it() {
     let ana = lab.login("ana", &password).await;
 
     let seen = lab.call(&ana, "GET", "/networks", Value::Null).await.1;
-    assert_eq!(seen, json!({ "state": "ok", "data": { "intent": { "networks": [{ "name": "lan", "cidrs": ["10.1.0.0/24"] }] } } }));
+    assert_eq!(seen, json!({ "state": "ok", "data": { "intent": { "networks": [{ "name": "lan", "cidrs": ["10.1.0.0/24"] }] }, "shared": [] } }));
     for (method, path) in [("PUT", ""), ("POST", "/preview"), ("POST", "/confirm"), ("POST", "/revert"), ("POST", "/explain")] {
         assert_eq!(lab.call(&ana, method, &format!("/networks{path}"), json!({})).await.0, StatusCode::FORBIDDEN, "{path}");
     }

@@ -4,7 +4,7 @@
 use crate::compile::{NodeConfig, Tap, compile};
 use crate::error::{Error, Result};
 use crate::host::{Env, Host};
-use crate::model::{Desired, VXLAN_OVERHEAD};
+use crate::model::{Desired, Key, VXLAN_OVERHEAD};
 use crate::plan::{LinkKind, NodeState, Step, plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -105,6 +105,12 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
+/// The private key of this node and its public one. The first never leaves the node.
+pub(crate) fn read_key(path: &Path) -> Result<([u8; 32], Key)> {
+    let private: [u8; 32] = std::fs::read(path)?.try_into().map_err(|_| Error::internal(format!("{} is damaged", path.display())))?;
+    Ok((private, Key(curve25519_dalek::MontgomeryPoint::mul_base_clamped(private).0)))
+}
+
 /// Checks the plan against what is foreign. Returns the risks that need consent.
 pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>> {
     let mut errors = Vec::new();
@@ -120,7 +126,7 @@ pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>>
     let mut missing_ip = Vec::new();
     for l in want.links.values() {
         match &l.kind {
-            LinkKind::Bridge | LinkKind::Tap { .. } => {}
+            LinkKind::Bridge | LinkKind::Tap { .. } | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
             LinkKind::Vlan { parent: p, .. } => parent(p, l.mtu),
             LinkKind::Vxlan { local, .. } => match env.addresses.get(local) {
                 Some(i) => parent(i, l.mtu + VXLAN_OVERHEAD),
@@ -165,6 +171,33 @@ impl<H: Host> Engine<H> {
     }
     fn saved(&self) -> PathBuf {
         self.dir.join("applied.json")
+    }
+
+    pub fn key_file(dir: &Path) -> PathBuf {
+        dir.join("nodes.key")
+    }
+
+    /// Public key by which the other nodes know this one. The first time, it is made.
+    pub fn key(&self) -> Result<Key> {
+        let path = Self::key_file(&self.dir);
+        if !path.exists() {
+            let mut private = [0; 32];
+            getrandom::fill(&mut private).map_err(|e| Error::internal(e.to_string()))?;
+            let tmp = path.with_extension(format!("{}.tmp", crate::api::random_hex(8)?));
+            let mut create = std::fs::OpenOptions::new();
+            create.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut create, 0o600);
+            let mut f = create.open(&tmp)?;
+            std::io::Write::write_all(&mut f, &private)?;
+            f.sync_all()?;
+            drop(f);
+            // If another process made one meanwhile, that one stays.
+            let made = std::fs::hard_link(&tmp, &path);
+            std::fs::remove_file(&tmp)?;
+            made.or_else(|e| if path.exists() { Ok(()) } else { Err(e) })?;
+        }
+        Ok(read_key(&path)?.1)
     }
 
     /// One change at a time, across processes too.
@@ -275,11 +308,15 @@ impl<H: Host> Engine<H> {
         let links = p.steps.iter().any(|s| s.subject().is_some());
         let confirm = !p.risks.is_empty() || (opts.always_confirm && links);
         let timer = guard.filter(|_| confirm).map(|g| (opts.confirm_secs, g));
-        let pending = self.execute(&p.steps, &cfg.state, previous, physical, next, timer)?;
+        let pending = self.execute(&p.steps, &cfg.state, previous, physical, next, timer, None)?;
         Ok(Applied { changed: true, warnings: p.warnings, pending, taps: p.taps })
     }
 
     /// Runs the steps so that a failure, or a crash, at any point restores `previous`.
+    ///
+    /// With `before`, it also goes back if the node no longer has the addresses or the way out
+    /// that it had there.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute(
         &self,
         steps: &[Step],
@@ -288,6 +325,7 @@ impl<H: Host> Engine<H> {
         physical: BTreeSet<String>,
         next: Saved,
         timer: Option<(u64, Guard)>,
+        before: Option<&Env>,
     ) -> Result<Option<Pending>> {
         let creating = steps.iter().filter_map(|s| if let Step::Create { name, .. } = s { Some(name.clone()) } else { None });
         let mut j = Journal { id: crate::api::random_hex(8)?, previous, creating: creating.collect(), physical, next, deadline: None };
@@ -298,7 +336,7 @@ impl<H: Host> Engine<H> {
             std::fs::remove_file(self.journal())?;
             return Err(Error::internal(format!("Not applying the change without a watcher to undo it: {e}")));
         }
-        if let Err(e) = self.host.run(steps).and_then(|()| self.verify(want, &j.physical)) {
+        if let Err(e) = self.host.run(steps).and_then(|()| self.verify(want, &j.physical, before)) {
             return Err(match self.undo(&j) {
                 Ok(()) => Error::internal(format!("Could not apply; the previous state has been restored: {e}")),
                 Err(u) => Error::internal(format!("Could not apply ({e}) nor fully go back ({u}). Try again with 'revert'.")),
@@ -328,8 +366,13 @@ impl<H: Host> Engine<H> {
     }
 
     /// What counts is what the kernel says, not that the commands succeeded.
-    fn verify(&self, want: &NodeState, physical: &BTreeSet<String>) -> Result<()> {
-        let (state, _) = self.host.read(physical)?;
+    fn verify(&self, want: &NodeState, physical: &BTreeSet<String>, before: Option<&Env>) -> Result<()> {
+        let (state, env) = self.host.read(physical)?;
+        if let Some(b) = before
+            && let Some(lost) = b.protected.keys().find(|i| !env.protected.contains_key(*i))
+        {
+            return Err(Error::internal(format!("with this change the node loses its way through {lost}")));
+        }
         let left = plan(&state, want).steps;
         if left.is_empty() {
             return Ok(());
@@ -354,7 +397,7 @@ impl<H: Host> Engine<H> {
         steps.iter().for_each(|s| s.apply_to(&mut state));
         steps.extend(plan(&state, &j.previous).steps);
         self.host.run(&steps)?;
-        self.verify(&j.previous, &j.physical)?;
+        self.verify(&j.previous, &j.physical, None)?;
         std::fs::remove_file(self.journal())?;
         Ok(())
     }

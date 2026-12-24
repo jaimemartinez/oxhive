@@ -269,6 +269,7 @@ async fn main() -> Result<()> {
             tokio::spawn(audit.clone().tend());
             let monitor = tokio::spawn(manager.clone().monitor());
             tokio::spawn(manager.clone().watch_ports());
+            tokio::spawn(manager.clone().watch_shared());
             tokio::spawn(manager.clone().follow_guests());
             tokio::spawn(manager.clone().follow_usage());
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));

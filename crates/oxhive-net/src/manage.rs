@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::host::{Env, Host};
 use crate::model::*;
 use crate::plan::{LinkKind, NodeState, plan};
+use crate::service::{Contact, contact, peers};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -17,12 +18,74 @@ use std::net::Ipv4Addr;
 const OURS: &str = "vm-";
 
 /// Set by whoever starts this module, never by the VM manager.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Limits {
     /// User that runs the VMs: the only one that may open their interfaces.
     pub owner: u32,
     /// Physical interfaces that networks may use. By default, all but those the node needs.
     pub uplinks: Option<BTreeSet<String>>,
+    /// UDP port where the other nodes find this one.
+    pub port: u16,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { owner: 0, uplinks: None, port: MESH_PORT }
+    }
+}
+
+/// A network between nodes, as the VM manager agreed on it with the others. It does not say which
+/// interfaces are made nor with which key: that is decided here.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Agreed {
+    pub id: String,
+    pub name: String,
+    pub vni: u32,
+    pub cidr: Cidr,
+    pub mtu: u32,
+    #[serde(default)]
+    pub gateway: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub dns: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub groups: Vec<CardGroup>,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    /// Only those that also accepted it.
+    pub peers: Vec<SharedPeer>,
+}
+
+/// All those there are: the ones that are missing go away.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllAgreed {
+    pub networks: Vec<Agreed>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Span {
+    pub id: String,
+    pub name: String,
+    pub mtu: u32,
+    /// What keeps it from working here.
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Contacted {
+    pub key: Key,
+    /// Nothing if it was never heard.
+    pub contact: Option<Contact>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Spans {
+    /// Public key and port by which the others know this node.
+    pub key: Key,
+    pub port: u16,
+    pub networks: Vec<Span>,
+    pub nodes: Vec<Contacted>,
 }
 
 /// A declaration without the ports.
@@ -36,8 +99,10 @@ pub struct Intent {
 }
 
 impl Intent {
+    /// Without the networks between nodes, which are not changed from here.
     fn of(d: &Desired) -> Self {
-        Self { nodes: d.nodes.clone(), networks: d.networks.clone(), groups: d.groups.clone(), rules: d.rules.clone() }
+        let networks = d.networks.iter().filter(|n| n.shared().is_none()).cloned().collect();
+        Self { nodes: d.nodes.clone(), networks, groups: d.groups.clone(), rules: d.rules.clone() }
     }
 
     fn with(self, ports: Vec<Port>) -> Desired {
@@ -181,14 +246,18 @@ impl<H: Host> Engine<H> {
         if before.revision()? != c.revision {
             return Err(Error::conflict("Somebody changed the networks in the meantime. Look at them again before going on."));
         }
-        for n in &now.networks {
+        if c.intent.networks.iter().any(|n| n.shared().is_some()) {
+            return Err(Error::invalid("A network between nodes is not declared here"));
+        }
+        for n in now.networks.iter().filter(|n| n.shared().is_none()) {
             let users: BTreeSet<_> = now.ports.iter().filter(|p| p.network == n.name).map(|p| p.vm.as_str()).collect();
             if !users.is_empty() && !c.intent.networks.iter().any(|m| m.name == n.name) {
                 let users: Vec<_> = users.into_iter().collect();
                 return Err(Error::conflict(format!("Network {} has cards of {}; move them to another one first", n.name, users.join(", "))));
             }
         }
-        let next = c.intent.clone().with(now.ports);
+        let mut next = c.intent.clone().with(now.ports);
+        next.networks.extend(now.networks.iter().filter(|n| n.shared().is_some()).cloned());
         let cfg = compile(&next, &self.node)?;
         let env = self.read_for(&cfg)?.1;
         for n in next.networks.iter().filter(|n| !before.networks.contains(n)) {
@@ -313,8 +382,130 @@ impl<H: Host> Engine<H> {
         }
         let taps = NodeState { links: want.links.iter().filter(|(_, l)| is_tap(&l.kind)).map(|(n, l)| (n.clone(), l.clone())).collect(), ..NodeState::default() };
         check(&taps, &steps, &env)?;
-        self.execute(&steps, &want, actual, physical, next, None)?;
+        self.execute(&steps, &want, actual, physical, next, None, Some(&env))?;
         Ok(out)
+    }
+
+    /// Makes the networks between nodes match what was agreed. It touches nothing else, and one
+    /// that cannot be does not keep the others from working.
+    pub fn share(&self, all: &AllAgreed, limits: &Limits) -> Result<Spans> {
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        let key = self.key()?;
+        let saved = self.current()?;
+        let fresh = saved.is_none();
+        let saved = saved.unwrap_or_else(|| Saved { desired: self.blank(), accept_risk: false });
+        let physical = self.attached_before()?.0;
+        let (actual, env) = self.host.read(&physical)?;
+
+        let mut next = saved.desired.clone();
+        let (old, own): (Vec<_>, Vec<_>) = std::mem::take(&mut next.networks).into_iter().partition(|n| n.shared().is_some());
+        next.networks = own;
+        let ports = std::mem::take(&mut next.ports);
+        let used = |name: &str| ports.iter().any(|p| p.network == name && (p.plug.is_some() || env.in_use.contains(&p.tap())));
+        let mut out = Vec::new();
+        for a in &all.networks {
+            let n = Network {
+                name: a.name.clone(),
+                kind: Kind::Shared(Shared {
+                    node: self.node.clone(),
+                    key,
+                    port: limits.port,
+                    id: a.id.clone(),
+                    vni: a.vni,
+                    dns: a.dns.clone(),
+                    groups: a.groups.clone(),
+                    rules: a.rules.clone(),
+                    peers: a.peers.clone(),
+                }),
+                cidrs: vec![a.cidr],
+                mtu: Some(a.mtu),
+                gateway: a.gateway,
+            };
+            next.networks.push(n);
+            let problems = match next.validate() {
+                Ok(()) => vec![],
+                Err(Error::Invalid(v)) => v,
+                Err(e) => vec![e.to_string()],
+            };
+            if !problems.is_empty() {
+                next.networks.pop();
+                // What worked until now goes on as it was.
+                if let Some(o) = old.iter().find(|o| o.name == a.name && o.shared().is_some_and(|s| s.id == a.id)) {
+                    next.networks.push(o.clone());
+                    if next.validate().is_err() {
+                        next.networks.pop();
+                    }
+                }
+            }
+            out.push(Span { id: a.id.clone(), name: a.name.clone(), mtu: a.mtu, problems });
+        }
+        for o in old.iter().filter(|o| used(&o.name)) {
+            if next.network(&o.name).is_some() {
+                continue;
+            }
+            // Its machines go on talking on this node, and with nobody else.
+            let mut alone = o.clone();
+            if let Kind::Shared(s) = &mut alone.kind {
+                s.peers.clear();
+            }
+            next.networks.push(alone);
+            if next.validate().is_err() {
+                next.networks.pop();
+            }
+        }
+        next.ports = ports.into_iter().filter(|p| next.network(&p.network).is_some() && next.port_problems(p).is_empty()).collect();
+        if fresh && next.networks.is_empty() {
+            return self.spans(key, limits, out, &next);
+        }
+
+        let ours = |k: &LinkKind| matches!(k, LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver);
+        let bridges = |d: &Desired| d.networks.iter().filter(|n| n.shared().is_some()).map(Network::bridge).collect::<BTreeSet<_>>();
+        let (before, after) = (bridges(&saved.desired), bridges(&next));
+        let cfg = compile(&next, &self.node)?;
+        let mut want = actual.clone();
+        want.links.retain(|n, l| !ours(&l.kind) && (!before.contains(n) || after.contains(n)));
+        // Interfaces of machines that no longer have where to be, unless they are open.
+        want.links.retain(|n, l| !is_tap(&l.kind) || env.in_use.contains(n) || cfg.state.links.contains_key(n));
+        want.links.extend(cfg.state.links.into_iter().filter(|(n, l)| ours(&l.kind) || after.contains(n)));
+        want.filter = cfg.state.filter;
+        want.mesh = cfg.state.mesh;
+        let steps = plan(&actual, &want).steps;
+        let same = next == saved.desired;
+        let saved = Saved { desired: next.clone(), ..saved };
+        if !steps.is_empty() {
+            let named = steps.iter().filter_map(|s| s.subject()).collect::<BTreeSet<_>>();
+            let part = NodeState { links: want.links.iter().filter(|(n, _)| named.contains(n.as_str())).map(|(n, l)| (n.clone(), l.clone())).collect(), ..NodeState::default() };
+            check(&part, &steps, &env)?;
+            self.execute(&steps, &want, actual, physical, saved, None, Some(&env))?;
+        } else if !same {
+            self.save(&saved)?;
+        }
+        self.spans(key, limits, out, &next)
+    }
+
+    fn spans(&self, key: Key, limits: &Limits, networks: Vec<Span>, d: &Desired) -> Result<Spans> {
+        let nodes = peers(d).into_iter().flat_map(|(_, p, _)| p.into_keys()).map(|k| Contacted { key: k, contact: contact(key, k) });
+        Ok(Spans { key, port: limits.port, networks, nodes: nodes.collect() })
+    }
+
+    /// How the networks between nodes are now.
+    pub fn spanning(&self, limits: &Limits) -> Result<Spans> {
+        let d = self.in_effect()?.map_or_else(|| self.blank(), |s| s.desired);
+        let cfg = compile(&d, &self.node)?;
+        let (actual, env) = self.read_for(&cfg)?;
+        let p = plan(&actual, &cfg.state);
+        let general: Vec<_> = check(&cfg.state, &p.steps, &env).err().map(|e| e.to_string()).into_iter().collect();
+        let networks = d.networks.iter().filter_map(|n| Some((n, n.shared()?))).map(|(n, s)| {
+            let mut names: BTreeSet<_> = s.peers.iter().map(|p| p.tunnel(&n.name)).collect();
+            names.extend([n.bridge(), n.giver_tap(), MESH.into()]);
+            let mut problems: Vec<_> = p.steps.iter().filter(|s| s.subject().is_none_or(|x| names.contains(x))).map(|s| s.describe()).collect();
+            if !problems.is_empty() {
+                problems.extend(general.clone());
+            }
+            Span { id: s.id.clone(), name: n.name.clone(), mtu: d.mtu(n), problems }
+        });
+        self.spans(self.key()?, limits, networks.collect(), &d)
     }
 
     fn plug(&self, actual: &NodeState, p: &Port, open: bool, limits: &Limits) -> Plug {
@@ -342,6 +533,9 @@ impl<H: Host> Engine<H> {
         for n in &d.networks {
             names.insert(n.bridge(), &n.name);
             names.extend(n.uplink(&self.node).map(|u| (u, n.name.as_str())));
+            if let Some(s) = n.shared() {
+                names.extend(s.peers.iter().map(|p| p.tunnel(&n.name)).chain([n.giver_tap()]).map(|x| (x, n.name.as_str())));
+            }
         }
         names.extend(d.ports.iter().map(|p| (p.tap(), p.network.as_str())));
         let mut by_network: BTreeMap<&str, Vec<String>> = BTreeMap::new();

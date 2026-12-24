@@ -6,11 +6,15 @@ pub mod compile;
 pub mod engine;
 pub mod error;
 pub mod explain;
+pub mod giver;
 pub mod host;
 pub mod manage;
 pub mod model;
 pub mod plan;
 pub mod rules;
+pub mod service;
+#[cfg(target_os = "linux")]
+pub mod wg;
 
 pub use compile::compile;
 pub use error::{Error, Result};

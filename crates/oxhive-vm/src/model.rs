@@ -150,12 +150,32 @@ pub struct Card {
     /// another card is removed. A new card has none until it is saved.
     #[serde(default)]
     pub slot: Option<u8>,
+    /// Address of its own, when it cannot come from the number of the machine. Never taken from
+    /// a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<CardMac>,
     #[serde(flatten)]
     pub network: Network,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardMac {
+    /// Number that the addresses of the machine come from: a copy, which has another one, does not
+    /// inherit it.
+    pub of: u32,
+    pub address: String,
+}
+
+impl CardMac {
+    pub fn random(of: u32) -> Option<Self> {
+        let mut b = [0; 4];
+        getrandom::fill(&mut b).ok()?;
+        Some(Self { of, address: format!("56:6f:{:02x}:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2], b[3]) })
+    }
+}
+
 fn one_card() -> Vec<Card> {
-    vec![Card { slot: Some(0), network: Network::default() }]
+    vec![Card { slot: Some(0), mac: None, network: Network::default() }]
 }
 
 /// Accepts a list of cards or, as before there could be several, a single network.
@@ -168,7 +188,7 @@ fn cards<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Card>, D::E
         return serde_json::from_value(v).map_err(D::Error::custom);
     }
     let network = serde_json::from_value(v).map_err(D::Error::custom)?;
-    Ok(vec![Card { slot: Some(0), network }])
+    Ok(vec![Card { slot: Some(0), mac: None, network }])
 }
 
 /// Start together with the node.
@@ -227,8 +247,12 @@ pub struct Vm {
 impl Vm {
     /// In QEMU's locally administered range. Ids fit in 20 bits: the other 4 hold the slot.
     pub fn mac(&self, card: &Card) -> String {
+        let of = self.address_of.unwrap_or(self.id);
+        if let Some(m) = card.mac.as_ref().filter(|m| m.of == of) {
+            return m.address.clone();
+        }
         let slot = u32::from(card.slot.unwrap_or(0));
-        let [_, a, b, c] = (self.address_of.unwrap_or(self.id) | slot << 20).to_be_bytes();
+        let [_, a, b, c] = (of | slot << 20).to_be_bytes();
         format!("52:54:00:{a:02x}:{b:02x}:{c:02x}")
     }
 }
@@ -265,6 +289,9 @@ impl Settings {
         let mut free = (0..SLOTS).filter(|s| !taken.contains(s));
         for c in self.networks.iter_mut().filter(|c| c.slot.is_none()) {
             c.slot = free.next();
+        }
+        for c in &mut self.networks {
+            c.mac = before.iter().find(|b| b.slot == c.slot).and_then(|b| b.mac.clone());
         }
     }
 
@@ -304,6 +331,9 @@ impl Settings {
         for c in &self.networks {
             if c.slot.is_some_and(|s| s >= SLOTS || !slots.insert(s)) {
                 return Err(Error::bad("Network cards need different slots, from 0 to 15"));
+            }
+            if c.mac.as_ref().is_some_and(|m| !crate::shared::is_mac(&m.address)) {
+                return Err(Error::bad("Invalid address of a network card"));
             }
             if let Network::Named { network, addresses, .. } = &c.network {
                 // The module checks the rest; this is enough for the name to be harmless.
@@ -376,7 +406,7 @@ mod tests {
         assert!(Settings { secure_boot: true, ..settings() }.validate().is_err());
         Settings { tpm: true, secure_boot: true, firmware: Firmware::Uefi, ..settings() }.validate().unwrap();
         let f = Forward { host: 2222, guest: 22 };
-        let nat = |forwards| Card { slot: None, network: Network::User { forwards } };
+        let nat = |forwards| Card { slot: None, mac: None, network: Network::User { forwards } };
         assert!(Settings { networks: vec![nat(vec![f.clone(), f.clone()])], ..settings() }.validate().is_err());
         let e = Settings { networks: vec![nat(vec![f.clone()]), nat(vec![f])], ..settings() }.validate().unwrap_err();
         assert!(e.message.contains("2222"), "also across cards: {}", e.message);
@@ -400,7 +430,7 @@ mod tests {
 
         assert_eq!(with(r#""network":{"mode":"none"}"#).unwrap().networks, []);
         let bridge = with(r#""network":{"mode":"bridge","bridge":"br0"}"#).unwrap().networks;
-        assert_eq!(bridge, [Card { slot: Some(0), network: Network::Bridge { bridge: "br0".into() } }]);
+        assert_eq!(bridge, [Card { slot: Some(0), mac: None, network: Network::Bridge { bridge: "br0".into() } }]);
         for bad in [
             r#""network":{"mode":"none"},"networks":[]"#,
             r#""networks":[{"mode":"none"}]"#,
@@ -442,14 +472,14 @@ mod tests {
         // One is removed and another added in the same change.
         let old = vm.settings.networks.clone();
         vm.settings.networks.remove(0);
-        vm.settings.networks.push(Card { slot: None, network: Network::default() });
+        vm.settings.networks.push(Card { slot: None, mac: None, network: Network::default() });
         vm.settings.number_cards(&old);
         let after = macs(&vm);
         assert_eq!(after[..2], before[1..]);
         assert!(!before.contains(&after[2]));
 
         // Even replacing all of them there are enough slots.
-        let new = Card { slot: None, network: Network::default() };
+        let new = Card { slot: None, mac: None, network: Network::default() };
         let mut s = Settings { networks: vec![new.clone(); MAX_CARDS], ..settings() };
         s.number_cards(&[]);
         let old = std::mem::replace(&mut s.networks, vec![new.clone(); MAX_CARDS]);

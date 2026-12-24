@@ -131,6 +131,17 @@
           },
           {
             "properties": {
+              "mac": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CardMac"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Address of its own, when it cannot come from the number of the machine. Never taken from a request."
+              },
               "slot": {
                 "description": "Its address comes from here and not from its position, so that it does not change when another card is removed. A new card has none until it is saved.",
                 "maximum": 255,
@@ -145,6 +156,44 @@
           }
         ],
         "description": "A network card."
+      },
+      "CardMac": {
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "of": {
+            "description": "Number that the addresses of the machine come from: a copy, which has another one, does not inherit it.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "of",
+          "address"
+        ],
+        "type": "object"
+      },
+      "Choice": {
+        "properties": {
+          "node": {
+            "description": "Fingerprint of the one that has the other version.",
+            "type": "string"
+          },
+          "ours": {
+            "description": "Whether the version of this node stays.",
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "node",
+          "ours"
+        ],
+        "type": "object"
       },
       "Config": {
         "properties": {
@@ -366,6 +415,25 @@
         ],
         "type": "object"
       },
+      "Group": {
+        "properties": {
+          "macs": {
+            "description": "Machines have a number on each node, but always the same card.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "macs"
+        ],
+        "type": "object"
+      },
       "Input": {
         "oneOf": [
           {
@@ -527,6 +595,32 @@
             "type": "object"
           }
         ]
+      },
+      "NetworkRule": {
+        "properties": {
+          "from": {
+            "$ref": "#/components/schemas/Source"
+          },
+          "name": {
+            "type": "string"
+          },
+          "services": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "from",
+          "to",
+          "services"
+        ],
+        "type": "object"
       },
       "NewClone": {
         "properties": {
@@ -753,6 +847,51 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "NewShared": {
+        "properties": {
+          "cidr": {
+            "type": "string"
+          },
+          "dns": {
+            "items": {
+              "format": "ipv4",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gateway": {
+            "format": "ipv4",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "members": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mtu": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "shares": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "cidr",
+          "members"
+        ],
         "type": "object"
       },
       "NewSnapshot": {
@@ -1080,6 +1219,64 @@
         ],
         "type": "object"
       },
+      "SharedChange": {
+        "properties": {
+          "change": {
+            "$ref": "#/components/schemas/SharedEdit"
+          },
+          "revision": {
+            "description": "The one given by `GET /networks/shared`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "change"
+        ],
+        "type": "object"
+      },
+      "SharedEdit": {
+        "description": "What a person may change.",
+        "properties": {
+          "dns": {
+            "items": {
+              "format": "ipv4",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gateway": {
+            "format": "ipv4",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/Group"
+            },
+            "type": "array"
+          },
+          "members": {
+            "description": "Fingerprints, with this node among them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkRule"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "members"
+        ],
+        "type": "object"
+      },
       "Silence": {
         "properties": {
           "minutes": {
@@ -1098,6 +1295,13 @@
           "minutes"
         ],
         "type": "object"
+      },
+      "Source": {
+        "enum": [
+          "group(_string)",
+          "cidr(_string)"
+        ],
+        "type": "string"
       },
       "Target": {
         "properties": {
@@ -3150,6 +3354,214 @@
           }
         },
         "summary": "Undo the network change",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/shared": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The networks that span several nodes, and how this one is connected to the others",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewShared"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create the network between nodes `name`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/shared/{id}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Leave the network between nodes `id`",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SharedChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the network between nodes `id`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/shared/{id}/accept": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Accept the network between nodes `id`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/shared/{id}/resolve": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Choice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Choose a version of the network between nodes `id`",
         "tags": [
           "Storage and networks"
         ]

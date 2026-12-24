@@ -25,6 +25,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /node", "The node: system, load, memory and what it supports"),
     ("GET /history", "Processor and memory of the node and of each machine in the last 10 minutes, in percent"),
     ("GET /metrics", "What is known now of the node and the machines, in the text format of Prometheus"),
+    ("GET /networks/shared", "The networks that span several nodes, and how this one is connected to the others"),
     ("GET /storage/pools", "The LVM and ZFS pools that the administrator of the node allows, for a new location"),
     ("GET /node/metrics", "The use of the node over a time: average and highest of each point, null if it was not measured"),
     ("GET /vms/{id}/metrics", "The use of the machine over a time: average and highest of each point, null if it was not measured"),

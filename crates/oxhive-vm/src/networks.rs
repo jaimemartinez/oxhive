@@ -3,9 +3,11 @@
 
 use crate::api::{Accepted, App};
 use crate::error::{Error, Result};
+use crate::manager::shared::NewShared;
 use crate::model::{Network, Settings};
+use crate::shared::SharedEdit;
 use crate::users_api::me;
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, extract::{Path, State}, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::ErrorKind;
@@ -117,14 +119,17 @@ fn for_some(v: &Value) -> Value {
     }
     let list = v["data"]["intent"]["networks"].as_array().cloned().unwrap_or_default();
     let list: Vec<_> = list.iter().map(|n| json!({ "name": n["name"], "cidrs": n["cidrs"] })).collect();
-    json!({ "state": "ok", "data": { "intent": { "networks": list } } })
+    json!({ "state": "ok", "data": { "intent": { "networks": list }, "shared": v["data"]["shared"] } })
 }
 
 pub async fn list(State(app): State<App>) -> Json<Value> {
-    let v = match app.manager.net() {
+    let mut v = match app.manager.net() {
         Some(net) => net.state().await,
         None => json!({ "state": "absent" }),
     };
+    if v["state"] == "ok" {
+        v["data"]["shared"] = app.manager.shared_names();
+    }
     Json(if me().access.everywhere() { v } else { for_some(&v) })
 }
 
@@ -191,4 +196,48 @@ pub struct Question {
 pub async fn explain(State(app): State<App>, Json(q): Json<Question>) -> Result<Json<Value>> {
     let body = json!({ "from": q.from, "to": q.to, "service": q.service });
     net(&app)?.call("POST", "/v1/vm/explain", &body, 15).await.map(Json)
+}
+
+// ---- Networks between nodes ----
+
+pub async fn shared(State(app): State<App>) -> Json<Value> {
+    Json(app.manager.shared_view().await)
+}
+
+pub async fn create_shared(State(app): State<App>, Json(n): Json<NewShared>) -> Accepted {
+    app.run("create a network between nodes", None, |m| async move { m.create_shared(n).await.map(drop) })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedChange {
+    /// The one given by `GET /networks/shared`.
+    revision: String,
+    change: SharedEdit,
+}
+
+pub async fn edit_shared(State(app): State<App>, Path(id): Path<String>, Json(c): Json<SharedChange>) -> Accepted {
+    app.run("change a network between nodes", None, |m| async move { m.edit_shared(&id, &c.revision, c.change) })
+}
+
+pub async fn accept_shared(State(app): State<App>, Path(id): Path<String>) -> Accepted {
+    app.run("accept a network between nodes", None, |m| async move { m.accept_shared(&id).await })
+}
+
+pub async fn leave_shared(State(app): State<App>, Path(id): Path<String>) -> Accepted {
+    app.run("leave a network between nodes", None, |m| async move { m.leave_shared(&id) })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    revision: String,
+    /// Fingerprint of the one that has the other version.
+    node: String,
+    /// Whether the version of this node stays.
+    ours: bool,
+}
+
+pub async fn resolve_shared(State(app): State<App>, Path(id): Path<String>, Json(c): Json<Choice>) -> Accepted {
+    app.run("choose a version of a network between nodes", None, |m| async move { m.resolve_shared(&id, &c.revision, &c.node, c.ours) })
 }

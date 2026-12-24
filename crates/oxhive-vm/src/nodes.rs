@@ -7,7 +7,7 @@
 use crate::error::{Error, Result};
 use crate::manager::write_atomic;
 use crate::model::is_safe_name;
-use crate::remote::{PROTOCOL, Remote};
+use crate::remote::{Attend, PROTOCOL, Remote};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -51,6 +51,8 @@ pub struct Nodes {
     peers: Peers,
     listen: OnceLock<SocketAddr>,
     pub remote: Arc<Remote>,
+    /// Who attends to the networks between nodes.
+    pub networks: Arc<OnceLock<Attend>>,
 }
 
 fn fingerprint(cert: &[u8]) -> String {
@@ -190,7 +192,7 @@ impl Nodes {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { file, fingerprint: fingerprint(&cert), cert, key, peers: Arc::new(RwLock::new(peers)), listen: OnceLock::new(), remote: Arc::new(Remote::load(data)?) })
+        Ok(Self { file, fingerprint: fingerprint(&cert), cert, key, peers: Arc::new(RwLock::new(peers)), listen: OnceLock::new(), remote: Arc::new(Remote::load(data)?), networks: Default::default() })
     }
 
     pub fn view(&self) -> Value {
@@ -292,7 +294,7 @@ impl Nodes {
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
         // Whoever offers none is moving machines; one with others is refused in the handshake.
-        config.alpn_protocols = vec![PROTOCOL.to_vec()];
+        config.alpn_protocols = vec![PROTOCOL.to_vec(), crate::manager::shared::PROTOCOL.to_vec()];
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
@@ -312,16 +314,16 @@ impl Nodes {
                 continue;
             };
             let (acceptor, handle, peers) = (acceptor.clone(), handle.clone(), self.peers.clone());
-            let remote = self.remote.clone();
+            let (remote, networks) = (self.remote.clone(), self.networks.clone());
             tokio::spawn(async move {
                 let _place = place;
                 let _ = tcp.set_nodelay(true);
                 let Ok(Ok(tls)) = tokio::time::timeout(CONNECT, acceptor.accept(tcp)).await else { return };
                 let seen = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| fingerprint(c));
                 let peer = peers.read().unwrap().iter().find(|p| Some(&p.fingerprint) == seen.as_ref()).cloned();
-                let manages = tls.get_ref().1.alpn_protocol().is_some();
-                if let Some(peer) = peer.clone().filter(|_| manages) {
-                    if let Some(attend) = remote.attend.get() {
+                let other = tls.get_ref().1.alpn_protocol().map(|p| if p == PROTOCOL { &remote.attend } else { &*networks }).map(|a| a.get().cloned());
+                if let (Some(peer), Some(attend)) = (peer.clone(), &other) {
+                    if let Some(attend) = attend {
                         attend(peer, Link(BufReader::with_capacity(1 << 16, tls.into()))).await;
                     }
                 } else if let Some(peer) = peer {

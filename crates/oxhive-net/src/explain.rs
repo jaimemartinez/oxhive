@@ -66,8 +66,27 @@ fn blocked(network: Option<&Network>, point: &str, detail: String) -> Path {
     Path { network: network.map(|n| n.name.clone()), verdict: Verdict::Blocked, rule: None, point: point.into(), detail }
 }
 
+/// With the machines of the other nodes as if they were here: they have the same protections and
+/// the same rules on every node.
+fn joined(d: &Desired) -> Desired {
+    let mut out = d.clone();
+    let mut taken = Taken::default();
+    d.ports.iter().for_each(|p| drop(taken.add(p)));
+    for n in &d.networks {
+        let there = n.shared().into_iter().flat_map(|s| &s.peers).flat_map(|p| p.ports(&n.name));
+        out.ports.extend(there.filter(|p| taken.add(p).is_empty()));
+    }
+    for n in &mut out.networks {
+        if let Kind::Shared(s) = &mut n.kind {
+            s.peers.clear();
+        }
+    }
+    out
+}
+
 pub fn explain(d: &Desired, q: &Query) -> Result<Explanation> {
     d.validate()?;
+    let d = &joined(d);
     if !q.service.is_single() {
         return Err(Error::invalid("Ask about a single port, for example tcp/443"));
     }

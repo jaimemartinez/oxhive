@@ -1,0 +1,236 @@
+// Networks between nodes: who is in them, whether they hear each other and what they agreed.
+
+import { api, ask, attempt, btn, clock, date, field, h, openDialog, plural, run, select, state } from "./lib.js";
+import { menuButton, table } from "./widgets.js";
+import { everywhere } from "./users.js";
+
+const words = (text) => text.split(/[\s,]+/).filter(Boolean);
+const LABEL = { maxlength: 32, pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore", autocomplete: "off" };
+const when = (s) => (new Date(s * 1000).toDateString() === new Date().toDateString() ? clock(s) : date(s));
+const source = (r) => r.from.group ?? r.from.cidr;
+
+export function sharedNetworks(S) {
+  const admin = everywhere("administrator"), url = `${S.base}/networks/shared`;
+  const el = h("div"), notes = h("ul", { class: "notes" });
+  let V = { networks: [], nodes: [], me: "" }, shown = "", stopped = false;
+
+  const find = (id) => V.networks.find((n) => n.id === id);
+  const others = (n) => n.members.filter((m) => !m.me);
+  const name = (n) => n.definition.name;
+  /** Editing is possible while there is one version of it and this node is in it. */
+  const editable = (n) => admin && n.accepted && n.member && !n.conflicts.length;
+  const cardsOf = (n) => n.members.flatMap((m) => m.cards.map((c) => ({ ...c, node: m.name })));
+  const machine = (n, mac) => cardsOf(n).find((c) => c.mac === mac)?.name ?? mac;
+
+  async function load() {
+    const v = await api(url);
+    if (stopped) return;
+    V = v;
+    draw();
+  }
+  const send = (path, options) => run(`${url}${path}`, options).finally(() => load().catch(() => {}));
+  /** Over the version that was on the screen: if somebody changed it since then, the node says so. */
+  function change(n, next) {
+    const d = n.definition;
+    const now = { gateway: d.gateway, dns: d.dns, members: d.members.map((m) => m.fingerprint), groups: d.groups, rules: d.rules };
+    return send(`/${n.id}`, { method: "PUT", body: { revision: n.revision, change: { ...now, ...next } } });
+  }
+
+  // ---- Networks ----
+
+  function connection(n, m) {
+    if (m.me) return ["running", "This node"];
+    if (!m.paired) return ["failed", "Not paired with this node"];
+    if (!m.accepted) return ["stopped", m.heard ? "Has not accepted it yet" : "Not reachable, or has not accepted it"];
+    if (!n.accepted || !n.member) return ["stopped", "Not connected"];
+    if (!m.contact) return ["unknown", "Connecting"];
+    return m.contact.connected ? ["running", "Connected"] : ["failed", "Not connected"];
+  }
+  function health(n) {
+    if (!n.accepted) return ["paused", `Invitation from ${n.from}`];
+    if (!n.member) return ["failed", "This node was taken out"];
+    if (n.conflicts.length) return ["failed", "Two versions"];
+    if (n.problems.length) return ["failed", "Needs attention"];
+    const all = others(n), up = all.filter((m) => connection(n, m)[1] === "Connected").length;
+    return [up === all.length ? "running" : "paused", all.length ? `${up} of ${plural(all.length, "node")} connected` : "Only this node"];
+  }
+
+  const nodeChoices = (chosen) => {
+    const known = new Map([...V.nodes.map((x) => [x.fingerprint, x.name]), ...chosen.map((m) => [m.fingerprint, m.name])]);
+    return h("div", { class: "choices" }, known.size
+      ? [...known].map(([id, text]) => h("label", {}, h("input", { type: "checkbox", name: "member", value: id, checked: chosen.some((m) => m.fingerprint === id) }), text))
+      : h("p", { class: "muted" }, "Pair this node with others first, in Nodes"));
+  };
+  const router = (d) => field("Router", "gateway", { required: false, placeholder: "Optional: address of the machine that is the way out", value: d?.gateway ?? "" });
+  const dns = (d) => field("DNS servers", "dns", { required: false, placeholder: "Optional", value: d?.dns.join(", ") ?? "" });
+  const common = (f) => ({ gateway: f.get("gateway").trim() || null, dns: words(f.get("dns")), members: [V.me, ...f.getAll("member")] });
+
+  function create() {
+    openDialog("New network between nodes", [
+      field("Name", "name", { maxlength: 11, pattern: "[a-z][a-z0-9\\-]*", title: "Lowercase letters, digits or hyphen, starting with a letter", autocomplete: "off" }),
+      field("Addresses", "cidr", { placeholder: "10.20.0.0/24" }),
+      select("At most", "shares", [4, 8, 16, 32].map((n) => [n, `${n} nodes`]), 8),
+      router(), dns(), nodeChoices([]),
+      h("p", { class: "muted" }, "Each node gives addresses of its own part of the range, so the range and the number of nodes cannot be changed later. The others have to accept the network before anything reaches them."),
+    ], "Create", (f) => send("", { method: "POST", body: { ...common(f), name: f.get("name"), cidr: f.get("cidr").trim(), shares: Number(f.get("shares")) } }), { wide: true });
+  }
+  const edit = (n) => openDialog(`Network ${name(n)}`, [router(n.definition), dns(n.definition), nodeChoices(others(n))], "Save", (f) => change(n, common(f)), { wide: true });
+  const accept = (n) => openDialog(`Accept ${name(n)}`, [
+    h("p", {}, `Machines of this node that you put on ${name(n)} (${n.definition.cidr}) and those of ${others(n).map((m) => m.name).join(", ")} will reach each other as its rules allow. Traffic between nodes is encrypted.`),
+  ], "Accept", () => send(`/${n.id}/accept`, { method: "POST" }));
+  const leave = (n) => ask(n.accepted ? `Leave ${name(n)}` : `Decline ${name(n)}`, n.accepted
+    ? "The network goes on in the other nodes. This one forgets it; to come back it has to be invited again."
+    : "It will be offered again for as long as the other node has this one in the network.", n.accepted ? "Leave" : "Decline", () => send(`/${n.id}`, { method: "DELETE" }));
+
+  /** What each version has that the other does not, in words. */
+  function lines(n, d) {
+    const who = (m) => m.fingerprint === V.me ? "this node" : n.members.find((x) => x.fingerprint === m.fingerprint)?.name ?? m.name;
+    return [
+      `Version ${d.version}, with ${d.members.map(who).join(", ")}`,
+      `Router: ${d.gateway ?? "none"}. DNS: ${d.dns.join(", ") || "none"}`,
+      ...d.groups.map((g) => `Group ${g.name}: ${g.macs.map((m) => machine(n, m)).join(", ") || "nobody"}`),
+      ...d.rules.map((r) => `${source(r)} may reach ${r.to} on ${r.services.join(", ")}`),
+    ];
+  }
+  function resolve(n, c) {
+    const [mine, theirs] = [lines(n, n.definition), lines(n, c.definition)];
+    const list = (a, b) => h("ul", { class: "steps" }, a.map((x) => h("li", {}, b.includes(x) ? x : h("b", {}, x))));
+    openDialog(`Two versions of ${name(n)}`, [
+      h("p", {}, `This node and ${c.name} changed the network without hearing each other. Choose which one stays; the other is discarded on every node.`),
+      h("p", {}, "On this node:"), list(mine, theirs), h("p", {}, `On ${c.name}:`), list(theirs, mine),
+      select("Keep", "ours", [["1", "The one of this node"], ["", `The one of ${c.name}`]], "1"),
+    ], "Keep it everywhere", (f) => send(`/${n.id}/resolve`, { method: "POST", body: { revision: n.revision, node: c.node, ours: Boolean(f.get("ours")) } }), { wide: true });
+  }
+
+  const menu = (n) => (n.accepted ? [
+    { label: "Edit…", icon: "edit", enabled: editable(n), run: () => edit(n) },
+    { label: "New group…", icon: "plus", enabled: editable(n), run: () => groupDialog(n) },
+    { label: n.definition.groups.length ? "New rule…" : "New rule (needs a group)", icon: "plus", enabled: editable(n) && n.definition.groups.length > 0, run: () => ruleDialog(n) },
+    { label: "Leave…", icon: "exit", danger: true, enabled: admin, run: () => leave(n) },
+  ] : [
+    { label: "Accept…", icon: "plus", enabled: admin, run: () => accept(n) },
+    { label: "Decline…", icon: "trash", danger: true, enabled: admin, run: () => leave(n) },
+  ]);
+  const nets = table({
+    label: "Networks between nodes", id: (n) => n.id, sort: "name", menu,
+    columns: [
+      { id: "name", label: "Name", value: name },
+      { id: "state", label: "State", value: (n) => health(n)[1], cell: (n) => state(...health(n)) },
+      { id: "cidr", label: "Addresses", hide: "narrow", value: (n) => n.definition.cidr },
+      { id: "router", label: "Router", hide: "medium", value: (n) => n.definition.gateway ?? "None" },
+      { id: "more", label: "", value: () => 0, cell: (n) => menuButton(() => menu(find(n.id) ?? n), `Actions for ${name(n)}`) },
+    ],
+    empty: () => h("p", {}, "A network between nodes lets machines keep their address and their connections when they move to another node."),
+  });
+
+  const links = table({
+    label: "Connections with other nodes", id: (x) => `${x.n.id} ${x.m.fingerprint}`, sort: "net",
+    columns: [
+      { id: "net", label: "Network", value: (x) => name(x.n) },
+      { id: "node", label: "Node", value: (x) => x.m.name },
+      { id: "state", label: "Connection", value: (x) => connection(x.n, x.m)[1], cell: (x) => state(...connection(x.n, x.m)) },
+      { id: "since", label: "Since", hide: "narrow", value: (x) => x.m.contact?.since ?? 0, cell: (x) => (x.m.contact?.since ? when(x.m.contact.since) : "") },
+      { id: "vms", label: "Machines", hide: "medium", value: (x) => x.m.cards.map((c) => `${c.name} ${c.ips.join(" ")}`.trim()).join(", ") },
+    ],
+    empty: () => h("p", {}, "No other node is in these networks."),
+  });
+
+  // ---- Groups and rules ----
+
+  function groupDialog(n, old) {
+    const cards = cardsOf(n), all = [...new Set([...cards.map((c) => c.mac), ...(old?.macs ?? [])])];
+    const about = (mac) => { const c = cards.find((x) => x.mac === mac); return c ? `${c.name} on ${c.node}` : `${mac} (gone)`; };
+    openDialog(old ? `Group ${old.name} of ${name(n)}` : `New group of ${name(n)}`, [
+      field("Name", "name", { ...LABEL, value: old?.name ?? "", readonly: Boolean(old) }),
+      h("div", { class: "choices" }, all.length ? all.map((mac) => h("label", {}, h("input", { type: "checkbox", name: "mac", value: mac, checked: old?.macs.includes(mac) }), about(mac))) : h("p", { class: "muted" }, "There are no machines on this network")),
+    ], "Save", (f) => {
+      const next = { name: f.get("name"), macs: f.getAll("mac") }, { groups } = n.definition;
+      return change(n, { groups: old ? groups.map((g) => (g.name === old.name ? next : g)) : [...groups, next] });
+    });
+  }
+  function ruleDialog(n, old) {
+    const { groups, rules } = n.definition, names = groups.map((g) => [g.name, g.name]);
+    openDialog(old ? `Rule ${old.name} of ${name(n)}` : `New rule of ${name(n)}`, [
+      select("Who", "from", [...names, ["", "The addresses below"]], old ? old.from.group ?? "" : names[0][0]),
+      field("Addresses", "cidr", { required: false, placeholder: "192.0.2.0/24", value: old?.from.cidr ?? "" }),
+      select("May reach", "to", names, old?.to ?? names[0][0]),
+      field("On", "services", { placeholder: "tcp/5432, udp/5000-5010, icmp", value: old?.services.join(", ") ?? "" }),
+    ], "Save", (f) => {
+      const from = f.get("from") ? { group: f.get("from") } : { cidr: f.get("cidr").trim() };
+      if (from.cidr === "") throw new Error("Write which addresses may reach the group");
+      const base = `${from.group ?? "addresses"}-to-${f.get("to")}`.slice(0, 28);
+      let id = old?.name ?? base;
+      for (let i = 2; !old && rules.some((r) => r.name === id); i++) id = `${base}-${i}`;
+      const next = { name: id, from, to: f.get("to"), services: words(f.get("services").toLowerCase()) };
+      return change(n, { rules: old ? rules.map((r) => (r.name === old.name ? next : r)) : [...rules, next] });
+    });
+  }
+  const drop = (n, what, item) => ask(`Delete ${item.name}`, `It is deleted from ${name(n)} on every node.`, "Delete", () => change(n, { [what]: n.definition[what].filter((x) => x.name !== item.name) }));
+  const used = (n, g) => n.definition.rules.some((r) => r.to === g.name || r.from.group === g.name);
+  const groupMenu = ({ n, x }) => [
+    { label: "Edit…", icon: "edit", enabled: editable(n), run: () => groupDialog(n, x) },
+    { label: used(n, x) ? "Delete (used by a rule)" : "Delete…", icon: "trash", danger: true, enabled: editable(n) && !used(n, x), run: () => drop(n, "groups", x) },
+  ];
+  const ruleMenu = ({ n, x }) => [
+    { label: "Edit…", icon: "edit", enabled: editable(n), run: () => ruleDialog(n, x) },
+    { label: "Delete…", icon: "trash", danger: true, enabled: editable(n), run: () => drop(n, "rules", x) },
+  ];
+  const of = (what) => V.networks.filter((n) => n.accepted).flatMap((n) => n.definition[what].map((x) => ({ n, x })));
+  const more = (what, items) => ({ id: "more", label: "", value: () => 0, cell: (r) => menuButton(() => items(of(what).find((y) => y.n.id === r.n.id && y.x.name === r.x.name) ?? r), `Actions for ${r.x.name}`) });
+  const rules = table({
+    label: "Rules between nodes", id: (r) => `${r.n.id} ${r.x.name}`, sort: "net", menu: ruleMenu,
+    columns: [
+      { id: "net", label: "Network", value: (r) => name(r.n) },
+      { id: "from", label: "Who", value: (r) => source(r.x) },
+      { id: "to", label: "May reach", value: (r) => r.x.to },
+      { id: "on", label: "On", value: (r) => r.x.services.join(", ") },
+      more("rules", ruleMenu),
+    ],
+    empty: () => h("p", {}, "Without rules, nobody can start a connection to a machine on these networks."),
+  });
+  const groups = table({
+    label: "Groups between nodes", id: (r) => `${r.n.id} ${r.x.name}`, sort: "net", menu: groupMenu,
+    columns: [
+      { id: "net", label: "Network", value: (r) => name(r.n) },
+      { id: "name", label: "Group", value: (r) => r.x.name },
+      { id: "vms", label: "Machines", value: (r) => r.x.macs.map((m) => machine(r.n, m)).join(", ") || "None" },
+      more("groups", groupMenu),
+    ],
+    empty: () => h("p", {}, "Rules are written between groups of machines, on any node."),
+  });
+
+  // ---- Drawing ----
+
+  const title = (text, ...tools) => h("div", { class: "bar" }, h("h2", {}, text), h("span", { class: "grow" }), tools);
+  const details = h("div", {}, title("Connections"), links.el, title("Rules between nodes"), rules.el, title("Groups between nodes"), groups.el);
+  el.append(title("Networks between nodes", admin && btn("New network between nodes", create)), notes, nets.el, details);
+
+  function note(text, action) {
+    return h("li", {}, h("div", { class: "line" }, h("span", { class: "grow" }, text), action));
+  }
+  function draw() {
+    const mine = V.networks.filter((n) => n.accepted);
+    details.hidden = !mine.length;
+    const key = JSON.stringify([V.fault, V.port, V.networks.map((n) => [n.revision, n.accepted, n.member, n.problems, n.conflicts, n.from, n.members.map((m) => [m.name, m.contact?.large, m.contact?.connected])])]);
+    if (key !== shown) {
+      shown = key;
+      const narrow = new Set(mine.flatMap((n) => others(n).filter((m) => m.contact?.connected && m.contact.large === false).map((m) => m.name)));
+      const deaf = new Set(mine.flatMap((n) => others(n).filter((m) => m.accepted && m.contact?.connected === false).map((m) => m.name)));
+      notes.replaceChildren(...[
+        V.fault && mine.length > 0 && note(`The state of these networks is not known: ${V.fault}`),
+        ...V.networks.filter((n) => !n.accepted).map((n) => note(`${n.from} invites this node to the network ${name(n)}, ${n.definition.cidr}.`, admin && [btn("Decline", () => leave(n), "plain"), btn("Accept", () => accept(n))])),
+        ...mine.flatMap((n) => n.conflicts.map((c) => note(`${name(n)} was changed here and on ${c.name} without them hearing each other. Each node goes on with its own version.`, admin && btn("Choose one", () => resolve(n, c))))),
+        ...mine.filter((n) => !n.member).map((n) => note(`This node was taken out of ${name(n)}. Its machines only reach each other: move them to another network and leave this one.`)),
+        ...mine.flatMap((n) => n.problems.map((p) => note(`${name(n)}: ${p}`))),
+        deaf.size > 0 && note(`${[...deaf].join(", ")} cannot be heard. Machines of this node go on among themselves. Check that UDP port ${V.port ?? ""} is open between the nodes.`),
+        narrow.size > 0 && note(`Large packets do not reach ${[...narrow].join(", ")}: the network in between has an MTU smaller than usual, and some connections may hang.`),
+      ].filter(Boolean));
+    }
+    nets.set(V.networks);
+    links.set(mine.flatMap((n) => others(n).map((m) => ({ n, m }))));
+    rules.set(of("rules"));
+    groups.set(of("groups"));
+  }
+
+  return { el, load: () => attempt(load()), stop() { stopped = true; } };
+}

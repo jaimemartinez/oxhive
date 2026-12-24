@@ -125,6 +125,12 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /networks/confirm` | Keep the network change | Administrator of all | [Confirm](#confirm) | `202`, a task |
 | `POST /networks/revert` | Undo the network change | Administrator of all |  | `202`, a task |
 | `POST /networks/explain` | Whether a machine may reach another one, and why | Viewer of all | [Question](#question) | `200` |
+| `GET /networks/shared` | The networks that span several nodes, and how this one is connected to the others | Viewer of all |  | `200` |
+| `POST /networks/shared` | Create the network between nodes `name` | Administrator of all | [NewShared](#newshared) | `202`, a task |
+| `PUT /networks/shared/{id}` | Change the network between nodes `id` | Administrator of all | [SharedChange](#sharedchange) | `202`, a task |
+| `DELETE /networks/shared/{id}` | Leave the network between nodes `id` | Administrator of all |  | `202`, a task |
+| `POST /networks/shared/{id}/accept` | Accept the network between nodes `id` | Administrator of all |  | `202`, a task |
+| `POST /networks/shared/{id}/resolve` | Choose a version of the network between nodes `id` | Administrator of all | [Choice](#choice) | `202`, a task |
 | `GET /storage` | The storage locations, with their space. Only their names for whoever sees some machines | Viewer, with what they see |  | `200` |
 | `POST /storage` | Add the storage location `name` | Administrator of all | [NewLocation](#newlocation) | `202`, a task |
 | `GET /storage/pools` | The LVM and ZFS pools that the administrator of the node allows, for a new location | Administrator of all |  | `200` |
@@ -263,7 +269,23 @@ A network card.
 | Field | Type | |
 |---|---|---|
 | `slot` | number or null | Its address comes from here and not from its position, so that it does not change when another card is removed. A new card has none until it is saved. |
+| `mac` | [CardMac](#cardmac) or null | Address of its own, when it cannot come from the number of the machine. Never taken from a request. |
 | | | The fields of [Network](#network) |
+
+### CardMac
+
+| Field | Type | |
+|---|---|---|
+| `of` | number | Required. Number that the addresses of the machine come from: a copy, which has another one, does not inherit it. |
+| `address` | text | Required. |
+
+### Choice
+
+| Field | Type | |
+|---|---|---|
+| `revision` | text | Required. |
+| `node` | text | Required. Fingerprint of the one that has the other version. |
+| `ours` | yes or no | Required. Whether the version of this node stays. |
 
 ### Config
 
@@ -334,6 +356,13 @@ A network card.
 |---|---|---|
 | `role` | [Role](#role) or null | Required. Null for nothing. It has to be written out. |
 
+### Group
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `macs` | list of text | Required. Machines have a number on each node, but always the same card. |
+
 ### Input
 
 With `"type": "key"`
@@ -391,6 +420,15 @@ With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may
 | `addresses` | list of IPv4 address | The only ones it may use. Without any, those of the network that nobody has fixed. |
 | `any_address` | yes or no | Turns off the protection against false addresses: for routers and nested machines. |
 | `dhcp_server` | yes or no | Turns off the protection against unexpected DHCP servers. |
+
+### NetworkRule
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `from` | [Source](#source) | Required. |
+| `to` | text | Required. |
+| `services` | list of text | Required. |
 
 ### NewClone
 
@@ -463,6 +501,18 @@ To create an encrypted repository where there is none. The recovery key is given
 |---|---|---|
 | `recovery` | text |  |
 | `again` | yes or no | Accepts that the repository there was before is lost. |
+
+### NewShared
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `cidr` | text | Required. |
+| `members` | list of text | Required. |
+| `gateway` | IPv4 address or null |  |
+| `dns` | list of IPv4 address |  |
+| `shares` | number |  |
+| `mtu` | number |  |
 
 ### NewSnapshot
 
@@ -591,6 +641,25 @@ The part that can be edited while the VM is stopped (`autostart`, at any time).
 | `networks` | list of [Card](#card) |  |
 | `autostart` | [Autostart](#autostart) or null |  |
 
+### SharedChange
+
+| Field | Type | |
+|---|---|---|
+| `revision` | text | Required. The one given by `GET /networks/shared`. |
+| `change` | [SharedEdit](#sharededit) | Required. |
+
+### SharedEdit
+
+What a person may change.
+
+| Field | Type | |
+|---|---|---|
+| `gateway` | IPv4 address or null |  |
+| `dns` | list of IPv4 address |  |
+| `members` | list of text | Required. Fingerprints, with this node among them. |
+| `groups` | list of [Group](#group) |  |
+| `rules` | list of [NetworkRule](#networkrule) |  |
+
 ### Silence
 
 | Field | Type | |
@@ -598,6 +667,11 @@ The part that can be edited while the VM is stopped (`autostart`, at any time).
 | `target` | text | Required. |
 | `minutes` | number | Required. |
 | `reason` | text |  |
+
+### Source
+
+- `group(_string)`
+- `cidr(_string)`
 
 ### Target
 

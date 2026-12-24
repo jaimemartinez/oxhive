@@ -97,7 +97,7 @@ These are only in the web interface of each node:
 - creating encrypted repositories of backups, because the recovery key is shown there once;
 - settling a migration whose outcome is unknown, if the node is not managed from here.
 
-There is no common declaration of networks, placement of machines or users for several nodes: this shows
+Except for [networks between nodes](NETWORKS.md), there is no common declaration of networks, placement of machines or users for several nodes: this shows
 and manages each one, and does not turn them into a cluster. Migrating needs the two nodes paired with
 each other, not only with the one where the interface is.
 

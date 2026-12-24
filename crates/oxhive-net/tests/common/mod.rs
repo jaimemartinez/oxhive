@@ -9,6 +9,8 @@ pub enum Body {
     /// (protocol, source port, destination port)
     Ip(&'static str, u16, u16),
     Arp { mac: String },
+    /// What a machine says when it wakes up on another node.
+    Announce,
     Other,
 }
 
@@ -131,6 +133,11 @@ impl Nft {
         Nft(chains)
     }
 
+    /// All the way from an interface of the switch to another one.
+    pub fn crosses(&self, f: &Frame) -> bool {
+        self.accepts("prerouting", f) && self.accepts("forward", f)
+    }
+
     /// Goes through every chain attached to `hook`.
     pub fn accepts(&self, hook: &str, f: &Frame) -> bool {
         self.0
@@ -169,6 +176,7 @@ fn rule(t: &[String], f: &Frame) -> Option<Vec<String>> {
     let ether = match f.body {
         Body::Ip(..) => "ip",
         Body::Arp { .. } => "arp",
+        Body::Announce => "0x8035",
         Body::Other => "ip6",
     };
     let is_ip = matches!(f.body, Body::Ip(..));
@@ -182,6 +190,10 @@ fn rule(t: &[String], f: &Frame) -> Option<Vec<String>> {
             ("ether", "type", _) => {
                 i += 2;
                 check(&mut i, Some(ether), &exact)
+            }
+            ("ether", "saddr", "vmap") => {
+                i += 2;
+                return vmap(t, &mut i, &f.mac);
             }
             ("ether", "saddr", _) => {
                 i += 2;
@@ -213,6 +225,14 @@ fn rule(t: &[String], f: &Frame) -> Option<Vec<String>> {
                 };
                 check(&mut i, port.as_deref(), &ports)
             }
+            ("ether", "vmap", _) => panic!("vmap without a field"),
+            // Nothing here is ever too much; the kernel is asked about that in tests/netns.rs.
+            ("meta", "pkttype", "{") => {
+                assert_eq!(t[i + 2..i + 6].join(" "), "{ broadcast multicast }");
+                i += 6;
+                true
+            }
+            ("limit", "rate", "over") => return None,
             (field @ ("iifname" | "oifname"), "vmap", _) => {
                 i += 1;
                 return vmap(t, &mut i, if field == "iifname" { &f.iif } else { &f.oif });

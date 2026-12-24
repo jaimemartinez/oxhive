@@ -33,6 +33,7 @@ mod move_disk;
 mod ports;
 mod second_copy;
 mod security;
+pub mod shared;
 mod storage;
 mod template;
 mod trial;
@@ -203,6 +204,7 @@ pub struct Manager {
     pub nodes: Nodes,
     moves: Mutex<BTreeMap<String, Arc<migrate::Move>>>,
     ports: ports::Ports,
+    shared: shared::Shared,
     on_release: std::sync::OnceLock<Release>,
     meter: measure::Meter,
     saving: measure::Saving,
@@ -315,6 +317,7 @@ impl Manager {
             vms.insert(id, Entry::new(vm, rt));
         }
         migrate::attach(&moves, &vms);
+        let shared = shared::Shared::load(&data)?;
         Ok(Arc::new(Self {
             nodes: Nodes::load(&data)?,
             moves: Mutex::new(moves),
@@ -335,6 +338,7 @@ impl Manager {
             autostart: Default::default(),
             storage,
             ports: Default::default(),
+            shared,
             on_release: Default::default(),
             meter: Default::default(),
             saving: Default::default(),
@@ -613,6 +617,7 @@ impl Manager {
         // The folder keeps the id, so others can be created meanwhile.
         let guard = self.create.lock().await;
         let id = self.pick_id(id)?;
+        self.give_macs(id, &mut settings, &[]);
         let dir = self.vm_dir(id);
         std::fs::create_dir(&dir)?;
         drop(guard);
@@ -648,6 +653,7 @@ impl Manager {
         self.require_free(&e)?;
         let vm = e.vm();
         settings.number_cards(&vm.settings.networks);
+        self.give_macs(vm.address_of.unwrap_or(id), &mut settings, &vm.settings.networks);
         // Automatic start does not concern QEMU, so it can be changed at any time.
         if settings != (Settings { autostart: settings.autostart, ..vm.settings.clone() }) {
             self.check_iso(&settings)?;
@@ -773,6 +779,7 @@ impl Manager {
         self.entry(id)?;
         self.require_free(&e)?;
         let mut vm = e.vm();
+        self.settle_macs(&e, &mut vm)?;
         self.check_iso(&vm.settings)?;
         self.check_security(&vm.settings)?;
         for f in vm.settings.forwards() {

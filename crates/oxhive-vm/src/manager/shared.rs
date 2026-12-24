@@ -1,0 +1,665 @@
+//! Networks between nodes: tells the other nodes what there is here, keeps what they say and hands
+//! it all to `oxhive-net`. What is decided is in `crate::shared`.
+//!
+//! What was last heard is kept on disk, so that a node that starts without seeing the others goes
+//! on with what they had agreed.
+
+use super::*;
+use crate::model::{Card as Socket, CardMac};
+use crate::nodes::{Link, Peer};
+use crate::shared::{Card, Claim, Definition, SharedEdit, Holders, MAX_CARDS, MTU, Member, Order, compare, is_hex};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use tokio::sync::Notify;
+
+/// Name of the protocol, which says that a connection is for this.
+pub const PROTOCOL: &[u8] = b"oxhive-networks/1";
+/// Besides telling every change at once. Without networks it is only to know of invitations.
+const ROUND: Duration = Duration::from_secs(10);
+const IDLE_ROUND: Duration = Duration::from_secs(60);
+const ANSWER: Duration = Duration::from_secs(10);
+/// After this long without news of a node it does not keep its machines from starting elsewhere.
+const SILENCE: Duration = Duration::from_secs(35);
+/// An address that nobody has, according to everybody and for this long, can be given again.
+const REST: Duration = Duration::from_secs(60);
+const MAX_NETWORKS: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct State {
+    networks: BTreeMap<String, Joined>,
+    /// By fingerprint.
+    heard: BTreeMap<String, Heard>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Joined {
+    definition: Definition,
+    /// Otherwise it is only an invitation.
+    accepted: bool,
+    /// Who invited.
+    from: Option<String>,
+    /// By card, also of the machines that are off.
+    #[serde(default)]
+    addresses: BTreeMap<String, Vec<Ipv4Addr>>,
+    /// Of ours, no longer here: they may have gone to another node.
+    #[serde(default)]
+    resting: BTreeSet<Ipv4Addr>,
+    /// Other versions that do not follow from this one, by the node that has them.
+    #[serde(default)]
+    conflicts: BTreeMap<String, Definition>,
+}
+
+/// What another node said the last time.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Heard {
+    /// Public key and port of its encrypted interface.
+    key: Option<(String, u16)>,
+    at: Option<IpAddr>,
+    networks: BTreeMap<String, Told>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Told {
+    /// It accepted, and it also counts on this node.
+    accepted: bool,
+    version: u64,
+    cards: Vec<Card>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Hello {
+    key: Option<(String, u16)>,
+    networks: Vec<Said>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Said {
+    definition: Definition,
+    cards: Vec<Card>,
+}
+
+#[derive(Default)]
+pub(super) struct Shared {
+    file: PathBuf,
+    state: Mutex<State>,
+    /// By network, the cards of this node.
+    mine: Mutex<BTreeMap<String, Vec<Card>>>,
+    /// Last answer of the network module.
+    module: Mutex<Value>,
+    last: Mutex<BTreeMap<String, Instant>>,
+    holders: Mutex<BTreeMap<String, Holders>>,
+    /// Since when nobody says that they have an address that is resting.
+    unclaimed: Mutex<BTreeMap<(String, Ipv4Addr), Instant>>,
+    changed: Notify,
+}
+
+/// A card of a machine of this node on a network of `oxhive-net`.
+pub(super) struct Plug {
+    pub vm: u32,
+    pub name: String,
+    pub network: String,
+    pub mac: String,
+    pub fixed: Vec<Ipv4Addr>,
+    pub any_address: bool,
+    /// Its disks or its memory are still on their way.
+    pub arriving: bool,
+    pub coming_from: Option<String>,
+    pub moving_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewShared {
+    name: String,
+    cidr: String,
+    members: Vec<String>,
+    #[serde(default)]
+    gateway: Option<Ipv4Addr>,
+    #[serde(default)]
+    dns: Vec<Ipv4Addr>,
+    #[serde(default = "default_shares")]
+    shares: u8,
+    #[serde(default = "default_mtu")]
+    mtu: u32,
+}
+
+fn default_shares() -> u8 {
+    8
+}
+fn default_mtu() -> u32 {
+    MTU
+}
+
+fn found<'a>(s: &'a mut State, id: &str) -> Result<&'a mut Joined> {
+    s.networks.get_mut(id).ok_or_else(|| Error::not_found("There is no such network"))
+}
+
+impl Shared {
+    pub fn load(data: &Path) -> anyhow::Result<Self> {
+        let file = data.join("shared-networks.json");
+        let state: State = match std::fs::read(&file) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("damaged list of networks between nodes: {}", file.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { file, state: Mutex::new(state), ..Self::default() })
+    }
+
+    /// First on disk. Nothing is written if nothing changes.
+    fn change<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<(T, bool)> {
+        let mut now = self.state.lock().unwrap();
+        let mut new = now.clone();
+        let out = f(&mut new)?;
+        let changed = new != *now;
+        if changed {
+            write_atomic(&self.file, &serde_json::to_vec(&new)?)?;
+            *now = new;
+        }
+        Ok((out, changed))
+    }
+
+    fn state(&self) -> State {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn is_heard(&self, node: &str) -> bool {
+        self.last.lock().unwrap().get(node).is_some_and(|t| t.elapsed() < SILENCE)
+    }
+
+    /// An accepted network with that name.
+    fn named(s: &State, name: &str) -> Option<Joined> {
+        s.networks.values().find(|e| e.accepted && e.definition.name == name).cloned()
+    }
+
+    /// Decides the addresses of the cards of this node and what the module has to do. For each
+    /// machine and network, its addresses or why it cannot have any.
+    #[allow(clippy::type_complexity)]
+    pub fn prepare(&self, nodes: &Nodes, plugs: &[Plug]) -> Result<(BTreeMap<(u32, String), std::result::Result<Vec<Ipv4Addr>, String>>, Value)> {
+        let me = nodes.fingerprint.as_str();
+        let (mut out, mut mine, mut agreed) = (BTreeMap::new(), BTreeMap::new(), vec![]);
+        self.change(|s| {
+            let heard = s.heard.clone();
+            for (id, e) in s.networks.iter_mut().filter(|(_, e)| e.accepted) {
+                let d = e.definition.clone();
+                let here: Vec<_> = plugs.iter().filter(|p| p.network == d.name).collect();
+                let told: Vec<(&String, &Told)> = heard.iter().filter_map(|(n, h)| Some((n, h.networks.get(id)?))).collect();
+                let there = || told.iter().flat_map(|(_, t)| &t.cards);
+                let share = d.member(me).map(|m| m.share);
+                // What was given to those that are gone waits until it is known that nobody has it.
+                let gone: Vec<_> = e.addresses.keys().filter(|m| !here.iter().any(|p| p.mac == **m)).cloned().collect();
+                for mac in gone {
+                    e.resting.extend(e.addresses.remove(&mac).into_iter().flatten().filter(|ip| share.is_some() && d.share_of(*ip) == share));
+                }
+                let mut cards = vec![];
+                for p in here {
+                    let known = e.addresses.get(&p.mac).cloned().or_else(|| there().find(|c| c.mac == p.mac).map(|c| c.ips.clone())).unwrap_or_default();
+                    let taken = |ip: Ipv4Addr| there().any(|c| c.mac != p.mac && c.ips.contains(&ip)) || e.addresses.iter().any(|(m, l)| *m != p.mac && l.contains(&ip));
+                    let given = if !p.fixed.is_empty() {
+                        // Only of our part, so that no other node gives them meanwhile; or already of this machine.
+                        let wrong = p.fixed.iter().find_map(|ip| match () {
+                            () if !d.contains(*ip) => Some(format!("{ip} is not an address for machines of {}", d.cidr)),
+                            () if taken(*ip) => Some(format!("Another machine of the network has {ip}")),
+                            () if known.contains(ip) || d.gateway == Some(*ip) || d.share_of(*ip) == share => None,
+                            () => Some(format!("{ip} is of the part of another node: choose one of this node, or none and it will be given one")),
+                        });
+                        wrong.map_or_else(|| Ok(p.fixed.clone()), Err)
+                    } else if p.any_address {
+                        Ok(vec![])
+                    } else if let Some(ip) = known.first().filter(|ip| d.contains(**ip)) {
+                        Ok(vec![*ip])
+                    } else if p.arriving {
+                        Err("the node that it comes from has not said its address yet".into())
+                    } else if let Some(share) = share {
+                        d.free(share, |ip| taken(ip) || e.resting.contains(&ip)).map(|ip| vec![ip]).ok_or_else(|| "this node has no free addresses left".into())
+                    } else {
+                        Err("this node is no longer in the network".into())
+                    };
+                    if let Ok(ips) = &given {
+                        e.resting.retain(|ip| !ips.contains(ip));
+                        e.addresses.insert(p.mac.clone(), ips.clone());
+                        cards.push(Card { mac: p.mac.clone(), ips: ips.clone(), any_address: p.any_address, name: p.name.clone(), moving_to: p.moving_to.clone() });
+                    }
+                    out.insert((p.vm, p.network.clone()), given);
+                }
+                let peers: Vec<_> = if share.is_none() { vec![] } else {
+                    told.iter().filter(|(n, t)| t.accepted && d.member(n).is_some()).filter_map(|(n, t)| Some((nodes.peer(n).ok()?, heard[*n].key.clone()?, heard[*n].at, *t))).collect()
+                };
+                // Whoever is sending us a machine does not need to say it twice.
+                let theirs: Vec<Vec<Card>> = peers.iter().map(|(peer, _, _, t)| {
+                    let ours = |c: &Card| plugs.iter().any(|p| p.mac == c.mac && p.coming_from.as_ref() == Some(&peer.fingerprint));
+                    t.cards.iter().map(|c| if ours(c) { Card { moving_to: Some(me.into()), ..c.clone() } } else { c.clone() }).collect()
+                }).collect();
+                let mut claims = vec![Claim { node: me, heard: true, cards: &cards }];
+                claims.extend(peers.iter().zip(&theirs).map(|((p, ..), cards)| Claim { node: &p.fingerprint, heard: self.is_heard(&p.fingerprint), cards }));
+                let mut holders = self.holders.lock().unwrap();
+                let holders = holders.entry(id.clone()).or_default();
+                let good = holders.settle(&claims);
+                let kept = good.get(me).map(Vec::as_slice).unwrap_or_default();
+                for p in plugs.iter().filter(|p| p.network == d.name) {
+                    let Some(Ok(ips)) = out.get(&(p.vm, p.network.clone())) else { continue };
+                    if !kept.iter().any(|c| c.mac == p.mac && c.ips == *ips) {
+                        let who = holders.holder(&p.mac).filter(|n| *n != me).map_or("another node".into(), |n| nodes.name(n));
+                        out.insert((p.vm, p.network.clone()), Err(format!("a machine of {who} has the same card or address")));
+                    }
+                }
+                let peers: Vec<_> = peers.iter().map(|(p, (key, port), at, _)| json!({
+                    "name": p.name, "key": key, "endpoint": at.map(|ip| SocketAddr::new(ip, *port)),
+                    "cards": good.get(&p.fingerprint).into_iter().flatten().map(|c| json!({ "mac": c.mac, "ips": c.ips, "any_address": c.any_address })).collect::<Vec<_>>(),
+                })).collect();
+                agreed.push(json!({
+                    "id": id, "name": d.name, "vni": d.vni, "cidr": d.cidr, "mtu": d.mtu, "gateway": d.gateway, "dns": d.dns,
+                    "groups": d.groups, "rules": d.rules, "peers": peers,
+                }));
+                mine.insert(id.clone(), cards);
+            }
+            Ok(())
+        })?;
+        let mut before = self.mine.lock().unwrap();
+        if *before != mine {
+            *before = mine;
+            self.changed.notify_one();
+        }
+        Ok((out, json!({ "networks": agreed })))
+    }
+
+    fn hello(&self, me: &str, to: &str) -> Hello {
+        let (s, mine) = (self.state(), self.mine.lock().unwrap().clone());
+        let told = |id: &String| s.heard.get(to).and_then(|h| h.networks.get(id));
+        // Also to whoever is no longer in it: that is how it knows.
+        let networks = s.networks.iter().filter(|(id, e)| e.accepted && (e.definition.member(to).is_some() || told(id).is_some())).map(|(id, e)| {
+            let both = e.definition.member(to).is_some() && e.definition.member(me).is_some() && told(id).is_some_and(|t| t.accepted);
+            Said { definition: e.definition.clone(), cards: if both { mine.get(id).cloned().unwrap_or_default() } else { vec![] } }
+        });
+        let module = self.module.lock().unwrap();
+        let key = module["key"].as_str().map(String::from).zip(module["port"].as_u64().and_then(|p| p.try_into().ok()));
+        Hello { key, networks: networks.collect() }
+    }
+
+    /// Returns whether anything is no longer as it was.
+    fn hear(&self, me: &str, from: &str, at: Option<IpAddr>, h: Hello) -> Result<bool> {
+        self.last.lock().unwrap().insert(from.into(), Instant::now());
+        let ((), changed) = self.change(|s| {
+            let known = s.heard.entry(from.into()).or_default();
+            known.key = h.key.filter(|(k, port)| is_hex(k, 64) && *port > 0);
+            known.at = at.map(|a| a.to_canonical()).or(known.at);
+            known.networks.clear();
+            let mut said = BTreeSet::new();
+            for n in h.networks.into_iter().take(MAX_NETWORKS) {
+                let d = n.definition;
+                let id = d.id.clone();
+                let good = d.check().is_ok() && n.cards.len() <= MAX_CARDS && n.cards.iter().all(|c| c.check(&d));
+                if !good || !said.insert(id.clone()) {
+                    continue;
+                }
+                let accepted = d.member(me).is_some() && d.member(from).is_some();
+                let full = s.networks.len() >= MAX_NETWORKS;
+                match s.networks.get_mut(&id) {
+                    None if !accepted || full => continue,
+                    None => {
+                        let new = Joined { definition: d.clone(), accepted: false, from: Some(from.into()), addresses: Default::default(), resting: Default::default(), conflicts: Default::default() };
+                        s.networks.insert(id.clone(), new);
+                    }
+                    Some(e) if !e.accepted => {
+                        if compare(&e.definition, &d) != Order::Ahead {
+                            (e.definition, e.from) = (d.clone(), Some(from.into()));
+                        }
+                    }
+                    Some(e) if !e.definition.is_same_network(&d) => continue,
+                    // Only a node of the network may change it. One that was taken out is told so.
+                    Some(e) if e.definition.member(from).is_none() => {
+                        s.heard.entry(from.into()).or_default().networks.insert(id, Told { accepted: false, version: d.version, cards: vec![] });
+                        continue;
+                    }
+                    Some(e) => {
+                        match compare(&e.definition, &d) {
+                            Order::Behind => e.definition = d.clone(),
+                            Order::Conflict => drop(e.conflicts.insert(from.into(), d.clone())),
+                            Order::Same | Order::Ahead => drop(e.conflicts.remove(from)),
+                        }
+                        let now = &e.definition;
+                        e.conflicts.retain(|n, c| now.member(n).is_some() && compare(now, c) == Order::Conflict);
+                    }
+                }
+                s.heard.entry(from.into()).or_default().networks.insert(id, Told { accepted, version: d.version, cards: n.cards });
+            }
+            // An invitation lasts for as long as whoever made it holds to it.
+            s.networks.retain(|id, e| e.accepted || e.from.as_deref() != Some(from) || said.contains(id) && e.definition.member(me).is_some());
+            Ok(())
+        })?;
+        Ok(changed)
+    }
+
+    /// Lets go of the addresses that nobody has any more.
+    fn rest(&self, me: &str) -> Result<()> {
+        let mut unclaimed = self.unclaimed.lock().unwrap();
+        self.change(|s| {
+            unclaimed.retain(|(id, ip), _| s.networks.get(id).is_some_and(|e| e.resting.contains(ip)));
+            for (id, e) in &mut s.networks {
+                let told: Vec<_> = s.heard.iter().filter(|(n, _)| *n != me).filter_map(|(n, h)| Some((n, h.networks.get(id)?))).filter(|(_, t)| t.accepted).collect();
+                let all = told.iter().all(|(n, _)| self.is_heard(n));
+                e.resting.retain(|ip| {
+                    let at = (id.clone(), *ip);
+                    if !all || told.iter().any(|(_, t)| t.cards.iter().any(|c| c.ips.contains(ip))) {
+                        unclaimed.remove(&at);
+                        return true;
+                    }
+                    !told.is_empty() && unclaimed.entry(at).or_insert_with(Instant::now).elapsed() < REST
+                });
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+impl Manager {
+    /// Hands the module the networks between nodes. Without any, nobody misses it.
+    pub(super) async fn share_networks(&self, net: &crate::networks::Net, body: &Value) -> Result<()> {
+        match net.call("PUT", "/v1/vm/shared", body, 60).await {
+            Ok(v) => {
+                let known = std::mem::replace(&mut *self.shared.module.lock().unwrap(), v)["key"].is_string();
+                if !known {
+                    self.shared.changed.notify_one();
+                }
+                Ok(())
+            }
+            Err(_) if body["networks"].as_array().is_none_or(Vec::is_empty) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Names and addresses, to choose one for a card.
+    pub fn shared_names(&self) -> Value {
+        self.shared.state().networks.values().filter(|e| e.accepted).map(|e| json!({ "name": e.definition.name, "cidrs": [e.definition.cidr] })).collect()
+    }
+
+    /// Cards of a network between nodes have an address of their own, because each node numbers its
+    /// machines by itself. Those that were already there keep theirs.
+    pub(super) fn give_macs(&self, of: u32, settings: &mut Settings, before: &[Socket]) {
+        let s = self.shared.state();
+        for c in &mut settings.networks {
+            let Network::Named { network, .. } = &c.network else { continue };
+            let same = |b: &Socket| b.slot == c.slot && matches!(&b.network, Network::Named { network: n, .. } if n == network);
+            if c.mac.as_ref().is_none_or(|m| m.of != of) && Shared::named(&s, network).is_some() && !before.iter().any(same) {
+                c.mac = CardMac::random(of);
+            }
+        }
+    }
+
+    /// A copy of a machine may have on another node one with the same card: before starting for the
+    /// first time it can still change.
+    pub(super) fn settle_macs(&self, e: &Entry, vm: &mut Vm) -> Result<()> {
+        let s = self.shared.state();
+        let mut new = vm.clone();
+        for i in 0..new.settings.networks.len() {
+            let c = &new.settings.networks[i];
+            let Network::Named { network, .. } = &c.network else { continue };
+            let (mac, Some(n)) = (new.mac(c), Shared::named(&s, network)) else { continue };
+            let there = s.heard.values().filter_map(|h| h.networks.get(&n.definition.id)).any(|t| t.cards.iter().any(|c| c.mac == mac));
+            if there && c.mac.is_none() {
+                new.settings.networks[i].mac = CardMac::random(new.address_of.unwrap_or(new.id));
+            }
+        }
+        if new.settings != vm.settings {
+            self.save(e, new.clone())?;
+            *vm = new;
+        }
+        Ok(())
+    }
+
+    /// Why a machine would be cut off on another node. For the source of a migration.
+    pub(super) fn cut_off_at(&self, node: &str, vm: &Vm) -> Vec<String> {
+        let s = self.shared.state();
+        let names = vm.settings.networks.iter().filter_map(|c| if let Network::Named { network, .. } = &c.network { Shared::named(&s, network) } else { None });
+        let why = |e: Joined| {
+            let (name, h) = (&e.definition.name, s.heard.get(node));
+            if !h.is_some_and(|h| h.networks.get(&e.definition.id).is_some_and(|t| t.accepted)) {
+                return Some(format!("Network {name} does not reach that node, or it has not been accepted there"));
+            }
+            let key = h.and_then(|h| h.key.as_ref()).map(|k| k.0.as_str());
+            let module = self.shared.module.lock().unwrap();
+            let contact = module["nodes"].as_array().into_iter().flatten().find(|n| n["key"].as_str() == key).map(|n| n["contact"]["connected"] == true);
+            (contact != Some(true)).then(|| format!("The two nodes do not hear each other through network {name}: look at it in Networks"))
+        };
+        names.filter_map(why).collect()
+    }
+
+    /// Whether a machine that wants to come is on the same network at its node. For the target.
+    pub(super) fn is_known_there(&self, vm: &Vm, card: &Socket, name: &str) -> Option<bool> {
+        let s = self.shared.state();
+        let e = Shared::named(&s, name)?;
+        let mac = vm.mac(card);
+        Some(s.heard.values().filter_map(|h| h.networks.get(&e.definition.id)).any(|t| t.cards.iter().any(|c| c.mac == mac)))
+    }
+
+    // ---- With the other nodes ----
+
+    async fn greet(&self, peer: &Peer) -> anyhow::Result<bool> {
+        let mut link = self.nodes.connect_as(peer, Some(PROTOCOL)).await?;
+        let (tcp, tls) = link.0.get_ref().get_ref();
+        anyhow::ensure!(tls.alpn_protocol() == Some(PROTOCOL), "{} has an older version of Oxhive", peer.name);
+        let at = tcp.peer_addr()?.ip();
+        let talk = async {
+            link.send(&self.shared.hello(&self.nodes.fingerprint, &peer.fingerprint)).await?;
+            link.receive::<Hello>().await
+        };
+        let theirs = tokio::time::timeout(ANSWER, talk).await.context("it does not answer")??;
+        self.shared.hear(&self.nodes.fingerprint, &peer.fingerprint, Some(at), theirs).map_err(|e| anyhow::anyhow!(e.message))
+    }
+
+    /// The other side of `greet`.
+    pub(crate) async fn greeted(&self, peer: Peer, mut link: Link) {
+        let talk = async {
+            // Where it calls from only counts if nobody said where it is.
+            let at = link.0.get_ref().get_ref().0.peer_addr().ok().map(|a| a.ip()).filter(|_| peer.address.is_none());
+            let theirs = link.receive::<Hello>().await?;
+            let changed = self.shared.hear(&self.nodes.fingerprint, &peer.fingerprint, at, theirs).map_err(|e| anyhow::anyhow!(e.message))?;
+            link.send(&self.shared.hello(&self.nodes.fingerprint, &peer.fingerprint)).await?;
+            anyhow::Ok(changed)
+        };
+        if let Ok(Ok(true)) = tokio::time::timeout(ANSWER, talk).await {
+            self.spread();
+        }
+    }
+
+    /// Something changed: the module and the other nodes have to know.
+    fn spread(&self) {
+        self.check_ports();
+        self.shared.changed.notify_one();
+    }
+
+    pub async fn watch_shared(self: Arc<Self>) {
+        let m = self.clone();
+        let _ = self.nodes.networks.set(Arc::new(move |peer, link| {
+            let m = m.clone();
+            Box::pin(async move { m.greeted(peer, link).await })
+        }));
+        loop {
+            let peers = self.nodes.peers();
+            let heard = join_all(peers.iter().filter(|p| p.address.is_some()).map(|p| self.greet(p))).await;
+            if heard.into_iter().any(|r| r.unwrap_or(false)) {
+                self.spread();
+            }
+            if let Err(e) = self.shared.rest(&self.nodes.fingerprint) {
+                eprintln!("Warning: cannot write down the networks between nodes. {}", e.message);
+            }
+            let idle = self.shared.state.lock().unwrap().networks.is_empty();
+            let _ = tokio::time::timeout(if idle { IDLE_ROUND } else { ROUND }, self.shared.changed.notified()).await;
+            // Several changes usually come together.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    // ---- What people do ----
+
+    /// The networks between nodes, seen from this one.
+    pub async fn shared_view(&self) -> Value {
+        let me = &self.nodes.fingerprint;
+        let mut fault = None;
+        match self.net() {
+            Some(net) => match net.call("GET", "/v1/vm/shared", &Value::Null, 15).await {
+                Ok(v) => *self.shared.module.lock().unwrap() = v,
+                Err(e) => fault = Some(e.message),
+            },
+            None => fault = Some("The network module is not configured on this node".into()),
+        }
+        let (s, mine, module) = (self.shared.state(), self.shared.mine.lock().unwrap().clone(), self.shared.module.lock().unwrap().clone());
+        let list = |k: &str| module[k].as_array().cloned().unwrap_or_default();
+        let networks = s.networks.iter().map(|(id, e)| {
+            let d = &e.definition;
+            let members = d.members.iter().map(|m| {
+                let (h, own) = (s.heard.get(&m.fingerprint), m.fingerprint == *me);
+                let told = h.and_then(|h| h.networks.get(id));
+                let key = h.and_then(|h| h.key.as_ref()).map(|k| k.0.as_str());
+                let accepted = if own { e.accepted } else { told.is_some_and(|t| t.accepted) };
+                let contact = list("nodes").into_iter().find(|n| key.is_some() && n["key"].as_str() == key).map(|n| n["contact"].clone());
+                json!({
+                    "fingerprint": m.fingerprint, "name": self.nodes.peer(&m.fingerprint).map_or(m.name.clone(), |p| p.name), "me": own,
+                    "paired": own || self.nodes.peer(&m.fingerprint).is_ok(), "accepted": accepted, "heard": own || self.shared.is_heard(&m.fingerprint),
+                    "contact": contact.filter(|_| accepted), "version": told.map(|t| t.version),
+                    "cards": if own { mine.get(id).cloned().unwrap_or_default() } else { told.map(|t| t.cards.clone()).unwrap_or_default() },
+                })
+            });
+            let problems = list("networks").into_iter().find(|n| n["id"] == **id).map(|n| n["problems"].clone());
+            let conflicts = e.conflicts.iter().map(|(n, c)| json!({ "node": n, "name": self.nodes.name(n), "definition": c }));
+            json!({
+                "id": id, "revision": d.hash(), "definition": d, "accepted": e.accepted, "from": e.from.as_ref().map(|f| self.nodes.name(f)),
+                "member": d.member(me).is_some(), "members": members.collect::<Vec<_>>(), "conflicts": conflicts.collect::<Vec<_>>(),
+                "problems": problems.unwrap_or(json!([])), "giver": d.giver(),
+            })
+        });
+        json!({
+            "me": me, "fault": fault, "port": module["port"], "networks": networks.collect::<Vec<_>>(),
+            "nodes": self.nodes.peers().into_iter().map(|p| json!({ "name": p.name, "fingerprint": p.fingerprint })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Puts it in place; if this node cannot have it, everything stays as it was.
+    async fn try_shared(&self, id: &str, before: Option<Joined>) -> Result<()> {
+        let wrong = match self.sync_ports().await {
+            Err(e) => Some(e.message),
+            Ok(_) => {
+                let module = self.shared.module.lock().unwrap();
+                let mine = module["networks"].as_array().into_iter().flatten().find(|n| n["id"] == *id);
+                let problems: Vec<_> = mine.and_then(|n| n["problems"].as_array()).into_iter().flatten().filter_map(Value::as_str).collect();
+                (!problems.is_empty()).then(|| problems.join(". "))
+            }
+        };
+        if let Some(why) = wrong {
+            self.shared.change(|s| {
+                match before {
+                    Some(b) => s.networks.insert(id.into(), b),
+                    None => s.networks.remove(id),
+                };
+                Ok(())
+            })?;
+            self.check_ports();
+            return Err(Error::conflict(why));
+        }
+        self.spread();
+        Ok(())
+    }
+
+    /// The name is free here: machines choose their network by it.
+    async fn require_free_name(&self, id: &str, name: &str) -> Result<()> {
+        let net = self.net().ok_or_else(|| Error::conflict("The network module (oxhive-net) is not configured on this node"))?;
+        let state = net.call("GET", "/v1/vm/state", &Value::Null, 15).await?;
+        let own = state["intent"]["networks"].as_array().into_iter().flatten().any(|n| n["name"] == *name);
+        if own || Shared::named(&self.shared.state(), name).is_some_and(|e| e.definition.id != id) {
+            return Err(Error::conflict(format!("This node already has a network called {name}")));
+        }
+        Ok(())
+    }
+
+    pub async fn create_shared(&self, n: NewShared) -> Result<String> {
+        let mut number = [0; 3];
+        getrandom::fill(&mut number).map_err(|e| Error::conflict(e.to_string()))?;
+        let me = self.nodes.fingerprint.clone();
+        // For those that are not paired with this one.
+        let name = sysinfo::System::host_name().filter(|n| crate::model::is_safe_name(n, 63)).unwrap_or_else(|| "node-1".into());
+        let mut members = vec![Member { fingerprint: me.clone(), name, share: 0 }];
+        for f in n.members.iter().filter(|f| **f != me) {
+            members.push(Member { fingerprint: f.clone(), name: self.nodes.peer(f)?.name, share: members.len().try_into().unwrap_or(u8::MAX) });
+        }
+        let d = Definition {
+            id: crate::auth::random_hex(16)?, name: n.name, cidr: n.cidr, shares: n.shares, mtu: n.mtu,
+            vni: u32::from_be_bytes([0, number[0], number[1], number[2]]).max(1), version: 1, history: vec![],
+            next_share: members.len().try_into().unwrap_or(u8::MAX), members, former: vec![], gateway: n.gateway, dns: n.dns, groups: vec![], rules: vec![],
+        };
+        if d.members.len() > d.shares.into() {
+            return Err(Error::bad("Divide the range into at least as many parts as nodes"));
+        }
+        d.check().map_err(Error::bad)?;
+        self.require_free_name(&d.id, &d.name).await?;
+        let (id, name) = (d.id.clone(), d.name.clone());
+        let new = Joined { definition: d, accepted: true, from: None, addresses: Default::default(), resting: Default::default(), conflicts: Default::default() };
+        self.shared.change(|s| Ok(s.networks.insert(id.clone(), new)))?;
+        self.try_shared(&id, None).await?;
+        Ok(name)
+    }
+
+    pub async fn accept_shared(&self, id: &str) -> Result<()> {
+        let before = found(&mut self.shared.state(), id)?.clone();
+        if before.accepted {
+            return Ok(());
+        }
+        self.require_free_name(id, &before.definition.name).await?;
+        self.shared.change(|s| {
+            found(s, id)?.accepted = true;
+            Ok(())
+        })?;
+        self.try_shared(id, Some(before)).await
+    }
+
+    /// `revision` is that of the version that was seen, so that nobody overwrites another one.
+    pub fn edit_shared(&self, id: &str, revision: &str, e: SharedEdit) -> Result<()> {
+        let me = &self.nodes.fingerprint;
+        self.shared.change(|s| {
+            let j = found(s, id)?;
+            if j.definition.hash() != revision {
+                return Err(Error::conflict("Somebody changed the network in the meantime. Look at it again before going on."));
+            }
+            if !j.accepted || j.definition.member(me).is_none() {
+                return Err(Error::conflict("This node is not in the network"));
+            }
+            if !j.conflicts.is_empty() {
+                return Err(Error::conflict("There are two versions of this network: choose one before changing it"));
+            }
+            if !e.members.contains(me) {
+                return Err(Error::bad("To take this node out of the network, leave it instead"));
+            }
+            j.definition = j.definition.edited(e, |f| self.nodes.peer(f).ok().map(|p| p.name)).map_err(Error::bad)?;
+            Ok(())
+        })?;
+        self.spread();
+        Ok(())
+    }
+
+    /// Ends a conflict with what this node has or with what the other one does.
+    pub fn resolve_shared(&self, id: &str, revision: &str, node: &str, ours: bool) -> Result<()> {
+        self.shared.change(|s| {
+            let j = found(s, id)?;
+            if j.definition.hash() != revision {
+                return Err(Error::conflict("Somebody changed the network in the meantime. Look at it again before going on."));
+            }
+            let theirs = j.conflicts.remove(node).ok_or_else(|| Error::conflict("There is no longer another version of this network on that node"))?;
+            j.definition = if ours { j.definition.settled(&theirs) } else { theirs.settled(&j.definition) };
+            j.definition.check().map_err(Error::bad)
+        })?;
+        self.spread();
+        Ok(())
+    }
+
+    /// Leaves the network, or turns the invitation down. The other nodes go on with it.
+    pub fn leave_shared(&self, id: &str) -> Result<()> {
+        let e = found(&mut self.shared.state(), id)?.clone();
+        let on = |vm: &Vm| vm.settings.networks.iter().any(|c| matches!(&c.network, Network::Named { network, .. } if *network == e.definition.name));
+        let users: Vec<_> = self.entries().iter().map(|e| e.vm()).chain(self.arriving()).filter(|vm| e.accepted && on(vm)).map(|vm| vm.settings.name).collect();
+        if !users.is_empty() {
+            return Err(Error::conflict(format!("Network {} has cards of {}; move them to another one first", e.definition.name, users.join(", "))));
+        }
+        self.shared.change(|s| Ok(s.networks.remove(id)))?;
+        self.spread();
+        Ok(())
+    }
+}

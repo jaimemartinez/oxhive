@@ -1,12 +1,13 @@
 //! Reads the node and runs the steps with iproute2 and nftables.
 
 use crate::error::{Error, Result};
-use crate::model::{BRIDGE, TAP, VLAN, VXLAN};
-use crate::plan::{ALIAS, Filter, Link, LinkKind, NodeState, Step};
+use crate::model::{BRIDGE, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
+use crate::plan::{ALIAS, Filter, Link, LinkKind, Mesh, NodeState, Step};
 use crate::rules::{MARK, RESET, TABLE};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Iface {
@@ -54,6 +55,8 @@ pub struct Raw {
     pub owners: BTreeMap<String, u32>,
     /// `nft -j list table` and `nft list table` of those of our tables that exist.
     pub tables: Vec<(String, String)>,
+    /// What WireGuard says of the interface between nodes, without its address.
+    pub mesh: Option<Mesh>,
 }
 
 /// `ip -j` may print nothing when there are no results.
@@ -80,7 +83,7 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
             carrier: flag(l, "LOWER_UP"),
             physical: l["link_type"] == "ether" && matches!(l["linkinfo"]["info_kind"].as_str(), None | Some("bond" | "team")),
         };
-        let prefixed = [BRIDGE, VLAN, VXLAN, TAP].iter().any(|p| name.starts_with(p));
+        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER].iter().any(|p| name.starts_with(p));
         let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
         match owned.then(|| link_kind(l, raw.owners.get(&name))).flatten() {
             Some(kind) => {
@@ -88,7 +91,7 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
                     env.in_use.insert(name.clone());
                 }
                 let peers = BTreeSet::new();
-                state.links.insert(name, Link { kind, mtu: iface.mtu, master: iface.master, up: iface.up, peers });
+                state.links.insert(name, Link { kind, mtu: iface.mtu, master: iface.master, up: iface.up, isolated: l["linkinfo"]["info_slave_data"]["isolated"] == true, peers });
             }
             None => {
                 env.ifaces.insert(name, iface);
@@ -112,7 +115,17 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
             env.members.entry(b.clone()).or_default().push(name.clone());
         }
     }
+    if state.links.contains_key(MESH) {
+        let addresses = array(&raw.addresses)?;
+        let own = addresses.iter().filter(|a| a["ifname"] == MESH).flat_map(|a| a["addr_info"].as_array().into_iter().flatten());
+        let mut mesh = raw.mesh.clone().unwrap_or_default();
+        mesh.address = own.filter(|i| i["scope"] == "global").find_map(|i| i["local"].as_str()?.parse().ok());
+        state.mesh = Some(mesh);
+    }
     protect(raw, &links, &mut env)?;
+    if state.links.contains_key(MESH) {
+        env.protected.remove(MESH); // its address is not for managing the node
+    }
     state.filter = parse_filter(raw, &mut env)?;
     Ok((state, env))
 }
@@ -135,6 +148,13 @@ fn link_kind(l: &Value, owner: Option<&u32>) -> Option<LinkKind> {
             local: data["local"].as_str().and_then(|s| s.parse().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED),
             port: data["port"].as_u64()?.try_into().ok()?,
         }),
+        "wireguard" => Some(LinkKind::Mesh),
+        "geneve" => Some(LinkKind::Tunnel {
+            vni: data["id"].as_u64()?.try_into().ok()?,
+            remote: data["remote6"].as_str()?.parse().ok()?,
+            port: data["port"].as_u64()?.try_into().ok()?,
+        }),
+        "tun" if l["ifname"].as_str()?.starts_with(GIVER) => Some(LinkKind::Giver),
         "tun" => Some(LinkKind::Tap { owner: *owner? }),
         _ => None,
     }
@@ -249,7 +269,10 @@ impl Host for Simulated {
 }
 
 /// The real node.
-pub struct SystemHost;
+pub struct SystemHost {
+    /// File with the private key of the node; only read when it has to go to the kernel.
+    pub key: PathBuf,
+}
 
 #[cfg(not(target_os = "linux"))]
 impl Host for SystemHost {
@@ -273,6 +296,7 @@ fn unsupported() -> Error {
 mod linux {
     use super::*;
     use crate::plan::Tool;
+    use crate::wg;
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -349,6 +373,9 @@ mod linux {
                     raw.owners.insert(name, uid);
                 }
             }
+            if array(&raw.links)?.iter().any(|l| l["ifname"] == MESH && l["linkinfo"]["info_kind"] == "wireguard") {
+                raw.mesh = Some(wg::read(MESH)?);
+            }
             let (state, mut env) = parse(&raw, mine)?;
             if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables").is_ok_and(|s| s.trim() == "1") {
                 env.warnings.push(
@@ -361,21 +388,42 @@ mod linux {
 
         fn run(&self, steps: &[Step]) -> Result<()> {
             let mut batches: Vec<(Tool, String)> = Vec::new();
-            for (tool, input) in steps.iter().map(Step::command) {
+            let flush = |batches: &mut Vec<(Tool, String)>| -> Result<()> {
+                for (tool, input) in batches.drain(..) {
+                    match tool {
+                        Tool::Ip => exec("ip", &["-batch", "-"], &input)?,
+                        Tool::Bridge => exec("bridge", &["-batch", "-"], &input)?,
+                        Tool::Nft => exec("nft", &["-f", "-"], &input)?,
+                        Tool::WireGuard => String::new(),
+                    };
+                }
+                Ok(())
+            };
+            for step in steps {
+                let (tool, input) = step.command();
+                if tool == Tool::WireGuard {
+                    flush(&mut batches)?;
+                    match step {
+                        Step::MeshKey { key, port } => {
+                            let (private, public) = crate::engine::read_key(&self.key)?;
+                            if public != *key {
+                                return Err(Error::internal("The key of this node is not the one that was asked for"));
+                            }
+                            wg::set_key(MESH, &private, *port)?;
+                        }
+                        Step::MeshPeer { key, endpoint } => wg::set_peer(MESH, key, *endpoint)?,
+                        Step::MeshForget { key } => wg::remove_peer(MESH, key)?,
+                        _ => {}
+                    }
+                    continue;
+                }
                 match batches.last_mut() {
                     // Each nft load is its own transaction.
                     Some((t, text)) if *t == tool && tool != Tool::Nft => text.push_str(&input),
                     _ => batches.push((tool, input)),
                 }
             }
-            for (tool, input) in batches {
-                match tool {
-                    Tool::Ip => exec("ip", &["-batch", "-"], &input)?,
-                    Tool::Bridge => exec("bridge", &["-batch", "-"], &input)?,
-                    Tool::Nft => exec("nft", &["-f", "-"], &input)?,
-                };
-            }
-            Ok(())
+            flush(&mut batches)
         }
     }
 }

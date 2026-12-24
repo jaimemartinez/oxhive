@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::model::*;
-use crate::plan::{Filter, Link, LinkKind, NodeState};
+use crate::plan::{Filter, Link, LinkKind, Mesh, NodeState};
 use crate::rules::{Action, Chain, Cond, FORWARD, Line, Ruleset};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -26,6 +26,9 @@ pub struct NodeConfig {
 
 const DHCP_REQUEST: Service = Service::Udp(67, 67);
 const DHCP_REPLY: Service = Service::Udp(68, 68);
+/// Packets per second to everybody, from a card and from another node.
+const LOUD_CARD: u32 = 200;
+const LOUD_NODE: u32 = 2000;
 const DEFAULT_DENY: &str = "no rule allows it";
 
 pub fn compile(desired: &Desired, node: &str) -> Result<NodeConfig> {
@@ -39,11 +42,24 @@ pub fn compile(desired: &Desired, node: &str) -> Result<NodeConfig> {
     let mut state = NodeState::default();
     for n in &nets {
         let mtu = desired.mtu(n);
-        let link = |kind, master| Link { kind, mtu, master, up: true, peers: Default::default() };
+        let link = |kind, master| Link { kind, mtu, master, up: true, isolated: false, peers: Default::default() };
         state.links.insert(n.bridge(), link(LinkKind::Bridge, None));
+        if let Some(s) = n.shared() {
+            state.links.insert(n.giver_tap(), link(LinkKind::Giver, Some(n.bridge())));
+            for p in &s.peers {
+                // What comes from a node never goes on to another: there is no way to make a loop.
+                let kind = LinkKind::Tunnel { vni: s.vni, remote: p.key.address(), port: TUNNEL_PORT };
+                state.links.insert(p.tunnel(&n.name), Link { isolated: true, ..link(kind, Some(n.bridge())) });
+                let mesh = state.mesh.get_or_insert_with(|| Mesh { key: Some(s.key), port: s.port, address: Some(s.key.address()), peers: Default::default() });
+                let known = mesh.peers.entry(p.key).or_default();
+                *known = known.or(p.endpoint);
+                let below = state.links.entry(MESH.into()).or_insert_with(|| Link { kind: LinkKind::Mesh, mtu: 1280, master: None, up: true, isolated: false, peers: Default::default() });
+                below.mtu = below.mtu.max(mtu + TUNNEL_OVERHEAD);
+            }
+        }
         let Some(uplink) = n.uplink(node) else { continue };
         match &n.kind {
-            Kind::Local { .. } => {}
+            Kind::Local { .. } | Kind::Shared(_) => {}
             Kind::Vlan { vlan: None, .. } => {
                 state.attached.insert(uplink, n.bridge());
             }
@@ -69,7 +85,7 @@ pub fn compile(desired: &Desired, node: &str) -> Result<NodeConfig> {
     for (n, p) in &ports {
         if let Some(plug) = p.plug.as_ref().filter(|x| x.node == node) {
             let kind = LinkKind::Tap { owner: plug.owner };
-            let l = Link { kind, mtu: desired.mtu(n), master: Some(n.bridge()), up: true, peers: Default::default() };
+            let l = Link { kind, mtu: desired.mtu(n), master: Some(n.bridge()), up: true, isolated: false, peers: Default::default() };
             state.links.insert(p.tap(), l);
         }
     }
@@ -98,6 +114,92 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
             outputs.insert(u, None);
         }
     }
+    // Those of other nodes have the same protections here, whatever their node lets out.
+    let remote: Vec<(&Network, &SharedPeer, Port)> =
+        nets.iter().flat_map(|n| n.shared().into_iter().flat_map(|s| &s.peers).flat_map(move |p| p.ports(&n.name).map(move |c| (*n, p, c)))).collect();
+    let everyone: Vec<(&Network, &Port)> = ports.iter().copied().chain(remote.iter().map(|(n, _, p)| (*n, p))).collect();
+    let mut arriving = BTreeMap::new();
+    for (net, p) in ports {
+        let mine = format!("mac_{}", p.tap());
+        let mut macs: Vec<_> = everyone.iter().filter(|(n, o)| n.name == net.name && o.mac != p.mac).map(|(_, o)| o.mac).chain(net.giver().map(|g| g.0)).collect();
+        macs.sort();
+        macs.dedup();
+        let lines = match p.any_address {
+            false => vec![drop(vec![Cond::MacNot(p.mac)], "spoofed MAC")],
+            true if macs.is_empty() => vec![],
+            true => vec![drop(vec![Cond::MacIn(macs)], "MAC of another VM")],
+        };
+        chain("bridge", &mine, None, lines);
+        arriving.insert(p.tap(), mine);
+    }
+    for (net, s) in nets.iter().filter_map(|n| Some((*n, n.shared()?))) {
+        let (tap, Some((mac, ip))) = (net.giver_tap(), net.giver()) else { continue };
+        let (inbound, outbound) = (format!("in_{tap}"), format!("out_{tap}"));
+        let accept = |conds, note| Line::new(conds, Action::Accept, note);
+        let go = |conds, note| Line::new(conds, Action::Goto("deliver".into()), note);
+        chain("bridge", &inbound, None, vec![accept(vec![Cond::Arp], "ARP"), accept(vec![Cond::Service(DHCP_REQUEST)], "asks for its address"), drop(vec![], DEFAULT_DENY)]);
+        chain("bridge", &outbound, None, vec![
+            drop(vec![Cond::MacNot(mac)], "not whoever gives the addresses"),
+            drop(vec![Cond::Arp, Cond::ArpIpNotIn(vec![ip.into()])], "not its address"),
+            go(vec![Cond::Arp], "ARP"),
+            go(vec![Cond::Service(DHCP_REPLY)], "an address"),
+            drop(vec![], "it only gives addresses"),
+        ]);
+        inputs.insert(tap.clone(), outbound);
+        outputs.insert(tap, Some(inbound));
+        for p in &s.peers {
+            let (tunnel, cards) = (p.tunnel(&net.name), remote.iter().filter(|(n, q, _)| n.name == net.name && q.key == p.key).map(|r| &r.2));
+            let (from, mine) = (format!("from_{tunnel}"), format!("mac_{tunnel}"));
+            let of = |c: &Port| format!("out_{}", c.tap());
+            let known: BTreeMap<Mac, String> = cards.clone().map(|c| (c.mac, of(c))).collect();
+            let router = cards.clone().find(|c| c.any_address);
+            let mut lines = vec![
+                Line::new(vec![Cond::Broadcast], Action::DropOver(LOUD_NODE), "too many to everybody"),
+                drop(vec![Cond::Service(DHCP_REQUEST)], "each node gives its own addresses"),
+                drop(vec![Cond::Service(DHCP_REPLY)], "each node gives its own addresses"),
+            ];
+            let macs: Vec<_> = known.keys().copied().collect();
+            if !known.is_empty() {
+                lines.push(Line::new(vec![], Action::ByMac(known), "by its card"));
+            }
+            lines.push(match router {
+                Some(c) => Line::new(vec![], Action::Goto(of(c)), "through a router of that node"),
+                None => drop(vec![], "that node did not say it has this card"),
+            });
+            chain("bridge", &from, None, lines);
+            // Before the switch learns where it is, so that a false one does not divert anything.
+            let mut lines = vec![];
+            if !macs.is_empty() {
+                lines.push(accept(vec![Cond::MacIn(macs)], "a card of that node"));
+            }
+            match router {
+                Some(_) => {
+                    let mut others: Vec<_> = everyone.iter().filter(|(n, _)| n.name == net.name).map(|(_, o)| o.mac).chain([mac]).collect();
+                    others.sort();
+                    others.dedup();
+                    lines.push(drop(vec![Cond::MacIn(others)], "a card of another node"));
+                }
+                None => lines.push(drop(vec![], "that node did not say it has this card")),
+            }
+            chain("bridge", &mine, None, lines);
+            arriving.insert(tunnel.clone(), mine);
+            inputs.insert(tunnel.clone(), from);
+            outputs.insert(tunnel, Some("to_nodes".into()));
+        }
+    }
+    if nets.iter().any(|n| n.shared().is_some_and(|s| !s.peers.is_empty())) {
+        chain("bridge", "to_nodes", None, vec![
+            drop(vec![Cond::Service(DHCP_REQUEST)], "each node gives its own addresses"),
+            drop(vec![Cond::Service(DHCP_REPLY)], "each node gives its own addresses"),
+            Line::new(vec![], Action::Accept, "to another node"),
+        ]);
+    }
+    for (net, _, p) in &remote {
+        chain("bridge", &format!("out_{}", p.tap()), None, leaving(net, p, &everyone));
+    }
+    if !arriving.is_empty() {
+        chain("bridge", "arriving", Some("prerouting"), vec![Line::new(vec![], Action::ByInput(arriving), "by source")]);
+    }
     for (net, p) in ports {
         let (inbound, outbound) = (format!("in_{}", p.tap()), format!("out_{}", p.tap()));
         let mut lines = vec![
@@ -110,11 +212,15 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
         if p.dhcp_server {
             lines.push(Line::new(vec![Cond::Service(DHCP_REQUEST)], Action::Accept, "DHCP request to a server"));
         }
-        lines.extend(allowed(d, p));
+        lines.extend(allowed(d, net, p));
         lines.push(drop(vec![], DEFAULT_DENY));
         chain("bridge", &inbound, None, lines);
 
-        chain("bridge", &outbound, None, leaving(net, p, ports));
+        let mut lines = leaving(net, p, &everyone);
+        if net.shared().is_some() {
+            lines.insert(0, Line::new(vec![Cond::Broadcast], Action::DropOver(LOUD_CARD), "too many to everybody"));
+        }
+        chain("bridge", &outbound, None, lines);
         inputs.insert(p.tap(), outbound);
         outputs.insert(p.tap(), Some(inbound));
     }
@@ -151,6 +257,18 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
         }
         chain("inet", "tunnel_in", Some("input"), vec![drop(conds, "VXLAN from an unknown node")]);
     }
+    if let Some(address) = state.mesh.as_ref().and_then(|m| m.address) {
+        let port = |p| Cond::Service(Service::Udp(p, p));
+        chain("inet", "nodes_in", Some("input"), vec![
+            Line::new(vec![Cond::FromMesh, port(TUNNEL_PORT)], Action::Accept, "networks between nodes"),
+            Line::new(vec![Cond::FromMesh, port(PROBE_PORT)], Action::Accept, "whether the nodes hear each other"),
+            drop(vec![Cond::FromMesh], "nothing else of this node"),
+            drop(vec![Cond::ToMesh(address)], "not encrypted"),
+            drop(vec![port(TUNNEL_PORT)], "not encrypted"),
+            drop(vec![port(PROBE_PORT)], "not encrypted"),
+        ]);
+        chain("inet", "nodes_forward", Some("forward"), vec![drop(vec![Cond::FromMesh], "it leads nowhere else"), drop(vec![Cond::OutMesh], "it leads nowhere else")]);
+    }
     Ruleset(chains)
 }
 
@@ -159,12 +277,15 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
 fn leaving(net: &Network, p: &Port, ports: &[(&Network, &Port)]) -> Vec<Line> {
     let drop = |conds, note| Line::new(conds, Action::Drop, note);
     let go = |conds, note| Line::new(conds, Action::Goto("deliver".into()), note);
-    let others = || ports.iter().filter(|(n, o)| n.name == net.name && o.vm != p.vm).map(|(_, o)| o);
-    let mut fixed: Vec<Cidr> = others().flat_map(|o| &o.ips).map(|ip| (*ip).into()).collect();
+    let others = || ports.iter().filter(|(n, o)| n.name == net.name && o.vm != p.vm && o.mac != p.mac).map(|(_, o)| o);
+    let giver = net.giver();
+    let mut fixed: Vec<Cidr> = giver.iter().map(|g| g.1.into()).collect();
+    fixed.extend(others().flat_map(|o| &o.ips).map(|ip| Cidr::from(*ip)));
     let mut lines = Vec::new();
     if p.any_address {
-        let mut macs: Vec<_> = others().map(|o| o.mac).collect();
+        let mut macs: Vec<_> = others().map(|o| o.mac).chain(giver.map(|g| g.0)).collect();
         macs.sort();
+        macs.dedup();
         if !macs.is_empty() {
             lines.push(drop(vec![Cond::MacIn(macs.clone())], "MAC of another VM"));
             lines.push(drop(vec![Cond::Arp, Cond::ArpMacIn(macs)], "MAC of another VM in ARP"));
@@ -205,7 +326,17 @@ fn leaving(net: &Network, p: &Port, ports: &[(&Network, &Port)]) -> Vec<Line> {
 ///
 /// The source is recognised by its MAC: within a network it arrives intact even across
 /// nodes, and the source port has already prevented forging it.
-fn allowed(d: &Desired, to: &Port) -> Vec<Line> {
+fn allowed(d: &Desired, net: &Network, to: &Port) -> Vec<Line> {
+    if let Some(s) = net.shared() {
+        let of = |g: &str| s.groups.iter().find(|x| x.name == g).map(|g| &g.macs);
+        let mut rules: Vec<_> = s.rules.iter().filter(|r| of(&r.to).is_some_and(|m| m.contains(&to.mac))).collect();
+        rules.sort_by_key(|r| &r.name);
+        let from = |r: &Rule| match &r.from {
+            Source::Cidr(c) => Some(Cond::IpIn(vec![*c])),
+            Source::Group(g) => Some(of(g)?.iter().copied().filter(|m| *m != to.mac).collect::<Vec<_>>()).filter(|m| !m.is_empty()).map(Cond::MacIn),
+        };
+        return rules.into_iter().filter_map(|r| Some((r, from(r)?))).flat_map(|(r, from)| lines_of(r, from)).collect();
+    }
     let has = |g: &str, vm: &str| d.group(g).is_some_and(|g| g.vms.contains(vm));
     let mut rules: Vec<_> = d.rules.iter().filter(|r| has(&r.to, &to.vm)).collect();
     rules.sort_by_key(|r| &r.name);
@@ -227,14 +358,16 @@ fn allowed(d: &Desired, to: &Port) -> Vec<Line> {
                 Cond::MacIn(macs)
             }
         };
-        for s in &r.services {
-            out.push(Line {
-                conds: vec![from.clone(), Cond::Service(*s)],
-                action: Action::Accept,
-                note: format!("rule {}", r.name),
-                rule: Some(r.name.clone()),
-            });
-        }
+        out.extend(lines_of(r, from));
     }
     out
+}
+
+fn lines_of(r: &Rule, from: Cond) -> impl Iterator<Item = Line> {
+    r.services.iter().map(move |s| Line {
+        conds: vec![from.clone(), Cond::Service(*s)],
+        action: Action::Accept,
+        note: format!("rule {}", r.name),
+        rule: Some(r.name.clone()),
+    })
 }

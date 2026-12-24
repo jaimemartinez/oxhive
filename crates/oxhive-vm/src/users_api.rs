@@ -91,6 +91,13 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/networks/revert", Node(Administrator)),
     // It changes nothing, but it talks about any machine.
     ("POST", "/networks/explain", Node(Viewer)),
+    // It lists machines of every node.
+    ("GET", "/networks/shared", Node(Viewer)),
+    ("POST", "/networks/shared", Node(Administrator)),
+    ("PUT", "/networks/shared/{id}", Node(Administrator)),
+    ("DELETE", "/networks/shared/{id}", Node(Administrator)),
+    ("POST", "/networks/shared/{id}/accept", Node(Administrator)),
+    ("POST", "/networks/shared/{id}/resolve", Node(Administrator)),
     ("GET", "/modules", Node(Viewer)),
     // Alerts name any machine.
     ("GET", "/alerts", Node(Viewer)),

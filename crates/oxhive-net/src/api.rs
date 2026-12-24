@@ -5,7 +5,7 @@ use crate::engine::{Applied, Engine, Guard, Options, Preview};
 use crate::error::{Error, Result};
 use crate::explain::{Explanation, Query, explain};
 use crate::host::Host;
-use crate::manage::{Change, Impact, Limits, Machines, Overview, Plugged};
+use crate::manage::{AllAgreed, Change, Impact, Limits, Machines, Overview, Plugged, Spans};
 use crate::model::{Desired, Service};
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
@@ -74,6 +74,7 @@ pub fn vm_routes() -> Router<App> {
     Router::new()
         .route("/v1/vm/state", get(vm_state))
         .route("/v1/vm/ports", put(vm_ports))
+        .route("/v1/vm/shared", get(vm_spanning).put(vm_share))
         .route("/v1/vm/preview", post(vm_preview))
         .route("/v1/vm/change", post(vm_change))
         .route("/v1/vm/explain", post(vm_explain))
@@ -211,6 +212,15 @@ async fn vm_state(State(app): State<App>) -> Result<Json<Overview>> {
 async fn vm_ports(State(app): State<App>, s: String) -> Result<Json<Vec<Plugged>>> {
     let m: Machines = body(&s)?;
     blocking(move || app.engine.sync(&m, &app.limits)).await
+}
+
+async fn vm_spanning(State(app): State<App>) -> Result<Json<Spans>> {
+    blocking(move || app.engine.spanning(&app.limits)).await
+}
+
+async fn vm_share(State(app): State<App>, s: String) -> Result<Json<Spans>> {
+    let all: AllAgreed = body(&s)?;
+    blocking(move || app.engine.share(&all, &app.limits)).await
 }
 
 async fn vm_preview(State(app): State<App>, s: String) -> Result<Json<Impact>> {

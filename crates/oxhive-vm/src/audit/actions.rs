@@ -70,6 +70,11 @@ pub const ACTIONS: &[Action] = &[
     // Never refused: it is the way back.
     a("POST", "/networks/revert", Normal, "network.revert", "undo the network change", "undid the network change", &[]),
     quiet("POST", "/networks/explain"),
+    a("POST", "/networks/shared", Strict, "network.share", "create the network between nodes {name}", "created the network between nodes {name}", &["name", "cidr", "members"]),
+    a("PUT", "/networks/shared/{id}", Strict, "network.share_change", "change the network between nodes {id}", "changed the network between nodes {id}", &["change.members"]),
+    a("DELETE", "/networks/shared/{id}", Strict, "network.share_leave", "leave the network between nodes {id}", "left the network between nodes {id}", &[]),
+    a("POST", "/networks/shared/{id}/accept", Strict, "network.share_accept", "accept the network between nodes {id}", "accepted the network between nodes {id}", &[]),
+    a("POST", "/networks/shared/{id}/resolve", Strict, "network.share_resolve", "choose a version of the network between nodes {id}", "chose a version of the network between nodes {id}", &["node", "ours"]),
     a("POST", "/alerts/silences", Normal, "alert.silence", "silence the alert {target}", "silenced the alert {target} for {minutes} minutes", &["target", "minutes"]),
     a("DELETE", "/alerts/silences/{id}", Normal, "alert.unsilence", "end silence {id}", "ended silence {id}", &[]),
     a("POST", "/alerts/{key}/accept", Normal, "alert.accept", "accept the alert {key}", "accepted the alert {key}", &[]),
@@ -136,7 +141,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/networks", "/modules", "/alerts", "/vms", "/vms/{id}", "/nodes",
+    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/networks", "/networks/shared", "/modules", "/alerts", "/vms", "/vms/{id}", "/nodes",
     "/vms/{id}/links", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
 ];
 

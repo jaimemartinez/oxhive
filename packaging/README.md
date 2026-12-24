@@ -96,9 +96,13 @@ that runs as root, and the unit forbids it. NAT and published ports do work.
 `oxhive-machines.service` runs as the same user, without capabilities, network or devices.
 
 `oxhive-net` does need to change the network of the node, so it has its own unit,
-`oxhive-net.service`, which runs as root with only `CAP_NET_ADMIN`. It is **not enabled**: the
-machines do not use its networks yet. To try it: `sudo apt install nftables` and
+`oxhive-net.service`, which runs as root with only `CAP_NET_ADMIN`. It is **not enabled**: a node
+with only NAT does not need it. To use its networks: `sudo apt install nftables` and
 `sudo systemctl enable --now oxhive-net`.
+
+[Networks between nodes](../docs/NETWORKS.md) use UDP port 14790, which has to be open between them.
+To change it, the same on every node, add `--nodes-port`. The kernel loads `wireguard` and `geneve` by
+itself; the unit needs nothing else.
 
 `oxhive-volumes` creates the disks that are [LVM or ZFS volumes](../docs/STORAGE.md#lvm-and-zfs-volumes).
 It is **not enabled**, and does not start without `/etc/oxhive/volumes.toml`. It runs as root without

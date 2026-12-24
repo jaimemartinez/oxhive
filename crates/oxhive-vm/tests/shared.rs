@@ -1,0 +1,299 @@
+//! Networks between nodes: several whole nodes in one process, each with the real network module
+//! on a simulated machine. The traffic itself is tried in `spans_netns.rs` of oxhive-net.
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::connect_info::MockConnectInfo,
+    http::{Request, StatusCode, header},
+};
+use oxhive_net::{api as net_api, engine::Engine, host::Simulated, manage::Limits};
+use oxhive_vm::{api, auth, manager::Manager, modules::Modules, networks::Net, nodes::Peer, qemu::Tools, tasks::Tasks};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use tower::ServiceExt;
+
+struct Node {
+    app: Router,
+    manager: Arc<Manager>,
+    /// Module, ports, networks and the listener for the others.
+    running: Vec<JoinHandle<()>>,
+    data: PathBuf,
+    admin: String,
+    address: String,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.running.iter().for_each(JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+impl Node {
+    async fn new() -> Self {
+        oxhive_vm::qemu::keep_stdio_private();
+        let data = std::env::temp_dir().join(format!("oxhive-shared-{}", auth::random_hex(6).unwrap()));
+        std::fs::create_dir_all(data.join("net")).unwrap();
+        let token_file = data.join("net/token");
+        let token = net_api::load_token(&token_file).unwrap();
+        let host: net_api::DynHost = Box::<Simulated>::default();
+        let engine = Arc::new(Engine { host, dir: data.join("net"), node: "a".into() });
+        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, ..Limits::default() } });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let module = tokio::spawn(async move { axum::serve(l, module).await.unwrap() });
+
+        let (auth, password) = auth::Auth::load(&data).unwrap();
+        let manager = Manager::new(data.clone(), data.join("backups"), Tools::find(None).expect("these tests need QEMU installed"), vec!["tcg".into()]).unwrap();
+        manager.use_net(Net::Tcp { addr, token_file });
+        let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
+        let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
+        let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) })
+            .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
+        let mut n = Self { app, manager, running: vec![module], data, admin: String::new(), address: "127.0.0.1:0".into() };
+        n.listen(tasks).await;
+        let r = Request::post("/api/login").header(api::CSRF_HEADER, "1").header("content-type", "application/json");
+        let r = r.body(Body::from(json!({ "user": "admin", "password": password.unwrap() }).to_string())).unwrap();
+        let res = n.app.clone().oneshot(r).await.unwrap();
+        n.admin = res.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().into();
+        n
+    }
+
+    async fn listen(&mut self, tasks: Arc<Tasks>) {
+        let l = tokio::net::TcpListener::bind(&self.address).await.unwrap();
+        self.address = l.local_addr().unwrap().to_string();
+        let m = self.manager.clone();
+        self.running.push(tokio::spawn(async move { drop(m.serve_nodes(l, tasks).await) }));
+        self.running.push(tokio::spawn(self.manager.clone().watch_ports()));
+        self.running.push(tokio::spawn(self.manager.clone().watch_shared()));
+    }
+
+    /// Off for the others, though it can still be asked from here.
+    fn cut(&mut self) {
+        self.running.drain(1..).for_each(|t| t.abort());
+    }
+
+    async fn back(&mut self) {
+        let tasks = Arc::new(Tasks::load(self.data.join("other-tasks.jsonl")));
+        self.listen(tasks).await;
+    }
+
+    fn id(&self) -> &str {
+        &self.manager.nodes.fingerprint
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let r = Request::builder().method(method).uri(format!("/api{path}")).header(api::CSRF_HEADER, "1").header("cookie", &self.admin).header("content-type", "application/json");
+        let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
+        let res = self.app.clone().oneshot(r.body(body).unwrap()).await.unwrap();
+        let status = res.status();
+        (status, serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap_or(Value::Null))
+    }
+
+    async fn task(&self, method: &str, path: &str, body: Value) -> Result<(), String> {
+        let (status, body) = self.call(method, path, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{path}: {body}");
+        loop {
+            let t = self.call("GET", &format!("/tasks/{}", body["task"]), Value::Null).await.1;
+            match t["state"].as_str().unwrap() {
+                "ok" => return Ok(()),
+                "error" => return Err(t["message"].as_str().unwrap().into()),
+                _ => tokio::time::sleep(Duration::from_millis(30)).await,
+            }
+        }
+    }
+
+    /// Everything about its first network.
+    async fn net(&self) -> Value {
+        self.call("GET", "/networks/shared", Value::Null).await.1["networks"][0].clone()
+    }
+
+    async fn until(&self, what: &str, test: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..600 {
+            let n = self.net().await;
+            if test(&n) {
+                return n;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("did not happen: {what}: {}", self.net().await);
+    }
+
+    async fn machine(&self, id: u32, card: Value) {
+        let mut network = json!({ "mode": "named", "network": "red" });
+        network.as_object_mut().unwrap().extend(card.as_object().unwrap().clone());
+        let settings = json!({ "name": format!("m{id}"), "cores": 1, "memory_mib": 64, "networks": [network] });
+        self.task("POST", "/vms", json!({ "id": id, "settings": settings })).await.unwrap();
+    }
+
+    /// With the part of its version that `f` changes.
+    async fn edit(&self, f: impl FnOnce(&mut Value)) -> Result<(), String> {
+        let n = self.net().await;
+        let d = &n["definition"];
+        let members: Vec<_> = d["members"].as_array().unwrap().iter().map(|m| m["fingerprint"].clone()).collect();
+        let mut change = json!({ "gateway": d["gateway"], "dns": d["dns"], "members": members, "groups": d["groups"], "rules": d["rules"] });
+        f(&mut change);
+        self.task("PUT", &format!("/networks/shared/{}", n["id"].as_str().unwrap()), json!({ "revision": n["revision"], "change": change })).await
+    }
+
+    /// Addresses of the cards that it says `of` has.
+    async fn cards(&self, of: &Node) -> Vec<(String, String)> {
+        let n = self.net().await;
+        let m = n["members"].as_array().unwrap().iter().find(|m| m["fingerprint"] == of.id()).cloned().unwrap_or_default();
+        m["cards"].as_array().into_iter().flatten().map(|c| (c["mac"].as_str().unwrap().into(), c["ips"][0].as_str().unwrap_or("").into())).collect()
+    }
+}
+
+fn pair(all: &[&Node]) {
+    for a in all {
+        for (i, b) in all.iter().enumerate().filter(|(_, b)| b.id() != a.id()) {
+            a.manager.nodes.pair(Peer { name: format!("n{i}"), fingerprint: b.id().into(), address: Some(b.address.clone()) }).unwrap();
+        }
+    }
+}
+
+fn accepted(n: &Value, count: usize) -> bool {
+    n["members"].as_array().is_some_and(|m| m.iter().filter(|m| m["accepted"] == true).count() == count)
+}
+
+/// Two nodes with the network `red`, accepted by both.
+async fn two() -> (Node, Node, String) {
+    let (a, b) = tokio::join!(Node::new(), Node::new());
+    pair(&[&a, &b]);
+    a.task("POST", "/networks/shared", json!({ "name": "red", "cidr": "10.9.0.0/24", "members": [b.id()], "shares": 4 })).await.unwrap();
+    let n = b.until("the invitation arrives", |n| n["accepted"] == false).await;
+    let id = n["id"].as_str().unwrap().to_string();
+    b.task("POST", &format!("/networks/shared/{id}/accept"), Value::Null).await.unwrap();
+    for n in [&a, &b] {
+        n.until("both accepted", |n| accepted(n, 2)).await;
+    }
+    (a, b, id)
+}
+
+#[tokio::test]
+async fn nothing_is_shared_until_both_accept_and_no_address_is_given_twice() {
+    let (a, b) = tokio::join!(Node::new(), Node::new());
+    pair(&[&a, &b]);
+    a.task("POST", "/networks/shared", json!({ "name": "red", "cidr": "10.9.0.0/24", "members": [b.id()], "shares": 4 })).await.unwrap();
+    a.machine(100, json!({})).await;
+    let n = b.until("the invitation arrives", |n| n["accepted"] == false).await;
+    let id = n["id"].as_str().unwrap().to_string();
+    assert_eq!(b.cards(&a).await, [], "its machines are not told before");
+    assert_eq!(b.call("GET", "/networks", Value::Null).await.1["data"]["shared"], json!([]), "nor can it be chosen");
+    b.task("POST", &format!("/networks/shared/{id}/accept"), Value::Null).await.unwrap();
+    b.until("the card of the other one", |n| n["members"][0]["cards"][0]["ips"][0].is_string()).await;
+    assert_eq!(b.call("GET", "/networks", Value::Null).await.1["data"]["shared"][0]["name"], "red");
+
+    // The same number on both nodes, and yet another card and another address.
+    b.machine(100, json!({})).await;
+    a.until("the card of the other one", |n| n["members"][1]["cards"][0]["ips"][0].is_string()).await;
+    let (mine, theirs) = (a.cards(&a).await, a.cards(&b).await);
+    assert_eq!((mine.len(), theirs.len()), (1, 1));
+    assert_ne!(mine[0].0, theirs[0].0);
+    assert_eq!((mine[0].1.as_str(), theirs[0].1.as_str()), ("10.9.0.1", "10.9.0.64"));
+    assert_eq!((b.cards(&a).await, b.cards(&b).await), (mine, theirs));
+
+    // One chosen by hand cannot be of another node's part.
+    a.machine(101, json!({ "addresses": ["10.9.0.70"] })).await;
+    let e = a.task("POST", "/vms/101/power/start", Value::Null).await.unwrap_err();
+    assert!(e.contains("part of another node"), "{e}");
+
+    let e = a.task("DELETE", &format!("/networks/shared/{id}"), Value::Null).await.unwrap_err();
+    assert!(e.contains("cards of m100"), "{e}");
+    b.task("DELETE", "/vms/100", Value::Null).await.unwrap();
+    b.task("DELETE", &format!("/networks/shared/{id}"), Value::Null).await.unwrap();
+    a.until("the other one left", |n| accepted(n, 1)).await;
+
+    // The key of the module never shows up.
+    let key = std::fs::read(a.data.join("net/nodes.key")).unwrap();
+    let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let all = a.call("GET", "/networks/shared", Value::Null).await.1.to_string() + &std::fs::read_to_string(a.data.join("shared-networks.json")).unwrap();
+    assert!(key.len() == 64 && all.contains("\"key\"") && !all.contains(&key));
+}
+
+#[tokio::test]
+async fn whoever_was_away_catches_up_and_a_conflict_waits_for_a_person() {
+    let (mut a, mut b, id) = two().await;
+    a.machine(100, json!({})).await;
+    b.until("the card", |n| n["members"][0]["cards"][0]["ips"][0].is_string()).await;
+    let card = b.cards(&a).await;
+
+    // Alone, each one goes on, and with addresses that the other does not give.
+    b.cut();
+    a.edit(|c| c["dns"] = json!(["10.9.0.9"])).await.unwrap();
+    a.edit(|c| c["gateway"] = json!("10.9.0.9")).await.unwrap();
+    a.machine(101, json!({})).await;
+    b.back().await;
+    let n = b.until("it catches up", |n| n["definition"]["version"] == 3).await;
+    assert_eq!((&n["definition"]["gateway"], n["conflicts"].as_array().unwrap().len()), (&json!("10.9.0.9"), 0));
+    b.until("the new card", |n| n["members"][0]["cards"].as_array().unwrap().len() == 2).await;
+    assert!(b.cards(&a).await.contains(&card[0]), "nobody changes address");
+
+    // Both change it without hearing each other.
+    a.cut();
+    b.cut();
+    a.edit(|c| c["dns"] = json!(["10.9.0.10"])).await.unwrap();
+    b.edit(|c| c["dns"] = json!(["10.9.0.11"])).await.unwrap();
+    a.back().await;
+    b.back().await;
+    for (n, dns) in [(&a, "10.9.0.10"), (&b, "10.9.0.11")] {
+        let v = n.until("the conflict is seen", |n| n["conflicts"].as_array().unwrap().len() == 1).await;
+        assert_eq!(v["definition"]["dns"], json!([dns]), "each one stays with its own");
+        assert!(n.edit(|_| ()).await.unwrap_err().contains("two versions"));
+    }
+    let n = a.net().await;
+    let choice = json!({ "revision": n["revision"], "node": b.id(), "ours": false });
+    a.task("POST", &format!("/networks/shared/{id}/resolve"), choice.clone()).await.unwrap();
+    for n in [&a, &b] {
+        let v = n.until("it is settled", |n| n["definition"]["version"] == 5 && n["conflicts"] == json!([])).await;
+        assert_eq!(v["definition"]["dns"], json!(["10.9.0.11"]));
+    }
+    assert!(a.task("POST", &format!("/networks/shared/{id}/resolve"), choice).await.unwrap_err().contains("in the meantime"));
+}
+
+#[tokio::test]
+async fn a_node_that_is_taken_out_knows_it_and_others_cannot_put_themselves_in() {
+    let (a, b, _) = two().await;
+    let c = Node::new().await;
+    pair(&[&a, &b, &c]);
+    assert!(a.edit(|e| e["members"] = json!([b.id()])).await.unwrap_err().contains("leave it instead"));
+    assert!(a.edit(|e| e["members"].as_array_mut().unwrap().push(json!("0".repeat(64)))).await.is_err(), "not paired");
+    a.edit(|e| e["members"].as_array_mut().unwrap().push(json!(c.id()))).await.unwrap();
+    let n = c.until("the invitation arrives", |n| n["accepted"] == false).await;
+    assert_eq!(n["definition"]["members"][2]["share"], 2);
+    b.until("the third one", |n| n["members"].as_array().unwrap().len() == 3).await;
+    // Withdrawn before it was accepted.
+    a.edit(|e| drop(e["members"].as_array_mut().unwrap().pop())).await.unwrap();
+    c.until("the invitation goes away", Value::is_null).await;
+
+    b.machine(100, json!({})).await;
+    a.until("the card", |n| n["members"][1]["cards"][0]["ips"][0].is_string()).await;
+    a.edit(|e| e["members"] = json!([a.id()])).await.unwrap();
+    let n = b.until("it knows", |n| n["member"] == false).await;
+    assert_eq!(n["accepted"], true, "its machines go on among themselves");
+    assert_eq!(a.net().await["members"].as_array().unwrap().len(), 1);
+    b.machine(101, json!({})).await;
+    let e = b.task("POST", "/vms/101/power/start", Value::Null).await.unwrap_err();
+    assert!(e.contains("no longer in the network"), "{e}");
+}
+
+#[tokio::test]
+async fn a_name_that_is_taken_or_a_node_without_the_module_change_nothing() {
+    let (a, b, id) = two().await;
+    let new = |name: &str, cidr: &str| json!({ "name": name, "cidr": cidr, "members": [b.id()] });
+    assert!(a.task("POST", "/networks/shared", new("red", "10.8.0.0/24")).await.unwrap_err().contains("already has a network"));
+    assert!(a.task("POST", "/networks/shared", new("blue", "10.8.0.1/24")).await.unwrap_err().contains("not a range"));
+    a.running[0].abort();
+    while !a.running[0].is_finished() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(a.task("POST", "/networks/shared", new("blue", "10.8.0.0/24")).await.is_err());
+    let v = a.call("GET", "/networks/shared", Value::Null).await.1;
+    assert_eq!((v["networks"].as_array().unwrap().len(), v["networks"][0]["id"].as_str()), (1, Some(id.as_str())));
+    assert!(v["fault"].is_string());
+}

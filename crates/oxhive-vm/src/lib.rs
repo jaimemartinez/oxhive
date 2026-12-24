@@ -18,6 +18,7 @@ pub mod qemu;
 pub mod qmp;
 pub mod remote;
 pub mod seed;
+pub mod shared;
 pub mod tasks;
 pub mod tls;
 pub mod tpm;

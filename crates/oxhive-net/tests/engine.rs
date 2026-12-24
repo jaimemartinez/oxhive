@@ -294,6 +294,7 @@ fn node_state_is_read_from_tool_output() {
                 .into(),
             "table bridge oxhive_net {}".into(),
         )],
+        mesh: None,
     };
     let (s, env) = parse(&raw, &["eno2".to_string()].into()).unwrap();
     assert_eq!(s.links.keys().collect::<Vec<_>>(), ["oxb-lan", "oxt01", "oxt02", "oxx-int"]);

@@ -57,6 +57,10 @@ enum Cmd {
         /// all but those that the node needs for itself
         #[arg(long, value_delimiter = ',', env = "OXHIVE_NET_UPLINKS")]
         uplinks: Option<Vec<String>>,
+        /// UDP port where the other nodes find this one, for the networks between nodes. It is the
+        /// only one that has to be open between them
+        #[arg(long, default_value_t = oxhive_net::model::MESH_PORT, value_parser = clap::value_parser!(u16).range(1..), env = "OXHIVE_NET_NODES_PORT")]
+        nodes_port: u16,
         /// Try it on an imaginary node: the network of this one is neither read nor changed
         #[arg(long)]
         simulate: bool,
@@ -185,7 +189,8 @@ fn data_dir(data: Option<PathBuf>) -> Result<PathBuf> {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let engine = |node: String| -> Result<Engine<DynHost>> {
-        Ok(Engine { host: Box::new(SystemHost), dir: data_dir(cli.data.clone())?, node })
+        let dir = data_dir(cli.data.clone())?;
+        Ok(Engine { host: Box::new(SystemHost { key: Engine::<DynHost>::key_file(&dir) }), dir, node })
     };
     match cli.command {
         Cmd::Validate { file } => {
@@ -223,9 +228,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", if engine(String::new())?.revert()? { "Undone." } else { "There was nothing to undo." });
         }
         Cmd::Watch { id } => engine(String::new())?.watch(&id)?,
-        Cmd::Serve { listen, node, token_file, restore, vm_user, vm_socket, uplinks, simulate, supervised } => {
+        Cmd::Serve { listen, node, token_file, restore, vm_user, vm_socket, uplinks, nodes_port, simulate, supervised } => {
             let owner = vm_user.as_deref().map(user_id).transpose()?;
-            let limits = Limits { owner: owner.unwrap_or(0), uplinks: uplinks.map(|u| u.into_iter().collect()) };
+            let limits = Limits { owner: owner.unwrap_or(0), uplinks: uplinks.map(|u| u.into_iter().collect()), port: nodes_port };
             let mut engine = engine(node)?;
             if simulate {
                 eprintln!("WARNING: this node is simulated; nothing is really connected.");
@@ -248,6 +253,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 Arc::new(move |id| spawn_watcher(&e.dir, id))
             };
+            #[cfg(target_os = "linux")]
+            if !simulate {
+                oxhive_net::service::run(engine.clone());
+            }
             serve(App { engine, token, guard, limits }, listen, &token_file, restore || simulate, owner.map(|_| vm_socket), supervised)?;
         }
     }

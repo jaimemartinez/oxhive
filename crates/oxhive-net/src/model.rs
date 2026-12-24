@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
 /// IP (20), UDP (8), VXLAN (8) and inner Ethernet (14) headers.
@@ -15,6 +15,20 @@ pub const BRIDGE: &str = "oxb-";
 pub const VLAN: &str = "oxv-";
 pub const VXLAN: &str = "oxx-";
 pub const TAP: &str = "oxt";
+/// Of the networks between nodes: the encrypted interface, only one for all of them; the tunnel to
+/// each node in each network; and the port of whoever gives the addresses.
+pub const MESH: &str = "oxw-nodes";
+pub const TUNNEL: &str = "oxp";
+pub const GIVER: &str = "oxd-";
+/// The only one that the nodes have to open to each other, UDP.
+pub const MESH_PORT: u16 = 14790;
+/// These two only exist inside the encrypted interface.
+pub const TUNNEL_PORT: u16 = 14791;
+pub const PROBE_PORT: u16 = 14792;
+/// Ethernet (14), Geneve (8), UDP (8) and IPv6 (40) headers.
+pub const TUNNEL_OVERHEAD: u32 = 70;
+/// WireGuard (32), UDP (8) and IPv6 (40) headers; with IPv4, 20 less.
+pub const MESH_OVERHEAD: u32 = 80;
 
 macro_rules! as_string {
     ($t:ty) => {
@@ -58,6 +72,42 @@ impl fmt::Display for Mac {
     }
 }
 
+/// Public key of WireGuard, in hexadecimal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Key(pub [u8; 32]);
+as_string!(Key);
+
+impl FromStr for Key {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let mut out = [0; 32];
+        if s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("A key has 64 hexadecimal digits".into());
+        }
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
+        }
+        Ok(Key(out))
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+impl Key {
+    /// Address of the node inside the encrypted interface. It is part of the key, so nobody hands
+    /// it out and nobody can have that of another node.
+    pub fn address(&self) -> Ipv6Addr {
+        let mut a = [0xfd, 0x6f, 0x78, 0x68, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        a[4..].copy_from_slice(&self.0[..12]);
+        a.into()
+    }
+}
+
 /// IPv4 block with its host bits set to zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -68,7 +118,7 @@ pub struct Cidr {
 as_string!(Cidr);
 
 impl Cidr {
-    fn mask(self) -> u32 {
+    pub fn mask(self) -> u32 {
         u32::MAX.checked_shl(32 - u32::from(self.len)).unwrap_or(0)
     }
     pub fn base(self) -> Ipv4Addr {
@@ -204,6 +254,77 @@ pub enum Kind {
         /// Node → physical interface.
         interfaces: BTreeMap<String, String>,
     },
+    /// Between paired nodes that accepted it, encrypted. This is what one node knows of it.
+    Shared(Shared),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shared {
+    /// This node, its public key and the UDP port where the others find it.
+    pub node: String,
+    pub key: Key,
+    pub port: u16,
+    pub id: String,
+    pub vni: u32,
+    #[serde(default)]
+    pub dns: Vec<Ipv4Addr>,
+    /// The same on every node: machines are known by their cards, not by their numbers.
+    #[serde(default)]
+    pub groups: Vec<CardGroup>,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub peers: Vec<SharedPeer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardGroup {
+    pub name: String,
+    pub macs: BTreeSet<Mac>,
+}
+
+/// Another node of the network.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedPeer {
+    pub name: String,
+    pub key: Key,
+    /// Without one, it is the other that has to call.
+    #[serde(default)]
+    pub endpoint: Option<SocketAddr>,
+    /// Those it said to have: nothing else that comes from it gets in.
+    #[serde(default)]
+    pub cards: Vec<RemoteCard>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCard {
+    pub mac: Mac,
+    pub ips: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub any_address: bool,
+}
+
+impl SharedPeer {
+    pub fn tunnel(&self, network: &str) -> String {
+        format!("{TUNNEL}{:012x}", fnv(&[network, &self.key.to_string()]) >> 16)
+    }
+
+    /// Its cards, as if they were ports of this node.
+    pub fn ports<'a>(&'a self, network: &'a str) -> impl Iterator<Item = Port> + 'a {
+        self.cards.iter().map(move |c| Port {
+            vm: format!("{:.40}.{}", self.name, c.mac.to_string().replace(':', "")),
+            network: network.into(),
+            mac: c.mac,
+            ips: c.ips.clone(),
+            any_address: c.any_address,
+            dhcp_server: false,
+            plug: None,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -315,6 +436,22 @@ impl Port {
 }
 
 impl Network {
+    pub fn shared(&self) -> Option<&Shared> {
+        if let Kind::Shared(s) = &self.kind { Some(s) } else { None }
+    }
+
+    /// Who gives the addresses of a network between nodes: the last one, with the same card on
+    /// every node, so that a machine that is moved goes on finding it.
+    pub fn giver(&self) -> Option<(Mac, Ipv4Addr)> {
+        let [_, a, b, c] = self.shared()?.vni.to_be_bytes();
+        let last = u32::from(self.cidrs.first()?.last());
+        Some((Mac([2, 0x6f, 0x78, a, b, c]), Ipv4Addr::from(last.saturating_sub(1))))
+    }
+
+    pub fn giver_tap(&self) -> String {
+        format!("{GIVER}{}", self.name)
+    }
+
     pub fn bridge(&self) -> String {
         format!("{BRIDGE}{}", self.name)
     }
@@ -324,13 +461,15 @@ impl Network {
             Kind::Local { node } => vec![node],
             Kind::Vxlan { nodes, .. } => nodes.iter().map(String::as_str).collect(),
             Kind::Vlan { interfaces, .. } => interfaces.keys().map(String::as_str).collect(),
+            Kind::Shared(s) => vec![&s.node],
         }
     }
 
     /// Interface through which the switch leaves the node.
     pub fn uplink(&self, node: &str) -> Option<String> {
         match &self.kind {
-            Kind::Local { .. } => None,
+            // To each of the other nodes there is a tunnel.
+            Kind::Local { .. } | Kind::Shared(_) => None,
             Kind::Vxlan { .. } => Some(format!("{VXLAN}{}", self.name)),
             Kind::Vlan { vlan: Some(_), .. } => Some(format!("{VLAN}{}", self.name)),
             Kind::Vlan { vlan: None, interfaces } => interfaces.get(node).cloned(),
@@ -379,6 +518,65 @@ fn duplicates<T: Ord + Clone>(items: impl Iterator<Item = T>) -> Vec<T> {
     items.filter(|i| !seen.insert(i.clone())).collect()
 }
 
+fn check_shared(n: &Network, s: &Shared, e: &mut Vec<String>) {
+    let name = &n.name;
+    if s.id.len() != 32 || !s.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        e.push(format!("Invalid identifier of network {name}"));
+    }
+    if !(1..=0xff_ffff).contains(&s.vni) || s.port == 0 {
+        e.push(format!("Invalid number or port of network {name}"));
+    }
+    if n.cidrs.len() != 1 || n.cidrs[0].len > 28 {
+        e.push(format!("Network {name} needs one block of addresses, of /28 or larger"));
+        return;
+    }
+    if n.gateway.is_some() && n.gateway == n.giver().map(|g| g.1) {
+        e.push(format!("The last address of {name} is for giving the others: choose another one for the router"));
+    }
+    if s.peers.len() > 63 || s.dns.len() > 8 || s.groups.len() > 256 || s.rules.len() > 1024 {
+        e.push(format!("Network {name} is too large"));
+    }
+    for k in duplicates(s.peers.iter().map(|p| p.key).chain([s.key])) {
+        e.push(format!("Two nodes of {name} have the same key, {:.8}", k.to_string()));
+    }
+    for x in duplicates(s.peers.iter().map(|p| &p.name)) {
+        e.push(format!("Network {name} lists node {x} twice"));
+    }
+    let unicast = |m: &Mac| m.0[0] & 1 == 0 && m.0 != [0; 6];
+    for p in &s.peers {
+        if !is_safe_name(&p.name, 63) {
+            e.push(format!("Invalid node name: {:?}", p.name));
+        }
+        if p.endpoint.is_some_and(|a| a.port() == 0 || a.ip().is_unspecified() || a.ip().is_multicast()) {
+            e.push(format!("Invalid address of node {}", p.name));
+        }
+        if p.cards.len() > 4096 || !duplicates(p.cards.iter().map(|c| c.mac)).is_empty() {
+            e.push(format!("The cards of node {} in {name} are too many or repeated", p.name));
+        }
+        for c in &p.cards {
+            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && n.giver().is_none_or(|g| g.1 != *ip);
+            if !unicast(&c.mac) || c.ips.len() > 16 || !c.ips.iter().all(good) || (c.ips.is_empty() && !c.any_address) {
+                e.push(format!("Card {} of node {} in {name} is not valid", c.mac, p.name));
+            }
+        }
+    }
+    let known = |g: &str| s.groups.iter().any(|x| x.name == g);
+    for g in &s.groups {
+        if !is_safe_name(&g.name, 63) || !g.macs.iter().all(unicast) {
+            e.push(format!("Invalid group in {name}: {:?}", g.name));
+        }
+    }
+    for x in duplicates(s.groups.iter().map(|g| &g.name)).into_iter().chain(duplicates(s.rules.iter().map(|r| &r.name))) {
+        e.push(format!("Repeated name in {name}: {x}"));
+    }
+    for r in &s.rules {
+        let from = if let Source::Group(g) = &r.from { known(g) } else { true };
+        if !is_safe_name(&r.name, 63) || !from || !known(&r.to) || r.services.is_empty() {
+            e.push(format!("Rule {:?} of {name} is not valid", r.name));
+        }
+    }
+}
+
 impl Desired {
     pub fn from_json(s: &str) -> Result<Self> {
         let d: Self = serde_json::from_str(s)?;
@@ -400,6 +598,8 @@ impl Desired {
         let base = self.nodes.iter().filter(|n| nodes.contains(&n.name.as_str())).map(|n| n.mtu).min();
         match net.kind {
             Kind::Local { .. } => 9216,
+            // The same on every node, whatever it has below: a machine cannot change it on the move.
+            Kind::Shared(_) => 9216 - TUNNEL_OVERHEAD - MESH_OVERHEAD,
             Kind::Vlan { .. } => base.unwrap_or(1500),
             Kind::Vxlan { .. } => base.unwrap_or(1500).saturating_sub(VXLAN_OVERHEAD),
         }
@@ -408,6 +608,7 @@ impl Desired {
     pub fn mtu(&self, net: &Network) -> u32 {
         net.mtu.unwrap_or(match net.kind {
             Kind::Local { .. } => 1500,
+            Kind::Shared(_) => 1500 - TUNNEL_OVERHEAD - MESH_OVERHEAD,
             _ => self.max_mtu(net),
         })
     }
@@ -446,6 +647,7 @@ impl Desired {
     fn check_networks(&self, e: &mut Vec<String>) {
         let mut vnis = BTreeMap::new();
         let mut physical = BTreeMap::new();
+        let mut shared = BTreeMap::new();
         for n in &self.networks {
             let name = &n.name;
             let ok = name.len() <= 11
@@ -482,12 +684,18 @@ impl Desired {
                         e.push(format!("The VLAN of {name} must be between 1 and 4094"));
                     }
                     for (node, i) in interfaces {
-                        if !is_safe_name(i, 15) || i == "lo" || [BRIDGE, VLAN, VXLAN, TAP].iter().any(|p| i.starts_with(p)) {
+                        if !is_safe_name(i, 15) || i == "lo" || [BRIDGE, VLAN, VXLAN, TAP, "oxw-", TUNNEL, GIVER].iter().any(|p| i.starts_with(p)) {
                             e.push(format!("Invalid physical interface in network {name}: {i:?}"));
                         }
                         if let Some(other) = physical.insert((node, i, vlan), name) {
                             e.push(format!("Networks {other} and {name} use the same VLAN of {i} on node {node}"));
                         }
+                    }
+                }
+                Kind::Shared(s) => {
+                    check_shared(n, s, e);
+                    if let Some(other) = shared.insert(s.vni, name) {
+                        e.push(format!("Networks {other} and {name} got the same number ({}): create one of them again", s.vni));
                     }
                 }
             }
@@ -554,6 +762,19 @@ impl Desired {
             e.push(format!("{} uses a network that does not exist: {:?}", p.vm, p.network));
             return e;
         };
+        if net.shared().is_some() {
+            if p.dhcp_server {
+                e.push(format!("On {} the addresses are given by Oxhive: turn off serving DHCP on this card", net.name));
+            }
+            if p.ips.is_empty() && !p.any_address {
+                e.push(format!("{id} has no address yet"));
+            }
+            if let Some((mac, ip)) = net.giver()
+                && (p.ips.contains(&ip) || p.mac == mac)
+            {
+                e.push(format!("{ip} is taken in {}: it is where machines ask for their addresses", net.name));
+            }
+        }
         for ip in &p.ips {
             match net.cidrs.iter().find(|c| c.contains((*ip).into())) {
                 None => e.push(format!("IP {ip} of {id} is outside the network")),

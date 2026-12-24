@@ -53,7 +53,9 @@ impl Manager {
         self.ports.changed.notify_one();
     }
 
-    fn cards(&self) -> Value {
+    /// Everything there is for the module: its ports, the networks between nodes, and the cards
+    /// that cannot be on theirs.
+    fn cards(&self) -> Result<(Value, Value, Vec<Plugged>)> {
         let starting = self.ports.starting.lock().unwrap().clone();
         let mut vms: Vec<_> = self.entries().iter().map(|e| (e.runtime().is_some(), e.vm())).collect();
         // Those of another node have their ports before their memory arrives.
@@ -65,24 +67,47 @@ impl Manager {
         let ids: Vec<_> = vms.iter().map(|(_, v)| v.id).collect();
         // Two machines may have the same address (a restored one keeps it): the first one wins.
         vms.sort_by_key(|(runs, v)| (!runs, !starting.contains(&v.id), v.id));
-        let mut cards = vec![];
+        let bound = self.bound();
+        let going = |id, coming| bound.iter().find(|(vm, _, c)| *vm == id && *c == coming).map(|(_, node, _)| node.clone());
+        let arriving: Vec<_> = self.arriving().iter().map(|v| v.id).collect();
+        let plugs: Vec<_> = vms.iter().filter(|(_, v)| !v.template).flat_map(|(_, vm)| named(vm).filter_map(|c| {
+            let Network::Named { network, addresses, any_address, .. } = &c.network else { return None };
+            Some(super::shared::Plug {
+                vm: vm.id, name: vm.settings.name.clone(), network: network.clone(), mac: vm.mac(c), fixed: addresses.clone(), any_address: *any_address,
+                arriving: arriving.contains(&vm.id), coming_from: going(vm.id, true), moving_to: going(vm.id, false),
+            })
+        })).collect();
+        let (given, shared) = self.shared.prepare(&self.nodes, &plugs)?;
+        let (mut cards, mut refused) = (vec![], vec![]);
         for (runs, vm) in vms.iter().filter(|(_, v)| !v.template) {
             for c in named(vm) {
                 let Network::Named { network, addresses, any_address, dhcp_server, .. } = &c.network else { continue };
+                let addresses = match given.get(&(vm.id, network.clone())) {
+                    Some(Ok(ips)) => ips,
+                    Some(Err(why)) => {
+                        refused.push(Plugged { vm: vm.id, network: network.clone(), tap: None, mtu: 0, error: Some(why.clone()) });
+                        continue;
+                    }
+                    None => addresses,
+                };
                 cards.push(json!({
                     "vm": vm.id, "network": network, "mac": vm.mac(c), "ips": addresses, "any_address": any_address,
                     "dhcp_server": dhcp_server, "running": *runs || starting.contains(&vm.id),
                 }));
             }
         }
-        json!({ "vms": ids, "cards": cards })
+        Ok((json!({ "vms": ids, "cards": cards }), shared, refused))
     }
 
-    async fn sync_ports(&self) -> Result<Vec<Plugged>> {
+    pub(super) async fn sync_ports(&self) -> Result<Vec<Plugged>> {
         let net = self.net().ok_or_else(|| Error::conflict("The network module (oxhive-net) is not configured on this node"))?;
         let _turn = self.ports.turn.lock().await;
-        let reply = net.call("PUT", "/v1/vm/ports", &self.cards(), 60).await?;
-        Ok(serde_json::from_value(reply)?)
+        let (cards, shared, refused) = self.cards()?;
+        self.share_networks(&net, &shared).await?;
+        let reply = net.call("PUT", "/v1/vm/ports", &cards, 60).await?;
+        let mut ports: Vec<Plugged> = serde_json::from_value(reply)?;
+        ports.extend(refused);
+        Ok(ports)
     }
 
     /// Gets the interfaces for a machine that is about to start and writes them in `vm`. Keep
@@ -109,8 +134,16 @@ impl Manager {
     }
 
     /// Whether this node has the networks of a machine that wants to come.
-    pub(super) async fn check_networks(&self, s: &Settings) -> Result<()> {
-        let wanted: Vec<&String> = s.networks.iter().filter_map(|c| if let Network::Named { network, .. } = &c.network { Some(network) } else { None }).collect();
+    pub(super) async fn check_networks(&self, vm: &Vm) -> Result<()> {
+        let mut wanted: Vec<&String> = vec![];
+        for c in named(vm) {
+            let Network::Named { network, .. } = &c.network else { continue };
+            match self.is_known_there(vm, c, network) {
+                Some(true) => {}
+                Some(false) => return Err(Error::conflict(format!("Network {network} is between nodes here, and the machine is on another one with that name"))),
+                None => wanted.push(network),
+            }
+        }
         if wanted.is_empty() {
             return Ok(());
         }
@@ -118,7 +151,7 @@ impl Manager {
         let state = net.call("GET", "/v1/vm/state", &Value::Null, 15).await?;
         let has = |name: &String| state["intent"]["networks"].as_array().is_some_and(|l| l.iter().any(|n| n["name"] == **name));
         match wanted.iter().find(|n| !has(n)) {
-            Some(n) => Err(Error::conflict(format!("This node has no network {n}: create it here first"))),
+            Some(n) => Err(Error::conflict(format!("This node has no network {n}: create it here first, or accept it if it is between nodes"))),
             None => Ok(()),
         }
     }

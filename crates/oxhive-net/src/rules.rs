@@ -1,9 +1,10 @@
 //! Filter representation. Both the text for `nft` and the explanations come from it,
 //! so they cannot tell different stories.
 
-use crate::model::{Cidr, Mac, Service, fnv};
+use crate::model::{Cidr, MESH, Mac, Service, fnv};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Write};
+use std::net::Ipv6Addr;
 
 /// Name of our own tables (`bridge` and `inet` families).
 pub const TABLE: &str = "oxhive_net";
@@ -19,8 +20,10 @@ pub enum Cond {
     ForeignBridge,
     FromOurBridge,
     ToOurBridge,
-    /// Neither IPv4 nor ARP; includes IPv6 and VLAN-tagged frames.
+    /// Neither IPv4 nor ARP nor an announcement; includes IPv6 and VLAN-tagged frames.
     OtherProtocol,
+    /// To all or to many.
+    Broadcast,
     MacNot(Mac),
     MacIn(Vec<Mac>),
     Arp,
@@ -32,6 +35,10 @@ pub enum Cond {
     ArpMacIn(Vec<Mac>),
     ArpIpIn(Vec<Cidr>),
     Service(Service),
+    /// Of the node itself: it came through the encrypted interface, or goes to its address there.
+    FromMesh,
+    ToMesh(Ipv6Addr),
+    OutMesh,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +50,10 @@ pub enum Action {
     ByInput(BTreeMap<String, String>),
     /// By output interface: `None` accepts.
     ByOutput(BTreeMap<String, Option<String>>),
+    /// By source card: which chain to go to.
+    ByMac(BTreeMap<Mac, String>),
+    /// What goes over so many packets per second.
+    DropOver(u32),
     /// Replies in; inconsistent packets out.
     ByState,
 }
@@ -84,7 +95,7 @@ impl Cond {
             Self::ForeignBridge => "meta ibrname != \"oxb-*\"".into(),
             Self::FromOurBridge => "meta ibrname \"oxb-*\"".into(),
             Self::ToOurBridge => "meta obrname \"oxb-*\"".into(),
-            Self::OtherProtocol => "ether type != { arp, ip }".into(),
+            Self::OtherProtocol => "ether type != { arp, ip, 0x8035 }".into(),
             Self::MacNot(m) => format!("ether saddr != {m}"),
             Self::MacIn(m) => format!("ether saddr {}", set(m)),
             Self::Arp => "ether type arp".into(),
@@ -98,6 +109,10 @@ impl Cond {
             Self::ArpIpIn(c) => format!("arp saddr ip {}", set(c)),
             Self::Service(Service::Icmp) => "ip protocol icmp".into(),
             Self::Service(s) => s.to_string().replace('/', " dport "),
+            Self::Broadcast => "meta pkttype { broadcast, multicast }".into(),
+            Self::FromMesh => format!("iifname \"{MESH}\""),
+            Self::OutMesh => format!("oifname \"{MESH}\""),
+            Self::ToMesh(ip) => format!("ip6 daddr {ip}"),
         }
     }
 }
@@ -110,6 +125,8 @@ impl Action {
             Self::Drop => "counter drop".into(),
             Self::Goto(c) => format!("goto {c}"),
             Self::ByInput(m) => map("iifname", m.iter().map(|(i, c)| format!("\"{i}\" : goto {c}")).collect()),
+            Self::ByMac(m) => map("ether saddr", m.iter().map(|(m, c)| format!("{m} : goto {c}")).collect()),
+            Self::DropOver(n) => format!("limit rate over {n}/second burst {n} packets counter drop"),
             Self::ByOutput(m) => map(
                 "oifname",
                 m.iter()
@@ -211,7 +228,7 @@ impl Cond {
         let yes = match self {
             Self::FromOurBridge | Self::ToOurBridge => true,
             Self::ForeignBridge | Self::OtherProtocol | Self::Arp | Self::ArpMacNot(_) | Self::ArpIpNotIn(_) | Self::DhcpRequest => false,
-            Self::ArpMacIn(_) | Self::ArpIpIn(_) => false,
+            Self::ArpMacIn(_) | Self::ArpIpIn(_) | Self::Broadcast | Self::FromMesh | Self::ToMesh(_) | Self::OutMesh => false,
             Self::MacNot(m) => p.mac != Some(*m),
             Self::MacIn(v) => p.mac.is_some_and(|m| v.contains(&m)),
             Self::IpIn(c) => return within(p.sources, c),
@@ -267,6 +284,8 @@ impl Ruleset {
                         Some(None) => return end(true, Some(l), partial, stopped),
                         None => continue,
                     },
+                    // Neither is on the way that `explain` follows.
+                    Action::ByMac(_) | Action::DropOver(_) => continue,
                     Action::ByState => continue, // always a new connection
                 }
                 continue 'chain;

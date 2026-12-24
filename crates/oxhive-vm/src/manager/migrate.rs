@@ -581,6 +581,16 @@ impl Manager {
         self.all_moves().iter().map(|m| m.record()).filter(|r| matches!(r.stage, Arriving | Received | Owned)).map(|r| r.vm).collect()
     }
 
+    /// Machines on their way: their number, the other node and whether they come here.
+    pub(super) fn bound(&self) -> Vec<(u32, String, bool)> {
+        let way = |r: Record| match r.stage {
+            Copying | HandedOver | Moved | Gone => Some((r.vm.id, r.node, false)),
+            Arriving | Received | Owned | Started => Some((r.vm.id, r.node, true)),
+            Kept | Refused => None,
+        };
+        self.all_moves().iter().filter_map(|m| way(m.record())).collect()
+    }
+
     /// Changes the record, first on disk.
     fn mark(&self, m: &Move, f: impl FnOnce(&mut Record)) -> anyhow::Result<()> {
         let mut now = m.record.lock().unwrap();
@@ -588,6 +598,7 @@ impl Manager {
         f(&mut new);
         write_durable(&self.move_file(&new.id), &serde_json::to_vec_pretty(&new)?).context("could not record the migration")?;
         *now = new;
+        self.check_ports();
         Ok(())
     }
 
@@ -813,7 +824,7 @@ impl Manager {
                 no.push(format!("Bridge {bridge} does not exist"));
             }
         }
-        if let Err(e) = self.check_networks(s).await {
+        if let Err(e) = self.check_networks(vm).await {
             no.push(e.message);
         }
         for f in s.forwards() {
@@ -889,6 +900,10 @@ impl Manager {
     }
 
     async fn objections_of(&self, peer: &Peer, offer: Offer) -> anyhow::Result<Vec<String>> {
+        let cut = self.cut_off_at(&peer.fingerprint, &offer.vm);
+        if !cut.is_empty() {
+            return Ok(cut);
+        }
         let mut link = self.nodes.connect(peer).await?;
         let r = link.try_ask(&Ask::Check { offer }, Duration::from_secs(60)).await;
         let r = r.with_context(|| format!("{} did not accept the connection: is this node paired there too?", peer.name))?;

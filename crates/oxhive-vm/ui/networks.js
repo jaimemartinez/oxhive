@@ -3,13 +3,17 @@
 import { api, attempt, btn, field, h, icon, openDialog, plural, run, select, state } from "./lib.js";
 import { menuButton, table } from "./widgets.js";
 import { everywhere } from "./users.js";
+import { sharedNetworks } from "./shared.js";
 
 const words = (text) => text.split(/[\s,]+/).filter(Boolean);
 
 // ---- Cards of a machine ----
 
 /** Networks to choose from. Without the module the rest of the settings can still be changed. */
-export const networkNames = async (N) => (await api(`${N.base}/networks`).catch(() => ({}))).data?.intent.networks.map((n) => n.name) ?? [];
+export async function networkNames(N) {
+  const { data } = await api(`${N.base}/networks`).catch(() => ({}));
+  return [...(data?.intent.networks ?? []), ...(data?.shared ?? [])].map((n) => n.name);
+}
 
 /** Every card repeats the same names, so nothing here may be disabled: `readNamed` counts on the order. */
 export function namedFields(card, names) {
@@ -66,6 +70,7 @@ function choose(control, groups) {
 export function networksPage(S) {
   const admin = everywhere("administrator");
   const out = h("div"), pending = h("ul", { class: "notes" }), notes = h("ul", { class: "notes" });
+  const between = sharedNetworks(S);
   let N = null, shown = "", noteKey = "", pendingKey = "", last = 0, keeping = null, stopped = false;
 
   const vmName = (id) => S.vms.find((v) => `vm-${v.id}` === id)?.settings.name ?? id;
@@ -78,6 +83,7 @@ export function networksPage(S) {
 
   async function load() {
     last = Date.now();
+    between.load();
     const v = await api(`${S.base}/networks`);
     if (stopped) return;
     N = v.state === "ok" ? v.data : null;
@@ -308,7 +314,7 @@ export function networksPage(S) {
   const content = [pending, notes, nets.el,
     section("Who may reach whom", newRule), ruleList.el,
     section("Groups", add("New group", () => groupDialog())), groupList.el,
-    section("Check a connection"), question, answer];
+    section("Check a connection"), question, answer, between.el];
   const missing = (title, text) => h("div", { class: "missing" }, h("h2", {}, title), h("p", {}, text));
 
   function drawNotes() {
@@ -349,6 +355,6 @@ export function networksPage(S) {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Networks"), h("p", { class: "muted" }, "Virtual switches of this node and their firewall")), h("div", { class: "tools" }, newNetwork)), out],
     // It makes the module look at the whole network of the node, so not on every refresh.
     async update() { if (Date.now() - last > (N?.pending ? 2000 : 6000)) await load(); },
-    stop() { stopped = true; },
+    stop() { stopped = true; between.stop(); },
   };
 }

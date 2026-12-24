@@ -45,7 +45,7 @@ impl Lab {
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!("oxhive-manage-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).unwrap();
-        Self { dir, host: Shared::default(), limits: Limits { owner: 990, uplinks: None } }
+        Self { dir, host: Shared::default(), limits: Limits { owner: 990, uplinks: None, ..Limits::default() } }
     }
 
     /// As after a restart: nothing is kept in memory.

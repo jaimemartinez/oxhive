@@ -69,8 +69,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Storage | Storage replicated across nodes | Each VM declares copies and failures to tolerate | 2 and 6 | In progress |
 | Network | NAT and published ports | Loopback only by default | 1 | Done |
 | Network | Several network cards per VM | Up to 8, each one on its own network and with an address that does not change | 3 | Done |
-| Network | Per-node and shared switches, VLANs | Intent-based networks. Machines use them from the web interface, on each node. Tried with two real machines; not shared by the cluster yet | 2 and 3 | In progress |
-| Network | Group-based firewall | Explains why something is allowed or blocked. Against false MACs, IPs and DHCP servers by default. Groups do not span nodes yet | 2 and 3 | In progress |
+| Network | Per-node and shared switches, VLANs | Intent-based networks. Machines use them from the web interface, on each node. Tried with two real machines. [Between paired nodes](NETWORKS.md), encrypted, with one definition; tried with namespaces, not yet with several real computers | 2 and 3 | In progress |
+| Network | Group-based firewall | Explains why something is allowed or blocked. Against false MACs, IPs and DHCP servers by default. On networks between nodes, groups span them | 2 and 3 | In progress |
 | Cluster | Membership and consensus | Losing quorum does not reboot machines | 2 | In progress |
 | Cluster | Placement and load balancing | Decides and explains; no flapping | 2 and 3 | In progress |
 | Cluster | Maintenance mode | A plan first, refused if unsafe; one machine at a time, and it can be cancelled ([how](HA.md#maintenance)) | 3 | Decisions done and tested in a simulator and with three real processes; not connected to the VM manager |

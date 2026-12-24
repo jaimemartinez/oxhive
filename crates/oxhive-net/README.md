@@ -56,8 +56,11 @@ which has no privileges:
 
 - **VXLAN neither encrypts nor authenticates.** Use it only on a trusted network between
   nodes. The filter drops VXLAN that does not come from another node's IP, but that IP can
-  be forged. Encryption (WireGuard) is pending. It uses UDP port 14789.
-- Only these are touched: `oxb-`, `oxv-` and `oxx-` interfaces marked `oxhive-net`, the
+  be forged. It uses UDP port 14789.
+- [Networks between paired nodes](../../docs/NETWORKS.md) do go encrypted, through WireGuard on UDP
+  port 14790 (`--nodes-port`). The private key is `nodes.key` in the data folder; it never leaves it.
+- Only these are touched: `oxb-`, `oxv-` and `oxx-` interfaces marked `oxhive-net`, `oxw-nodes`,
+  `oxp…` and `oxd-…` for the networks between nodes, the
   `oxhive_net` tables, and the physical interface you declare in a `vlan` network.
 - The node is read again after applying. If anything fails, the previous state is restored.
 - A `vlan` network without a number attaches the whole physical interface. If that interface
@@ -86,6 +89,8 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 |---|---|
 | `GET /v1/vm/state` | — |
 | `PUT /v1/vm/ports` | `{vms, cards}`, all of them |
+| `GET /v1/vm/shared` | —. Networks between nodes: public key, problems and who is heard |
+| `PUT /v1/vm/shared` | `{networks}`, all of them, with the cards of the other nodes |
 | `POST /v1/vm/preview` | `{change}`, without the wrapper |
 | `POST /v1/vm/change` | `{change, accept_risk?, confirm_secs?}` |
 | `POST /v1/vm/explain`, `/confirm`, `/revert` | As above |
@@ -96,7 +101,7 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 - A manual edit of the filter that keeps the number of rules is not detected.
 - With `br_netfilter` active (Docker usually enables it), the host's IP firewall also filters
   traffic between VMs. You get a warning, but it is not changed.
-- Each node has its own declaration. Networks between nodes have to be created on each one, and
+- Except for the networks between paired nodes, each node has its own declaration. VXLAN networks have to be created on each one, and
   groups only cover VMs of the same node; for those of others, write rules from a CIDR.
 - Needs kernel 5.3 or later (connection tracking on bridges).
 
@@ -108,9 +113,9 @@ with real traffic need Linux and `sudo`:
 ```sh
 sudo apt-get install -y iproute2 nftables
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -n" \
-  cargo test -p oxhive-net --test netns -- --ignored --test-threads=1
+  cargo test -p oxhive-net --test netns --test spans_netns -- --ignored --test-threads=1
 ```
 
-They work inside `oxhtest-…` network namespaces and delete them when done. With
+They work inside `oxhtest-…` and `oxtest-…` network namespaces and delete them when done. With
 `qemu-system-x86_64` installed, QEMU also opens a tap as an unprivileged user. If the kernel
-lacks `vxlan` or `nf_conntrack_bridge`, install `linux-modules-extra-$(uname -r)`.
+lacks `vxlan`, `geneve`, `wireguard` or `nf_conntrack_bridge`, install `linux-modules-extra-$(uname -r)`.

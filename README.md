@@ -174,8 +174,9 @@ machines on NAT or on a bridge work all the same.
   both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
 - From the interface of another node it is not possible to handle users, API tokens or paired nodes, nor to
   create an encrypted repository of backups. Users limited to some VMs do not see other nodes.
-- Virtual networks carry IPv4 only, and tunnels between nodes are not encrypted. Each node has its
-  own networks, groups and rules: to join two nodes, create the network on both.
+- Virtual networks carry IPv4 only, and VXLAN tunnels between nodes are not encrypted.
+  [Networks between paired nodes](docs/NETWORKS.md) are, and have one definition for all of them; the
+  rest are of each node, with their groups and rules.
 - A user who only manages some VMs can connect them to any network, but not fix their addresses or
   turn off their protection.
 - The console sends periodic screenshots: good for installing and administering, not for video.
