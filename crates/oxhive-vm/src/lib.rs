@@ -6,4 +6,5 @@ pub mod model;
 pub mod modules;
 pub mod qemu;
 pub mod qmp;
+pub mod seed;
 pub mod tasks;

@@ -6,7 +6,8 @@ Independent project at an early stage: **do not use it in production yet**.
 ## What works today
 
 A single node: create, start, pause, shut down and delete VMs; add and grow disks;
-snapshots and verified backups of running or stopped VMs; a console in the browser; ISO uploads; NAT networking
+snapshots and verified backups of running or stopped VMs; copies and templates, with full or linked
+disks; initial guest configuration through cloud-init; import of disk images and OVA files; a console in the browser; ISO uploads; NAT networking
 with published ports (or a bridge on Linux); and an activity log.
 
 The cluster, placement, network and storage modules exist and are tested on their own, but
@@ -44,6 +45,13 @@ Data is stored in `.oxhive` in your home folder (change it with `--data`).
 - While a VM is being backed up, a write may wait for up to 10 seconds for the old contents to
   be set aside; beyond that, the backup fails and the VM goes on. That needs free space in the
   data folder, at most what the guest overwrites meanwhile.
+- Only a stopped VM can be copied, without its snapshots or published ports. A linked VM needs its
+  template, which cannot change meanwhile; its backups are complete and restore without it.
+- Backing up a running linked VM reads the whole disk, even the empty parts.
+- The initial configuration needs cloud-init in the guest. Its password is stored only as a hash,
+  which is also in the backups, and cloud-init lets whoever is root in the guest read it.
+- An imported system keeps the drivers it had: if it does not start, try the other firmware. The
+  checksums of an OVA are not checked.
 - The console sends periodic screenshots: good for installing and administering, not for video.
 
 ## Development

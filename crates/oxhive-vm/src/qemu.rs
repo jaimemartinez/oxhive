@@ -51,6 +51,11 @@ pub fn vars_path(vm_dir: &Path) -> PathBuf {
     vm_dir.join("efi-vars.fd")
 }
 
+/// Disc with the initial configuration of the guest.
+pub fn seed_path(vm_dir: &Path) -> PathBuf {
+    vm_dir.join("seed.iso")
+}
+
 /// In QEMU options a literal comma is written twice.
 pub fn esc(p: &Path) -> String {
     p.to_string_lossy().replace(',', ",,")
@@ -141,6 +146,12 @@ pub fn build_args(
             opt("device", nic);
         }
     }
+    if vm.guest.is_some() {
+        // VirtIO because the kernels of cloud images often lack SATA. In a slot of its own, so
+        // that adding or removing it does not rename the network cards of the guest.
+        opt("drive", format!("if=none,id=seed,format=raw,readonly=on,file={}", esc(&seed_path(vm_dir))));
+        opt("device", "virtio-blk-pci,drive=seed,addr=0xf".into());
+    }
     a
 }
 
@@ -168,7 +179,7 @@ pub fn keep_stdio_private() {
 
 pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = S>) -> Result<String> {
     let mut cmd = Command::new(&tools.img);
-    cmd.args(args).stdin(Stdio::null());
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     detach(&mut cmd);
     let out = cmd.output().await.context("could not run qemu-img")?;
     if !out.status.success() {
@@ -222,6 +233,6 @@ mod tests {
     fn no_network_adds_no_card() {
         let vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"network":{"mode":"none"}}}"#);
         let s = build_args(&vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
-        assert!(s.contains("-nic none") && !s.contains("netdev"));
+        assert!(s.contains("-nic none") && !s.contains("netdev") && !s.contains("seed"));
     }
 }

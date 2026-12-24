@@ -1,6 +1,7 @@
 //! Virtual machine configuration and its validation.
 
 use crate::error::{Error, Result};
+use crate::seed::Guest;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -94,6 +95,11 @@ pub struct Vm {
     /// address it had, because many systems tie their network settings to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_of: Option<u32>,
+    /// Kept still so that others can be made from it.
+    #[serde(default)]
+    pub template: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
 }
 
 impl Vm {

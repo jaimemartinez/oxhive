@@ -97,6 +97,7 @@ button { font: inherit; color: inherit; }
 .btn.drawer { display: none; }
 .btn[aria-haspopup=menu] .icon { fill: currentColor; }
 td .btn.square, .panel .btn.square { width: 26px; height: 22px; border-color: transparent; background: none; color: var(--muted); }
+textarea { font: 12px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace; width: 100%; padding: 6px 8px; resize: vertical; border: 1px solid var(--edge); border-radius: 6px; background: light-dark(#fff, #18181a); color: var(--text); }
 input, select { font: inherit; width: 100%; height: 28px; padding: 0 8px; border: 1px solid var(--edge); border-radius: 6px; background: light-dark(#fff, #18181a); color: var(--text); }
 input:focus-visible, select:focus-visible { outline-offset: -1px; }
 input::placeholder { color: var(--muted); }

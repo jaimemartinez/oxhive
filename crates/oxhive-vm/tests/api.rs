@@ -250,3 +250,59 @@ async fn runs_a_real_machine() {
     assert_eq!(s.json("/api/vms/100").await["status"], "stopped");
     s.manager.delete(100).await.unwrap();
 }
+
+#[tokio::test]
+async fn templates_and_initial_configuration() {
+    let s = Server::new().await;
+    let secret = auth::random_hex(8).unwrap();
+    let mut v = vm(100);
+    v["guest"] = json!({ "hostname": "base", "user": "ana", "password": secret });
+    s.task("POST", "/api/vms", Some(v)).await.unwrap();
+    s.task("PUT", "/api/vms/100/template", Some(json!({ "active": true }))).await.unwrap();
+    s.task("POST", "/api/vms/100/clone", Some(json!({ "name": "web", "linked": true }))).await.unwrap();
+    assert_eq!(s.json("/api/vms/100/links").await, json!({ "template": null, "machines": [101] }));
+    assert!(s.task("DELETE", "/api/vms/100", None).await.unwrap_err().contains("101"));
+    assert!(s.task("POST", "/api/vms/100/power/start", None).await.unwrap_err().contains("template"));
+    assert_eq!(s.call("POST", "/api/vms/100/clone/cancel", None).await.0, StatusCode::CONFLICT);
+    let list = s.json("/api/vms").await;
+    assert_eq!((&list[0]["template"], &list[1]["template"], &list[1]["guest"]["hostname"]), (&json!(true), &json!(false), &json!("web")));
+
+    // Neither the password nor its hash ever leaves.
+    s.task("POST", "/api/vms/101/power/start", None).await.unwrap();
+    s.task("POST", "/api/vms/101/power/stop", None).await.unwrap();
+    for path in ["/api/vms", "/api/vms/101", "/api/tasks"] {
+        let text = s.json(path).await.to_string();
+        assert!(!text.contains(&secret) && !text.contains("$6$"), "{path}: {text}");
+    }
+    for f in std::fs::read_dir(s.data.join("vms/101")).unwrap().flatten().filter(|f| !f.file_name().to_string_lossy().starts_with("disk")) {
+        let bytes = std::fs::read(f.path()).unwrap();
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{:?}", f.file_name());
+    }
+    let bad = json!({ "hostname": "x", "user": "a\nruncmd: [x]" });
+    assert_eq!(s.call("PUT", "/api/vms/101/guest", Some(bad.clone())).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(s.call("POST", "/api/vms/100/clone", Some(json!({ "name": "y", "guest": bad }))).await.0, StatusCode::BAD_REQUEST);
+    s.task("PUT", "/api/vms/101/guest", Some(Value::Null)).await.unwrap();
+    assert_eq!(s.json("/api/vms/101").await["guest"], Value::Null);
+}
+
+#[tokio::test]
+async fn image_upload_and_import() {
+    let s = Server::new().await;
+    let put = |name: &str, body: Vec<u8>| {
+        Request::put(format!("/api/imports/{name}")).header(api::CSRF_HEADER, "1").header("cookie", &s.cookie).body(Body::from(body)).unwrap()
+    };
+    for bad in ["..%2Fevil.img", "..%5Cevil.img", "x.iso", "x.img.part"] {
+        assert_eq!(s.app.clone().oneshot(put(bad, vec![0; 512])).await.unwrap().status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(s.app.clone().oneshot(put("a.img", vec![7; 1 << 20])).await.unwrap().status(), StatusCode::CREATED);
+    assert_eq!(s.app.clone().oneshot(put("a.img", vec![7; 512])).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(s.json("/api/imports").await, json!([{ "name": "a.img", "size": 1 << 20, "progress": null }]));
+    s.task("POST", "/api/imports/a.img", Some(json!({ "name": "imported", "memory_mib": 64, "bus": "virtio" }))).await.unwrap();
+    assert_eq!(s.json("/api/imports").await, json!([]));
+    let v = s.json("/api/vms/100").await;
+    assert_eq!((&v["settings"]["name"], &v["disks"]), (&json!("imported"), &json!([{ "size_gib": 1, "bus": "virtio" }])));
+
+    assert_eq!(s.app.clone().oneshot(put("b.img", vec![7; 512])).await.unwrap().status(), StatusCode::CREATED);
+    assert_eq!(s.call("DELETE", "/api/imports/b.img", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(s.call("DELETE", "/api/imports/b.img", None).await.0, StatusCode::NOT_FOUND);
+}

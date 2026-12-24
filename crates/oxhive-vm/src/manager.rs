@@ -19,7 +19,11 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::process::Command;
 
 mod backup;
+mod import;
+mod template;
 pub use backup::Policy;
+pub use import::{NewImport, check_image_name};
+pub use template::{NewClone, free_space};
 
 const SAMPLE_SECS: u64 = 5;
 const SAMPLES: usize = 120;
@@ -68,7 +72,7 @@ struct Entry {
     op: tokio::sync::Mutex<()>,
     qmp: tokio::sync::Mutex<qmp::Connection>,
     usage: Mutex<Usage>,
-    /// Set while a backup uses the disks.
+    /// Set while a backup or a copy uses the disks.
     busy: Mutex<Option<Arc<backup::Busy>>>,
 }
 
@@ -92,6 +96,10 @@ pub struct VmView {
     started: Option<u64>,
     /// Bytes done and total of the backup under way.
     backup: Option<Value>,
+    /// The same for a copy being made from this machine.
+    clone: Option<Value>,
+    /// Initial guest configuration, without secrets.
+    guest: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -123,6 +131,9 @@ pub struct Manager {
     pub data: PathBuf,
     backup_dir: PathBuf,
     backup_turn: tokio::sync::Mutex<()>,
+    copy_turn: tokio::sync::Mutex<()>,
+    /// Images being converted, by name.
+    imports: Mutex<BTreeMap<String, Arc<backup::Busy>>>,
     tools: Tools,
     accel: Vec<String>,
     vms: RwLock<BTreeMap<u32, Arc<Entry>>>,
@@ -195,15 +206,17 @@ impl Entry {
 
 impl Manager {
     pub fn new(data: PathBuf, backup_dir: PathBuf, tools: Tools, accel: Vec<String>) -> anyhow::Result<Arc<Self>> {
-        for d in ["vms", "iso"] {
+        for d in ["vms", "iso", "import"] {
             std::fs::create_dir_all(data.join(d))?;
         }
+        import::remove_partial_uploads(&data.join("import"))?;
         let mut vms = BTreeMap::new();
         for e in std::fs::read_dir(data.join("vms"))? {
             let dir = e?.path();
             backup::kill_stray_helper(&dir);
-            // A restore that was cut short: it never became a machine.
-            if dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".restore-")) {
+            // A restore, a clone or an import that was cut short: it never became a machine.
+            if dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with(template::HIDDEN)) {
+                template::kill_stray_copy(&dir);
                 let _ = std::fs::remove_dir_all(&dir);
                 continue;
             }
@@ -226,6 +239,8 @@ impl Manager {
             data,
             backup_dir,
             backup_turn: Default::default(),
+            copy_turn: Default::default(),
+            imports: Default::default(),
             tools,
             accel,
             vms: RwLock::new(vms),
@@ -259,14 +274,19 @@ impl Manager {
     }
 
     fn view_of(entry: &Entry) -> VmView {
-        let vm = entry.vm();
+        let mut vm = entry.vm();
+        let guest = vm.guest.take().map(|g| g.view());
         let rt = entry.runtime();
+        let busy = entry.busy.lock().unwrap().clone();
+        let progress = |job| busy.as_ref().filter(|b| b.job == job).map(|b| b.view());
         VmView {
             status: rt.as_ref().map_or("stopped".into(), |r| r.status.clone()),
             cpu_percent: rt.as_ref().map_or(0.0, |r| (r.cpu / vm.settings.cores as f32).min(100.0)),
             memory_used: rt.as_ref().map_or(0, |r| r.memory),
             started: rt.as_ref().map(|r| r.started).filter(|s| *s > 0),
-            backup: entry.busy.lock().unwrap().as_ref().map(|b| b.view()),
+            backup: progress(backup::Job::Backup),
+            clone: progress(backup::Job::Clone),
+            guest,
             vm,
         }
     }
@@ -448,7 +468,7 @@ impl Manager {
             for (i, d) in disks.iter().enumerate() {
                 self.create_disk(&dir, i, d).await?;
             }
-            let vm = Vm { id, settings, disks: disks.clone(), address_of: None };
+            let vm = Vm { id, settings, disks: disks.clone(), address_of: None, template: false, guest: None };
             let entry = Entry::new(vm.clone(), None);
             self.save(&entry, vm)?;
             Ok(entry)
@@ -472,6 +492,7 @@ impl Manager {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         e.require_stopped()?;
+        self.require_free(&e)?;
         self.save(&e, Vm { settings, ..e.vm() })
     }
 
@@ -479,6 +500,7 @@ impl Manager {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         e.require_stopped()?;
+        self.require_unlinked(id)?;
         // Removed from the list first so that nobody starts it half-deleted.
         self.vms.write().unwrap().remove(&id);
         if let Err(err) = tokio::fs::remove_dir_all(self.vm_dir(id)).await {
@@ -495,6 +517,7 @@ impl Manager {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         e.require_stopped()?;
+        self.require_free(&e)?;
         let mut vm = e.vm();
         if vm.disks.len() >= MAX_DISKS {
             return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
@@ -508,6 +531,7 @@ impl Manager {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         e.require_stopped()?;
+        self.require_free(&e)?;
         let mut vm = e.vm();
         let disk = vm.disks.get_mut(index).ok_or_else(|| Error::not_found("That disk does not exist"))?;
         if size_gib <= disk.size_gib {
@@ -550,6 +574,7 @@ impl Manager {
         self.release(&e).await?;
         // It may have been deleted while we waited for our turn.
         self.entry(id)?;
+        self.require_free(&e)?;
         let vm = e.vm();
         self.check_iso(&vm.settings)?;
         if let Network::User { forwards } = &vm.settings.network {
@@ -573,6 +598,9 @@ impl Manager {
                 // By content rather than copy(): the template may be read-only.
                 write_atomic(&vars, &std::fs::read(template)?)?;
             }
+        }
+        if let Some(g) = &vm.guest {
+            write_atomic(&qemu::seed_path(&dir), &g.disc(&vm))?;
         }
         let endpoint = Self::endpoint_in(&dir, "qmp.sock")?;
         let log_path = dir.join("qemu.log");
@@ -694,6 +722,7 @@ impl Manager {
     /// Checks the state and returns, per disk, whether it already contains the snapshot.
     async fn snapshot_presence(&self, e: &Entry, name: &str) -> Result<Vec<(PathBuf, bool)>> {
         e.require_idle()?;
+        self.require_free(e)?;
         // Not digits only: qemu-img would mistake them for the internal id.
         if !is_safe_name(name, 40) || name.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Error::bad("Invalid name: up to 40 letters, digits, '.', '-' or '_', with at least one letter"));

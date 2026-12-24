@@ -50,8 +50,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
 | Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them | 4 | Pending |
 | Compute | Automatic start | Order and delay between VMs when the node boots | 4 | Pending |
-| Compute | Templates and cloning | Linked or full clone, with a new identity | 5 | Pending |
-| Compute | Initial guest configuration | User, SSH keys and network at creation | 5 | Pending |
+| Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |
+| Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud); not yet tried with a real distribution | 5 | Partial |
 | Compute | Guest agent | Shutdown, IP and consistent backups | 4 | Pending |
 | Compute | Hot changes and GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
 | Compute | Confinement of each QEMU | Landlock and seccomp, as in [WordJS](WORDJS.md) | 4 | Pending |
@@ -78,7 +78,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design | 5 | Pending |
 | Administration | Second factor and single sign-on (OIDC) | A single authentication path | 5 | Pending |
 | Administration | Metrics, history and alerts | Built in, and exportable to Prometheus | 5 | Pending |
-| Administration | Import VMs from other platforms | From VMDK, OVA or qcow2 | 5 | Pending |
+| Administration | Import VMs from other platforms | From qcow2, VMDK, VDI, VHD, VHDX, raw or OVA; never opens other files that the image names | 5 | Done |
 | Administration | Updates without stopping VMs | Module by module, with rollback | 5 | Pending |
 | Administration | Module supervision | Isolated restarts | 2 | Done |
 | Administration | CLI and documented API | The web interface uses only the public API | 3 | Partial |

@@ -2,9 +2,10 @@
 
 use crate::auth::{Auth, Login, SESSION_SECS, USER};
 use crate::error::{Error, Result};
-use crate::manager::{Input, Manager, Policy, Snapshot, VmView};
+use crate::manager::{Input, Manager, NewClone, NewImport, Policy, Snapshot, VmView, check_image_name, free_space};
 use crate::model::{Disk, Settings, check_iso_name};
 use crate::modules::Modules;
+use crate::seed::NewGuest;
 use crate::tasks::{Task, Tasks};
 use axum::{
     Json, Router,
@@ -59,6 +60,11 @@ pub fn router(app: App) -> Router {
         .route("/vms", get(async |State(a): State<App>| Json(a.manager.list())).post(create_vm))
         .route("/vms/{id}", get(get_vm).put(update_vm).delete(delete_vm))
         .route("/vms/{id}/power/{action}", post(power))
+        .route("/vms/{id}/clone", post(clone_vm))
+        .route("/vms/{id}/clone/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_clone(id).map(|_| StatusCode::NO_CONTENT)))
+        .route("/vms/{id}/links", get(async |State(a): State<App>, Path(id): Path<u32>| a.manager.links(id).await.map(Json)))
+        .route("/vms/{id}/template", put(set_template))
+        .route("/vms/{id}/guest", put(set_guest))
         .route("/vms/{id}/disks", post(add_disk))
         .route("/vms/{id}/disks/{index}/resize", post(resize_disk))
         .route("/vms/{id}/snapshots", get(list_snapshots).post(create_snapshot))
@@ -75,6 +81,9 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/input", post(input))
         .route("/isos", get(list_isos))
         .route("/isos/{name}", put(upload_iso).layer(DefaultBodyLimit::disable()).delete(delete_iso))
+        .route("/imports", get(async |State(a): State<App>| a.manager.images().map(Json)))
+        .route("/imports/{name}", put(upload_image).layer(DefaultBodyLimit::disable()).post(import_image).delete(delete_image))
+        .route("/imports/{name}/cancel", post(async |State(a): State<App>, Path(name): Path<String>| a.manager.cancel_import(&name).map(|_| StatusCode::NO_CONTENT)))
         .route("/tasks", get(async |State(a): State<App>| Json(a.tasks.list())))
         .route("/tasks/{id}", get(get_task))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_session));
@@ -92,6 +101,7 @@ pub fn router(app: App) -> Router {
         .route("/app.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/app.js"))))
         .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
+        .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
         .layer(middleware::from_fn(security_headers))
@@ -230,11 +240,42 @@ struct NewVm {
     settings: Settings,
     #[serde(default)]
     disks: Vec<Disk>,
+    #[serde(default)]
+    guest: Option<NewGuest>,
 }
 
 async fn create_vm(State(app): State<App>, Json(b): Json<NewVm>) -> Result<Accepted> {
     b.settings.validate()?;
-    Ok(app.run("create", b.id, |m| async move { m.create(b.id, b.settings, b.disks).await.map(drop) }))
+    b.guest.iter().try_for_each(NewGuest::validate)?;
+    Ok(app.run("create", b.id, |m| async move {
+        let id = m.create(b.id, b.settings, b.disks).await?;
+        if b.guest.is_some() { m.set_guest(id, b.guest).await } else { Ok(()) }
+    }))
+}
+
+async fn clone_vm(State(app): State<App>, Path(id): Path<u32>, Json(b): Json<NewClone>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    b.guest.iter().try_for_each(NewGuest::validate)?;
+    let action = format!("{} {}", if b.linked { "create linked machine" } else { "copy to" }, b.name.escape_debug());
+    Ok(app.run(&action, Some(id), |m| async move { m.clone_vm(id, b).await.map(drop) }))
+}
+
+#[derive(Deserialize)]
+struct Template {
+    active: bool,
+}
+
+async fn set_template(State(app): State<App>, Path(id): Path<u32>, Json(t): Json<Template>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    let action = if t.active { "turn into template" } else { "turn back into machine" };
+    Ok(app.run(action, Some(id), |m| async move { m.set_template(id, t.active).await }))
+}
+
+/// `null` removes the configuration.
+async fn set_guest(State(app): State<App>, Path(id): Path<u32>, Json(g): Json<Option<NewGuest>>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    g.iter().try_for_each(NewGuest::validate)?;
+    Ok(app.run("change initial configuration", Some(id), |m| async move { m.set_guest(id, g).await }))
 }
 
 async fn get_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<VmView>> {
@@ -322,6 +363,24 @@ async fn input(State(app): State<App>, Path(id): Path<u32>, Json(ev): Json<Vec<I
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ---- Images to import ----
+
+async fn upload_image(State(app): State<App>, Path(name): Path<String>, body: Body) -> Result<StatusCode> {
+    check_image_name(&name)?;
+    receive(app.manager.import_dir(), &name, body).await
+}
+
+async fn import_image(State(app): State<App>, Path(name): Path<String>, Json(b): Json<NewImport>) -> Result<Accepted> {
+    check_image_name(&name)?;
+    b.guest.iter().try_for_each(NewGuest::validate)?;
+    Ok(app.run(&format!("import {name}"), b.id, |m| async move { m.import_image(name, b).await.map(drop) }))
+}
+
+async fn delete_image(State(app): State<App>, Path(name): Path<String>) -> Result<StatusCode> {
+    app.manager.delete_image(&name)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---- ISOs ----
 
 #[derive(Serialize)]
@@ -345,12 +404,19 @@ async fn list_isos(State(app): State<App>) -> Result<Json<Vec<Iso>>> {
 
 async fn upload_iso(State(app): State<App>, Path(name): Path<String>, body: Body) -> Result<StatusCode> {
     check_iso_name(&name)?;
-    let dest = app.manager.iso_dir().join(&name);
+    receive(app.manager.iso_dir(), &name, body).await
+}
+
+/// Never fills the disk completely: the running machines need it.
+const KEEP_FREE: u64 = 1 << 30;
+
+async fn receive(dir: std::path::PathBuf, name: &str, body: Body) -> Result<StatusCode> {
+    let dest = dir.join(name);
     if dest.exists() {
-        return Err(Error::conflict("An ISO with that name already exists"));
+        return Err(Error::conflict("A file with that name already exists"));
     }
     // Uploaded to a temporary file (create_new: two equal uploads cannot clash) and renamed at the end.
-    let part = app.manager.iso_dir().join(format!("{name}.part"));
+    let part = dir.join(format!("{name}.part"));
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -359,8 +425,17 @@ async fn upload_iso(State(app): State<App>, Path(name): Path<String>, body: Body
         .map_err(|_| Error::conflict("An upload with that name is already in progress"))?;
     let _cleanup = RemoveOnDrop(part.clone());
     let mut stream = body.into_data_stream();
+    let mut unchecked = u64::MAX;
     while let Some(chunk) = stream.next().await {
-        file.write_all(&chunk?).await?;
+        let chunk = chunk?;
+        unchecked = unchecked.saturating_add(chunk.len() as u64);
+        if unchecked > 64 << 20 {
+            unchecked = 0;
+            if free_space(&dir)? < KEEP_FREE {
+                return Err(Error::conflict("Not enough free space on this node"));
+            }
+        }
+        file.write_all(&chunk).await?;
     }
     file.sync_all().await?;
     drop(file);

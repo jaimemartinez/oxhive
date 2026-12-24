@@ -17,14 +17,35 @@ const GUEST_WAIT_SECS: u32 = 10;
 const VARS: &str = "efi-vars";
 const RETRY: Duration = Duration::from_secs(3600);
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Job {
+    #[default]
+    Backup,
+    Clone,
+    Import,
+}
+
 #[derive(Default)]
 pub(super) struct Busy {
-    done: AtomicU64,
-    total: AtomicU64,
+    pub(super) job: Job,
+    pub(super) done: AtomicU64,
+    pub(super) total: AtomicU64,
     cancel: AtomicBool,
 }
 
 impl Busy {
+    pub(super) fn new(job: Job) -> Arc<Self> {
+        Arc::new(Self { job, ..Default::default() })
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     pub(super) fn view(&self) -> Value {
         json!({ "done": self.done.load(Ordering::Relaxed), "total": self.total.load(Ordering::Relaxed) })
     }
@@ -37,7 +58,16 @@ impl Busy {
 }
 
 /// While it exists, nobody else may change the disks of the machine.
-struct Occupied(Arc<Entry>);
+pub(super) struct Occupied(Arc<Entry>);
+
+impl Occupied {
+    /// With `op` locked and after `require_idle`.
+    pub(super) fn new(e: &Arc<Entry>, job: Job) -> (Self, Arc<Busy>) {
+        let busy = Busy::new(job);
+        *e.busy.lock().unwrap() = Some(busy.clone());
+        (Self(e.clone()), busy)
+    }
+}
 
 impl Drop for Occupied {
     fn drop(&mut self) {
@@ -153,7 +183,7 @@ impl Helper {
 }
 
 /// A single error message from work done in its own thread.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
     tokio::task::spawn_blocking(f).await.context("internal failure")?
 }
 
@@ -169,9 +199,10 @@ fn bytes_source(name: &str, data: Vec<u8>) -> Source<'static> {
 impl Entry {
     /// Nobody is reading or writing the disks on our behalf.
     pub(super) fn require_idle(&self) -> Result<()> {
-        match *self.busy.lock().unwrap() {
+        match self.busy.lock().unwrap().as_ref().map(|b| b.job) {
             None => Ok(()),
-            Some(_) => Err(Error::conflict("A backup is reading the disks of this machine: wait for it or cancel it")),
+            Some(Job::Backup) => Err(Error::conflict("A backup is reading the disks of this machine: wait for it or cancel it")),
+            Some(_) => Err(Error::conflict("The disks of this machine are being copied: wait for the copy or cancel it")),
         }
     }
 }
@@ -437,9 +468,7 @@ impl Manager {
         if vm.disks.is_empty() {
             return Err(Error::bad("The machine has no disks to back up"));
         }
-        let busy = Arc::new(Busy::default());
-        *e.busy.lock().unwrap() = Some(busy.clone());
-        let _occupied = Occupied(e.clone());
+        let (_occupied, busy) = Occupied::new(e, Job::Backup);
         let dir = self.vm_dir(vm.id);
         let vars = std::fs::read(qemu::vars_path(&dir)).ok().filter(|_| vm.settings.firmware == Firmware::Uefi);
 
@@ -478,8 +507,8 @@ impl Manager {
 
     pub fn cancel_backup(&self, id: u32) -> Result<()> {
         match &*self.entry(id)?.busy.lock().unwrap() {
-            Some(b) => b.cancel.store(true, Ordering::Relaxed),
-            None => return Err(Error::conflict("No backup of this machine is running")),
+            Some(b) if b.job == Job::Backup => b.cancel(),
+            _ => return Err(Error::conflict("No backup of this machine is running")),
         }
         Ok(())
     }
@@ -621,17 +650,17 @@ fn is_good(v: &Option<Verified>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::model::Bus;
 
     const MIB: usize = 1 << 20;
 
-    struct Lab(Arc<Manager>, PathBuf);
+    pub struct Lab(pub Arc<Manager>, pub PathBuf);
 
     impl Lab {
         /// Machine 100 with two disks. It has nothing to boot: the tests write for the guest.
-        async fn new() -> Self {
+        pub async fn new() -> Self {
             let data = std::env::temp_dir().join(format!("oxhive-lab-{}", crate::auth::random_hex(6).unwrap()));
             std::fs::create_dir_all(&data).unwrap();
             let m = Self::open(&data);
@@ -642,14 +671,14 @@ mod tests {
             Self(m, data)
         }
 
-        fn open(data: &Path) -> Arc<Manager> {
+        pub fn open(data: &Path) -> Arc<Manager> {
             let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
             Manager::new(data.into(), data.join("backups"), Tools::find(None).unwrap(), vec![accel]).unwrap()
         }
 
         /// Writes to a disk as the guest would: `write -P 1 0 1M`. QEMU does not report failures
         /// here, so the tests always read the data afterwards.
-        async fn guest(&self, disk: usize, io: &str) {
+        pub async fn guest(&self, disk: usize, io: &str) {
             let line = format!("qemu-io disk{disk} \"{io}\"");
             let e = self.0.entry(100).unwrap();
             e.qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
@@ -664,14 +693,14 @@ mod tests {
             value
         }
 
-        async fn same_disks(&self, a: u32, b: u32) {
+        pub async fn same_disks(&self, a: u32, b: u32) {
             for i in 0..2 {
                 let (a, b) = (disk_path(&self.0.vm_dir(a), i), disk_path(&self.0.vm_dir(b), i));
                 qemu::img(&self.0.tools, ["compare".as_ref(), a.as_os_str(), b.as_os_str()]).await.unwrap();
             }
         }
 
-        async fn newest(&self) -> Value {
+        pub async fn newest(&self) -> Value {
             self.0.backups().await.unwrap()["items"][0].clone()
         }
 
