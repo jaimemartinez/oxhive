@@ -132,8 +132,10 @@ mod tests {
         let m = modules("ok", addr);
         assert_eq!(m.cluster().await, json!({ "state": "ok", "data": { "quorum": true } }));
         assert!(got.await.unwrap().contains("Authorization: Bearer abc\r\n"));
-        // The listener is gone.
-        assert_eq!(m.supervisor().await["state"], "absent");
+        // Reserved but not listening, so that no other test can take the port meanwhile.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_eq!(modules("ok", closed.local_addr().unwrap()).supervisor().await["state"], "absent");
 
         let (addr, got) = serve("garbage\r\n\r\n").await;
         let v = modules("ok", addr).supervisor().await;
