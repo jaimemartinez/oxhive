@@ -94,6 +94,8 @@ pub(super) struct Move {
     active: AtomicBool,
     /// We have tried to record the hand-over, so the disk may say that it happened.
     handing: AtomicBool,
+    /// Its record is gone, and with it the right to write or delete anything. Set under the lock of the record.
+    forgotten: AtomicBool,
     /// Decisions about it, one at a time.
     turn: tokio::sync::Mutex<()>,
     arrival: Mutex<Option<Arc<Arrival>>>,
@@ -234,6 +236,7 @@ impl Move {
             cancel: Default::default(),
             active: Default::default(),
             handing: Default::default(),
+            forgotten: Default::default(),
             turn: Default::default(),
             arrival: Default::default(),
         })
@@ -327,6 +330,45 @@ fn remove_dir(path: &Path) -> anyhow::Result<()> {
     if missing(&r) { Ok(()) } else { r.with_context(|| format!("could not delete {}", path.display())) }
 }
 
+/// In the folder of a machine that arrives, the id of its move. The number of a machine is used again,
+/// so it does not tell whose folder it is.
+const MARK: &str = "arrived.move";
+
+fn came_with(dir: &Path, id: &str) -> bool {
+    std::fs::read_to_string(dir.join(MARK)).is_ok_and(|t| t == id)
+}
+
+/// Where the folder of an arrival is made and deleted, so that with its number it is always whole.
+fn aside(dir: &Path, id: &str) -> PathBuf {
+    dir.with_file_name(format!(".move-{id}"))
+}
+
+/// On Windows the files stay open for a moment after a process ends, and others look at the new ones.
+fn insist(f: impl Fn() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    (0..20).find_map(|_| f().ok().or_else(|| { std::thread::sleep(Duration::from_millis(100)); None })).map_or_else(&f, Ok)
+}
+
+fn make_arrival(dir: &Path, id: &str) -> anyhow::Result<()> {
+    let new = aside(dir, id);
+    std::fs::create_dir(&new)?;
+    write_durable(&new.join(MARK), id.as_bytes())?;
+    insist(|| {
+        ensure!(!dir.exists(), "{} already exists", dir.display());
+        Ok(std::fs::rename(&new, dir)?)
+    })?;
+    sync_dir(new.parent().context("a folder without a place")?)
+}
+
+/// Deletes what arrived with a move, and nothing else that has the same number.
+fn remove_arrival(dir: &Path, id: &str) -> anyhow::Result<()> {
+    let old = aside(dir, id);
+    if came_with(dir, id) {
+        std::fs::rename(dir, &old).with_context(|| format!("could not delete {}", dir.display()))?;
+        sync_dir(old.parent().context("a folder without a place")?)?;
+    }
+    remove_dir(&old)
+}
+
 /// Whether the process is still the QEMU we started, and not another one with its number.
 fn is_alive(rt: &Runtime, kill: bool) -> bool {
     let pid = Pid::from_u32(rt.pid);
@@ -349,7 +391,7 @@ fn is_known(name: &str) -> bool {
     let numbered = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)).is_some_and(|n| n.parse::<usize>().is_ok())
     };
-    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "seed.iso", "efi-vars.old.fd", "moving.json"].contains(&name)
+    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "seed.iso", "efi-vars.old.fd", "moving.json", MARK].contains(&name)
         || name.ends_with(".sock")
         || name.ends_with(".tmp")
         || numbered("disk-", ".qcow2")
@@ -493,6 +535,11 @@ impl Entry {
     }
 }
 
+/// Where the folder of a machine that left waits to be deleted.
+fn trash(data: &Path, id: &str) -> PathBuf {
+    data.join("vms").join(format!(".moved-{id}"))
+}
+
 /// Reads the records and finishes what does not need anybody else. Called before the machines are read.
 pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BTreeMap<String, Arc<Move>>> {
     let folder = data.join("moves");
@@ -506,6 +553,16 @@ pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BT
         let damaged = || format!("damaged record of a migration: {}", path.display());
         let mut r: Record = serde_json::from_slice(&std::fs::read(&path)?).with_context(damaged)?;
         let dir = data.join("vms").join(r.vm.id.to_string());
+        // The number may be of another machine by now, or of this one after coming again.
+        let clear = |r: &Record| {
+            if came_with(&dir, &r.id) {
+                kill_stray_helper(&dir);
+                storage.forget(data, &r.vm)?;
+            } else if dir.exists() && !dir.join("config.json").exists() {
+                eprintln!("Warning: {} may be from a migration that did not end. Nothing says so for certain, so it is not deleted", dir.display());
+            }
+            remove_arrival(&dir, &r.id)
+        };
         let before = r.stage;
         let alive = r.runtime.as_ref().is_some_and(|rt| is_alive(rt, false));
         match r.stage {
@@ -513,15 +570,15 @@ pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BT
                 if let Some(rt) = &r.runtime {
                     is_alive(rt, true);
                 }
-                kill_stray_helper(&dir);
-                match storage.forget(data, &r.vm).and_then(|()| remove_dir(&dir)) {
+                match clear(&r) {
                     Ok(()) => { std::fs::remove_file(&path)?; continue }
                     Err(e) => eprintln!("Warning: {e:#}"),
                 }
             }
             // Its memory was here and nowhere else in motion: the source still has everything.
             Received if r.live && !alive => r.stage = Refused,
-            Moved if !dir.exists() => r.stage = Gone,
+            // Once it was taken out, whatever has its number is another one.
+            Moved if !dir.exists() || trash(data, &r.id).exists() => r.stage = Gone,
             Owned if dir.exists() => {
                 if !dir.join("config.json").exists() {
                     write_durable(&dir.join("config.json"), &serde_json::to_vec_pretty(&r.vm)?)?;
@@ -537,8 +594,9 @@ pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BT
         }
         if r.stage == Refused {
             // Its volumes too. If it is told twice, those that a machine has are not deleted.
-            storage.forget(data, &r.vm)?;
-            let _ = remove_dir(&dir);
+            if let Err(e) = clear(&r) {
+                eprintln!("Warning: {e:#}");
+            }
         }
         let m = Move::new(r.clone());
         if r.stage == Received {
@@ -594,6 +652,7 @@ impl Manager {
     /// Changes the record, first on disk.
     fn mark(&self, m: &Move, f: impl FnOnce(&mut Record)) -> anyhow::Result<()> {
         let mut now = m.record.lock().unwrap();
+        ensure!(!m.forgotten.load(Ordering::SeqCst), "that migration is over");
         let mut new = now.clone();
         f(&mut new);
         write_durable(&self.move_file(&new.id), &serde_json::to_vec_pretty(&new)?).context("could not record the migration")?;
@@ -603,10 +662,17 @@ impl Manager {
     }
 
     fn drop_move(&self, m: &Move) -> anyhow::Result<()> {
-        let id = m.record().id;
-        let r = std::fs::remove_file(self.move_file(&id));
-        if !missing(&r) {
-            r?;
+        let r = m.record.lock().unwrap();
+        let (id, dir) = (r.id.clone(), self.vm_dir(r.vm.id));
+        let gone = std::fs::remove_file(self.move_file(&id));
+        if !missing(&gone) {
+            gone?;
+        }
+        m.forgotten.store(true, Ordering::SeqCst);
+        drop(r);
+        if came_with(&dir, &id) {
+            // It is a machine like any other now.
+            let _ = std::fs::remove_file(dir.join(MARK));
         }
         self.moves.lock().unwrap().remove(&id);
         Ok(())
@@ -1266,16 +1332,18 @@ impl Manager {
     /// The target runs the machine: only now are our disks deleted.
     async fn clear_out(&self, m: &Arc<Move>) -> anyhow::Result<()> {
         let r = m.record();
-        let (id, trash) = (r.vm.id, self.data.join("vms").join(format!(".moved-{}", r.id)));
+        let (id, trash) = (r.vm.id, trash(&self.data, &r.id));
         if m.stage() == Moved {
-            if let Ok(e) = self.entry(id) {
+            // If it was taken out and could not be recorded, whatever has its number is another one.
+            let taken = trash.exists();
+            if !taken && let Ok(e) = self.entry(id) {
                 if let Some(rt) = e.runtime() {
                     self.power_off(&e, &rt).await.map_err(plain)?;
                 }
                 self.vms.write().unwrap().remove(&id);
             }
             // Out of the way in one step, because the id may be used again.
-            if self.vm_dir(id).exists() {
+            if !taken && self.vm_dir(id).exists() {
                 self.release_id(id).await.map_err(plain)?;
                 // Read from disk: a previous attempt may have taken it off the list already.
                 if let Ok(b) = std::fs::read(self.vm_dir(id).join("config.json")) {
@@ -1451,6 +1519,7 @@ impl Manager {
         }
         // Without the source, a copy that is not complete is worth nothing.
         if let Some(m) = mine {
+            reached(&self.data, "target hung up").await;
             let _turn = m.turn.lock().await;
             if m.stage() == Arriving
                 && let Err(e) = self.discard(&m, false).await
@@ -1478,7 +1547,8 @@ impl Manager {
         self.mark(&m, |_| ())?;
         self.moves.lock().unwrap().insert(id, m.clone());
         *mine = Some(m.clone());
-        std::fs::create_dir(&dir)?;
+        let (at, name) = (dir.clone(), m.record().id);
+        blocking(move || make_arrival(&at, &name)).await?;
         drop(guard);
         reached(&self.data, "target arriving").await;
         m.phase("receiving", 0, 0);
@@ -1639,6 +1709,7 @@ impl Manager {
     /// The source has handed the machine over. It can be told several times. Needs `turn`.
     async fn go(&self, m: &Arc<Move>) -> anyhow::Result<&'static str> {
         match m.stage() {
+            _ if m.forgotten.load(Ordering::SeqCst) => Ok("unknown"),
             Received => {
                 let a = m.arrival().context("nothing arrived")?;
                 // Its memory was in that process: we can still say no, and the source has it all.
@@ -1715,12 +1786,20 @@ impl Manager {
 
     /// Deletes what arrived. `remember` that it never started, if the source may ask. Needs `turn`.
     async fn discard(&self, m: &Arc<Move>, remember: bool) -> anyhow::Result<()> {
-        let r = m.record();
+        // Another connection may have settled it while this one waited for its turn.
+        if m.forgotten.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let (r, dir) = (m.record(), self.vm_dir(m.record().vm.id));
         if matches!(r.stage, Owned) {
             let e = self.entry(r.vm.id).map_err(plain)?;
             let _op = e.op.lock().await;
             ensure!(e.runtime().is_none(), "The machine is running here");
+            let tied = e.moving.lock().unwrap().as_ref().is_some_and(|x| Arc::ptr_eq(x, m));
+            ensure!(tied || came_with(&dir, &r.id), "The machine that is here now did not arrive with this migration");
             self.release_id(r.vm.id).await.map_err(plain)?;
+            // An older version did not write it.
+            write_durable(&dir.join(MARK), r.id.as_bytes())?;
             self.mark(m, |r| r.stage = Refused)?;
             self.vms.write().unwrap().remove(&r.vm.id);
             // It may have been given disks in other locations since it arrived.
@@ -1734,21 +1813,24 @@ impl Manager {
                 // Closed by force: nobody wants these disks any more.
                 drop(a.helper.lock().await.take());
             }
-            let dir = self.vm_dir(r.vm.id);
-            let runtime = r.runtime.clone();
-            let clean = move || {
+            let (ours, id, runtime, at) = (came_with(&dir, &r.id), r.id.clone(), r.runtime.clone(), dir.clone());
+            blocking(move || {
                 if let Some(rt) = runtime {
                     is_alive(&rt, true);
                 }
-                kill_stray_helper(&dir);
-                // On Windows the files stay open for a moment after the process ends.
-                (0..20).find_map(|_| remove_dir(&dir).ok().or_else(|| { std::thread::sleep(Duration::from_millis(100)); None })).map_or_else(|| remove_dir(&dir), Ok)
-            };
-            if let Err(e) = blocking(clean).await {
+                if ours {
+                    kill_stray_helper(&at);
+                }
+                Ok(())
+            }).await?;
+            if ours {
+                // Before its folder, which is what says that they are to be deleted.
+                self.forget_disks(&r.vm).map_err(plain)?;
+            }
+            if let Err(e) = blocking(move || insist(|| remove_arrival(&dir, &id))).await {
                 m.active.store(false, Ordering::SeqCst);
                 return Err(e);
             }
-            self.forget_disks(&r.vm).map_err(plain)?;
         }
         if remember { Ok(()) } else { self.drop_move(m) }
     }

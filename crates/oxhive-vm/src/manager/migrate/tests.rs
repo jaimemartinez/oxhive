@@ -653,6 +653,116 @@ fn can_be_cancelled_and_gives_up_if_it_does_not_converge() {
     lab.check_numbers(&lab.a, 0);
 }
 
+/// The same machine moves twice. The first time it fails, and what is left of that arrives later than
+/// the second one, which worked: the only copy is at the target.
+#[test]
+fn a_connection_that_ends_late_does_not_delete_what_came_after() {
+    let lab = Lab::new();
+    lab.start();
+    let (late, stopped) = (lab.b.gate("target hung up"), lab.a.gate("source stopped"));
+    let id = lab.launch(lab.trip());
+    until("it gets there", || *stopped.here.borrow());
+    lab.a.m().cancel_migration(VM).unwrap();
+    stopped.open.send_replace(true);
+    assert_eq!(lab.result(id).0, State::Error);
+    GATES.lock().unwrap().remove(&lab.a.data);
+    until("only that connection is left", || *late.here.borrow() && lab.a.unsettled() == 0 && lab.b.m().all_moves().is_empty());
+    let (state, text) = lab.result(lab.launch(lab.trip()));
+    assert_eq!(state, State::Ok, "{text}");
+    until("the source has deleted its own", || lab.a.unsettled() == 0 && !lab.a.has_machine());
+    let n = lab.b.number();
+    late.open.send_replace(true);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(lab.b.dir().join("config.json").exists() && std::ptr::eq(lab.settled(), &lab.b));
+    let left = lab.b.m().all_moves().len();
+    assert_eq!(std::fs::read_dir(lab.b.data.join("moves")).unwrap().count(), left, "a record that nobody would delete");
+    lab.check_numbers(&lab.b, n);
+}
+
+#[test]
+fn a_restart_does_not_delete_what_came_after() {
+    let mut lab = Lab::new();
+    lab.start();
+    let gate = lab.b.gate("target received");
+    let id = lab.launch(lab.trip());
+    until("everything is there", || *gate.here.borrow());
+    let folder = lab.b.data.join("moves");
+    let file = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "json")).unwrap();
+    let record: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    lab.wire.send_replace(Wire::Cut);
+    gate.open.send_replace(true);
+    assert_eq!(lab.result(id).0, State::Error);
+    GATES.lock().unwrap().remove(&lab.b.data);
+    lab.wire.send_replace(Wire::Up);
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    let (state, text) = lab.result(lab.launch(lab.trip()));
+    assert_eq!(state, State::Ok, "{text}");
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    let n = lab.b.number();
+    // The records of the first one, as if the source had never said that it knows.
+    lab.b.kill();
+    for (stage, id) in [("refused", "a".repeat(32)), ("arriving", "b".repeat(32))] {
+        let mut r = record.clone();
+        (r["stage"], r["id"]) = (json!(stage), json!(id));
+        std::fs::write(folder.join(format!("{id}.json")), r.to_string()).unwrap();
+    }
+    lab.b.open();
+    assert!(lab.b.has_machine() && lab.b.dir().join("config.json").exists());
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    lab.check_numbers(&lab.b, n);
+}
+
+/// Every state in which a power cut can leave the folder, for each record that deletes it.
+#[test]
+fn a_restart_only_deletes_what_arrived_with_that_move() {
+    let data = std::env::temp_dir().join(format!("oxhive-arrivals-{}", crate::auth::random_hex(6).unwrap()));
+    std::fs::create_dir_all(data.join("moves")).unwrap();
+    let (id, dir) = ("a".repeat(32), data.join("vms/100"));
+    let vm: Vm = serde_json::from_value(json!({
+        "id": 100, "settings": { "name": "x", "cores": 1, "memory_mib": 64 },
+        "disks": [{ "size_gib": 1, "bus": "virtio", "place": { "location": "fast", "file": "s/x-0-1.qcow2" } }],
+    })).unwrap();
+    // (who the folder belongs to, whether it is a whole machine, whether it stays)
+    let cases = [(None, true, true), (None, false, true), (Some("b".repeat(32)), true, true), (Some(id.clone()), false, false), (Some(id.clone()), true, false)];
+    for stage in [Arriving, Refused] {
+        for (mark, whole, stays) in &cases {
+            for halfway in [false, true] {
+                let _ = std::fs::remove_dir_all(data.join("vms"));
+                let _ = std::fs::remove_file(data.join("leftovers.json"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("disk-0.qcow2"), "data").unwrap();
+                if *whole {
+                    std::fs::write(dir.join("config.json"), "{}").unwrap();
+                }
+                if let Some(m) = mark {
+                    std::fs::write(dir.join(MARK), m).unwrap();
+                }
+                let old = aside(&dir, &id);
+                if halfway {
+                    std::fs::create_dir(&old).unwrap();
+                }
+                if halfway && !stays {
+                    // It was taken out already, and nothing has come since.
+                    std::fs::remove_dir(&old).unwrap();
+                    std::fs::rename(&dir, &old).unwrap();
+                }
+                let r = Record { id: id.clone(), node: "n".into(), stage, vm: vm.clone(), live: false, resume: false, hooked: false, runtime: None };
+                let file = data.join("moves").join(format!("{id}.json"));
+                std::fs::write(&file, serde_json::to_vec(&r).unwrap()).unwrap();
+                // Twice: the second one finds what the first one left.
+                for _ in 0..2 {
+                    load(&data, &storage::Storage::load(&data).unwrap()).unwrap();
+                    assert_eq!((dir.join("disk-0.qcow2").exists(), old.exists()), (*stays, false), "{stage:?} {mark:?} {whole} {halfway}");
+                }
+                assert_eq!(file.exists(), stage == Refused);
+                let volumes = std::fs::read_to_string(data.join("leftovers.json")).unwrap_or_default().contains("x-0-1");
+                assert_eq!(volumes, !stays && !halfway, "its disks in other places: {stage:?} {mark:?} {whole} {halfway}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fault {
     KillSource,
