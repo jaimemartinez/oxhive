@@ -162,6 +162,8 @@ async fn each_role_reaches_only_its_routes() {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
         (_, p) if p.starts_with("/users") => "nnny",
         ("GET", "/cluster" | "/modules") => "yynn+",
+        ("GET", "/imports") | ("POST", "/vms/{id}/clone") => "nnny",
+        (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest") => "nnyy",
         ("GET", "/vms/{id}/screen") => "nyyy",
         ("GET", _) => "yyyy",
         ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize") => "nnyy",
@@ -253,6 +255,13 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
     let v = s.get(&ana, "/vms").await;
     assert_eq!(v.as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>(), [100, 200]);
     assert_eq!(s.get(&ana, "/node").await["memory_used"], json!(null), "it would show the load of the others");
+    // Machines linked to one of theirs, or the template of theirs, may belong to others.
+    s.done(&s.admin, "PUT", "/vms/100/template", Some(json!({ "active": true }))).await;
+    s.done(&s.admin, "POST", "/vms/100/clone", Some(json!({ "name": "linked", "id": 102, "linked": true }))).await;
+    assert_eq!(s.get(&s.admin, "/vms/100/links").await["machines"], json!([102]));
+    assert_eq!(s.get(&ana, "/vms/100/links").await["machines"], json!([]));
+    let (_, refused) = s.call(&ana, "DELETE", "/vms/100/snapshots/none", None).await;
+    assert!(!refused.to_string().contains("102"));
     // Nor can they be guessed by asking for a token.
     let (hidden, free) = (s.token(&ana, PASSWORD, "t", "viewer", json!([101])).await, s.token(&ana, PASSWORD, "t", "viewer", json!([999])).await);
     assert_eq!((hidden.0, hidden.1.to_string().replace("101", "999")), (free.0, free.1.to_string()));

@@ -4,6 +4,7 @@ import { api, ask, attempt, btn, bytes, clock, date, duration, fail, field, h, i
 import { chart, menuButton, meter, palette, showMenu, spark, table } from "./widgets.js";
 import { createConsole } from "./console.js";
 import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./users.js";
+import { guestLines, importsPage, templateActions } from "./templates.js";
 
 const root = document.getElementById("app");
 /** Last data received; every view draws from here. */
@@ -201,27 +202,28 @@ async function each(vms, action) {
 const leaving = (vm) => vm.status !== "stopped" && S.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "shut down");
 /** Its automatic start has not come yet, or failed and will be tried again. */
 const waiting = (vm) => vm.waiting && vm.status === "stopped";
-const vmLabel = (vm) => (waiting(vm) ? state("busy", "Waiting to start") : leaving(vm) ? state("busy", "Shutting down") : vmState(vm.status));
+const vmLabel = (vm) => (vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : leaving(vm) ? state("busy", "Shutting down") : vmState(vm.status));
 
 function actions(vm) {
-  const off = vm.status === "stopped", paused = vm.status === "paused";
+  const live = vm.status !== "stopped", off = !live && !vm.template, paused = vm.status === "paused";
   return allow({
     start: paused ? { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) }
       : { label: "Start", icon: "play", enabled: off, run: () => attempt(power(vm, "start")) },
-    shutdown: { label: "Shut down", icon: "power", enabled: !off && !paused && !leaving(vm), run: () => attempt(power(vm, "shutdown")) },
+    shutdown: { label: "Shut down", icon: "power", enabled: live && !paused && !leaving(vm), run: () => attempt(power(vm, "shutdown")) },
     pause: { label: "Pause", icon: "pause", enabled: vm.status === "running", run: () => attempt(power(vm, "pause")) },
-    reset: { label: "Reset", icon: "reset", enabled: !off, run: () => attempt(power(vm, "reset")) },
+    reset: { label: "Reset", icon: "reset", enabled: live, run: () => attempt(power(vm, "reset")) },
     stop: waiting(vm) ? { label: "Cancel automatic start", icon: "stop", run: () => attempt(power(vm, "stop")) }
-      : { label: "Force stop…", icon: "stop", enabled: !off, danger: true, run: () => forceStop([vm]) },
+      : { label: "Force stop…", icon: "stop", enabled: live, danger: true, run: () => forceStop([vm]) },
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`/vms/${vm.id}/backups/cancel`, { method: "POST" })) }
       : { label: "Back up now", icon: "save", enabled: vm.disks.length > 0, run: () => backUp(vm) },
-    edit: { label: "Settings…", icon: "edit", run: () => editVm(vm) },
-    remove: { label: "Delete…", icon: "trash", enabled: off, danger: true, run: () => deleteVm(vm) },
+    edit: { label: "Settings…", icon: "edit", enabled: !vm.template, run: () => editVm(vm) },
+    ...templateActions(vm),
+    remove: { label: "Delete…", icon: "trash", enabled: !live, danger: true, run: () => deleteVm(vm) },
   });
 }
 function vmMenu(vm) {
   const a = actions(vm);
-  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.pause, a.reset, a.stop, null, a.backup, a.edit, a.remove];
+  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.pause, a.reset, a.stop, null, a.clone, a.linked, a.template, null, a.backup, a.guest, a.edit, a.remove].filter((x) => x !== undefined);
 }
 
 // ---- Pages. Each one returns { el, update, stop } ----
@@ -244,7 +246,7 @@ function nodePage() {
     columns: [
       { id: "name", label: "Name", value: (v) => v.settings.name, cell: (v) => h("a", { href: `#/vm/${v.id}` }, v.settings.name) },
       { id: "id", label: "ID", num: true, value: (v) => v.id },
-      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${waiting(v)} ${leaving(v)} ${v.backup ? Math.round(progress(v.backup)) : ""}`, cell: (v) => (v.backup ? [vmLabel(v), h("span", { class: "muted" }, ` backing up ${pct(progress(v.backup))}`)] : vmLabel(v)) },
+      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${v.template} ${waiting(v)} ${leaving(v)} ${Boolean(v.clone)} ${v.backup ?? v.clone ? Math.round(progress(v.backup ?? v.clone)) : ""}`, cell: (v) => (v.backup ?? v.clone ? [vmLabel(v), h("span", { class: "muted" }, ` ${v.backup ? "backing up" : "copying"} ${pct(progress(v.backup ?? v.clone))}`)] : vmLabel(v)) },
       { id: "cpu", label: "Processor", value: (v) => (v.status === "stopped" ? -1 : v.cpu_percent), hide: "narrow", sig: (v) => (v.status === "stopped" ? "" : `${recent(v)}`),
         cell: (v) => (v.status === "stopped" ? "" : h("span", { class: "use" }, spark(recent(v)), h("span", {}, pct(v.cpu_percent)))) },
       { id: "cores", label: "Cores", num: true, hide: "medium", value: (v) => v.settings.cores },
@@ -265,7 +267,7 @@ function nodePage() {
     const some = (test) => vms.filter(test);
     const act = (label, targets, fn) => btn(label, () => fn(targets), "", { disabled: !targets.length || !can("operator") });
     bulk.replaceChildren(h("span", {}, `${vms.length} selected`),
-      act("Start", some((v) => v.status === "stopped"), (t) => attempt(each(t, "start"))),
+      act("Start", some((v) => v.status === "stopped" && !v.template), (t) => attempt(each(t, "start"))),
       act("Shut down", some((v) => v.status === "running"), (t) => attempt(each(t, "shutdown"))),
       act("Force stop", some((v) => v.status !== "stopped"), forceStop),
       btn("Clear", () => { selected.clear(); draw(); }, "plain"));
@@ -308,31 +310,32 @@ function vmPage(id) {
   const copies = h("section", { class: "panel" });
   let copiesKey = "";
   const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = h("section", { class: "panel" });
-  let last = "", snapKey = "", list = [];
+  let last = "", snapKey = "", list = [], links = null, linkKey = "";
   const find = () => S.vms.find((v) => v.id === id);
   const panel = (title, action) => h("header", {}, h("h2", {}, title), action);
   const lines = (pairs) => h("dl", {}, pairs.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v))));
 
   function draw(vm) {
-    const s = vm.settings, off = vm.status === "stopped", a = actions(vm);
-    const main = off || vm.status === "paused" ? a.start : leaving(vm) ? a.stop : a.shutdown;
+    const s = vm.settings, off = vm.status === "stopped" && !vm.template, a = actions(vm);
+    const main = vm.template ? a.linked : off || vm.status === "paused" ? a.start : leaving(vm) ? a.stop : a.shutdown;
     const button = (x, kind = "") => btn([icon(x.icon), x.label], x.run, kind, { disabled: x.enabled === false });
     title.textContent = s.name;
     status.replaceChildren(vmLabel(vm));
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm).slice(2)));
-    hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(vm), "plain", { disabled: !can("administrator") })), lines([
+    hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(vm), "plain", { disabled: vm.template || !can("administrator"), title: vm.template ? "Turn it back into a machine to edit it" : null })), lines([
       ["Processor", plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"],
       ["ISO image", s.iso ?? "None"], ["Boots from", s.boot === "disk" ? "Disk" : "ISO image"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
       ...s.networks.flatMap((c, i) => [
         [s.networks.length > 1 ? `Network card ${i + 1}` : "Network", [network(c), h("small", { class: "num" }, vm.macs[i])]],
         ...(c.forwards ?? []).map((f) => [`Port ${f.host}`, `to ${f.guest} in the machine`])]),
+      ...guestLines(vm, links, nameOf),
     ]));
     const add = () => openDialog("Add disk", diskFields(16), "Add", (f) => post(`/vms/${id}/disks`, readDisk(f)));
     const grow = (d, i) => openDialog(`Grow disk ${i}`, [h("p", {}, "Afterwards, grow the partition from inside the machine."),
       field("New size", "size", { type: "number", min: d.size_gib + 1, max: 16384, value: d.size_gib + 10 }, "GiB")], "Grow",
     (f) => post(`/vms/${id}/disks/${i}/resize`, { size_gib: Number(f.get("size")) }));
-    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { disabled: !off || vm.disks.length >= 5 || !can("administrator"), title: off ? null : "Shut the machine down to change its disks" })),
+    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { disabled: !off || vm.disks.length >= 5 || !can("administrator"), title: off ? null : vm.template ? "Turn it back into a machine to change its disks" : "Shut the machine down to change its disks" })),
       vm.disks.length ? h("ul", {}, vm.disks.map((d, i) => h("li", {}, h("span", { class: "grow" }, `Disk ${i}`, h("small", {}, d.bus === "sata" ? "SATA" : "VirtIO")), h("span", { class: "num" }, `${d.size_gib} GiB`),
         btn("Grow", () => grow(d, i), "plain", { disabled: !off || !can("administrator") })))) : h("p", { class: "muted" }, "No disks"));
   }
@@ -353,16 +356,16 @@ function vmPage(id) {
   }
 
   function drawSnaps(vm) {
-    const off = vm.status === "stopped";
+    const off = vm.status === "stopped" && !vm.template;
     const add = () => openDialog("Take snapshot", field("Name", "name", { maxlength: 40, ...NAME, placeholder: "before-upgrade", autocomplete: "off" }), "Take", (f) => post(`/vms/${id}/snapshots`, { name: f.get("name") }));
     const items = (x) => {
       const url = `/vms/${id}/snapshots/${encodeURIComponent(x.name)}`;
       return [
-        { label: off ? "Restore…" : "Restore (shut down first)", icon: "reset", enabled: off && can("operator"), run: () => ask(`Restore ${x.name}`, "The disks return to that point and everything written since then is lost.", "Restore", () => post(`${url}/rollback`)) },
-        { label: "Delete…", icon: "trash", danger: true, enabled: can("operator"), run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(url, { method: "DELETE" })) },
+        { label: off || vm.template ? "Restore…" : "Restore (shut down first)", icon: "reset", enabled: off && can("operator"), run: () => ask(`Restore ${x.name}`, "The disks return to that point and everything written since then is lost.", "Restore", () => post(`${url}/rollback`)) },
+        { label: "Delete…", icon: "trash", danger: true, enabled: !vm.template && can("operator"), run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(url, { method: "DELETE" })) },
       ];
     };
-    snaps.replaceChildren(panel("Snapshots", btn("Take", add, "plain", { disabled: !vm.disks.length || !can("operator") })),
+    snaps.replaceChildren(panel("Snapshots", btn("Take", add, "plain", { disabled: !vm.disks.length || vm.template || !can("operator") })),
       list.length ? h("ul", {}, list.map((x) => h("li", {}, h("span", { class: "grow" }, x.name, h("small", {}, date(x.created))), menuButton(() => items(x), `Actions for ${x.name}`))))
         : h("p", { class: "muted" }, "None yet"));
   }
@@ -379,7 +382,10 @@ function vmPage(id) {
       cpu.set(past.cpu, S.history.interval, off ? null : vm.cpu_percent, `of ${plural(vm.settings.cores, "core")}`);
       memory.set(past.memory, S.history.interval, off ? null : vmMemory(vm), off ? mib(vm.settings.memory_mib) : `${bytes(vm.memory_used)} of ${mib(vm.settings.memory_mib)}`);
       // Interactive parts are redrawn only if something changed, so focus is not lost.
-      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm)]);
+      // The machines there are decide the links.
+      const among = `${S.vms.map((v) => v.id)}`;
+      if (among !== linkKey) { linkKey = among; links = await api(`/vms/${id}/links`).catch(() => { linkKey = ""; return links; }); }
+      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm), vm.template, vm.guest, Boolean(vm.clone), links]);
       if (key !== last) { last = key; draw(vm); }
       drawCopies(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;
@@ -568,8 +574,8 @@ function sidebar() {
   const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
   const node = h("a", { href: "#/" }), vms = h("ul");
   const place = (href, name, text) => h("li", {}, h("a", { href }, icon(name), h("span", { class: "grow" }, text), h("i", { class: "badge" })));
-  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/users", "user", "Users"));
-  for (const [i, shown] of [[2, everywhere()], [3, everywhere()], [4, everywhere("administrator")]]) more.children[i].hidden = !shown;
+  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/users", "user", "Users"));
+  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere("administrator")]]) more.children[i].hidden = !shown;
   let last = "";
   function draw(force) {
     const text = filter.value.trim().toLowerCase();
@@ -585,11 +591,11 @@ function sidebar() {
         : [h("li", { class: "muted" }, S.vms.length ? "No match" : "No machines")]));
       if (focused) vms.querySelector(`a[href="${focused}"]`)?.focus();
     }
-    const [, backups, cluster, modules, users] = [...more.querySelectorAll(".badge")];
+    const [, imports, backups, cluster, modules, users] = [...more.querySelectorAll(".badge")];
     backups.hidden = !(S.backups.error || S.backups.unreadable.length || S.backups.items.some((b) => b.verified?.damaged));
     cluster.hidden = !(S.cluster.state === "error" || S.cluster.data?.quorum === false);
     modules.hidden = !(S.modules.state === "error" || S.modules.data?.modules.some((m) => m.state === "failed"));
-    more.querySelector(".badge").hidden = users.hidden = true;
+    more.querySelector(".badge").hidden = imports.hidden = users.hidden = true;
     for (const a of el.querySelectorAll("a")) (a.getAttribute("href") === (location.hash || "#/")) ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
   }
   const el = h("aside", { class: "side", id: "side" }, h("div", { class: "find" }, filter),
@@ -599,7 +605,7 @@ function sidebar() {
 
 function commands() {
   const list = [
-    ...(everywhere("administrator") ? [{ label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "Users", hint: "Go to", icon: "user", run: () => go("#/users") }] : []), { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
+    ...(everywhere("administrator") ? [{ label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "Import a machine", hint: "Go to", icon: "save", run: () => go("#/imports") }, { label: "Users", hint: "Go to", icon: "user", run: () => go("#/users") }] : []), { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
     { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, ...(everywhere() ? [{ label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
     { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }] : []), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
   const open = S.vms.map((v) => ({ label: v.settings.name, hint: `${statusName(v.status)}, ${v.id}`, icon: "vm", run: () => go(`#/vm/${v.id}`) }));
@@ -647,7 +653,7 @@ function route() {
   page?.stop?.();
   const hash = location.hash || "#/";
   const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
+  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");

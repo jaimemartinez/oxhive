@@ -30,10 +30,12 @@ pub enum Need {
     Node(Role),
     /// The role, over the machine `{id}`.
     Vm(Role),
+    /// The same for whoever may also use the whole node, because another machine comes out of it.
+    FromVm(Role),
     /// The role, over the machine that `{backup}` belongs to.
     Backup(Role),
 }
-use Need::{Backup, Known, Node, Session, Vm};
+use Need::{Backup, FromVm, Known, Node, Session, Vm};
 
 /// Deny by default: whatever is not here is refused.
 pub const RULES: &[(&str, &str, Need)] = &[
@@ -63,6 +65,16 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("PUT", "/vms/{id}", Vm(Administrator)),
     ("DELETE", "/vms/{id}", Vm(Administrator)),
     ("POST", "/vms/{id}/power/{action}", Vm(Operator)),
+    ("POST", "/vms/{id}/clone", FromVm(Administrator)),
+    ("POST", "/vms/{id}/clone/cancel", Vm(Administrator)),
+    ("GET", "/vms/{id}/links", Vm(Viewer)),
+    ("PUT", "/vms/{id}/template", Vm(Administrator)),
+    ("PUT", "/vms/{id}/guest", Vm(Administrator)),
+    ("GET", "/imports", Node(Administrator)),
+    ("PUT", "/imports/{name}", Node(Administrator)),
+    ("POST", "/imports/{name}", Node(Administrator)),
+    ("DELETE", "/imports/{name}", Node(Administrator)),
+    ("POST", "/imports/{name}/cancel", Node(Administrator)),
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("GET", "/vms/{id}/snapshots", Vm(Viewer)),
@@ -145,10 +157,13 @@ async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, param: impl F
         Some(Need::Users) if access.everywhere() => &Administrator,
         Some(Node(role)) if access.everywhere() => role,
         Some(Need::Users | Node(_)) => return refuse("You only have access to some machines"),
-        Some(Vm(role)) => {
+        Some(Vm(role) | FromVm(role)) => {
             let id = param("id").unwrap_or_default();
             if !id.parse().is_ok_and(|id| access.sees(id)) {
                 return Err(Error::not_found(format!("Machine {id} does not exist")));
+            }
+            if matches!(need, Some(FromVm(_))) && !access.everywhere() {
+                return refuse("You only have access to some machines");
             }
             role
         }
@@ -212,6 +227,18 @@ pub async fn vms(State(app): State<App>) -> Result<Json<Vec<Value>>> {
 
 pub async fn vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Value>> {
     Ok(Json(show_vm(serde_json::to_value(app.manager.view(id)?)?, &me().access)))
+}
+
+pub async fn links(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Value>> {
+    let (mut v, access) = (app.manager.links(id).await?, &me().access);
+    let hidden = |v: &Value| !v.as_u64().and_then(|id| id.try_into().ok()).is_some_and(|id| access.sees(id));
+    if hidden(&v["template"]) {
+        v["template"] = Value::Null;
+    }
+    if let Some(list) = v["machines"].as_array_mut() {
+        list.retain(|m| !hidden(m));
+    }
+    Ok(Json(v))
 }
 
 pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
@@ -432,7 +459,7 @@ mod tests {
         assert_eq!(rules.len(), RULES.len(), "a rule is repeated");
         for (_, path, need) in RULES {
             match need {
-                Vm(_) => assert!(path.starts_with("/vms/{id}"), "{path}"),
+                Vm(_) | FromVm(_) => assert!(path.starts_with("/vms/{id}"), "{path}"),
                 Backup(_) => assert!(path.contains("{backup}"), "{path}"),
                 // Without looking at the id it would be open to those who do not see it.
                 Known | Session | Need::Some(_) => assert!(!path.contains("/vms/{") && !path.contains("{backup}"), "{path}"),

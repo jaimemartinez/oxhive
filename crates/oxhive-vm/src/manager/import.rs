@@ -1,0 +1,671 @@
+//! Machines from disk images made elsewhere.
+//!
+//! An image is hostile until proven otherwise. Several formats can name other files, and QEMU
+//! would open them: the headers are read here first, and QEMU is always told the format.
+
+use super::backup::{Busy, Job, blocking};
+use super::template::Copy;
+use super::*;
+use crate::model::Bus;
+use crate::seed::NewGuest;
+use anyhow::{bail, ensure};
+use std::io::{Read, Seek, SeekFrom};
+
+const KINDS: [&str; 8] = [".qcow2", ".img", ".raw", ".vmdk", ".vdi", ".vhd", ".vhdx", ".ova"];
+const MAX_OVF: u64 = 1 << 20;
+const MAX_FILES: usize = 64;
+
+/// Whatever is absent comes from the image or, failing that, gets a common value.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewImport {
+    #[serde(default)]
+    pub id: Option<u32>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub cores: Option<u32>,
+    #[serde(default)]
+    pub memory_mib: Option<u64>,
+    #[serde(default)]
+    pub firmware: Option<Firmware>,
+    /// SATA by default: a system installed elsewhere may lack the VirtIO drivers.
+    #[serde(default)]
+    pub bus: Option<Bus>,
+    #[serde(default)]
+    pub guest: Option<NewGuest>,
+}
+
+/// A file, or a piece of one.
+#[derive(Clone, Debug)]
+struct Part {
+    path: PathBuf,
+    at: u64,
+    len: u64,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Machine {
+    name: Option<String>,
+    cores: Option<u32>,
+    memory_mib: Option<u64>,
+    uefi: bool,
+    /// File that holds each disk, if any, and its declared size.
+    disks: Vec<(Option<String>, u64)>,
+}
+
+/// What will be made of an upload.
+struct Plan {
+    machine: Machine,
+    /// Driver and contents of each disk; none for an empty one.
+    disks: Vec<Option<(&'static str, Part)>>,
+}
+
+pub fn check_image_name(name: &str) -> Result<()> {
+    let lower = name.to_ascii_lowercase();
+    if is_safe_name(name, 128) && KINDS.iter().any(|k| lower.ends_with(k)) {
+        return Ok(());
+    }
+    Err(Error::bad(format!("Invalid image name: use letters, digits, '.', '-' or '_' and end in {}", KINDS.join(", "))))
+}
+
+/// Uploads that the previous server did not finish.
+pub(super) fn remove_partial_uploads(dir: &Path) -> std::io::Result<()> {
+    for f in std::fs::read_dir(dir)? {
+        let path = f?.path();
+        if path.extension().is_some_and(|x| x == "part") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
+impl Part {
+    fn whole(path: &Path) -> std::io::Result<Self> {
+        Ok(Self { path: path.into(), at: 0, len: std::fs::metadata(path)?.len() })
+    }
+
+    /// Up to `len` bytes from `at`: fewer if it ends before.
+    fn read(&self, at: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(&self.path)?;
+        f.seek(SeekFrom::Start(self.at.saturating_add(at.min(self.len))))?;
+        let mut out = vec![];
+        f.take((len as u64).min(self.len.saturating_sub(at))).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    fn options(&self, driver: &str) -> String {
+        let file = qemu::esc(&self.path);
+        if self.at == 0 {
+            return format!("driver={driver},file.driver=file,file.filename={file}");
+        }
+        // Read in place, inside the OVA.
+        format!("driver={driver},file.driver=raw,file.offset={},file.size={},file.file.driver=file,file.file.filename={file}", self.at, self.len)
+    }
+
+    /// The QEMU driver for this image, once it is certain that it needs no other file.
+    fn driver(&self, may_be_raw: bool) -> anyhow::Result<&'static str> {
+        let mut head = self.read(0, 1024)?;
+        head.resize(1024, 0);
+        let be32 = |at: usize| u32::from_be_bytes(head[at..at + 4].try_into().unwrap());
+        let be64 = |at: usize| u64::from_be_bytes(head[at..at + 8].try_into().unwrap());
+        let le64 = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().unwrap());
+        const ALONE: &str = "the image depends on another file: convert it to a single one first";
+        if head.starts_with(b"QFI\xfb") {
+            let version = be32(4);
+            ensure!((2..=3).contains(&version), "unsupported qcow2 version");
+            ensure!(be64(8) == 0 && be32(16) == 0, ALONE);
+            ensure!(be32(32) == 0, "the image is encrypted");
+            // Dirty, compression type and extended L2. The rest, such as an external data file, is refused.
+            ensure!(version == 2 || be64(72) & !(1 | 8 | 16) == 0, "the image is damaged, needs another file or uses unknown features");
+            return Ok("qcow2");
+        }
+        if head.starts_with(b"KDMV") {
+            // Without a capacity, QEMU follows the list of files in the descriptor instead.
+            ensure!(le64(12) != 0, ALONE);
+            let (at, len) = (le64(28).saturating_mul(512), le64(36).saturating_mul(512));
+            let text = String::from_utf8_lossy(&self.read(at, len.min(64 << 10) as usize)?).to_ascii_lowercase();
+            ensure!(!text.contains("parentfilenamehint"), ALONE);
+            return Ok("vmdk");
+        }
+        if head[64..68] == 0xbeda_107f_u32.to_le_bytes() {
+            return Ok("vdi");
+        }
+        if head.starts_with(b"vhdxfile") {
+            return Ok("vhdx");
+        }
+        let foot = self.read(self.len.saturating_sub(512), 512)?;
+        if let Some(f) = [&head[..512], &foot[..]].into_iter().find(|f| f.len() == 512 && f.starts_with(b"conectix")) {
+            ensure!([2, 3].contains(&f[63]), ALONE);
+            return Ok("vpc");
+        }
+        for (magic, kind) in [(&b"\x1f\x8b"[..], "gzip"), (b"\xfd7zXZ", "xz"), (b"\x28\xb5\x2f\xfd", "zstd"), (b"BZh", "bzip2"), (b"PK\x03\x04", "zip")] {
+            ensure!(!head.starts_with(magic), "the file is compressed with {kind}: decompress it first");
+        }
+        ensure!(!head.starts_with(b"# Disk DescriptorFile"), "this file only describes a disk kept in others: export it as an OVA or a single file");
+        ensure!(may_be_raw, "the format is not recognised; if it is a raw image, its name must end in .img or .raw");
+        ensure!(self.len > 0, "the image is empty");
+        Ok("raw")
+    }
+
+    // ---- OVA ----
+
+    /// The files of a tar archive. Nothing is written to disk, so a name is only a name.
+    fn archive(&self) -> anyhow::Result<Vec<(String, Part)>> {
+        let mut out: Vec<(String, Part)> = vec![];
+        let mut at = 0;
+        loop {
+            let h = self.read(at, 512)?;
+            ensure!(h.len() == 512, "the OVA is incomplete");
+            if h.iter().all(|b| *b == 0) {
+                return Ok(out);
+            }
+            let sum: u64 = h.iter().enumerate().map(|(i, b)| if (148..156).contains(&i) { 32 } else { *b as u64 }).sum();
+            ensure!(number(&h[148..156]) == Some(sum), "the OVA is damaged");
+            let len = number(&h[124..136]).context("the OVA is damaged")?;
+            at += 512;
+            let end = at.checked_add(len).filter(|e| *e <= self.len).context("the OVA is incomplete")?;
+            let part = Part { path: self.path.clone(), at: self.at + at, len };
+            match h[156] {
+                b'0' | 0 => {
+                    let text = |b: &[u8]| String::from_utf8(b.split(|b| *b == 0).next().unwrap_or_default().to_vec());
+                    let name = text(&h[..100])?;
+                    let name = name.strip_prefix("./").unwrap_or(&name).to_string();
+                    let long = h[257..263] == *b"ustar\0" && h[345] != 0;
+                    ensure!(!long && !name.is_empty() && name != ".." && !name.contains(['/', '\\', ':']), "the OVA contains a file with a path");
+                    ensure!(out.len() < MAX_FILES, "the OVA contains too many files");
+                    ensure!(out.iter().all(|(n, _)| *n != name), "the OVA contains {name} twice");
+                    out.push((name, part));
+                }
+                // Extended attributes: only those that do not change what the file is.
+                b'x' | b'g' => {
+                    ensure!(len <= 64 << 10, "the OVA is damaged");
+                    let text = String::from_utf8_lossy(&part.read(0, len as usize)?).into_owned();
+                    ensure!(!["path=", "size=", "linkpath="].iter().any(|k| text.contains(&format!(" {k}"))), "the OVA uses an unsupported tar extension");
+                }
+                _ => bail!("the OVA contains links or folders"),
+            }
+            at = end.checked_next_multiple_of(512).context("the OVA is damaged")?;
+        }
+    }
+
+    fn plan(&self, name: &str) -> anyhow::Result<Plan> {
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".ova") {
+            let driver = self.driver(lower.ends_with(".img") || lower.ends_with(".raw"))?;
+            return Ok(Plan { machine: Machine::default(), disks: vec![Some((driver, self.clone()))] });
+        }
+        let files = self.archive()?;
+        let mut ovf = files.iter().filter(|(n, _)| n.to_ascii_lowercase().ends_with(".ovf"));
+        let (Some((_, ovf)), None) = (ovf.next(), ovf.next()) else { bail!("the OVA must contain one OVF description") };
+        ensure!(ovf.len <= MAX_OVF, "the OVF description is too large");
+        let machine = describe(&String::from_utf8(ovf.read(0, MAX_OVF as usize)?).context("the OVF description is not UTF-8")?)?;
+        ensure!(!machine.disks.is_empty(), "the OVA has no disks");
+        ensure!(machine.disks.len() <= MAX_DISKS, "the OVA has more than {MAX_DISKS} disks");
+        let mut disks = vec![];
+        for (href, _) in &machine.disks {
+            let Some(href) = href else {
+                disks.push(None);
+                continue;
+            };
+            let (_, part) = files.iter().find(|(n, _)| n == href).with_context(|| format!("the OVA does not contain {href:?}"))?;
+            disks.push(Some((part.driver(false).with_context(|| format!("{href:?}"))?, part.clone())));
+        }
+        Ok(Plan { machine, disks })
+    }
+}
+
+/// A number of a tar header: octal, or binary when it does not fit.
+fn number(field: &[u8]) -> Option<u64> {
+    if field[0] == 0x80 {
+        return field[1..].iter().try_fold(0u64, |n, b| n.checked_mul(256)?.checked_add(*b as u64));
+    }
+    let text = std::str::from_utf8(field).ok()?.trim_matches(['\0', ' ']);
+    if text.is_empty() { Some(0) } else { u64::from_str_radix(text, 8).ok() }
+}
+
+/// Bytes in a unit such as `byte * 2^20` or `MegaBytes`.
+fn unit(text: &str) -> Option<u64> {
+    let text: String = text.to_ascii_lowercase().split_whitespace().collect();
+    match text.as_str() {
+        "byte" | "bytes" => Some(1),
+        "kilobytes" => Some(1 << 10),
+        "megabytes" => Some(1 << 20),
+        "gigabytes" => Some(1 << 30),
+        _ => 1u64.checked_shl(text.strip_prefix("byte*2^")?.parse().ok()?),
+    }
+}
+
+/// Reads the parts of an OVF description that we use.
+fn describe(xml: &str) -> anyhow::Result<Machine> {
+    use roxmltree::{Document, Node};
+    // The parser refuses entities and external references by default.
+    let doc = Document::parse(xml.trim_start_matches('\u{feff}')).context("the OVF description cannot be read")?;
+    let attr = |n: Node, name: &str| n.attributes().find(|a| a.name() == name).map(|a| a.value().to_string());
+    let all = |name: &'static str| doc.descendants().filter(move |n| n.tag_name().name() == name);
+    let child = |n: Node, name: &str| n.children().find(|c| c.tag_name().name() == name).and_then(|c| c.text()).map(|t| t.trim().to_string());
+
+    let mut systems = all("VirtualSystem");
+    let (Some(system), None) = (systems.next(), systems.next()) else { bail!("the OVF must describe exactly one machine") };
+    let mut m = Machine { name: child(system, "Name").or_else(|| attr(system, "id")), ..Default::default() };
+    m.uefi = all("Config").any(|c| attr(c, "key").as_deref() == Some("firmware") && attr(c, "value").as_deref() == Some("efi"));
+    let mut wanted: Vec<String> = vec![];
+    for item in system.descendants().filter(|n| ["Item", "StorageItem"].contains(&n.tag_name().name())) {
+        let quantity = child(item, "VirtualQuantity").and_then(|q| q.parse::<u64>().ok());
+        match child(item, "ResourceType").as_deref() {
+            Some("3") => m.cores = quantity.and_then(|q| q.try_into().ok()),
+            Some("4") => {
+                let unit = child(item, "AllocationUnits").map_or(Some(1 << 20), |u| unit(&u));
+                m.memory_mib = quantity.zip(unit).and_then(|(q, u)| q.checked_mul(u)).map(|b| b >> 20);
+            }
+            Some("17") => wanted.extend(child(item, "HostResource").and_then(|r| r.split_once("/disk/").map(|(_, id)| id.to_string()))),
+            _ => {}
+        }
+    }
+    let disks: Vec<Node> = all("Disk").collect();
+    if wanted.is_empty() {
+        wanted = disks.iter().filter_map(|d| attr(*d, "diskId")).collect();
+    }
+    for id in wanted {
+        let disk = disks.iter().find(|d| attr(**d, "diskId").as_ref() == Some(&id)).context("the OVF names a disk that it does not describe")?;
+        ensure!(attr(*disk, "parentRef").is_none(), "the OVA contains a disk that depends on another");
+        let size = attr(*disk, "capacity").and_then(|c| c.parse::<u64>().ok());
+        let unit = attr(*disk, "capacityAllocationUnits").map_or(Some(1), |u| unit(&u));
+        let size = size.zip(unit).and_then(|(s, u)| s.checked_mul(u)).context("the OVF does not say the size of a disk")?;
+        let href = match attr(*disk, "fileRef") {
+            None => None,
+            Some(r) => {
+                let file = all("File").find(|f| attr(*f, "id").as_ref() == Some(&r)).context("the OVF names a file that it does not describe")?;
+                ensure!(attr(file, "compression").is_none_or(|c| c == "identity") && attr(file, "chunkSize").is_none(), "the OVA uses compressed or split files");
+                Some(attr(file, "href").context("the OVF describes a file without a name")?)
+            }
+        };
+        m.disks.push((href, size));
+    }
+    Ok(m)
+}
+
+/// The closest valid machine name.
+fn machine_name(text: &str) -> String {
+    let text: String = text.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).collect();
+    let mut name = text.trim_start_matches(|c: char| !c.is_ascii_alphanumeric()).to_string();
+    name.truncate(63);
+    if name.is_empty() { "imported".into() } else { name }
+}
+
+/// While it exists, the upload cannot be deleted nor imported again.
+struct Using(Arc<Manager>, String);
+
+impl Drop for Using {
+    fn drop(&mut self) {
+        self.0.imports.lock().unwrap().remove(&self.1);
+    }
+}
+
+impl Manager {
+    pub fn import_dir(&self) -> PathBuf {
+        self.data.join("import")
+    }
+
+    pub fn images(&self) -> Result<Vec<Value>> {
+        let busy = self.imports.lock().unwrap().clone();
+        let mut out = BTreeMap::new();
+        for f in std::fs::read_dir(self.import_dir())? {
+            let f = f?;
+            let name = f.file_name().to_string_lossy().into_owned();
+            // It may have just been deleted.
+            if let (Ok(()), Ok(meta)) = (check_image_name(&name), f.metadata()) {
+                let value = json!({ "name": name, "size": meta.len(), "progress": busy.get(&name).map(|b| b.view()) });
+                out.insert(name, value);
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
+    fn image(&self, name: &str) -> Result<PathBuf> {
+        check_image_name(name)?;
+        let path = self.import_dir().join(name);
+        if path.is_file() { Ok(path) } else { Err(Error::not_found("That image does not exist")) }
+    }
+
+    pub fn delete_image(&self, name: &str) -> Result<()> {
+        let path = self.image(name)?;
+        let busy = self.imports.lock().unwrap();
+        if busy.contains_key(name) {
+            return Err(Error::conflict("A machine is being made from that image: wait for it or cancel it"));
+        }
+        Ok(std::fs::remove_file(path)?)
+    }
+
+    pub fn cancel_import(&self, name: &str) -> Result<()> {
+        match self.imports.lock().unwrap().get(name) {
+            Some(b) => b.cancel(),
+            None => return Err(Error::conflict("That image is not being imported")),
+        }
+        Ok(())
+    }
+
+    /// Makes a machine from an uploaded image, which is deleted once it is no longer needed.
+    pub async fn import_image(self: &Arc<Self>, name: String, new: NewImport) -> Result<u32> {
+        let path = self.image(&name)?;
+        let busy = Busy::new(Job::Import);
+        {
+            let mut list = self.imports.lock().unwrap();
+            if list.contains_key(&name) {
+                return Err(Error::conflict("That image is already being imported"));
+            }
+            list.insert(name.clone(), busy.clone());
+        }
+        let _using = Using(self.clone(), name.clone());
+        let _turn = self.copy_turn.lock().await;
+        if let Some(id) = new.id {
+            self.pick_id(Some(id))?;
+        }
+        let (file, stem) = (path.clone(), name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).to_string());
+        let plan = blocking(move || Part::whole(&file)?.plan(&name)).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
+
+        let firmware = new.firmware.unwrap_or(if plan.machine.uefi { Firmware::Uefi } else { Firmware::Bios });
+        let settings: Settings = serde_json::from_value(json!({
+            "name": new.name.unwrap_or_else(|| machine_name(plan.machine.name.as_deref().unwrap_or(&stem))),
+            "cores": new.cores.or(plan.machine.cores).unwrap_or(2),
+            "memory_mib": new.memory_mib.or(plan.machine.memory_mib).unwrap_or(2048),
+            "firmware": firmware,
+        }))?;
+        settings.validate()?;
+        let guest = match new.guest {
+            Some(g) => Some(blocking(move || Ok(g.build(None))).await??),
+            None => None,
+        };
+        let (mut copies, mut disks) = (vec![], vec![]);
+        for (i, d) in plan.disks.iter().enumerate() {
+            let size = match d {
+                None => plan.machine.disks[i].1,
+                Some((driver, part)) => {
+                    let source = part.options(driver);
+                    let size = self.image_size(&source).await?;
+                    copies.push(Copy { disk: i, source, size });
+                    size
+                }
+            };
+            // Our disks are measured in whole GiB: it grows up to the next one.
+            let disk = Disk { size_gib: size.div_ceil(1 << 30), bus: new.bus.unwrap_or(Bus::Sata) };
+            disk.validate()?;
+            disks.push(disk);
+        }
+
+        let dir = self.building()?;
+        self.copy_images(&copies, &dir.0, &busy).await?;
+        for (i, (from, disk)) in plan.disks.iter().zip(&disks).enumerate() {
+            if from.is_none() {
+                self.create_disk(&dir.0, i, disk).await?;
+                continue;
+            }
+            let (path, size) = (disk_path(&dir.0, i), format!("{}G", disk.size_gib));
+            qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
+        }
+        let vm = Vm { id: 0, settings, disks, address_of: None, template: false, guest };
+        let id = self.adopt_new(dir, vm, new.id).await?;
+        let _ = std::fs::remove_file(path);
+        Ok(id)
+    }
+
+    /// Virtual size, once QEMU also agrees that the image needs no other file.
+    async fn image_size(&self, source: &str) -> Result<u64> {
+        let info = qemu::img(&self.tools, ["info", "--output=json", "--image-opts", source]);
+        // A malicious header could keep it busy for a long time.
+        let out = tokio::time::timeout(Duration::from_secs(60), info).await.map_err(|_| Error::bad("Reading the image takes too long"))??;
+        let info: Value = serde_json::from_str(&out)?;
+        let external = !info["backing-filename"].is_null() || !info["format-specific"]["data"]["data-file"].is_null();
+        if external || info["encrypted"] == true {
+            return Err(Error::bad("Cannot import it: the image is encrypted or depends on another file"));
+        }
+        match info["virtual-size"].as_u64() {
+            Some(size) if size > 0 => Ok(size),
+            _ => Err(Error::bad("Cannot import it: the image is empty")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::backup::tests::Lab;
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    fn header(name: &str, size: usize, kind: u8) -> Vec<u8> {
+        let mut h = vec![0; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+        h[156] = kind;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[148..156].fill(b' ');
+        let sum: u32 = h.iter().map(|b| *b as u32).sum();
+        h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        h
+    }
+
+    fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = vec![];
+        for (name, body) in files {
+            out.extend(header(name, body.len(), b'0'));
+            out.extend(*body);
+            out.resize(out.len().next_multiple_of(512), 0);
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    const OVF: &str = r#"<?xml version="1.0"?>
+        <Envelope xmlns="http://schemas.dmtf.org/ovf/envelope/1" xmlns:ovf="http://schemas.dmtf.org/ovf/envelope/1" xmlns:rasd="r" xmlns:vmw="v">
+          <References><File ovf:id="file1" ovf:href="old server-disk1.vmdk" ovf:size="1"/></References>
+          <DiskSection><Info/>
+            <Disk ovf:diskId="data" ovf:capacity="2" ovf:capacityAllocationUnits="byte * 2^30"/>
+            <Disk ovf:diskId="system" ovf:fileRef="file1" ovf:capacity="67108864"/>
+          </DiskSection>
+          <VirtualSystem ovf:id="vm"><Name>Old server (2)</Name><VirtualHardwareSection>
+            <Item><rasd:ResourceType>3</rasd:ResourceType><rasd:VirtualQuantity>3</rasd:VirtualQuantity></Item>
+            <Item><rasd:AllocationUnits>byte * 2^20</rasd:AllocationUnits><rasd:ResourceType>4</rasd:ResourceType><rasd:VirtualQuantity>512</rasd:VirtualQuantity></Item>
+            <Item><rasd:HostResource>ovf:/disk/system</rasd:HostResource><rasd:ResourceType>17</rasd:ResourceType></Item>
+            <Item><rasd:HostResource>ovf:/disk/data</rasd:HostResource><rasd:ResourceType>17</rasd:ResourceType></Item>
+            <vmw:Config ovf:required="false" vmw:key="firmware" vmw:value="efi"/>
+          </VirtualHardwareSection></VirtualSystem>
+        </Envelope>"#;
+
+    struct Images(Lab);
+
+    impl Images {
+        /// With `sample.raw`: 64 MiB with something written in it.
+        async fn new() -> Self {
+            let lab = Lab::new().await;
+            let mut raw = vec![0; 64 * MIB];
+            raw[3 * MIB..5 * MIB].fill(7);
+            std::fs::write(lab.1.join("sample.raw"), raw).unwrap();
+            Self(lab)
+        }
+
+        fn upload(&self, name: &str) -> PathBuf {
+            self.0.0.import_dir().join(name)
+        }
+
+        async fn img(&self, args: &[&str]) {
+            qemu::img(&self.0.0.tools, args).await.unwrap();
+        }
+
+        async fn convert(&self, options: &[&str], name: &str) -> PathBuf {
+            let (from, to) = (self.0.1.join("sample.raw"), self.upload(name));
+            self.img(&[&["convert", "-f", "raw"], options, &[from.to_str().unwrap(), to.to_str().unwrap()]].concat()).await;
+            to
+        }
+
+        async fn import(&self, name: &str, v: Value) -> Result<u32> {
+            self.0.0.import_image(name.into(), serde_json::from_value(v).unwrap()).await
+        }
+
+        async fn refused(&self, name: &str) -> String {
+            let count = || std::fs::read_dir(self.0.1.join("vms")).unwrap().count();
+            let before = count();
+            let e = self.import(name, json!({})).await.err().unwrap_or_else(|| panic!("{name} must be refused")).message;
+            assert_eq!(count(), before, "{name} left something behind");
+            std::fs::remove_file(self.upload(name)).unwrap();
+            e
+        }
+
+        /// The first disk of the machine has the contents of the sample.
+        async fn check(&self, id: u32) {
+            let (a, b) = (self.0.1.join("sample.raw"), disk_path(&self.0.0.vm_dir(id), 0));
+            self.img(&["compare", "-f", "raw", "-F", "qcow2", a.to_str().unwrap(), b.to_str().unwrap()]).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn imports_every_format() {
+        let lab = Images::new().await;
+        for (options, name) in [
+            (&["-O", "qcow2", "-c"][..], "a.qcow2"),
+            (&["-O", "qcow2"], "cloud.img"),
+            (&["-O", "raw"], "b.raw"),
+            (&["-O", "vmdk"], "c.vmdk"),
+            (&["-O", "vmdk", "-o", "subformat=streamOptimized"], "d.vmdk"),
+            (&["-O", "vdi"], "e.vdi"),
+            (&["-O", "vpc", "-o", "force_size=on"], "f.vhd"),
+            (&["-O", "vpc", "-o", "subformat=fixed,force_size=on"], "g.vhd"),
+            (&["-O", "vhdx"], "h.vhdx"),
+        ] {
+            let path = lab.convert(options, name).await;
+            let id = lab.import(name, json!({})).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+            lab.check(id).await;
+            let vm = lab.0.0.entry(id).unwrap().vm();
+            assert_eq!((vm.settings.name.as_str(), &vm.disks[0]), (name.rsplit_once('.').unwrap().0, &Disk { size_gib: 1, bus: Bus::Sata }));
+            assert!(!path.exists(), "the upload is no longer needed");
+            lab.0.0.delete(id).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn imports_an_ova() {
+        let lab = Images::new().await;
+        let vmdk = lab.convert(&["-O", "vmdk", "-o", "subformat=streamOptimized"], "x.vmdk").await;
+        let disk = std::fs::read(&vmdk).unwrap();
+        std::fs::remove_file(vmdk).unwrap();
+        let ova = tar(&[("old.ovf", OVF.as_bytes()), ("old server-disk1.vmdk", &disk)]);
+        std::fs::write(lab.upload("old.ova"), &ova).unwrap();
+        let id = lab.import("old.ova", json!({ "cores": 1 })).await.unwrap();
+        lab.check(id).await;
+        let vm = lab.0.0.entry(id).unwrap().vm();
+        let s = &vm.settings;
+        assert_eq!((s.name.as_str(), s.cores, s.memory_mib, s.firmware), ("Old-server--2-", 1, 512, Firmware::Uefi));
+        assert_eq!(vm.disks.iter().map(|d| d.size_gib).collect::<Vec<_>>(), [1, 2], "in the order of the machine, not of the list");
+        lab.0.0.start(id).await.unwrap();
+        lab.0.0.stop(id).await.unwrap();
+
+        let ovf = |from: &str, to: &str| {
+            assert!(OVF.contains(from), "{from}");
+            tar(&[("old.ovf", OVF.replace(from, to).as_bytes()), ("old server-disk1.vmdk", &disk)])
+        };
+        let link = [header("old.ovf", 0, b'2'), ova.clone()].concat();
+        let entity = format!("<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]>{}", OVF.trim_start_matches("<?xml version=\"1.0\"?>"));
+        let deep = "<a>".repeat(200_000);
+        let flat = b"# Disk DescriptorFile\ncreateType=\"monolithicFlat\"\nRW 2048 FLAT \"/etc/passwd\" 0\n";
+        for (why, bytes) in [
+            ("path", tar(&[("../old.ovf", OVF.as_bytes())])),
+            ("path", tar(&[("C:\\old.ovf", OVF.as_bytes())])),
+            ("path", tar(&[("/old.ovf", OVF.as_bytes())])),
+            ("links", link),
+            ("twice", tar(&[("a.ovf", b"1"), ("a.ovf", b"2")])),
+            ("one OVF", tar(&[("a", b"1")])),
+            ("one OVF", tar(&[("a.ovf", b"1"), ("b.ovf", b"2")])),
+            ("incomplete", ova[..ova.len() / 2].to_vec()),
+            ("incomplete", vec![]),
+            ("damaged", vec![b'x'; 4096]),
+            ("does not contain", ovf("old server-disk1.vmdk", "/etc/passwd")),
+            ("does not describe", ovf("fileRef=\"file1\"", "fileRef=\"file2\"")),
+            ("depends on another", ovf("ovf:fileRef=\"file1\"", "ovf:fileRef=\"file1\" ovf:parentRef=\"data\"")),
+            ("cannot be read", tar(&[("a.ovf", entity.as_bytes())])),
+            ("cannot be read", tar(&[("a.ovf", deep.as_bytes())])),
+            ("only describes", tar(&[("old.ovf", OVF.as_bytes()), ("old server-disk1.vmdk", flat)])),
+            ("not recognised", tar(&[("old.ovf", OVF.as_bytes()), ("old server-disk1.vmdk", b"root:x:0:0")])),
+            ("Memory", ovf(">512<", ">9999999999<")),
+            ("between 1 and", ovf("capacity=\"2\"", "capacity=\"99999\"")),
+        ] {
+            std::fs::write(lab.upload("bad.ova"), bytes).unwrap();
+            let e = lab.refused("bad.ova").await;
+            assert!(e.contains(why), "{why}: {e}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refuses_images_that_reach_for_other_files() {
+        let lab = Images::new().await;
+        let secret = lab.0.1.join("sample.raw");
+        let secret = secret.to_str().unwrap();
+        let path = |n: &str| lab.upload(n).to_str().unwrap().to_string();
+        lab.img(&["create", "-q", "-f", "qcow2", "-b", secret, "-F", "raw", &path("a.qcow2")]).await;
+        assert!(lab.refused("a.qcow2").await.contains("depends on another"));
+        // Under any name.
+        lab.img(&["create", "-q", "-f", "qcow2", "-b", secret, "-F", "raw", &path("a.raw")]).await;
+        assert!(lab.refused("a.raw").await.contains("depends on another"));
+        lab.img(&["create", "-q", "-f", "qcow2", "-o", &format!("data_file={},data_file_raw=on", path("data.bin")), &path("b.qcow2"), "64M"]).await;
+        assert!(lab.refused("b.qcow2").await.contains("another file"));
+        lab.img(&["create", "-q", "-f", "vmdk", &path("base.vmdk"), "64M"]).await;
+        lab.img(&["create", "-q", "-f", "vmdk", "-b", &path("base.vmdk"), "-F", "vmdk", &path("c.vmdk")]).await;
+        // QEMU sees it too, if our own look at the header ever missed it.
+        let source = Part::whole(&lab.upload("c.vmdk")).unwrap().options("vmdk");
+        assert!(lab.0.0.image_size(&source).await.unwrap_err().message.contains("depends on another"));
+        assert!(lab.refused("c.vmdk").await.contains("depends on another"));
+        std::fs::write(path("d.vmdk"), format!("# Disk DescriptorFile\nversion=1\ncreateType=\"monolithicFlat\"\nRW 131072 FLAT \"{secret}\" 0\n")).unwrap();
+        assert!(lab.refused("d.vmdk").await.contains("only describes"));
+
+        // A VMDK whose header sends QEMU to a list of files.
+        let mut trick = std::fs::read(path("base.vmdk")).unwrap();
+        trick[12..20].fill(0);
+        std::fs::write(path("e.vmdk"), &trick).unwrap();
+        assert!(lab.refused("e.vmdk").await.contains("depends on another"));
+        // A differencing VHD.
+        let mut trick = std::fs::read(lab.convert(&["-O", "vpc"], "f.vhd").await).unwrap();
+        trick[63] = 4;
+        std::fs::write(path("f.vhd"), &trick).unwrap();
+        assert!(lab.refused("f.vhd").await.contains("depends on another"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refuses_damaged_and_oversized_images() {
+        let lab = Images::new().await;
+        let path = |n: &str| lab.upload(n).to_str().unwrap().to_string();
+        lab.img(&["create", "-q", "-f", "qcow2", &path("a.qcow2"), "17T"]).await;
+        assert!(lab.refused("a.qcow2").await.contains("between 1 and"));
+        for (name, bytes, why) in [
+            ("b.qcow2", &b"QFI\xfb\0\0\0\x03"[..], ""),
+            ("c.img", b"", "empty"),
+            ("d.qcow2", b"hello", "not recognised"),
+            ("e.raw", b"\x1f\x8b\x08", "gzip"),
+            ("f.vmdk", b"KDMV", ""),
+            ("g.vhdx", b"vhdxfile", ""),
+        ] {
+            std::fs::write(path(name), bytes).unwrap();
+            let e = lab.refused(name).await;
+            assert!(e.contains(why), "{name}: {e}");
+        }
+        for bad in ["../x.img", "a/b.img", "x.iso", "x", ".img", "a,b.img", "x.img.part"] {
+            assert!(check_image_name(bad).is_err() && lab.import(bad, json!({})).await.is_err(), "{bad}");
+        }
+        assert!(lab.import("gone.img", json!({})).await.unwrap_err().message.contains("does not exist"));
+
+        // Cancelling keeps the upload, to try again.
+        lab.convert(&["-O", "qcow2"], "x.qcow2").await;
+        let turn = lab.0.0.copy_turn.lock().await;
+        let m = lab.0.0.clone();
+        let task = tokio::spawn(async move { m.import_image("x.qcow2".into(), serde_json::from_value(json!({})).unwrap()).await });
+        while lab.0.0.cancel_import("x.qcow2").is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(lab.0.0.delete_image("x.qcow2").unwrap_err().message.contains("being made"));
+        assert!(lab.import("x.qcow2", json!({})).await.unwrap_err().message.contains("already"));
+        drop(turn);
+        assert!(task.await.unwrap().unwrap_err().message.contains("cancelled"));
+        assert_eq!(lab.0.0.images().unwrap()[0]["name"], "x.qcow2");
+        std::fs::write(path("y.img.part"), b"x").unwrap();
+        Lab::open(&lab.0.1);
+        assert!(!lab.upload("y.img.part").exists() && lab.upload("x.qcow2").exists());
+    }
+}
