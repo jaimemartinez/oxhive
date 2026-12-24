@@ -543,11 +543,16 @@ impl Manager {
 
     async fn adopt_restored(&self, dir: &Path, vm: Vm, id: Option<u32>) -> Result<u32> {
         let _guard = self.create.lock().await;
+        let original = vm.id;
         let id = match id {
             Some(id) => self.pick_id(Some(id))?,
             None => self.pick_id(Some(vm.id)).or_else(|_| self.pick_id(None))?,
         };
         let mut vm = Vm { id, address_of: vm.address_of.filter(|a| *a != id), ..vm };
+        if id != original {
+            // The machine it was copied from may still be here, and both would start with the node.
+            vm.settings.autostart = None;
+        }
         // Two machines with the same name would be easy to mix up.
         if self.entries().iter().any(|e| e.vm().settings.name == vm.settings.name) {
             let mut name = vm.settings.name.clone();
@@ -635,7 +640,7 @@ mod tests {
             let data = std::env::temp_dir().join(format!("oxhive-lab-{}", crate::auth::random_hex(6).unwrap()));
             std::fs::create_dir_all(&data).unwrap();
             let m = Self::open(&data);
-            let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "iso": "gone.iso", "network": { "mode": "none" } });
+            let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "iso": "gone.iso", "networks": [{ "mode": "user" }, { "mode": "user" }], "autostart": {} });
             std::fs::write(data.join("iso/gone.iso"), b"x").unwrap();
             let disks = vec![Disk { size_gib: 1, bus: Bus::Virtio }, Disk { size_gib: 1, bus: Bus::Sata }];
             m.create(None, serde_json::from_value(settings).unwrap(), disks).await.unwrap();
@@ -782,19 +787,26 @@ mod tests {
         assert_eq!(new, 101, "the original is never overwritten");
         lab.same_disks(100, 101).await;
         let (original, mut copy) = (lab.0.entry(100).unwrap().vm(), lab.0.entry(101).unwrap().vm());
-        assert_eq!(copy.mac(), original.mac(), "the guest finds the network card it knows");
+        let macs = |vm: &Vm| vm.settings.networks.iter().map(|c| vm.mac(c)).collect::<Vec<_>>();
+        assert_eq!(macs(&copy).len(), 2);
+        assert_eq!(macs(&copy), macs(&original), "the guest finds the network cards it knows");
+        assert_eq!((original.settings.autostart.is_some(), copy.settings.autostart), (true, None), "only the original starts with the node");
         // Pretends that the original is running, connected to a bridge.
         let e = lab.0.entry(100).unwrap();
-        copy.settings.network = Network::Bridge { bridge: "br0".into() };
-        e.vm.write().unwrap().settings.network = copy.settings.network.clone();
+        copy.settings.networks[1].network = Network::Bridge { bridge: "br0".into() };
+        e.vm.write().unwrap().settings.networks = copy.settings.networks.clone();
         let qmp = Endpoint::Tcp(1);
         *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0 });
-        assert_eq!(lab.0.address_clash(&copy), Some(100), "both cannot run on a bridge");
+        assert_eq!(lab.0.address_clash(&copy), Some((100, macs(&copy)[1].clone())), "both cannot run on a bridge");
+        let mut alone = copy.clone();
+        alone.settings.networks.swap_remove(1);
+        assert_eq!(lab.0.address_clash(&alone), None, "behind NAT they do not see each other");
         *e.runtime.write().unwrap() = None;
         *e.vm.write().unwrap() = original;
         assert_eq!(lab.0.address_clash(&copy), None);
         let other = lab.0.restore_backup(id.clone(), None, true).await.unwrap();
-        assert_ne!(lab.0.entry(other).unwrap().vm().mac(), copy.mac());
+        let other_macs = macs(&lab.0.entry(other).unwrap().vm());
+        assert!(other_macs.iter().all(|m| !macs(&copy).contains(m)));
         lab.0.delete(other).await.unwrap();
         let copy = lab.0.entry(101).unwrap().vm().settings;
         assert_eq!((copy.iso, copy.name.as_str()), (None, "lab-restored101"));
@@ -810,6 +822,19 @@ mod tests {
         lab.same_disks(100, 101).await;
         let left: Vec<_> = std::fs::read_dir(lab.1.join("vms")).unwrap().map(|f| f.unwrap().file_name()).collect();
         assert_eq!(left.len(), 2, "{left:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restores_a_backup_from_when_there_was_a_single_card() {
+        let lab = Lab::new().await;
+        let config = json!({ "id": 258, "disks": [], "settings": { "name": "old", "cores": 1, "memory_mib": 64,
+            "network": { "mode": "user", "forwards": [{ "host": 2222, "guest": 22 }] } } });
+        let meta = Meta { owner: "258".into(), label: "old".into(), automatic: false, config };
+        let id = lab.0.repo(move |r| r.create(meta, vec![], &mut |_| Ok(()))).await.unwrap().id;
+        assert_eq!(lab.0.restore_backup(id, Some(300), false).await.unwrap(), 300);
+        let vm = lab.0.entry(300).unwrap().vm();
+        assert_eq!(vm.mac(&vm.settings.networks[0]), "52:54:00:00:01:02");
+        assert_eq!(vm.settings.forwards().next().unwrap().host, 2222);
     }
 
     #[tokio::test(flavor = "multi_thread")]

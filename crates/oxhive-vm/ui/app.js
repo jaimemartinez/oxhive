@@ -16,19 +16,71 @@ const go = (hash) => { location.hash = hash; };
 const NAME = { pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore" };
 const group = (title, ...content) => h("fieldset", {}, h("legend", {}, title), content);
 
-async function settingsFields(s, disk) {
-  const [isos, node] = await Promise.all([api("/isos"), api("/node")]);
-  const net = s?.network ?? { mode: "user", forwards: [] };
-  const mode = select("Connection", "net", [["user", "NAT"], ...(node.bridge_supported ? [["bridge", "Bridge"]] : []), ["none", "Not connected"]], net.mode);
+const MAX_CARDS = 8;
+/** One network card. Every card repeats the same field names, so `readCards` gets them in order. */
+function cardFields(card, mac, bridges, remove) {
+  const mode = select("Connection", "net", [["user", "NAT"], ...(bridges ? [["bridge", "Bridge"]] : [])], card.mode);
   const forwards = field("Published ports", "forwards", {
     required: false, placeholder: "2222:22, 8000:80", pattern: "\\s*(\\d+:\\d+\\s*(,\\s*\\d+:\\d+\\s*)*)?", title: "host:guest pairs separated by commas",
-    value: (net.forwards ?? []).map((f) => `${f.host}:${f.guest}`).join(", "),
+    value: (card.forwards ?? []).map((f) => `${f.host}:${f.guest}`).join(", "),
   });
-  const bridge = field("Bridge name", "bridge", { required: false, value: net.bridge ?? "" });
+  const bridge = field("Bridge name", "bridge", { required: false, value: card.bridge ?? "" });
   const choice = mode.querySelector("select");
   const sync = () => { forwards.hidden = choice.value !== "user"; bridge.hidden = choice.value !== "bridge"; };
   choice.addEventListener("change", sync);
   sync();
+  const title = h("span", { class: "grow" });
+  const el = h("div", { class: "card", role: "group" }, h("div", { class: "line" }, title, h("span", { class: "muted num" }, mac ?? "New address"), btn("Remove", () => remove(el), "plain")),
+    h("input", { type: "hidden", name: "slot", value: card.slot ?? "" }), mode, forwards, bridge);
+  el.rename = (n) => { title.textContent = `Card ${n}`; el.setAttribute("aria-label", `Network card ${n}`); };
+  return el;
+}
+
+function networkGroup(cards, macs, bridges) {
+  const list = h("div", { class: "cards" }), none = h("p", { class: "muted" }, "Not connected");
+  const add = btn("Add card", () => { list.append(make({ mode: "user" })); count(); list.lastChild.querySelector("select").focus(); });
+  const make = (card, mac) => cardFields(card, mac, bridges, (el) => { el.remove(); count(); add.focus(); });
+  function count() {
+    [...list.children].forEach((el, i) => el.rename(i + 1));
+    none.hidden = list.children.length > 0;
+    add.disabled = list.children.length >= MAX_CARDS;
+  }
+  list.append(...cards.map((c, i) => make(c, macs[i])));
+  count();
+  return group("Network", list, none, h("div", {}, add));
+}
+
+const readCards = (f) => f.getAll("net").map((mode, i) => {
+  const card = { slot: f.getAll("slot")[i] === "" ? null : Number(f.getAll("slot")[i]), mode };
+  if (mode === "bridge") return { ...card, bridge: f.getAll("bridge")[i].trim() };
+  const forwards = f.getAll("forwards")[i].split(",").map((p) => p.trim()).filter(Boolean).map((p) => {
+    const [host, guest] = p.split(":").map(Number);
+    return { host, guest };
+  });
+  return { ...card, forwards };
+});
+
+function autostartGroup(rule) {
+  const on = select("Start", "autostart", [["", "By hand"], ["on", "Together with the node"]], rule ? "on" : "");
+  const more = [
+    field("Order", "order", { type: "number", min: 0, max: 9999, value: rule?.order ?? 0 }, "lowest first"),
+    field("Then wait", "delay", { type: "number", min: 0, max: 3600, value: rule?.delay_secs ?? 0 }, "seconds"),
+  ];
+  const choice = on.querySelector("select");
+  const sync = () => more.forEach((el) => {
+    el.hidden = !choice.value;
+    // A hidden field with a bad value would block the form without saying why.
+    el.querySelector("input").disabled = el.hidden;
+  });
+  choice.addEventListener("change", sync);
+  sync();
+  return group("Automatic start", on, more);
+}
+const readAutostart = (f) => (f.get("autostart") ? { order: Number(f.get("order")), delay_secs: Number(f.get("delay")) } : null);
+
+async function settingsFields(vm, disk) {
+  const [isos, node] = await Promise.all([api("/isos"), api("/node")]);
+  const s = vm?.settings;
   return [
     group("Machine",
       field("Name", "name", { maxlength: 63, ...NAME, value: s?.name ?? "", autocomplete: "off" }),
@@ -39,23 +91,16 @@ async function settingsFields(s, disk) {
       select("ISO image", "iso", [["", "None"], ...isos.map((i) => [i.name, i.name])], s?.iso ?? ""),
       select("Boot first from", "boot", [["disk", "Disk"], ["cdrom", "ISO image"]], s?.boot ?? "disk"),
       select("Firmware", "firmware", [...(node.uefi_supported ? [["uefi", "UEFI"]] : []), ["bios", "Legacy BIOS"]], s?.firmware ?? (node.uefi_supported ? "uefi" : "bios"))),
-    group("Network", mode, forwards, bridge),
+    networkGroup(s?.networks ?? [{ mode: "user" }], vm?.macs ?? [], node.bridge_supported),
+    autostartGroup(s?.autostart),
   ];
 }
 
 function readSettings(f) {
-  const mode = f.get("net");
-  const network = { mode };
-  if (mode === "bridge") network.bridge = f.get("bridge").trim();
-  if (mode === "user") {
-    network.forwards = f.get("forwards").split(",").map((p) => p.trim()).filter(Boolean).map((p) => {
-      const [host, guest] = p.split(":").map(Number);
-      return { host, guest };
-    });
-  }
   return {
     name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")),
-    iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"), network,
+    iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"),
+    networks: readCards(f), autostart: readAutostart(f),
   };
 }
 
@@ -67,8 +112,12 @@ const post = (path, body) => run(path, { method: "POST", body });
 
 const newVm = () => attempt((async () => openDialog("New machine", await settingsFields(null, true), "Create", (f) =>
   post("/vms", { settings: readSettings(f), disks: [readDisk(f)] }), { wide: true }))());
-const editVm = (vm) => attempt((async () => openDialog(`Settings of ${vm.settings.name}`, await settingsFields(vm.settings), "Save", (f) =>
-  run(`/vms/${vm.id}`, { method: "PUT", body: readSettings(f) }), { wide: true }))());
+const saveVm = (vm, settings) => run(`/vms/${vm.id}`, { method: "PUT", body: settings });
+/** While it runs, only its automatic start can be changed. */
+const editVm = (vm) => (vm.status === "stopped"
+  ? attempt((async () => openDialog(`Settings of ${vm.settings.name}`, await settingsFields(vm), "Save", (f) => saveVm(vm, readSettings(f)), { wide: true }))())
+  : openDialog(`Settings of ${vm.settings.name}`, [h("p", { class: "muted" }, "Shut the machine down to change the rest."), autostartGroup(vm.settings.autostart)],
+    "Save", (f) => saveVm(vm, { ...vm.settings, autostart: readAutostart(f) })));
 
 const deleteVm = (vm) => openDialog(`Delete ${vm.settings.name}`, [
   h("p", {}, "The machine, all its disks and its snapshots will be deleted. This cannot be undone."),
@@ -148,7 +197,9 @@ async function each(vms, action) {
 
 /** The guest was asked to shut down and has not finished. */
 const leaving = (vm) => vm.status !== "stopped" && S.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "shut down");
-const vmLabel = (vm) => (leaving(vm) ? state("busy", "Shutting down") : vmState(vm.status));
+/** Its automatic start has not come yet, or failed and will be tried again. */
+const waiting = (vm) => vm.waiting && vm.status === "stopped";
+const vmLabel = (vm) => (waiting(vm) ? state("busy", "Waiting to start") : leaving(vm) ? state("busy", "Shutting down") : vmState(vm.status));
 
 function actions(vm) {
   const off = vm.status === "stopped", paused = vm.status === "paused";
@@ -158,10 +209,11 @@ function actions(vm) {
     shutdown: { label: "Shut down", icon: "power", enabled: !off && !paused && !leaving(vm), run: () => attempt(power(vm, "shutdown")) },
     pause: { label: "Pause", icon: "pause", enabled: vm.status === "running", run: () => attempt(power(vm, "pause")) },
     reset: { label: "Reset", icon: "reset", enabled: !off, run: () => attempt(power(vm, "reset")) },
-    stop: { label: "Force stop…", icon: "stop", enabled: !off, danger: true, run: () => forceStop([vm]) },
+    stop: waiting(vm) ? { label: "Cancel automatic start", icon: "stop", run: () => attempt(power(vm, "stop")) }
+      : { label: "Force stop…", icon: "stop", enabled: !off, danger: true, run: () => forceStop([vm]) },
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`/vms/${vm.id}/backups/cancel`, { method: "POST" })) }
       : { label: "Back up now", icon: "save", enabled: vm.disks.length > 0, run: () => backUp(vm) },
-    edit: { label: "Settings…", icon: "edit", enabled: off, run: () => editVm(vm) },
+    edit: { label: "Settings…", icon: "edit", run: () => editVm(vm) },
     remove: { label: "Delete…", icon: "trash", enabled: off, danger: true, run: () => deleteVm(vm) },
   };
 }
@@ -190,14 +242,14 @@ function nodePage() {
     columns: [
       { id: "name", label: "Name", value: (v) => v.settings.name, cell: (v) => h("a", { href: `#/vm/${v.id}` }, v.settings.name) },
       { id: "id", label: "ID", num: true, value: (v) => v.id },
-      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${leaving(v)} ${v.backup ? Math.round(progress(v.backup)) : ""}`, cell: (v) => (v.backup ? [vmLabel(v), h("span", { class: "muted" }, ` backing up ${pct(progress(v.backup))}`)] : vmLabel(v)) },
+      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${waiting(v)} ${leaving(v)} ${v.backup ? Math.round(progress(v.backup)) : ""}`, cell: (v) => (v.backup ? [vmLabel(v), h("span", { class: "muted" }, ` backing up ${pct(progress(v.backup))}`)] : vmLabel(v)) },
       { id: "cpu", label: "Processor", value: (v) => (v.status === "stopped" ? -1 : v.cpu_percent), hide: "narrow", sig: (v) => (v.status === "stopped" ? "" : `${recent(v)}`),
         cell: (v) => (v.status === "stopped" ? "" : h("span", { class: "use" }, spark(recent(v)), h("span", {}, pct(v.cpu_percent)))) },
       { id: "cores", label: "Cores", num: true, hide: "medium", value: (v) => v.settings.cores },
       { id: "memory", label: "Memory", hide: "narrow", value: (v) => v.settings.memory_mib, sig: (v) => `${v.status === "stopped"} ${Math.round(vmMemory(v))} ${v.settings.memory_mib}`,
         cell: (v) => h("span", { class: "use" }, v.status === "stopped" ? h("span", {}, mib(v.settings.memory_mib)) : usage(vmMemory(v), `${bytes(v.memory_used)} of ${mib(v.settings.memory_mib)}`)) },
       { id: "disk", label: "Disk", num: true, hide: "medium", value: (v) => v.disks.reduce((n, d) => n + d.size_gib, 0), cell: (v) => (v.disks.length ? `${v.disks.reduce((n, d) => n + d.size_gib, 0)} GiB` : "–") },
-      { id: "network", label: "Network", hide: "wide", value: (v) => network(v.settings.network) },
+      { id: "network", label: "Network", hide: "wide", value: (v) => networks(v.settings) },
       { id: "uptime", label: "Uptime", num: true, hide: "medium", value: (v) => (v.started ? Date.now() / 1000 - v.started : 0), sig: (v) => (v.started ? Math.floor((Date.now() / 1000 - v.started) / 60) : ""), cell: (v) => (v.started ? minutes(v.started) : "") },
       { id: "more", label: "", value: () => 0, cell: (v) => menuButton(() => vmMenu(S.vms.find((x) => x.id === v.id) ?? v), `Actions for ${v.settings.name}`) },
     ],
@@ -219,7 +271,7 @@ function nodePage() {
   let key = "";
   function draw() {
     const words = filter.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const vms = S.vms.filter((v) => words.every((w) => `${v.id} ${v.settings.name} ${statusName(v.status)} ${network(v.settings.network)}`.toLowerCase().includes(w)));
+    const vms = S.vms.filter((v) => words.every((w) => `${v.id} ${v.settings.name} ${statusName(v.status)} ${networks(v.settings)}`.toLowerCase().includes(w)));
     for (const id of selected) if (!vms.some((v) => v.id === id)) selected.delete(id);
     count.textContent = vms.length === S.vms.length ? plural(vms.length, "machine") : `${vms.length} of ${S.vms.length}`;
     list.set(vms);
@@ -242,7 +294,9 @@ function nodePage() {
 }
 
 const minutes = (started) => { const s = Date.now() / 1000 - started; return s < 60 ? "< 1m" : duration(s).replace(/ \d+s$/, ""); };
-const network = (n) => (n.mode === "none" ? "Not connected" : n.mode === "bridge" ? `Bridge ${n.bridge}` : "NAT");
+const network = (n) => (n.mode === "bridge" ? `Bridge ${n.bridge}` : "NAT");
+const networks = (s) => [...new Set(s.networks.map(network))].join(", ") || "Not connected";
+const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(a.delay_secs)} wait` : ""}`;
 
 function vmPage(id) {
   const title = h("h1"), status = h("span"), tools = h("div", { class: "tools" });
@@ -263,10 +317,13 @@ function vmPage(id) {
     title.textContent = s.name;
     status.replaceChildren(vmLabel(vm));
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm).slice(2)));
-    hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(vm), "plain", { disabled: !off, title: off ? null : "Shut the machine down to edit it" })), lines([
+    hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(vm), "plain")), lines([
       ["Processor", plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"],
-      ["ISO image", s.iso ?? "None"], ["Boots from", s.boot === "disk" ? "Disk" : "ISO image"], ["Network", network(s.network)],
-      ...(s.network.forwards ?? []).map((f) => [`Port ${f.host}`, `to ${f.guest} in the machine`]),
+      ["ISO image", s.iso ?? "None"], ["Boots from", s.boot === "disk" ? "Disk" : "ISO image"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
+      ...(s.networks.length ? [] : [["Network", networks(s)]]),
+      ...s.networks.flatMap((c, i) => [
+        [s.networks.length > 1 ? `Network card ${i + 1}` : "Network", [network(c), h("small", { class: "num" }, vm.macs[i])]],
+        ...(c.forwards ?? []).map((f) => [`Port ${f.host}`, `to ${f.guest} in the machine`])]),
     ]));
     const add = () => openDialog("Add disk", diskFields(16), "Add", (f) => post(`/vms/${id}/disks`, readDisk(f)));
     const grow = (d, i) => openDialog(`Grow disk ${i}`, [h("p", {}, "Afterwards, grow the partition from inside the machine."),
@@ -319,7 +376,7 @@ function vmPage(id) {
       cpu.set(past.cpu, S.history.interval, off ? null : vm.cpu_percent, `of ${plural(vm.settings.cores, "core")}`);
       memory.set(past.memory, S.history.interval, off ? null : vmMemory(vm), off ? mib(vm.settings.memory_mib) : `${bytes(vm.memory_used)} of ${mib(vm.settings.memory_mib)}`);
       // Interactive parts are redrawn only if something changed, so focus is not lost.
-      const key = JSON.stringify([vm.status, vm.settings, vm.disks, leaving(vm)]);
+      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm)]);
       if (key !== last) { last = key; draw(vm); }
       drawCopies(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;

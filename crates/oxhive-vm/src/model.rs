@@ -1,12 +1,17 @@
 //! Virtual machine configuration and its validation.
 
 use crate::error::{Error, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 
 pub const MIN_ID: u32 = 100;
 pub const MAX_ID: u32 = 999_999;
 pub const MAX_DISKS: usize = 5;
+pub const MAX_CARDS: usize = 8;
+/// Twice the cards, so that a new card never has to reuse the address of one just removed.
+const SLOTS: u8 = 16;
+const MAX_DELAY_SECS: u32 = 3600;
 const MAX_DISK_GIB: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -52,7 +57,6 @@ pub struct Forward {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Network {
-    None,
     /// User-space NAT; ports are published only on 127.0.0.1.
     User {
         #[serde(default)]
@@ -68,7 +72,47 @@ impl Default for Network {
     }
 }
 
-/// The part that can be edited while the VM is stopped.
+/// A network card.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    /// Its address comes from here and not from its position, so that it does not change when
+    /// another card is removed. A new card has none until it is saved.
+    #[serde(default)]
+    pub slot: Option<u8>,
+    #[serde(flatten)]
+    pub network: Network,
+}
+
+fn one_card() -> Vec<Card> {
+    vec![Card { slot: Some(0), network: Network::default() }]
+}
+
+/// Accepts a list of cards or, as before there could be several, a single network.
+fn cards<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Card>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v == json!({ "mode": "none" }) {
+        return Ok(vec![]);
+    }
+    if v.is_array() {
+        return serde_json::from_value(v).map_err(D::Error::custom);
+    }
+    let network = serde_json::from_value(v).map_err(D::Error::custom)?;
+    Ok(vec![Card { slot: Some(0), network }])
+}
+
+/// Start together with the node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Autostart {
+    /// Lowest first; on a tie, by id.
+    #[serde(default)]
+    pub order: u32,
+    /// Wait before starting the next one.
+    #[serde(default)]
+    pub delay_secs: u32,
+}
+
+/// The part that can be edited while the VM is stopped (`autostart`, at any time).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -81,8 +125,10 @@ pub struct Settings {
     pub firmware: Firmware,
     #[serde(default)]
     pub boot: Boot,
-    #[serde(default)]
-    pub network: Network,
+    #[serde(default = "one_card", alias = "network", deserialize_with = "cards")]
+    pub networks: Vec<Card>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart: Option<Autostart>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,16 +136,17 @@ pub struct Vm {
     pub id: u32,
     pub settings: Settings,
     pub disks: Vec<Disk>,
-    /// Id its network address comes from, when it is not its own: a restored machine keeps the
-    /// address it had, because many systems tie their network settings to it.
+    /// Id its network addresses come from, when it is not its own: a restored machine keeps the
+    /// ones it had, because many systems tie their network settings to them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_of: Option<u32>,
 }
 
 impl Vm {
-    /// In QEMU's locally administered range.
-    pub fn mac(&self) -> String {
-        let [_, a, b, c] = self.address_of.unwrap_or(self.id).to_be_bytes();
+    /// In QEMU's locally administered range. Ids fit in 20 bits: the other 4 hold the slot.
+    pub fn mac(&self, card: &Card) -> String {
+        let slot = u32::from(card.slot.unwrap_or(0));
+        let [_, a, b, c] = (self.address_of.unwrap_or(self.id) | slot << 20).to_be_bytes();
         format!("52:54:00:{a:02x}:{b:02x}:{c:02x}")
     }
 }
@@ -129,6 +176,24 @@ impl Disk {
 }
 
 impl Settings {
+    /// Gives a slot to the new cards, avoiding those of the cards there were `before`: the guest
+    /// would take the new card for the removed one.
+    pub fn number_cards(&mut self, before: &[Card]) {
+        let taken: HashSet<u8> = before.iter().chain(&self.networks).filter_map(|c| c.slot).collect();
+        let mut free = (0..SLOTS).filter(|s| !taken.contains(s));
+        for c in self.networks.iter_mut().filter(|c| c.slot.is_none()) {
+            c.slot = free.next();
+        }
+    }
+
+    /// Ports published on the host by any of the cards.
+    pub fn forwards(&self) -> impl Iterator<Item = &Forward> {
+        self.networks.iter().flat_map(|c| match &c.network {
+            Network::User { forwards } => forwards.as_slice(),
+            Network::Bridge { .. } => &[],
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !is_safe_name(&self.name, 63) {
             return Err(Error::bad(
@@ -144,26 +209,33 @@ impl Settings {
         if let Some(iso) = &self.iso {
             check_iso_name(iso)?;
         }
-        match &self.network {
-            Network::None => {}
-            Network::User { forwards } => {
-                let mut seen = HashSet::new();
-                for f in forwards {
-                    if f.host == 0 || f.guest == 0 {
-                        return Err(Error::bad("Ports must be between 1 and 65535"));
-                    }
-                    if !seen.insert(f.host) {
-                        return Err(Error::bad(format!("Duplicate host port: {}", f.host)));
-                    }
-                }
+        if self.autostart.is_some_and(|a| a.delay_secs > MAX_DELAY_SECS) {
+            return Err(Error::bad(format!("The wait before the next machine is at most {MAX_DELAY_SECS} seconds")));
+        }
+        if self.networks.len() > MAX_CARDS {
+            return Err(Error::bad(format!("At most {MAX_CARDS} network cards")));
+        }
+        let mut slots = HashSet::new();
+        for c in &self.networks {
+            if c.slot.is_some_and(|s| s >= SLOTS || !slots.insert(s)) {
+                return Err(Error::bad("Network cards need different slots, from 0 to 15"));
             }
-            Network::Bridge { bridge } => {
+            if let Network::Bridge { bridge } = &c.network {
                 if !cfg!(target_os = "linux") {
                     return Err(Error::bad("Bridge mode is only available on Linux"));
                 }
                 if !is_safe_name(bridge, 15) {
                     return Err(Error::bad("Invalid bridge name"));
                 }
+            }
+        }
+        let mut seen = HashSet::new();
+        for f in self.forwards() {
+            if f.host == 0 || f.guest == 0 {
+                return Err(Error::bad("Ports must be between 1 and 65535"));
+            }
+            if !seen.insert(f.host) {
+                return Err(Error::bad(format!("Duplicate host port: {}", f.host)));
             }
         }
         Ok(())
@@ -182,7 +254,8 @@ mod tests {
     fn defaults_are_valid() {
         let s = settings();
         s.validate().unwrap();
-        assert_eq!(s.network, Network::default());
+        assert_eq!(s.networks, one_card());
+        assert_eq!(s.autostart, None);
     }
 
     #[test]
@@ -203,7 +276,72 @@ mod tests {
         assert!(Settings { memory_mib: 1, ..settings() }.validate().is_err());
         assert!(Disk { size_gib: 0, bus: Bus::Sata }.validate().is_err());
         let f = Forward { host: 2222, guest: 22 };
-        let network = Network::User { forwards: vec![f.clone(), f] };
-        assert!(Settings { network, ..settings() }.validate().is_err());
+        let nat = |forwards| Card { slot: None, network: Network::User { forwards } };
+        assert!(Settings { networks: vec![nat(vec![f.clone(), f.clone()])], ..settings() }.validate().is_err());
+        let e = Settings { networks: vec![nat(vec![f.clone()]), nat(vec![f])], ..settings() }.validate().unwrap_err();
+        assert!(e.message.contains("2222"), "also across cards: {}", e.message);
+        let autostart = Some(Autostart { order: 0, delay_secs: MAX_DELAY_SECS + 1 });
+        assert!(Settings { autostart, ..settings() }.validate().is_err());
+    }
+
+    fn with(networks: &str) -> serde_json::Result<Settings> {
+        serde_json::from_str(&format!(r#"{{"name":"a","cores":1,"memory_mib":64,{networks}}}"#))
+    }
+
+    #[test]
+    fn reads_configurations_with_a_single_network() {
+        let old = r#"{"id":258,"disks":[],"address_of":4660,"settings":{"name":"a","cores":1,"memory_mib":64,
+            "network":{"mode":"user","forwards":[{"host":2222,"guest":22}]}}}"#;
+        let vm: Vm = serde_json::from_str(old).unwrap();
+        assert_eq!(vm.mac(&vm.settings.networks[0]), "52:54:00:00:12:34");
+        assert_eq!(vm.settings.forwards().count(), 1);
+        let again: Vm = serde_json::from_value(serde_json::to_value(&vm).unwrap()).unwrap();
+        assert_eq!(again.settings, vm.settings);
+
+        assert_eq!(with(r#""network":{"mode":"none"}"#).unwrap().networks, []);
+        let bridge = with(r#""network":{"mode":"bridge","bridge":"br0"}"#).unwrap().networks;
+        assert_eq!(bridge, [Card { slot: Some(0), network: Network::Bridge { bridge: "br0".into() } }]);
+        for bad in [
+            r#""network":{"mode":"none"},"networks":[]"#,
+            r#""networks":[{"mode":"none"}]"#,
+            r#""networks":[{"mode":"user","script":"/x"}]"#,
+            r#""networks":[{"mode":"user","slot":300}]"#,
+            r#""networks":null"#,
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_card_keeps_its_address_when_others_come_and_go() {
+        let mut s = with(r#""networks":[{"mode":"user"},{"mode":"user"},{"mode":"user"}]"#).unwrap();
+        s.number_cards(&[]);
+        s.validate().unwrap();
+        let mut vm = Vm { id: MAX_ID, settings: s, disks: vec![], address_of: None };
+        let macs = |vm: &Vm| vm.settings.networks.iter().map(|c| vm.mac(c)).collect::<Vec<_>>();
+        let before = macs(&vm);
+        assert_eq!(before, ["52:54:00:0f:42:3f", "52:54:00:1f:42:3f", "52:54:00:2f:42:3f"]);
+
+        // One is removed and another added in the same change.
+        let old = vm.settings.networks.clone();
+        vm.settings.networks.remove(0);
+        vm.settings.networks.push(Card { slot: None, network: Network::default() });
+        vm.settings.number_cards(&old);
+        let after = macs(&vm);
+        assert_eq!(after[..2], before[1..]);
+        assert!(!before.contains(&after[2]));
+
+        // Even replacing all of them there are enough slots.
+        let new = Card { slot: None, network: Network::default() };
+        let mut s = Settings { networks: vec![new.clone(); MAX_CARDS], ..settings() };
+        s.number_cards(&[]);
+        let old = std::mem::replace(&mut s.networks, vec![new.clone(); MAX_CARDS]);
+        s.number_cards(&old);
+        s.validate().unwrap();
+        assert!(s.networks.iter().all(|c| c.slot.is_some() && old.iter().all(|o| o.slot != c.slot)));
+        s.networks.push(new);
+        assert!(s.validate().is_err(), "too many");
+        assert!(with(r#""networks":[{"mode":"user","slot":1},{"mode":"user","slot":1}]"#).unwrap().validate().is_err());
+        assert!(with(r#""networks":[{"mode":"user","slot":16}]"#).unwrap().validate().is_err());
     }
 }

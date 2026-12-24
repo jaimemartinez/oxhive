@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::process::Command;
 
+mod autostart;
 mod backup;
 pub use backup::Policy;
 
@@ -84,7 +85,11 @@ struct BlockDevice {
 pub struct VmView {
     #[serde(flatten)]
     vm: Vm,
+    /// Addresses of its network cards, in order.
+    macs: Vec<String>,
     status: String,
+    /// It will be started automatically when its turn comes.
+    waiting: bool,
     /// Percentage of all assigned cores.
     cpu_percent: f32,
     memory_used: u64,
@@ -129,6 +134,7 @@ pub struct Manager {
     create: tokio::sync::Mutex<()>,
     sys: Mutex<System>,
     usage: Mutex<Usage>,
+    autostart: Mutex<autostart::Queue>,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -232,6 +238,7 @@ impl Manager {
             create: Default::default(),
             sys: Mutex::new(System::new()),
             usage: Default::default(),
+            autostart: Default::default(),
         }))
     }
 
@@ -258,10 +265,12 @@ impl Manager {
         Ok(())
     }
 
-    fn view_of(entry: &Entry) -> VmView {
+    fn view_of(&self, entry: &Entry) -> VmView {
         let vm = entry.vm();
         let rt = entry.runtime();
         VmView {
+            macs: vm.settings.networks.iter().map(|c| vm.mac(c)).collect(),
+            waiting: self.is_waiting(vm.id),
             status: rt.as_ref().map_or("stopped".into(), |r| r.status.clone()),
             cpu_percent: rt.as_ref().map_or(0.0, |r| (r.cpu / vm.settings.cores as f32).min(100.0)),
             memory_used: rt.as_ref().map_or(0, |r| r.memory),
@@ -272,11 +281,11 @@ impl Manager {
     }
 
     pub fn list(&self) -> Vec<VmView> {
-        self.entries().iter().map(|e| Self::view_of(e)).collect()
+        self.entries().iter().map(|e| self.view_of(e)).collect()
     }
 
     pub fn view(&self, id: u32) -> Result<VmView> {
-        Ok(Self::view_of(&*self.entry(id)?))
+        Ok(self.view_of(&*self.entry(id)?))
     }
 
     pub fn node(&self) -> Value {
@@ -309,7 +318,7 @@ impl Manager {
         };
         self.usage.lock().unwrap().push(cpu, memory);
         for e in self.entries() {
-            let v = Self::view_of(&e);
+            let v = self.view_of(&e);
             let memory = v.memory_used as f32 / (v.vm.settings.memory_mib << 20) as f32 * 100.0;
             e.usage.lock().unwrap().push(v.cpu_percent, memory);
         }
@@ -431,13 +440,14 @@ impl Manager {
         }
     }
 
-    pub async fn create(&self, id: Option<u32>, settings: Settings, disks: Vec<Disk>) -> Result<u32> {
+    pub async fn create(&self, id: Option<u32>, mut settings: Settings, disks: Vec<Disk>) -> Result<u32> {
         settings.validate()?;
         self.check_iso(&settings)?;
         if disks.len() > MAX_DISKS {
             return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
         disks.iter().try_for_each(Disk::validate)?;
+        settings.number_cards(&[]);
 
         let _guard = self.create.lock().await;
         let id = self.pick_id(id)?;
@@ -466,19 +476,28 @@ impl Manager {
         }
     }
 
-    pub async fn update(&self, id: u32, settings: Settings) -> Result<()> {
+    pub async fn update(&self, id: u32, mut settings: Settings) -> Result<()> {
         settings.validate()?;
-        self.check_iso(&settings)?;
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
-        e.require_stopped()?;
-        self.save(&e, Vm { settings, ..e.vm() })
+        let vm = e.vm();
+        settings.number_cards(&vm.settings.networks);
+        // Automatic start does not concern QEMU, so it can be changed at any time.
+        if settings != (Settings { autostart: settings.autostart, ..vm.settings.clone() }) {
+            self.check_iso(&settings)?;
+            e.require_stopped()?;
+        }
+        if settings.autostart.is_none() {
+            self.cancel_autostart(id);
+        }
+        self.save(&e, Vm { settings, ..vm })
     }
 
     pub async fn delete(&self, id: u32) -> Result<()> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         e.require_stopped()?;
+        self.cancel_autostart(id);
         // Removed from the list first so that nobody starts it half-deleted.
         self.vms.write().unwrap().remove(&id);
         if let Err(err) = tokio::fs::remove_dir_all(self.vm_dir(id)).await {
@@ -533,18 +552,31 @@ impl Manager {
         Ok(Endpoint::Tcp(l.local_addr()?.port()))
     }
 
-    /// Another running machine on a bridge with the same address. Behind NAT each one is alone.
-    fn address_clash(&self, vm: &Vm) -> Option<u32> {
-        let bridged = |v: &Vm| matches!(v.settings.network, Network::Bridge { .. });
+    /// Another running machine on a bridge with an address of this one. Behind NAT each card is alone.
+    fn address_clash(&self, vm: &Vm) -> Option<(u32, String)> {
+        let bridged = |v: &Vm| -> Vec<String> {
+            v.settings.networks.iter().filter(|c| matches!(c.network, Network::Bridge { .. })).map(|c| v.mac(c)).collect()
+        };
+        let mine = bridged(vm);
         let others = self.entries().into_iter().filter(|e| e.runtime().is_some()).map(|e| e.vm());
-        others.filter(|o| o.id != vm.id && bridged(o) && bridged(vm) && o.mac() == vm.mac()).map(|o| o.id).next()
+        others.filter(|o| o.id != vm.id).find_map(|o| bridged(&o).into_iter().find(|m| mine.contains(m)).map(|m| (o.id, m)))
     }
 
     pub async fn start(self: &Arc<Self>, id: u32) -> Result<()> {
+        // From now on whether it runs is up to the user.
+        self.cancel_autostart(id);
+        self.power_on(id, false).await
+    }
+
+    async fn power_on(self: &Arc<Self>, id: u32, automatic: bool) -> Result<()> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
         if e.runtime().is_some() {
-            return Err(Error::conflict("The machine is already running"));
+            return if automatic { Ok(()) } else { Err(Error::conflict("The machine is already running")) };
+        }
+        // Checked with `op` held: a stop that came first has already cancelled it.
+        if automatic && !self.is_waiting(id) {
+            return Err(Error::conflict("Automatic start cancelled"));
         }
         e.require_idle()?;
         self.release(&e).await?;
@@ -552,16 +584,14 @@ impl Manager {
         self.entry(id)?;
         let vm = e.vm();
         self.check_iso(&vm.settings)?;
-        if let Network::User { forwards } = &vm.settings.network {
-            for f in forwards {
-                if std::net::TcpListener::bind(("127.0.0.1", f.host)).is_err() {
-                    return Err(Error::conflict(format!("Host port {} is in use", f.host)));
-                }
+        for f in vm.settings.forwards() {
+            if std::net::TcpListener::bind(("127.0.0.1", f.host)).is_err() {
+                return Err(Error::conflict(format!("Host port {} is in use", f.host)));
             }
         }
 
-        if let Some(other) = self.address_clash(&vm) {
-            return Err(Error::conflict(format!("Machine {other} is running with the same network address, {}", vm.mac())));
+        if let Some((other, mac)) = self.address_clash(&vm) {
+            return Err(Error::conflict(format!("Machine {other} is running with the same network address, {mac}")));
         }
 
         let dir = self.vm_dir(id);
@@ -619,11 +649,16 @@ impl Manager {
         Err(anyhow::anyhow!(failure).into())
     }
 
-    /// Immediate power-off, like pulling the plug.
+    /// Immediate power-off, like pulling the plug. One that was waiting to start just stays off.
     pub async fn stop(&self, id: u32) -> Result<()> {
         let e = self.entry(id)?;
+        let was_waiting = self.cancel_autostart(id);
         let _op = e.op.lock().await;
-        let rt = e.runtime().ok_or_else(|| Error::conflict("The machine is already stopped"))?;
+        let rt = match e.runtime() {
+            Some(rt) => rt,
+            None if was_waiting => return Ok(()),
+            None => return Err(Error::conflict("The machine is already stopped")),
+        };
         let _ = e.qmp("quit", None).await;
         for i in 0..100 {
             if self.probe(rt.pid).is_none() {
@@ -643,7 +678,14 @@ impl Manager {
     /// Requests an ACPI shutdown and waits for the guest to complete it.
     pub async fn shutdown(&self, id: u32) -> Result<()> {
         let e = self.entry(id)?;
-        let pid = e.runtime().ok_or_else(|| Error::conflict("The machine is already stopped"))?.pid;
+        let was_waiting = self.cancel_autostart(id);
+        // An automatic start under way has to finish before we know whether it runs.
+        let runtime = { let _op = e.op.lock().await; e.runtime() };
+        let pid = match runtime {
+            Some(rt) => rt.pid,
+            None if was_waiting => return Ok(()),
+            None => return Err(Error::conflict("The machine is already stopped")),
+        };
         self.command(id, "system_powerdown").await?;
         // Without holding `op`, so a forced stop is possible in the meantime.
         for _ in 0..120 {
