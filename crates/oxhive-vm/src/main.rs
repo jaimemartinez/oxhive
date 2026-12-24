@@ -54,7 +54,7 @@ enum Cmd {
         /// Folder for the backups, better on another drive (default: `backups` in the data folder)
         #[arg(long, env = "OXHIVE_BACKUP_DIR")]
         backup_dir: Option<PathBuf>,
-        /// Address where paired nodes can move machines to this one, for example 0.0.0.0:8445
+        /// Address where paired nodes can move machines to this one, or manage it if allowed, for example 0.0.0.0:8445
         /// (default: machines can leave but not arrive)
         #[arg(long, env = "OXHIVE_NODE_LISTEN")]
         node_listen: Option<SocketAddr>,
@@ -214,7 +214,10 @@ async fn main() -> Result<()> {
             let tools = Tools { system: PathBuf::new(), img: PathBuf::new(), uefi: None, secure: None, swtpm: None };
             let manager = Manager::new(data.clone(), data.join("backups"), tools, vec![])?;
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
+            tasks.audit.limit(Limits::NONE);
+            audit_api::know_names(&tasks.audit, &manager);
             manager.leave_with_node(&tasks, manager::Limits { each: Duration::from_secs(each), all: Duration::from_secs(all) }).await;
+            tasks.audit.close();
             println!("Done.");
         }
         Cmd::Passwd { user, drop_second_factor } => {
@@ -275,6 +278,7 @@ async fn main() -> Result<()> {
             }
             let modules = Modules { cluster_dir: cluster_dir.unwrap_or_else(|| data.join("cluster")), supervisor };
             let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) });
+            oxhive_vm::remote::open(&manager, app.clone());
             // Only now: finishing a move frees an id, and the router says what that takes.
             let moves = tokio::spawn(manager.clone().follow_moves(tasks.clone()));
             if let Some(address) = node_listen {

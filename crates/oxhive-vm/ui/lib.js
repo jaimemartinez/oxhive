@@ -63,10 +63,16 @@ export const whenExpired = (fn) => { onExpired = fn; };
 let onChange = () => {};
 export const whenChanged = (fn) => { onChange = fn; };
 
-export async function api(path, { method = "GET", body } = {}) {
+/** What a node answers ends up in addresses: a strange id must not lead to another place. */
+function checked(path) {
+  if (new URL(`/api${path}`, location.origin).pathname !== `/api${path}`.split("?")[0]) throw new Error("That address is not valid");
+  return `/api${path}`;
+}
+
+export async function api(path, { method = "GET", body, signal } = {}) {
   const headers = { "x-oxhive": "1" };
   if (body !== undefined) headers["content-type"] = "application/json";
-  const res = await fetch(`/api${path}`, { method, headers, body: JSON.stringify(body) });
+  const res = await fetch(checked(path), { method, headers, body: JSON.stringify(body), signal });
   if (res.status === 401 && !path.startsWith("/login")) {
     onExpired();
     throw new Error("Session expired");
@@ -75,7 +81,7 @@ export async function api(path, { method = "GET", body } = {}) {
     const text = await res.text();
     let data = {};
     try { data = JSON.parse(text); } catch { /* not JSON */ }
-    throw Object.assign(new Error(data.error || text || `Error ${res.status}`), { data });
+    throw Object.assign(new Error(data.error || text || `Error ${res.status}`), { data, status: res.status });
   }
   if (res.status === 204 || res.status === 201) return null;
   return res.headers.get("content-type")?.includes("json") ? res.json() : res.blob();
@@ -83,11 +89,13 @@ export async function api(path, { method = "GET", body } = {}) {
 
 /** Starts an operation and waits for its task to finish. Throws if it fails. */
 export async function run(path, options) {
+  // The task is on the node that does it.
+  const at = /^\/at\/[^/]+/.exec(path)?.[0] ?? "";
   try {
     const { task: id } = await api(path, options);
     onChange();
     for (;;) {
-      const t = await api(`/tasks/${id}`);
+      const t = await api(`${at}/tasks/${id}`);
       if (t.state === "ok") return;
       if (t.state === "error") throw new Error(t.message);
       await sleep(300);

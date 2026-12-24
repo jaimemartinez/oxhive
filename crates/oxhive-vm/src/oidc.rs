@@ -270,7 +270,7 @@ fn home(ip: IpAddr) -> IpAddr {
 
 /// Only a page of this interface, whatever somebody wrote in the link.
 fn page(to: &str) -> String {
-    let good = to.starts_with("#/") && to.len() <= 200 && !to.starts_with("#/signin") && to[2..].bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b));
+    let good = to.starts_with("#/") && to.len() <= 200 && !to.starts_with("#/signin") && to[2..].bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b));
     if good { to.into() } else { "#/".into() }
 }
 
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn afterwards_only_a_page_of_the_interface() {
-        for good in ["#/", "#/vm/100", "#/backups/copy"] {
+        for good in ["#/", "#/vm/100", "#/backups/copy", "#/node/office.lan/vm/100"] {
             assert_eq!(page(good), good);
         }
         for bad in ["", "https://example.com", "//example.com", "/\\example.com", "#", "#//..\\x", "#/x?y", "#/\r\nSet-Cookie: a=b", "javascript:alert(1)", "#/signin/taken", "#/é"] {

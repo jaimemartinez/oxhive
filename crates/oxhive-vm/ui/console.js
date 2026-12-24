@@ -20,10 +20,10 @@ function qcode(code) {
   return null;
 }
 
-export function createConsole(id) {
+export function createConsole(at) {
   const img = h("img", { tabindex: 0, alt: "Machine screen. Click to use the keyboard.", draggable: "false" });
   const box = h("div", { class: "screen" }, "Powered off");
-  let running = false, alive = true, queue = [], sending = false;
+  let running = false, why = "Powered off", alive = true, queue = [], sending = false;
   const held = new Set();
 
   // A single request in flight: keeps the key order and groups the movements.
@@ -36,7 +36,7 @@ export function createConsole(id) {
     if (sending) return;
     sending = true;
     try {
-      while (queue.length) await api(`/vms/${id}/input`, { method: "POST", body: queue.splice(0, 64) });
+      while (queue.length) await api(`${at}/input`, { method: "POST", body: queue.splice(0, 64) });
     } catch { queue = []; }
     sending = false;
   }
@@ -87,7 +87,7 @@ export function createConsole(id) {
     while (alive) {
       if (running && !document.hidden && box.offsetParent) {
         try {
-          const next = URL.createObjectURL(await api(`/vms/${id}/screen`));
+          const next = URL.createObjectURL(await api(`${at}/screen`, { signal: AbortSignal.timeout(15000) }));
           img.src = next;
           await img.decode().catch(() => {});
           if (url) URL.revokeObjectURL(url);
@@ -103,13 +103,14 @@ export function createConsole(id) {
   return {
     el: h("section", { class: "console", "aria-label": "Console" }, box, h("footer", {},
       h("span", { class: "muted grow" }, "Click the screen to type in the machine"), cad, full)),
-    setRunning(r) {
-      if (r === running) return;
-      running = r;
+    setRunning(r, off = "Powered off") {
+      const now = r ? "" : off;
+      if (r === running && now === why) return;
+      [running, why] = [r, now];
       cad.disabled = full.disabled = !r;
       queue = [];
       held.clear();
-      box.replaceChildren(r ? "Connecting…" : "Powered off");
+      box.replaceChildren(r ? "Connecting…" : off);
     },
     stop() { alive = false; },
   };

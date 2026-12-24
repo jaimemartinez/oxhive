@@ -87,6 +87,17 @@ pub(super) fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
 
 /// The disks that those in `dir` were made from.
 fn bases(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut tries = 0;
+    loop {
+        match bases_now(dir) {
+            // One was deleted, or got its name, after listing them: what a move leaves goes on its own.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && tries < 10 && dir.exists() => tries += 1,
+            r => return r,
+        }
+    }
+}
+
+fn bases_now(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = vec![];
     for f in std::fs::read_dir(dir)? {
         let path = f?.path();

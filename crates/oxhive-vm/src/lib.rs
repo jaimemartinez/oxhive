@@ -13,6 +13,7 @@ pub mod oidc;
 pub mod oidc_api;
 pub mod qemu;
 pub mod qmp;
+pub mod remote;
 pub mod seed;
 pub mod tasks;
 pub mod tls;

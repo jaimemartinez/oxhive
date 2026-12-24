@@ -164,7 +164,7 @@ async fn each_role_reaches_only_its_routes() {
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
         (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/audit") => "nnny",
-        ("GET", "/cluster" | "/modules" | "/alerts" | "/nodes" | "/backups/copy") | (_, "/networks/explain") => "yynn+",
+        ("GET", "/cluster" | "/modules" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet") | (_, "/networks/explain" | "/at/{node}/{*path}") => "yynn+",
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, p) if p.starts_with("/alerts/") => "nynn+",
         ("GET", "/backups/{backup}/trial/screen") => "nyhy",

@@ -7,6 +7,7 @@
 use crate::error::{Error, Result};
 use crate::manager::write_atomic;
 use crate::model::is_safe_name;
+use crate::remote::{PROTOCOL, Remote};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -49,6 +50,7 @@ pub struct Nodes {
     pub fingerprint: String,
     peers: Peers,
     listen: OnceLock<SocketAddr>,
+    pub remote: Arc<Remote>,
 }
 
 fn fingerprint(cert: &[u8]) -> String {
@@ -188,11 +190,16 @@ impl Nodes {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { file, fingerprint: fingerprint(&cert), cert, key, peers: Arc::new(RwLock::new(peers)), listen: OnceLock::new() })
+        Ok(Self { file, fingerprint: fingerprint(&cert), cert, key, peers: Arc::new(RwLock::new(peers)), listen: OnceLock::new(), remote: Arc::new(Remote::load(data)?) })
     }
 
     pub fn view(&self) -> Value {
-        json!({ "fingerprint": self.fingerprint, "listen": self.listen.get(), "nodes": *self.peers.read().unwrap() })
+        let node = |p: Peer| json!({ "name": p.name, "fingerprint": p.fingerprint, "address": p.address, "manage": self.remote.granted(&p.fingerprint) });
+        json!({ "fingerprint": self.fingerprint, "listen": self.listen.get(), "nodes": self.peers().into_iter().map(node).collect::<Vec<_>>() })
+    }
+
+    pub fn peers(&self) -> Vec<Peer> {
+        self.peers.read().unwrap().clone()
     }
 
     pub fn peer(&self, fingerprint: &str) -> Result<Peer> {
@@ -234,27 +241,36 @@ impl Nodes {
         if self.peers.read().unwrap().iter().any(|o| o.name == p.name && o.fingerprint != p.fingerprint) {
             return Err(Error::conflict(format!("There is already a node called {}", p.name)));
         }
+        let fingerprint = p.fingerprint.clone();
         self.change(|all| {
             all.retain(|o| o.fingerprint != p.fingerprint);
             all.push(p);
             all.sort_by(|a, b| a.name.cmp(&b.name));
-        })
+        })?;
+        self.remote.reconnect(&fingerprint);
+        Ok(())
     }
 
     pub fn unpair(&self, fingerprint: &str) -> Result<()> {
         self.peer(fingerprint)?;
+        self.remote.forget(fingerprint)?;
         self.change(|all| all.retain(|o| o.fingerprint != fingerprint))
     }
 
     pub async fn connect(&self, peer: &Peer) -> anyhow::Result<Link> {
+        self.connect_as(peer, None).await
+    }
+
+    pub async fn connect_as(&self, peer: &Peer, protocol: Option<&[u8]>) -> anyhow::Result<Link> {
         let address = peer.address.as_deref().with_context(|| format!("The address of {} is not known", peer.name))?;
         let provider = Arc::new(provider::default_provider());
         let pinned = Pinned { accepted: Accepted::One(peer.fingerprint.clone()), provider: provider.clone() };
-        let config = ClientConfig::builder_with_provider(provider)
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(pinned))
             .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key())?;
+        config.alpn_protocols = protocol.map(<[u8]>::to_vec).into_iter().collect();
         let open = async {
             let tcp = TcpStream::connect(address).await?;
             tcp.set_nodelay(true)?;
@@ -275,6 +291,8 @@ impl Nodes {
         // A resumed session would skip the certificate, and the node may no longer be paired.
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
+        // Whoever offers none is moving machines; one with others is refused in the handshake.
+        config.alpn_protocols = vec![PROTOCOL.to_vec()];
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
@@ -294,13 +312,19 @@ impl Nodes {
                 continue;
             };
             let (acceptor, handle, peers) = (acceptor.clone(), handle.clone(), self.peers.clone());
+            let remote = self.remote.clone();
             tokio::spawn(async move {
                 let _place = place;
                 let _ = tcp.set_nodelay(true);
                 let Ok(Ok(tls)) = tokio::time::timeout(CONNECT, acceptor.accept(tcp)).await else { return };
                 let seen = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| fingerprint(c));
                 let peer = peers.read().unwrap().iter().find(|p| Some(&p.fingerprint) == seen.as_ref()).cloned();
-                if let Some(peer) = peer {
+                let manages = tls.get_ref().1.alpn_protocol().is_some();
+                if let Some(peer) = peer.clone().filter(|_| manages) {
+                    if let Some(attend) = remote.attend.get() {
+                        attend(peer, Link(BufReader::with_capacity(1 << 16, tls.into()))).await;
+                    }
+                } else if let Some(peer) = peer {
                     handle(peer, Link(BufReader::with_capacity(1 << 18, tls.into()))).await;
                 }
             });

@@ -1,6 +1,6 @@
 //! The catalogue: what is recorded of each route, and how it is told.
 
-use super::{Entry, clean};
+use super::{Entry, Machine, clean};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +91,7 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/moves/{id}/decide", Strict, "vm.migrate_decide", "settle the migration {id} by hand", "settled the migration {id} by hand", &["here"]),
     a("POST", "/nodes", Strict, "node.pair", "pair this node with {name}", "paired this node with {name}", &["name", "fingerprint", "address"]),
     a("DELETE", "/nodes/{fingerprint}", Strict, "node.unpair", "unpair node {name}", "unpaired node {name}", &[]),
+    a("PUT", "/nodes/{fingerprint}/manage", Strict, "node.manage", "change what node {name} may do here", "changed what node {name} may do here to {role}", &["role"]),
     a("PUT", "/vms/{id}/template", Normal, "vm.template", "change whether machine {vm} is a template", "changed whether machine {vm} is a template", &["active"]),
     a("PUT", "/vms/{id}/guest", Normal, "vm.guest", "change the initial configuration of machine {vm}", "changed the initial configuration of machine {vm}", &[]),
     a("POST", "/vms/{id}/trim", Normal, "vm.trim", "release the unused space of machine {vm}", "released the unused space of machine {vm}", &[]),
@@ -135,9 +136,13 @@ pub const ACTIONS: &[Action] = &[
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
     "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/cluster", "/networks", "/modules", "/alerts", "/vms", "/vms/{id}", "/nodes",
-    "/vms/{id}/links", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage",
+    "/vms/{id}/links", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/fleet", ELSEWHERE,
 ];
 
+/// Whatever is asked of another node. It is told by the line above of what is asked, and that node
+/// has its own record of it: this one says who asked from here.
+pub const ELSEWHERE: &str = "/at/{node}/{*path}";
+pub const ASK: &str = "node.ask";
 /// A task that nobody asked for.
 pub const TASK: &str = "system.task";
 /// Something refused that has no line of its own above.
@@ -159,6 +164,7 @@ const OTHERS: &[(&str, &str, &str)] = &[
     (ACCESS_BY_RULE, "change the access of user {name} by the groups of the company account", "changed the access of user {name} by the groups of the company account"),
     (FORGET, "withdraw the access given to machine {vm}", "withdrew the access given to machine {vm}, because its number can be used again"),
     (REFUSED, "ask for {route}", "asked for {route}"),
+    (ASK, "ask node {at} for something", "asked node {at} for something"),
     (TASK, "do “{task}” {vm}", "did “{task}” {vm}"),
     ("cli.passwd", "change the password of {name}", "changed the password of {name}"),
     ("server.start", "", "started, version {version}"),
@@ -176,6 +182,7 @@ const TASKS: &[(&str, &str, &str)] = &[
     ("automatic test restore", "test the backup of machine {vm}", "tested the backup of machine {vm}"),
     ("copy backups to the second repository", "copy the backups to the second repository", "copied the backups to the second repository"),
     ("receive machine", "receive machine {vm} from another node", "received machine {vm} from another node"),
+    ("shut down with the node", "shut down machine {vm} with the node", "shut down machine {vm} with the node"),
     ("settle migration", "finish the migration of machine {vm}", "finished the migration of machine {vm}"),
 ];
 
@@ -215,6 +222,9 @@ impl Entry {
     /// "ana deleted machine 102 web-01".
     pub fn text(&self) -> String {
         let who = self.actor.as_ref().map_or("Somebody".into(), |a| a.label());
+        if let Some(there) = self.elsewhere(&who) {
+            return there;
+        }
         let route = ACTIONS.iter().find(|a| a.id == self.action).map(|a| (a.todo, a.done));
         let other = || OTHERS.iter().find(|o| o.0 == self.action).map(|o| (o.1, o.2));
         let task = || TASKS.iter().find(|t| self.action == TASK && self.fields.get("task").is_some_and(|v| v == t.0)).map(|t| (t.1, t.2));
@@ -233,6 +243,23 @@ impl Entry {
             _ => format!("{who} asked to {todo}, and it is not known how it ended"),
         }
     }
+
+    /// "ana asked node madrid to delete machine 102 web-01".
+    fn elsewhere(&self, who: &str) -> Option<String> {
+        let field = |k: &str| self.fields.get(k).and_then(Value::as_str);
+        let asked = ACTIONS.iter().find(|a| self.action == ASK && Some(a.id) == field("asked"))?;
+        // Its number is of that node: it is not in `vm`, which is about the machines of this one.
+        let id = self.fields.get("machine").and_then(Value::as_u64);
+        let there = Self { vm: id.map(|id| Machine { id: id as u32, name: field("machine_name").map(Into::into) }), ..self.clone() };
+        let (todo, done, node) = (fill(asked.todo, &there), fill(asked.done, &there), field("at")?);
+        Some(match self.result {
+            _ if todo.is_empty() => format!("{who} {done} on node {node}"),
+            "ok" | "running" => format!("{who} asked node {node} to {todo}"),
+            "refused" => format!("{who} was not allowed to {todo} on node {node}"),
+            "failed" => format!("{who} could not {todo} on node {node}"),
+            _ => format!("{who} asked node {node} to {todo}, and it is not known how it ended"),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -244,7 +271,7 @@ mod tests {
     fn every_route_is_in_the_catalogue() {
         let known = |m: &str, p: &str| ACTIONS.iter().any(|a| a.method == m && a.path == p) || m == "GET" && READS.contains(&p);
         for (method, path, _) in RULES {
-            assert!(known(method, path), "{method} {path} has no line in ACTIONS or, if it changes nothing and shows nothing delicate, in READS");
+            assert!(known(method, path) || *path == ELSEWHERE, "{method} {path} has no line in ACTIONS or, if it changes nothing and shows nothing delicate, in READS");
         }
         for a in ACTIONS {
             let rule = if a.path.contains("/power/") { "/vms/{id}/power/{action}" } else { a.path };

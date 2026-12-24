@@ -69,6 +69,13 @@ pub struct Identity {
     pub token: Option<String>,
 }
 
+impl Identity {
+    /// From another node, as `user@node`: no user of this one can have that name.
+    pub fn is_remote(&self) -> bool {
+        self.user.contains('@')
+    }
+}
+
 pub enum Login {
     Ok(String),
     /// The password is right, but nothing has been granted: it must be sent again with the code.

@@ -1,0 +1,741 @@
+//! Several servers in one process, on loopback and with their real certificates, managing each
+//! other. The machines never start.
+
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    extract::connect_info::MockConnectInfo,
+    http::{HeaderMap, Method, Request, StatusCode, header},
+};
+use futures_util::{StreamExt, stream};
+use oxhive_vm::{
+    api,
+    auth::{self, Identity},
+    manager::{Manager, Places},
+    modules::Modules,
+    nodes::{Link, Peer},
+    qemu::Tools,
+    remote::{self, Caller, PROTOCOL},
+    tasks::Tasks,
+    users::{Access, Role},
+    users_api::{Need, RULES},
+};
+use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tower::ServiceExt;
+
+const PASSWORD: &str = "only for these tests";
+
+struct Node {
+    app: Router,
+    manager: Arc<Manager>,
+    data: PathBuf,
+    admin: String,
+    address: String,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+impl Node {
+    async fn new() -> Self {
+        let data = std::env::temp_dir().join(format!("oxhive-remote-{}", auth::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&data).unwrap();
+        Self::on(data).await
+    }
+
+    async fn on(data: PathBuf) -> Self {
+        let (auth, password) = auth::Auth::load(&data).unwrap();
+        let places = Places { first: data.join("backups"), first_key: None, second: None };
+        let manager = Manager::with_backups(data.clone(), places, Tools::find(None).expect("these tests need QEMU installed"), vec!["tcg".into()]).unwrap();
+        let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
+        let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
+        let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = l.local_addr().unwrap().to_string();
+        tokio::spawn(manager.clone().serve_nodes(l, tasks));
+        let mut n = Self { app, manager, data, admin: String::new(), address };
+        n.admin = n.login("admin", &password.unwrap()).await;
+        n
+    }
+
+    /// One that also lets others manage it, with a machine 100 of that name.
+    async fn open(name: &str) -> Self {
+        Self::new().await.opened(name).await
+    }
+
+    async fn opened(self, name: &str) -> Self {
+        let n = self;
+        remote::open(&n.manager, n.app.clone());
+        n.machine(name).await;
+        n
+    }
+
+    async fn machine(&self, name: &str) {
+        let settings = json!({ "name": name, "cores": 1, "memory_mib": 64, "network": { "mode": "none" } });
+        self.done(&self.admin, "", "POST", "/vms", Some(json!({ "id": 100, "settings": settings, "disks": [{ "size_gib": 1 }] }))).await;
+    }
+
+    async fn send(&self, who: &str, method: &str, path: &str, body: Body) -> (StatusCode, HeaderMap, Bytes) {
+        let r = Request::builder().method(method).uri(format!("/api{path}")).header("cookie", who).header(api::CSRF_HEADER, "1").header("content-type", "application/json").body(body).unwrap();
+        let res = self.app.clone().layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1)))).oneshot(r).await.unwrap();
+        let (parts, body) = res.into_parts();
+        (parts.status, parts.headers, to_bytes(body, usize::MAX).await.unwrap_or_default())
+    }
+
+    async fn call(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let (status, _, bytes) = self.send(who, method, path, body.map_or(Body::empty(), |b| Body::from(b.to_string()))).await;
+        (status.as_u16(), serde_json::from_slice(&bytes).unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))))
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, body) = self.call(&self.admin, "GET", path, None).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
+    /// Waits for the task, which is on the node where it runs.
+    async fn done(&self, who: &str, at: &str, method: &str, path: &str, body: Option<Value>) {
+        let (status, body) = self.call(who, method, &format!("{at}{path}"), body).await;
+        assert_eq!(status, 202, "{at}{path}: {body}");
+        loop {
+            let (_, t) = self.call(who, "GET", &format!("{at}/tasks/{}", body["task"]), None).await;
+            match t["state"].as_str() {
+                Some("ok") => return,
+                Some("running") => tokio::time::sleep(Duration::from_millis(30)).await,
+                _ => panic!("{path}: {t}"),
+            }
+        }
+    }
+
+    async fn login(&self, user: &str, password: &str) -> String {
+        let (status, headers, body) = self.send("", "POST", "/login", Body::from(json!({ "user": user, "password": password }).to_string())).await;
+        assert_eq!(status, 200, "{body:?}");
+        headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().into()
+    }
+
+    async fn user(&self, name: &str, role: &str, vms: Value) -> String {
+        let body = json!({ "name": name, "password": PASSWORD, "access": { "role": role, "vms": vms } });
+        assert_eq!(self.call(&self.admin, "POST", "/users", Some(body)).await.0, 204);
+        self.login(name, PASSWORD).await
+    }
+
+    fn fingerprint(&self) -> &str {
+        &self.manager.nodes.fingerprint
+    }
+
+    fn knows(&self, name: &str, fingerprint: &str, address: Option<String>) {
+        self.manager.nodes.pair(Peer { name: name.into(), fingerprint: fingerprint.into(), address }).unwrap();
+    }
+
+    fn pair(&self, name: &str, other: &Node) {
+        self.knows(name, other.fingerprint(), Some(other.address.clone()));
+    }
+
+    /// What it says of another node once that satisfies `until`.
+    async fn sees(&self, fingerprint: &str, until: impl Fn(&Value) -> bool) -> Value {
+        let since = Instant::now();
+        loop {
+            let asked = Instant::now();
+            let all = self.get("/fleet").await;
+            assert!(asked.elapsed() < Duration::from_secs(2), "it never waits for the others");
+            let n = all["nodes"].as_array().unwrap().iter().find(|n| n["fingerprint"] == fingerprint).unwrap().clone();
+            if until(&n) {
+                return n;
+            }
+            assert!(since.elapsed() < Duration::from_secs(25), "{n}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// Two nodes paired with each other; `a` manages `b` with that role at most.
+async fn two(role: Option<Role>) -> (Node, Node, String) {
+    let (a, b) = tokio::join!(Node::open("web"), Node::open("web"));
+    a.pair("b", &b);
+    b.pair("a", &a);
+    b.manager.nodes.remote.grant(a.fingerprint(), role).unwrap();
+    let at = format!("/at/{}", b.fingerprint());
+    (a, b, at)
+}
+
+fn url(path: &str) -> String {
+    // Nothing that exists, but with the shape of the route.
+    path.replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
+}
+
+/// What each role granted to a node lets through, over the whole table.
+#[tokio::test]
+async fn a_node_reaches_only_what_its_role_allows() {
+    let b = Node::open("web").await;
+    let expected = |method: &str, path: &str| match (method, path) {
+        // Never, whatever is granted: users, tokens, the company sign-in, pairing, the keys of the backups and third nodes.
+        (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p.starts_with("/at/") || p == "/fleet" => "nnn",
+        ("POST", "/nodes") | (_, "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
+        ("GET", "/vms/{id}/screen" | "/backups/{backup}/trial/screen") => "nyy",
+        ("GET", "/imports" | "/audit" | "/audit/verify" | "/audit/export") => "nny",
+        ("GET", _) | (_, "/networks/explain") => "yyy",
+        (_, "/alerts/destinations/{name}/test") => "nny",
+        (_, p) if p.starts_with("/alerts/") => "nyy",
+        (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/move/cancel") => "nny",
+        (_, p) if p.starts_with("/vms/{id}/migrate") => "nny",
+        (_, p) if p.starts_with("/vms/{id}/") => "nyy",
+        ("POST", p) if p.starts_with("/backups/{backup}") || p.starts_with("/backups/copy") => "nyy",
+        ("POST", "/storage") | ("DELETE", "/storage/{name}") => "nny",
+        _ => "nny",
+    };
+    for (method, path, need) in RULES.iter().filter(|(m, p, _)| *p != "/logout" && (*m, *p) != ("DELETE", "/vms/{id}")) {
+        let mut got = String::new();
+        for role in [Role::Viewer, Role::Operator, Role::Administrator] {
+            let who = Caller(Identity { user: "ana@a".into(), access: Access { role, vms: None }, session: None, token: None });
+            let body = if *method == "GET" { Body::empty() } else { Body::from("\"not what it expects\"") };
+            let mut r = Request::builder().method(*method).uri(format!("/api{}", url(path))).header(api::CSRF_HEADER, "1").header("content-type", "application/json").body(body).unwrap();
+            r.extensions_mut().insert(who);
+            let status = b.app.clone().oneshot(r).await.unwrap().status();
+            assert_ne!(status, 401, "{method} {path}");
+            got.push(if status == 403 { 'n' } else { 'y' });
+        }
+        assert_eq!(got, expected(method, path), "{method} {path}");
+        if matches!(need, Need::Users | Need::Session | Need::Here(_)) {
+            assert_eq!(got, "nnn", "{method} {path}");
+        }
+    }
+}
+
+/// Asks with nothing in between, as an origin that does not respect anything.
+async fn raw(from: &Node, to: &Node, head: &str) -> String {
+    let peer = Peer { name: "x".into(), fingerprint: to.fingerprint().into(), address: Some(to.address.clone()) };
+    let Link(mut s) = from.manager.nodes.connect_as(&peer, Some(PROTOCOL)).await.unwrap();
+    s.write_all(format!("{head}\r\nhost: x\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    s.flush().await.unwrap();
+    let mut out = vec![];
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await.expect("no answer");
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test]
+async fn an_origin_that_lies_gets_no_further() {
+    let (a, b, _) = two(Some(Role::Viewer)).await;
+    let c = Node::open("other").await;
+    b.pair("c", &c);
+    c.pair("b", &b);
+    c.manager.nodes.remote.grant(b.fingerprint(), Some(Role::Administrator)).unwrap();
+    let ask = async |line: &str, extra: &str| raw(&a, &b, &format!("{line} HTTP/1.1{extra}")).await;
+    let admin = "\r\noxhive-user: root\r\noxhive-role: administrator";
+    let me = ask("GET /api/me", admin).await;
+    assert!(me.contains(r#""user":"root@a""#) && me.contains(r#""role":"viewer""#), "{me}");
+    assert!(ask("DELETE /api/vms/100", admin).await.starts_with("HTTP/1.1 403"));
+    // Neither the password form, nor the pages, nor a third node, nor a way around the table.
+    let through = format!("GET /api/at/{}/vms", c.fingerprint());
+    for line in ["POST /api/login", "GET /api/login/company", "POST /api/login/company", "GET /api/login/company/callback", "GET /api/oidc", "PUT /api/oidc", "POST /api/oidc/check", "DELETE /api/users/ana/company", "GET /", "GET /app.js", "GET /watch/state", "GET /api/users", "POST /api/nodes", "GET /api/fleet", &through, "GET /api//users", "GET /api/vms/../users", "GET /api/vms/%2e%2e/users", "PATCH /api/vms/100"] {
+        let r = ask(line, admin).await;
+        assert!(r.starts_with("HTTP/1.1 404") && r.contains("does not do this for others"), "{line}: {r}");
+    }
+    for bad in ["", "\r\noxhive-user: ana", "\r\noxhive-user: a@b\r\noxhive-role: viewer", "\r\noxhive-user: Ana\r\noxhive-role: viewer", "\r\noxhive-user: ana\r\noxhive-role: root"] {
+        assert!(ask("GET /api/vms", bad).await.starts_with("HTTP/1.1 400"), "{bad:?}");
+    }
+    // A cookie or a token of the managed node adds nothing.
+    let r = ask("DELETE /api/vms/100", &format!("{admin}\r\ncookie: {}", b.admin)).await;
+    assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+    // The other direction was never granted, and a header does not make a caller of a browser.
+    assert!(raw(&b, &a, &format!("GET /api/vms HTTP/1.1{admin}")).await.contains("does not let this one manage it"));
+    let r = Request::get("/api/vms").header("oxhive-user", "root").header("oxhive-role", "administrator").body(Body::empty()).unwrap();
+    assert_eq!(b.app.clone().oneshot(r).await.unwrap().status(), 401);
+}
+
+#[tokio::test]
+async fn the_lesser_of_both_roles_and_with_the_name_of_who_asks() {
+    let (a, b, at) = two(Some(Role::Operator)).await;
+    let (viewer, operator) = (a.user("vera", "viewer", json!(null)).await, a.user("oscar", "operator", json!(null)).await);
+    let few = a.user("few", "administrator", json!([100])).await;
+    let snapshot = |name: &str| Some(json!({ "name": name }));
+    assert_eq!(a.call(&viewer, "POST", &format!("{at}/vms/100/snapshots"), snapshot("x")).await.0, 403);
+    assert_eq!(a.call(&a.admin, "DELETE", &format!("{at}/vms/100"), None).await.0, 403, "nobody is more there than what was granted");
+    // The 100 of this node is not the 100 of the other.
+    assert_eq!(a.call(&few, "GET", &format!("{at}/vms/100"), None).await.0, 403);
+    assert_eq!(a.call(&few, "GET", "/fleet", None).await.0, 403);
+    a.done(&operator, &at, "POST", "/vms/100/snapshots", snapshot("far")).await;
+    let t = b.get("/tasks").await[0].clone();
+    assert_eq!((&t["action"], &t["user"]), (&json!("create snapshot"), &json!("oscar@a")));
+
+    // Same id in both: what is done to one is not done to the other.
+    b.manager.nodes.remote.grant(a.fingerprint(), Some(Role::Administrator)).unwrap();
+    assert_eq!(a.get(&format!("{at}/vms/100/snapshots")).await.as_array().unwrap().len(), 1);
+    assert_eq!(a.get("/vms/100/snapshots").await, json!([]));
+    a.done(&a.admin, &at, "DELETE", "/vms/100", None).await;
+    assert_eq!(b.get("/vms").await, json!([]));
+    assert_eq!(a.get("/vms").await[0]["settings"]["name"], "web");
+    // What is wrong is told as the other says it, and what never travels is told apart.
+    assert_eq!(a.call(&a.admin, "GET", &format!("{at}/vms/100"), None).await, (404, json!({ "error": "Machine 100 does not exist" })));
+    for (method, path) in [("GET", "/users"), ("GET", "/oidc"), ("PUT", "/oidc"), ("POST", "/login/company"), ("POST", "/account/company"), ("POST", "/nodes"), ("POST", "/backups/key/first"), ("GET", "/account/tokens"), ("GET", "/nothing")] {
+        let (status, body) = a.call(&a.admin, method, &format!("{at}{path}"), Some(json!({}))).await;
+        assert!(status == 403 && body["error"].as_str().unwrap().contains("web interface of b"), "{path}: {body}");
+    }
+    assert_eq!(a.call(&a.admin, "GET", "/at/none/vms", None).await.0, 404);
+}
+
+#[tokio::test]
+async fn pairing_grants_nothing_and_withdrawing_is_immediate() {
+    let (a, b, at) = two(None).await;
+    let n = a.sees(b.fingerprint(), |n| n["state"] != "waiting").await;
+    assert_eq!((&n["state"], &n["managed"], &n["vms"]), (&json!("denied"), &json!(false), &json!(null)));
+    assert_eq!(a.call(&a.admin, "GET", &format!("{at}/vms"), None).await.0, 403);
+
+    let manage = format!("/nodes/{}/manage", a.fingerprint());
+    assert_eq!(b.call(&b.admin, "PUT", &manage, Some(json!({}))).await.0, 422, "nothing is granted or withdrawn by omission");
+    assert_eq!(b.call(&b.admin, "PUT", &manage, Some(json!({ "role": "administrator" }))).await.0, 202);
+    assert_eq!(b.get("/nodes").await["nodes"][0]["manage"], "administrator");
+    let n = a.sees(b.fingerprint(), |n| n["state"] == "ok" && !n["node"].is_null()).await;
+    assert_eq!((&n["role"], &n["managed"], &n["vms"][0]["id"]), (&json!("administrator"), &json!(true), &json!(100)));
+
+    // In the middle of an upload.
+    let (tx, rx) = futures_channel();
+    let (app, admin, path) = (a.app.clone(), a.admin.clone(), format!("/api{at}/isos/big.iso"));
+    let upload = tokio::spawn(async move {
+        let r = Request::put(path).header("cookie", admin).header(api::CSRF_HEADER, "1").body(Body::from_stream(rx)).unwrap();
+        app.oneshot(r).await.unwrap().status()
+    });
+    tx.send(Ok(Bytes::from(vec![7; 100_000]))).await.unwrap();
+    let part = b.manager.iso_dir().join("big.iso.part");
+    let wait = async |there: bool| {
+        for _ in 0..200 {
+            if part.exists() == there {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the part should {}be there", if there { "" } else { "not " });
+    };
+    wait(true).await;
+    assert_eq!(b.call(&b.admin, "PUT", &manage, Some(json!({ "role": null }))).await.0, 202);
+    wait(false).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), upload).await.unwrap().unwrap(), 502);
+    assert_eq!(a.call(&a.admin, "GET", &format!("{at}/vms"), None).await.0, 403);
+    let n = a.sees(b.fingerprint(), |n| n["state"] == "denied").await;
+    assert!(n["vms"].is_null() && n["tasks"].is_null() && n["managed"] == false, "what was seen is not kept: {n}");
+
+    // Unpaired and paired again: it starts from nothing.
+    b.manager.nodes.remote.grant(a.fingerprint(), Some(Role::Viewer)).unwrap();
+    b.manager.nodes.unpair(a.fingerprint()).unwrap();
+    b.pair("a", &a);
+    assert_eq!(b.get("/nodes").await["nodes"][0]["manage"], json!(null));
+    assert_eq!(std::fs::read_to_string(b.data.join("managers.json")).unwrap().trim(), "{}");
+}
+
+/// A body that is written little by little.
+fn futures_channel() -> (tokio::sync::mpsc::Sender<std::io::Result<Bytes>>, impl futures_util::Stream<Item = std::io::Result<Bytes>>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    (tx, stream::unfold(rx, |mut rx| async { rx.recv().await.map(|v| (v, rx)) }))
+}
+
+/// A paired node that answers whatever it wants to each request.
+async fn hostile(a: &Node, name: &str, reply: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> (Node, Arc<AtomicUsize>) {
+    let bad = Node::new().await;
+    let (reply, count) = (Arc::new(reply), Arc::new(AtomicUsize::new(0)));
+    let seen = count.clone();
+    let _ = bad.manager.nodes.remote.attend.set(Arc::new(move |_, Link(mut s)| {
+        let (reply, seen) = (reply.clone(), seen.clone());
+        Box::pin(async move {
+            seen.fetch_add(1, SeqCst);
+            let (mut head, mut b) = (vec![], [0]);
+            while !head.ends_with(b"\r\n\r\n") && matches!(s.read(&mut b).await, Ok(1)) {
+                head.push(b[0]);
+            }
+            let out = reply(String::from_utf8_lossy(&head).lines().next().unwrap_or_default());
+            if out.is_empty() {
+                std::future::pending::<()>().await;
+            }
+            let _ = s.write_all(&out).await;
+            let _ = s.shutdown().await;
+        })
+    }));
+    a.pair(name, &bad);
+    bad.pair("a", a);
+    (bad, count)
+}
+
+fn http(status: &str, kind: &str, body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status}\r\noxhive-granted: administrator\r\ncontent-type: {kind}\r\nset-cookie: oxhive_session=x\r\nlocation: https://example.invalid\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+#[tokio::test]
+async fn whatever_a_node_answers_the_rest_goes_on() {
+    let a = Node::open("web").await;
+    let (bad, _) = hostile(&a, "bad", |line| {
+        let path = line.split(' ').nth(1).unwrap_or_default();
+        match path {
+            "/api/vms/1" => http("401 X", "application/json", r#"{"error":"Log in"}"#),
+            "/api/vms/2" => http("200 OK", "text/html", "<script>alert(1)</script>"),
+            "/api/vms/3" => http("302 Found", "application/json", "{}"),
+            "/api/vms/4" => http("500 X", "text/html", &"\u{202e}<b>".repeat(5000)),
+            "/api/vms/5" => b"garbage\r\n\r\n".to_vec(),
+            "/api/vms/6" => http("200 OK", "application/json; charset=x", "{}"),
+            "/api/vms" => http("200 OK", "application/json", r#"[{"id":100,"settings":null}]"#),
+            _ => http("200 OK", "application/json", "null"),
+        }
+    })
+    .await;
+    let big = "x".repeat(5 << 20);
+    let (big, _) = hostile(&a, "big", move |_| http("200 OK", "application/json", &big)).await;
+    let at = |n: &Node, id: u8| format!("/at/{}/vms/{id}", n.fingerprint());
+    for (id, want) in [(1, 502), (2, 502), (3, 502), (4, 500), (5, 502), (6, 200)] {
+        let (status, headers, body) = a.send(&a.admin, "GET", &at(&bad, id), Body::empty()).await;
+        assert_eq!(status, want, "{id}: {body:?}");
+        assert!(headers.get(header::SET_COOKIE).is_none() && headers.get(header::LOCATION).is_none(), "{id}");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json", "{id}");
+        assert!(body.len() < 8 << 10 && !String::from_utf8_lossy(&body).contains('\u{202e}'), "{id}");
+    }
+    // The page takes the shape of these for granted.
+    for n in [&bad, &big] {
+        for what in ["node", "vms", "tasks", "history"] {
+            assert_eq!(a.call(&a.admin, "GET", &format!("/at/{}/{what}", n.fingerprint()), None).await.0, 502, "{what}");
+        }
+    }
+    for n in [&bad, &big] {
+        let n = a.sees(n.fingerprint(), |n| n["state"] != "waiting").await;
+        assert_eq!((&n["state"], &n["vms"]), (&json!("bad"), &json!(null)), "{n}");
+        assert!(n["message"].as_str().unwrap().contains("not understood"));
+    }
+    assert_eq!(a.get("/vms").await.as_array().unwrap().len(), 1);
+}
+
+/// Once nothing is under way, from new to old.
+async fn log(n: &Node, filter: &str) -> Vec<Value> {
+    for _ in 0..500 {
+        let v = n.get(&format!("/audit?{filter}")).await["items"].take().as_array().unwrap().clone();
+        if v.iter().all(|e| e["result"] != "running") {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("something does not end");
+}
+
+fn text(e: &Value) -> &str {
+    e["text"].as_str().unwrap()
+}
+
+/// The one that does it says who asked and from where, and the one that sends it says it was sent.
+#[tokio::test]
+async fn both_logs_say_what_one_did_in_the_other() {
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    a.sees(b.fingerprint(), |n| n["vms"][0]["id"] == 100).await;
+    let secret = "ZZMARKZZ";
+    let guest = json!({ "hostname": "web", "user": "root", "password": secret, "ssh_keys": [], "network": { "mode": "dhcp" } });
+    a.call(&a.admin, "PUT", &format!("{at}/vms/100/guest"), Some(guest)).await;
+    a.done(&a.admin, &at, "POST", "/vms/100/snapshots", Some(json!({ "name": "x", "nonsense": secret }))).await;
+    a.done(&a.admin, &at, "DELETE", "/vms/100", None).await;
+
+    let (here, there) = (log(&a, "action=node.ask").await, log(&b, "action=vm.delete").await);
+    assert_eq!((text(&here[0]), text(&there[0])), ("admin asked node b to delete machine 100 web", "admin@a deleted machine 100 web"));
+    assert_eq!((text(&here[1]), here.len()), ("admin asked node b to create snapshot x of machine 100 web", 3));
+    assert_eq!((&here[0]["result"], &here[0]["actor"]), (&json!("ok"), &json!({ "kind": "user", "user": "admin" })));
+    assert_eq!(there[0]["actor"], json!({ "kind": "node", "user": "admin", "node": "a" }));
+    assert_eq!(there[0]["from"], "127.0.0.1", "the address of the other node");
+    assert_eq!(log(&b, "user=admin@a&action=vm.delete").await.len(), 1);
+    // It is not something that happened to the 100 of this node.
+    assert!(here[0]["vm"].is_null() && log(&a, "vm=100").await.iter().all(|e| e["action"] == "vm.create"));
+    for n in [&a, &b] {
+        for f in std::fs::read_dir(n.data.join("audit")).unwrap() {
+            assert!(!String::from_utf8_lossy(&std::fs::read(f.unwrap().path()).unwrap()).contains(secret));
+        }
+    }
+    // Looking at things is not recorded in either.
+    let before = (log(&a, "limit=500").await.len(), log(&b, "limit=500").await.len());
+    a.get(&format!("{at}/vms")).await;
+    a.call(&a.admin, "POST", &format!("{at}/networks/preview"), Some(json!({}))).await;
+    assert_eq!((log(&a, "limit=500").await.len(), log(&b, "limit=500").await.len()), before);
+}
+
+#[tokio::test]
+async fn the_log_tells_a_refusal_from_what_nobody_knows() {
+    let (a, b, at) = two(Some(Role::Operator)).await;
+    let vera = a.user("vera", "viewer", json!(null)).await;
+    // Refused by the other one: both say it.
+    assert_eq!(a.call(&a.admin, "DELETE", &format!("{at}/vms/100"), None).await.0, 403);
+    let (here, there) = (log(&a, "action=node.ask").await, log(&b, "result=refused").await);
+    assert_eq!((text(&here[0]), &here[0]["result"]), ("admin was not allowed to delete machine 100 on node b", &json!("refused")));
+    assert_eq!(text(&there[0]), "admin@a was not allowed to delete machine 100 web");
+    // What never leaves this node is refused here alone.
+    assert_eq!(a.call(&a.admin, "POST", &format!("{at}/users"), Some(json!({ "name": "eve" }))).await.0, 403);
+    assert_eq!(log(&b, "result=refused").await.len(), 1);
+    assert_eq!(log(&a, "result=refused").await.len(), 2);
+    // Something wrong with what was asked.
+    assert_eq!(a.call(&a.admin, "POST", &format!("{at}/vms/7/power/start"), None).await.0, 404);
+    assert_eq!(text(&log(&a, "action=node.ask").await[0]), "admin could not start machine 7 on node b");
+
+    // Whoever may not do it cannot fill the log by asking.
+    let start = format!("{at}/vms/100/power/start");
+    futures_util::stream::iter((0..150).map(|_| a.call(&vera, "POST", &start, None))).buffer_unordered(8).collect::<Vec<_>>().await;
+    assert_eq!(log(&a, "limit=500&user=vera&action=node.ask").await.len(), 100);
+    assert!(log(&b, "limit=500&result=refused").await.len() <= 101);
+
+    // One that breaks the answer may have done it; one that is not there, not.
+    let (bad, _) = hostile(&a, "bad", |_| b"garbage\r\n\r\n".to_vec()).await;
+    let (status, body) = a.call(&a.admin, "POST", &format!("/at/{}/vms/100/power/stop", bad.fingerprint()), None).await;
+    assert!(status == 502 && body["error"].as_str().unwrap().contains("may have done it"), "{body}");
+    let e = log(&a, "action=node.ask").await[0].clone();
+    assert_eq!((text(&e), &e["result"], &e["fields"]["why"]), ("admin asked node bad to force machine 100 to stop, and it is not known how it ended", &json!("unknown"), &json!("the answer was lost or not understood")));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = "ab".repeat(32);
+    a.knows("gone", &gone, Some(l.local_addr().unwrap().to_string()));
+    drop(l);
+    let (status, body) = a.call(&a.admin, "POST", &format!("/at/{gone}/vms/100/power/stop"), None).await;
+    assert!(status == 502 && !body["error"].as_str().unwrap().contains("may have done it"), "{body}");
+    let e = log(&a, "action=node.ask").await[0].clone();
+    assert_eq!((text(&e), &e["fields"]["why"]), ("admin could not force machine 100 to stop on node gone", &json!("it was not reached")));
+}
+
+/// It can choose the name of the user, never that of the node, and that is always in the log.
+#[tokio::test]
+async fn an_origin_signs_with_its_own_name() {
+    let (a, b, _) = two(Some(Role::Administrator)).await;
+    let ask = async |line: &str, user: &str| raw(&a, &b, &format!("{line} HTTP/1.1\r\ncontent-length: 0\r\noxhive-role: administrator\r\noxhive-user: {user}")).await;
+    for user in ["root@b", "root@", "@b", "Oxhive", "a b"] {
+        assert!(ask("POST /api/vms/100/power/stop", user).await.starts_with("HTTP/1.1 400"), "{user}");
+    }
+    ask("POST /api/vms/100/power/stop", "b").await;
+    // What a node looks at on its own is not a way to do things without a name.
+    assert!(ask("DELETE /api/vms/100", "oxhive").await.starts_with("HTTP/1.1 403"));
+    let all = log(&b, "limit=500").await;
+    let remote: Vec<_> = all.iter().filter(|e| e["actor"]["kind"] == "node").map(|e| e["actor"].clone()).collect();
+    assert_eq!(remote, [json!({ "kind": "node", "user": "oxhive", "node": "a" }), json!({ "kind": "node", "user": "b", "node": "a" })]);
+
+    // As many names as it wants are still one node.
+    for i in 0..130 {
+        ask("DELETE /api/users/x", &format!("u{i}")).await;
+        ask("DELETE /api/vms/100", "oxhive").await;
+    }
+    assert!(log(&b, "limit=500&result=refused").await.len() <= 101);
+}
+
+#[tokio::test]
+async fn who_may_act_from_another_node_is_recorded_before_it_counts() {
+    let (a, b, at) = two(None).await;
+    let manage = format!("/nodes/{}/manage", a.fingerprint());
+    for (role, says) in [(json!("operator"), "admin changed what node a may do here to operator"), (json!(null), "admin changed what node a may do here to none")] {
+        assert_eq!(b.call(&b.admin, "PUT", &manage, Some(json!({ "role": role }))).await.0, 202);
+        assert_eq!(text(&log(&b, "action=node.manage").await[0]), says);
+    }
+    // Without a log it is not given, nor is anything destroyed for another node.
+    let data = std::env::temp_dir().join(format!("oxhive-remote-{}", auth::random_hex(6).unwrap()));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("audit"), "in the way").unwrap();
+    drop(b);
+    a.manager.nodes.unpair(&at["/at/".len()..]).unwrap();
+    let b = Node::on(data).await.opened("web").await;
+    a.pair("b", &b);
+    b.pair("a", &a);
+    let at = format!("/at/{}", b.fingerprint());
+    assert_eq!(b.call(&b.admin, "PUT", &manage, Some(json!({ "role": "viewer" }))).await.0, 503);
+    assert_eq!(b.manager.nodes.remote.granted(a.fingerprint()), None);
+    b.manager.nodes.remote.grant(a.fingerprint(), Some(Role::Administrator)).unwrap();
+    let (status, body) = a.call(&a.admin, "DELETE", &format!("{at}/vms/100"), None).await;
+    assert!(status == 503 && body["error"].as_str().unwrap().contains("audit log"), "{status} {body}");
+    assert_eq!(b.get("/vms").await.as_array().unwrap().len(), 1);
+    assert_eq!(text(&log(&a, "action=node.ask").await[0]), "admin could not delete machine 100 on node b");
+    // The rest goes on, and it is said here that there it was not recorded.
+    let (status, headers, _) = a.send(&a.admin, "POST", &format!("{at}/vms/100/snapshots"), Body::from(r#"{"name":"x"}"#)).await;
+    assert_eq!((status.as_u16(), headers.contains_key("x-oxhive-not-recorded")), (202, true));
+}
+
+/// It tells what everybody does, and from which address.
+#[tokio::test]
+async fn the_log_is_for_whole_administrators_of_both_nodes() {
+    let (a, b, at) = two(Some(Role::Operator)).await;
+    let oscar = a.user("oscar", "operator", json!(null)).await;
+    let few = a.user("few", "administrator", json!([100])).await;
+    let all = ["/audit", "/audit/verify", "/audit/export"];
+    for path in all {
+        assert_eq!(a.call(&a.admin, "GET", &format!("{at}{path}"), None).await.0, 403, "{path}");
+    }
+    b.manager.nodes.remote.grant(a.fingerprint(), Some(Role::Administrator)).unwrap();
+    for path in all {
+        for who in [&oscar, &few] {
+            assert_eq!(a.call(who, "GET", &format!("{at}{path}"), None).await.0, 403, "{path}");
+        }
+    }
+    let list = a.get(&format!("{at}/audit?action=vm.create")).await;
+    assert_eq!((text(&list["items"][0]), list["items"].as_array().unwrap().len()), ("admin created machine 100 web", 1));
+    assert_eq!(a.get(&format!("{at}/audit/verify")).await["sound"], true);
+    for (format, kind) in [("csv", "text/csv; charset=utf-8"), ("jsonl", "application/x-ndjson")] {
+        let (status, headers, body) = a.send(&a.admin, "GET", &format!("{at}/audit/export?format={format}"), Body::empty()).await;
+        assert_eq!((status.as_u16(), headers[header::CONTENT_TYPE].to_str().unwrap()), (200, kind));
+        assert_eq!(headers[header::CONTENT_DISPOSITION], format!("attachment; filename=\"oxhive-audit-b.{format}\"").as_str());
+        assert!(String::from_utf8_lossy(&body).contains("created machine 100 web"));
+    }
+    assert_eq!(text(&log(&b, "action=audit.export").await[0]), "admin@a exported the audit log");
+    assert_eq!(text(&log(&a, "action=node.ask&result=ok").await[0]), "admin asked node b to export the audit log");
+    // Only there: nothing else of another node comes as a file.
+    let (bad, _) = hostile(&a, "bad", |_| http("200 OK", "text/csv", "=1+1")).await;
+    assert_eq!(a.call(&a.admin, "GET", &format!("/at/{}/isos", bad.fingerprint()), None).await.0, 502);
+}
+
+/// The locations are of each node, and so is who may choose them.
+#[tokio::test]
+async fn storage_locations_are_of_each_node() {
+    let (a, b, at) = two(Some(Role::Operator)).await;
+    let drives = a.data.with_extension("drives");
+    let (here, there) = (drives.join("here"), drives.join("there"));
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    let add = |name: &str, path: &std::path::Path| Some(json!({ "name": name, "path": path }));
+    let names = async |at: &str| a.get(&format!("{at}/storage")).await.as_array().unwrap().iter().map(|l| l["name"].clone()).collect::<Vec<_>>();
+    a.done(&a.admin, "", "POST", "/storage", add("mine", &here)).await;
+
+    // Administrator at the origin, operator at most there.
+    for (method, path, body) in [("POST", "/storage", add("fast", &there)), ("DELETE", "/storage/fast", None), ("POST", "/vms/100/disks/0/move", Some(json!({ "location": "fast" }))), ("POST", "/vms/100/move/cancel", None)] {
+        assert_eq!(a.call(&a.admin, method, &format!("{at}{path}"), body).await.0, 403, "{path}");
+    }
+    assert_eq!((names(&at).await, names("").await), (vec![Value::Null], vec![Value::Null, json!("mine")]));
+    // Nor the other way round.
+    b.manager.nodes.remote.grant(a.fingerprint(), Some(Role::Administrator)).unwrap();
+    let operator = a.user("oscar", "operator", json!(null)).await;
+    assert_eq!(a.call(&operator, "POST", &format!("{at}/storage"), add("fast", &there)).await.0, 403);
+
+    a.done(&a.admin, &at, "POST", "/storage", add("fast", &there)).await;
+    assert_eq!((names(&at).await, names("").await), (vec![Value::Null, json!("fast")], vec![Value::Null, json!("mine")]));
+    let t = b.get("/tasks").await[0].clone();
+    assert_eq!((&t["action"], &t["user"]), (&json!("add storage location fast"), &json!("admin@a")));
+    a.done(&a.admin, &at, "POST", "/vms/100/disks/0/move", Some(json!({ "location": "fast" }))).await;
+    assert_eq!(b.get("/vms").await[0]["disks"][0]["place"]["location"], "fast");
+    assert!(a.get("/vms").await[0]["disks"][0]["place"].is_null(), "the 100 of this node did not move");
+    let n = a.sees(b.fingerprint(), |n| n["vms"][0]["disks"][0]["place"]["location"] == "fast" && n["storage"].is_array()).await;
+    assert_eq!(n["state"], "ok");
+
+    // One of this node means nothing there, and nothing is left half made.
+    let settings = json!({ "name": "new", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } });
+    let body = json!({ "id": 101, "settings": settings, "disks": [{ "size_gib": 1, "location": "mine" }] });
+    let (status, t) = a.call(&a.admin, "POST", &format!("{at}/vms"), Some(body)).await;
+    if status == 202 {
+        while a.get(&format!("{at}/tasks/{}", t["task"])).await["state"] == "running" {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(a.get(&format!("{at}/tasks/{}", t["task"])).await["state"], "error");
+    }
+    assert_eq!(b.get("/vms").await.as_array().unwrap().len(), 1);
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&drives);
+}
+
+#[tokio::test]
+async fn a_node_that_hangs_delays_nobody() {
+    let (a, b, at) = two(Some(Role::Viewer)).await;
+    let (mute, asked) = hostile(&a, "mute", |_| vec![]).await;
+    let since = Instant::now();
+    let good = a.sees(b.fingerprint(), |n| n["state"] == "ok").await;
+    assert_eq!(good["vms"][0]["settings"]["name"], "web");
+    assert!(since.elapsed() < Duration::from_secs(4), "the good one does not wait for the other");
+    // Many looking at once are still one request.
+    futures_util::future::join_all((0..50).map(|_| a.get("/fleet"))).await;
+    assert_eq!(asked.load(SeqCst), 1);
+    let n = a.sees(mute.fingerprint(), |n| n["state"] == "lost").await;
+    assert!(n["message"].as_str().unwrap().contains("does not answer") && n["age"].is_null(), "{n}");
+    assert!(asked.load(SeqCst) <= 2, "one at a time, and only one thing");
+
+    // One that stops being there: the last known, with its age.
+    b.manager.nodes.unpair(a.fingerprint()).unwrap();
+    let n = a.sees(b.fingerprint(), |n| n["state"] == "lost" && n["age"].as_u64() > Some(0)).await;
+    assert_eq!((&n["vms"][0]["id"], &n["managed"]), (&json!(100), &json!(true)));
+    assert_eq!(a.call(&a.admin, "GET", &format!("{at}/vms"), None).await.0, 502);
+
+    // Browsers cannot pile up requests either.
+    let far = format!("/at/{}/vms", mute.fingerprint());
+    let pile: Vec<_> = (0..24).map(|_| a.send(&a.admin, "GET", &far, Body::empty())).collect();
+    let mut pile = Box::pin(futures_util::future::join_all(pile));
+    assert!(tokio::time::timeout(Duration::from_secs(1), &mut pile).await.is_err());
+    let (status, body) = a.call(&a.admin, "GET", &far, None).await;
+    assert!(status == 502 && body["error"].as_str().unwrap().contains("too many requests"), "{body}");
+}
+
+/// TLS as another version would speak it.
+async fn another_version(a: &Node, name: &str, protocols: Vec<Vec<u8>>) -> String {
+    let made = rcgen::generate_simple_self_signed(vec!["oxhive-node".into()]).unwrap();
+    let cert = made.cert.der().clone();
+    let fingerprint: String = Sha256::digest(&cert).iter().map(|b| format!("{b:02x}")).collect();
+    let key = PrivateKeyDer::from_pem_slice(made.signing_key.serialize_pem().as_bytes()).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert], key).unwrap();
+    config.alpn_protocols = protocols;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    a.knows(name, &fingerprint, Some(l.local_addr().unwrap().to_string()));
+    tokio::spawn(async move {
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        while let Ok((tcp, _)) = l.accept().await {
+            let Ok(mut s) = tls.accept(tcp).await else { continue };
+            let mut b = [0; 100];
+            assert_eq!(s.read(&mut b).await.unwrap_or(0), 0, "nothing is asked to a node that would not understand it");
+        }
+    });
+    fingerprint
+}
+
+#[tokio::test]
+async fn another_version_is_told_apart() {
+    let a = Node::open("web").await;
+    let old = another_version(&a, "old", vec![]).await;
+    let new = another_version(&a, "new", vec![b"oxhive-manage/9".to_vec()]).await;
+    for (node, says) in [(&old, "update it"), (&new, "update this node")] {
+        let n = a.sees(node, |n| n["state"] != "waiting").await;
+        assert!(n["state"] == "version" && n["message"].as_str().unwrap().contains(says), "{n}");
+        let (status, body) = a.call(&a.admin, "GET", &format!("/at/{node}/vms"), None).await;
+        assert!(status == 502 && body["error"].as_str().unwrap().contains(says), "{body}");
+    }
+    // Moving machines is agreed as before: without a protocol.
+    let b = Node::open("web").await;
+    a.pair("b", &b);
+    b.pair("a", &a);
+    let mut link = a.manager.nodes.connect(&a.manager.nodes.peer(b.fingerprint()).unwrap()).await.unwrap();
+    assert_eq!(link.ask(&json!({ "ask": "go", "id": "none" }), Duration::from_secs(5)).await.unwrap(), "unknown");
+}
+
+#[tokio::test]
+async fn uploads_go_through_without_being_kept() {
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    let chunk = Bytes::from(vec![5; 1 << 20]);
+    let body = stream::iter((0..150).map({
+        let chunk = chunk.clone();
+        move |_| Ok::<_, std::io::Error>(chunk.clone())
+    }));
+    let (status, _, said) = a.send(&a.admin, "PUT", &format!("{at}/isos/big.iso"), Body::from_stream(body)).await;
+    assert_eq!(status, 201, "{said:?}");
+    assert_eq!(b.get("/isos").await, json!([{ "name": "big.iso", "size": 150u64 << 20 }]));
+    assert_eq!(a.get("/isos").await, json!([]));
+    assert_eq!(a.get(&format!("{at}/isos")).await[0]["name"], "big.iso");
+    // The reason arrives even if there was much left to send.
+    let again = stream::iter((0..150).map({
+        let chunk = chunk.clone();
+        move |_| Ok::<_, std::io::Error>(chunk.clone())
+    }));
+    let (status, _, said) = a.send(&a.admin, "PUT", &format!("{at}/isos/big.iso"), Body::from_stream(again)).await;
+    assert!(status == 409 && String::from_utf8_lossy(&said).contains("already exists"), "{status} {said:?}");
+    assert_eq!(a.call(&a.admin, "DELETE", &format!("{at}/isos/big.iso"), None).await.0, 204);
+    // Other bodies have the limit of always.
+    assert_eq!(a.call(&a.admin, "POST", &format!("{at}/vms"), Some(json!("x".repeat(3 << 20)))).await.0, 413);
+
+    // If the other node stops reading, so does this one.
+    let (slow, _) = hostile(&a, "slow", |_| vec![]).await;
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = taken.clone();
+    let endless = stream::repeat(chunk).map(move |c| {
+        count.fetch_add(1, SeqCst);
+        Ok::<_, std::io::Error>(c)
+    });
+    let path = format!("/at/{}/isos/big.iso", slow.fingerprint());
+    let sending = a.send(&a.admin, "PUT", &path, Body::from_stream(endless));
+    assert!(tokio::time::timeout(Duration::from_secs(2), sending).await.is_err());
+    assert!(taken.load(SeqCst) < 32, "{} MiB kept", taken.load(SeqCst));
+}
+
+#[test]
+fn methods_of_the_table_are_the_ones_that_travel() {
+    assert!(RULES.iter().all(|(m, ..)| [Method::GET, Method::POST, Method::PUT, Method::DELETE].iter().any(|x| x == m)));
+}

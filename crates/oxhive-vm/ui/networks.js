@@ -9,7 +9,7 @@ const words = (text) => text.split(/[\s,]+/).filter(Boolean);
 // ---- Cards of a machine ----
 
 /** Networks to choose from. Without the module the rest of the settings can still be changed. */
-export const networkNames = async () => (await api("/networks").catch(() => ({}))).data?.intent.networks.map((n) => n.name) ?? [];
+export const networkNames = async (N) => (await api(`${N.base}/networks`).catch(() => ({}))).data?.intent.networks.map((n) => n.name) ?? [];
 
 /** Every card repeats the same names, so nothing here may be disabled: `readNamed` counts on the order. */
 export function namedFields(card, names) {
@@ -71,14 +71,14 @@ export function networksPage(S) {
   const vmName = (id) => S.vms.find((v) => `vm-${v.id}` === id)?.settings.name ?? id;
   /** The module only knows machines by number. */
   const named = (text) => text.replace(/\bvm-\d+\b/g, vmName);
-  const link = (id) => (vmName(id) === id ? id : h("a", { href: `#/vm/${id.slice(3)}` }, vmName(id)));
+  const link = (id) => (vmName(id) === id ? id : h("a", { href: `${S.link}/vm/${id.slice(3)}` }, vmName(id)));
   const links = (ids) => ids.flatMap((id, i) => [i ? ", " : null, link(id)]);
 
   // ---- Changes: always seen before they are made ----
 
   async function load() {
     last = Date.now();
-    const v = await api("/networks");
+    const v = await api(`${S.base}/networks`);
     if (stopped) return;
     N = v.state === "ok" ? v.data : null;
     draw(v);
@@ -88,7 +88,7 @@ export function networksPage(S) {
   async function propose(title, mutate, danger = false) {
     const intent = copy(N.intent), { revision } = N;
     mutate(intent);
-    const p = await api("/networks/preview", { method: "POST", body: { revision, intent } });
+    const p = await api(`${S.base}/networks/preview`, { method: "POST", body: { revision, intent } });
     const list = (items) => h("ul", { class: "steps" }, items.map((x) => h("li", {}, named(x))));
     openDialog(title, [
       p.steps.length ? [h("p", {}, "This will be done on the node:"), list(p.steps)] : h("p", {}, "Nothing has to change on the node."),
@@ -97,7 +97,7 @@ export function networksPage(S) {
         h("label", { class: "check" }, h("input", { type: "checkbox", name: "accept", required: true }), "I understand and want to go on")],
       p.confirm && h("p", { class: "muted" }, "If the node cannot be reached afterwards, the change undoes itself within a minute."),
     ], "Apply", async () => {
-      await run("/networks", { method: "PUT", body: { revision, intent, accept_risk: p.risks.length > 0 } });
+      await run(`${S.base}/networks`, { method: "PUT", body: { revision, intent, accept_risk: p.risks.length > 0 } });
       await load();
       // Reaching this point from outside already proves it; with a risk, a person has to look.
       const id = N?.pending?.id;
@@ -111,17 +111,17 @@ export function networksPage(S) {
     try {
       if (wait) {
         await new Promise((r) => setTimeout(r, wait));
-        const v = await api("/networks");
+        const v = await api(`${S.base}/networks`);
         // Somebody may have decided in the meantime.
         if (v.data?.pending?.id !== id) return;
       }
-      await run("/networks/confirm", { method: "POST", body: { id } });
+      await run(`${S.base}/networks/confirm`, { method: "POST", body: { id } });
     } finally {
       keeping = null;
       await load().catch(() => {});
     }
   }
-  const undo = () => run("/networks/revert", { method: "POST" }).finally(load);
+  const undo = () => run(`${S.base}/networks/revert`, { method: "POST" }).finally(load);
 
   // ---- Networks ----
 
@@ -293,7 +293,7 @@ export function networksPage(S) {
       return found.length === 1 ? `vm-${found[0].id}` : text.trim();
     };
     try {
-      const a = await api("/networks/explain", { method: "POST", body: { from: end(f.get("from")), to: end(f.get("to")), service: f.get("service").trim().toLowerCase() } });
+      const a = await api(`${S.base}/networks/explain`, { method: "POST", body: { from: end(f.get("from")), to: end(f.get("to")), service: f.get("service").trim().toLowerCase() } });
       answer.replaceChildren(...a.paths.map((p) => h("p", {}, state(...VERDICT[p.verdict]), h("span", {}, `${p.network && a.paths.length > 1 ? `On ${p.network}: ` : ""}${named(p.detail)}`), h("small", { class: "muted" }, `Decided at ${named(p.point)}`))));
     } catch (err) { answer.replaceChildren(h("p", { class: "error" }, named(err.message))); }
   } }, h("span", {}, "May"), input("from", "From", "machine or address", "ends"), h("span", {}, "reach"), input("to", "To", "machine or address", "ends"),

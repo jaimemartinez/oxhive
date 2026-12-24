@@ -15,12 +15,33 @@ the whole node; each person sees their own recent logins in "My account".
 - What somebody known asked for and was not allowed to do.
 - What Oxhive does on its own (automatic start, backups, test restores, taking away the access to a
   machine whose number becomes free) and `oxhive-vm passwd`.
+- What is asked of another node from the page of this one: see below.
 - Consoles: one record when somebody starts looking or typing and one when they stop for two minutes.
   Never what was typed or shown.
 - Exports of this log and recovery keys shown. Other reads are not recorded.
 
-The shutdown of the machines together with their node is only in the activity log: the server, which
-writes this one, has already stopped by then.
+## Between nodes
+
+Each node has its own log, and what is done from [another one](NODES.md) leaves a record in both:
+
+- In the node that does it, like any other action, by `ana@office`. `office` is the name that was given
+  here to that node when pairing: it cannot choose it. That it was ana is only what office says. The
+  address is that of office. What has to be recorded before being done is refused if it cannot be
+  recorded **here**.
+- In the one it was asked from, `ana asked node madrid to delete machine 102`, with the address of ana.
+  It is an action of its own (`node.ask`), so it never counts as something done to the machine 102 of
+  this node, and it keeps the same fields of the request as the other one, never more.
+
+| The record where it was asked | |
+|---|---|
+| Sent | The other node accepted it. How a task ended is in its log |
+| Refused | By this node or by the other one |
+| Failed | The other node could not do it, or it was not reached: nothing was sent |
+| Unknown | The answer was lost or not understood: it may have been done |
+
+If only the log of the node where it was asked cannot be written, it goes on, with the warning. The page
+shows the log of another node to administrators of both, if that node was let manage it as an administrator.
+Changing which nodes may act here, and with which role, has to be recorded before it counts.
 
 With a token, its name is recorded, never its value. Of each request only the fields in the
 catalogue are kept: no passwords, codes, keys or initial configuration. The reason of a failure may
@@ -51,7 +72,7 @@ the node died, the result is shown as unknown.
 ## Files
 
 In `audit` in the data folder, one record per line, never rewritten. Up to 64 MiB in 8 parts: when
-there is no more room the oldest part is deleted, and that is recorded too. Change it with
+there is no more room the oldest part is deleted, and that is recorded too. The commands never delete any. Change it with
 `--audit-mib` (`OXHIVE_AUDIT_MIB`), and limit the age with `--audit-days` (`OXHIVE_AUDIT_DAYS`): a
 part goes when all of it is older, so records can last up to an eighth more.
 

@@ -14,7 +14,7 @@ use axum::{
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64};
 use hmac::{Hmac, KeyInit, Mac};
-use oxhive_vm::{api, auth, manager::{Manager, Places}, modules::Modules, qemu::Tools, tasks::{Tasks, now}, users_totp as totp};
+use oxhive_vm::{api, auth, manager::{Manager, Places}, modules::Modules, nodes::Peer, qemu::Tools, remote, tasks::{Tasks, now}, users::Role, users_totp as totp};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -247,6 +247,7 @@ async fn token(State(i): State<Arc<Idp>>, h: HeaderMap, Form(f): Form<HashMap<St
 
 struct Server {
     app: Router,
+    manager: Arc<Manager>,
     idp: Arc<Idp>,
     data: PathBuf,
     admin: String,
@@ -254,11 +255,18 @@ struct Server {
 }
 
 fn open(data: &Path) -> (Router, Option<String>) {
+    let (app, password, ..) = open_all(data);
+    (app, password)
+}
+
+fn open_all(data: &Path) -> (Router, Option<String>, Arc<Manager>, Arc<Tasks>) {
     let (auth, password) = auth::Auth::load(data).unwrap();
     let places = Places { first: data.join("backups"), first_key: None, second: None };
     let manager = Manager::with_backups(data.into(), places, Tools::find(None).expect("these tests need QEMU installed"), vec!["tcg".into()]).unwrap();
     let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
-    (api::router(api::App { manager, tasks: Arc::new(Tasks::load(data.join("tasks.jsonl"))), auth: Arc::new(auth), modules: Arc::new(modules) }), password)
+    let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
+    let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) });
+    (app, password, manager, tasks)
 }
 
 struct Reply {
@@ -292,8 +300,8 @@ impl Server {
     async fn new() -> Self {
         let data = std::env::temp_dir().join(format!("oxhive-oidc-{}", auth::random_hex(6).unwrap()));
         std::fs::create_dir_all(&data).unwrap();
-        let (app, password) = open(&data);
-        let mut s = Self { app, idp: Idp::start().await, data, admin: String::new(), admin_password: password.unwrap() };
+        let (app, password, manager, _) = open_all(&data);
+        let mut s = Self { app, manager, idp: Idp::start().await, data, admin: String::new(), admin_password: password.unwrap() };
         s.admin = s.login("admin", &s.admin_password).await;
         s.set(|_| {}).await;
         s
@@ -613,6 +621,45 @@ async fn without_a_rule_there_is_no_access_and_losing_the_group_takes_it_away() 
     assert_eq!(s.names().await, ["admin", "ana"], "nor is another one created");
     assert_eq!(s.call(&s.admin, "PUT", "/users/ana", set(false)).await.status, 204);
     s.enters(person("ana", json!(["ops"]))).await;
+}
+
+/// The role is looked up here for each request, so the other nodes have nothing to be told.
+#[tokio::test]
+async fn losing_the_group_takes_away_the_other_nodes_too() {
+    let s = Server::new().await;
+    let far = std::env::temp_dir().join(format!("oxhive-oidc-{}", auth::random_hex(6).unwrap()));
+    std::fs::create_dir_all(&far).unwrap();
+    let (app, _, manager, tasks) = open_all(&far);
+    remote::open(&manager, app);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = Some(l.local_addr().unwrap().to_string());
+    tokio::spawn(manager.clone().serve_nodes(l, tasks.clone()));
+    s.manager.nodes.pair(Peer { name: "far".into(), fingerprint: manager.nodes.fingerprint.clone(), address }).unwrap();
+    manager.nodes.pair(Peer { name: "here".into(), fingerprint: s.manager.nodes.fingerprint.clone(), address: None }).unwrap();
+    manager.nodes.remote.grant(&s.manager.nodes.fingerprint, Some(Role::Administrator)).unwrap();
+    let at = format!("/at/{}", manager.nodes.fingerprint);
+
+    let ana = s.enters(person("ana", json!(["ops"]))).await;
+    let me = s.get(&ana, &format!("{at}/me")).await;
+    assert_eq!((&me["user"], &me["access"]["role"]), (&json!("ana@here"), &json!("operator")));
+    // An operator gets as far as being told that there is no such machine.
+    assert_eq!(s.call(&ana, "POST", &format!("{at}/vms/100/power/start"), None).await.status, 404);
+    assert_eq!(s.call(&ana, "POST", &format!("{at}/storage"), Some(json!({ "name": "x", "path": "/x" }))).await.status, 403);
+
+    // The same session, with less.
+    s.enters(person("ana", json!(["staff"]))).await;
+    assert_eq!(s.get(&ana, &format!("{at}/me")).await["access"]["role"], "viewer");
+    assert_eq!(s.call(&ana, "POST", &format!("{at}/vms/100/power/start"), None).await.status, 403);
+    // And with nothing.
+    s.refused(person("ana", json!([])), "noaccess").await;
+    assert_eq!(s.call(&ana, "GET", &format!("{at}/vms"), None).await.status, 401);
+    assert_eq!(s.call(&ana, "GET", "/fleet", None).await.status, 401);
+
+    // Neither who changes the rules nor who signs in does it from another node.
+    for (method, path) in [("GET", "/oidc"), ("PUT", "/oidc"), ("POST", "/login/company"), ("DELETE", "/account/company")] {
+        assert_eq!(s.call(&s.admin, method, &format!("{at}{path}"), Some(json!({}))).await.status, 403, "{path}");
+    }
+    let _ = std::fs::remove_dir_all(&far);
 }
 
 #[tokio::test]
@@ -1002,7 +1049,8 @@ async fn without_a_record_the_company_account_gives_nothing() {
         std::fs::copy(s.data.join(f), data.join(f)).unwrap();
     }
     std::fs::write(data.join("audit"), "in the way").unwrap();
-    let mut b = Server { app: open(&data).0, idp: s.idp.clone(), data, admin: String::new(), admin_password: s.admin_password.clone() };
+    let (app, _, manager, _) = open_all(&data);
+    let mut b = Server { app, manager, idp: s.idp.clone(), data, admin: String::new(), admin_password: s.admin_password.clone() };
     b.admin = b.login("admin", &b.admin_password).await;
     let role = async || b.get(&b.admin, "/users").await[1]["access"]["role"].clone();
     b.refused(person("new", json!(["staff"])), "failed").await;

@@ -5,6 +5,8 @@ import { showMenu, table } from "./widgets.js";
 
 const RESULT = { ok: ["running", "Done"], refused: ["paused", "Refused"], failed: ["failed", "Failed"], running: ["busy", "In progress"], unknown: ["paused", "Unknown"] };
 const KIND = { user: "In the browser", token: "With an API token", node: "From another node", system: "Oxhive, on its own", command: "On the command line", nobody: "Did not prove who they are" };
+/** What is only sent to another node ends there. Its log says how. */
+const ended = (e) => (e.action === "node.ask" && e.result === "ok" ? state("running", "Sent") : state(...(RESULT[e.result] ?? RESULT.unknown)));
 const second = (s) => new Date(s * 1000).toLocaleString("en", { dateStyle: "medium", timeStyle: "medium" });
 const show = (v, k = "") => (v === null ? (k.includes("location") ? "data folder" : k.endsWith("vms") ? "everything" : "default") : Array.isArray(v) ? v.map((x) => show(x, k)).join(", ") || "none" : v === true ? "yes" : v === false ? "no" : String(v));
 /** "vm.delete" and "deleted machine {vm}" */
@@ -20,13 +22,13 @@ function look(title, ...content) {
 function detail(e) {
   const row = (name, v) => v !== undefined && v !== null && v !== "" && h("div", {}, h("dt", {}, name), h("dd", {}, v));
   look(e.text, h("dl", {},
-    row("Result", state(...RESULT[e.result])), row("Reason", e.reason), row("Started", second(e.at)), row("Ended", e.ended && second(e.ended)),
+    row("Result", ended(e)), row("Reason", e.reason), row("Started", second(e.at)), row("Ended", e.ended && second(e.ended)),
     row("Who", e.actor?.user ?? e.actor?.claims), row("How", KIND[e.actor?.kind]), row("Token", e.actor?.token), row("Node", e.actor?.node), row("Address", e.from),
     row("Machine", e.vm && `${e.vm.id} ${e.vm.name ?? ""}`), Object.entries(e.fields).map(([k, v]) => row(k.replaceAll(".*", "").replace(/[._]/g, " ").replace(/^./, (c) => c.toUpperCase()), show(v, k))),
     row("Action", e.action), row("Code", e.code), row("Record", e.id)));
 }
 
-export function auditPage() {
+export function auditPage(S) {
   const title = h("p", { class: "muted" }, "Checking the log"), notes = h("ul", { class: "notes" });
   let items = [], next = null, turn = 0, filled = false, checked = null, failing = null;
 
@@ -59,7 +61,7 @@ export function auditPage() {
       { id: "at", label: "When", hide: "narrow", sig: (e) => e.at, cell: (e) => h("span", { class: "num", title: second(e.at) }, date(e.at)) },
       { id: "text", label: "What", sig: (e) => e.text, cell: (e) => h("div", { class: "alert-text" }, h("button", { type: "button", class: "deed", "aria-haspopup": "dialog", onclick: () => detail(items.find((x) => x.id === e.id) ?? e) }, e.text), h("small", { class: "when" }, date(e.at))) },
       { id: "from", label: "Address", hide: "medium", sig: (e) => e.from, cell: (e) => e.from ?? "" },
-      { id: "result", label: "Result", sig: (e) => e.result, cell: (e) => state(...RESULT[e.result]) },
+      { id: "result", label: "Result", sig: (e) => e.result, cell: ended },
     ],
     empty: () => h("p", {}, "Nothing matches."),
   });
@@ -71,7 +73,7 @@ export function auditPage() {
     if (append && next) q.set("before", next);
     more.disabled = true;
     try {
-      const v = await api(`/audit?${q}`);
+      const v = await api(`${S.base}/audit?${q}`);
       // Another search was made in the meantime.
       if (mine !== turn) return;
       if (v.actions && !filled) {
@@ -95,7 +97,7 @@ export function auditPage() {
     if (notes.dataset.key !== warnings.join("\n")) { notes.dataset.key = warnings.join("\n"); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
   }
   async function check() {
-    checked = await api("/audit/verify");
+    checked = await api(`${S.base}/audit/verify`);
     draw();
   }
 
@@ -106,7 +108,7 @@ export function auditPage() {
       h("pre", {}, last ? `${last.seq}:${last.hash}` : "The log is empty"),
       h("p", { class: "muted" }, "To compare it, on the node:"), h("pre", {}, "oxhive-vm audit verify --head LINE"));
   };
-  const save = (format) => { const q = query(); q.set("format", format); h("a", { href: `/api/audit/export?${q}`, download: "" }).click(); };
+  const save = (format) => { const q = query(); q.set("format", format); h("a", { href: `/api${S.base}/audit/export?${q}`, download: "" }).click(); };
   const out = btn(["Export", icon("down")], () => {
     const r = out.getBoundingClientRect();
     showMenu(r.right - 200, r.bottom + 4, [{ label: "For a spreadsheet (CSV)", icon: "save", run: () => save("csv") }, { label: "For programs (JSON lines)", icon: "save", run: () => save("jsonl") }], out);

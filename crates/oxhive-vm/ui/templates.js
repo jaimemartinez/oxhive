@@ -2,7 +2,7 @@
 
 import { api, ask, attempt, btn, bytes, fail, field, h, icon, openDialog, pct, run, select } from "./lib.js";
 import { copyNote } from "./security.js";
-import { copiedField, locationField, readCopied, readLocation } from "./storage.js";
+import { copiedField, locationField, readCopied, readLocation, readyStorage } from "./storage.js";
 import { everywhere } from "./users.js";
 import { meter, table } from "./widgets.js";
 
@@ -62,11 +62,12 @@ function readGuest(f, name) {
 const editGuest = (vm) => openDialog(`Initial configuration of ${vm.settings.name}`, [
   guestFields(vm.guest, "None", true),
   h("p", { class: "muted" }, "Saving makes the system configure itself again on the next start, as if it were new."),
-], "Save", (f) => run(`/vms/${vm.id}/guest`, { method: "PUT", body: readGuest(f, vm.settings.name) }), { wide: true });
+], "Save", (f) => run(`${vm.url}/guest`, { method: "PUT", body: readGuest(f, vm.settings.name) }), { wide: true });
 
 // ---- Copies and templates ----
 
-function copy(vm, linked) {
+async function copy(vm, linked) {
+  await readyStorage(vm.home);
   const fixed = vm.guest?.network.mode === "static";
   const inherit = vm.guest && !fixed;
   // A fixed address cannot be in two machines, so it starts empty.
@@ -74,26 +75,26 @@ function copy(vm, linked) {
   return openDialog(vm.template ? `New machine from ${vm.settings.name}` : `Copy ${vm.settings.name}`, [
     group("Machine", field("Name", "name", NAME), field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
       vm.template && select("Disks", "disks", [["linked", "Linked, stores only the differences"], ["full", "Full copy, independent"]], linked ? "linked" : "full"),
-      copiedField("The same place as the original"),
+      copiedField(vm.home, "The same place as the original"),
       h("p", { class: "muted" }, vm.template ? "While there are machines linked to a template, it cannot be deleted or changed." : "It gets its own network address. Snapshots and published ports are not copied."),
       copyNote(vm)),
     guestFields(guest, inherit ? "Same as the original, with a new host name" : "None", fixed),
   ], "Create", (f) => {
     if (fixed && f.get("guest") !== "set") throw new Error("The original has a fixed address: set the configuration of the copy");
     const g = readGuest(f, f.get("name"));
-    return post(`/vms/${vm.id}/clone`, { name: f.get("name"), id: f.get("id") ? Number(f.get("id")) : null, linked: f.get("disks") === "linked", locations: readCopied(f), ...(g && { guest: g }) });
+    return post(`${vm.url}/clone`, { name: f.get("name"), id: f.get("id") ? Number(f.get("id")) : null, linked: f.get("disks") === "linked", locations: readCopied(f), ...(g && { guest: g }) });
   }, { wide: true });
 }
 
-const setTemplate = (vm, active) => run(`/vms/${vm.id}/template`, { method: "PUT", body: { active } });
+const setTemplate = (vm, active) => run(`${vm.url}/template`, { method: "PUT", body: { active } });
 
 /** Actions for the menu of a machine; the ones that do not apply are left out. */
 export function templateActions(vm) {
   const off = vm.status === "stopped", idle = off && !vm.backup && !vm.clone && !vm.disk_move;
   return {
-    clone: vm.clone ? { label: "Cancel copy", icon: "stop", run: () => attempt(api(`/vms/${vm.id}/clone/cancel`, { method: "POST" })) }
-      : { label: vm.template ? "Full copy…" : "Copy…", icon: "vm", enabled: idle && everywhere("administrator"), run: () => copy(vm, false) },
-    ...(vm.template && { linked: { label: "New machine…", icon: "plus", enabled: idle && everywhere("administrator"), run: () => copy(vm, true) } }),
+    clone: vm.clone ? { label: "Cancel copy", icon: "stop", run: () => attempt(api(`${vm.url}/clone/cancel`, { method: "POST" })) }
+      : { label: vm.template ? "Full copy…" : "Copy…", icon: "vm", enabled: idle && everywhere("administrator"), run: () => attempt(copy(vm, false)) },
+    ...(vm.template && { linked: { label: "New machine…", icon: "plus", enabled: idle && everywhere("administrator"), run: () => attempt(copy(vm, true)) } }),
     template: vm.template ? { label: "Turn back into machine", icon: "reset", enabled: idle, run: () => attempt(setTemplate(vm, false)) }
       : { label: "Turn into template…", icon: "module", enabled: idle && vm.disks.length > 0, run: () => openDialog(`Turn ${vm.settings.name} into a template`,
         h("p", {}, "It cannot be started or changed while it is a template, and new machines can be made from it. It can be turned back as long as no machine is linked to it."),
@@ -104,7 +105,7 @@ export function templateActions(vm) {
 
 /** Rows for the hardware panel. */
 export function guestLines(vm, links, nameOf) {
-  const link = (id) => h("a", { href: `#/vm/${id}` }, nameOf(id) ?? String(id));
+  const link = (id) => h("a", { href: `${vm.home.link}/vm/${id}` }, nameOf(id) ?? String(id));
   const g = vm.guest;
   return [
     ...(links?.template != null ? [["Linked to", link(links.template)]] : []),
@@ -117,8 +118,8 @@ export function guestLines(vm, links, nameOf) {
 
 const KINDS = [".qcow2", ".img", ".raw", ".vmdk", ".vdi", ".vhd", ".vhdx", ".ova"];
 
-const importDialog = async (image) => {
-  const node = await api("/node");
+const importDialog = async (image, S) => {
+  const [node] = await Promise.all([api(`${S.base}/node`), readyStorage(S)]);
   const ova = image.name.toLowerCase().endsWith(".ova");
   const absent = ova ? "From the image" : "";
   const stem = image.name.replace(/\.[^.]+$/, "").slice(0, 63);
@@ -129,23 +130,23 @@ const importDialog = async (image) => {
       field("Memory", "memory", { type: "number", min: 64, max: 1048576, required: !ova, placeholder: absent, value: ova ? "" : 2048 }, "MiB"),
       select("Firmware", "firmware", [...(ova ? [["", "From the image"]] : []), ["bios", "Legacy BIOS"], ...(node.uefi_supported ? [["uefi", "UEFI"]] : [])], ova ? "" : "bios"),
       select("Disk bus", "bus", [["sata", "SATA, most compatible"], ["virtio", "VirtIO, fastest"]], "sata"),
-      locationField(),
+      locationField(S),
       h("p", { class: "muted" }, "Choose the firmware the system was installed with. The disks are converted and the uploaded file is deleted at the end.")),
     guestFields(null, "None"),
   ], "Import", (f) => {
     const number = (k) => (f.get(k) ? Number(f.get(k)) : null);
     // Without waiting for it: the progress is on the page.
-    attempt(post(`/imports/${encodeURIComponent(image.name)}`, {
+    attempt(post(`${S.base}/imports/${encodeURIComponent(image.name)}`, {
       name: f.get("name") || null, cores: number("cores"), memory_mib: number("memory"), firmware: f.get("firmware") || null, bus: f.get("bus"), locations: [readLocation(f)], guest: readGuest(f, f.get("name") || stem),
     }));
   }, { wide: true });
 };
 
-export function importsPage() {
+export function importsPage(S) {
   const input = h("input", { type: "file", accept: KINDS.join(), hidden: true, onchange: () => { if (input.files[0]) upload(input.files[0]); input.value = ""; } });
   const status = h("div", { class: "bulk", role: "status", hidden: true });
   const pick = btn([icon("plus"), "Upload image"], () => input.click(), "primary");
-  const url = (i) => `/imports/${encodeURIComponent(i.name)}`;
+  const url = (i) => `${S.base}/imports/${encodeURIComponent(i.name)}`;
   const remove = (i) => ask(`Delete ${i.name}`, "The uploaded file is deleted from this node.", "Delete", async () => { await api(url(i), { method: "DELETE" }); await load(); });
   const share = (p) => (p.total ? (p.done / p.total) * 100 : 0);
   const list = table({
@@ -155,18 +156,18 @@ export function importsPage() {
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
       { id: "act", label: "", value: () => 0, sig: (i) => (i.progress ? Math.round(share(i.progress)) : ""), cell: (i) => (i.progress
         ? h("span", { class: "use" }, `Importing, ${pct(share(i.progress))}`, meter(share(i.progress)), btn("Cancel", () => attempt(api(`${url(i)}/cancel`, { method: "POST" })), "plain"))
-        : [btn("Create machine…", () => attempt(importDialog(i)), "plain"), btn("Delete", () => remove(i), "plain")]) },
+        : [btn("Create machine…", () => attempt(importDialog(i, S)), "plain"), btn("Delete", () => remove(i), "plain")]) },
     ],
     empty: () => h("p", {}, `Upload a disk or an exported machine (${KINDS.join(", ")}), or drop it here.`),
   });
-  const load = async () => list.set(await api("/imports"));
+  const load = async () => list.set(await api(`${S.base}/imports`));
 
   // XMLHttpRequest because fetch does not report upload progress.
   function upload(file) {
     const name = file.name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[^A-Za-z0-9]+/, "");
     const x = new XMLHttpRequest();
     const text = h("span", {}, `Uploading ${name}`), bar = h("span");
-    x.open("PUT", `/api/imports/${encodeURIComponent(name)}`);
+    x.open("PUT", `/api${S.base}/imports/${encodeURIComponent(name)}`);
     x.setRequestHeader("x-oxhive", "1");
     x.upload.onprogress = (e) => { const p = (e.loaded / e.total) * 100; text.textContent = `Uploading ${name}, ${pct(p)} of ${bytes(e.total)}`; bar.replaceChildren(meter(p)); };
     x.onloadend = () => {

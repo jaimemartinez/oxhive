@@ -239,6 +239,11 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// For the commands, which do not know those of the server: making room is up to it.
+    pub const NONE: Self = Self { total: u64::MAX / 2, days: None };
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -514,13 +519,15 @@ impl Drop for Open {
 }
 
 impl Open {
-    pub fn finish_now(self, outcome: Outcome, code: Option<u16>, task: Option<u64>, fields: Map<String, Value>) {
+    /// Without an outcome, it is not known how it ended.
+    pub fn finish_now(self, outcome: impl Into<Option<Outcome>>, code: Option<u16>, task: Option<u64>, fields: Map<String, Value>) {
         if self.seq.is_some() {
-            let _ = self.audit.append(Record { of: self.seq, outcome: Some(outcome), code, task, fields, ..Record::new(Kind::Result) }, false);
+            let _ = self.audit.append(Record { of: self.seq, outcome: outcome.into(), code, task, fields, ..Record::new(Kind::Result) }, false);
         }
     }
 
-    pub async fn finish(self, outcome: Outcome, code: Option<u16>, task: Option<u64>, fields: Map<String, Value>) {
+    pub async fn finish(self, outcome: impl Into<Option<Outcome>>, code: Option<u16>, task: Option<u64>, fields: Map<String, Value>) {
+        let outcome = outcome.into();
         let _ = tokio::task::spawn_blocking(move || self.finish_now(outcome, code, task, fields)).await;
     }
 }
@@ -857,7 +864,7 @@ impl Doing {
     }
 
     /// Unless a task took it, and then its result is the one that counts.
-    pub async fn finish(&self, outcome: Outcome, code: u16) {
+    pub async fn finish(&self, outcome: Option<Outcome>, code: u16) {
         let (entry, notes) = (self.entry.lock().unwrap().take(), self.notes.lock().unwrap().clone());
         if let Some(e) = entry {
             e.finish(outcome, Some(code), None, notes).await;

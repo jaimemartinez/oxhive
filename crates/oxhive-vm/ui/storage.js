@@ -5,57 +5,73 @@ import { everywhere } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 
 const DATA = "Data folder";
-let known = [];
-/** Asked now and then: a drive that does not answer takes a few seconds. */
-export async function loadStorage() { known = await api("/storage"); }
-export const storageProblem = () => known.some((l) => l.problem || l.warnings?.length);
+/** Asked now and then: a drive that does not answer takes a few seconds. What another node says is
+ * only taken with the shape that the page expects. */
+export async function loadStorage(N) {
+  const all = await api(`${N.base}/storage`, N.base ? { signal: AbortSignal.timeout(20000) } : {});
+  const name = (n) => n === null || typeof n === "string";
+  if (!Array.isArray(all) || !all.every((l) => l && name(l.name))) throw new Error(`${N.name} sent an answer that is not understood`);
+  N.storage = all.map((l) => ({ ...l, warnings: Array.isArray(l.warnings) ? l.warnings.map(String) : [] }));
+}
+/** Before offering the locations of a node: they are its own, never those of this one. */
+export async function readyStorage(N) {
+  if (!N.base && N.storage.length) return;
+  try { await loadStorage(N); } catch (e) {
+    // One of before this has only its data folder.
+    if (N.base && [403, 404].includes(e.status)) N.storage = [];
+    else if (!N.storage.length) throw new Error(`The storage locations of ${N.name ?? "this node"} are not known: ${e.message}`);
+  }
+}
+export const storageProblem = (N) => N.storage.some((l) => l.problem || l.warnings.length);
 const title = (name) => name ?? DATA;
 
 /** `extra` are choices to put first. Without other locations there is nothing to choose. */
-export function locationField(value = "", { label = "Location", name = "location", extra = [] } = {}) {
+export function locationField(N, value = "", { label = "Location", name = "location", extra = [] } = {}) {
   const free = (l) => (!l.ready ? ", not available" : l.free === undefined ? "" : `, ${bytes(l.free)} free`);
-  const el = select(label, name, [...extra, ...known.map((l) => [l.name ?? "", title(l.name) + free(l)])], value);
-  el.hidden = known.length < 2 && !extra.length;
+  const el = select(label, name, [...extra, ...N.storage.map((l) => [l.name ?? "", title(l.name) + free(l)])], value);
+  el.hidden = N.storage.length < 2 && !extra.length;
   return el;
 }
 export const readLocation = (f, name = "location") => f.get(name) || null;
 
 /** For what is made from something else: "*" leaves every disk where it was. */
-export const copiedField = (text) => {
-  const el = locationField("*", { label: "Store disks in", extra: [["*", text]] });
-  el.hidden = known.length < 2;
+export const copiedField = (N, text) => {
+  const el = locationField(N, "*", { label: "Store disks in", extra: [["*", text]] });
+  el.hidden = N.storage.length < 2;
   return el;
 };
 export const readCopied = (f) => (f.get("location") === "*" ? [] : [readLocation(f)]);
 
-export const diskPlace = (d) => (d.place ? d.place.location : known.length > 1 ? DATA : null);
-export const canMove = () => known.length > 1;
+export const diskPlace = (N, d) => (d.place ? d.place.location : N.storage.length > 1 ? DATA : null);
+export const canMove = (N) => N.storage.length > 1;
 
-export function moveDisk(vm, i) {
+export async function moveDisk(vm, i) {
+  const N = vm.home;
+  await readyStorage(N);
   const at = vm.disks[i].place?.location ?? "";
-  const choice = locationField(known.map((l) => l.name ?? "").find((n) => n !== at), { label: "Move to" });
+  const choice = locationField(N, N.storage.map((l) => l.name ?? "").find((n) => n !== at), { label: "Move to" });
   choice.querySelector(`option[value="${CSS.escape(at)}"]`)?.remove();
   openDialog(`Move disk ${i} of ${vm.settings.name}`, [
     choice,
     h("p", { class: "muted" }, vm.status === "stopped" ? "The copy is read back and compared before the original is deleted. The machine cannot start meanwhile."
       : "The machine goes on running. The original is deleted once the machine uses the new disk. Disks with snapshots can only be moved with the machine stopped."),
   // Without waiting for it: the progress is on the page.
-  ], "Move", (f) => { attempt(run(`/vms/${vm.id}/disks/${i}/move`, { method: "POST", body: { location: readLocation(f) } })); });
+  ], "Move", (f) => { attempt(run(`${vm.url}/disks/${i}/move`, { method: "POST", body: { location: readLocation(f) } })); });
 }
 
 const share = (p) => (p.total ? Math.min(99, (p.done / p.total) * 100) : 0);
 export const diskMoveProgress = (vm, allowed) => h("p", { class: "use" }, `Moving a disk, ${pct(share(vm.disk_move))}`, meter(share(vm.disk_move)),
-  btn("Cancel", () => attempt(api(`/vms/${vm.id}/move/cancel`, { method: "POST" })), "plain", { disabled: !allowed }));
+  btn("Cancel", () => attempt(api(`${vm.url}/move/cancel`, { method: "POST" })), "plain", { disabled: !allowed }));
 
-export function storagePage() {
+export function storagePage(S) {
   const notes = h("ul", { class: "notes" });
   const add = () => openDialog("Add location", [
     field("Name", "name", { maxlength: 32, pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore", autocomplete: "off" }),
     field("Folder", "path", { maxlength: 1000, placeholder: "/mnt/disks", autocomplete: "off", spellcheck: "false" }),
     h("p", { class: "muted" }, "A folder of this node on any drive, including network drives that the system has mounted. Mount it first: Oxhive leaves a mark in it, and never writes there if the mark is missing."),
-  ], "Add", (f) => run("/storage", { method: "POST", body: { name: f.get("name"), path: f.get("path").trim() } }));
+  ], "Add", (f) => run(`${S.base}/storage`, { method: "POST", body: { name: f.get("name"), path: f.get("path").trim() } }));
   const menu = (l) => [{ label: "Remove…", icon: "trash", danger: true, enabled: l.name !== null && l.disks === 0 && everywhere("administrator"),
-    run: () => ask(`Remove ${l.name}`, "Oxhive stops using this location. The folder and what is in it stay as they are.", "Remove", () => run(`/storage/${encodeURIComponent(l.name)}`, { method: "DELETE" })) }];
+    run: () => ask(`Remove ${l.name}`, "Oxhive stops using this location. The folder and what is in it stay as they are.", "Remove", () => run(`${S.base}/storage/${encodeURIComponent(l.name)}`, { method: "DELETE" })) }];
   const used = (l) => (l.total ? ((l.total - l.free) / l.total) * 100 : 0);
   const list = table({
     label: "Locations", id: (l) => l.name ?? "",
@@ -76,9 +92,9 @@ export function storagePage() {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Storage"), h("p", { class: "muted" }, "Where the disks of the machines are. They take up space as they are written to, not all at once")),
       h("div", { class: "tools" }, everywhere("administrator") && btn([icon("plus"), "Add location"], add, "primary"))), notes, list.el],
     async update() {
-      const warnings = known.flatMap((l) => (l.problem ? [l.problem] : l.warnings.map((w) => `${title(l.name)}: ${w}`)));
+      const warnings = S.storage.flatMap((l) => (l.problem ? [l.problem] : l.warnings.map((w) => `${title(l.name)}: ${w}`)));
       if (notes.dataset.key !== warnings.join()) { notes.dataset.key = warnings.join(); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
-      list.set(known);
+      list.set(S.storage);
     },
   };
 }

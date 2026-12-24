@@ -85,6 +85,10 @@ To receive machines, a node needs an address for the others: `oxhive-vm serve --
 (or `OXHIVE_NODE_LISTEN`). Then enter the fingerprint of each node on the other, in *Paired nodes*,
 and use *Migrate…* in the menu of a machine. [How it works and what happens if it fails](docs/MIGRATION.md).
 
+A node can also be managed from the web interface of another one, if its administrator allows it there, in
+*Paired nodes*, and up to the role they choose. [How it works, and what a compromised node could
+do](docs/NODES.md). Tested with several nodes on one computer, not yet between real servers.
+
 ### Encrypted backups and a second copy
 
 Write a long passphrase in a file with a single line, outside the folder of the backups (on Linux,
@@ -165,6 +169,8 @@ machines on NAT or on a bridge work all the same.
   checksums of an OVA are not checked.
 - A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM
   both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
+- From the interface of another node it is not possible to handle users, API tokens or paired nodes, nor to
+  create an encrypted repository of backups. Users limited to some VMs do not see other nodes.
 - Virtual networks carry IPv4 only, and tunnels between nodes are not encrypted. Each node has its
   own networks, groups and rules: to join two nodes, create the network on both.
 - A user who only manages some VMs can connect them to any network, but not fix their addresses or

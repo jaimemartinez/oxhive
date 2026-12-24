@@ -10,10 +10,19 @@ export const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "A
 const RANK = Object.keys(ROLES);
 let current = { user: "", access: { role: "viewer", vms: [] } };
 
+// On a node managed from here, at most what that node allows.
+let ceiling = null;
+/** From now on or, with `fn`, only while it runs. */
+export function limitTo(role, fn) {
+  const before = ceiling;
+  ceiling = role ?? null;
+  if (!fn) return undefined;
+  try { return fn(); } finally { ceiling = before; }
+}
 export const me = () => current;
 export async function loadMe() { current = await api("/me"); }
 /** On the machines the user sees. */
-export const can = (role) => RANK.indexOf(current.access.role) >= RANK.indexOf(role);
+export const can = (role) => [current.access.role, ceiling ?? role].every((r) => RANK.indexOf(r) >= RANK.indexOf(role));
 /** On every machine and on the node itself. */
 export const everywhere = (role = "viewer") => current.access.vms === null && can(role);
 

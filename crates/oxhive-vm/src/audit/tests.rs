@@ -190,6 +190,29 @@ fn it_takes_no_more_room_than_it_was_given() {
 }
 
 #[test]
+fn a_command_makes_no_room() {
+    let lab = Lab::new();
+    let a = lab.open();
+    // More than what a server without options would keep, made in the size of a test.
+    a.limit(Limits { total: 1 << 20, days: None });
+    (0..1500).for_each(|i| act(&a, &format!("n{i}")));
+    a.close();
+    let before = lab.files();
+    assert!(before.len() > 2);
+    let command = lab.open();
+    command.limit(Limits::NONE);
+    act(&command, "last");
+    command.close();
+    assert_eq!(lab.files(), before);
+    assert_eq!(all(&command).len(), 1501);
+    // With less room it would have.
+    let server = lab.open();
+    server.limit(Limits { total: 256 << 10, days: None });
+    act(&server, "one more");
+    assert!(lab.files().len() < before.len());
+}
+
+#[test]
 fn old_records_go_after_their_days() {
     let lab = Lab::new();
     let a = lab.open();

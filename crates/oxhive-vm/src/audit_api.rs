@@ -6,6 +6,7 @@ use crate::audit::{self, Actor, Audit, Doing, Draft, Entry, Head, Machine, Outco
 use crate::auth::{Auth, Identity, Login, WRONG_CODE};
 use crate::error::{Error, Result};
 use crate::manager::Manager;
+use crate::remote::{Forward, Unsettled};
 use crate::users::Company;
 use crate::users_api::me;
 use axum::{
@@ -23,12 +24,17 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 const PAGE: usize = 100;
-const NOT_RECORDED: &str = "x-oxhive-not-recorded";
+pub const NOT_RECORDED: &str = "x-oxhive-not-recorded";
 
 impl From<&Identity> for Actor {
     fn from(who: &Identity) -> Self {
         let user = who.user.clone();
         match &who.token {
+            // Only `remote` makes these, with the name that was given here to that node.
+            _ if who.is_remote() => {
+                let (user, node) = user.split_once('@').unwrap_or_default();
+                Self::Node { user: user.into(), node: node.into() }
+            }
             Some(token) => Self::Token { user, token: token.clone() },
             None => Self::User { user },
         }
@@ -51,6 +57,8 @@ pub struct Asked<'a> {
     pub path: &'a str,
     pub params: &'a RawPathParams,
     pub from: Option<IpAddr>,
+    /// What it asks of another node, if it is for one.
+    pub forward: Option<Forward>,
 }
 
 impl Asked<'_> {
@@ -59,12 +67,29 @@ impl Asked<'_> {
     }
 
     fn action(&self) -> Option<&'static Action> {
+        if let Some(f) = &self.forward {
+            return actions::find(self.method, f.pattern, f.param("action"));
+        }
         actions::find(self.method, self.path, self.param("action"))
     }
 
     fn draft(&self, action: Option<&Action>) -> Draft {
         let mut d = Draft::new(action.map_or(actions::REFUSED, |a| a.id), self.who.into());
         d.from = self.from.map(|a| a.to_string());
+        if let Some((f, a)) = self.forward.as_ref().zip(action) {
+            d.action = actions::ASK.into();
+            d = d.field("at", f.node.as_str()).field("asked", a.id);
+            for (k, v) in &f.params {
+                match (k, v.parse::<u32>()) {
+                    (&"id", Ok(id)) if f.pattern.starts_with("/vms/{id}") => {
+                        d = d.field("machine", id);
+                        d = f.machine.iter().fold(d, |d, name| d.field("machine_name", name.as_str()));
+                    }
+                    _ => d = d.field(k, v.as_str()),
+                }
+            }
+            return d;
+        }
         let of_vm = self.path.starts_with("/vms/{id}");
         for (k, v) in self.params {
             match k {
@@ -74,16 +99,23 @@ impl Asked<'_> {
                         Machine { id, name }
                     })
                 }
+                // What was typed there is not a route of this node.
+                "path" if self.path == actions::ELSEWHERE => {}
                 k => d = d.field(k, v),
             }
         }
         if action.is_none() { d.field("route", format!("{} {}", self.method, self.path)) } else { d }
     }
 
+    /// Another node may say as many names of users as it likes, but it is still one.
+    fn origin(&self) -> &str {
+        self.who.user.find('@').map_or(&self.who.user, |i| &self.who.user[i..])
+    }
+
     /// Asked for by somebody known who may not do it.
     pub async fn refused(&self, e: &Error) {
         let hidden = e.status == StatusCode::NOT_FOUND && self.method != "GET";
-        if (hidden || e.status == StatusCode::FORBIDDEN) && self.app.tasks.audit.allows(&format!("refused {}", self.who.user)) {
+        if (hidden || e.status == StatusCode::FORBIDDEN) && self.app.tasks.audit.allows(&format!("refused {}", self.origin())) {
             let action = self.action().filter(|a| !a.todo.is_empty());
             self.app.tasks.audit.event(self.draft(action), Outcome::Refused).await;
         }
@@ -95,13 +127,25 @@ impl Asked<'_> {
         F: Future<Output = Response> + Send + 'static,
     {
         let audit = &self.app.tasks.audit;
+        let far = self.path == actions::ELSEWHERE;
         let Some(action) = self.action() else {
             if self.method == "GET" {
                 return run(req).await;
             }
+            if far {
+                // Nothing is sent: that node is not known, or this is only done from its own page.
+                let res = run(req).await;
+                if res.status() == StatusCode::FORBIDDEN {
+                    self.refused(&Error { status: res.status(), message: String::new() }).await;
+                }
+                return res;
+            }
             return Error { status: StatusCode::FORBIDDEN, message: "This route is not open to anyone".into() }.into_response();
         };
-        let strict = action.class == Class::Strict;
+        // Being strict is up to the node that does it.
+        let strict = action.class == Class::Strict && !far;
+        // That node will refuse it, as many times as it is asked.
+        let anyone = anyone || self.forward.as_ref().is_some_and(|f| self.who.access.role < f.role);
         match action.class {
             Class::Quiet => return run(req).await,
             Class::Watched => {
@@ -119,7 +163,11 @@ impl Asked<'_> {
             Ok(r) => r,
             Err(res) => return res,
         };
-        let within = !anyone || audit.allows(&format!("account {}", self.who.user));
+        if let Some(to) = draft.fields.get("node").and_then(Value::as_str).filter(|_| far) {
+            let to = self.app.manager.nodes.name(to);
+            draft = draft.field("to", to);
+        }
+        let within = !anyone || audit.allows(&format!("account {}", self.origin()));
         if !within && strict {
             return Error { status: StatusCode::TOO_MANY_REQUESTS, message: "Too many changes; wait a minute".into() }.into_response();
         }
@@ -138,7 +186,8 @@ impl Asked<'_> {
             // On its own, so that a panic has a result too.
             let mut res = tokio::spawn(doing.clone().run(work)).await.unwrap_or_else(|_| broken());
             let status = res.status();
-            doing.finish(outcome(status), status.as_u16()).await;
+            let known = res.extensions().get::<Unsettled>().is_none();
+            doing.finish(known.then(|| outcome(status)), status.as_u16()).await;
             if lost {
                 res.headers_mut().insert(NOT_RECORDED, HeaderValue::from_static("1"));
             }
@@ -322,7 +371,7 @@ impl Filter {
             && self.until.is_none_or(|u| e.at <= u)
             && is(&self.result, &|r| e.result == r)
             && is(&self.action, &|a| e.action == a || a.ends_with('.') && e.action.starts_with(a))
-            && is(&self.user, &|u| e.actor.as_ref().and_then(Actor::user) == Some(u))
+            && is(&self.user, &|u| e.actor.as_ref().is_some_and(|a| a.user() == Some(u) || matches!(a, Actor::Node { .. }) && a.label() == u))
             && is(&self.vm, &of_vm)
             && is(&self.q, &has)
     }
@@ -463,6 +512,7 @@ fn operator() -> Actor {
 /// With the server stopped. What cannot be recorded is not done.
 pub fn from_command<T>(audit: &Arc<Audit>, action: &str, fields: &[(&str, Value)], work: impl FnOnce() -> Result<T>) -> Result<T> {
     let draft = fields.iter().fold(Draft::new(action, operator()), |d, (k, v)| d.field(k, v.clone()));
+    audit.limit(audit::Limits::NONE);
     let entry = audit.begin_now(draft, true);
     if entry.seq.is_none() {
         return Err(Error::conflict(format!("It could not be recorded in the audit log, so nothing was changed: {}", audit.failing().unwrap_or_default())));

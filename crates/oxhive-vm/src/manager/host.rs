@@ -131,6 +131,9 @@ mod tests {
         let log: Vec<_> = tasks.list().into_iter().rev().map(|t| (t.vm.unwrap(), t.state)).collect();
         assert_eq!(log, [(101, State::Error), (102, State::Error), (100, State::Error)]);
         assert!(tasks.list()[0].message.as_ref().unwrap().contains("switched off"));
+        let mut told = vec![];
+        tasks.audit.read(|e| { told.push(e.text()); std::ops::ControlFlow::Continue(()) }).unwrap();
+        assert!(told.len() == 3 && told.iter().all(|t| t.starts_with("Oxhive could not shut down machine")), "{told:?}");
 
         // In the same boot, the next server starts what was on and starts with the node, in order.
         assert_eq!(Lab::open(&lab.1).planned(), [100, 102]);

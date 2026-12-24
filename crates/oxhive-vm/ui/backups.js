@@ -2,12 +2,12 @@
 
 import { api, ask, attempt, btn, bytes, date, field, h, openDialog, pct, plural, run, select, state } from "./lib.js";
 import { restoreNote } from "./security.js";
-import { copiedField, readCopied } from "./storage.js";
+import { copiedField, readCopied, readyStorage } from "./storage.js";
 import { can, everywhere } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 
 const post = (path, body) => run(path, { method: "POST", body });
-export const backUp = (vm) => attempt(post(`/vms/${vm.id}/backups`));
+export const backUp = (vm) => attempt(post(`${vm.url}/backups`));
 export const progress = (b) => (b.total ? Math.min(99, (b.done / b.total) * 100) : 0);
 /** A copy of a running machine whose guest could not be put at rest. */
 const CUT = "Consistent as after a power cut";
@@ -20,15 +20,15 @@ export const backupsAlert = (b) => {
     || b.items.some((x) => x.verified?.damaged || x.copy?.state === "failed" || x.trial?.outcome === "failed"));
 };
 
-const restore = (b, url) => openDialog(`Restore ${b.name}`, [
+const restore = (b, url, N) => attempt(readyStorage(N).then(() => openDialog(`Restore ${b.name}`, [
   h("p", {}, `A new machine is created as it was on ${date(b.created)}. No existing machine is changed.`),
   field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
   h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
-  copiedField("Where they were"),
+  copiedField(N, "Where they were"),
   restoreNote(b),
   b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
-], "Restore", (f) => post(`${url}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }));
+], "Restore", (f) => post(`${url}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }))));
 
 /** Only to be read. */
 function show(title, ...content) {
@@ -45,19 +45,19 @@ const trialState = (t) => (!t ? "" : t.outcome === "running" ? h("span", { class
 const tryIt = (b) => openDialog(`Test the backup of ${b.name}`, [
   h("p", {}, "It is restored to a temporary machine that nobody sees, without network, and started for a while. The original is not touched, and the temporary one is always deleted."),
   h("p", { class: "muted" }, "It shows whether an operating system starts, not whether its services work. It needs free space for the data of the backup and up to 4 GiB of memory."),
-], "Test", (f) => { attempt(post(`/backups/${b.id}/trial`)); });
+], "Test", (f) => { attempt(post(`${b.url}/trial`)); });
 const result = (b) => show(`Test restore of ${b.name}`, h("p", {}, state(...TRIAL[b.trial.outcome])), h("p", {}, `${b.trial.detail}.`),
   h("p", { class: "muted" }, `Tested on ${date(b.trial.at)} with the backup of ${date(b.created)}.`),
-  b.trial.screen && can("operator") && [h("p", {}, "The last thing on its screen:"), h("img", { class: "shot", src: `/api/backups/${b.id}/trial/screen`, alt: "Screen of the temporary machine" })]);
+  b.trial.screen && can("operator") && [h("p", {}, "The last thing on its screen:"), h("img", { class: "shot", src: `/api${b.url}/trial/screen`, alt: "Screen of the temporary machine" })]);
 
 export const backupMenu = (b) => [
-  { label: "Restore…", icon: "reset", enabled: everywhere("operator"), run: () => restore(b, `/backups/${b.id}`) },
-  { label: "Verify again", icon: "search", enabled: can("operator"), run: () => attempt(post(`/backups/${b.id}/verify`)) },
-  b.trial?.outcome === "running" ? { label: "Cancel test", icon: "stop", enabled: everywhere("operator"), run: () => attempt(api(`/backups/${b.id}/trial/cancel`, { method: "POST" })) }
+  { label: "Restore…", icon: "reset", enabled: everywhere("operator"), run: () => restore(b, b.url, b.home) },
+  { label: "Verify again", icon: "search", enabled: can("operator"), run: () => attempt(post(`${b.url}/verify`)) },
+  b.trial?.outcome === "running" ? { label: "Cancel test", icon: "stop", enabled: everywhere("operator"), run: () => attempt(api(`${b.url}/trial/cancel`, { method: "POST" })) }
     : { label: "Test restore…", icon: "play", enabled: everywhere("operator"), run: () => tryIt(b) },
   ...(b.trial && b.trial.outcome !== "running" ? [{ label: "Result of the test…", icon: "log", run: () => result(b) }] : []),
   ...(b.copy?.reason ? [{ label: "Why it is not copied…", icon: "log", run: () => show(`Second copy of ${b.name}`, h("p", {}, `${b.copy.reason}.`)) }] : []),
-  { label: "Delete…", icon: "trash", danger: true, enabled: can("administrator"), run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected${b.copy ? ", nor is its second copy" : ""}.`, "Delete", () => run(`/backups/${b.id}`, { method: "DELETE" })) },
+  { label: "Delete…", icon: "trash", danger: true, enabled: can("administrator"), run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected${b.copy ? ", nor is its second copy" : ""}.`, "Delete", () => run(`${b.url}`, { method: "DELETE" })) },
 ];
 
 // ---- Repositories with a key ----
@@ -100,12 +100,14 @@ const SPACE = "Nothing is ever deleted there automatically, not even what is del
 export function backupsPage(S, nameOf) {
   const detail = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), rules = h("div", { class: "rules" });
   const admin = everywhere("administrator");
+  // The recovery key is only shown at the node that will use it.
+  const there = (state) => (S.base && ["new", "absent"].includes(state) ? `. It is created from the web interface of ${S.name}` : "");
   const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} days` : `every ${plural(n, "hour")}`);
   const edit = () => openDialog("Automatic backups", [
     select("Back up", "every", [["", "Never"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Every day"], [168, "Every week"]].concat([null, 6, 12, 24, 168].includes(S.backups.policy.every_hours) ? [] : [[S.backups.policy.every_hours, every(S.backups.policy.every_hours)]]), S.backups.policy.every_hours ?? ""),
     field("Keep", "keep", { type: "number", min: 1, max: 1000, value: S.backups.policy.keep }, "copies of each machine"),
     h("p", { class: "muted" }, "Applies to every machine. Only verified copies count, and the ones you make by hand are never deleted automatically."),
-  ], "Save", (f) => run("/backups/policy", { method: "PUT", body: { every_hours: f.get("every") ? Number(f.get("every")) : null, keep: Number(f.get("keep")) } }));
+  ], "Save", (f) => run(`${S.base}/backups/policy`, { method: "PUT", body: { every_hours: f.get("every") ? Number(f.get("every")) : null, keep: Number(f.get("keep")) } }));
   const editTrials = () => {
     const now = S.backups.trials.every_days;
     const choices = [["", "Never"], [1, "Every day"], [7, "Every week"], [30, "Every 30 days"]];
@@ -113,13 +115,13 @@ export function backupsPage(S, nameOf) {
       select("Test each machine", "every", choices.concat([null, 1, 7, 30].includes(now) ? [] : [[now, `Every ${now} days`]]), now ?? ""),
       h("p", {}, "The last verified backup is restored to a temporary machine without network, started and deleted, one machine at a time."),
       h("p", { class: "muted" }, "It is not done without enough free space and memory. It tells whether an operating system starts, not whether its services work."),
-    ], "Save", (f) => run("/backups/trials", { method: "PUT", body: { every_days: f.get("every") ? Number(f.get("every")) : null } }));
+    ], "Save", (f) => run(`${S.base}/backups/trials`, { method: "PUT", body: { every_days: f.get("every") ? Number(f.get("every")) : null } }));
   };
 
   const list = table({
     label: "Backups", id: (b) => b.id, menu: backupMenu,
     columns: [
-      { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${nameOf(b.vm)}`, cell: (b) => (nameOf(b.vm) ? h("a", { href: `#/vm/${b.vm}` }, b.name) : `${b.name} (deleted)`) },
+      { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${nameOf(b.vm)}`, cell: (b) => (nameOf(b.vm) ? h("a", { href: `${S.link}/vm/${b.vm}` }, b.name) : `${b.name} (deleted)`) },
       { id: "created", label: "Made", value: (b) => b.created, cell: (b) => date(b.created) },
       { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), cell: checked },
       { id: "copy", label: "Second copy", hide: "medium", value: (b) => b.copy?.state ?? "", cell: (b) => (b.copy ? state(...{ copied: ["running", "Copied"], pending: ["stopped", "Pending"], failed: ["failed", "Failed"] }[b.copy.state]) : "–") },
@@ -135,14 +137,14 @@ export function backupsPage(S, nameOf) {
 
   const row = (title, text, ...tools) => h("div", {}, h("h2", {}, title), h("span", { class: "grow" }, text), tools);
   const running = (p) => h("span", { class: "use" }, `${p.backup || "Preparing"}, ${bytes(p.done)} of ${bytes(p.total)}`, meter(progress(p)));
-  const cancel = () => btn("Cancel", () => attempt(api("/backups/copy/cancel", { method: "POST" })), "plain");
+  const cancel = () => btn("Cancel", () => attempt(api(`${S.base}/backups/copy/cancel`, { method: "POST" })), "plain");
 
   function encryption(first) {
     const again = first.state === "absent";
     const text = { plain: "Off. Anyone who can read the folder can read the disks", ready: "On. Keep the passphrase and the recovery key away from this machine: without both, the backups are lost",
       new: "Ready to start: the encrypted repository has not been created yet", absent: "The repository is not there", error: "The repository cannot be opened" }[first.state];
-    return row("Encryption", text, admin && first.state === "plain" && btn("Set up", howToEncrypt, "plain"),
-      admin && ["new", "absent"].includes(first.state) && first.encrypted && btn(again ? "Create another…" : "Create…", () => create("first", { ...first, location: S.backups.location }, again), "plain"));
+    return row("Encryption", `${text}${there(first.state)}`, admin && first.state === "plain" && btn("Set up", howToEncrypt, "plain"),
+      admin && !S.base && ["new", "absent"].includes(first.state) && first.encrypted && btn(again ? "Create another…" : "Create…", () => create("first", { ...first, location: S.backups.location }, again), "plain"));
   }
   function second(copy, items) {
     if (!copy) return row("Second copy", "None. Whatever destroys this folder takes every backup", admin && btn("Set up", howToCopy, "plain"));
@@ -150,9 +152,9 @@ export function backupsPage(S, nameOf) {
     const done = items.filter((b) => b.copy?.state === "copied").length;
     const text = { ready: `${S.backups.error ? "Connected, in" : `${done} of ${items.length} copied to`} ${copy.location}${copy.free === null ? "" : `, ${bytes(copy.free)} free`}${copy.last ? `, up to date on ${date(copy.last)}` : ""}`,
       new: "Ready to start: its repository has not been created yet", absent: S.backups.error ? "Not connected" : `Not connected. ${done} of ${items.length} were copied`, error: "It cannot be opened", checking: "Checking" }[copy.state];
-    return row("Second copy", text,
-      copy.state === "ready" && [everywhere("operator") && btn("Copy now", () => attempt(post("/backups/copy")), "plain"), h("a", { class: "btn plain", href: "#/backups/copy" }, "Open")],
-      admin && ["new", "absent"].includes(copy.state) && btn(copy.state === "new" ? "Create…" : "Create another…", () => create("copy", copy, copy.state === "absent"), "plain"));
+    return row("Second copy", `${text}${there(copy.state)}`,
+      copy.state === "ready" && [everywhere("operator") && btn("Copy now", () => attempt(post(`${S.base}/backups/copy`)), "plain"), h("a", { class: "btn plain", href: `${S.link}/backups/copy` }, "Open")],
+      admin && !S.base && ["new", "absent"].includes(copy.state) && btn(copy.state === "new" ? "Create…" : "Create another…", () => create("copy", copy, copy.state === "absent"), "plain"));
   }
   function previous(first) {
     if (first.bringing) return row("Previous backups", running(first.bringing), admin && cancel());
@@ -161,8 +163,8 @@ export function backupsPage(S, nameOf) {
       btn("Bring them here", () => openDialog("Bring the previous backups", [
         h("p", {}, `Those in ${first.previous} are copied to this repository and read back. It can be cancelled and continued.`),
         h("p", { class: "muted" }, "The old folder is left as it is: once you have checked the result, delete it yourself, above all if it was not encrypted."),
-      ], "Bring them", () => { attempt(post("/backups/previous")); }), "plain"),
-      btn("Leave them", () => ask("Leave the previous backups", "They stay in their folder and this page stops offering them.", "Leave them", () => run("/backups/previous", { method: "DELETE" })), "plain")]);
+      ], "Bring them", () => { attempt(post(`${S.base}/backups/previous`)); }), "plain"),
+      btn("Leave them", () => ask("Leave the previous backups", "They stay in their folder and this page stops offering them.", "Leave them", () => run(`${S.base}/backups/previous`, { method: "DELETE" })), "plain")]);
   }
 
   let key = "";
@@ -196,12 +198,12 @@ export function backupsPage(S, nameOf) {
 }
 
 /** What is in the second repository, which may be all that is left. */
-export function copiesPage() {
+export function copiesPage(S) {
   const detail = h("p", { class: "muted" }), notes = h("ul", { class: "notes" });
-  const url = (b) => `/backups/copy/${b.id}`;
+  const url = (b) => `${S.base}/backups/copy/${b.id}`;
   const then = async (work) => { await work; await load(); };
   const menu = (b) => [
-    { label: "Restore…", icon: "reset", enabled: everywhere("operator"), run: () => restore(b, url(b)) },
+    { label: "Restore…", icon: "reset", enabled: everywhere("operator"), run: () => restore(b, url(b), S) },
     { label: "Verify", icon: "search", enabled: everywhere("operator"), run: () => attempt(then(post(`${url(b)}/verify`))) },
     { label: "Delete…", icon: "trash", danger: true, enabled: everywhere("administrator"), run: () => ask("Delete second copy",
       `The copy of ${b.name} from ${date(b.created)} is deleted for good from ${place}. If the first repository still has that backup, it is copied again the next time. If other servers use this folder, make sure that it is not one of theirs.`,
@@ -223,7 +225,7 @@ export function copiesPage() {
     empty: () => h("p", {}, "Nothing has been copied yet."),
   });
   async function load() {
-    const c = await api("/backups/copy");
+    const c = await api(`${S.base}/backups/copy`);
     place = c.location;
     detail.textContent = `Stored in ${c.location}`;
     notes.replaceChildren(...c.unreadable.map((id) => h("li", {}, `The record of ${id} cannot be read. The next copy repairs it if the first repository still has it.`)));
@@ -231,7 +233,7 @@ export function copiesPage() {
   }
   let first = true;
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Second copy of the backups"), detail), h("div", { class: "tools" }, h("a", { class: "btn", href: "#/backups" }, "Back"))),
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Second copy of the backups"), detail), h("div", { class: "tools" }, h("a", { class: "btn", href: `${S.link}/backups` }, "Back"))),
       notes, h("p", { class: "muted" }, `${SPACE} A copy is only read back when you verify it.`), list.el],
     async update() { if (first) { first = false; await load(); } },
   };

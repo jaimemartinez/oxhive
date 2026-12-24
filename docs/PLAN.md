@@ -86,6 +86,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Single sign-on (OIDC) | Through the same path; the groups of the company give the access, nothing is joined by e-mail, and an administrator with a password always remains | 5 | In progress: tested with a fake provider, not yet with a real one |
 | Administration | Metrics, history and alerts | Prometheus; few alerts, told once when they start and once when they end; no data is never "all well" | 5 | Done, except long-term history; tested with fake receivers, not with a real mail server or several nodes |
 | Administration | Linux package | `.deb` with a user of its own, no privileges, and machines that outlive the service | 5 | Done; tried on Ubuntu 24.04 |
+| Administration | Several nodes from one web interface | Granted by the managed node, up to a role; checked there against its own permissions ([how](NODES.md)) | 3 | Done; tested with several nodes on one computer, not between real servers |
 | Administration | Import VMs from other platforms | From qcow2, VMDK, VDI, VHD, VHDX, raw or OVA; never opens other files that the image names | 5 | Done |
 | Administration | Updates without stopping VMs | Module by module, with rollback | 5 | Pending |
 | Administration | Module supervision | Isolated restarts | 2 | Done |

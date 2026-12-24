@@ -75,7 +75,7 @@ export const editSecurity = (vm, node) => {
   ], "Change", async (f) => {
     if (f.get("confirm") !== s.name) throw new Error("The name does not match");
     const read = (name) => (f.has(name) ? f.get(name) === "on" : s[name]);
-    await run(`/vms/${vm.id}/security`, { method: "PUT", body: { secure_boot: read("secure_boot"), tpm: read("tpm") } });
+    await run(`${vm.url}/security`, { method: "PUT", body: { secure_boot: read("secure_boot"), tpm: read("tpm") } });
   }, { danger: true });
 };
 

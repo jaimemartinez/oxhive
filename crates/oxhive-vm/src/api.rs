@@ -10,6 +10,7 @@ use crate::modules::Modules;
 use crate::networks;
 use crate::nodes::Peer;
 use crate::oidc_api;
+use crate::remote;
 use crate::seed::NewGuest;
 use crate::tasks::{Summary, Tasks};
 use crate::tls::Secured;
@@ -100,6 +101,9 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/migrate/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_migration(id).map(|_| StatusCode::NO_CONTENT)))
         .route("/nodes", get(async |State(a): State<App>| Json(a.manager.nodes_view())).post(pair))
         .route("/nodes/{fingerprint}", delete(unpair))
+        .route("/nodes/{fingerprint}/manage", put(remote::grant))
+        .route("/fleet", get(remote::fleet))
+        .route("/at/{node}/{*path}", get(remote::proxy).post(remote::proxy).put(remote::proxy).delete(remote::proxy))
         .route("/moves/{id}/decide", post(decide_move))
         .route("/backups", get(users_api::backups))
         .route("/backups/policy", put(backup_policy))
@@ -169,6 +173,7 @@ pub fn router(app: App) -> Router {
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
         .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
+        .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))

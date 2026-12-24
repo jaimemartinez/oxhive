@@ -5,6 +5,7 @@ use crate::audit;
 use crate::audit_api::{Asked, address};
 use crate::auth::{Auth, Identity};
 use crate::error::{Error, Result};
+use crate::remote::{self, Caller};
 use crate::tasks::Task;
 use crate::tls::Secured;
 use crate::users::{Access, Role::{self, *}};
@@ -31,6 +32,9 @@ pub enum Need {
     Some(Role),
     /// The role, over every machine and the node itself.
     Node(Role),
+    /// The same, but only for whoever came here directly: a node that manages this one does not go
+    /// through it to a third one.
+    Here(Role),
     /// The role, over the machine `{id}`.
     Vm(Role),
     /// The same for whoever may also use the whole node, because another machine comes out of it.
@@ -38,7 +42,7 @@ pub enum Need {
     /// The role, over the machine that `{backup}` belongs to.
     Backup(Role),
 }
-use Need::{Backup, FromVm, Known, Node, Session, Vm};
+use Need::{Backup, FromVm, Here, Known, Node, Session, Vm};
 
 /// Deny by default: whatever is not here is refused.
 pub const RULES: &[(&str, &str, Need)] = &[
@@ -108,6 +112,14 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // A paired node can create machines here: as delicate as creating a user.
     ("POST", "/nodes", Need::Users),
     ("DELETE", "/nodes/{fingerprint}", Need::Users),
+    ("PUT", "/nodes/{fingerprint}/manage", Need::Users),
+    // The role here is only the ceiling: each node checks what it is asked against its own table.
+    // The lists of machines of the users are about the ids of this node, so they reach no other.
+    ("GET", "/fleet", Here(Viewer)),
+    ("GET", "/at/{node}/{*path}", Here(Viewer)),
+    ("POST", "/at/{node}/{*path}", Here(Viewer)),
+    ("PUT", "/at/{node}/{*path}", Here(Viewer)),
+    ("DELETE", "/at/{node}/{*path}", Here(Viewer)),
     ("GET", "/vms/{id}/links", Vm(Viewer)),
     ("PUT", "/vms/{id}/template", Vm(Administrator)),
     ("PUT", "/vms/{id}/guest", Vm(Administrator)),
@@ -197,7 +209,8 @@ fn identify(auth: &Auth, h: &HeaderMap, secure: Secured) -> Option<Identity> {
 }
 
 pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPathParams, req: Request, next: Next) -> Response {
-    let Some(who) = identify(&app.auth, req.headers(), Secured::of(req.extensions(), req.headers())) else {
+    let caller = req.extensions().get::<Caller>().map(|c| c.0.clone());
+    let Some(who) = caller.or_else(|| identify(&app.auth, req.headers(), Secured::of(req.extensions(), req.headers()))) else {
         return Error { status: StatusCode::UNAUTHORIZED, message: "Log in first".into() }.into_response();
     };
     let param = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
@@ -205,7 +218,8 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
     let path = path.as_str().strip_prefix("/api").unwrap_or_default();
     let need = RULES.iter().find(|(m, p, _)| *m == method && *p == path).map(|(_, _, n)| n);
     let (from, method) = (address(&req), method.to_string());
-    let asked = Asked { app: &app, who: &who, method: &method, path, params: &params, from };
+    let forward = (path == audit::actions::ELSEWHERE).then(|| remote::forward(&app, &method, req.uri().path())).flatten();
+    let asked = Asked { app: &app, who: &who, method: &method, path, params: &params, from, forward };
     if let Err(e) = check(&app, &who, need, param).await {
         asked.refused(&e).await;
         return e.into_response();
@@ -221,12 +235,13 @@ async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, param: impl F
     let role = match need {
         None => return refuse("This route is not open to anyone"),
         Some(Known) => return Ok(()),
+        Some(Session | Need::Users | Here(_)) if who.is_remote() => return refuse("This can only be done from the web interface of that node"),
         Some(Session | Need::Users) if who.session.is_none() => return refuse("This cannot be done with a token"),
         Some(Session) => return Ok(()),
         Some(Need::Some(role)) => role,
         Some(Need::Users) if access.everywhere() => &Administrator,
-        Some(Node(role)) if access.everywhere() => role,
-        Some(Need::Users | Node(_)) => return refuse("You only have access to some machines"),
+        Some(Node(role) | Here(role)) if access.everywhere() => role,
+        Some(Need::Users | Node(_) | Here(_)) => return refuse("You only have access to some machines"),
         Some(Vm(role) | FromVm(role)) => {
             let id = param("id").unwrap_or_default();
             if !id.parse().is_ok_and(|id| access.sees(id)) {
@@ -564,7 +579,7 @@ mod tests {
                 Backup(_) => assert!(path.contains("{backup}"), "{path}"),
                 // Without looking at the id it would be open to those who do not see it.
                 Known | Session | Need::Some(_) => assert!(!path.contains("/vms/{") && !path.contains("{backup}"), "{path}"),
-                Node(_) | Need::Users => {}
+                Node(_) | Here(_) | Need::Users => {}
             }
         }
     }

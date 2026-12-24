@@ -3,23 +3,28 @@
 import { api, ask, attempt, btn, bytes, clock, date, duration, fail, field, h, icon, mib, openDialog, pct, plural, run, select, state, statusClass, statusName, vmState, whenChanged, whenExpired } from "./lib.js";
 import { chart, menuButton, meter, palette, showMenu, spark, table } from "./widgets.js";
 import { createConsole } from "./console.js";
-import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./users.js";
+import { accountPage, allow, can, everywhere, limitTo, loadMe, me, usersPage } from "./users.js";
 import { companyLogin, companyPage, sayEnding } from "./oidc.js";
 import { alarming, alertsPage } from "./alerts.js";
 import { auditPage } from "./audit.js";
 import { migrateAction, moveLabel, movePanel, moveProgress, nodesPage } from "./migrate.js";
+import { adopt, fleet, lastSeen, nodesTable, reached, waitingPage, whereItWent, whereabouts } from "./nodes.js";
 import { cardLines, namedFields, networkNames, networksPage, readNamed } from "./networks.js";
 import { guestAddress, guestWords, systemLines, trimAction } from "./guest.js";
 import { guestLines, importsPage, templateActions } from "./templates.js";
-import { canMove, diskMoveProgress, diskPlace, loadStorage, locationField, moveDisk, readLocation, storagePage, storageProblem } from "./storage.js";
+import { canMove, diskMoveProgress, diskPlace, loadStorage, locationField, moveDisk, readLocation, readyStorage, storagePage, storageProblem } from "./storage.js";
 import { editSecurity, followFirmware, presetField, readSecurity, securityFields, securityLines, securityMark, snapshotNote } from "./security.js";
 import { backUp, backupMenu, backupsAlert, backupsPage, checked, copiesPage, progress } from "./backups.js";
 
 const root = document.getElementById("app");
-/** Last data received; every view draws from here. */
-const blank = () => ({ node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" }, alerts: { state: "absent" }, nodes: { nodes: [], moves: [] } });
+/** Last data received; every view draws from here. One of these for each node: a function that takes
+ * an `S` is about that node, and `base` and `link` begin its requests and its addresses. */
+const blank = () => ({ base: "", link: "#", home: "#/local", state: "ok", node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" }, storage: [], alerts: { state: "absent" }, nodes: { nodes: [], moves: [] } });
 const S = blank();
-const nameOf = (id) => S.vms.find((v) => v.id === id)?.settings.name;
+fleet.begin(S, blank);
+const nameOf = (id, N = S) => N.vms.find((v) => v.id === id)?.settings.name;
+/** Its name and, if there are several nodes, where it is. */
+const fullName = (v) => `${v.settings.name}${fleet.several() ? ` on ${v.home.name}` : ""}`;
 const vmMemory = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
 const go = (hash) => { location.hash = hash; };
 
@@ -92,8 +97,8 @@ function autostartGroup(rule) {
 }
 const readAutostart = (f) => (f.get("autostart") ? { order: Number(f.get("order")), delay_secs: Number(f.get("delay")) } : null);
 
-async function settingsFields(vm, disk) {
-  const [isos, node, names] = await Promise.all([api("/isos"), api("/node"), networkNames()]);
+async function settingsFields(vm, disk, N = vm.home) {
+  const [isos, node, names] = await Promise.all([api(`${N.base}/isos`), api(`${N.base}/node`), networkNames(N), disk && readyStorage(N)]);
   const s = vm?.settings;
   return followFirmware([
     group("Machine",
@@ -101,7 +106,7 @@ async function settingsFields(vm, disk) {
       field("Name", "name", { maxlength: 63, ...NAME, value: s?.name ?? "", autocomplete: "off" }),
       field("Processor", "cores", { type: "number", min: 1, max: 128, value: s?.cores ?? 2 }, `cores, of ${node.cores}`),
       field("Memory", "memory", { type: "number", min: 64, max: 1048576, value: s?.memory_mib ?? 2048 }, `MiB, of ${bytes(node.memory_total)}`)),
-    disk && group("Disk", diskFields(32)),
+    disk && group("Disk", diskFields(32, N)),
     group("Startup",
       select("ISO image", "iso", [["", "None"], ...isos.map((i) => [i.name, i.name])], s?.iso ?? ""),
       select("Boot first from", "boot", [["disk", "Disk"], ["cdrom", "ISO image"]], s?.boot ?? "disk"),
@@ -120,50 +125,64 @@ function readSettings(f, old) {
   };
 }
 
-const diskFields = (size) => [
+const diskFields = (size, N) => [
   field("Size", "size", { type: "number", min: 1, max: 16384, value: size }, "GiB"),
-  select("Bus", "bus", [["virtio", "VirtIO, fastest"], ["sata", "SATA, most compatible"]], "virtio"), locationField()];
+  select("Bus", "bus", [["virtio", "VirtIO, fastest"], ["sata", "SATA, most compatible"]], "virtio"), locationField(N)];
 const readDisk = (f) => ({ size_gib: Number(f.get("size")), bus: f.get("bus"), location: readLocation(f) });
 const post = (path, body) => run(path, { method: "POST", body });
 
-const newVm = () => attempt((async () => openDialog("New machine", await settingsFields(null, true), "Create", (f) =>
-  post("/vms", { settings: readSettings(f), disks: [readDisk(f)] }), { wide: true }))());
-const saveVm = (vm, settings) => run(`/vms/${vm.id}`, { method: "PUT", body: settings });
+const newVm = (N) => attempt((async () => openDialog(fleet.several() ? `New machine on ${N.name}` : "New machine", await settingsFields(null, true, N), "Create", (f) =>
+  post(`${N.base}/vms`, { settings: readSettings(f), disks: [readDisk(f)] }), { wide: true }))());
+/** The nodes where a machine can be created now. */
+const makers = () => fleet.list().filter((N) => reached(N) && limitTo(N.limit, () => everywhere("administrator")));
+/** Asks where first, if there is more than one place. */
+function chooseNode(e) {
+  const r = e.currentTarget.getBoundingClientRect(), list = makers();
+  if (list.length === 1) newVm(list[0]);
+  else showMenu(r.right - 200, r.bottom + 4, list.map((N) => ({ label: `On ${N.name}…`, icon: "node", run: () => newVm(N) })), e.currentTarget);
+}
+const saveVm = (vm, settings) => run(vm.url, { method: "PUT", body: settings });
 /** While it runs, only its automatic start can be changed. */
 const editVm = (vm) => (vm.status === "stopped"
   ? attempt((async () => openDialog(`Settings of ${vm.settings.name}`, await settingsFields(vm), "Save", (f) => saveVm(vm, readSettings(f, vm.settings)), { wide: true }))())
   : openDialog(`Settings of ${vm.settings.name}`, [h("p", { class: "muted" }, "Shut the machine down to change the rest."), autostartGroup(vm.settings.autostart)],
     "Save", (f) => saveVm(vm, { ...vm.settings, autostart: readAutostart(f) })));
 
-const deleteVm = (vm) => openDialog(`Delete ${vm.settings.name}`, [
+const deleteVm = (vm) => openDialog(`Delete ${fullName(vm)}`, [
   h("p", {}, "The machine, all its disks and its snapshots will be deleted. This cannot be undone."),
   field(`Type ${vm.settings.name} to confirm`, "confirm", { autocomplete: "off" }),
 ], "Delete permanently", async (f) => {
   if (f.get("confirm") !== vm.settings.name) throw new Error("The name does not match");
-  await run(`/vms/${vm.id}`, { method: "DELETE" });
-  if (location.hash === `#/vm/${vm.id}`) go("#/");
+  await run(vm.url, { method: "DELETE" });
+  if (location.hash === vm.href) go("#/");
 }, { danger: true });
 
 // ---- What can be done with a machine: the same list feeds buttons, menus and search ----
 
-const power = (vm, action) => post(`/vms/${vm.id}/power/${action}`);
-const forceStop = (vms) => ask(`Force stop ${vms.length === 1 ? vms[0].settings.name : plural(vms.length, "machine")}`,
+const power = (vm, action) => post(`${vm.url}/power/${action}`);
+const forceStop = (vms) => ask(`Force stop ${vms.length === 1 ? fullName(vms[0]) : plural(vms.length, "machine")}`,
   "This is like cutting the power: anything unsaved is lost.", "Force stop", () => each(vms, "stop"));
 /** Runs on all of them even if one fails, and then reports every failure. */
 async function each(vms, action) {
   const done = await Promise.allSettled(vms.map((v) => power(v, action)));
-  const bad = done.map((r, i) => r.reason && `${vms[i].settings.name}: ${r.reason.message}`).filter(Boolean);
+  const bad = done.map((r, i) => r.reason && `${fullName(vms[i])}: ${r.reason.message}`).filter(Boolean);
   if (bad.length) throw new Error(bad.join(". "));
 }
 
 /** The guest was asked to shut down and has not finished. */
-const leaving = (vm) => vm.status !== "stopped" && S.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "shut down");
-const returning = (vm) => S.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "restart");
+const leaving = (vm) => vm.status !== "stopped" && vm.home.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "shut down");
+const returning = (vm) => vm.home.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "restart");
 /** Its automatic start has not come yet, or failed and will be tried again. */
 const waiting = (vm) => vm.waiting && vm.status === "stopped";
-const vmLabel = (vm) => moveLabel(vm) ?? (vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
+const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
 
 function actions(vm) {
+  const all = limitTo(vm.home.limit, () => actionsHere(vm));
+  // What was known of it is not enough to do anything.
+  if (!reached(vm.home)) for (const a of Object.values(all)) a.enabled = false;
+  return all;
+}
+function actionsHere(vm) {
   const live = vm.status !== "stopped", off = !live && !vm.template, paused = vm.status === "paused";
   return allow({
     start: paused ? { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) }
@@ -174,19 +193,19 @@ function actions(vm) {
     reset: { label: "Reset…", icon: "reset", enabled: live, danger: true, run: () => ask(`Reset ${vm.settings.name}`, "This is like pressing its reset button: anything unsaved is lost. \"Restart\" shuts it down first.", "Reset", () => power(vm, "reset")) },
     stop: waiting(vm) ? { label: "Cancel automatic start", icon: "stop", run: () => attempt(power(vm, "stop")) }
       : { label: "Force stop…", icon: "stop", enabled: live, danger: true, run: () => forceStop([vm]) },
-    backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`/vms/${vm.id}/backups/cancel`, { method: "POST" })) }
+    backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${vm.url}/backups/cancel`, { method: "POST" })) }
       : { label: "Back up now", icon: "save", enabled: vm.disks.length > 0, run: () => backUp(vm) },
     trim: trimAction(vm),
     ...(everywhere("administrator") && { migrate: migrateAction(vm) }),
     edit: { label: "Settings…", icon: "edit", enabled: !vm.template, run: () => editVm(vm) },
-    ...(vm.security_fixed && vm.settings.firmware === "uefi" && { security: { label: "Firmware security…", icon: "edit", enabled: off && !vm.backup && !vm.clone, run: () => editSecurity(vm, S.node) } }),
+    ...(vm.security_fixed && vm.settings.firmware === "uefi" && { security: { label: "Firmware security…", icon: "edit", enabled: off && !vm.backup && !vm.clone, run: () => editSecurity(vm, vm.home.node) } }),
     ...templateActions(vm),
     remove: { label: "Delete…", icon: "trash", enabled: !live, danger: true, run: () => deleteVm(vm) },
   });
 }
 function vmMenu(vm) {
   const a = actions(vm);
-  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.reboot, a.pause, a.reset, a.stop, null, a.clone, a.linked, a.template, null, a.backup, a.trim, a.migrate, a.guest, a.edit, a.security, a.remove].filter((x) => x !== undefined);
+  return [{ label: "Open", icon: "open", run: () => go(vm.href) }, null, a.start, a.shutdown, a.reboot, a.pause, a.reset, a.stop, null, a.clone, a.linked, a.template, null, a.backup, a.trim, a.migrate, a.guest, a.edit, a.security, a.remove].filter((x) => x !== undefined);
 }
 
 // ---- Pages. Each one returns { el, update, stop } ----
@@ -194,43 +213,51 @@ function vmMenu(vm) {
 const header = (title, detail, ...tools) => h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, title), detail), h("div", { class: "tools" }, tools));
 const usage = (percent, text) => [h("span", {}, text), meter(percent)];
 
-function nodePage() {
+/** The machines of a node or, with `all`, of every one. */
+function nodePage(S, all = false) {
+  const vms = () => (all ? fleet.vms() : S.vms), nodes = all && nodesTable();
+  const fresh = (v) => vms().find((x) => x.key === v.key) ?? v;
+  const charts = h("div", { class: "charts" });
+  const idle = (v) => v.status === "stopped" || !reached(v.home);
   const title = h("h1"), detail = h("p", { class: "muted" });
   const cpu = chart("Processor"), memory = chart("Memory");
   const selected = new Set();
   const filter = h("input", { type: "search", placeholder: "Filter", "aria-label": "Filter machines", oninput: () => draw() });
   const bulk = h("div", { class: "bulk", hidden: true });
   const count = h("span", { class: "muted" });
-  const chosen = () => S.vms.filter((v) => selected.has(v.id));
-  const recent = (v) => S.history?.vms[v.id]?.cpu ?? [];
+  const chosen = () => vms().filter((v) => selected.has(v.key));
+  const recent = (v) => v.home.history?.vms[v.id]?.cpu ?? [];
 
   const list = table({
-    label: "Machines", id: (v) => v.id, sort: "id", selected, onselect: tools, menu: vmMenu, open: (v) => go(`#/vm/${v.id}`),
+    label: "Machines", id: (v) => v.key, sort: all ? "name" : "id", selected, onselect: tools, menu: (v) => vmMenu(fresh(v)), open: (v) => go(v.href),
     columns: [
-      { id: "name", label: "Name", value: (v) => v.settings.name, cell: (v) => h("a", { href: `#/vm/${v.id}` }, v.settings.name) },
+      { id: "name", label: "Name", value: (v) => v.settings.name, sig: (v) => `${v.settings.name} ${v.href}`, cell: (v) => h("a", { href: v.href }, v.settings.name) },
+      ...(all ? [{ id: "node", label: "Node", value: (v) => v.home.name, cell: (v) => h("a", { href: v.home.home }, v.home.name) }] : []),
       { id: "id", label: "ID", num: true, value: (v) => v.id },
-      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${leaving(v)} ${returning(v)} ${Boolean(v.clone)} ${v.migration?.stage} ${v.migration?.decide} ${moveProgress(v)} ${v.backup ?? v.clone ? Math.round(progress(v.backup ?? v.clone)) : ""}`, cell: (v) => (v.backup ?? v.clone ? [vmLabel(v), h("span", { class: "muted" }, ` ${v.backup ? "backing up" : "copying"} ${pct(progress(v.backup ?? v.clone))}`)] : [vmLabel(v), h("span", { class: "muted" }, ` ${moveProgress(v)}`)]) },
-      { id: "cpu", label: "Processor", value: (v) => (v.status === "stopped" ? -1 : v.cpu_percent), hide: "narrow", sig: (v) => (v.status === "stopped" ? "" : `${recent(v)}`),
-        cell: (v) => (v.status === "stopped" ? "" : h("span", { class: "use" }, spark(recent(v)), h("span", {}, pct(v.cpu_percent)))) },
+      { id: "status", label: "State", value: (v) => (reached(v.home) ? statusName(v.status) : "Not reachable"), sig: (v) => `${reached(v.home) ? "" : lastSeen(v, "")} ${v.status} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${leaving(v)} ${returning(v)} ${Boolean(v.clone)} ${v.migration?.stage} ${v.migration?.decide} ${moveProgress(v)} ${v.backup ?? v.clone ? Math.round(progress(v.backup ?? v.clone)) : ""}`, cell: (v) => (!reached(v.home) ? [vmLabel(v), h("span", { class: "muted" }, ` ${lastSeen(v, statusName(v.status).toLowerCase())}`)] : v.backup ?? v.clone ? [vmLabel(v), h("span", { class: "muted" }, ` ${v.backup ? "backing up" : "copying"} ${pct(progress(v.backup ?? v.clone))}`)] : [vmLabel(v), h("span", { class: "muted" }, ` ${moveProgress(v)}`)]) },
+      { id: "cpu", label: "Processor", value: (v) => (idle(v) ? -1 : v.cpu_percent), hide: all ? "medium" : "narrow", sig: (v) => (idle(v) ? "" : `${recent(v)}`),
+        cell: (v) => (idle(v) ? "" : h("span", { class: "use" }, spark(recent(v)), h("span", {}, pct(v.cpu_percent)))) },
       { id: "cores", label: "Cores", num: true, hide: "medium", value: (v) => v.settings.cores },
-      { id: "memory", label: "Memory", hide: "narrow", value: (v) => v.settings.memory_mib, sig: (v) => `${v.status === "stopped"} ${Math.round(vmMemory(v))} ${v.settings.memory_mib}`,
-        cell: (v) => h("span", { class: "use" }, v.status === "stopped" ? h("span", {}, mib(v.settings.memory_mib)) : usage(vmMemory(v), `${bytes(v.memory_used)} of ${mib(v.settings.memory_mib)}`)) },
+      { id: "memory", label: "Memory", hide: "narrow", value: (v) => v.settings.memory_mib, sig: (v) => `${idle(v)} ${Math.round(vmMemory(v))} ${v.settings.memory_mib}`,
+        cell: (v) => h("span", { class: "use" }, idle(v) ? h("span", {}, mib(v.settings.memory_mib)) : usage(vmMemory(v), `${bytes(v.memory_used)} of ${mib(v.settings.memory_mib)}`)) },
       { id: "disk", label: "Disk", num: true, hide: "medium", value: (v) => v.disks.reduce((n, d) => n + d.size_gib, 0), cell: (v) => (v.disks.length ? `${v.disks.reduce((n, d) => n + d.size_gib, 0)} GiB` : "–") },
       { id: "network", label: "Network", hide: "wide", value: (v) => networks(v.settings) },
-      { id: "address", label: "Address", hide: "medium", value: guestAddress, cell: (v) => h("span", { class: "num" }, guestAddress(v)) },
-      { id: "uptime", label: "Uptime", num: true, hide: "medium", value: (v) => (v.started ? Date.now() / 1000 - v.started : 0), sig: (v) => (v.started ? Math.floor((Date.now() / 1000 - v.started) / 60) : ""), cell: (v) => (v.started ? minutes(v.started) : "") },
-      { id: "more", label: "", value: () => 0, cell: (v) => menuButton(() => vmMenu(S.vms.find((x) => x.id === v.id) ?? v), `Actions for ${v.settings.name}`) },
+      { id: "address", label: "Address", hide: all ? "wide" : "medium", value: guestAddress, cell: (v) => h("span", { class: "num" }, guestAddress(v)) },
+      { id: "uptime", label: "Uptime", num: true, hide: "medium", value: (v) => (v.started && !idle(v) ? Date.now() / 1000 - v.started : 0), sig: (v) => (v.started && !idle(v) ? Math.floor((Date.now() / 1000 - v.started) / 60) : ""), cell: (v) => (v.started && !idle(v) ? minutes(v.started) : "") },
+      { id: "more", label: "", value: () => 0, cell: (v) => menuButton(() => vmMenu(fresh(v)), `Actions for ${fullName(v)}`) },
     ],
-    empty: () => S.vms.length ? h("p", {}, "No machine matches the filter.")
-      : [h("p", {}, "There are no machines on this node yet."), everywhere("administrator") && btn("New machine", newVm)].filter(Boolean),
+    empty: () => vms().length ? h("p", {}, "No machine matches the filter.")
+      : [h("p", {}, all ? "There are no machines yet." : "There are no machines on this node yet."), all ? null : everywhere("administrator") && btn("New machine", () => newVm(S))].filter(Boolean),
   });
 
   function tools() {
     const vms = chosen();
     bulk.hidden = !vms.length;
-    const some = (test) => vms.filter(test);
-    const act = (label, targets, fn) => btn(label, () => fn(targets), "", { disabled: !targets.length || !can("operator") });
-    bulk.replaceChildren(h("span", {}, `${vms.length} selected`),
+    // Each one as far as its node allows, and only where there is somebody to ask.
+    const some = (test) => vms.filter((v) => test(v) && reached(v.home) && limitTo(v.home.limit, () => can("operator")));
+    const act = (label, targets, fn) => btn(label, () => fn(targets), "", { disabled: !targets.length });
+    const away = vms.filter((v) => !reached(v.home)).length;
+    bulk.replaceChildren(h("span", {}, `${vms.length} selected${away ? `, ${away} not reachable` : ""}`),
       act("Start", some((v) => v.status === "stopped" && !v.template), (t) => attempt(each(t, "start"))),
       act("Shut down", some((v) => v.status === "running"), (t) => attempt(each(t, "shutdown"))),
       act("Force stop", some((v) => v.status !== "stopped"), forceStop),
@@ -239,24 +266,33 @@ function nodePage() {
   let key = "";
   function draw() {
     const words = filter.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const vms = S.vms.filter((v) => words.every((w) => `${v.id} ${v.settings.name} ${statusName(v.status)} ${networks(v.settings)} ${guestWords(v)}`.toLowerCase().includes(w)));
-    for (const id of selected) if (!vms.some((v) => v.id === id)) selected.delete(id);
-    count.textContent = vms.length === S.vms.length ? plural(vms.length, "machine") : `${vms.length} of ${S.vms.length}`;
-    list.set(vms);
-    const now = JSON.stringify(chosen().map((v) => [v.id, v.status]));
+    const total = vms(), some = total.filter((v) => words.every((w) => `${v.id} ${v.settings.name} ${all ? v.home.name : ""} ${reached(v.home) ? statusName(v.status) : "not reachable"} ${networks(v.settings)} ${guestWords(v)}`.toLowerCase().includes(w)));
+    for (const key of selected) if (!some.some((v) => v.key === key)) selected.delete(key);
+    count.textContent = some.length === total.length ? plural(total.length, "machine") : `${some.length} of ${total.length}`;
+    list.set(some);
+    const now = JSON.stringify(chosen().map((v) => [v.key, v.status, v.home.state, v.home.limit]));
     if (now !== key) { key = now; tools(); }
   }
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, everywhere("administrator") && btn([icon("plus"), "New machine"], newVm, "primary"))),
-      h("div", { class: "charts", hidden: !everywhere() }, cpu.el, memory.el),
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, everywhere("administrator") && btn([icon("plus"), "New machine"], all ? chooseNode : () => newVm(S), "primary"))),
+      all ? nodes.el : charts,
       h("div", { class: "bar" }, h("h2", {}, "Machines"), count, h("span", { class: "grow" }), filter), bulk, list.el],
     update() {
+      if (all) {
+        const list = fleet.list(), away = list.filter((N) => !reached(N)).length;
+        title.textContent = "All nodes";
+        detail.textContent = `${plural(list.length, "node")}${away ? `, ${away} not reachable` : ""}, ${vms().filter((v) => !idle(v)).length} of ${plural(vms().length, "machine")} on`;
+        nodes.update();
+        draw();
+        return;
+      }
       const n = S.node, past = S.history;
-      title.textContent = n.hostname ?? "This node";
+      charts.hidden = !everywhere() || !reached(S);
+      title.textContent = S.base ? S.name : n.hostname ?? "This node";
       detail.textContent = `${n.os ?? ""}, up ${duration(n.uptime)}, Oxhive ${n.version}`;
       // Limited users do not get the load of the node.
       if (everywhere()) cpu.set(past.node.cpu, past.interval, n.cpu_percent, `of ${plural(n.cores, "core")}`);
-      if (everywhere()) memory.set(past.node.memory, past.interval, (n.memory_used / n.memory_total) * 100, `${bytes(n.memory_used)} of ${bytes(n.memory_total)}`);
+      if (everywhere()) memory.set(past.node.memory, past.interval, (n.memory_used / Math.max(1, n.memory_total)) * 100, `${bytes(n.memory_used)} of ${bytes(n.memory_total)}`);
       draw();
     },
   };
@@ -267,9 +303,11 @@ const network = (n) => (n.mode === "bridge" ? `Bridge ${n.bridge}` : n.mode === 
 const networks = (s) => [...new Set(s.networks.map(network))].join(", ") || "Not connected";
 const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(a.delay_secs)} wait` : ""}`;
 
-function vmPage(id) {
+function vmPage(S, id) {
+  const url = `${S.base}/vms/${id}`;
+  let was = null, gone = 0;
   const title = h("h1"), status = h("span"), tools = h("div", { class: "tools" });
-  const con = can("operator") ? createConsole(id) : { el: h("section", { class: "console" }, h("div", { class: "screen" }, "Your role does not include the console")), setRunning() {}, stop() {} };
+  const con = can("operator") ? createConsole(url) : { el: h("section", { class: "console" }, h("div", { class: "screen" }, "Your role does not include the console")), setRunning() {}, stop() {} };
   const cpu = chart("Processor"), memory = chart("Memory");
   const copies = h("section", { class: "panel" });
   let copiesKey = "";
@@ -285,7 +323,7 @@ function vmPage(id) {
 
   function draw(vm) {
     const s = vm.settings, off = vm.status === "stopped" && !vm.template, a = actions(vm);
-    const main = vm.template ? a.linked : off || vm.status === "paused" ? a.start : leaving(vm) ? a.stop : a.shutdown;
+    const main = !reached(S) ? a.start : vm.template ? a.linked : off || vm.status === "paused" ? a.start : leaving(vm) ? a.stop : a.shutdown;
     const button = (x, kind = "") => btn([icon(x.icon), x.label], x.run, kind, { disabled: x.enabled === false });
     title.textContent = s.name;
     status.replaceChildren(vmLabel(vm));
@@ -297,16 +335,16 @@ function vmPage(id) {
       ...s.networks.flatMap((c, i) => [
         [s.networks.length > 1 ? `Network card ${i + 1}` : "Network", [network(c), h("small", { class: "num" }, vm.macs[i])]],
         ...cardLines(c), ...(c.forwards ?? []).map((f) => [`Port ${f.host}`, `to ${f.guest} in the machine`])]),
-      ...guestLines(vm, links, nameOf),
+      ...guestLines(vm, links, (x) => nameOf(x, S)),
     ]));
-    const add = () => openDialog("Add disk", diskFields(16), "Add", (f) => post(`/vms/${id}/disks`, readDisk(f)));
+    const add = () => attempt((async () => { await readyStorage(S); openDialog("Add disk", diskFields(16, S), "Add", (f) => post(`${url}/disks`, readDisk(f))); })());
     const grow = (d, i) => openDialog(`Grow disk ${i}`, [h("p", {}, "Afterwards, grow the partition from inside the machine."),
       field("New size", "size", { type: "number", min: d.size_gib + 1, max: 16384, value: d.size_gib + 10 }, "GiB")], "Grow",
-    (f) => post(`/vms/${id}/disks/${i}/resize`, { size_gib: Number(f.get("size")) }));
-    const small = (d) => [d.bus === "sata" ? "SATA" : "VirtIO", diskPlace(d)].filter(Boolean).join(", ");
+    (f) => post(`${url}/disks/${i}/resize`, { size_gib: Number(f.get("size")) }));
+    const small = (d) => [d.bus === "sata" ? "SATA" : "VirtIO", diskPlace(S, d)].filter(Boolean).join(", ");
     const diskMenu = (d, i) => [
-      { label: "Grow…", icon: "plus", enabled: off && !vm.disk_move && !vm.migration, run: () => grow(d, i) },
-      { label: "Move…", icon: "open", enabled: canMove() && !vm.disk_move && !vm.migration, run: () => moveDisk(vm, i) },
+      { label: "Grow…", icon: "plus", enabled: off && reached(S) && !vm.disk_move && !vm.migration, run: () => grow(d, i) },
+      { label: "Move…", icon: "open", enabled: canMove(S) && reached(S) && !vm.disk_move && !vm.migration, run: () => attempt(moveDisk(vm, i)) },
     ];
     disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { disabled: !off || vm.disks.length >= 5 || !can("administrator"), title: off ? null : vm.template ? "Turn it back into a machine to change its disks" : "Shut the machine down to change its disks" })),
       vm.disks.length ? h("ul", {}, vm.disks.map((d, i) => h("li", {}, h("span", { class: "grow" }, `Disk ${i}`, h("small", {}, small(d))), h("span", { class: "num" }, `${d.size_gib} GiB`),
@@ -333,18 +371,18 @@ function vmPage(id) {
       ...(b ? [h("p", { class: "use" }, ...usage(progress(b), b.total ? `${bytes(b.done)} of ${bytes(b.total)}` : "Preparing"))] : []),
       mine.length ? h("ul", {}, mine.slice(0, 6).map((c) => h("li", {}, h("span", { class: "grow" }, date(c.created), h("small", {}, checked(c))), menuButton(() => backupMenu(c), `Actions for ${c.id}`))))
         : b ? "" : h("p", { class: "muted" }, "None yet"),
-      mine.length > 6 ? h("p", {}, h("a", { href: "#/backups" }, `All ${mine.length}`)) : "");
+      mine.length > 6 ? h("p", {}, h("a", { href: `${S.link}/backups` }, `All ${mine.length}`)) : "");
     if (focused) copies.querySelector("button")?.focus();
   }
 
   function drawSnaps(vm) {
     const off = vm.status === "stopped" && !vm.template;
-    const add = () => openDialog("Take snapshot", field("Name", "name", { maxlength: 40, ...NAME, placeholder: "before-upgrade", autocomplete: "off" }), "Take", (f) => post(`/vms/${id}/snapshots`, { name: f.get("name") }));
+    const add = () => openDialog("Take snapshot", field("Name", "name", { maxlength: 40, ...NAME, placeholder: "before-upgrade", autocomplete: "off" }), "Take", (f) => post(`${url}/snapshots`, { name: f.get("name") }));
     const items = (x) => {
-      const url = `/vms/${id}/snapshots/${encodeURIComponent(x.name)}`;
+      const one = `${url}/snapshots/${encodeURIComponent(x.name)}`;
       return [
-        { label: off || vm.template ? "Restore…" : "Restore (shut down first)", icon: "reset", enabled: off && can("operator"), run: () => ask(`Restore ${x.name}`, `The disks return to that point and everything written since then is lost.${snapshotNote(vm)}`, "Restore", () => post(`${url}/rollback`)) },
-        { label: "Delete…", icon: "trash", danger: true, enabled: !vm.template && can("operator"), run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(url, { method: "DELETE" })) },
+        { label: off || vm.template ? "Restore…" : "Restore (shut down first)", icon: "reset", enabled: off && can("operator"), run: () => ask(`Restore ${x.name}`, `The disks return to that point and everything written since then is lost.${snapshotNote(vm)}`, "Restore", () => post(`${one}/rollback`)) },
+        { label: "Delete…", icon: "trash", danger: true, enabled: !vm.template && can("operator"), run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(one, { method: "DELETE" })) },
       ];
     };
     snaps.replaceChildren(panel("Snapshots", btn("Take", add, "plain", { disabled: !vm.disks.length || vm.template || !can("operator") })),
@@ -352,25 +390,41 @@ function vmPage(id) {
         : h("p", { class: "muted" }, "None yet"));
   }
 
+  /** It is no longer here: if it was moved, the page goes with it. */
+  function follow() {
+    const to = whereItWent(S, id, was), there = to?.node?.vms.find((v) => v.id === id);
+    if (!to) { go(S.base ? S.home : "#/"); return; }
+    if (there) { location.replace(there.href); return; }
+    gone ||= Date.now();
+    con.setRunning(false, "");
+    tools.replaceChildren();
+    status.replaceChildren(state("busy", `Moved to ${to.name}`));
+    if (to.node && Date.now() - gone < 20000) return;
+    shell.main.replaceChildren(missing(`${was?.settings.name ?? `Machine ${id}`} is now on ${to.name}`, to.node ? `${to.name} does not show it yet.` : `${to.name} is not managed from here: use its own web interface, or let this node manage it there, in Paired nodes.`));
+  }
+
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), h("p", { class: "muted" }, `Machine ${id}`)), tools), why,
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), h("p", { class: "muted" }, `Machine ${id}${S.base ? ` on ${S.name}` : ""}`)), tools), why,
       h("div", { class: "detail" }, con.el, h("aside", {}, move.el, cpu.el, memory.el, system, hardware, disks, snaps, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
-      if (!vm) { go("#/"); return; }
-      const off = vm.status === "stopped", past = S.history?.vms[id] ?? { cpu: [], memory: [] };
-      con.setRunning(!off);
+      if (!vm) { follow(); return; }
+      [was, gone] = [vm, 0];
+      const off = vm.status === "stopped" || !reached(S), past = S.history?.vms[id] ?? { cpu: [], memory: [] };
+      con.setRunning(!off, reached(S) ? "Powered off" : "Not reachable");
+      // Their time is counted up to now, and nothing is known of now.
+      cpu.el.hidden = memory.el.hidden = !reached(S);
       if (why.textContent !== (vm.problem ?? "")) why.replaceChildren(...(vm.problem ? [h("li", {}, vm.problem)] : []));
-      const moved = vm.disk_move ? `${vm.disk_move.done}` : "";
-      if (diskMove.dataset.key !== moved) { diskMove.dataset.key = moved; diskMove.replaceChildren(...(vm.disk_move ? [diskMoveProgress(vm, can("administrator"))] : [])); }
+      const moved = vm.disk_move ? `${vm.disk_move.done} ${reached(S)}` : "";
+      if (diskMove.dataset.key !== moved) { diskMove.dataset.key = moved; diskMove.replaceChildren(...(vm.disk_move ? [diskMoveProgress(vm, can("administrator") && reached(S))] : [])); }
       cpu.set(past.cpu, S.history.interval, off ? null : vm.cpu_percent, `of ${plural(vm.settings.cores, "core")}`);
       memory.set(past.memory, S.history.interval, off ? null : vmMemory(vm), off ? mib(vm.settings.memory_mib) : `${bytes(vm.memory_used)} of ${mib(vm.settings.memory_mib)}`);
       // Interactive parts are redrawn only if something changed, so focus is not lost.
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
-      if (among !== linkKey) { linkKey = among; links = await api(`/vms/${id}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, Boolean(vm.clone), Boolean(vm.disk_move), canMove(), links, vm.tpm_lost, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+      if (among !== linkKey) { linkKey = among; links = await api(`${url}/links`).catch(() => { linkKey = ""; return links; }); }
+      const key = JSON.stringify([S.state, S.limit, vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawSystem(vm);
       drawCopies(vm);
@@ -379,19 +433,19 @@ function vmPage(id) {
       const now = `${key} ${tasks}`;
       if (now === snapKey) return;
       snapKey = now;
-      list = vm.disks.length ? await api(`/vms/${id}/snapshots`).catch(() => { snapKey = ""; return list; }) : [];
+      list = vm.disks.length ? await api(`${url}/snapshots`).catch(() => { snapKey = ""; return list; }) : [];
       drawSnaps(vm);
     },
   };
 }
 
-function isosPage() {
+function isosPage(S) {
   const input = h("input", { type: "file", accept: ".iso", hidden: true, onchange: () => { if (input.files[0]) upload(input.files[0]); input.value = ""; } });
   const progress = h("div", { class: "bulk", role: "status", hidden: true });
   const pick = btn([icon("plus"), "Upload ISO"], () => input.click(), "primary", { hidden: !everywhere("administrator") });
   let isos = [];
   const used = (name) => S.vms.filter((v) => v.settings.iso === name).map((v) => v.settings.name).join(", ");
-  const remove = (i) => ask(`Delete ${i.name}`, "The file is deleted from this node.", "Delete", async () => { await api(`/isos/${encodeURIComponent(i.name)}`, { method: "DELETE" }); await load(); });
+  const remove = (i) => ask(`Delete ${i.name}`, "The file is deleted from this node.", "Delete", async () => { await api(`${S.base}/isos/${encodeURIComponent(i.name)}`, { method: "DELETE" }); await load(); });
   const list = table({
     label: "ISO images", id: (i) => i.name, sort: "name",
     columns: [
@@ -402,7 +456,7 @@ function isosPage() {
     ],
     empty: () => h("p", {}, everywhere("administrator") ? "Upload the ISO of the system you want to install, or drop it here." : "There are no ISO images yet."),
   });
-  const load = async () => { isos = await api("/isos"); list.set(isos); };
+  const load = async () => { isos = await api(`${S.base}/isos`); list.set(isos); };
 
   // XMLHttpRequest because fetch does not report upload progress.
   function upload(file) {
@@ -410,7 +464,7 @@ function isosPage() {
     const x = new XMLHttpRequest();
     const text = h("span", {}, `Uploading ${name}`), cancel = btn("Cancel", () => x.abort(), "plain");
     const bar = h("span");
-    x.open("PUT", `/api/isos/${encodeURIComponent(name)}`);
+    x.open("PUT", `/api${S.base}/isos/${encodeURIComponent(name)}`);
     x.setRequestHeader("x-oxhive", "1");
     x.upload.onprogress = (e) => { const p = (e.loaded / e.total) * 100; text.textContent = `Uploading ${name}, ${pct(p)} of ${bytes(e.total)}`; bar.replaceChildren(meter(p)); };
     x.onloadend = () => {
@@ -443,12 +497,12 @@ function isosPage() {
 
 const missing = (title, text, command) => h("div", { class: "missing" }, h("h2", {}, title), h("p", {}, text), command && h("pre", {}, command));
 
-function clusterPage() {
+function clusterPage(S) {
   const title = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("div");
   let shown = "";
   const nameOfNode = (id) => S.cluster.data?.nodes.find((n) => n.id === id)?.name ?? String(id);
   const maintain = (n) => {
-    const change = () => run(`/cluster/nodes/${n.id}/maintenance`, { method: "PUT", body: { active: !n.maintenance } });
+    const change = () => run(`${S.base}/cluster/nodes/${n.id}/maintenance`, { method: "PUT", body: { active: !n.maintenance } });
     n.maintenance ? attempt(change()) : ask(`Put ${n.name} in maintenance`, "It receives no new machines. The ones it is running stay where they are.", "Start maintenance", change);
   };
   const nodes = table({
@@ -490,7 +544,7 @@ function clusterPage() {
 }
 
 const MODULE = { running: ["running", "Running"], starting: ["busy", "Starting"], backoff: ["busy", "Restarting"], failed: ["failed", "Failed"], stopping: ["busy", "Stopping"], stopped: ["stopped", "Stopped"] };
-function modulesPage() {
+function modulesPage(S) {
   const out = h("div");
   let shown = "";
   const list = table({
@@ -525,11 +579,12 @@ function modulesPage() {
 const TASK = { running: ["busy", "In progress"], ok: ["running", "Done"], error: ["failed", "Failed"] };
 const capital = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const taskTable = () => table({
-  label: "Tasks", id: (t) => t.id,
+  label: "Tasks", id: (t) => t.key,
   columns: [
     { id: "state", label: "State", value: (t) => TASK[t.state][1], cell: (t) => state(...TASK[t.state]) },
     { id: "action", label: "Task", value: (t) => capital(t.action), sig: (t) => t.message ?? "", cell: (t) => [capital(t.action), t.message && h("span", { class: t.state === "error" ? "error" : "muted" }, ` ${t.message}`)] },
-    { id: "vm", label: "Machine", value: (t) => (t.vm === null ? "" : nameOf(t.vm) ?? t.vm), cell: (t) => (t.vm === null ? "" : nameOf(t.vm) ? h("a", { href: `#/vm/${t.vm}` }, nameOf(t.vm)) : String(t.vm)) },
+    { id: "vm", label: "Machine", value: (t) => (t.vm === null ? "" : nameOf(t.vm, t.home) ?? t.vm), cell: (t) => (t.vm === null ? "" : nameOf(t.vm, t.home) ? h("a", { href: `${t.home.link}/vm/${t.vm}` }, nameOf(t.vm, t.home)) : String(t.vm)) },
+    { id: "node", label: "Node", hide: "medium of-node", value: (t) => t.home.name ?? "" },
     { id: "user", label: "User", hide: "medium", value: (t) => t.user },
     { id: "started", label: "Started", num: true, hide: "narrow", value: (t) => t.started, cell: (t) => h("span", { title: date(t.started) }, Date.now() / 1000 - t.started < 43200 ? clock(t.started) : date(t.started)) },
     { id: "took", label: "Took", num: true, hide: "medium", value: (t) => (t.ended === null ? -1 : t.ended - t.started), cell: (t) => (t.ended === null ? "" : t.ended === t.started ? "< 1s" : duration(t.ended - t.started)) },
@@ -549,9 +604,9 @@ function dock() {
   toggle.addEventListener("click", () => set(body.hidden));
   set(saved("tasks", innerWidth > 760 && innerHeight > 700 ? "open" : "closed") === "open");
   return { el, update() {
-    list.set(S.tasks.slice(0, 60));
-    const t = S.tasks[0];
-    latest.replaceChildren(...(t ? [state(TASK[t.state][0], `${capital(t.action)}${t.vm === null ? "" : `, ${nameOf(t.vm) ?? t.vm}`}`)] : []));
+    const tasks = fleet.tasks(), t = tasks[0];
+    list.set(tasks.slice(0, 60));
+    latest.replaceChildren(...(t ? [state(TASK[t.state][0], `${capital(t.action)}${t.vm === null ? "" : `, ${nameOf(t.vm, t.home) ?? t.vm}`}${fleet.several() ? ` on ${t.home.name}` : ""}`)] : []));
   } };
 }
 
@@ -559,48 +614,76 @@ function dock() {
 
 function sidebar() {
   const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
-  const node = h("a", { href: "#/" }), vms = h("ul");
-  const place = (href, name, text) => h("li", {}, h("a", { href }, icon(name), h("span", { class: "grow" }, text), h("i", { class: "badge" })));
-  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/networks", "network", "Networks"), place("#/storage", "module", "Storage"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/nodes", "node", "Paired nodes"), place("#/alerts", "alert", "Alerts"), place("#/users", "user", "Users"), place("#/audit", "log", "Audit"));
-  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere()], [6, everywhere()], [7, everywhere()], [8, everywhere()], [9, everywhere("administrator")], [10, everywhere("administrator")]]) more.children[i].hidden = !shown;
+  const tree = h("ul");
+  const place = (path, name, text) => h("li", {}, h("a", { href: `#${path}`, "data-path": path }, icon(name), h("span", { class: "grow" }, text), h("i", { class: "badge" })));
+  const more = h("ul", {}, place("/isos", "iso", "ISO images"), place("/imports", "save", "Import"), place("/backups", "save", "Backups"), place("/networks", "network", "Networks"), place("/storage", "module", "Storage"), place("/cluster", "cluster", "Cluster"), place("/modules", "module", "Modules"), place("/nodes", "node", "Paired nodes"), place("/alerts", "alert", "Alerts"), place("/users", "user", "Users"), place("/audit", "log", "Audit"));
+  const closed = new Set(saved("closed", "").split("/").filter(Boolean));
   let last = "";
+  const label = (v) => (reached(v.home) ? statusName(v.status) : "Not reachable");
+  const item = (v) => h("li", {}, h("a", { href: v.href, title: `${fullName(v)}, ${label(v)}`,
+    oncontextmenu: (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, vmMenu(v.home.vms.find((x) => x.id === v.id) ?? v), e.currentTarget); } },
+  h("span", { class: `vm ${reached(v.home) ? statusClass(v.status) : "unknown"}` }, icon("vm")), h("span", { class: "grow" }, v.settings.name), h("span", { class: "sr" }, label(v))));
+  /** A node with its machines; with several, it can be folded. */
+  function branch(N, list, several, searching) {
+    const id = N.base ? N.name : "", folded = several && !searching && closed.has(id || "this");
+    const vms = h("ul", { hidden: folded }, list.length ? list.map(item) : [h("li", { class: "muted" }, N.vms.length ? "No match" : reached(N) || N.at ? "No machines" : "Not known")]);
+    const node = h("a", { href: several ? N.home : "#/", title: reached(N) ? null : N.message }, icon("node"), h("span", { class: "grow" }, N.name ?? N.node?.hostname ?? "This node"), !reached(N) && h("small", {}, N.state === "waiting" ? "Connecting" : "Not reachable"));
+    if (!several) return h("li", {}, node, vms);
+    const fold = h("button", { type: "button", class: "fold", "aria-expanded": String(!folded), "aria-label": `Machines of ${N.name}`, "data-node": id, onclick: () => {
+      closed.has(id || "this") ? closed.delete(id || "this") : closed.add(id || "this");
+      save("closed", [...closed].join("/"));
+      draw(true);
+    } }, icon("down"));
+    return h("li", { class: reached(N) ? "node" : "node away" }, h("div", {}, fold, node), vms);
+  }
   function draw(force) {
-    const text = filter.value.trim().toLowerCase();
-    const list = S.vms.filter((v) => `${v.settings.name} ${v.id}`.toLowerCase().includes(text)).sort((a, b) => a.settings.name.localeCompare(b.settings.name, "en", { numeric: true }));
-    const key = JSON.stringify([S.node?.hostname, list.map((v) => [v.id, v.settings.name, v.status])]);
+    const text = filter.value.trim().toLowerCase(), several = fleet.several();
+    const lists = fleet.list().map((N) => [N, N.vms.filter((v) => `${v.settings.name} ${v.id}`.toLowerCase().includes(text)).sort((a, b) => a.settings.name.localeCompare(b.settings.name, "en", { numeric: true }))]);
+    const key = JSON.stringify([S.node?.hostname, lists.map(([N, list]) => [N.name, N.state, N.message, Boolean(N.at), list.map((v) => [v.id, v.settings.name, v.status])])]);
     if (key !== last || force) {
       last = key;
-      const focused = vms.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
-      node.replaceChildren(icon("node"), h("span", { class: "grow" }, S.node?.hostname ?? "This node"));
-      vms.replaceChildren(...(list.length ? list.map((v) => h("li", {}, h("a", { href: `#/vm/${v.id}`, title: `${v.settings.name}, ${statusName(v.status)}`,
-        oncontextmenu: (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, vmMenu(S.vms.find((x) => x.id === v.id) ?? v), e.currentTarget); } },
-      h("span", { class: `vm ${statusClass(v.status)}` }, icon("vm")), h("span", { class: "grow" }, v.settings.name), h("span", { class: "sr" }, statusName(v.status)))))
-        : [h("li", { class: "muted" }, S.vms.length ? "No match" : "No machines")]));
-      if (focused) vms.querySelector(`a[href="${focused}"]`)?.focus();
+      const at = tree.contains(document.activeElement) ? document.activeElement : null, focused = at?.getAttribute("href"), fold = at?.dataset.node;
+      const shown = lists.filter(([, list]) => !several || !text || list.length);
+      tree.replaceChildren(...(several ? [h("li", {}, h("a", { href: "#/" }, icon("cluster"), h("span", { class: "grow" }, "All nodes")))] : []),
+        ...(shown.length ? shown.map(([N, list]) => branch(N, list, several, text)) : [h("li", { class: "muted" }, "No match")]));
+      if (focused) tree.querySelector(`a[href="${CSS.escape(focused)}"]`)?.focus();
+      else if (fold !== undefined) tree.querySelector(`[data-node="${CSS.escape(fold)}"]`)?.focus();
     }
+    // The rest is about the node that is being looked at.
+    const N = page?.of ?? S;
+    several ? more.setAttribute("data-of", N.name) : more.removeAttribute("data-of");
+    for (const a of more.querySelectorAll("a")) a.setAttribute("href", `${N.link}${a.dataset.path}`);
+    limitTo(N.limit, () => { for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere()], [6, everywhere()], [7, everywhere() && !N.base], [8, everywhere()], [9, everywhere("administrator") && !N.base], [10, everywhere("administrator")]]) more.children[i].hidden = !shown; });
     const [, imports, backups, networks, storage, cluster, modules, nodes, alerts, users, audit] = [...more.querySelectorAll(".badge")];
-    storage.hidden = !storageProblem();
-    backups.hidden = !backupsAlert(S.backups);
-    cluster.hidden = !(S.cluster.state === "error" || S.cluster.data?.quorum === false);
-    modules.hidden = !(S.modules.state === "error" || S.modules.data?.modules.some((m) => m.state === "failed"));
-    alerts.hidden = !everywhere() || !alarming(S.alerts);
-    nodes.hidden = !S.nodes.moves.some((m) => m.decide);
-    audit.hidden = !S.node?.audit_failing;
+    // What another node says may be anything.
+    const mark = (el, wrong) => { try { el.hidden = !wrong(); } catch { el.hidden = false; } };
+    mark(backups, () => backupsAlert(N.backups));
+    mark(storage, () => storageProblem(N));
+    mark(cluster, () => N.cluster.state === "error" || N.cluster.data?.quorum === false);
+    mark(modules, () => N.modules.state === "error" || N.modules.data?.modules.some((m) => m.state === "failed"));
+    mark(alerts, () => everywhere() && N.node && (!N.base || N.slow) && alarming(N.alerts));
+    mark(audit, () => N.node?.audit_failing === true);
+    mark(nodes, () => N.nodes.moves.some((m) => m.decide));
     more.querySelector(".badge").hidden = imports.hidden = networks.hidden = users.hidden = true;
     for (const a of el.querySelectorAll("a")) (a.getAttribute("href") === (location.hash || "#/")) ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
   }
   const el = h("aside", { class: "side", id: "side" }, h("div", { class: "find" }, filter),
-    h("nav", { "aria-label": "Inventory" }, h("ul", {}, h("li", {}, node, vms)), more));
+    h("nav", { "aria-label": "Inventory" }, tree, more));
   return { el, update: draw };
 }
 
 function commands() {
-  const list = [
-    ...(everywhere("administrator") ? [{ label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "Import a machine", hint: "Go to", icon: "save", run: () => go("#/imports") }, { label: "Users", hint: "Go to", icon: "user", run: () => go("#/users") }, { label: "Audit", hint: "Go to", icon: "log", run: () => go("#/audit") }] : []), { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
-    { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, ...(everywhere() ? [{ label: "Networks", hint: "Go to", icon: "network", run: () => go("#/networks") }, { label: "Storage", hint: "Go to", icon: "module", run: () => go("#/storage") }, { label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
-    { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }, { label: "Paired nodes", hint: "Go to", icon: "node", run: () => go("#/nodes") }, { label: "Alerts", hint: "Go to", icon: "alert", run: () => go("#/alerts") }] : []), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
-  const open = S.vms.map((v) => ({ label: v.settings.name, hint: `${statusName(v.status)}, ${v.id}`, icon: "vm", run: () => go(`#/vm/${v.id}`) }));
-  const acts = S.vms.flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled !== false).map((a) => ({ label: `${a.label.replace("…", "")} ${v.settings.name}`, hint: String(v.id), icon: a.icon, run: a.run })));
+  const several = fleet.several();
+  const places = (N) => limitTo(N.limit, () => {
+    const to = (label, icon, path) => ({ label, hint: several ? `Go to, ${N.name}` : "Go to", icon, run: () => go(`${N.link}${path}`) });
+    return [...(everywhere("administrator") ? [...(reached(N) ? [{ label: "New machine", hint: several ? `Action, ${N.name}` : "Action", icon: "plus", run: () => newVm(N) }] : []), to("Import a machine", "save", "/imports"), ...(N.base ? [] : [to("Users", "user", "/users")]), to("Audit", "log", "/audit")] : []),
+      ...(N.base ? [{ ...to("Machines", "node", ""), run: () => go(N.home) }] : []), to("ISO images", "iso", "/isos"), to("Backups", "save", "/backups"),
+      ...(everywhere() ? [to("Networks", "network", "/networks"), to("Storage", "module", "/storage"), to("Cluster", "cluster", "/cluster"), to("Modules", "module", "/modules"), ...(N.base ? [] : [to("Paired nodes", "node", "/nodes")]), to("Alerts", "alert", "/alerts")] : [])];
+  });
+  const list = [{ label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") }, ...fleet.list().flatMap(places), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
+  const where = (v) => (several ? `${v.id}, ${v.home.name}` : String(v.id));
+  const open = fleet.vms().map((v) => ({ label: v.settings.name, hint: `${reached(v.home) ? statusName(v.status) : "Not reachable"}, ${where(v)}`, icon: "vm", run: () => go(v.href) }));
+  const acts = fleet.vms().flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled !== false).map((a) => ({ label: `${a.label.replace("…", "")} ${v.settings.name}`, hint: where(v), icon: a.icon, run: a.run })));
   return [...open, ...list, ...acts];
 }
 
@@ -614,25 +697,27 @@ async function refresh() {
   if (busy) { again = true; return; }
   busy = true;
   const mine = shell;
+  // Not only on the node of this page.
+  S.whole = limitTo(null, everywhere);
   try {
     const side = Date.now() - slow > 6000;
     if (side) slow = Date.now();
-    const keys = ["node", "vms", "tasks", "history", ...(side && everywhere() ? ["cluster", "modules", "nodes", "alerts"] : [])];
+    const keys = ["node", "vms", "tasks", "history", ...(side && S.whole ? ["cluster", "modules", "nodes", "alerts"] : []), ...(S.whole ? ["fleet"] : [])];
     // Without the drive of the backups everything else keeps working.
     const extra = side ? api("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })) : null;
     const got = await Promise.all(keys.map((k) => api(`/${k}`)));
     if (extra) S.backups = await extra;
     // Not waited for: a drive that does not answer must not hold up the page.
-    if (side) loadStorage().catch(() => {});
+    if (side) loadStorage(S).catch(() => {});
     if (mine === shell) {
       keys.forEach((k, i) => { S[k] = got[i]; });
+      adopt(S);
+      const other = fleet.update(S.fleet?.nodes ?? []);
       shell.lost.hidden = true;
-      shell.blind.hidden = !S.node.audit_failing;
-      shell.side.update();
-      shell.dock.update();
-      await page.update();
-      page.shown = true;
-      shell.main.classList.remove("loading");
+      // The first page changes with the nodes there are, and one of a node may no longer be there.
+      if (other && (page.all !== undefined || page.of.base)) route();
+      else await redraw();
+      refreshFar(page.of);
     }
   } catch (e) {
     if (mine === shell && shell) shell.lost.hidden = !(e instanceof TypeError);
@@ -642,18 +727,83 @@ async function refresh() {
   if (again) { again = false; refresh(); }
 }
 
+function pageOf(S, hash) {
+  const vm = /^#\/vm\/(\d+)$/.exec(hash);
+  if (vm) return vmPage(S, Number(vm[1]));
+  if (!S.base) {
+    if (hash === "#/nodes" && everywhere()) return nodesPage(S);
+    if (hash === "#/users" && everywhere("administrator")) return usersPage(S);
+    if (hash === "#/users/company" && everywhere("administrator")) return companyPage(S);
+    if (hash === "#/account") return accountPage(S);
+  }
+  const page = hash === "#/isos" ? isosPage(S) : hash === "#/imports" && everywhere("administrator") ? importsPage(S) : hash === "#/backups" ? backupsPage(S, (id) => nameOf(id, S)) : hash === "#/backups/copy" && everywhere() ? copiesPage(S) : hash === "#/networks" && everywhere() ? networksPage(S) : hash === "#/audit" && everywhere("administrator") ? auditPage(S) : hash === "#/storage" && everywhere() ? storagePage(S) : hash === "#/cluster" && everywhere() ? clusterPage(S) : hash === "#/modules" && everywhere() ? modulesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : null;
+  const all = !S.base && hash !== "#/local" && fleet.several();
+  return page ?? { ...nodePage(S, all), all };
+}
+
+/** What is done on another node is recorded here and there. */
+function warnUnrecorded(N) {
+  const deaf = [...new Set([S, N])].filter((x) => x.node?.audit_failing === true);
+  shell.blind.hidden = !deaf.length;
+  const text = `What is done now is not being recorded${fleet.several() ? ` on ${deaf.map((x) => x.name).join(" and ")}` : ""}: the audit log cannot be written.`;
+  if (deaf.length && shell.blind.textContent !== text) shell.blind.textContent = text;
+}
+
+async function redraw() {
+  shell.el.classList.toggle("one", !fleet.several());
+  shell.side.update();
+  shell.dock.update();
+  shell.where.update(page.of);
+  warnUnrecorded(page.of);
+  try { await page.update(); } catch (e) {
+    // What another node answers does not stop the rest.
+    if (!page.of.base || !(e instanceof TypeError)) throw e;
+    console.error(e);
+  }
+  page.shown = true;
+  shell.main.classList.remove("loading");
+}
+
+/** The node of the page is read like this one, but without anything waiting for it. */
+async function refreshFar(N) {
+  if (!N?.base || N.busy || !reached(N)) return;
+  N.busy = true;
+  const mine = shell, signal = AbortSignal.timeout(8000), began = Date.now();
+  const take = (keys) => Promise.all(keys.map(async (k) => [k, await api(`${N.base}/${k}`, { signal })])).then((got) => { for (const [k, v] of got) N[k] = v; adopt(N); });
+  try {
+    await take(["node", "vms", "tasks", "history"]);
+    [N.read, N.at] = [began, Date.now()];
+    if (began - (N.slow ?? 0) > 6000) {
+      loadStorage(N).catch(() => {});
+      const extra = api(`${N.base}/backups`, { signal }).catch((e) => ({ ...blank().backups, policy: N.backups.policy, error: e.message }));
+      await take(["cluster", "modules", "nodes", "alerts"]);
+      N.backups = await extra;
+      N.slow = began;
+    }
+    adopt(N);
+    if (mine === shell && page?.of === N) await redraw();
+  } catch (e) { if (e instanceof TypeError) console.error(e); /* whether it is there comes with the rest */ }
+  N.busy = false;
+}
+
 function route() {
   if (!shell) return;
   page?.stop?.();
-  const hash = location.hash || "#/";
-  const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage(S, nameOf) : hash === "#/backups/copy" && everywhere() ? copiesPage() : hash === "#/networks" && everywhere() ? networksPage(S) : hash === "#/storage" && everywhere() ? storagePage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/users/company" && everywhere("administrator") ? companyPage(S) : hash === "#/audit" && everywhere("administrator") ? auditPage() : hash === "#/account" ? accountPage(S) : nodePage();
+  // `#/node/NAME/…` is the page `#/…` of another node.
+  const far = /^#\/node\/([^/]+)(\/.*)?$/.exec(location.hash), N = far ? fleet.byName(far[1]) : S;
+  const hash = far ? `#${far[2] ?? "/local"}` : location.hash || "#/";
+  limitTo(N?.limit);
+  if (far && !(N?.node && N.history)) page = waitingPage(far[1], route);
+  else page = pageOf(N, hash);
+  page.of = N ?? S;
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");
   if (!S.node) { shell.main.classList.add("loading"); refresh(); return; }
   shell.side.update();
-  slow = 0;
+  shell.where.update(page.of);
+  warnUnrecorded(page.of);
+  slow = page.of.slow = 0;
   attempt(Promise.resolve(page.update())).then(refresh);
 }
 
@@ -661,15 +811,15 @@ const logout = async () => { await api("/logout", { method: "POST" }).catch(() =
 
 function start() {
   const side = sidebar(), tasks = dock(), main = h("main");
-  const lost = h("div", { class: "lost", role: "alert", hidden: true }, "No connection to the server. Retrying. Your machines keep running.");
-  const blind = h("div", { class: "lost blind", role: "status", hidden: true }, "What is done now is not being recorded: the audit log cannot be written.");
+  const blind = h("div", { class: "lost blind", role: "status", hidden: true });
+  const where = whereabouts(), lost = h("div", { class: "lost", role: "alert", hidden: true }, "No connection to the server. Retrying. Your machines keep running.");
   const el = h("div", { class: "shell" }, h("div", { class: "top" },
     btn(icon("menu"), () => el.classList.toggle("open"), "square drawer", { "aria-label": "Inventory", "aria-controls": "side" }),
     h("a", { class: "brand", href: "#/" }, icon("hive"), "Oxhive"),
     h("button", { type: "button", class: "search", onclick: () => palette(commands) }, icon("search"), h("span", { class: "grow" }, "Search or run an action"), h("kbd", {}, "Ctrl K")),
-    h("a", { class: "btn plain", href: "#/account", title: "My account" }, icon("user"), me().user), btn("Log out", logout, "plain")), side.el, h("div", { class: "center" }, lost, blind, main, tasks.el));
+    h("a", { class: "btn plain", href: "#/account", title: "My account" }, icon("user"), me().user), btn("Log out", logout, "plain")), side.el, h("div", { class: "center" }, lost, blind, where.el, main, tasks.el));
   main.addEventListener("pointerdown", () => el.classList.remove("open"));
-  shell = { el, side, dock: tasks, main, lost, blind };
+  shell = { el, side, dock: tasks, main, lost, blind, where };
   root.replaceChildren(el);
   sayEnding();
   route();
@@ -680,6 +830,8 @@ function showLogin() {
   page = shell = null;
   // The next user may see less than this one.
   Object.assign(S, blank());
+  fleet.forget();
+  limitTo(null);
   document.querySelectorAll("dialog").forEach((d) => d.close());
   const error = h("p", { class: "error", role: "alert" });
   const code = field("Code", "code", { required: false, autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" });

@@ -32,11 +32,11 @@ export function alertsPage(S) {
     select("For", "minutes", [[60, "1 hour"], [240, "4 hours"], [1440, "1 day"], [10080, "1 week"], [43200, "30 days"]], 240),
     field("Reason", "reason", { required: false, maxlength: 200, autocomplete: "off" }),
     h("p", { class: "muted" }, "It is still shown here. If it is still wrong when the silence ends, the message is sent then."),
-  ], "Silence", (f) => run("/alerts/silences", { method: "POST", body: { target, minutes: Number(f.get("minutes")), reason: f.get("reason") } }));
+  ], "Silence", (f) => run(`${S.base}/alerts/silences`, { method: "POST", body: { target, minutes: Number(f.get("minutes")), reason: f.get("reason") } }));
   const menu = (a) => [
     { label: "Silence…", icon: "pause", run: () => silence(a.key, `${a.title}. No messages about this will be sent.`) },
     { label: "Silence all like this…", icon: "pause", run: () => silence(a.key.split(":")[0], `No messages will be sent about: ${label(a.key.split(":")[0])}.`) },
-    ...(a.acceptable ? [{ label: "It is meant to be stopped", icon: "stop", run: () => attempt(run(`/alerts/${encodeURIComponent(a.key)}/accept`, { method: "POST" })) }] : []),
+    ...(a.acceptable ? [{ label: "It is meant to be stopped", icon: "stop", run: () => attempt(run(`${S.base}/alerts/${encodeURIComponent(a.key)}/accept`, { method: "POST" })) }] : []),
   ];
 
   const alerts = table({
@@ -56,7 +56,7 @@ export function alertsPage(S) {
       { id: "target", label: "Silenced", value: (s) => label(s.target) },
       { id: "until", label: "Until", value: (s) => s.until, cell: (s) => date(s.until) },
       { id: "reason", label: "Reason", hide: "narrow", value: (s) => s.reason },
-      { id: "act", label: "", value: () => 0, cell: (s) => everywhere("operator") && btn("End now", () => attempt(run(`/alerts/silences/${s.id}`, { method: "DELETE" })), "plain") },
+      { id: "act", label: "", value: () => 0, cell: (s) => everywhere("operator") && btn("End now", () => attempt(run(`${S.base}/alerts/silences/${s.id}`, { method: "DELETE" })), "plain") },
     ],
     empty: () => h("p", {}, "Nothing is silenced."),
   });
@@ -71,7 +71,7 @@ export function alertsPage(S) {
       { id: "last", label: "Last sent", hide: "medium", value: (d) => d.last_sent ?? 0, cell: (d) => (d.last_sent ? date(d.last_sent) : "Never") },
       { id: "queued", label: "Waiting", num: true, value: (d) => d.queued },
       { id: "dropped", label: "Lost", num: true, hide: "medium", value: (d) => d.dropped },
-      { id: "act", label: "", value: () => 0, cell: (d) => everywhere("administrator") && btn("Send a test", () => ask("Send a test", `A test message is sent to ${d.target}.`, "Send", () => run(`/alerts/destinations/${encodeURIComponent(d.name)}/test`, { method: "POST" })), "plain") },
+      { id: "act", label: "", value: () => 0, cell: (d) => everywhere("administrator") && btn("Send a test", () => ask("Send a test", `A test message is sent to ${d.target}.`, "Send", () => run(`${S.base}/alerts/destinations/${encodeURIComponent(d.name)}/test`, { method: "POST" })), "plain") },
     ],
     empty: () => h("p", {}, "Alerts are only shown here: nobody is told. Add a webhook or a mail server to ", h("b", {}, S.alerts.data?.config_file ?? "watch.toml"), " and restart the module."),
   });
