@@ -24,6 +24,7 @@ import { isosPage } from "./images.js";
 import { filesPage } from "./files.js";
 import { looksPage } from "./looks.js";
 import { screenPage } from "./machine.js";
+import { containerImagesPage, containerPage, containerSigns } from "./containers.js";
 import { nameOf } from "./machines.js";
 import { nodesPage, pair } from "./migrate.js";
 import { networksPage } from "./networks.js";
@@ -46,6 +47,8 @@ export const PAGES = [
     acts: (N) => acts({ label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
   { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, find: "firewall vlan bridge rules groups switch" },
   { path: "/isos", label: "Images", tab: "Installation discs", icon: "iso", group: 1, needs: anyone, make: isosPage, find: "iso upload cd dvd" },
+  { path: "/containers/images", label: "Container images", under: "/isos", needs: (N) => all() && N.containers.state !== "absent", make: containerImagesPage, find: "docker oci registry volumes" },
+  { path: "/containers", match: /^\/containers\/(\d+)$/, label: "Container", under: "/", hidden: true, needs: anyone, make: containerPage, sign: containerSigns },
   { path: "/imports", label: "Import", tab: "Disk images", under: "/isos", needs: admin, make: importsPage, find: "ova vmdk qcow2 vhd vmware import upload" },
 
   { path: "/backups", label: "Backups", icon: "past", group: 2, needs: anyone, make: (N) => backupsPage(N, (id) => nameOf(id, N)), find: "restore copy schedule encryption",

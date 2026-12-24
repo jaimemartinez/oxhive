@@ -534,6 +534,29 @@ tr.within .origin { display: none; }
 .looks ul { margin: 4px 0 4px 18px; }
 .looks summary { cursor: pointer; color: var(--muted); }
 
+/* Containers */
+.box-view { margin-bottom: 20px; }
+.box-view .tabs { margin-bottom: 6px; }
+.box-view .tabs [aria-selected="true"] { color: var(--text); background: var(--fill); }
+.box-term, .box-log { height: min(60dvh, 520px); border-radius: 4px; background: #000; color: #d6d6da; overflow: auto; }
+.box-term { position: relative; overflow: hidden; }
+.box-term.relinking > * { opacity: .5; }
+.box-term.relinking::after { content: "Connecting again"; position: absolute; inset: auto 0 0; padding: 8px; background: var(--raised); color: var(--text); text-align: center; }
+.box-term > :not(.box-off) { height: 100%; }
+.box-log { margin: 0; padding: 10px 12px; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.box-log.empty::before { content: "It has written nothing yet"; color: #9a9aa0; }
+.box-off { height: 100%; display: grid; place-content: center; justify-items: center; gap: 10px; padding: 16px; color: #9a9aa0; text-align: center; }
+.box-off .btn { color: var(--text); }
+/* The lines already fit. */
+.box-term .term { overflow-x: hidden; }
+.box-title { margin: 26px 0 8px; }
+.fields.inner { padding: 0; }
+.several { display: grid; gap: 8px; }
+.several .row, .several .parts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.several .row > .parts { flex: 1; }
+.several .parts :is(input:not([type=checkbox]), select) { flex: 1 1 110px; min-width: 0; }
+.several .parts[data-kind=port] :is(input:not([type=checkbox]), select) { flex-basis: 74px; }
+
 /* Capacity: advice, what if and costs, also on paper */
 .capacity h2 { margin: 22px 0 6px; }
 .capacity h3 { margin: 0; font-size: inherit; font-weight: 600; overflow-wrap: anywhere; }
@@ -555,6 +578,9 @@ tr.within .origin { display: none; }
 .trend .limit { stroke: var(--edge); stroke-dasharray: 3 3; }
 .trend .fan { fill: var(--warn); fill-opacity: .3; }
 .calm { padding: 18px 0; }
+.later dl { max-width: 80ch; }
+.later dl > div { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 12px; padding: 4px 0; }
+.later dt { color: var(--muted); }
 .order, .order li { list-style: decimal outside; }
 .ask { display: grid; gap: 9px; max-width: 440px; margin-top: 14px; }
 .ask .fields { padding: 0; }

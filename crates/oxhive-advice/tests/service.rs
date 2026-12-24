@@ -17,6 +17,10 @@ struct Fake {
     machines: u32,
     history: BTreeMap<&'static str, String>,
     broken: AtomicBool,
+    /// It was just installed: nothing was measured.
+    blank: AtomicBool,
+    /// The machines are others, with the same numbers.
+    others: AtomicBool,
     /// Machines that were deleted.
     gone: Mutex<Vec<u32>>,
     told: Mutex<Vec<(String, Value)>>,
@@ -42,10 +46,15 @@ async fn answer(State(f): S, Path(path): Path<String>, Query(q): Query<BTreeMap<
     if f.broken.load(Ordering::Relaxed) && path != "node" {
         return (StatusCode::INTERNAL_SERVER_ERROR, "no").into_response();
     }
+    if path.ends_with("/metrics") && f.blank.load(Ordering::Relaxed) {
+        let mut v: Value = serde_json::from_str(&f.history[q["range"].as_str()]).unwrap();
+        v["series"].as_object_mut().unwrap().values_mut().filter(|s| !s.is_null()).for_each(|s| *s = json!({ "average": vec![Value::Null; s["average"].as_array().unwrap().len()], "highest": vec![Value::Null; s["highest"].as_array().unwrap().len()] }));
+        return Json(v).into_response();
+    }
     if path.ends_with("/metrics") {
         return ([("content-type", "application/json")], f.history[q["range"].as_str()].clone()).into_response();
     }
-    let vm = |id: u32| json!({ "id": id, "settings": { "name": format!("m{id}"), "cores": 8, "memory_mib": 16384, "iso": null, "networks": [{ "mode": "user" }], "autostart": null }, "status": "running", "template": false, "disks": [{ "size_gib": 50 }] });
+    let vm = |id: u32| json!({ "id": id, "identity": if f.others.load(Ordering::Relaxed) { "second" } else { "first" }, "settings": { "name": format!("m{id}"), "cores": 8, "memory_mib": 16384, "iso": null, "networks": [{ "mode": "user" }], "autostart": null }, "status": "running", "template": false, "disks": [{ "size_gib": 50 }] });
     Json(match path.as_str() {
         "node" => json!({ "hostname": "hive", "cores": 64, "memory_total": u64::from(f.machines) * (20 << 30) }),
         "vms" => (0..f.machines).map(|i| 100 + i).filter(|id| !f.gone.lock().unwrap().contains(id)).map(vm).collect(),
@@ -59,7 +68,7 @@ async fn answer(State(f): S, Path(path): Path<String>, Query(q): Query<BTreeMap<
 }
 
 async fn begin(machines: u32) -> (Arc<Fake>, Arc<Service>, PathBuf, std::net::SocketAddr) {
-    let f = Arc::new(Fake { machines, history: ["detail", "month"].map(|r| (r, history(r))).into(), broken: false.into(), gone: Mutex::default(), told: Mutex::default() });
+    let f = Arc::new(Fake { machines, history: ["detail", "month"].map(|r| (r, history(r))).into(), broken: false.into(), blank: false.into(), others: false.into(), gone: Mutex::default(), told: Mutex::default() });
     let notices = post(async |State(f): S, h: axum::http::HeaderMap, Json(v): Json<Value>| {
         if f.broken.load(Ordering::Relaxed) {
             return (StatusCode::BAD_REQUEST, Json(json!({ "message": "There is nobody to tell" }))).into_response();
@@ -149,6 +158,35 @@ async fn a_node_that_has_not_measured_itself_is_not_full() {
     s.round().await;
     let v = s.view();
     assert!(keys(&v).is_empty() && v["at"].is_null() && v["problems"][0].as_str().unwrap().contains("not measured itself yet"), "{v}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn another_machine_with_the_same_number_begins_again() {
+    let (f, s, dir, _) = begin(1).await;
+    s.round().await;
+    let large = |v: &Value| v["advice"].as_array().unwrap().iter().find(|a| a["key"] == "large:100").map(|a| a["action"]["uid"].clone());
+    assert_eq!(large(&s.view()), Some(json!("first")), "{}", s.view());
+    // The new one has done nothing yet.
+    f.others.store(true, Ordering::Relaxed);
+    f.blank.store(true, Ordering::Relaxed);
+    s.round().await;
+    assert_eq!(large(&s.view()), None, "{}", s.view());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn one_just_installed_is_looked_at_again_before_a_day() {
+    let (f, s, dir, _) = begin(1).await;
+    f.blank.store(true, Ordering::Relaxed);
+    s.round().await;
+    let v = s.view();
+    assert!(v["since"].is_null() && v["resources"][0]["points"] == json!([]), "{v}");
+    assert!(v["resources"][0]["text"].as_str().unwrap().contains("nothing was measured yet"), "{v}");
+    f.blank.store(false, Ordering::Relaxed);
+    s.round().await;
+    let v = s.view();
+    assert!(v["since"].as_u64().is_some_and(|d| d < now() / DAY) && v["resources"][0]["points"] != json!([]), "{v}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

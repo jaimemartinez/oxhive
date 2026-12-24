@@ -136,7 +136,7 @@ pub fn outlook(days: &[(u32, f64)], level: f64, limit: f64, now: u64, said: bool
     }
     if all.len() + 1 < LEAST {
         let have = if all.is_empty() { usize::from(days.len() >= DAYS) } else { all.len() + 1 };
-        return unknown(Some(today + 7 * (LEAST - have) as u32), format!("it takes {LEAST} weeks of history, and there are {have}"));
+        return unknown(Some(today + 7 * (LEAST - have) as u32), format!("it takes {LEAST} weeks of history{}", match have { 0 => String::new(), 1 => ", and there is 1".into(), n => format!(", and there are {n}") }));
     }
     // Once is an event and not growth. Twice is how it grows.
     let mid = median(&mut all.iter().map(|c| c.1).collect::<Vec<_>>());
@@ -152,7 +152,13 @@ pub fn outlook(days: &[(u32, f64)], level: f64, limit: f64, now: u64, said: bool
     let weekly = mean(rates);
     // Where its highest days are now, and not only today.
     let (_, (at, middle)) = weeks[0];
-    let start = level.max(middle + weekly / 7.0 * (f64::from(today) - at) + crest(days, &weeks, weekly, today, jump.map(|j| j.0)));
+    let usually = middle + weekly / 7.0 * (f64::from(today) - at);
+    let odd_week = jump.map(|j| j.0);
+    // Somebody has just made room: it counts from today, and not once the week is over. How low it
+    // goes in a usual week, if it is cleaned in each one, is the crest seen upside down.
+    let (low_days, low_weeks) = (days.iter().map(|d| (d.0, -d.1)).collect::<Vec<_>>(), weeks.iter().map(|w| (w.0, (w.1.0, -w.1.1))).collect::<Vec<_>>());
+    let freed = usually - level > crest(&low_days, &low_weeks, -weekly, today, odd_week) + 5.0 * usual + 0.01 * limit;
+    let start = if freed { level } else { level.max(usually + crest(days, &weeks, weekly, today, odd_week)) };
     let horizon = FARTHEST.min(2 * (k + 1));
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
     let mut arrivals: Vec<f64> = (0..DRAWS).map(|_| {
@@ -225,6 +231,21 @@ mod tests {
         let days: Vec<_> = (390..=from).map(|d| (d, f64::from(d))).collect();
         assert!(!matches!(outlook(&days, 400.0, 1000.0, later, false), Outlook::Unknown { .. }));
         assert!(matches!(outlook(&line(100, f64::from)[..90], 390.0, 500.0, NOW, false), Outlook::Unknown { from: None, .. }), "stale");
+    }
+
+    #[test]
+    fn what_is_freed_counts_from_the_same_day() {
+        let full = line(140, |d| 500.0 + f64::from(d));
+        let ends = |days: &[(u32, f64)], level| match outlook(days, level, 950.0, NOW, true) { Outlook::Ends { mid, .. } => mid, o => panic!("{o:?}") };
+        assert!((445..=455).contains(&ends(&full, 900.0)));
+        let freed = line(140, |d| if d < 400 { 500.0 + f64::from(d) } else { 850.0 });
+        assert!((495..=505).contains(&ends(&freed, 850.0)), "{}", ends(&freed, 850.0));
+        // Cleaned each Sunday, the Sunday is not news.
+        let weekly = line(140, |d| 500.0 + f64::from(d) + f64::from((d + 6) % 7) * 4.0);
+        let (before, clean) = (ends(&weekly[..140], weekly[139].1), ends(&weekly, weekly[140].1));
+        assert!(before.abs_diff(clean) <= 3, "{before} {clean}");
+        // As much room as it had is beyond what can be seen.
+        assert!(matches!(outlook(&line(140, |d| if d < 400 { 500.0 + f64::from(d) } else { 100.0 }), 100.0, 950.0, NOW, true), Outlook::Steady { .. }));
     }
 
     #[test]

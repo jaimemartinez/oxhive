@@ -37,7 +37,7 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
             echo "/var/lib/oxhive/logs/vm.log (readable by root)."
         else
             # An upgrade: the machines keep running meanwhile. What was stopped stays stopped.
-            for unit in oxhive-volumes.service oxhive.service oxhive-net.service; do
+            for unit in oxhive-volumes.service oxhive-box.service oxhive.service oxhive-net.service; do
                 if systemctl is-active --quiet "$unit"; then
                     deb-systemd-invoke restart "$unit" >/dev/null || true
                 fi

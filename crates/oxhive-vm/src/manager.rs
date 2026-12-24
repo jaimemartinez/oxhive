@@ -24,6 +24,7 @@ use tokio::process::Command;
 
 mod autostart;
 mod backup;
+mod boxes;
 mod brake;
 mod guest;
 mod ha;
@@ -185,6 +186,10 @@ impl VmView {
         &self.vm.settings
     }
 
+    pub fn identity(&self) -> Option<&str> {
+        self.vm.identity.as_deref()
+    }
+
     /// The cards that were taken from it when it was isolated.
     pub fn isolated(&self) -> Option<&Vec<crate::model::Card>> {
         self.vm.isolated.as_ref()
@@ -244,6 +249,7 @@ pub struct Manager {
     pub nodes: Nodes,
     moves: Mutex<BTreeMap<String, Arc<migrate::Move>>>,
     ports: ports::Ports,
+    boxes: boxes::Boxes,
     ha: ha::Ha,
     shared: shared::Shared,
     on_release: std::sync::OnceLock<Release>,
@@ -387,6 +393,7 @@ impl Manager {
             autostart: Default::default(),
             storage,
             ports: Default::default(),
+            boxes: Default::default(),
             ha,
             shared,
             on_release: Default::default(),
@@ -424,7 +431,11 @@ impl Manager {
         self.vms.read().unwrap().values().cloned().collect()
     }
 
-    fn save(&self, entry: &Entry, vm: Vm) -> Result<()> {
+    fn save(&self, entry: &Entry, mut vm: Vm) -> Result<()> {
+        // Its number may be of another one later.
+        if vm.identity.is_none() {
+            vm.identity = crate::auth::random_hex(16).ok();
+        }
         write_atomic(&self.vm_dir(vm.id).join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         *entry.vm.write().unwrap() = vm;
         self.check_ports();
@@ -667,7 +678,7 @@ impl Manager {
     /// Also of one that is being deleted and is no longer on the list.
     pub fn name_of(&self, id: u32) -> Option<String> {
         let gone = || serde_json::from_slice::<Vm>(&std::fs::read(self.vm_dir(id).join("config.json")).ok()?).ok();
-        self.entry(id).ok().map(|e| e.vm()).or_else(gone).map(|v| v.settings.name)
+        self.entry(id).ok().map(|e| e.vm()).or_else(gone).map(|v| v.settings.name).or_else(|| self.known_box(id).map(|v| v.settings.name))
     }
 
     pub fn on_release(&self, f: Release) {

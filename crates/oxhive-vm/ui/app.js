@@ -11,13 +11,14 @@ import { activity } from "./activity.js";
 import { nav, pathFor, subnav } from "./nav.js";
 import { nodePage } from "./overview.js";
 import { vmPage } from "./machine.js";
+import { containerActions, containerRows, mayContain, newContainer } from "./containers.js";
 import { makers, newVm } from "./create.js";
 import { actions, go } from "./machines.js";
 
 const root = document.getElementById("app");
 /** Last data received; every view draws from here. One of these for each node: a function that takes
  * an `S` or an `N` is about that node, and `base` and `link` begin its requests and its addresses. */
-const blank = () => ({ base: "", link: "#", home: "#/local", state: "ok", node: null, vms: [], tasks: [], backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" }, storage: [], alerts: null, nodes: { nodes: [], moves: [] } });
+const blank = () => ({ base: "", link: "#", home: "#/local", state: "ok", node: null, vms: [], tasks: [], backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" }, storage: [], alerts: null, containers: { state: "absent" }, nodes: { nodes: [], moves: [] } });
 const S = blank();
 fleet.begin(S, blank);
 
@@ -32,6 +33,10 @@ function commands() {
   const open = fleet.vms().map((v) => ({ kind: "Machines", label: v.settings.name, id: v.href, hint: [reached(v.home) ? statusName(v.status) : "Not reachable", where(v), ...(v.settings.tags ?? [])].join(", "), icon: "vm", run: () => go(v.href) }));
   const acts = fleet.vms().flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled).map((a) => ({ kind: a.danger ? "With loss" : "Actions", of: true, label: `${a.label.replace("…", "")}: ${v.settings.name}`, hint: where(v), icon: a.icon, run: a.run })));
   const make = makers().length ? [{ kind: "Actions", label: "New machine…", find: "create vm install", hint: "", keys: "Alt N", icon: "plus", run: () => newVm(N) }] : [];
+  const boxes = fleet.list().flatMap(containerRows);
+  open.push(...boxes.map((c) => ({ kind: "Machines", label: c.name, id: c.href, hint: `Container, ${where(c)}`, icon: "box", run: () => go(c.href) })));
+  acts.push(...boxes.flatMap((c) => containerActions(c).filter((a) => !a.why).map((a) => ({ kind: a.danger ? "With loss" : "Actions", of: true, label: `${a.label.replace("…", "")}: ${c.name}`, hint: where(c), icon: a.icon, run: a.run }))));
+  if (mayContain(N)) make.push({ kind: "Actions", label: "New container…", find: "create docker oci lxc", hint: "", icon: "plus", run: () => newContainer(N) });
   return [...make, ...places, ...open, ...acts, { kind: "Actions", label: "Log out", hint: "", icon: "exit", run: logout }];
 }
 
@@ -52,7 +57,7 @@ async function refresh() {
   try {
     const side = Date.now() - slow > 6000;
     if (side) slow = Date.now();
-    const keys = ["node", "vms", "tasks", ...(side && S.whole ? ["cluster", "modules", "nodes", "alerts"] : []), ...(S.whole ? ["fleet"] : [])];
+    const keys = ["node", "vms", "tasks", "containers", ...(side && S.whole ? ["cluster", "modules", "nodes", "alerts"] : []), ...(S.whole ? ["fleet"] : [])];
     // Without the drive of the backups everything else keeps working.
     const extra = side ? get("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })) : null;
     const got = await Promise.all(keys.map((k) => get(`/${k}`)));
@@ -139,6 +144,8 @@ async function refreshFar(N) {
   const take = (keys) => Promise.all(keys.map(async (k) => [k, await api(`${N.base}/${k}`, { signal })])).then((got) => { for (const [k, v] of got) N[k] = v; adopt(N); });
   try {
     await take(["node", "vms", "tasks"]);
+    // One of an older version does not have them.
+    N.containers = await api(`${N.base}/containers`, { signal }).catch(() => blank().containers);
     [N.read, N.at] = [began, Date.now()];
     if (began - (N.slow ?? 0) > 6000) {
       loadStorage(N).catch(() => {});

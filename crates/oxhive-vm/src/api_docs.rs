@@ -66,6 +66,18 @@ const ABOUT: &[(&str, &str)] = &[
     ("POST /vms/{id}/backups/policy/preview", "The same for one machine"),
     ("GET /backups/{backup}/trial/screen", "The screen of the test of a backup, as a PNG image"),
     ("GET /isos", "The ISO images"),
+    ("GET /containers", "The containers: `state` is `ok` and `data` has them, `absent` if the module is not on this node, or `error` with a `message`"),
+    ("GET /containers/status", "Whether containers can run on this node and, if not, why; the free space and the download under way"),
+    ("GET /containers/images", "The images on this node, and the containers made from each"),
+    ("GET /containers/systems", "The systems that can be downloaded, asked to the server of images"),
+    ("GET /containers/volumes", "The volumes, with the container that has each"),
+    ("GET /containers/{id}", "A container: settings, state and use. The values of its secrets are never given"),
+    ("GET /containers/{id}/logs", "What it wrote, in base64, and `next` to ask for what follows"),
+    ("GET /containers/{id}/metrics", "The use of the container over a time: average and highest of each point, null if it was not measured"),
+    ("GET /containers/{id}/terminal/{term}", "What the terminal wrote from the byte `at`, in base64. It waits up to 20 seconds for something new"),
+    ("POST /containers/{id}/terminal/{term}", "Type in a terminal: `data` is what was typed, in base64"),
+    ("PUT /containers/{id}/terminal/{term}", "Tell the size of the page to a terminal"),
+    ("DELETE /containers/{id}/terminal/{term}", "Close a terminal"),
     ("GET /tasks", "The last tasks, from new to old"),
     ("GET /tasks/{id}", "A task: `state` is `running`, `ok` or `error`, and then `message` says why"),
     ("POST /vms/{id}/input", "Type or use the mouse in the machine"),
@@ -73,6 +85,7 @@ const ABOUT: &[(&str, &str)] = &[
 
 const GROUPS: &[(&str, &[&str])] = &[
     ("Machines", &["/vms"]),
+    ("Containers", &["/containers"]),
     ("Backups", &["/backups"]),
     ("Images", &["/isos", "/imports"]),
     ("Storage and networks", &["/storage", "/networks"]),
@@ -109,6 +122,8 @@ With the certificate that Oxhive makes for itself, give curl a copy of it that y
   enough, `404` that it does not exist or that the token does not see it, `409` that it cannot be done
   now, and `400` or `422` that something in the request is wrong.
 - A request that changes something with a cookie instead of a token needs the header `x-oxhive: 1`.
+- The number of a machine is used again after it is deleted. With `?machine=IDENTITY`, the `identity` that
+  `/api/vms` gives, any route of a machine answers `409` and does nothing if the number is of another one.
 - Sizes are in bytes, unless their name ends in `_mib` or `_gib`, and times in Unix seconds.
 - Lists carry an `ETag`. Whoever asks for the same one often sends it back in `If-None-Match`, and gets a
   `304` without a body while nothing changes. With `Accept-Encoding: gzip`, answers are compressed.
@@ -271,6 +286,8 @@ fn renamed(name: &str, attributes: &str) -> String {
     }
 }
 
+const BOXES: &str = "oxhive_box/proto.rs";
+
 impl Code {
     fn read() -> Self {
         fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
@@ -290,13 +307,16 @@ impl Code {
         let rule = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxhive-backup/src/retention.rs");
         out.insert("retention.rs".into(), std::fs::read_to_string(rule).unwrap().replace("\r\n", "\n"));
         out.remove("api_docs.rs");
+        // The settings of a container are of its own module, where they have a shorter name.
+        let text = std::fs::read_to_string(root.join("../../oxhive-box/src/proto.rs")).unwrap().replace("\r\n", "\n");
+        out.insert(BOXES.into(), text.replace("pub struct Settings {", "pub struct BoxSettings {"));
         Self(out)
     }
 
     /// The routes behind `authorize`, with what their handlers take and answer.
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
-        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("advice.rs", "pub fn bridge()", "\n}")] {
+        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("advice.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {
@@ -349,7 +369,8 @@ impl Code {
             ["struct", "enum"].iter().find_map(|word| Some((text.find(&format!("{word} {name} {{"))?, *word)))
         };
         let good = |file: &String| found(file).is_some_and(|(at, _)| self.0[file][..at].rsplit("\n}").next().unwrap().contains("Deserialize"));
-        let all: Vec<&String> = self.0.keys().filter(|f| good(f)).collect();
+        let near = |f: &str| f != BOXES || ["containers.rs", BOXES].contains(&file);
+        let all: Vec<&String> = self.0.keys().filter(|f| near(f) && good(f)).collect();
         let imported = |f: &&&String| {
             let module = f.trim_end_matches(".rs").split('/').next().unwrap();
             self.0[file].split("use ").skip(1).map(|u| u.split(';').next().unwrap()).any(|u| u.contains(&format!("{module}::")) && u.contains(name))

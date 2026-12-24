@@ -9,6 +9,7 @@ use crate::remote::{self, Caller};
 use crate::tasks::Task;
 use crate::tls::Secured;
 use crate::users::{Access, Role::{self, *}};
+use oxhive_box::proto::is_box;
 use axum::{
     Json,
     extract::{ConnectInfo, MatchedPath, Path, Query, RawPathParams, Request, State},
@@ -221,6 +222,37 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // Whatever the guest has on screen may be private.
     ("GET", "/vms/{id}/screen", Vm(Operator)),
     ("POST", "/vms/{id}/input", Vm(Operator)),
+    // Containers have numbers of their own, so the lists of machines of the users have them too.
+    ("GET", "/containers", Need::Some(Viewer)),
+    ("POST", "/containers", Node(Administrator)),
+    ("GET", "/containers/status", Node(Viewer)),
+    ("GET", "/containers/images", Node(Viewer)),
+    ("POST", "/containers/images", Node(Administrator)),
+    ("POST", "/containers/images/cancel", Node(Administrator)),
+    ("DELETE", "/containers/images/{image}", Node(Administrator)),
+    // It asks a server on the internet.
+    ("GET", "/containers/systems", Node(Administrator)),
+    ("GET", "/containers/volumes", Node(Viewer)),
+    ("POST", "/containers/volumes", Node(Administrator)),
+    ("DELETE", "/containers/volumes/{name}", Node(Administrator)),
+    ("GET", "/containers/{id}", Vm(Viewer)),
+    ("PUT", "/containers/{id}", Vm(Administrator)),
+    ("DELETE", "/containers/{id}", Vm(Administrator)),
+    ("POST", "/containers/{id}/power/{action}", Vm(Operator)),
+    // A program may write anything there, like on a screen.
+    ("GET", "/containers/{id}/logs", Vm(Operator)),
+    ("GET", "/containers/{id}/metrics", Vm(Viewer)),
+    ("POST", "/containers/{id}/terminal", Vm(Operator)),
+    ("GET", "/containers/{id}/terminal/{term}", Vm(Operator)),
+    ("POST", "/containers/{id}/terminal/{term}", Vm(Operator)),
+    ("PUT", "/containers/{id}/terminal/{term}", Vm(Operator)),
+    ("DELETE", "/containers/{id}/terminal/{term}", Vm(Operator)),
+    ("POST", "/containers/{id}/snapshots", Vm(Operator)),
+    ("DELETE", "/containers/{id}/snapshots/{name}", Vm(Operator)),
+    ("POST", "/containers/{id}/snapshots/{name}/rollback", Vm(Operator)),
+    ("POST", "/containers/{id}/copy", FromVm(Administrator)),
+    ("POST", "/containers/{id}/backups", Vm(Operator)),
+    ("POST", "/containers/{id}/backups/cancel", Vm(Operator)),
     ("GET", "/isos", Need::Some(Viewer)),
     ("PUT", "/isos/{name}", Node(Administrator)),
     ("DELETE", "/isos/{name}", Node(Administrator)),
@@ -274,7 +306,7 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
     let (from, method) = (address(&req), method.to_string());
     let forward = (path == audit::actions::ELSEWHERE).then(|| remote::forward(&app, &method, req.uri().path())).flatten();
     let asked = Asked { app: &app, who: &who, method: &method, path, params: &params, from, forward };
-    if let Err(e) = check(&app, &who, need, param).await {
+    if let Err(e) = check(&app, &who, need, path, param).await {
         asked.refused(&e).await;
         return e.into_response();
     }
@@ -283,7 +315,7 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
 }
 
 /// What a user does not see answers exactly like what does not exist.
-async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, param: impl Fn(&str) -> Option<&'a str>) -> Result<()> {
+async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, path: &str, param: impl Fn(&str) -> Option<&'a str>) -> Result<()> {
     let refuse = |m: &str| Err(Error { status: StatusCode::FORBIDDEN, message: m.into() });
     let access = &who.access;
     let role = match need {
@@ -298,8 +330,10 @@ async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, param: impl F
         Some(Need::Users | Node(_) | Here(_)) => return refuse("You only have access to some machines"),
         Some(Vm(role) | FromVm(role)) => {
             let id = param("id").unwrap_or_default();
-            if !id.parse().is_ok_and(|id| access.sees(id)) {
-                return Err(Error::not_found(format!("Machine {id} does not exist")));
+            // They share the lists of the users but not the numbers, so one is never taken for the other.
+            let boxes = path.starts_with("/containers/");
+            if !id.parse().is_ok_and(|id| access.sees(id) && is_box(id) == boxes) {
+                return Err(Error::not_found(format!("{} {id} does not exist", if boxes { "Container" } else { "Machine" })));
             }
             if matches!(need, Some(FromVm(_))) && !access.everywhere() {
                 return refuse("You only have access to some machines");
@@ -523,7 +557,7 @@ pub struct NewToken {
 /// An id that is free today would silently give access to whatever machine takes it later.
 pub(crate) fn check_vms(app: &App, who: &Access, access: &Access) -> Result<()> {
     for id in access.vms.iter().flatten() {
-        if !who.sees(*id) || app.manager.view(*id).is_err() {
+        if !who.sees(*id) || app.manager.view(*id).is_err() && !app.manager.has_box(*id) {
             return Err(Error::bad(format!("Machine {id} does not exist")));
         }
     }
@@ -656,6 +690,7 @@ mod tests {
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("containers.rs"), "pub fn router()", "\n}"));
         let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
         routes.sort();
         rules.sort();
@@ -664,10 +699,10 @@ mod tests {
         assert_eq!(rules.len(), RULES.len(), "a rule is repeated");
         for (_, path, need) in RULES {
             match need {
-                Vm(_) | FromVm(_) => assert!(path.starts_with("/vms/{id}"), "{path}"),
+                Vm(_) | FromVm(_) => assert!(path.starts_with("/vms/{id}") || path.starts_with("/containers/{id}"), "{path}"),
                 Backup(_) => assert!(path.contains("{backup}"), "{path}"),
                 // Without looking at the id it would be open to those who do not see it.
-                Known | Session | Need::Some(_) => assert!(!path.contains("/vms/{") && !path.contains("{backup}"), "{path}"),
+                Known | Session | Need::Some(_) => assert!(!path.contains("/vms/{") && !path.contains("/containers/{") && !path.contains("{backup}"), "{path}"),
                 Node(_) | Here(_) | Need::Users => {}
             }
         }

@@ -1,0 +1,621 @@
+//! Containers through the whole API, with a module of ours in the place of `oxhive-box` that can fail
+//! and die. Those that really run are tested in its own crate.
+#![cfg(target_os = "linux")]
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::connect_info::MockConnectInfo,
+    http::{Request, header},
+};
+use oxhive_box::proto::*;
+use oxhive_vm::{api, auth, manager::{Manager, Places}, modules::Modules, qemu::Tools, tasks::{Tasks, now}};
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, IoSlice, Write};
+use std::net::SocketAddr;
+use std::os::fd::AsFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tower::ServiceExt;
+
+const PASSWORD: &str = "only for these tests";
+const A: u32 = FIRST_ID;
+const B: u32 = FIRST_ID + 1;
+const SECRET: &str = "a-secret-that-nobody-reads";
+
+#[derive(Default)]
+struct Fake {
+    all: BTreeMap<u32, View>,
+    /// It stays with its door closed.
+    dead: bool,
+    /// The copy is not of one instant.
+    broken: bool,
+    /// Its disks are given after a while.
+    slow: bool,
+    /// Everything that starts ends at once by itself, and starting takes a while.
+    dies: bool,
+    /// Backups that began.
+    taps: BTreeSet<u32>,
+    /// Starts asked for.
+    starts: Vec<u32>,
+    given: Vec<bool>,
+    /// Up to which number they were given before, as it was told.
+    last: u32,
+    dir: PathBuf,
+    /// Of which node it is, for the identities.
+    who: String,
+}
+
+fn settings(name: &str) -> Settings {
+    serde_json::from_value(json!({ "name": name, "cpu": 100, "memory_mib": 64, "disk_gib": 1 })).unwrap()
+}
+
+fn view(id: u32, settings: Settings, who: &str) -> View {
+    View { id, identity: format!("{who}-{id}"), settings, image: Origin { name: "docker.io/library/nginx:latest".into(), digest: "sha256:00".into(), ..Origin::default() }, created: 1, state: State::Stopped, started: None, ended: None, busy: None, address: None, held: vec![], used: 0, snapshots: vec![], missing: vec![], pending: false }
+}
+
+impl Fake {
+    fn disk(&self, id: u32) -> PathBuf {
+        self.dir.join(format!("{id}.disk"))
+    }
+
+    fn answer(&mut self, ask: Ask) -> Result<(Value, Option<File>)> {
+        let mut file = None;
+        let v = match ask {
+            Ask::Status {} => json!(Status::default()),
+            Ask::List {} => json!(self.all.values().collect::<Vec<_>>()),
+            Ask::Given { last } => {
+                self.last = last;
+                Value::Null
+            }
+            Ask::Create { mut settings, image } => {
+                if image != "sha256:00" {
+                    return Err(missing("That image is not on the node"));
+                }
+                settings.env.iter_mut().filter(|e| e.secret).for_each(|e| e.value = None);
+                let id = self.all.keys().max().map_or(A, |i| i + 1);
+                self.all.insert(id, view(id, settings, &self.who));
+                json!(id)
+            }
+            Ask::Update { id, settings } => {
+                self.all.get_mut(&id).ok_or_else(|| missing("it does not exist"))?.settings = settings;
+                Value::Null
+            }
+            Ask::Delete { id } => {
+                self.all.remove(&id);
+                Value::Null
+            }
+            Ask::Start { id, .. } => {
+                self.starts.push(id);
+                let v = self.all.get_mut(&id).ok_or_else(|| missing("it does not exist"))?;
+                (v.state, v.started, v.ended) = if self.dies { (State::Stopped, None, Some(Ended { at: now(), code: Some(1), ..Ended::default() })) } else { (State::Running, Some(now()), None) };
+                Value::Null
+            }
+            Ask::Stop { id, .. } => {
+                let v = self.all.get_mut(&id).ok_or_else(|| missing("it does not exist"))?;
+                (v.state, v.ended) = (State::Stopped, Some(Ended { at: now(), asked: true, ..Ended::default() }));
+                Value::Null
+            }
+            Ask::BackupBegin { id } => {
+                self.taps.insert(id);
+                json!(Aside { saved: Saved { settings: self.all[&id].settings.clone(), image: self.all[&id].image.clone() }, sizes: vec![std::fs::metadata(self.disk(id)).unwrap().len()] })
+            }
+            Ask::BackupDisk { id, .. } | Ask::BackupEnd { id } if !self.taps.contains(&id) => return Err(missing("No backup of that container is being made")),
+            Ask::BackupDisk { id, .. } => {
+                file = Some(File::open(self.disk(id)).unwrap());
+                Value::Null
+            }
+            Ask::BackupEnd { id } => {
+                self.taps.remove(&id);
+                json!(!self.broken)
+            }
+            Ask::RestoreBegin { saved, sizes } => {
+                let id = self.all.keys().max().unwrap() + 1;
+                File::create(self.disk(id)).unwrap().set_len(sizes[0]).unwrap();
+                self.all.insert(id, view(id, saved.settings, &self.who));
+                json!(id)
+            }
+            Ask::RestoreDisk { id, .. } => {
+                file = Some(OpenOptions::new().read(true).write(true).open(self.disk(id)).unwrap());
+                Value::Null
+            }
+            Ask::RestoreEnd { id, good } => {
+                self.given.push(good);
+                json!(id)
+            }
+            Ask::Logs { .. } => json!(Piece { data: "aGk=".into(), next: 2, ..Piece::default() }),
+            Ask::TermOpen { .. } => json!("t1"),
+            Ask::Images {} | Ask::Volumes {} | Ask::Systems {} => json!([]),
+            Ask::Use {} => json!({}),
+            _ => Value::Null,
+        };
+        Ok((v, file))
+    }
+}
+
+fn serve(fake: Arc<Mutex<Fake>>, socket: &Path) {
+    let l = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let (mut s, fake): (UnixStream, _) = (s.unwrap(), fake.clone());
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                BufReader::new(&s).read_line(&mut line).unwrap();
+                let ask: Ask = serde_json::from_str(&line).unwrap();
+                if matches!(ask, Ask::BackupDisk { .. }) && fake.lock().unwrap().slow {
+                    std::thread::sleep(Duration::from_secs(4));
+                }
+                if matches!(ask, Ask::Start { .. }) && fake.lock().unwrap().dies {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                let mut f = fake.lock().unwrap();
+                if f.dead {
+                    return;
+                }
+                let late = f.dies && matches!(ask, Ask::List {});
+                let got = f.answer(ask);
+                drop(f);
+                if late {
+                    // What it says is of a moment ago.
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                let file = got.as_ref().ok().and_then(|g| g.1.as_ref().map(|f| f.try_clone().unwrap()));
+                let text = serde_json::to_vec(&got.map(|g| g.0)).unwrap();
+                let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                let mut extra = SendAncillaryBuffer::new(&mut space);
+                let fds = file.as_ref().map(|f| [f.as_fd()]);
+                if let Some(f) = &fds {
+                    extra.push(SendAncillaryMessage::ScmRights(f));
+                }
+                let _ = sendmsg(&s, &[IoSlice::new(&text[..1])], &mut extra, SendFlags::NOSIGNAL);
+                let _ = s.write_all(&text[1..]);
+            });
+        }
+    });
+}
+
+struct Server {
+    app: Router,
+    manager: Arc<Manager>,
+    tasks: Arc<Tasks>,
+    fake: Arc<Mutex<Fake>>,
+    data: PathBuf,
+    admin: String,
+}
+
+impl Server {
+    async fn new() -> Self {
+        Self::another("node", None).await
+    }
+
+    async fn another(who: &str, backups: Option<PathBuf>) -> Self {
+        let data = std::env::temp_dir().join(format!("oxhive-boxes-{}", auth::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&data).unwrap();
+        let fake = Arc::new(Mutex::new(Fake { dir: data.clone(), who: who.into(), ..Fake::default() }));
+        serve(fake.clone(), &data.join("box.sock"));
+        let backups = backups.unwrap_or_else(|| data.join("backups"));
+        Self::open_with(data, fake, backups).await
+    }
+
+    async fn open(data: PathBuf, fake: Arc<Mutex<Fake>>) -> Self {
+        let backups = data.join("backups");
+        Self::open_with(data, fake, backups).await
+    }
+
+    async fn open_with(data: PathBuf, fake: Arc<Mutex<Fake>>, backups: PathBuf) -> Self {
+        let (auth, password) = auth::Auth::load(&data).unwrap();
+        let places = Places { first: backups, first_key: None, second: None };
+        let manager = Manager::with_backups(data.clone(), places, Tools::find(None).expect("these tests need QEMU installed"), vec!["tcg".into()]).unwrap();
+        manager.use_boxes(data.join("box.sock"));
+        let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
+        let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
+        let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) });
+        let mut s = Self { app, manager, tasks, fake, data, admin: String::new() };
+        if let Some(p) = password {
+            s.admin = s.login("admin", &p).await;
+        }
+        s
+    }
+
+    async fn call(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value, String) {
+        let r = Request::builder().method(method).uri(format!("/api{path}")).header("cookie", who).header(api::CSRF_HEADER, "1").header("content-type", "application/json");
+        let r = r.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
+        let res = self.app.clone().layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 2], 1)))).oneshot(r).await.unwrap();
+        let cookie = res.headers().get(header::SET_COOKIE).map(|c| c.to_str().unwrap().split(';').next().unwrap().to_string()).unwrap_or_default();
+        let status = res.status().as_u16();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), cookie)
+    }
+
+    async fn login(&self, user: &str, password: &str) -> String {
+        let (status, body, cookie) = self.call("", "POST", "/login", Some(json!({ "user": user, "password": password, "code": "" }))).await;
+        assert_eq!(status, 200, "{body}");
+        cookie
+    }
+
+    async fn user(&self, name: &str, role: &str, vms: Value) -> String {
+        let body = json!({ "name": name, "password": PASSWORD, "access": { "role": role, "vms": vms } });
+        assert_eq!(self.call(&self.admin, "POST", "/users", Some(body)).await.0, 204);
+        self.login(name, PASSWORD).await
+    }
+
+    /// How the task ended: nothing if well, or why not.
+    async fn task(&self, method: &str, path: &str, body: Option<Value>) -> Option<String> {
+        let (status, body, _) = self.call(&self.admin, method, path, body).await;
+        assert_eq!(status, 202, "{path}: {body}");
+        loop {
+            let t = self.call(&self.admin, "GET", &format!("/tasks/{}", body["task"]), None).await.1;
+            match t["state"].as_str().unwrap() {
+                "running" => tokio::time::sleep(Duration::from_millis(20)).await,
+                "ok" => return None,
+                _ => return Some(t.to_string()),
+            }
+        }
+    }
+
+    async fn two(&self) {
+        for name in ["one", "two"] {
+            assert_eq!(self.task("POST", "/containers", Some(json!({ "settings": settings(name), "image": "sha256:00" }))).await, None);
+        }
+    }
+
+    async fn list(&self, who: &str) -> Value {
+        let (status, v, _) = self.call(who, "GET", "/containers", None).await;
+        assert_eq!(status, 200);
+        v
+    }
+}
+
+async fn until(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..600 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("it did not happen: {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_sees_and_changes_what() {
+    let s = Server::new().await;
+    s.two().await;
+    let some = s.user("some", "operator", json!([A])).await;
+    let reader = s.user("reader", "viewer", json!([A])).await;
+    let own = s.user("own", "administrator", json!([A])).await;
+    let l = s.list(&some).await;
+    assert_eq!((l["state"].as_str(), l["data"].as_array().unwrap().len(), &l["data"][0]["id"]), (Some("ok"), 1, &json!(A)));
+    let at = |id: u32, rest: &str| format!("/containers/{id}{rest}");
+    // What cannot be seen is not there, for a user with only some.
+    for path in ["", "/logs", "/metrics?range=hour"] {
+        assert_eq!(s.call(&some, "GET", &at(B, path), None).await.0, 404, "{path}");
+    }
+    assert_eq!(s.call(&some, "POST", &at(B, "/power/start"), None).await.0, 404);
+    // Machines and containers are in one list of permissions, and one does not give the other.
+    let vm = json!({ "name": "machine", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } });
+    assert_eq!(s.task("POST", "/vms", Some(json!({ "id": 100, "settings": vm, "disks": [] }))).await, None);
+    let machine = s.user("machine", "administrator", json!([100])).await;
+    assert_eq!(s.list(&machine).await["data"], json!([]));
+    assert_eq!(s.call(&machine, "GET", &at(A, ""), None).await.0, 404);
+    assert_eq!(s.call(&machine, "DELETE", &at(A, ""), None).await.0, 404);
+    assert_eq!(s.call(&machine, "GET", "/vms", None).await.1.as_array().unwrap().len(), 1);
+    assert_eq!(s.call(&some, "GET", "/vms", None).await.1, json!([]));
+    assert_eq!(s.call(&some, "POST", "/vms/100/power/start", None).await.0, 404);
+    // Neither its output nor its terminal are for whoever only looks: they may have anything.
+    assert_eq!(s.call(&reader, "GET", &at(A, "/logs"), None).await.0, 403);
+    assert_eq!(s.call(&reader, "POST", &at(A, "/terminal"), Some(json!({ "rows": 24, "cols": 80 }))).await.0, 403);
+    assert_eq!(s.call(&some, "GET", &at(A, "/logs"), None).await.1["data"], "aGk=");
+    // Nor does the door take one for the other, whatever the number and whoever asks.
+    for (who, path) in [(&machine, "/containers/100"), (&s.admin, "/containers/100"), (&some, &*format!("/vms/{A}")), (&s.admin, &*format!("/vms/{A}"))] {
+        for (method, rest) in [("GET", ""), ("DELETE", ""), ("POST", "/power/start")] {
+            assert_eq!(s.call(who, method, &format!("{path}{rest}"), None).await.0, 404, "{method} {path}{rest}");
+        }
+    }
+    let bad = json!({ "id": A, "settings": { "name": "taker", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } }, "disks": [] });
+    assert!(s.task("POST", "/vms", Some(bad)).await.unwrap().contains("The id must be between"));
+    // The number of a machine is not that of a container.
+    assert_eq!(s.call(&s.admin, "GET", &at(100, ""), None).await.0, 404);
+    // Whoever has only some does not take the volumes or the addresses of others.
+    let mut more = json!(settings("one"));
+    more["mounts"] = json!([{ "volume": "of-another", "path": "/x" }]);
+    assert_eq!(s.call(&own, "PUT", &at(A, ""), Some(more.clone())).await.0, 403);
+    assert_eq!(s.call(&own, "PUT", &at(A, ""), Some(json!(settings("one")))).await.0, 202);
+    assert_eq!(s.task("PUT", &at(A, ""), Some(more)).await, None);
+    assert_eq!(s.call(&own, "POST", "/containers", Some(json!({ "settings": settings("x"), "image": "sha256:00" }))).await.0, 403);
+}
+
+/// Whoever could use one that is gone gets nothing with the next one, even if the module counts again from the beginning.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_does_not_outlive_its_container() {
+    let s = Server::new().await;
+    s.two().await;
+    let one = s.user("one", "administrator", json!([A, B])).await;
+    assert_eq!(s.task("DELETE", &format!("/containers/{B}"), None).await, None);
+    let new = || json!({ "settings": settings("new"), "image": "sha256:00" });
+    assert_eq!(s.task("POST", "/containers", Some(new())).await, None);
+    // It is told which were given before. This one pays no attention, and even so there is no way in.
+    let (last, all) = { let f = s.fake.lock().unwrap(); (f.last, f.all.keys().copied().collect::<Vec<_>>()) };
+    assert_eq!((last, all), (B, vec![A, B]));
+    assert_eq!(s.call(&one, "GET", &format!("/containers/{B}"), None).await.0, 404);
+    assert_eq!(s.call(&one, "GET", &format!("/containers/{A}"), None).await.0, 200);
+    // Its folder was lost: nobody deleted them here.
+    s.fake.lock().unwrap().all.clear();
+    assert_eq!(s.task("POST", "/containers", Some(new())).await, None);
+    assert_eq!(s.call(&s.admin, "GET", &format!("/containers/{A}"), None).await.0, 200);
+    assert_eq!(s.call(&one, "GET", &format!("/containers/{A}"), None).await.0, 404);
+    assert_eq!(s.list(&one).await["data"], json!([]));
+    assert_eq!(s.fake.lock().unwrap().last, B);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_module_the_rest_goes_on() {
+    let s = Server::new().await;
+    s.two().await;
+    s.fake.lock().unwrap().dead = true;
+    let e = s.task("POST", &format!("/containers/{A}/power/start"), None).await.unwrap();
+    assert!(e.contains("complete answer"), "{e}");
+    let l = s.list(&s.admin).await;
+    assert!(l["state"] == "error" && l["message"].as_str().is_some_and(|m| m.contains("oxhive-box")), "{l}");
+    assert_eq!(s.call(&s.admin, "GET", "/vms", None).await.0, 200);
+    // A server that begins again without it still knows whose names and numbers those are.
+    let other = Server::open(s.data.clone(), s.fake.clone()).await;
+    assert!(other.manager.has_box(A) && other.manager.has_box(B));
+    s.fake.lock().unwrap().dead = false;
+    // The first answer of the module, to whatever it is, is enough to know that it is there.
+    assert_eq!(s.call(&s.admin, "GET", "/containers/images", None).await.0, 200);
+    assert_eq!(s.list(&s.admin).await["state"], "ok");
+    assert_eq!(s.task("POST", &format!("/containers/{A}/power/start"), None).await, None);
+    assert_eq!(s.list(&s.admin).await["data"][0]["state"], "running");
+    // One that runs is not deleted.
+    assert!(s.task("DELETE", &format!("/containers/{A}"), None).await.unwrap().contains("Stop the container first"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secrets_do_not_come_out() {
+    let s = Server::new().await;
+    let mut one = json!(settings("one"));
+    one["env"] = json!([{ "name": "KEY", "value": SECRET, "secret": true }]);
+    assert_eq!(s.task("POST", "/containers", Some(json!({ "settings": one, "image": "sha256:00" }))).await, None);
+    let e = s.task("POST", "/containers/images", Some(json!({ "reference": format!("{SECRET}@@"), "user": "me", "password": SECRET }))).await;
+    assert!(e.is_none_or(|e| !e.contains(SECRET)));
+    for path in ["/containers", "/tasks", "/audit"] {
+        let v = s.call(&s.admin, "GET", path, None).await.1;
+        assert!(!v.to_string().contains(SECRET), "{path}");
+    }
+    fn look(d: &Path) {
+        for f in std::fs::read_dir(d).unwrap().flatten() {
+            if f.file_type().unwrap().is_dir() {
+                look(&f.path());
+            } else if f.file_type().unwrap().is_file() {
+                assert!(!String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).contains(SECRET), "{}", f.path().display());
+            }
+        }
+    }
+    look(&s.data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_comes_back_as_another() {
+    let s = Server::new().await;
+    s.two().await;
+    let content: Vec<u8> = (0..3_000_000u32).flat_map(|i| (i / 7).to_le_bytes()).collect();
+    std::fs::write(s.data.join(format!("{A}.disk")), &content).unwrap();
+    // One that is not of one instant does not stay.
+    s.fake.lock().unwrap().broken = true;
+    let e = s.task("POST", &format!("/containers/{A}/backups"), None).await.unwrap();
+    assert!(e.contains("free some space"), "{e}");
+    let backups = async || s.call(&s.admin, "GET", "/backups", None).await.1;
+    let items = |v: &Value| v["items"].as_array().or(v.as_array()).unwrap().clone();
+    assert!(items(&backups().await).is_empty());
+    s.fake.lock().unwrap().broken = false;
+    assert_eq!(s.task("POST", &format!("/containers/{A}/backups"), None).await, None);
+    let b = items(&backups().await);
+    assert_eq!((b.len(), &b[0]["vm"], b[0]["container"].is_null()), (1, &json!(A), false), "{b:?}");
+    assert_eq!(s.task("POST", &format!("/backups/{}/restore", b[0]["id"].as_str().unwrap()), Some(json!({}))).await, None);
+    assert_eq!(std::fs::read(s.data.join(format!("{}.disk", B + 1))).unwrap(), content);
+    let f = s.fake.lock().unwrap();
+    assert_eq!((f.given.clone(), f.all.len(), f.all[&A].settings.name.as_str()), (vec![true], 3, "one"));
+}
+
+/// The first container of every node has the same number. With one repository for both, the rules of
+/// one do not touch the backups of the other, nor does it take them for its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_nodes_with_one_repository_do_not_mix() {
+    let a = Server::new().await;
+    let b = Server::another("other", Some(a.data.join("backups"))).await;
+    for s in [&a, &b] {
+        assert_eq!(s.task("POST", "/containers", Some(json!({ "settings": settings("one"), "image": "sha256:00" }))).await, None);
+        std::fs::write(s.data.join(format!("{A}.disk")), vec![7; 1 << 20]).unwrap();
+        s.manager.set_backup_policy(serde_json::from_value(json!({ "every_hours": 24, "keep": 1 })).unwrap()).unwrap();
+        assert_eq!(s.manager.due().await.unwrap(), [A], "one of another node does not count");
+        s.manager.backup(A, true).await.unwrap();
+        assert!(s.manager.due().await.unwrap().is_empty());
+    }
+    let count = async || { let v = a.call(&a.admin, "GET", "/backups", None).await.1; v["items"].as_array().or(v.as_array()).unwrap().len() };
+    assert_eq!(count().await, 2);
+    // Nor does whoever has the one of this node see that of the other.
+    let one = a.user("one", "administrator", json!([A])).await;
+    let of = async |who: &str| { let v = a.call(who, "GET", "/backups", None).await.1; v["items"].as_array().or(v.as_array()).unwrap().clone() };
+    let (seen, all) = (of(&one).await, of(&a.admin).await);
+    assert_eq!((seen.len(), &seen[0]["vm"], all.iter().filter(|x| x["of"] == "earlier").count()), (1, &json!(A), 1));
+    let strange = all.iter().find(|x| x["of"] == "earlier").unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(a.call(&one, "DELETE", &format!("/backups/{strange}"), None).await.0, 404);
+    for _ in 0..3 {
+        b.manager.backup(A, true).await.unwrap();
+        a.manager.backup(A, true).await.unwrap();
+    }
+    assert_eq!(count().await, 2, "one of each");
+    // A mark that stops its rule, whoever put it, counts for a container too.
+    let repo = oxhive_backup::Repo::open(&a.data.join("backups")).unwrap();
+    repo.hold(&format!("node-{A}"), &json!({ "backup": "", "created": 0, "at": 0, "reasons": ["a test"] })).unwrap();
+    a.manager.backup(A, true).await.unwrap();
+    b.manager.backup(A, true).await.unwrap();
+    assert_eq!(count().await, 3, "only the rule of that one is stopped");
+    repo.release_hold(&format!("node-{A}")).unwrap();
+    a.manager.backup(A, true).await.unwrap();
+    assert_eq!(count().await, 2);
+    // The next one with that number is another too.
+    a.fake.lock().unwrap().who = "later".into();
+    assert_eq!(a.task("DELETE", &format!("/containers/{A}"), None).await, None);
+    assert_eq!(a.task("POST", "/containers", Some(json!({ "settings": settings("two"), "image": "sha256:00" }))).await, None);
+    a.manager.backup(A, true).await.unwrap();
+    a.manager.backup(A, true).await.unwrap();
+    assert_eq!(count().await, 3, "that of the one that was deleted is still there");
+    assert_eq!(of(&a.admin).await.iter().filter(|x| x["deleted"].is_u64()).count(), 1, "and it says so");
+    // The preview counts what the rule does, and nobody deletes what is protected.
+    a.manager.backup(A, false).await.unwrap();
+    let keep = |n: u32| serde_json::from_value(json!({ "last": n })).unwrap();
+    assert_eq!(a.manager.preview_rule(None, keep(1)).await.unwrap()["items"].as_array().unwrap().len(), 2);
+    a.manager.set_backup_policy(serde_json::from_value(json!({ "every_hours": 24, "keep": 1, "protect_days": 30 })).unwrap()).unwrap();
+    a.manager.backup(A, true).await.unwrap();
+    a.manager.backup(A, true).await.unwrap();
+    let kept: Vec<_> = of(&a.admin).await.into_iter().filter(|x| x["protected_until"].is_u64()).collect();
+    assert_eq!(kept.len(), 2, "also beyond what the rule keeps");
+    assert_ne!(a.task("DELETE", &format!("/backups/{}", kept[0]["id"].as_str().unwrap()), None).await, None);
+    // It is not a machine, so it does not run from the backup.
+    let e = a.manager.run_backup(kept[0]["id"].as_str().unwrap().into(), None, false, vec![], false, false).await.unwrap_err();
+    assert!(e.message.contains("backup of a container"), "{}", e.message);
+    let v = a.call(&a.admin, "GET", &format!("/containers/{A}"), None).await.1;
+    assert!(v["identity"].is_null(), "{v}");
+}
+
+/// High availability knows nothing of containers, and they cannot leave: it is said before, and none is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn emptying_a_node_says_which_containers_stay() {
+    use axum::{Json, routing::post};
+    let s = Server::new().await;
+    s.two().await;
+    let got = Arc::new(Mutex::new(vec![]));
+    let g = got.clone();
+    let ha = Router::new()
+        .route("/v1/maintenance/plan", post(async || Json(json!({ "id": "abc", "node": 1, "accepted": true, "steps": [], "blockers": [], "risks": [], "warnings": [], "summary": "" }))))
+        .route("/v1/maintenance", post(move |Json(v): Json<Value>| { g.lock().unwrap().push(v); async { Json(json!({})) } }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::fs::create_dir_all(s.data.join("ha")).unwrap();
+    std::fs::write(s.data.join("ha/api.addr"), l.local_addr().unwrap().to_string()).unwrap();
+    std::fs::write(s.data.join("ha/api.token"), "secret").unwrap();
+    let ha = tokio::spawn(async move { axum::serve(l, ha).await.unwrap() });
+    let plan = async || { let (status, v, _) = s.call(&s.admin, "POST", "/ha/plan", None).await; assert_eq!(status, 200, "{v}"); v };
+    let begin = async |plan: &Value, accept: bool| s.call(&s.admin, "POST", "/ha/maintenance", Some(json!({ "plan": plan["id"], "accept_risk": accept }))).await;
+
+    // Those that are off lose nothing.
+    let before = plan().await;
+    assert_eq!((&before["id"], &before["risks"]), (&json!("abc"), &json!([])));
+    assert_eq!(s.task("POST", &format!("/containers/{A}/power/start"), None).await, None);
+    let (status, v, _) = begin(&before, true).await;
+    assert!(status == 409 && v["error"].as_str().unwrap().contains("have changed"), "{v}");
+    let now = plan().await;
+    let risk = now["risks"][0].as_str().unwrap();
+    assert!(risk.contains("The container one cannot move") && risk.contains("goes on running"), "{risk}");
+    let (status, v, _) = begin(&now, false).await;
+    assert!(status == 409 && v["error"].as_str().unwrap().contains("accept"), "{v}");
+    assert!(got.lock().unwrap().is_empty());
+    assert_eq!(begin(&now, true).await.0, 204);
+    assert_eq!(*got.lock().unwrap(), [json!({ "plan": "abc", "accept_risk": true })]);
+    assert_eq!(s.fake.lock().unwrap().all[&A].state, State::Running);
+    assert_eq!(s.call(&s.admin, "GET", "/ha", None).await.1["containers"], json!([{ "id": A, "name": "one" }]));
+    ha.abort();
+}
+
+/// The first time that the module answers, those of a server that died halfway are ended. If it took
+/// a while to answer, there may already be one of this server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_has_just_begun_is_not_of_a_dead_server() {
+    let s = Server::new().await;
+    s.two().await;
+    {
+        let mut f = s.fake.lock().unwrap();
+        File::create(f.disk(A)).unwrap().set_len(4 << 20).unwrap();
+        (f.dead, f.slow) = (true, true);
+        f.taps.insert(B);
+    }
+    let follow = tokio::spawn(s.manager.clone().follow_boxes(s.tasks.clone()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.fake.lock().unwrap().dead = false;
+    assert_eq!(s.task("POST", &format!("/containers/{A}/backups"), None).await, None);
+    assert!(s.fake.lock().unwrap().taps.is_empty(), "the one that was left is ended too");
+    follow.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn they_start_with_the_node_once_and_again_if_they_end() {
+    let s = Server::new().await;
+    s.two().await;
+    {
+        let mut f = s.fake.lock().unwrap();
+        f.all.get_mut(&A).unwrap().settings.autostart = Some(BoxAutostart::default());
+        f.all.get_mut(&A).unwrap().settings.restart = true;
+    }
+    let follow = tokio::spawn(s.manager.clone().follow_boxes(s.tasks.clone()));
+    until("it starts with the node", || s.fake.lock().unwrap().starts == [A]).await;
+    // It ends by itself.
+    {
+        let mut f = s.fake.lock().unwrap();
+        let v = f.all.get_mut(&A).unwrap();
+        (v.state, v.ended) = (State::Stopped, Some(Ended { at: now(), code: Some(1), ..Ended::default() }));
+    }
+    until("it starts again", || s.fake.lock().unwrap().starts == [A, A]).await;
+    // But not if somebody stopped it, nor because the server begins again.
+    assert_eq!(s.task("POST", &format!("/containers/{A}/power/shutdown"), None).await, None);
+    follow.abort();
+    let other = Server::open(s.data.clone(), s.fake.clone()).await;
+    let follow = tokio::spawn(other.manager.clone().follow_boxes(other.tasks.clone()));
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(s.fake.lock().unwrap().starts, [A, A]);
+    follow.abort();
+}
+
+/// It ends at once each time and is started again. Whenever it is stopped, it stays stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_dies_again_and_again_can_be_stopped_at_any_moment() {
+    let s = Server::new().await;
+    s.two().await;
+    {
+        let mut f = s.fake.lock().unwrap();
+        f.dies = true;
+        f.all.get_mut(&A).unwrap().settings.restart = true;
+    }
+    let follow = tokio::spawn(s.manager.clone().follow_boxes(s.tasks.clone()));
+    let starts = || s.fake.lock().unwrap().starts.len();
+    for (ms, action) in [(0, "stop"), (150, "shutdown"), (450, "stop"), (900, "shutdown"), (1500, "stop"), (2100, "shutdown"), (2600, "stop")] {
+        assert_eq!(s.task("POST", &format!("/containers/{A}/power/start"), None).await, None);
+        let before = starts();
+        until("it is started again by itself", || starts() > before).await;
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        assert_eq!(s.task("POST", &format!("/containers/{A}/power/{action}"), None).await, None, "after {ms} ms");
+        // One that was under way may still end.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let then = starts();
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        assert_eq!(starts(), then, "started again after it was stopped at {ms} ms");
+        assert!(s.fake.lock().unwrap().all[&A].ended.as_ref().unwrap().asked);
+    }
+    // The worst moment: it was already decided to start it, and that has not arrived yet.
+    for n in 0..3 {
+        assert_eq!(s.task("POST", &format!("/containers/{A}/power/start"), None).await, None);
+        while !s.call(&s.admin, "GET", "/tasks", None).await.1.as_array().unwrap().iter().any(|t| t["state"] == "running" && t["action"].as_str().unwrap().starts_with("start again")) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(s.task("POST", &format!("/containers/{A}/power/stop"), None).await, None);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let then = starts();
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        assert_eq!(starts(), then, "started again after it was stopped, the time {n}");
+        assert!(s.fake.lock().unwrap().all[&A].ended.as_ref().unwrap().asked);
+    }
+    follow.abort();
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // The one that opened it again leaves the folder to the first.
+        if !self.admin.is_empty() {
+            let _ = std::fs::remove_dir_all(&self.data);
+        }
+    }
+}

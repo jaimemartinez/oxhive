@@ -67,7 +67,7 @@ fn desired() -> impl Strategy<Value = Desired> {
                         ips: (0..ips as usize).map(ip).collect(),
                         any_address: flags & 3 == 3,
                         dhcp_server: flags & 12 == 12,
-                        plug: (flags & 1 == 1).then(|| Plug { node: NODES[j % 2].into(), owner: 990 }),
+                        plug: (flags & 1 == 1).then(|| Plug { node: NODES[j % 2].into(), owner: 990, cable: false }),
                         moved: None,
                     });
                 }

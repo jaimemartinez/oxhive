@@ -23,6 +23,8 @@ With the certificate that Oxhive makes for itself, give curl a copy of it that y
   enough, `404` that it does not exist or that the token does not see it, `409` that it cannot be done
   now, and `400` or `422` that something in the request is wrong.
 - A request that changes something with a cookie instead of a token needs the header `x-oxhive: 1`.
+- The number of a machine is used again after it is deleted. With `?machine=IDENTITY`, the `identity` that
+  `/api/vms` gives, any route of a machine answers `409` and does nothing if the number is of another one.
 - Sizes are in bytes, unless their name ends in `_mib` or `_gib`, and times in Unix seconds.
 - Lists carry an `ETag`. Whoever asks for the same one often sends it back in `If-None-Match`, and gets a
   `304` without a body while nothing changes. With `Accept-Encoding: gzip`, answers are compressed.
@@ -88,6 +90,39 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/restored/back` | Take machine `id` back to before it was restored | Administrator of the machine |  | `202`, a task |
 | `GET /vms/{id}/screen` | What the machine has on screen, as a PNG image | Operator of the machine |  | `200`, PNG |
 | `POST /vms/{id}/input` | Type or use the mouse in the machine | Operator of the machine | list of [Input](#input) | `204` |
+
+## Containers
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /containers` | The containers: `state` is `ok` and `data` has them, `absent` if the module is not on this node, or `error` with a `message` | Viewer, with what they see |  | `200` |
+| `POST /containers` | Create container `settings.name` | Administrator of all | [NewContainer](#newcontainer) | `202`, a task |
+| `GET /containers/status` | Whether containers can run on this node and, if not, why; the free space and the download under way | Viewer of all |  | `200` |
+| `GET /containers/images` | The images on this node, and the containers made from each | Viewer of all |  | `200` |
+| `POST /containers/images` | Download a container image | Administrator of all | [NewImage](#newimage) | `202`, a task |
+| `POST /containers/images/cancel` | Cancel the download of a container image | Administrator of all |  | `204` |
+| `DELETE /containers/images/{image}` | Delete the container image `image` | Administrator of all |  | `202`, a task |
+| `GET /containers/systems` | The systems that can be downloaded, asked to the server of images | Administrator of all |  | `200` |
+| `GET /containers/volumes` | The volumes, with the container that has each | Viewer of all |  | `200` |
+| `POST /containers/volumes` | Create the volume `name` | Administrator of all | [NewVolume](#newvolume) | `202`, a task |
+| `DELETE /containers/volumes/{name}` | Delete the volume `name` | Administrator of all |  | `202`, a task |
+| `GET /containers/{id}` | A container: settings, state and use. The values of its secrets are never given | Viewer of the machine |  | `200` |
+| `PUT /containers/{id}` | Configure container `id` | Administrator of the machine | [BoxSettings](#boxsettings) | `202`, a task |
+| `DELETE /containers/{id}` | Delete container `id` | Administrator of the machine |  | `202`, a task |
+| `POST /containers/{id}/power/{action}` | Send “`action`” to container `id` | Operator of the machine |  | `202`, a task |
+| `GET /containers/{id}/logs` | What it wrote, in base64, and `next` to ask for what follows | Operator of the machine | `?` [LogFrom](#logfrom) | `200` |
+| `GET /containers/{id}/metrics` | The use of the container over a time: average and highest of each point, null if it was not measured | Viewer of the machine | `?` [UsageRange](#usagerange) | `200` |
+| `POST /containers/{id}/terminal` | Open a terminal in container `id` | Operator of the machine | [TermSize](#termsize) | `200` |
+| `GET /containers/{id}/terminal/{term}` | What the terminal wrote from the byte `at`, in base64. It waits up to 20 seconds for something new | Operator of the machine | `?` [TermFrom](#termfrom) | `200` |
+| `POST /containers/{id}/terminal/{term}` | Type in a terminal: `data` is what was typed, in base64 | Operator of the machine | [TermInput](#terminput) | `204` |
+| `PUT /containers/{id}/terminal/{term}` | Tell the size of the page to a terminal | Operator of the machine | [TermSize](#termsize) | `204` |
+| `DELETE /containers/{id}/terminal/{term}` | Close a terminal | Operator of the machine |  | `204` |
+| `POST /containers/{id}/snapshots` | Create snapshot `name` of container `id` | Operator of the machine | [BoxName](#boxname) | `202`, a task |
+| `DELETE /containers/{id}/snapshots/{name}` | Delete snapshot `name` of container `id` | Operator of the machine |  | `202`, a task |
+| `POST /containers/{id}/snapshots/{name}/rollback` | Return container `id` to snapshot `name` | Operator of the machine |  | `202`, a task |
+| `POST /containers/{id}/copy` | Copy container `id` to `name` | Administrator of all | [BoxName](#boxname) | `202`, a task |
+| `POST /containers/{id}/backups` | Back up container `id` | Operator of the machine |  | `202`, a task |
+| `POST /containers/{id}/backups/cancel` | Cancel the backup of container `id` | Operator of the machine |  | `204` |
 
 ## Backups
 
@@ -289,6 +324,51 @@ Start together with the node.
 - `disk`: Disk first; if it is empty, the firmware moves on to the CD.
 - `cdrom`
 
+### BoxAutostart
+
+| Field | Type | |
+|---|---|---|
+| `order` | number |  |
+| `delay_secs` | number |  |
+
+### BoxName
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+
+### BoxNetwork
+
+With `"mode": "nat"`
+
+| Field | Type | |
+|---|---|---|
+| `ports` | list of [Port](#port) |  |
+
+With `"mode": "named"`: Of `oxhive-net`, which filters it like that of a machine.
+
+| Field | Type | |
+|---|---|---|
+| `network` | text | Required. |
+| `address` | IPv4 address or null | Needed unless the network gives them. |
+| `mac` | text or null | Set here, never by whoever asks. |
+
+### BoxSettings
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `cpu` | number | Required. Hundredths of a processor. |
+| `memory_mib` | number | Required. |
+| `disk_gib` | number | Required. |
+| `tasks` | number | Processes and threads. |
+| `command` | list of text | Instead of what the image says. |
+| `env` | list of [Env](#env) |  |
+| `mounts` | list of [Mount](#mount) |  |
+| `networks` | list of [BoxNetwork](#boxnetwork) |  |
+| `autostart` | [BoxAutostart](#boxautostart) or null |  |
+| `restart` | yes or no | Starts it again if it ends by itself. |
+
 ### Bundle
 
 | Field | Type | |
@@ -370,6 +450,14 @@ A network card.
 | `revision` | text | Required. The one given by `GET /networks`. |
 | `intent` | anything | Required. |
 | `accept_risk` | yes or no |  |
+
+### Env
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `value` | text or null | A secret is never given back: without a value, the one it had stays. |
+| `secret` | yes or no |  |
 
 ### Filter
 
@@ -453,6 +541,12 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | `monthly` | number | Required. |
 | `yearly` | number | Required. |
 
+### LogFrom
+
+| Field | Type | |
+|---|---|---|
+| `after` | number or null | The `next` of the last answer; without it, the last part. |
+
 ### Maintain
 
 | Field | Type | |
@@ -465,6 +559,14 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | Field | Type | |
 |---|---|---|
 | `active` | yes or no | Required. |
+
+### Mount
+
+| Field | Type | |
+|---|---|---|
+| `volume` | text | Required. |
+| `path` | text | Required. |
+| `read_only` | yes or no |  |
 
 ### Move
 
@@ -514,6 +616,13 @@ With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may
 | `guest` | [NewGuest](#newguest) or null | By default, the one of the original with another host name. |
 | `locations` | list of text or null | One for all the disks or one for each; if empty, where those of the original are. |
 
+### NewContainer
+
+| Field | Type | |
+|---|---|---|
+| `settings` | [BoxSettings](#boxsettings) | Required. |
+| `image` | text | Required. Name or checksum of an image that is already on the node. |
+
 ### NewDisk
 
 What is asked for. Files are always chosen here, never by whoever asks.
@@ -536,6 +645,14 @@ As requested.
 | `password` | text or null | Absent, the one already set is kept; empty, it is removed. |
 | `network` | [Address](#address) |  |
 | `agent` | yes or no |  |
+
+### NewImage
+
+| Field | Type | |
+|---|---|---|
+| `reference` | text | Required. Like `docker.io/library/nginx:latest` or `system:debian/trixie`. |
+| `user` | text | Only for this download: they are not kept. |
+| `password` | text |  |
 
 ### NewImport
 
@@ -622,6 +739,13 @@ To create an encrypted repository where there is none. The recovery key is given
 | `disks` | list of [NewDisk](#newdisk) |  |
 | `guest` | [NewGuest](#newguest) or null |  |
 
+### NewVolume
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `size_gib` | number | Required. |
+
 ### OneRule
 
 Its own rule, or none to follow the general one.
@@ -661,6 +785,15 @@ What one machine does differently.
 | `keep` | [Keep](#keep) | Required. Good automatic backups kept for each machine. A number means that many of the newest. |
 | `protect_days` | number or null | Days during which nobody can delete a new backup; null for none. |
 
+### Port
+
+| Field | Type | |
+|---|---|---|
+| `host` | number | Required. |
+| `guest` | number | Required. |
+| `protocol` | [Protocol](#protocol) |  |
+| `open` | yes or no | Also from other machines, not only from the node itself. |
+
 ### Proof
 
 | Field | Type | |
@@ -679,6 +812,11 @@ What one machine does differently.
 | Field | Type | |
 |---|---|---|
 | `days` | number | Required. From now. |
+
+### Protocol
+
+- `tcp`
+- `udp`
 
 ### PutAway
 
@@ -852,6 +990,25 @@ What a person may change.
 |---|---|---|
 | `active` | yes or no | Required. |
 
+### TermFrom
+
+| Field | Type | |
+|---|---|---|
+| `at` | number | The `next` of the last answer. |
+
+### TermInput
+
+| Field | Type | |
+|---|---|---|
+| `data` | text | Required. What was typed, in base64. |
+
+### TermSize
+
+| Field | Type | |
+|---|---|---|
+| `rows` | number | Required. |
+| `cols` | number | Required. |
+
 ### TrialPolicy
 
 | Field | Type | |
@@ -876,6 +1033,12 @@ What a person may change.
 | Field | Type | |
 |---|---|---|
 | `at` | [UpdateAt](#updateat) or null | `next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. |
+
+### UsageRange
+
+| Field | Type | |
+|---|---|---|
+| `range` | text | Required. `hour`, `day`, `week`, `month` or `year`, up to now. |
 
 ### UserChange
 

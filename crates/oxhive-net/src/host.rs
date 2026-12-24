@@ -107,7 +107,7 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
         match owned.then(|| link_kind(l, raw.owners.get(&name))).flatten() {
             Some(kind) => {
-                if matches!(kind, LinkKind::Tap { .. }) && iface.carrier {
+                if matches!(kind, LinkKind::Tap { .. } | LinkKind::Cable) && iface.carrier {
                     env.in_use.insert(name.clone());
                 }
                 if matches!(kind, LinkKind::Bond { .. }) && iface.carrier {
@@ -188,6 +188,7 @@ fn link_kind(l: &Value, owner: Option<&u32>) -> Option<LinkKind> {
         }),
         "tun" if l["ifname"].as_str()?.starts_with(GIVER) => Some(LinkKind::Giver),
         "tun" => Some(LinkKind::Tap { owner: *owner? }),
+        "veth" if l["ifname"].as_str()?.starts_with(TAP) => Some(LinkKind::Cable),
         _ => None,
     }
 }

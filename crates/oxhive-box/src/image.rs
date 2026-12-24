@@ -1,0 +1,384 @@
+//! The images of this node. Each part is kept with its checksum as its name, and it is checked
+//! again every time that it is used.
+
+use crate::config::Config;
+use crate::disk::{make_dir, map, room, write_atomic};
+use crate::fetch::{Blob, Job, MAX_CONFIG, MAX_MANIFEST, Manifest, Said, arch, clean};
+use crate::proto::*;
+use crate::reference::{is_digest, parse};
+use crate::run::{command, wait};
+use crate::unpack::{self, Layer, Pack, Unpacked, hex};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Kept {
+    pub digest: String,
+    pub name: String,
+    pub kind: Kind,
+    pub pulled: u64,
+    pub run: Recipe,
+    /// Nothing for a system.
+    config: Option<Blob>,
+    layers: Vec<(Blob, Pack)>,
+    /// Checksums of the layers once open, in the same order.
+    plain: Vec<String>,
+}
+
+impl Kept {
+    pub fn size(&self) -> u64 {
+        self.layers.iter().map(|(b, _)| b.size).sum()
+    }
+}
+
+#[derive(Default)]
+struct Now {
+    pulling: Option<Pulling>,
+    child: Option<Child>,
+    cancelled: bool,
+}
+
+pub struct Images {
+    c: Arc<Config>,
+    dir: PathBuf,
+    list: Mutex<Vec<Kept>>,
+    now: Mutex<Now>,
+}
+
+/// Its turn ends however the download does.
+struct Turn<'a>(&'a Images);
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.now.lock().unwrap();
+        if let Some(mut c) = n.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        *n = Now::default();
+    }
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// `SIGTERM`, `TERM`, `15` or `SIGRTMIN+3`.
+pub fn signal(text: &str) -> Option<i32> {
+    let t = text.trim().trim_start_matches("SIG");
+    if let Some(n) = t.strip_prefix("RTMIN+") {
+        return n.parse().ok().filter(|n| (0..=30).contains(n)).map(|n: i32| libc::SIGRTMIN() + n);
+    }
+    let named = [("HUP", 1), ("INT", 2), ("QUIT", 3), ("KILL", 9), ("USR1", 10), ("USR2", 12), ("TERM", 15), ("WINCH", 28), ("PWR", 30)];
+    named.iter().find(|(n, _)| *n == t).map(|(_, s)| *s).or_else(|| t.parse().ok().filter(|n| (1..=64).contains(n)))
+}
+
+fn recipe(v: &Value) -> Result<(Recipe, Vec<String>)> {
+    if v["os"].as_str().is_some_and(|o| o != "linux") || v["architecture"].as_str().is_some_and(|a| a != arch()) {
+        return Err(refused(format!("That image is for {} on {}, and this node is linux on {}", v["os"].as_str().unwrap_or("?"), v["architecture"].as_str().unwrap_or("?"), arch())));
+    }
+    let c = &v["config"];
+    let list = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_owned)).collect::<Vec<_>>();
+    let keys = |v: &Value| v.as_object().into_iter().flat_map(|o| o.keys().cloned()).take(64).collect::<Vec<_>>();
+    let text = |k: &str| c[k].as_str().unwrap_or_default().to_string();
+    let run = Recipe {
+        entrypoint: list(&c["Entrypoint"]),
+        command: list(&c["Cmd"]),
+        env: list(&c["Env"]),
+        folder: text("WorkingDir"),
+        user: text("User"),
+        stop: signal(&text("StopSignal")),
+        ports: keys(&c["ExposedPorts"]),
+        volumes: keys(&c["Volumes"]).into_iter().filter(|p| is_mount_path(p)).collect(),
+    };
+    let all = [&run.entrypoint, &run.command, &run.env];
+    if all.iter().any(|l| l.len() > 1024 || l.iter().any(|t| t.contains('\0'))) || run.folder.contains('\0') || run.user.len() > 256 {
+        return Err(refused("The image says how to run it in a way that is not valid"));
+    }
+    Ok((run, list(&v["rootfs"]["diff_ids"])))
+}
+
+/// Copies to somebody else and adds up at the same time.
+fn feed(from: &mut File, size: u64, digest: &str, to: &mut dyn Write) -> Result<()> {
+    let (mut sum, mut buf, mut got) = (Sha256::new(), vec![0; 256 << 10], 0);
+    loop {
+        let n = from.read(&mut buf)?;
+        got += n as u64;
+        if n == 0 || got > size {
+            break;
+        }
+        sum.update(&buf[..n]);
+        to.write_all(&buf[..n]).map_err(|e| Fault::new(Why::Absent, e.to_string()))?;
+    }
+    if got != size || format!("sha256:{}", hex(&sum.finalize())) != digest {
+        return Err(refused("A part of the image is damaged on this node: its checksum is different. Delete the image and download it again"));
+    }
+    Ok(())
+}
+
+impl Images {
+    pub fn open(c: Arc<Config>) -> Result<Self> {
+        let dir = c.data.join("images");
+        make_dir(&dir.join("blobs"), 0o700)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711))?;
+        let incoming = dir.join("incoming");
+        make_dir(&incoming, 0o700)?;
+        std::os::unix::fs::chown(&incoming, Some(c.fetcher()), Some(c.fetcher()))?;
+        let list = match std::fs::read(dir.join("images.json")) {
+            Ok(b) => serde_json::from_slice(&b)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { c, dir, list: Mutex::new(list), now: Mutex::default() })
+    }
+
+    pub fn pulling(&self) -> Option<Pulling> {
+        self.now.lock().unwrap().pulling.clone()
+    }
+
+    pub fn list(&self) -> Vec<Kept> {
+        self.list.lock().unwrap().clone()
+    }
+
+    /// By its checksum, or by its name.
+    pub fn get(&self, image: &str) -> Result<Kept> {
+        let name = parse(image).map(|r| r.to_string()).unwrap_or_default();
+        let all = self.list();
+        let found = all.iter().find(|i| i.digest == image).or_else(|| all.iter().filter(|i| i.name == name || i.name == image).max_by_key(|i| i.pulled));
+        found.cloned().ok_or_else(|| missing(format!("The image {image} is not on this node. Download it first")))
+    }
+
+    fn blob(&self, digest: &str) -> PathBuf {
+        self.dir.join("blobs").join(digest.trim_start_matches("sha256:"))
+    }
+
+    fn save(&self, list: Vec<Kept>) -> Result<()> {
+        let mut l = self.list.lock().unwrap();
+        write_atomic(&self.dir.join("images.json"), &serde_json::to_vec(&list)?)?;
+        *l = list;
+        Ok(())
+    }
+
+    // ---- Downloading ----
+
+    fn ask(&self, job: Job) -> Result<Said> {
+        let turn = {
+            let mut n = self.now.lock().unwrap();
+            if n.pulling.is_some() {
+                return Err(busy("Another image is being downloaded: wait for it or cancel it"));
+            }
+            n.pulling = Some(Pulling { reference: job.reference.clone().unwrap_or_default(), ..Default::default() });
+            Turn(self)
+        };
+        let who = self.c.fetcher();
+        let mut child = Command::new(&self.c.exe).arg("fetch").env_clear().current_dir("/").uid(who).gid(who).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+            .map_err(|e| failed(format!("Downloads run as a user without privileges ({who}), who cannot run {}: {e}. That file and the folders above it must be open to everybody", self.c.exe.display())))?;
+        // The password goes this way: arguments can be seen by any user of the node.
+        child.stdin.take().expect("piped").write_all(&serde_json::to_vec(&job)?)?;
+        let out = BufReader::new(child.stdout.take().expect("piped"));
+        self.now.lock().unwrap().child = Some(child);
+        let mut last = None;
+        for l in out.take(MAX_ANSWER * 4).lines() {
+            match serde_json::from_str(&l?)? {
+                Said::Progress(p) => self.now.lock().unwrap().pulling = Some(p),
+                other => last = Some(other),
+            }
+        }
+        let cancelled = self.now.lock().unwrap().cancelled;
+        drop(turn);
+        match last {
+            _ if cancelled => Err(busy("The download was cancelled")),
+            Some(Said::Failed(m)) => Err(failed(m)),
+            Some(s) => Ok(s),
+            None => Err(failed("The download ended without a reason")),
+        }
+    }
+
+    pub fn cancel(&self) -> Result<()> {
+        let mut n = self.now.lock().unwrap();
+        n.cancelled = true;
+        match &mut n.child {
+            Some(c) => Ok(c.kill()?),
+            None => Err(missing("Nothing is being downloaded")),
+        }
+    }
+
+    pub fn systems(&self) -> Result<Vec<System>> {
+        match self.ask(self.job(None, String::new(), String::new())?)? {
+            Said::Systems(s) => Ok(s),
+            _ => Err(failed("The download gave something else")),
+        }
+    }
+
+    fn job(&self, reference: Option<String>, user: String, password: String) -> Result<Job> {
+        let have = std::fs::read_dir(self.dir.join("blobs"))?.flatten().map(|f| format!("sha256:{}", f.file_name().to_string_lossy())).filter(|d| is_digest(d)).collect();
+        let free = room(&self.dir)?.0;
+        Ok(Job { reference, user, password, plain: self.c.plain.clone(), systems: self.c.systems.clone(), dir: self.dir.join("incoming"), have, room: free.saturating_sub(self.c.reserve) })
+    }
+
+    pub fn pull(&self, reference: &str, user: String, password: String) -> Result<Image> {
+        let reference = parse(reference)?.to_string();
+        let Said::Got { digest, name, system } = self.ask(self.job(Some(reference.clone()), user, password)?)? else { return Err(failed("The download gave something else")) };
+        if !is_digest(&digest) || name.len() > 600 {
+            return Err(failed("The download gave something else"));
+        }
+        let kept = if system {
+            let size = self.adopt(&digest, None)?;
+            Kept { digest: digest.clone(), name: reference, kind: Kind::System, pulled: now(), run: Recipe { env: vec!["container=oxhive".into()], command: vec!["/sbin/init".into()], ..Recipe::default() }, config: None, layers: vec![(Blob { digest, size }, Pack::Plain)], plain: vec![] }
+        } else {
+            self.adopt(&digest, Some(MAX_MANIFEST))?;
+            let read = |d: &str, most: u64| -> Result<Vec<u8>> {
+                let mut data = vec![];
+                File::open(self.blob(d))?.take(most).read_to_end(&mut data)?;
+                if format!("sha256:{}", hex(&Sha256::digest(&data))) == d { Ok(data) } else { Err(refused("A part of the image is damaged on this node")) }
+            };
+            let m = Manifest::read(&read(&digest, MAX_MANIFEST)?)?;
+            for b in m.layers.iter().map(|(b, _)| b).chain([&m.config]) {
+                if self.adopt(&b.digest, None)? != b.size {
+                    return Err(refused("A part of the image does not have the size that it declares"));
+                }
+            }
+            let (run, plain) = recipe(&serde_json::from_slice(&read(&m.config.digest, MAX_CONFIG)?)?)?;
+            if plain.len() != m.layers.len() {
+                return Err(refused("The image does not declare the contents of all its layers"));
+            }
+            Kept { digest, name: reference, kind: Kind::App, pulled: now(), run, config: Some(m.config), layers: m.layers, plain }
+        };
+        let mut list = self.list();
+        list.retain(|i| i.digest != kept.digest);
+        list.push(kept.clone());
+        self.save(list)?;
+        clean(&self.dir.join("incoming"));
+        self.sweep()?;
+        Ok(show(kept))
+    }
+
+    /// Takes a part from the folder of whoever downloaded it, once checked. Returns its size.
+    fn adopt(&self, digest: &str, most: Option<u64>) -> Result<u64> {
+        let at = self.blob(digest);
+        if let Ok(m) = std::fs::metadata(&at) {
+            return Ok(m.len());
+        }
+        let from = self.dir.join("incoming").join(&digest[7..]);
+        let mut f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&from).map_err(|_| failed("A part of the image was not downloaded"))?;
+        let m = f.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || most.is_some_and(|x| m.len() > x) {
+            return Err(refused("A part of the image is not what was expected"));
+        }
+        feed(&mut f, m.len(), digest, &mut std::io::sink())?;
+        fchown(&f, Some(0), Some(0))?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.sync_all()?;
+        std::fs::rename(from, at)?;
+        Ok(m.len())
+    }
+
+    pub fn delete(&self, image: &str) -> Result<()> {
+        let gone = self.get(image)?;
+        let mut list = self.list();
+        list.retain(|i| i.digest != gone.digest);
+        self.save(list)?;
+        self.sweep()
+    }
+
+    /// Deletes the parts that no image has.
+    fn sweep(&self) -> Result<()> {
+        let list = self.list.lock().unwrap();
+        let used: HashSet<&str> = list.iter().flat_map(|i| i.layers.iter().map(|(b, _)| b).chain(&i.config).map(|b| b.digest.as_str()).chain([i.digest.as_str()])).collect();
+        for f in std::fs::read_dir(self.dir.join("blobs"))?.flatten() {
+            if !used.contains(format!("sha256:{}", f.file_name().to_string_lossy()).as_str()) {
+                std::fs::remove_file(f.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Unpacking ----
+
+    /// Fills the disk mounted at `at`, whose root outside is `owner`.
+    pub fn unpack(&self, i: &Kept, at: &Path, owner: u32, disk: u64) -> Result<Unpacked> {
+        let mut child = Command::new(&self.c.exe).arg("unpack").env_clear().current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let (mut to, mut out) = (child.stdin.take().expect("piped"), BufReader::new(child.stdout.take().expect("piped")));
+        let mut work = || -> Result<()> {
+            out.read_exact(&mut [0; 1]).map_err(|_| failed("this node does not allow users of their own to containers"))?;
+            map(child.id(), owner)?;
+            let system = i.kind == Kind::System;
+            let layers = i.layers.iter().enumerate().map(|(n, (b, pack))| Layer { pack: *pack, size: (!system).then_some(b.size), plain: i.plain.get(n).cloned() }).collect();
+            let mut line = serde_json::to_vec(&unpack::Job { at: at.into(), kind: i.kind, layers, disk })?;
+            line.push(b'\n');
+            to.write_all(&line)?;
+            for (b, _) in &i.layers {
+                let mut f = File::open(self.blob(&b.digest)).map_err(|_| refused("A part of the image is missing on this node. Delete it and download it again"))?;
+                if system {
+                    self.xz(&mut f, b, &mut to)?;
+                } else {
+                    feed(&mut f, b.size, &b.digest, &mut to)?;
+                }
+            }
+            Ok(())
+        };
+        let fed = work();
+        drop(to);
+        let mut said = String::new();
+        let _ = out.take(64 << 10).read_to_string(&mut said);
+        wait(&mut child, Duration::from_secs(60))?;
+        // If it stopped listening, what it says is the reason.
+        let said: std::result::Result<Result<Unpacked>, _> = serde_json::from_str(&said);
+        match (fed, said) {
+            (Err(e), Ok(Ok(_))) => Err(e),
+            (Err(e), _) if e.why != Why::Absent => Err(e),
+            (_, Ok(done)) => done,
+            (_, Err(_)) => Err(failed("The image could not be unpacked: it asks for more memory than any image needs, or something ended the process")),
+        }
+    }
+
+    fn xz(&self, f: &mut File, b: &Blob, to: &mut impl Write) -> Result<()> {
+        let who = self.c.fetcher();
+        let mut xz = command(&self.c, "xz")?.args(["-dc", "--memlimit-decompress=512MiB"]).uid(who).gid(who).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let (mut input, mut out) = (xz.stdin.take().expect("piped"), xz.stdout.take().expect("piped"));
+        let (mut f, b) = (f.try_clone()?, b.clone());
+        let feeder = std::thread::spawn(move || feed(&mut f, b.size, &b.digest, &mut input));
+        let copied = std::io::copy(&mut out, to).map_err(|e| Fault::new(Why::Absent, e.to_string()));
+        drop(out);
+        let fed = feeder.join().map_err(|_| failed("internal failure"))?;
+        let status = wait(&mut xz, Duration::from_secs(10))?;
+        copied?;
+        fed.map_err(|e| if e.why == Why::Absent { refused("The image is damaged: it cannot be opened") } else { e })?;
+        if status.is_some_and(|s| s.success()) { Ok(()) } else { Err(refused("The image is damaged: it cannot be opened")) }
+    }
+}
+
+pub fn show(k: Kept) -> Image {
+    Image { size: k.size(), digest: k.digest, name: k.name, kind: k.kind, pulled: k.pulled, run: k.run, boxes: vec![] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn signals_by_name() {
+        assert_eq!(["SIGTERM", "TERM", "15", "SIGQUIT", ""].map(signal), [Some(15), Some(15), Some(15), Some(3), None]);
+        assert_eq!(signal("SIGRTMIN+3"), Some(libc::SIGRTMIN() + 3));
+        assert_eq!(["0", "99", "RTMIN+99", "FOO"].map(signal), [None; 4]);
+    }
+
+    #[test]
+    fn what_the_image_says_is_only_a_recipe() {
+        let v = json!({ "os": "linux", "architecture": arch(), "config": { "Entrypoint": ["/x"], "Cmd": null, "Env": ["A=1"], "User": "www", "Volumes": { "/data": {}, "/proc/x": {}, "../y": {} }, "Privileged": true }, "rootfs": { "diff_ids": ["sha256:1"] } });
+        let (r, d) = recipe(&v).unwrap();
+        assert_eq!((r.entrypoint, r.volumes, r.user.as_str(), d.len()), (vec!["/x".to_string()], vec!["/data".to_string()], "www", 1));
+        assert!(recipe(&json!({ "os": "windows" })).is_err());
+        assert!(recipe(&json!({ "config": { "Cmd": ["a\0"] } })).is_err());
+    }
+}

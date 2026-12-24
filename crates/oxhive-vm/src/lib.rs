@@ -6,6 +6,7 @@ mod api_docs;
 pub mod audit;
 pub mod audit_api;
 pub mod auth;
+pub mod containers;
 pub mod error;
 pub mod guard;
 mod ha_api;

@@ -30,7 +30,8 @@ node at its busiest two hours of each day.
    before them (a leak that began, a project that ended), what came before is left out.
 3. A jump that happened once is an event and not growth. It is set aside, and the text says so.
 4. The next weeks are drawn 400 times from those weeks. The range has 90 % of the draws in it. It
-   begins where the highest day of a usual week is, because that one fills it first.
+   begins where the highest day of a usual week is, because that one fills it first. If somebody has
+   just made room, it begins at what is used today.
 5. It is said if 80 % of the draws reach the limit, at most 26 weeks ahead and at most twice as far
    as the history goes back. Once said, it takes less than 60 % to stop saying it, so that it does
    not come and go.
@@ -110,6 +111,10 @@ too small; that is why it waits for a whole quarter.
 The **yearly closing** is the limit of all this: with less than a year of history nobody can know
 it. The advice says so beside the button, and it can be undone with the same dialog.
 
+The server does the change, so the page can be closed: the new size is kept for the next start of the
+machine, and then it is asked to restart. If its system does not shut down within two minutes, it stays
+on with its old size, the new one goes on waiting, and the page says so until it is applied or forgotten.
+
 A machine is short of processor if it was above 90 % for half an hour or more, 5 % of the time and on
 five days or more of the last 28. If it never rests, it says that something may be stuck, and does not
 offer more cores. **Whether a machine is short of memory is not known**: from outside only what QEMU
@@ -148,6 +153,9 @@ With the price of the node and its years, that of the kWh and that of a TiB, all
 If the node measures its power (`power_meter` of Linux, once a minute), that is used. Otherwise it
 is an estimate between the power at rest and with all its cores busy, if you give them, and it is marked so.
 
+What a machine used of the processor before its cores were changed is not compared with the new ones:
+until it is measured again, that part of its energy is said to be missing.
+
 ## Reports
 
 Two spreadsheets (CSV: the machines with their use and cost, and the advice), a page made to be
@@ -182,8 +190,9 @@ the histories bit by bit; the page says how many are left.
 
 ## What is missing
 
-- Resizing a machine takes three steps, driven by the page: if it is closed halfway, the machine may stay off.
-  The dialog says to leave it open.
 - The storage locations have history only from the day this module first ran.
+- A machine that takes longer than two minutes to shut down for its new size, and then does it, stays
+  off until somebody starts it. The new size is used then.
+- If `oxhive-vm` itself dies while a machine restarts, the machine stays off, with its new size waiting.
 - Each node advises about itself. Only "what if" looks at several.
 - The histories of these tables are made up. No real year of a real node was available.

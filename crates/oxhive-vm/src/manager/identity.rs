@@ -39,7 +39,7 @@ struct Known {
     claimed: BTreeMap<String, String>,
 }
 
-/// The machines that there are, to ask about many backups.
+/// The machines and containers that there are, to ask about many backups.
 pub(super) struct Owners {
     here: HashMap<String, Vec<u32>>,
     known: Known,
@@ -97,13 +97,20 @@ impl Manager {
                 here.entry(uid).or_default().push(vm.id);
             }
         }
+        for (id, uid) in self.box_identities() {
+            here.entry(uid).or_default().push(id);
+        }
         Owners { here, known: self.known().unwrap_or_default() }
     }
 
     /// The machine is going away and its number may be used again.
     pub(super) fn remember_gone(&self, vm: &Vm) -> Result<()> {
         let Some(uid) = vm.identity.clone() else { return Ok(()) };
-        let gone = Gone { id: vm.id, name: vm.settings.name.clone(), deleted: now() };
+        self.remember_gone_as(uid, vm.id, &vm.settings.name)
+    }
+
+    pub(super) fn remember_gone_as(&self, uid: String, id: u32, name: &str) -> Result<()> {
+        let gone = Gone { id, name: name.into(), deleted: now() };
         Ok(self.change_known(|k| _ = k.gone.insert(uid, gone))?)
     }
 

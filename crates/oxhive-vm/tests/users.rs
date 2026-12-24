@@ -168,6 +168,13 @@ async fn each_role_reaches_only_its_routes() {
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, "/advice/settings") => "nnny",
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nynn+",
+        ("GET", "/containers/status" | "/containers/images" | "/containers/volumes") => "yynn+",
+        ("GET", "/containers/systems") => "nnny",
+        // The one of a machine does not see that there are containers: it gets a 404, which here is a `y`.
+        (_, "/containers/{id}/copy") => "nnyy",
+        ("GET", "/containers/{id}/logs") => "nyyy",
+        ("PUT" | "DELETE", "/containers/{id}") => "nnyy",
+        (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyyy",
         ("GET", "/backups/{backup}/trial/screen") => "nyhy",
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyhy",
         ("POST", "/backups/{backup}/put-back") => "nnhy",
@@ -194,7 +201,7 @@ async fn each_role_reaches_only_its_routes() {
             want = format!("{}y", &want[..3]);
         }
         // An unknown power action and an unreadable body keep the machine as it is.
-        let url = path.replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none").replace("{volume}", "none");
+        let url = path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none").replace("{volume}", "none");
         if *method == "DELETE" && (*path == "/vms/{id}") {
             continue;
         }

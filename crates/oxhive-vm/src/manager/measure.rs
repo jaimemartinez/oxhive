@@ -71,7 +71,7 @@ pub(super) struct Saving {
     drive: AtomicU64,
 }
 
-fn unix() -> u64 {
+pub(super) fn unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
@@ -374,9 +374,14 @@ impl Manager {
     /// `range` is one of `metrics::RANGES`.
     pub async fn usage(&self, id: Option<u32>, range: &str) -> Result<Value> {
         let r = RANGES.iter().position(|(name, ..)| *name == range).ok_or_else(|| Error::bad("The range must be hour, day, week, month, year or detail"))?;
-        let entry = id.map(|id| self.entry(id)).transpose()?;
-        let meter = entry.as_ref().map_or(&self.meter, |e| &e.meter);
-        let p = meter.history.points(&self.history_file(id), r, unix()).await.map_err(|e| Error { status: StatusCode::SERVICE_UNAVAILABLE, message: format!("The history cannot be read: {e}") })?;
+        let (history, file) = match id.filter(|id| oxhive_box::proto::is_box(*id)) {
+            Some(id) => (self.box_history(id)?, self.box_history_file(id)),
+            None => {
+                let entry = id.map(|id| self.entry(id)).transpose()?;
+                (entry.as_ref().map_or(&self.meter, |e| &e.meter).history.clone(), self.history_file(id))
+            }
+        };
+        let p = history.points(&file, r, unix()).await.map_err(|e| Error { status: StatusCode::SERVICE_UNAVAILABLE, message: format!("The history cannot be read: {e}") })?;
         let mut series = serde_json::Map::new();
         for (m, name) in METRICS {
             let of = |high: bool| p.values.iter().map(|v| v[m as usize].map(|(a, h)| round(m, if high { h } else { a }))).collect::<Vec<_>>();

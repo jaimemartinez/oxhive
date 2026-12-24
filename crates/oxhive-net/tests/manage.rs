@@ -139,6 +139,61 @@ fn ports_follow_the_machines_and_survive_restarts() {
 }
 
 #[test]
+fn a_container_gets_a_cable_with_the_same_filter() {
+    let lab = Lab::with_networks();
+    let mut c = card(1_000_001, "lan", true);
+    c["cable"] = true.into();
+    let out = lab.sync(&[100, 1_000_001], json!([card(100, "lan", true), c])).unwrap();
+    let name = out[1].tap.clone().unwrap();
+    lab.state(|s, _| {
+        assert_eq!((&s.links[&name].kind, s.links[&name].master.as_deref()), (&LinkKind::Cable, Some("oxb-lan")));
+        let filter = &s.filter.as_ref().unwrap().text;
+        assert!(filter.contains(&format!("in_{name}")) && filter.contains(&format!("out_{name}")));
+    });
+    // It goes away with its container, and comes back the next time that it starts.
+    lab.state(|s, _| s.links.remove(&name));
+    lab.sync(&[100, 1_000_001], json!([card(100, "lan", true), c])).unwrap();
+    assert!(lab.state(|s, _| s.links.contains_key(&name)));
+    c["running"] = false.into();
+    lab.sync(&[100, 1_000_001], json!([card(100, "lan", true), c])).unwrap();
+    assert!(!lab.state(|s, _| s.links.contains_key(&name)));
+}
+
+/// Nobody asks for them from inside a container, so it is told the same that a machine is given.
+#[test]
+fn a_container_is_told_what_the_network_gives() {
+    let lab = Lab::with_networks();
+    let cards = |ips: Value, name: &str| {
+        let mut c = card(1_000_001, "lan", true);
+        (c["cable"], c["ips"], c["name"]) = (true.into(), ips, name.into());
+        let mut m = card(100, "lan", true);
+        m["name"] = "web".into();
+        json!([m, c])
+    };
+    let given = |c: Value| { let mut out = lab.sync(&[100, 1_000_001], c).unwrap(); assert!(out[0].given.is_none()); out.remove(1).given.unwrap() };
+    // Nobody gives them here.
+    let g = given(cards(json!([]), "shop"));
+    assert_eq!((g.address, g.prefix, g.address6, g.zone), (None, 24, None, None));
+    let g = given(cards(json!(["10.1.0.7"]), "shop"));
+    assert_eq!((g.address.unwrap().to_string(), g.dns.len()), ("10.1.0.7".into(), 0));
+    lab.done(&lab.edit(|i| {
+        i.networks[0].dhcp = Some(Dhcp { names: true, dns: vec!["192.0.2.53".parse().unwrap()] });
+        i.networks[0].gateway = Some("10.1.0.1".parse().unwrap());
+        i.networks[0].ipv6 = Some(Six { cidr: "2001:db8:1::/64".parse().unwrap(), router: Some("fe80::1".parse().unwrap()) });
+    }));
+    let g = given(cards(json!([]), "shop"));
+    let a = g.address.unwrap();
+    assert!("10.1.0.0/24".parse::<Cidr>().unwrap().is_host(a) && g.router == Some("10.1.0.1".parse().unwrap()));
+    // The node answers about names, and asks the others itself.
+    assert!(g.dns.len() == 1 && g.dns[0] != "192.0.2.53".parse::<std::net::Ipv4Addr>().unwrap(), "{g:?}");
+    assert_eq!((g.zone.as_deref(), g.name.as_deref()), (Some("lan.internal"), Some("shop.lan.internal")));
+    assert_eq!((g.address6.unwrap().to_string(), g.router6.unwrap().to_string()), ("2001:db8:1:0:5054:ff:fe00:41".into(), "fe80::1".into()));
+    // It is always the same, and with a repeated name it has none.
+    let g = given(cards(json!([]), "web"));
+    assert_eq!((g.address, g.name), (Some(a), None));
+}
+
+#[test]
 fn a_bad_card_does_not_spoil_the_others() {
     let lab = Lab::with_networks();
     let mut same_mac = card(102, "lan", false);

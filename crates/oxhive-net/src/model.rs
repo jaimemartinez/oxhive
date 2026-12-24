@@ -15,6 +15,8 @@ pub const BRIDGE: &str = "oxb-";
 pub const VLAN: &str = "oxv-";
 pub const VXLAN: &str = "oxx-";
 pub const TAP: &str = "oxt";
+/// The end of a cable that goes into a container.
+const FAR: &str = "oxq";
 /// Several cards of the node as one.
 pub const BOND: &str = "oxn-";
 /// Of the networks between nodes: the encrypted interface, only one for all of them; the tunnel to
@@ -459,6 +461,14 @@ impl Six {
 pub struct Plug {
     pub node: String,
     pub owner: u32,
+    /// For a container instead of a program.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cable: bool,
+}
+
+/// Name of the other end of the cable `tap`.
+pub fn far_end(tap: &str) -> String {
+    format!("{FAR}{}", tap.strip_prefix(TAP).unwrap_or(tap))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -558,7 +568,7 @@ fn is_link_name(s: &str) -> bool {
 
 /// Could be the name of a card of the node, and is none of ours.
 fn is_card_name(s: &str) -> bool {
-    is_safe_name(s, 15) && s != "lo" && ![BRIDGE, VLAN, VXLAN, TAP, BOND, "oxw-", TUNNEL, GIVER].iter().any(|p| s.starts_with(p))
+    is_safe_name(s, 15) && s != "lo" && ![BRIDGE, VLAN, VXLAN, TAP, FAR, BOND, "oxw-", TUNNEL, GIVER].iter().any(|p| s.starts_with(p))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

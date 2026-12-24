@@ -84,6 +84,10 @@ pub fn costs(f: &Facts, set: &Settings, s: &State, now: u64) -> Option<Costs> {
     if p.space_tib.is_none() {
         missing.push("The space: its price is not given".into());
     }
+    let quiet: Vec<&str> = f.machines.iter().filter(|m| m.digest.as_ref().is_some_and(|d| d.on > 0.0 && d.recent_cpu(LOOK, now).is_none())).map(|m| m.name.as_str()).collect();
+    if energy.is_some() && !quiet.is_empty() {
+        missing.push(format!("The energy of the processor of {}: what it used is not known yet, or was with another number of cores", quiet.join(", ")));
+    }
     // At rest it uses the same whatever the machines do.
     let rest = match (watts, p.idle_watts) {
         (Some(w), Some(i)) if w > 0.0 => (i / w).min(1.0),
@@ -96,7 +100,7 @@ pub fn costs(f: &Facts, set: &Settings, s: &State, now: u64) -> Option<Costs> {
         let d = m.digest.as_ref();
         let on = of(d, &|d| f64::from(d.on));
         let memory = (m.memory_mib << 20) as f64 / f.memory.max(1) as f64 * on;
-        let used = of(d, &|d| d.recent(LOOK, now, |d| d.cpu).unwrap_or(0.0)) / 100.0 * f64::from(m.cores) / f64::from(f.cores.max(1)) * on;
+        let used = of(d, &|d| d.recent_cpu(LOOK, now).unwrap_or(0.0)) / 100.0 * f64::from(m.cores) / f64::from(f.cores.max(1)) * on;
         (memory, used, of(d, &|d| d.space().unwrap_or(0.0)))
     }).collect();
     // More may be promised than there is, and nobody pays twice.
@@ -129,7 +133,7 @@ mod tests {
     use crate::judge;
 
     fn digest(cpu: f32, space: f32, on: f32) -> Option<Digest> {
-        let day = |day| Day { day, hours: 24.0, cpu, space: Some(space), ..Default::default() };
+        let day = |day| Day { day, hours: 24.0, cpu, cpu_top: cpu.max(1.0), space: Some(space), ..Default::default() };
         Some(Digest { days: (70..=100).map(day).collect(), on, ..Default::default() })
     }
 
@@ -159,5 +163,12 @@ mod tests {
         let c = costs(&f, &set, &s, now).unwrap();
         assert_eq!((c.watts, c.measured), (Some(150.0), true));
         assert!((sum(&c).total - c.node.total).abs() < 1e-9 && c.spare.hardware.abs() < 1e-9, "{c:?}");
+
+        // Its cores were just changed: what it used is not zero.
+        for d in &mut f.machines[0].digest.as_mut().unwrap().days {
+            (d.cpu, d.cpu_top) = (0.0, 0.0);
+        }
+        let c = costs(&f, &set, &s, now).unwrap();
+        assert!(c.missing.len() == 1 && c.missing[0].contains("of web-1:"), "{:?}", c.missing);
     }
 }

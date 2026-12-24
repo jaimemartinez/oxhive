@@ -96,7 +96,7 @@ pub fn compile(desired: &Desired, node: &str) -> Result<NodeConfig> {
 
     for (n, p) in &ports {
         if let Some(plug) = p.plug.as_ref().filter(|x| x.node == node) {
-            let kind = LinkKind::Tap { owner: plug.owner };
+            let kind = if plug.cable { LinkKind::Cable } else { LinkKind::Tap { owner: plug.owner } };
             let l = Link { kind, mtu: desired.mtu(n), master: Some(n.bridge()), up: true, isolated: false, peers: Default::default() };
             state.links.insert(p.tap(), l);
         }

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 const ROUND: Duration = Duration::from_secs(600);
 /// If the node did not answer, or has just started.
 const AGAIN: Duration = Duration::from_secs(30);
+/// The same, when nothing was read yet: both start together, and somebody may be looking.
+const FIRST: Duration = Duration::from_secs(3);
 /// Of the time it works on a history, how long it rests after it.
 const REST: u32 = 3;
 /// The ones that matter are first, and nobody reads more.
@@ -63,11 +65,12 @@ const fn week(now: u64) -> u32 {
 }
 
 fn gather(look: &Look, read: &BTreeMap<Option<u32>, Read>) -> Facts {
-    let backup = |id: u32| look.backups.as_ref()?.items.iter().filter(|b| b.vm == id && b.verified.as_ref().is_some_and(|v| v.damaged == 0)).map(|b| b.created).max();
+    let backup = |id: u32| look.backups.as_ref()?.items.iter().filter(|b| b.vm == Some(id) && b.of.as_deref().is_none_or(|o| o == "own") && b.verified.as_ref().is_some_and(|v| v.damaged == 0)).map(|b| b.created).max();
     let machines = look.vms.iter().map(|v| {
         let r = read.get(&Some(v.id));
         Machine {
             id: v.id, name: v.settings.name.clone(), cores: v.settings.cores, memory_mib: v.settings.memory_mib, status: v.status.clone(), template: v.template,
+            resizing: v.next.as_ref().map(|n| (n.cores, n.memory_mib)).filter(|n| *n != (v.settings.cores, v.settings.memory_mib)),
             autostart: v.settings.autostart.as_ref().is_some_and(|a| !a.is_null() && *a != Value::Bool(false)), cards: v.settings.networks.len(), disk_gib: v.disks.iter().map(|d| d.size_gib).sum(),
             digest: r.and_then(|r| r.digest.clone()), snapshots: r.and_then(|r| r.snapshots.clone()), last_backup: backup(v.id),
         }
@@ -107,6 +110,11 @@ fn world(f: &Facts, look: &Look) -> World {
 }
 
 impl Inner {
+    /// It was read, but had no history yet: it is not worth waiting a day to look again.
+    fn unmeasured(&self, id: Option<u32>) -> bool {
+        self.read.get(&id).is_some_and(|r| r.digest.as_ref().is_none_or(|d| d.days.is_empty()))
+    }
+
     fn think(&mut self, now: u64) {
         let Some((_, look)) = &self.look else { return };
         self.facts = gather(look, &self.read);
@@ -161,7 +169,10 @@ impl Service {
         loop {
             self.round().await;
             // A minute at a time, to look at the power that it uses.
-            let until = Instant::now() + if self.inner().problem.is_some() { AGAIN } else { ROUND };
+            let until = Instant::now() + {
+                let i = self.inner();
+                if i.look.is_none() { FIRST } else if i.problem.is_some() || i.unmeasured(None) { AGAIN } else { ROUND }
+            };
             while Instant::now() < until {
                 self.alive();
                 if let Ok(Some(w)) = tokio::task::spawn_blocking(source::watts).await {
@@ -199,8 +210,17 @@ impl Service {
                 }
             }
             i.read.retain(|id, _| id.is_none_or(|id| look.vms.iter().any(|v| v.id == id)));
+            // Another machine with a number that was used before.
+            let before: BTreeMap<u32, Option<String>> = i.look.iter().flat_map(|l| &l.1.vms).map(|v| (v.id, v.identity.clone())).collect();
+            for v in look.vms.iter().filter(|v| before.get(&v.id).is_some_and(|b| b.is_some() && *b != v.identity)) {
+                let end = format!(":{}", v.id);
+                i.read.remove(&Some(v.id));
+                i.state.dismissed.retain(|k, _| !k.ends_with(&end));
+                i.state.said.retain(|k, _| !k.ends_with(&end));
+            }
             let all = [None].into_iter().chain(look.vms.iter().filter(|v| !v.template).map(|v| Some(v.id)));
-            let due = all.filter(|id| i.read.get(id).is_none_or(|r| r.at + DAY <= at || r.at > at)).collect();
+            let on = |id: Option<u32>| look.vms.iter().all(|v| Some(v.id) != id || v.status != "stopped");
+            let due = all.filter(|id| i.read.get(id).is_none_or(|r| r.at + DAY <= at || r.at > at) || i.unmeasured(*id) && on(*id)).collect();
             i.look = Some((at, look));
             i.think(at);
             due
@@ -256,6 +276,10 @@ impl Service {
         let v = &i.verdict;
         let advice: Vec<Value> = v.advice.iter().take(SHOWN).map(|a| {
             let mut x = serde_json::to_value(a).unwrap_or_default();
+            // So that what is asked for is never done to another machine with its number.
+            if let Some(id) = x["action"]["vm"].as_u64() {
+                x["action"]["uid"] = i.look.iter().flat_map(|l| &l.1.vms).find(|v| u64::from(v.id) == id).and_then(|v| v.identity.clone()).into();
+            }
             x["worth"] = i.worth(a).map(|w| (w * 100.0).round() / 100.0).into();
             x
         }).collect();
@@ -267,7 +291,7 @@ impl Service {
             "node": i.facts.node, "nodes": i.look.as_ref().map(|(_, l)| world(&i.facts, l).nodes.iter().map(|n| json!({ "name": n.name, "cores": n.cores, "memory_mib": n.memory_mib })).collect::<Vec<_>>()),
             "advice": advice, "more": v.advice.len().saturating_sub(SHOWN), "resources": v.resources, "unknown": v.unknown,
             "dismissed": v.dismissed.iter().map(|(k, d)| json!({ "key": k, "title": d.title, "by": d.by, "reason": d.reason, "at": d.at })).collect::<Vec<_>>(),
-            "problems": problems, "currency": i.settings.prices.currency,
+            "problems": problems, "since": i.facts.digest.as_ref().and_then(|d| Some(d.days.first()?.day)), "currency": i.settings.prices.currency,
         })
     }
 

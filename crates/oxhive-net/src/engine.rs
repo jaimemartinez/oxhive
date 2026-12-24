@@ -177,7 +177,7 @@ pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>>
     let mut missing_ip = Vec::new();
     for l in want.links.values() {
         match &l.kind {
-            LinkKind::Bridge | LinkKind::Bond { .. } | LinkKind::Tap { .. } | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
+            LinkKind::Bridge | LinkKind::Bond { .. } | LinkKind::Tap { .. } | LinkKind::Cable | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
             LinkKind::Vlan { parent: p, .. } => parent(p, l.mtu),
             LinkKind::Vxlan { local, .. } => match env.addresses.get(local) {
                 Some(i) => parent(i, l.mtu + VXLAN_OVERHEAD),

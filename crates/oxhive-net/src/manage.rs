@@ -7,13 +7,14 @@ use crate::cards::Facts;
 use crate::compile::compile;
 use crate::engine::{now, Applied, Engine, Guard, Options, Pending, Saved, check};
 use crate::error::{Error, Result};
+use crate::giver::Table;
 use crate::host::{Env, Host, Iface};
 use crate::model::*;
 use crate::plan::{LinkKind, NodeState, plan};
 use crate::service::{Contact, contact, peers};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Ports that belong to the VM manager; those declared by hand are left alone.
 const OURS: &str = "vm-";
@@ -150,6 +151,9 @@ pub struct Card {
     pub dhcp_server: bool,
     /// Running, or about to.
     pub running: bool,
+    /// Of a container: it needs a cable that goes into it, and not an interface that a program opens.
+    #[serde(default)]
+    pub cable: bool,
 }
 
 /// Every machine there is and every card they have. If two clash, the first one wins.
@@ -168,6 +172,42 @@ pub struct Plugged {
     pub tap: Option<String>,
     pub mtu: u32,
     pub error: Option<String>,
+    /// Only for a container: nobody asks from inside for what the network gives, so it is said here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub given: Option<Given>,
+}
+
+/// What a card of the network has, the same that its machines get by asking.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Given {
+    /// Absent if nobody gives them in this network and none was written.
+    pub address: Option<Ipv4Addr>,
+    pub prefix: u8,
+    pub router: Option<Ipv4Addr>,
+    pub dns: Vec<Ipv4Addr>,
+    /// Ending of the names of its machines, and the whole name of this one.
+    pub zone: Option<String>,
+    pub name: Option<String>,
+    pub address6: Option<Ipv6Addr>,
+    pub router6: Option<Ipv6Addr>,
+}
+
+impl Given {
+    fn of(d: &Desired, n: &Network, p: &Port) -> Given {
+        let (table, address) = (Table::of(d, n), p.ips.first().copied());
+        let block = n.cidrs.iter().find(|c| address.is_some_and(|a| c.is_host(a))).or(n.cidrs.first());
+        let name = |t: &Table| Some(format!("{}.{}", t.names.iter().find(|(_, ip)| Some(**ip) == address)?.0, t.zone.as_ref()?));
+        Given {
+            address,
+            prefix: block.map_or(0, |c| c.mask().count_ones() as u8),
+            router: n.gateway.filter(|g| Some(*g) != address),
+            dns: table.as_ref().map(|t| t.dns.clone()).unwrap_or_default(),
+            name: table.as_ref().and_then(name),
+            zone: table.and_then(|t| t.zone),
+            address6: n.ipv6.as_ref().map(|s| s.cidr.of(p.mac)),
+            router6: n.ipv6.as_ref().and_then(|s| s.router),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -242,7 +282,7 @@ pub struct Overview {
 }
 
 fn is_tap(k: &LinkKind) -> bool {
-    matches!(k, LinkKind::Tap { .. })
+    matches!(k, LinkKind::Tap { .. } | LinkKind::Cable)
 }
 
 /// Physical interface a network uses on a node.
@@ -425,19 +465,23 @@ impl<H: Host> Engine<H> {
             // A machine that still runs keeps its card, whatever its manager believes.
             let open = env.in_use.contains(&p.tap());
             if ok && (c.running || open) {
-                p.plug = Some(self.plug(&actual, &p, open, limits));
+                p.plug = Some(self.plug(&actual, &p, open, c.cable, limits));
             }
             let tap = p.plug.as_ref().map(|_| p.tap());
             if let Some(t) = &tap {
                 running.insert(t.clone());
             }
-            out.push(Plugged { vm: c.vm, network: c.network.clone(), tap, mtu, error: (!ok).then(|| errors.join(". ")) });
+            out.push(Plugged { vm: c.vm, network: c.network.clone(), tap, mtu, error: (!ok).then(|| errors.join(". ")), given: None });
             if ok {
                 next.ports.push(p);
             }
         }
         // Its card is wrong now, but the machine started when it was not.
         next.ports.extend(old.into_iter().filter(|p| env.in_use.contains(&p.tap()) && !running.contains(&p.tap()) && taken.add(p).is_empty()));
+        for (o, c) in out.iter_mut().zip(&m.cards).filter(|(o, c)| c.cable && o.error.is_none()) {
+            let p = next.ports.iter().find(|p| p.mac == c.mac && p.network == c.network);
+            o.given = p.zip(next.network(&c.network)).map(|(p, n)| Given::of(&next, n, p));
+        }
         if fresh && next.ports.is_empty() {
             return Ok(out);
         }
@@ -594,13 +638,13 @@ impl<H: Host> Engine<H> {
         self.spans(self.key()?, limits, networks.collect(), &d)
     }
 
-    fn plug(&self, actual: &NodeState, p: &Port, open: bool, limits: &Limits) -> Plug {
+    fn plug(&self, actual: &NodeState, p: &Port, open: bool, cable: bool, limits: &Limits) -> Plug {
         // The owner of an interface in use cannot be changed without cutting the machine off.
         let owner = match actual.links.get(&p.tap()).map(|l| &l.kind) {
             Some(LinkKind::Tap { owner }) if open => *owner,
             _ => limits.owner,
         };
-        Plug { node: self.node.clone(), owner }
+        Plug { node: self.node.clone(), owner, cable }
     }
 
     /// The cards of the node and the groups made of them, with what each one is for.

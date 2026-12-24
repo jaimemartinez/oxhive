@@ -11,7 +11,7 @@ use axum::{Json, extract::{Path, State}, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -35,6 +35,21 @@ pub struct Plugged {
     pub tap: Option<String>,
     pub mtu: u32,
     pub error: Option<String>,
+    /// Only for the card of a container.
+    #[serde(default)]
+    pub given: Option<Given>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Given {
+    pub address: Option<Ipv4Addr>,
+    pub prefix: u8,
+    pub router: Option<Ipv4Addr>,
+    pub dns: Vec<Ipv4Addr>,
+    pub zone: Option<String>,
+    pub name: Option<String>,
+    pub address6: Option<Ipv6Addr>,
+    pub router6: Option<Ipv6Addr>,
 }
 
 const ABSENT: &str = "The network module (oxhive-net) is not running on this node";

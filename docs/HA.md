@@ -171,6 +171,8 @@ decided by `oxhive-placement`. Attempts are forgotten after five minutes running
    elsewhere, or to end the maintenance. The state is in the cluster, so it goes on after restarting
    the module or the node.
 4. **Ready**: nothing runs on the node. Nothing new arrives while it lasts.
+   **[Containers](CONTAINERS.md) do not move.** They are not stopped either: the plan names those that run, it has
+   to be accepted, and while one runs the node does not say that it can be switched off.
 5. **End**, or cancel halfway: whatever is moving is allowed to finish, and what was already moved
    stays where it is.
 

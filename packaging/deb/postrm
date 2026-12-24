@@ -7,8 +7,11 @@ fi
 
 if [ "$1" = purge ]; then
     if command -v deb-systemd-helper >/dev/null; then
-        deb-systemd-helper purge oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service >/dev/null || true
-        deb-systemd-helper unmask oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service >/dev/null || true
+        deb-systemd-helper purge oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-box.service >/dev/null || true
+        deb-systemd-helper unmask oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-box.service >/dev/null || true
+    fi
+    if [ -e /var/lib/oxhive-box ]; then
+        echo "The containers and their volumes are still in /var/lib/oxhive-box."
     fi
     # Machines and backups are never deleted from here, nor the user that owns them.
     if [ -e /var/lib/oxhive ]; then

@@ -21,6 +21,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-ha` | Decides where protected machines run, never in two places, and empties a node for maintenance. Linux only ([design](HA.md)) | `oxhive-cluster` |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
 | `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
+| `oxhive-box` | Runs Linux containers for `oxhive-vm`, with images from registries, volumes, terminals and limits (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
 | `oxhive-files` | Reads the files inside a disk without mounting it: ext2 to ext4, XFS, NTFS and FAT, in a process with nothing but a pipe | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
@@ -61,7 +62,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | Guest agent | Shutdown, restart, addresses, clock after a pause, released space, and backups and snapshots with the file systems at rest. Nothing depends on it: what it says is limited, checked and shown as text | 4 | Done with Ubuntu 24.04 on KVM; not tested with Windows guests |
 | Compute | Hot changes and GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
 | Compute | Confinement of each QEMU | Landlock and seccomp, as in [WordJS](WORDJS.md) | 4 | Pending |
-| Compute | Linux containers | Separate module, unprivileged by default | 5 | Pending |
+| Compute | Linux containers | Separate module (`oxhive-box`), always unprivileged, systems and OCI images. See [CONTAINERS.md](CONTAINERS.md) | 5 | Working, not yet tried in production |
 | Storage | Disks and snapshots | qcow2; running or stopped, all disks at the same instant | 1 | Done |
 | Storage | Snapshots with memory | To return to a running machine | 4 | Pending |
 | Storage | Several locations: folders and mounted network drives | [An identity checked before each use](STORAGE.md), and never waited for; tested on Windows, and on Linux with ext4, XFS, tmpfs and NFS 4.2, also cut off. SMB and two real computers are untested | 5 | Done |

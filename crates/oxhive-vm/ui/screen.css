@@ -1,0 +1,23 @@
+/* Text terminals */
+.terminal { position: relative; min-height: 0; display: grid; }
+.term { --tf: #d6d6d8; --tb: #101012;
+  --t0: #1d1d20; --t1: #e06c75; --t2: #8fbf6f; --t3: #d9b25f; --t4: #6aa5e8; --t5: #c583dc; --t6: #56b6c2; --t7: #c8c8cc;
+  --t8: #7d7d85; --t9: #ff8a93; --t10: #abdc88; --t11: #f2cf7e; --t12: #8fc1ff; --t13: #dda3f0; --t14: #7dd6e0; --t15: #ffffff;
+  position: relative; overflow: auto; padding: 4px 6px; min-height: 0; background: var(--tb); color: var(--tf); font: 13px/1.3 ui-monospace, "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace; font-variant-ligatures: none; border-radius: 4px; cursor: text; overflow-anchor: none; }
+.term .lines { white-space: pre; }
+.term .lines > div { content-visibility: auto; contain-intrinsic-height: auto 1.3em; }
+.term .b { font-weight: 600; } .term .d { opacity: .65; } .term .i { font-style: italic; } .term .u { text-decoration: underline; } .term .s { text-decoration: line-through; } .term .x { visibility: hidden; }
+.term .probe { position: absolute; visibility: hidden; white-space: pre; }
+.term .typing { position: sticky; bottom: 0; left: 0; display: block; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; overflow: hidden; }
+.terminal:has(.typing:focus) .term { box-shadow: inset 0 0 0 1px var(--accent); }
+.seek { position: absolute; z-index: 2; top: 6px; right: 16px; display: flex; align-items: center; gap: 6px; padding: 6px; background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 6px; }
+.seek > * { flex: none; white-space: nowrap; }
+.seek[hidden] { display: none; }
+
+/* The keys that a phone does not have */
+.strip { display: flex; gap: 4px; padding-top: 6px; overflow-x: auto; scrollbar-width: none; }
+.only-touch { display: none; }
+.strip .btn { flex: none; min-width: 44px; height: 40px; justify-content: center; }
+.strip [aria-pressed=true] { background: var(--select); border-color: var(--select); color: #fff; }
+.strip[hidden] { display: none !important; }
+@media (max-width: 760px), (pointer: coarse) { .only-touch { display: flex; } }

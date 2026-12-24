@@ -28,7 +28,12 @@ pub struct Node {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Vm {
     pub id: u32,
+    #[serde(default)]
+    pub identity: Option<String>,
     pub settings: Settings,
+    /// What it will have from its next start.
+    #[serde(default)]
+    pub next: Option<Settings>,
     pub status: String,
     #[serde(default)]
     pub template: bool,
@@ -87,7 +92,10 @@ pub struct Backups {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Backup {
-    pub vm: u32,
+    pub vm: Option<u32>,
+    /// `own` if it is of the machine that has that number now. Servers of before did not say it.
+    #[serde(default)]
+    pub of: Option<String>,
     pub created: u64,
     /// `null` until it is checked.
     pub verified: Option<Verified>,

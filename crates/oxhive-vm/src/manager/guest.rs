@@ -515,10 +515,16 @@ mod tests {
         // Left frozen, it could not write anything while leaving.
         agent.state.lock().unwrap().frozen = true;
         let guest = obey(&agent, &e);
+        // One request is enough to change its size.
+        let now = e.vm().settings;
+        let larger = crate::model::Settings { cores: now.cores + 1, memory_mib: now.memory_mib + 64, ..now.clone() };
+        lab.0.update(100, larger.clone(), true).await.unwrap();
+        assert_eq!((e.vm().settings, e.vm().next), (now, Some(larger.clone())));
         lab.0.reboot(100).await.unwrap();
         guest.await.unwrap();
         assert!(!agent.frozen());
         assert_ne!(e.runtime().unwrap().pid, pid);
+        assert_eq!((e.vm().settings, e.vm().next), (larger, None));
 
         agent.state.lock().unwrap().commands.clear();
         let guest = obey(&agent, &e);

@@ -23,7 +23,7 @@ export const isolatedNotes = (vm) => (!vm.isolated ? [] : [h("li", {}, h("p", {}
 /** Machines whose rule deletes nothing until somebody looks. */
 export const heldNotes = (S, nameOf) => Object.entries(S.backups.held ?? {}).map(([id, x]) => h("li", {}, h("div", { class: "line" },
   h("span", { class: "grow" }, x.backup ? `The backup of ${nameOf(Number(id)) ?? `machine ${id}`} of ${date(x.created)} looks like an attack. None of its backups is deleted by its rule until somebody decides.` : `${x.reasons.join(". ")}.`),
-  Number(id) > 0 && h("a", { class: "btn", href: `${S.link}/backups/signs/${id}` }, "Look"))));
+  Number(id) > 0 && Number(id) <= 1_000_000 && h("a", { class: "btn", href: `${S.link}/backups/signs/${id}` }, "Look"))));
 
 export function looksPage(S, id) {
   const title = h("h1", {}, "Signs of an attack"), detail = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("ol", { class: "looks" });

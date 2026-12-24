@@ -167,11 +167,36 @@ async fn status(State(app): State<App>) -> Json<Value> {
     };
     let (ha, here) = tokio::join!(ha, app.manager.sharing());
     let missing = if guard::available() { Value::Null } else { json!(guard::MISSING) };
-    Json(json!({ "ha": ha, "here": here, "missing": missing }))
+    let containers: Vec<_> = app.manager.running_boxes().into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
+    Json(json!({ "ha": ha, "here": here, "missing": missing, "containers": containers }))
 }
 
+/// `oxhive-ha` only knows of machines. Containers do not move, so whoever empties a node has to know
+/// which ones it leaves there, and accept it.
 async fn plan(State(app): State<App>) -> Result<Json<Value>> {
-    ask(&app, "POST", "/v1/maintenance/plan", None).await.map(Json)
+    let mut v = ask(&app, "POST", "/v1/maintenance/plan", None).await?;
+    // Fresh, and if the module does not answer, those that were known.
+    let _ = app.manager.look_at_boxes().await;
+    let stay = app.manager.running_boxes();
+    if !stay.is_empty() {
+        let names = stay.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+        let text = if stay.len() == 1 {
+            format!("The container {names} cannot move to another node. It goes on running here, and it stops when this node is switched off")
+        } else {
+            format!("These containers cannot move to another node: {names}. They go on running here, and they stop when this node is switched off")
+        };
+        match v["risks"].as_array_mut() {
+            Some(l) => l.push(json!(text)),
+            None => v["risks"] = json!([text]),
+        }
+        v["id"] = json!(format!("{}{}", v["id"].as_str().unwrap_or_default(), staying(&stay)));
+    }
+    Ok(Json(v))
+}
+
+/// Goes at the end of the identifier of a plan, which is only good while they are the same.
+fn staying(l: &[(u32, String)]) -> String {
+    if l.is_empty() { String::new() } else { format!("~{}", l.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>().join(",")) }
 }
 
 async fn ask(app: &App, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
@@ -219,7 +244,16 @@ struct Maintain {
 }
 
 async fn maintain(State(app): State<App>, Json(m): Json<Maintain>) -> Result<StatusCode> {
-    ask(&app, "POST", "/v1/maintenance", Some(json!({ "plan": m.plan, "accept_risk": m.accept_risk }))).await.map(|_| StatusCode::NO_CONTENT)
+    let _ = app.manager.look_at_boxes().await;
+    let stay = app.manager.running_boxes();
+    let plan = m.plan.split('~').next().unwrap_or_default();
+    if m.plan[plan.len()..] != staying(&stay) {
+        return Err(Error::conflict("The containers that run on this node have changed since that plan was made: look at it again"));
+    }
+    if !stay.is_empty() && !m.accept_risk {
+        return Err(Error::conflict("Some containers stay on this node and stop with it: accept it to go on"));
+    }
+    ask(&app, "POST", "/v1/maintenance", Some(json!({ "plan": plan, "accept_risk": m.accept_risk }))).await.map(|_| StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

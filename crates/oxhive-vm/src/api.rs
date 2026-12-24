@@ -177,9 +177,11 @@ pub fn router(app: App) -> Router {
         .route("/account/company", post(oidc_api::link).delete(oidc_api::unlink))
         .route("/oidc", get(oidc_api::view).put(oidc_api::save).delete(oidc_api::remove))
         .route("/oidc/check", post(oidc_api::check))
+        .merge(crate::containers::router())
         .merge(watch::bridge())
         .merge(advice::bridge())
         .merge(ha_api::bridge())
+        .route_layer(middleware::from_fn_with_state(app.clone(), same_machine))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
 
     let api = Router::new()
@@ -230,6 +232,10 @@ pub fn router(app: App) -> Router {
         .route("/retain.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/retain.js"))))
         .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
+        .route("/containers.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/containers.js"))))
+        .route("/terminal.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/terminal.js"))))
+        .route("/terminal-core.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/terminal-core.js"))))
+        .route("/screen.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/screen.css"))))
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
@@ -257,6 +263,21 @@ async fn security_headers(req: Request, next: Next) -> Response {
         res.headers_mut().insert(k, HeaderValue::from_static(v));
     }
     res
+}
+
+/// Numbers are used again. A request that says which machine it means, with `?machine=IDENTITY`, does
+/// nothing if that number is of another one by now.
+async fn same_machine(State(app): State<App>, req: Request, next: Next) -> Response {
+    let said = req.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("machine=")));
+    let id = req.uri().path().split_once("/vms/").and_then(|(_, rest)| rest.split('/').next()?.parse().ok());
+    if let (Some(said), Some(id)) = (said, id) {
+        match app.manager.view(id) {
+            Ok(v) if v.identity() == Some(said) => {}
+            Ok(_) => return Error::conflict(format!("Machine {id} is not the one that was shown: its number is of another one now. Nothing was done")).into_response(),
+            Err(e) => return e.into_response(),
+        }
+    }
+    next.run(req).await
 }
 
 async fn require_csrf_header(req: Request, next: Next) -> Response {

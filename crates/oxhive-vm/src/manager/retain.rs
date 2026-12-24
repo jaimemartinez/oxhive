@@ -109,13 +109,15 @@ impl Manager {
         Ok(write_atomic(&self.data.join("backup-rules.json"), &serde_json::to_vec_pretty(&r)?)?)
     }
 
-    /// What is written by identity, of the machines that are here and by their number.
+    /// What is written by identity, of the machines and containers that are here and by their number.
     pub(super) fn numbered<T: Clone>(&self, all: &BTreeMap<String, T>) -> BTreeMap<u32, T> {
-        self.entries().iter().map(|e| e.vm()).filter_map(|v| Some((v.id, all.get(&v.identity?)?.clone()))).collect()
+        let here = self.entries().into_iter().map(|e| e.vm()).filter_map(|v| Some((v.id, v.identity?))).chain(self.box_identities());
+        here.filter_map(|(id, uid)| Some((id, all.get(&uid)?.clone()))).collect()
     }
 
     pub(super) fn uid_of(&self, id: u32) -> anyhow::Result<String> {
-        self.entry(id).ok().and_then(|e| e.vm().identity).with_context(|| format!("machine {id} is not here or has no identity"))
+        let of = self.entry(id).ok().and_then(|e| e.vm().identity).or_else(|| self.box_identities().remove(&id));
+        of.with_context(|| format!("{id} is not here or has no identity"))
     }
 
     fn rules_here(&self) -> anyhow::Result<BTreeMap<u32, OwnRule>> {
@@ -217,7 +219,7 @@ impl Manager {
             let (all, unreadable) = r.list()?;
             let ids: Vec<u32> = match id {
                 Some(id) => vec![id],
-                None => this.entries().iter().map(|e| e.vm().id).filter(|id| !rules.contains_key(id)).collect(),
+                None => this.entries().iter().map(|e| e.vm().id).chain(this.box_identities().into_keys()).filter(|id| !rules.contains_key(id)).collect(),
             };
             let (mut items, mut go, owners) = (vec![], HashSet::new(), this.owners());
             for id in ids {

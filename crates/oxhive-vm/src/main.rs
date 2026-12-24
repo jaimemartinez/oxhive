@@ -80,6 +80,9 @@ enum Cmd {
         /// Where oxhive-volumes serves the VM manager, for disks on LVM or ZFS volumes
         #[arg(long, env = "OXHIVE_VOLUMES", default_value = "/run/oxhive-volumes/vm.sock")]
         volumes: PathBuf,
+        /// Where oxhive-box serves the VM manager, for containers
+        #[arg(long, env = "OXHIVE_BOXES", default_value = "/run/oxhive-box/vm.sock")]
+        boxes: PathBuf,
         /// Most that the audit log takes, in MiB: the oldest part goes when there is no room
         #[arg(long, env = "OXHIVE_AUDIT_MIB", default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..=1 << 20))]
         audit_mib: u64,
@@ -278,7 +281,7 @@ async fn serve(cli: Cli) -> Result<()> {
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, boxes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
@@ -298,6 +301,7 @@ async fn serve(cli: Cli) -> Result<()> {
                 Err(_) => Net::Socket(net.into()),
             });
             manager.use_volumes(volumes);
+            manager.use_boxes(boxes);
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
             let audit = tasks.audit.clone();
             audit.limit(Limits { total: audit_mib << 20, days: audit_days });
@@ -312,6 +316,7 @@ async fn serve(cli: Cli) -> Result<()> {
             tokio::spawn(manager.clone().follow_guests());
             tokio::spawn(manager.clone().follow_shared());
             tokio::spawn(manager.clone().follow_usage());
+            tokio::spawn(manager.clone().follow_boxes(tasks.clone()));
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             tokio::spawn(manager.clone().follow_arrivals());
             let watch = tokio::spawn(manager.clone().watch_storage());
@@ -363,6 +368,7 @@ async fn serve(cli: Cli) -> Result<()> {
             monitor.abort();
             watch.abort();
             moves.abort();
+            manager.save_box_usage().await;
             manager.disconnect().await;
             audit.event_now(audit::Draft::new("server.stop", audit::Actor::System), audit::Outcome::Ok);
             audit.close();

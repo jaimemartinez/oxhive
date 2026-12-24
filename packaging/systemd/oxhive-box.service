@@ -1,0 +1,41 @@
+# Not enabled on install. Linux containers for the VM manager, which has no privileges: enable it with
+# `sudo systemctl enable --now oxhive-box`, after `sudo apt install runc xz-utils dmsetup nftables`.
+[Unit]
+Description=Oxhive Linux containers
+Documentation=file:///usr/share/doc/oxhive/README.md
+# On the way out the order is the opposite: this one first, which shuts the containers down.
+After=local-fs.target network.target nftables.service oxhive-net.service
+Before=oxhive.service
+RequiresMountsFor=/var/lib/oxhive-box
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/oxhive/oxhive-box serve
+# It does nothing unless the node is shutting down.
+ExecStop=/usr/lib/oxhive/oxhive-box leave
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=2
+# The containers are in scopes of their own and go on while this restarts. This is for what it is
+# running at that moment, which must not be cut halfway.
+KillMode=process
+StateDirectory=oxhive-box
+StateDirectoryMode=0711
+RuntimeDirectory=oxhive-box
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+LimitNOFILE=65536
+TasksMax=4096
+
+# Left out on purpose: ProtectSystem, PrivateTmp and everything else that gives it a view of the
+# file system of its own, because the disks that it opens would not be seen when it starts again
+# and could not be closed; and NoNewPrivileges, RestrictNamespaces and limits of capabilities, which
+# the runtime needs to lock the containers up. What comes from outside is not handled by this
+# process but by others without any privilege: the download, and the unpacking of the images.
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

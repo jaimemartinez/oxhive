@@ -2,6 +2,7 @@
 
 import { h, icon, plural, save, saved, statusClass, statusName } from "./lib.js";
 import { menuButton, showMenu } from "./widgets.js";
+import { containerActions, containerRows } from "./containers.js";
 import { limitTo } from "./users.js";
 import { fleet, reached } from "./nodes.js";
 import { entries, family, pageAt } from "./pages.js";
@@ -44,6 +45,8 @@ export function nav(where) {
   // ---- Machines ----
   const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
   const tree = h("ul", { class: "tree" }), closed = new Set(saved("closed", "").split("/").filter(Boolean));
+  /** Containers go among them: whoever looks for something does not have to know which one it is. */
+  const everything = () => [...fleet.vms(), ...fleet.list().flatMap(containerRows)];
   const several = () => fleet.several(), tagged = () => fleet.vms().some((v) => v.settings.tags?.length);
   const by = () => { const g = saved("group"); return (g === "node" && !several()) || (g === "tag" && !tagged()) || !GROUPS[g] ? (several() ? "node" : "none") : g; };
   const order = () => (saved("order") === "state" ? "state" : "name");
@@ -59,8 +62,8 @@ export function nav(where) {
 
   const label = (v) => (reached(v.home) ? statusName(v.status) : "Not reachable");
   const item = (v) => h("li", {}, h("a", { href: v.href, title: `${fullName(v)}, ${label(v)}`,
-    oncontextmenu: (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, vmMenu(v.home.vms.find((x) => x.id === v.id) ?? v), e.currentTarget); } },
-  h("span", { class: `vm ${!reached(v.home) ? "unknown" : v.problem ? "failed" : statusClass(v.status)}` }, icon("vm")), h("span", { class: "grow" }, v.settings.name), h("span", { class: "sr" }, `, ${label(v)}`)));
+    oncontextmenu: (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, v.kind ? containerActions(v) : vmMenu(v.home.vms.find((x) => x.id === v.id) ?? v), e.currentTarget); } },
+  h("span", { class: `vm ${!reached(v.home) ? "unknown" : v.problem ? "failed" : statusClass(v.status)}` }, icon(v.kind ? "box" : "vm")), h("span", { class: "grow" }, v.settings.name), h("span", { class: "sr" }, `${v.kind ? ", container" : ""}, ${label(v)}`)));
 
   /** [key, name, machines, link, note] */
   function grouped(vms) {
@@ -72,7 +75,7 @@ export function nav(where) {
   let last = "";
   function draw(force) {
     drawPages();
-    const words = filter.value.trim().toLowerCase().split(/\s+/).filter(Boolean), all = fleet.vms(), shut = folded(), { hash } = location;
+    const words = filter.value.trim().toLowerCase().split(/\s+/).filter(Boolean), all = everything(), shut = folded(), { hash } = location;
     const key = JSON.stringify([hash, shut, several(), fleet.list().map((N) => [N.name, N.state]), all.map((v) => [v.key, v.settings.name, v.settings.tags, kindOf(v), v.status])]);
     if (key === last && !force) return;
     last = key;

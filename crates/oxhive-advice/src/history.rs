@@ -206,6 +206,13 @@ impl Digest {
         let v: Vec<f64> = self.days.iter().filter(|d| d.day > from && d.hours > 0.0).map(|d| f64::from(of(d))).collect();
         (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
     }
+
+    /// The same of the processor. What it used with another number of cores is not known, and is not zero.
+    pub fn recent_cpu(&self, n: u32, now: u64) -> Option<f64> {
+        let from = ((now / DAY) as u32).saturating_sub(n);
+        let v: Vec<f64> = self.cpu_days().filter(|d| d.day > from).map(|d| f64::from(d.cpu)).collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+    }
 }
 
 #[cfg(test)]

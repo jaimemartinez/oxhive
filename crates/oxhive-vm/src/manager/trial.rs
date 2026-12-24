@@ -314,6 +314,9 @@ impl Manager {
     async fn try_with(self: &Arc<Self>, backup: String, wait: Patience) -> Result<()> {
         let _one = self.trials.turn.lock().await;
         let b = { let id = backup.clone(); self.repo(move |r| r.get(&id)).await? };
+        if super::boxes::is_of_box(&b) {
+            return Err(Error::conflict("Only the backups of machines can be tested this way. That of a container is checked by restoring it with another name"));
+        }
         let (owner, of) = self.owners().of(&b);
         let owner = owner.context("the backup does not belong to a machine")?;
         // A test of another machine that had the number says nothing about this one.

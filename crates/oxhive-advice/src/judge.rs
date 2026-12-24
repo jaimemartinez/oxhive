@@ -26,6 +26,8 @@ pub struct Machine {
     pub memory_mib: u64,
     pub status: String,
     pub template: bool,
+    /// Cores and memory in MiB that wait for its next start.
+    pub resizing: Option<(u32, u64)>,
     /// It starts with the node.
     pub autostart: bool,
     pub cards: usize,
@@ -238,7 +240,7 @@ impl Judge<'_> {
             Outlook::Steady { until, pace: p } => format!("{}{}. It does not run out before {}", pace(p.weekly, p.weeks), jump(p.jump), date(*until)),
             Outlook::Unknown { from, why } => {
                 self.out.unknown.push(Unknown { about: name.clone(), why: why.clone(), from: *from });
-                format!("Not known yet: {why}")
+                format!("Not known yet: {why}{}", from.map_or(String::new(), |d| format!(". Known from {}", date(d))))
             }
         };
         if let Outlook::Ends { low, mid, high, .. } = &o {
@@ -282,10 +284,20 @@ impl Judge<'_> {
 
     fn machine(&mut self, m: &Machine) {
         self.snapshots(m);
+        if let Some((cores, memory)) = m.resizing {
+            self.say(Advice {
+                title: format!("The new size of {} waits for its next start", m.name), weight: 50.0, measure: vec![f64::from(cores), memory as f64],
+                risk: Some("Restarting it from inside is not enough.".into()),
+                ..self.about(format!("waits:{}", m.id), "waits", "It changes when it is restarted from here, or shut down and started. Until then it goes on as it was".into(), vec![
+                    ("Now".into(), format!("{}, {}", plural(m.cores as usize, "core"), bytes((m.memory_mib << 20) as f64))),
+                    ("From its next start".into(), format!("{}, {}", plural(cores as usize, "core"), bytes((memory << 20) as f64))),
+                ], Action::Open { path: format!("/vm/{}", m.id), label: "Look at the machine".into() })
+            });
+        }
         let Some(d) = &m.digest else { return };
         if m.status == "stopped" {
             self.off(m, d);
-        } else if !self.silent(m, d) && !self.small(m, d) {
+        } else if !self.silent(m, d) && m.resizing.is_none() && !self.small(m, d) {
             self.large(m, d);
         }
     }
@@ -551,6 +563,12 @@ mod tests {
         assert!(matches!(v.advice[0].action, Action::Resize { cores: 8, to_cores: 8, .. }));
         let v = judge(&facts(machine(days(200, |d, x| if d == TODAY - 150 { (x.cpu_need, x.memory_high) = (90.0, 15e9) }))), &mut s, NOW);
         assert!(keys(&v).is_empty());
+    }
+
+    #[test]
+    fn what_waits_for_its_next_start_is_not_advised_again() {
+        let m = Machine { resizing: Some((2, 2048)), ..machine(days(200, |_, _| {})) };
+        assert_eq!(keys(&judge(&facts(m), &mut State::default(), NOW)), ["waits:100"]);
     }
 
     #[test]

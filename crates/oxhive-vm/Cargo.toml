@@ -17,6 +17,7 @@ flate2 = "1"
 fs4 = { version = "1", default-features = false, features = ["sync"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 oxhive-backup = { path = "../oxhive-backup" }
+oxhive-box = { path = "../oxhive-box" }
 oxhive-files = { path = "../oxhive-files" }
 oxhive-volumes = { path = "../oxhive-volumes" }
 getrandom = "0.3"
@@ -56,3 +57,6 @@ oxhive-net = { path = "../oxhive-net" }
 oxhive-watch = { path = "../oxhive-watch" }
 reqwest = { version = "0.12", default-features = false }
 tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["net"] }

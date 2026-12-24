@@ -64,7 +64,7 @@ impl Manager {
                 vms.push((true, vm));
             }
         }
-        let ids: Vec<_> = vms.iter().map(|(_, v)| v.id).collect();
+        let ids: Vec<_> = vms.iter().map(|(_, v)| v.id).chain(self.box_ids()).collect();
         // Two machines may have the same address (a restored one keeps it): the first one wins.
         vms.sort_by_key(|(runs, v)| (!runs, !starting.contains(&v.id), v.id));
         let bound = self.bound();
@@ -76,7 +76,7 @@ impl Manager {
                 vm: vm.id, name: vm.settings.name.clone(), network: network.clone(), mac: vm.mac(c), fixed: addresses.clone(), any_address: *any_address,
                 arriving: arriving.contains(&vm.id), coming_from: going(vm.id, true), moving_to: going(vm.id, false), epoch: self.ha.epoch_of(vm),
             })
-        })).collect();
+        })).chain(self.box_plugs()).collect();
         let (given, shared) = self.shared.prepare(&self.nodes, &plugs)?;
         let (mut cards, mut refused) = (vec![], vec![]);
         for (runs, vm) in vms.iter().filter(|(_, v)| !v.template) {
@@ -85,7 +85,7 @@ impl Manager {
                 let addresses = match given.get(&(vm.id, network.clone())) {
                     Some(Ok(ips)) => ips,
                     Some(Err(why)) => {
-                        refused.push(Plugged { vm: vm.id, network: network.clone(), tap: None, mtu: 0, error: Some(why.clone()) });
+                        refused.push(Plugged { vm: vm.id, network: network.clone(), tap: None, mtu: 0, error: Some(why.clone()), given: None });
                         continue;
                     }
                     None => addresses,
@@ -96,7 +96,16 @@ impl Manager {
                 }));
             }
         }
+        let (of_boxes, not_theirs) = self.box_cards(&given, |id| starting.contains(&id));
+        cards.extend(of_boxes);
+        refused.extend(not_theirs);
         Ok((json!({ "vms": ids, "cards": cards }), shared, refused))
+    }
+
+    /// The ports of `id` stay while this is kept, even if it does not run yet.
+    pub(super) fn hold_ports(&self, id: u32) -> Hold<'_> {
+        self.ports.starting.lock().unwrap().insert(id);
+        Hold(&self.ports, id)
     }
 
     pub(super) async fn sync_ports(&self) -> Result<Vec<Plugged>> {

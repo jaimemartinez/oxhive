@@ -7,8 +7,10 @@ import { table } from "./widgets.js";
 import { fleet, reached } from "./nodes.js";
 import { EDIT, RESTART, guide, off, onLinux } from "./steps.js";
 
-const PHASE = { draining: "Being emptied", ready: "Empty: it can be switched off", ending: "Ending maintenance" };
-const phase = (m) => (m.waits != null ? "Waiting for you" : PHASE[m.phase] ?? m.phase);
+const PHASE = { draining: "Being emptied", ending: "Ending maintenance" };
+/** `stay`: the containers that run on that node, which only it knows. They never leave by themselves. */
+const phase = (m, stay) => (m.waits != null ? "Waiting for you" : m.phase !== "ready" ? PHASE[m.phase] ?? m.phase
+  : !stay ? "No machines left on it" : stay.length ? `No machines left, but ${plural(stay.length, "container")} still ${stay.length > 1 ? "run" : "runs"} here` : "Empty: it can be switched off");
 const and = (list) => (list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list.at(-1)}` : list[0] ?? "");
 const missing = (title, text) => h("div", { class: "missing" }, h("h2", {}, title), h("p", {}, text));
 
@@ -57,7 +59,7 @@ export function haSign(N) {
 }
 
 /** What the maintenance of a node is at, in words, or nothing. */
-export const emptying = (N) => { const d = N.ha?.ha.data, m = d?.maintenance[d.node]; return m ? phase(m) : null; };
+export const emptying = (N) => { const d = N.ha?.ha.data, m = d?.maintenance[d.node]; return m ? phase(m, N.ha.containers) : null; };
 /** For the menu of a node, wherever it is listed. */
 export function maintenanceAction(N) {
   const d = N.ha?.ha.data, again = () => loadHa(N);
@@ -138,7 +140,7 @@ export function haPage(S) {
       { id: "why", label: "Could another node start it?", value: (m) => m.alone ?? "", sig: (m) => `${m.alone} ${d.missing} ${d.ha.state} ${m.running}`, cell: (m) => h("div", { class: "alert-text" }, m.alone ?? "Yes, any that has the same storage locations", h("div", { class: "only-narrow" }, choose(m))) },
       { id: "act", label: "", hide: "narrow", value: () => 0, sig: (m) => `${d.missing} ${d.ha.state} ${m.running}`, cell: (m) => choose(m) },
     ],
-    empty: () => h("p", {}, "None: every machine of this node starts elsewhere."),
+    empty: () => h("p", {}, here().length ? "None: every machine of this node starts elsewhere." : "There are no machines on this node."),
   });
   const upkeepSig = (n) => `${n.id === d.ha.data.node} ${n.maintenance} ${n.id in d.ha.data.maintenance} ${d.ha.data.maintenance[n.id]?.waits}`;
   function upkeep(n) {
@@ -160,9 +162,9 @@ export function haPage(S) {
     label: "Nodes", id: (n) => n.id, sort: "name",
     columns: [
       { id: "name", label: "Node", value: (n) => n.name },
-      { id: "state", label: "State", value: (n) => `${n.alive} ${n.maintenance} ${n.text}`, sig: (n) => `${n.alive} ${n.maintenance} ${n.text} ${JSON.stringify(d.ha.data.maintenance[n.id])} ${upkeepSig(n)}`, cell: (n) => {
+      { id: "state", label: "State", value: (n) => `${n.alive} ${n.maintenance} ${n.text}`, sig: (n) => `${n.alive} ${n.maintenance} ${n.text} ${JSON.stringify(d.ha.data.maintenance[n.id])} ${d.containers?.length} ${upkeepSig(n)}`, cell: (n) => {
         const m = d.ha.data.maintenance[n.id];
-        return h("div", { class: "alert-text" }, m ? state("paused", phase(m)) : n.alive ? state("running", "Working") : state("failed", "Not seen"), h("small", {}, m?.waits != null ? `${named(m.waits)} cannot leave without stopping it` : m?.note || n.text), h("div", { class: "only-narrow" }, upkeep(n)));
+        return h("div", { class: "alert-text" }, m ? state("paused", phase(m, n.id === d.ha.data.node ? d.containers : null)) : n.alive ? state("running", "Working") : state("failed", "Not seen"), h("small", {}, m?.waits != null ? `${named(m.waits)} cannot leave without stopping it` : m?.note || n.text), h("div", { class: "only-narrow" }, upkeep(n)));
       } },
       { id: "act", label: "", hide: "narrow", value: () => 0, sig: upkeepSig, cell: (n) => upkeep(n) },
     ],
@@ -171,6 +173,8 @@ export function haPage(S) {
 
   function truth() {
     const loose = here().filter((m) => !isKnown(m)), names = (l) => and(l.map((m) => m.name)), list = [];
+    const stay = d.containers ?? [];
+    if (stay.length) list.push(`Containers do not start on another node: if this one fails, ${names(stay)} ${stay.length > 1 ? "stay" : "stays"} off until it is back.`);
     // With the service off, the page already says why below.
     if (d.missing && d.ha.state !== "absent") list.push(`${d.missing}.`);
     if (d.ha.state !== "ok") {

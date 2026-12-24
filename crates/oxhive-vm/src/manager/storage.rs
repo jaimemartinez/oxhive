@@ -291,7 +291,16 @@ impl Site {
             return Ok(());
         }
         let file = File::options().create(true).truncate(false).write(true).open(folder.join("lock"))?;
-        match file.try_lock() {
+        // Whoever has just let it go may be starting a program, which holds a copy of the lock for an instant.
+        let mut taken = file.try_lock();
+        for _ in 0..20 {
+            if !matches!(taken, Err(std::fs::TryLockError::WouldBlock)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            taken = file.try_lock();
+        }
+        match taken {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
                 anyhow::bail!("{} is in use by another Oxhive with a copy of this data folder: both would write to the same disks", self.words())

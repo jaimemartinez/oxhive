@@ -107,6 +107,153 @@
         ],
         "type": "string"
       },
+      "BoxAutostart": {
+        "properties": {
+          "delay_secs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "order": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "BoxName": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "BoxNetwork": {
+        "oneOf": [
+          {
+            "properties": {
+              "mode": {
+                "const": "nat"
+              },
+              "ports": {
+                "items": {
+                  "$ref": "#/components/schemas/Port"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Of `oxhive-net`, which filters it like that of a machine.",
+            "properties": {
+              "address": {
+                "description": "Needed unless the network gives them.",
+                "format": "ipv4",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mac": {
+                "description": "Set here, never by whoever asks.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode": {
+                "const": "named"
+              },
+              "network": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode",
+              "network"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BoxSettings": {
+        "properties": {
+          "autostart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BoxAutostart"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "command": {
+            "description": "Instead of what the image says.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cpu": {
+            "description": "Hundredths of a processor.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "disk_gib": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "env": {
+            "items": {
+              "$ref": "#/components/schemas/Env"
+            },
+            "type": "array"
+          },
+          "memory_mib": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mounts": {
+            "items": {
+              "$ref": "#/components/schemas/Mount"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "networks": {
+            "items": {
+              "$ref": "#/components/schemas/BoxNetwork"
+            },
+            "type": "array"
+          },
+          "restart": {
+            "description": "Starts it again if it ends by itself.",
+            "type": "boolean"
+          },
+          "tasks": {
+            "description": "Processes and threads.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "cpu",
+          "memory_mib",
+          "disk_gib"
+        ],
+        "type": "object"
+      },
       "Bundle": {
         "properties": {
           "name": {
@@ -319,6 +466,27 @@
         "required": [
           "revision",
           "intent"
+        ],
+        "type": "object"
+      },
+      "Env": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "boolean"
+          },
+          "value": {
+            "description": "A secret is never given back: without a value, the one it had stays.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -577,6 +745,19 @@
         ],
         "type": "object"
       },
+      "LogFrom": {
+        "properties": {
+          "after": {
+            "description": "The `next` of the last answer; without it, the last part.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Maintain": {
         "properties": {
           "accept_risk": {
@@ -601,6 +782,24 @@
         },
         "required": [
           "active"
+        ],
+        "type": "object"
+      },
+      "Mount": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "volume": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "volume",
+          "path"
         ],
         "type": "object"
       },
@@ -758,6 +957,22 @@
         ],
         "type": "object"
       },
+      "NewContainer": {
+        "properties": {
+          "image": {
+            "description": "Name or checksum of an image that is already on the node.",
+            "type": "string"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/BoxSettings"
+          }
+        },
+        "required": [
+          "settings",
+          "image"
+        ],
+        "type": "object"
+      },
       "NewDisk": {
         "description": "What is asked for. Files are always chosen here, never by whoever asks.",
         "properties": {
@@ -813,6 +1028,25 @@
         "required": [
           "hostname",
           "user"
+        ],
+        "type": "object"
+      },
+      "NewImage": {
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "reference": {
+            "description": "Like `docker.io/library/nginx:latest` or `system:debian/trixie`.",
+            "type": "string"
+          },
+          "user": {
+            "description": "Only for this download: they are not kept.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference"
         ],
         "type": "object"
       },
@@ -1086,6 +1320,22 @@
         ],
         "type": "object"
       },
+      "NewVolume": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "size_gib": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "size_gib"
+        ],
+        "type": "object"
+      },
       "OneRule": {
         "description": "Its own rule, or none to follow the general one.",
         "properties": {
@@ -1183,6 +1433,32 @@
         ],
         "type": "object"
       },
+      "Port": {
+        "properties": {
+          "guest": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open": {
+            "description": "Also from other machines, not only from the node itself.",
+            "type": "boolean"
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/Protocol"
+          }
+        },
+        "required": [
+          "host",
+          "guest"
+        ],
+        "type": "object"
+      },
       "Proof": {
         "properties": {
           "code": {
@@ -1216,6 +1492,13 @@
           "days"
         ],
         "type": "object"
+      },
+      "Protocol": {
+        "enum": [
+          "tcp",
+          "udp"
+        ],
+        "type": "string"
       },
       "PutAway": {
         "properties": {
@@ -1649,6 +1932,47 @@
         ],
         "type": "object"
       },
+      "TermFrom": {
+        "properties": {
+          "at": {
+            "description": "The `next` of the last answer.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "TermInput": {
+        "properties": {
+          "data": {
+            "description": "What was typed, in base64.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "type": "object"
+      },
+      "TermSize": {
+        "properties": {
+          "cols": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rows",
+          "cols"
+        ],
+        "type": "object"
+      },
       "TrialPolicy": {
         "properties": {
           "every_days": {
@@ -1717,6 +2041,18 @@
             "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting."
           }
         },
+        "type": "object"
+      },
+      "UsageRange": {
+        "properties": {
+          "range": {
+            "description": "`hour`, `day`, `week`, `month` or `year`, up to now.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "range"
+        ],
         "type": "object"
       },
       "UserChange": {
@@ -3737,6 +4073,981 @@
         "summary": "Change the maintenance of node `id`",
         "tags": [
           "The node"
+        ]
+      }
+    },
+    "/containers": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The containers: `state` is `ok` and `data` has them, `absent` if the module is not on this node, or `error` with a `message`",
+        "tags": [
+          "Containers"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewContainer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create container `settings.name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/images": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The images on this node, and the containers made from each",
+        "tags": [
+          "Containers"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewImage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Download a container image",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/images/cancel": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the download of a container image",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/images/{image}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "image",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete the container image `image`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/status": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Whether containers can run on this node and, if not, why; the free space and the download under way",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/systems": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The systems that can be downloaded, asked to the server of images",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/volumes": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The volumes, with the container that has each",
+        "tags": [
+          "Containers"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewVolume"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create the volume `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/volumes/{name}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete the volume `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}": {
+      "delete": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete container `id`",
+        "tags": [
+          "Containers"
+        ]
+      },
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "A container: settings, state and use. The values of its secrets are never given",
+        "tags": [
+          "Containers"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoxSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Configure container `id`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/backups": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Back up container `id`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/backups/cancel": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the backup of container `id`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/copy": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoxName"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Copy container `id` to `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/logs": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next` of the last answer; without it, the last part.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What it wrote, in base64, and `next` to ask for what follows",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/metrics": {
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`hour`, `day`, `week`, `month` or `year`, up to now.",
+            "in": "query",
+            "name": "range",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The use of the container over a time: average and highest of each point, null if it was not measured",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/power/{action}": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "action",
+            "required": true,
+            "schema": {
+              "enum": [
+                "start",
+                "stop",
+                "shutdown",
+                "reset",
+                "pause",
+                "resume",
+                "reboot"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Send “`action`” to container `id`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/snapshots": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoxName"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create snapshot `name` of container `id`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/snapshots/{name}": {
+      "delete": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete snapshot `name` of container `id`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/snapshots/{name}/rollback": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Return container `id` to snapshot `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/terminal": {
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TermSize"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Open a terminal in container `id`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/terminal/{term}": {
+      "delete": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "term",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Close a terminal",
+        "tags": [
+          "Containers"
+        ]
+      },
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "term",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next` of the last answer.",
+            "in": "query",
+            "name": "at",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What the terminal wrote from the byte `at`, in base64. It waits up to 20 seconds for something new",
+        "tags": [
+          "Containers"
+        ]
+      },
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "term",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TermInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Type in a terminal: `data` is what was typed, in base64",
+        "tags": [
+          "Containers"
+        ]
+      },
+      "put": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "term",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TermSize"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Tell the size of the page to a terminal",
+        "tags": [
+          "Containers"
         ]
       }
     },
@@ -6844,6 +8155,9 @@
   "tags": [
     {
       "name": "Machines"
+    },
+    {
+      "name": "Containers"
     },
     {
       "name": "Backups"

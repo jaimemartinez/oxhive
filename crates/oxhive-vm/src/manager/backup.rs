@@ -7,6 +7,7 @@
 use super::guest::Rest;
 use super::identity::{Of, Owners};
 use super::*;
+use super::boxes::is_of_box;
 use crate::tasks::{Tasks, now};
 use anyhow::{bail, ensure};
 use futures_util::future::try_join_all;
@@ -57,7 +58,7 @@ impl Busy {
         json!({ "done": self.done.load(Ordering::Relaxed), "total": self.total.load(Ordering::Relaxed) })
     }
 
-    fn step(&self, done: u64) -> anyhow::Result<()> {
+    pub(super) fn step(&self, done: u64) -> anyhow::Result<()> {
         self.done.store(done, Ordering::Relaxed);
         ensure!(!self.cancel.load(Ordering::Relaxed), "Backup cancelled");
         Ok(())
@@ -219,7 +220,7 @@ pub(super) fn item(l: Listed, owners: &Owners) -> Value {
     json!({
         "id": b.id, "vm": vm, "of": of, "deleted": deleted, "name": b.meta.label, "created": b.created,
         "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
-        "tpm": b.disks.iter().any(|d| d.name == TPM), "at_rest": b.meta.config[AT_REST],
+        "tpm": b.disks.iter().any(|d| d.name == TPM), "at_rest": b.meta.config[AT_REST], "container": is_of_box(&b),
         "protected_until": l.guard.until, "kept_because": kept,
     })
 }
@@ -559,6 +560,9 @@ impl Manager {
     pub async fn backup(self: &Arc<Self>, id: u32, automatic: bool) -> Result<Option<String>> {
         // One at a time, so as not to saturate the disks of the node.
         let _turn = self.backup_turn.lock().await;
+        if self.has_box(id) {
+            return self.backup_box(id, automatic).await;
+        }
         let e = self.entry(id)?;
         let (backup, rest) = self.copy(&e, automatic).await?;
         let bid = backup.id.clone();
@@ -639,6 +643,9 @@ impl Manager {
     }
 
     pub fn cancel_backup(&self, id: u32) -> Result<()> {
+        if self.has_box(id) {
+            return self.cancel_box_backup(id);
+        }
         match &*self.entry(id)?.busy.lock().unwrap() {
             Some(b) if matches!(b.job, Job::Backup | Job::Restore) => b.cancel(),
             _ => return Err(Error::conflict("No backup of this machine is running, nor being restored over it")),
@@ -663,6 +670,9 @@ impl Manager {
         }
         let repo = { let v = self.vault(place)?; blocking(move || v.get()).await? };
         let b = { let repo = repo.clone(); blocking(move || repo.get(&backup)).await? };
+        if let Some(saved) = super::boxes::saved_in(&b) {
+            return self.restore_box(repo, b, saved).await;
+        }
         let mut vm = self.machine_in(&b, new_address)?;
         storage::check_choice(&locations, vm.disks.len())?;
         // Built in a separate folder: it only becomes a machine once it is complete.
@@ -733,6 +743,9 @@ impl Manager {
 
     /// The machine as it was when it was copied.
     pub(super) fn machine_in(&self, b: &Backup, new_address: bool) -> Result<Vm> {
+        if is_of_box(b) {
+            return Err(Error::conflict("That is the backup of a container: it is restored, not started from the backup"));
+        }
         let mut vm: Vm = serde_json::from_value(b.meta.config.clone()).context("the backup is from an incompatible version")?;
         vm.settings.validate()?;
         vm.address_of = (!new_address).then(|| vm.address_of.unwrap_or(vm.id));
@@ -773,7 +786,7 @@ impl Manager {
     // ---- Automatic backups ----
 
     /// Machines without a recent good backup. A machine that was off at its time is not skipped.
-    pub(super) async fn due(self: &Arc<Self>) -> anyhow::Result<Vec<u32>> {
+    pub async fn due(self: &Arc<Self>) -> anyhow::Result<Vec<u32>> {
         let Some(hours) = self.backup_policy().every_hours else { return Ok(vec![]) };
         let (mut last, owners): (HashMap<u32, u64>, _) = (HashMap::new(), self.owners());
         for l in self.repo(Repo::list).await?.0.into_iter().filter(|l| is_good(&l.verified)) {
@@ -783,7 +796,7 @@ impl Manager {
             }
         }
         let old = |id: u32| last.get(&id).is_none_or(|t| now().saturating_sub(*t) >= hours as u64 * 3600);
-        Ok(self.entries().iter().filter(|e| e.require_arrived().is_ok()).map(|e| e.vm()).filter(|v| !v.disks.is_empty() && old(v.id)).map(|v| v.id).collect())
+        Ok(self.entries().iter().filter(|e| e.require_arrived().is_ok()).map(|e| e.vm()).filter(|v| !v.disks.is_empty() && old(v.id)).map(|v| v.id).chain(self.boxes_due(old)).collect())
     }
 
     pub async fn schedule_backups(self: Arc<Self>, tasks: Arc<Tasks>) {

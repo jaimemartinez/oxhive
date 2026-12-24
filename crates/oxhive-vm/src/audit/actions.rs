@@ -161,6 +161,29 @@ pub const ACTIONS: &[Action] = &[
     a("PUT", "/backups/key/{place}", Strict, "key.create", "create an encrypted repository ({place})", "created an encrypted repository ({place})", &["again"]),
     a("GET", "/vms/{id}/screen", Watched, "console.view", "", "looked at the console of machine {vm}", &[]),
     a("POST", "/vms/{id}/input", Watched, "console.input", "", "used the keyboard or mouse of machine {vm}", &[]),
+    a("POST", "/containers", Normal, "container.create", "create container {settings.name}", "created container {new} {settings.name}", &["settings.name", "settings.cpu", "settings.memory_mib", "settings.disk_gib", "image"]),
+    // Never the variables: some are secret.
+    a("PUT", "/containers/{id}", Normal, "container.update", "configure container {vm}", "configured container {vm}", &["name", "cpu", "memory_mib", "disk_gib", "tasks", "networks.*.mode", "networks.*.network", "mounts.*.volume", "autostart?", "restart"]),
+    a("DELETE", "/containers/{id}", Strict, "container.delete", "delete container {vm}", "deleted container {vm}", &[]),
+    a("POST", "/containers/{id}/power/{action}", Normal, "container.power", "send “{action}” to container {vm}", "sent “{action}” to container {vm}", &[]),
+    a("GET", "/containers/{id}/logs", Watched, "container.logs", "", "looked at the output of container {vm}", &[]),
+    a("POST", "/containers/{id}/terminal", Normal, "container.terminal", "open a terminal in container {vm}", "opened a terminal in container {vm}", &[]),
+    a("GET", "/containers/{id}/terminal/{term}", Watched, "container.terminal_view", "", "looked at a terminal of container {vm}", &[]),
+    a("POST", "/containers/{id}/terminal/{term}", Watched, "container.terminal_input", "", "typed in a terminal of container {vm}", &[]),
+    quiet("PUT", "/containers/{id}/terminal/{term}"),
+    quiet("DELETE", "/containers/{id}/terminal/{term}"),
+    a("POST", "/containers/{id}/snapshots", Normal, "container.snapshot", "create snapshot {name} of container {vm}", "created snapshot {name} of container {vm}", &["name"]),
+    a("DELETE", "/containers/{id}/snapshots/{name}", Strict, "container.snapshot_delete", "delete snapshot {name} of container {vm}", "deleted snapshot {name} of container {vm}", &[]),
+    a("POST", "/containers/{id}/snapshots/{name}/rollback", Strict, "container.snapshot_restore", "return container {vm} to snapshot {name}", "returned container {vm} to snapshot {name}", &[]),
+    a("POST", "/containers/{id}/copy", Normal, "container.copy", "copy container {vm} to {name}", "copied container {vm} to {new} {name}", &["name"]),
+    a("POST", "/containers/{id}/backups", Normal, "container.backup", "back up container {vm}", "backed up container {vm}", &[]),
+    a("POST", "/containers/{id}/backups/cancel", Normal, "container.backup_cancel", "cancel the backup of container {vm}", "cancelled the backup of container {vm}", &[]),
+    // Not the name as it was typed, which could have a password. The task has the one that was understood.
+    a("POST", "/containers/images", Normal, "container.image_download", "download a container image", "downloaded a container image", &["user?"]),
+    a("POST", "/containers/images/cancel", Normal, "container.image_cancel", "cancel the download of a container image", "cancelled the download of a container image", &[]),
+    a("DELETE", "/containers/images/{image}", Strict, "container.image_delete", "delete the container image {image}", "deleted the container image {image}", &[]),
+    a("POST", "/containers/volumes", Normal, "container.volume_create", "create the volume {name}", "created the volume {name}", &["name", "size_gib"]),
+    a("DELETE", "/containers/volumes/{name}", Strict, "container.volume_delete", "delete the volume {name}", "deleted the volume {name}", &[]),
     a("PUT", "/isos/{name}", Normal, "iso.upload", "upload the ISO {name}", "uploaded the ISO {name}", &[]),
     a("DELETE", "/isos/{name}", Strict, "iso.delete", "delete the ISO {name}", "deleted the ISO {name}", &[]),
     a("GET", "/audit/export", Normal, "audit.export", "export the audit log", "exported the audit log", &[]),
@@ -170,6 +193,7 @@ pub const ACTIONS: &[Action] = &[
 pub const READS: &[&str] = &[
     "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
     "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
+    "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
 
 /// Whatever is asked of another node. It is told by the line above of what is asked, and that node
@@ -335,7 +359,8 @@ mod tests {
     #[test]
     fn what_destroys_or_gives_access_is_strict() {
         for a in ACTIONS.iter().filter(|a| a.method == "DELETE" || a.path.starts_with("/users") || a.path == "/oidc" || a.path.starts_with("/storage") || a.path.starts_with("/nodes")) {
-            let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss"].contains(&a.path);
+            // The last one closes a window: what runs in the container goes on.
+            let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss", "/containers/{id}/terminal/{term}"].contains(&a.path);
             assert_eq!(a.class == Strict, !harmless, "{} {}", a.method, a.path);
         }
     }

@@ -10,12 +10,14 @@ import { fleet, lastSeen, reached } from "./nodes.js";
 import { guestAddress, guestWords } from "./guest.js";
 import { progress } from "./backups.js";
 import { signsOf } from "./signs.js";
+import { boxList, mayContain, newContainer } from "./containers.js";
 import { makers, newVm } from "./create.js";
 import { changes, tagAll } from "./settings.js";
 import { KINDS, actions, each, forceStop, fullName, go, kindOf, leaving, mayOperate, memoryShare, minutes, networks, returning, vmLabel, vmMenu, waiting } from "./machines.js";
 
 const idle = (v) => v.status === "stopped" || !reached(v.home);
 const using = (percent, text) => h("span", { class: "use fixed" }, h("span", {}, text), meter(percent));
+const boxButton = (N) => mayContain(N ?? fleet.own()) && btn("New container", () => newContainer(N ?? fleet.own()));
 const newButton = (N) => btn([icon("plus"), "New machine"], N ? () => newVm(N) : () => newVm(fleet.own()), "primary");
 
 // ---- The machines of one node or of all ----
@@ -158,10 +160,10 @@ const firstSteps = () => {
 
 export function overviewPage() {
   const S = fleet.own(), title = h("h1"), detail = h("p", { class: "muted" }), signs = signList(), space = room();
-  const list = machineList(fleet.vms, { all: true, empty: firstSteps });
-  const make = h("span", {}, newButton());
+  const list = machineList(fleet.vms, { all: true, empty: firstSteps }), boxes = boxList(fleet.list);
+  const make = h("span", {}, newButton()), contain = h("span");
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, make)), signs.el, space.el, list.el],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, contain, make)), signs.el, space.el, list.el, boxes.el],
     update() {
       const nodes = fleet.list(), all = nodes.map(signsOf), found = all.flatMap((x) => x ?? []), vms = fleet.vms();
       found.sort((a, b) => ["bad", "warn", "note"].indexOf(a.level) - ["bad", "warn", "note"].indexOf(b.level));
@@ -170,9 +172,11 @@ export function overviewPage() {
       detail.textContent = S.lost ? `This is how it was at ${date(S.lost / 1000)}` : [fleet.several() && `${plural(nodes.length, "node")}${away ? `, ${away} not reachable` : ""}`,
         vms.length > 0 && plural(vms.length, "machine")].filter(Boolean).join(", ") || S.node.hostname || "";
       make.hidden = !vms.length || !makers().length;
+      if (!contain.firstChild) contain.append(...[boxButton()].filter(Boolean));
       signs.set(found);
       space.update(S);
       list.update();
+      boxes.update();
     },
   };
 }
@@ -181,9 +185,9 @@ export function overviewPage() {
 export function nodePage(N) {
   const title = h("h1"), detail = h("p", { class: "muted" }), signs = signList();
   const use = usagePanel(`${N.base}/node/metrics`, () => { const n = N.node; return { on: true, cpu: n.cpu_percent, coresText: `of ${plural(n.cores, "core")}`, memory: n.memory_used, total: n.memory_total, linux: n.bridge_supported }; });
-  const list = machineList(() => N.vms, { all: false, empty: () => h("p", {}, "There are no machines on this node.") });
+  const list = machineList(() => N.vms, { all: false, empty: () => h("p", {}, "There are no machines on this node.") }), boxes = boxList(() => [N]), contain = h("span");
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, everywhere("administrator") && newButton(N))), signs.el, use.el, list.el],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, contain, everywhere("administrator") && newButton(N))), signs.el, use.el, list.el, boxes.el],
     update() {
       const n = N.node;
       title.textContent = N.base ? N.name : n.hostname ?? "This node";
@@ -192,7 +196,9 @@ export function nodePage(N) {
       // Limited users do not get the load of the node.
       use.el.hidden = !everywhere() || !reached(N);
       if (!use.el.hidden) use.update();
+      if (!contain.firstChild) contain.append(...[boxButton(N)].filter(Boolean));
       list.update();
+      boxes.update();
     },
   };
 }

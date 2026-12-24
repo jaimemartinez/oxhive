@@ -41,10 +41,12 @@ export function allow(actions) {
 
 export const scope = (a) => (a.vms === null ? "Everything" : plural(a.vms.length, "machine"));
 
+/** What access may be given to: containers are in the same list as machines. */
+const guests = (S) => [...S.vms, ...(S.containers.data ?? [])];
 /** Role and machines, never beyond `limit`. */
 export function accessFields(vms, access, limit) {
   const roles = RANK.slice(0, RANK.indexOf(limit.role) + 1).map((r) => [r, ROLES[r]]);
-  const where = select("Applies to", "where", [...(limit.vms === null ? [["all", "Everything"]] : []), ["some", "Only these machines"]], access.vms === null ? "all" : "some");
+  const where = select("Applies to", "where", [...(limit.vms === null ? [["all", "Everything"]] : []), ["some", vms.some((v) => v.image) ? "Only these machines and containers" : "Only these machines"]], access.vms === null ? "all" : "some");
   const list = h("div", { class: "choices" }, vms.length ? vms.map((v) => h("label", {}, h("input", { type: "checkbox", name: "vm", value: v.id, checked: access.vms?.includes(v.id) }), `${v.settings.name} (${v.id})`))
     : h("p", { class: "muted" }, "There are no machines"));
   const choice = where.querySelector("select");
@@ -80,9 +82,9 @@ export function usersPage(S) {
   const create = () => openDialog("New user", [
     field("Name", "name", { maxlength: 32, pattern: "[a-z0-9][a-z0-9._\\-]*", title: "Lowercase letters, digits, dot, hyphen or underscore", autocomplete: "off" }),
     fresh("Password", "new"),
-    ...accessFields(S.vms, { role: "viewer", vms: [] }, current.access),
+    ...accessFields(guests(S), { role: "viewer", vms: [] }, current.access),
   ], "Create", (f) => send("/users", "POST", { name: f.get("name"), password: f.get("new"), access: readAccess(f) }), { wide: true });
-  const access = (u) => openDialog(`Access of ${u.name}`, accessFields(S.vms, u.access, current.access), "Save",
+  const access = (u) => openDialog(`Access of ${u.name}`, accessFields(guests(S), u.access, current.access), "Save",
     (f) => send(url(u), "PUT", { access: readAccess(f), disabled: u.disabled }), { wide: true });
   const password = (u) => openDialog(`New password for ${u.name}`, [
     fresh("New password", "new"), h("p", { class: "muted" }, "Their sessions end and their API tokens are revoked."),
@@ -165,7 +167,7 @@ export function accountPage(S) {
   const newToken = () => openDialog("New API token", [
     field("Name", "name", { maxlength: 40, pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore", autocomplete: "off" }),
     select("Expires", "days", [[30, "In 30 days"], [90, "In 90 days"], [365, "In a year"], ["", "Never"]], 90),
-    ...accessFields(S.vms, { role: "viewer", vms: current.access.vms === null ? null : [] }, current.access),
+    ...accessFields(guests(S), { role: "viewer", vms: current.access.vms === null ? null : [] }, current.access),
     secret("Current password", "password"),
   ], "Create", async (f) => {
     const { token } = await api("/account/tokens", { method: "POST", body: { password: f.get("password"), name: f.get("name"), days: f.get("days") ? Number(f.get("days")) : null, access: readAccess(f) } });

@@ -45,46 +45,54 @@ async function every(list, work) {
   if (bad.length) throw new Error(bad.join(". "));
 }
 
+/** Says which machine it is about: if its number is of another one by now, the server refuses. */
+const of = (a, more) => { const q = [more, a.uid && `machine=${enc(a.uid)}`].filter(Boolean).join("&"); return q && `?${q}`; };
+
 const DO = {
   resize: { label: "Change its size…", needs: () => may("administrator"), async run(N, a, after) {
-    const url = `${N.base}/vms/${a.vm}`, vm = await api(url), on = vm.status !== "stopped", s = vm.settings;
+    const url = `${N.base}/vms/${a.vm}`, vm = await api(url + of(a)), on = vm.status !== "stopped", s = vm.settings;
+    if (on && vm.status !== "running") throw new Error(`${s.name} is ${vm.status}. It has to be running, so that its system can shut down`);
     openDialog(`Change the size of ${s.name}`, [
       field("Processor", "cores", { type: "number", min: 1, max: 128, value: a.to_cores }, `cores, now ${s.cores}`),
       field("Memory", "memory", { type: "number", min: 64, max: 1048576, value: a.to_memory_mib }, `MiB, now ${s.memory_mib}`),
-      on ? steps(`${s.name} shuts down. If it does not within a minute, nothing is changed.`, "Its size changes.", "It starts again.") : steps("Its size changes. The machine stays off."),
-      on && h("p", { class: "muted" }, "Whoever uses it is cut off for a moment. Leave this page open until it ends. To go back, change it again."),
-    ], on ? "Shut down and change" : "Change", async (f) => {
-      const stay = (e) => e.preventDefault();
-      addEventListener("beforeunload", stay);
-      try {
-        if (on) await run(`${url}/power/shutdown`, { method: "POST" });
-        let bad;
-        // Somebody may have changed something else meanwhile.
-        try { await run(url, { method: "PUT", body: { ...(await api(url)).settings, cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")) } }); } catch (e) { bad = e; }
-        if (on) await run(`${url}/power/start`, { method: "POST" }).catch((e) => { throw new Error(`${bad ? `Its size did not change: ${bad.message}. ` : "Its size changed, but "}${s.name} did not start: ${e.message}`); });
-        if (bad) throw new Error(`Its size did not change: ${bad.message}`);
-      } finally { removeEventListener("beforeunload", stay); after(a.vm); }
+      on ? steps(`${s.name} is asked to shut down. If it does not within two minutes it stays on, and its new size waits for its next start.`, "It starts again with its new size.") : steps("Its size changes. The machine stays off."),
+      on && vm.next && h("p", {}, "Other changes were already waiting for its next start. They are made too."),
+      on && h("p", { class: "muted" }, "Whoever uses it is cut off for a moment. The server does it all: this page can be closed. To go back, change it again."),
+    ], on ? "Restart and change" : "Change", async (f) => {
+      // Somebody may have changed something else meanwhile.
+      const now = await api(url + of(a)), body = { ...(now.next ?? now.settings), cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")) };
+      await run(`${url}${of(a, "at=next-start")}`, { method: "PUT", body });
+      // From here on there is nothing to cancel, so the dialog closes and the task goes on in sight.
+      attempt((async () => {
+        try {
+          if (now.status !== "stopped") await run(`${url}/power/reboot${of(a)}`, { method: "POST" });
+        } catch (e) {
+          const { status } = await api(url + of(a)).catch(() => ({}));
+          throw new Error(status === "stopped" ? `${s.name} is off and did not start: ${e.message}. Its new size is kept` : `${e.message}. Its new size waits for its next start, and it can be forgotten on its page`);
+        } finally { after(a.vm); }
+      })());
     });
   } },
   shut_down: { label: "Shut down…", needs: () => may("operator"), async run(N, a, after) {
     openDialog(`Shut down ${a.name}`, h("p", {}, "The system inside is asked to close. Nothing is deleted, and it can be started again whenever it is needed."), "Shut down", async () => {
-      await run(`${N.base}/vms/${a.vm}/power/shutdown`, { method: "POST" });
-      after(a.vm);
+      attempt(run(`${N.base}/vms/${a.vm}/power/shutdown${of(a)}`, { method: "POST" }).finally(() => after(a.vm)));
     });
   } },
   remove: { label: "Delete the machine…", needs: () => may("administrator"), async run(N, a, after) {
     const old = a.last_backup, copy = h("input", { type: "checkbox", name: "copy", checked: true });
-    openDialog(`Delete ${a.name}`, [
+    const box = openDialog(`Delete ${a.name}`, [
       h("p", {}, "The machine, its disks and its snapshots are deleted. This cannot be undone."),
       h("label", { class: "check" }, copy, h("span", {}, old ? `Make a backup before. The last good one is from ${date(old)}` : "Make a backup before. There is none")),
-      h("p", { class: "muted" }, "If the backup fails, nothing is deleted. The backup stays until you delete it, and it takes space where backups are."),
+      h("p", { class: "muted" }, "If the backup fails, or this is closed before it ends, nothing is deleted. The backup stays until you delete it, and it takes space where backups are."),
       field(`Type ${a.name} to confirm`, "confirm", { autocomplete: "off" }),
     ], "Delete permanently", async (f) => {
       if (f.get("confirm") !== a.name) throw new Error("The name does not match");
-      const now = await api(`${N.base}/vms/${a.vm}`);
+      const now = await api(`${N.base}/vms/${a.vm}${of(a)}`);
       if (now.settings.name !== a.name || now.status !== "stopped") throw new Error("The machine is not as it was. Look at it before deleting it");
-      if (f.get("copy")) await run(`${N.base}/vms/${a.vm}/backups`, { method: "POST" });
-      await run(`${N.base}/vms/${a.vm}`, { method: "DELETE" });
+      if (f.get("copy")) await run(`${N.base}/vms/${a.vm}/backups${of(a)}`, { method: "POST" });
+      // Whoever cancels meanwhile wants to keep it.
+      if (!box.dlg.open) { after(a.vm); return; }
+      await run(`${N.base}/vms/${a.vm}${of(a)}`, { method: "DELETE" });
       after();
     }, { danger: true });
   } },
@@ -93,7 +101,14 @@ const DO = {
       h("p", {}, "The machine will not be able to go back to the ones you delete. Its disks stay as they are now."),
       checks("one", a.snapshots.map((s) => ({ id: s.name, ...s })), (s) => [s.name, h("span", { class: "muted" }, ` ${date(s.created)}`)]),
     ], "Delete", async (f) => {
-      try { await every(picked(f, "one"), (s) => run(`${N.base}/vms/${a.vm}/snapshots/${enc(s)}`, { method: "DELETE" })); } finally { after(a.vm); }
+      const names = picked(f, "one"), url = `${N.base}/vms/${a.vm}/snapshots`, now = await api(url + of(a));
+      try {
+        await every(names, async (s) => {
+          const old = a.snapshots.find((x) => x.name === s), is = now.find((x) => x.name === s);
+          if (is && is.created !== old.created) throw new Error("this one was made later, with the same name. It was not deleted");
+          await run(`${url}/${enc(s)}${of(a)}`, { method: "DELETE" });
+        });
+      } finally { after(a.vm); }
     }, { danger: true });
   } },
   delete_volumes: { label: "Delete volumes…", needs: () => may("administrator"), async run(N, a, after) {
@@ -105,7 +120,7 @@ const DO = {
   } },
   delete_isos: { label: "Delete images…", needs: () => may("administrator"), async run(N, a, after) {
     openDialog("ISO images that nobody uses", [h("p", {}, "To install from them again, they have to be uploaded again."), checks("one", a.names)], "Delete", async (f) => {
-      try { await every(picked(f, "one"), (i) => run(`${N.base}/isos/${enc(i)}`, { method: "DELETE" })); } finally { after(); }
+      try { await every(picked(f, "one"), (i) => api(`${N.base}/isos/${enc(i)}`, { method: "DELETE" })); } finally { after(); }
     }, { danger: true });
   } },
 };
@@ -123,10 +138,21 @@ function trend(r) {
     ...(ends && r.level < r.limit ? [svg("path", { class: "fan", d: `M${x(last)} ${y(r.level)}L${x(o.low)} ${y(r.limit)}L${x(o.high ?? end)} ${y(r.limit)}Z` })] : []), path(r.points, "stroke"));
 }
 
+/** Days of history that each thing needs. */
+const LATER = [[14, "Which machines are short of processor"], [28, "When the drive, the memory and the processor run out"], [30, "Snapshots and ISO images that nobody uses"], [60, "Machines that nobody uses"], [95, "Machines that are larger than they need, with the end of a quarter in their history"]];
+
+/** The machine of an advice that is no longer true, because it was already done here or elsewhere. */
+function outdated(N, { key, action: a }) {
+  const [kind, id] = key.split(":"), v = N.vms.find((x) => String(x.id) === id), s = v?.settings;
+  if (!N.vms.length || !["large", "small", "silent", "off", "waits"].includes(kind)) return null;
+  const same = v && (kind === "waits" ? v.next : a.do === "resize" ? !v.next && s.cores === a.cores && s.memory_mib === a.memory_mib : (v.status === "stopped") === (kind === "off"));
+  return same ? null : Number(id);
+}
+
 function advicePart(N, show, after) {
   const problems = h("ul", { class: "notes" }), list = h("ul", { class: "advice" }), none = h("p", { class: "calm" });
-  const more = h("p", { class: "muted" }), ends = h("div", { class: "ends" }), away = h("details", { class: "source" }), unknown = h("section", {});
-  const rows = new Map();
+  const more = h("p", { class: "muted" }), ends = h("div", { class: "ends" }), away = h("details", { class: "source" }), unknown = h("section", {}), soon = h("section", { class: "later" });
+  const rows = new Map(), asked = new Set();
   let sig = "";
 
   const putAway = (a) => openDialog("Put this away", [
@@ -147,7 +173,10 @@ function advicePart(N, show, after) {
   }
 
   function update(d) {
-    const now = JSON.stringify([d.advice, d.resources, d.unknown, d.dismissed, d.problems, d.reading, d.currency]);
+    // It looks by itself only now and then.
+    const old = d.advice.map((a) => outdated(N, a)).find((id) => id !== null && !asked.has(`${d.at} ${id}`));
+    if (old !== undefined && everywhere("operator")) { asked.add(`${d.at} ${old}`); after(old); }
+    const now = JSON.stringify([d.advice, d.resources, d.unknown, d.dismissed, d.problems, d.reading, d.currency, d.since]);
     if (now === sig) return;
     sig = now;
     problems.replaceChildren(...d.problems.map((p) => h("li", {}, p)));
@@ -162,14 +191,19 @@ function advicePart(N, show, after) {
     });
     for (const [k, r] of rows) if (!seen.has(k)) { r.el.remove(); rows.delete(k); }
     none.hidden = d.advice.length > 0;
-    none.textContent = d.reading ? "Nothing yet. The history is still being read." : d.at ? "Nothing needs to be done." : "Nothing was read yet.";
+    // With little history, silence does not mean that all is well.
+    const today = Math.floor(Date.now() / 864e5), since = d.since ?? today, later = LATER.filter(([n]) => since + n > today);
+    none.textContent = d.reading ? "Nothing yet. The history is still being read." : !d.at ? "Nothing was read yet." : later.length ? "Nothing to say for now. This node has little history, and most advice needs more." : "Nothing needs to be done.";
+    soon.hidden = !later.length;
+    soon.replaceChildren(h("h2", {}, "What it will say, and from when"), h("dl", {}, later.map(([n, what]) => h("div", {}, h("dt", {}, day(since + n)), h("dd", {}, what)))),
+      h("p", { class: "muted" }, "\"What if\" and the costs do not have to wait."));
     more.hidden = !d.more;
     more.textContent = `And ${plural(d.more, "more thing", "more things")} that matter less. They are in the spreadsheet.`;
     ends.replaceChildren(...d.resources.map((r) => {
       const amount = (v) => (r.unit === "bytes" ? bytes(v) : `${Math.round(v)}%`);
-      const soon = r.outlook.state === "ends";
-      return h("div", {}, h("div", { class: "grow" }, h("h3", {}, r.name), h("p", { class: soon ? "" : "muted" }, r.text)),
-        h("span", { class: "use" }, h("span", {}, `${amount(r.level)} of ${amount(r.limit)}`), trend(r) ?? meter((r.level / r.limit) * 100)));
+      const alarm = r.outlook.state === "ends";
+      return h("div", {}, h("div", { class: "grow" }, h("h3", {}, r.name), h("p", { class: alarm ? "" : "muted" }, r.text)),
+        r.points.length > 0 && h("span", { class: "use" }, h("span", {}, r.unit === "bytes" ? `${amount(r.level)} of ${amount(r.limit)}` : amount(r.level)), trend(r) ?? meter((r.level / r.limit) * 100)));
     }));
     const groups = new Map();
     // Those of above say it there.
@@ -181,7 +215,7 @@ function advicePart(N, show, after) {
     away.replaceChildren(h("summary", {}, `${plural(d.dismissed.length, "thing")} put away`), h("ul", {}, d.dismissed.map((x) => h("li", { class: "line" }, h("span", { class: "grow" }, x.title, h("span", { class: "muted" }, ` by ${x.by}, ${date(x.at)}${x.reason ? `: ${x.reason}` : ""}`)),
       btn("Bring back", () => attempt(run(`${N.base}/advice/${enc(x.key)}/dismiss`, { method: "DELETE" }).then(() => after(null, false))), "plain", { why: may("operator") })))));
   }
-  return { el: h("div", {}, problems, list, none, more, h("h2", {}, "What can run out"), ends, unknown, away), update };
+  return { el: h("div", {}, problems, list, none, more, h("h2", {}, "What can run out"), ends, soon, unknown, away), update };
 }
 
 // ---- What if? ----
@@ -240,7 +274,7 @@ function whatIfPart(N) {
   }
   return { el: h("div", {}, form, out), update() {
     const now = JSON.stringify([nodes().map((n) => n.name), N.vms.map((v) => [v.id, v.settings.name])]);
-    if (now === names || form.contains(document.activeElement)) return;
+    if (now === names || !nodes().length || form.contains(document.activeElement)) return;
     // With a single node there is nowhere to go when it fails.
     if (!names && nodes().length === 1) { kind = "add"; ask.querySelector("select").value = kind; }
     names = now;
@@ -279,24 +313,25 @@ function settingsDialog(N, data, after) {
 function costsPart(N, after) {
   let data = null, sig = "";
   const lead = h("div", {}), edit = btn("Prices, groups and summary…", () => settingsDialog(N, data, after), "", { why: may("administrator") });
+  const bar = h("div", { class: "bar" }, h("span", { class: "grow" }), edit);
   const part = (id, label, hide) => ({ id, label, num: true, hide, value: (m) => m.month[id], cell: (m) => money(m.month[id], "") });
   const list = table({ label: "Cost of each machine", id: (m) => m.id, sort: "name", columns: [
     { id: "name", label: "Machine", value: (m) => m.name, cell: (m) => h("a", { class: "name", href: `${N.link}/vm/${m.id}` }, m.name) }, { id: "group", label: "Group", hide: "narrow", value: (m) => m.group ?? "" },
     part("hardware", "Hardware", "narrow"), part("energy", "Energy", "narrow"), part("space", "Space", "narrow"), part("total", "A month")], empty: () => h("p", {}, "There are no machines.") });
   const how = h("div", { class: "source" });
-  const el = h("div", {}, h("div", { class: "bar" }, h("span", { class: "grow" }), edit), lead, list.el, how);
+  const el = h("div", {}, bar, lead, list.el, how);
   return { el, async load() {
     const a = await api(`${N.base}/advice/costs`).catch((e) => ({ state: "error", message: e.message }));
     const now = JSON.stringify(a);
     if (now === sig) return;
     sig = now;
-    edit.hidden = a.state !== "ok";
+    bar.hidden = a.state !== "ok" || !a.data.costs;
     if (a.state !== "ok") { list.el.hidden = true; lead.replaceChildren(h("p", {}, a.message ?? NONE)); return; }
     data = a.data;
     const c = data.costs;
     list.el.hidden = !c;
     how.replaceChildren();
-    if (!c) { lead.replaceChildren(h("p", { class: "calm" }, "No prices yet. With what the node cost and what you pay for energy, this says what each machine costs in a month.")); return; }
+    if (!c) { lead.replaceChildren(h("p", { class: "calm" }, "No prices yet. With what the node cost and what you pay for energy, this says what each machine costs in a month."), btn("Set the prices…", () => settingsDialog(N, data, after), "primary", { why: may("administrator") })); return; }
     const one = (name, p) => h("div", {}, h("dt", {}, name), h("dd", {}, money(p.total, c.currency)));
     lead.replaceChildren(h("dl", { class: "sums" }, one("The node, a month", c.node), one("Not in use by any machine", c.spare), Object.entries(c.groups).map(([n, p]) => one(n, p))));
     list.set(c.machines);

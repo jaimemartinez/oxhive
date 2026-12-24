@@ -113,6 +113,11 @@ network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM
 `oxhive.service` can use the devices of LVM and ZFS that belong to its user, which are only those that
 `oxhive-volumes` gives it.
 
+`oxhive-box` runs [Linux containers](../docs/CONTAINERS.md). It is **not enabled** either: install
+`runc xz-utils dmsetup nftables` and run `sudo systemctl enable --now oxhive-box`. It runs as root, and the
+containers never do. They go on while it restarts or is upgraded, and are shut down with the node.
+Their data is in `/var/lib/oxhive-box`, which is apart from that of the machines.
+
 ## Upgrade and removal
 
 An upgrade replaces the programs and then restarts the service; the machines do not notice. If
@@ -134,7 +139,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-box.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

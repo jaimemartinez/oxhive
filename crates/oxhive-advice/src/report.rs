@@ -32,7 +32,7 @@ pub fn machines(f: &Facts, costs: Option<&Costs>, now: u64) -> String {
         let part = |g: fn(&Parts) -> f64| n(c.map(|c| g(&c.month)), 2);
         row(&mut out, &[
             m.id.to_string(), m.name.clone(), c.and_then(|c| c.group.clone()).unwrap_or_default(), if m.template { "template".into() } else { m.status.clone() }, m.cores.to_string(), m.memory_mib.to_string(),
-            n(of(&|d| Some(d.days.len() as f64)), 0), n(of(&|d| Some(d.on.into())), 2), n(of(&|d| d.recent(30, now, |d| d.cpu)), 1),
+            n(of(&|d| Some(d.days.len() as f64)), 0), n(of(&|d| Some(d.on.into())), 2), n(of(&|d| d.recent_cpu(30, now)), 1),
             n(of(&|d| d.cpu_days().map(|d| f64::from(d.cpu_need)).reduce(f64::max)), 1), n(of(&|d| d.days.iter().map(|d| f64::from(d.memory_high)).reduce(f64::max)), 0), n(of(&Digest::space), 0),
             n(of(&|d| d.days.iter().rev().take(30).any(|d| d.sent.is_some()).then(|| d.recent(30, now, |d| d.sent.unwrap_or(0.0))).flatten()), 0),
             part(|p| p.hardware), part(|p| p.energy), part(|p| p.space), part(|p| p.total), costs.map_or(String::new(), |c| c.currency.clone()),

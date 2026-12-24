@@ -9,7 +9,7 @@ import { restoreNote } from "./security.js";
 import { copiedField, readCopied, readyStorage } from "./storage.js";
 import { beyond, can, everywhere } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
-import { actions } from "./machines.js";
+import { actions, nameOf, placeOf } from "./machines.js";
 import { guide, onLinux, withOptions } from "./steps.js";
 
 const post = (path, body) => run(path, { method: "POST", body });
@@ -28,7 +28,12 @@ export const ownBackups = (vm) => numbered(vm, "own");
 export const unknownBackups = (vm) => numbered(vm, "unknown");
 export const earlierBackups = (vm) => numbered(vm, "earlier");
 /** In words, when it is not of the machine that has its number now. */
-const origin = (b, now) => (whose(b) === "earlier" ? b.deleted ? `From an earlier machine ${b.vm}, deleted on ${date(b.deleted)}` : `Of a machine ${b.vm} that is not on this node` : !now ? `Machine ${b.vm}, ${b.deleted ? `deleted on ${date(b.deleted)}` : "not here any more"}` : whose(b) === "unknown" ? `May be of an earlier machine ${b.vm}` : null);
+const origin = (b, now) => {
+  const it = `${b.container ? "container" : "machine"} ${b.vm}`;
+  if (whose(b) === "earlier") return b.deleted ? `From an earlier ${it}, deleted on ${date(b.deleted)}` : `Of a ${it} that is not on this node`;
+  if (!now) return `${it[0].toUpperCase()}${it.slice(1)}, ${b.deleted ? `deleted on ${date(b.deleted)}` : "not here any more"}`;
+  return whose(b) === "unknown" ? `May be of an earlier ${it}` : null;
+};
 /** Those of a machine that is not here, or that may not be, in one row that opens. `draw` is called when one does. */
 function folded(draw, from) {
   const open = new Set();
@@ -86,7 +91,7 @@ export function backupSigns(N) {
   const of = (list) => [...new Set(list.map((x) => x.name))].join(", ");
   return [
     ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.", again(bad))] : []),
-    ...Object.entries(b.held ?? {}).map(([id, x]) => one(`backups:held:${id}`, "bad", Number(id) ? `The last backup of ${N.vms.find((v) => v.id === Number(id))?.settings.name ?? `machine ${id}`} looks like an attack` : "It is not known whether some backup looks like an attack", `${x.reasons.join(". ")}. No old backup is deleted by its rule until somebody decides.`, Number(id) ? { act: { label: "See the signs", href: `${N.link}/backups/signs/${id}` }, also: act } : {})),
+    ...Object.entries(b.held ?? {}).map(([id, x]) => one(`backups:held:${id}`, "bad", Number(id) ? `The last backup of ${nameOf(Number(id), N) ?? `machine ${id}`} looks like an attack` : "It is not known whether some backup looks like an attack", `${x.reasons.join(". ")}. No old backup is deleted by its rule until somebody decides.`, Number(id) && Number(id) <= 1_000_000 ? { act: { label: "See the signs", href: `${N.link}/backups/signs/${id}` }, also: act } : {})),
     ...(b.unreadable.length ? [one("backups:unreadable", "warn", `The record of ${plural(b.unreadable.length, "backup")} cannot be read`, "Nothing old is cleaned up until it is deleted.")] : []),
     ...(dead.length ? [one("backups:trial", "bad", `A restored copy of ${of(dead)} did not start`, "It was tried without network. The original machine is not affected.")] : []),
     ...(copy && ["absent", "error"].includes(copy.state) ? [one("backups:copy", "warn", "The second copy of the backups is not available", copy.message)] : copy?.error || late.length ? [one("backups:copy", "warn", "The second copy of the backups is not complete", copy?.error ?? `Of ${of(late)}`)] : []),
@@ -96,7 +101,12 @@ export function backupSigns(N) {
 
 const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} days` : `every ${plural(n, "hour")}`);
 
-const restore = (b, url, N) => attempt(readyStorage(N).then(() => openDialog(`Restore ${b.name}`, [
+const restoreBox = (b, url) => openDialog(`Restore ${b.name}`, [
+  h("p", {}, `A new container is created as it was on ${date(b.created)}, with its volumes. No existing one is changed.`),
+  h("p", { class: "muted" }, "Backups do not have the values of its secrets: write them again before starting it. If a volume with the same name is still here, nothing is restored and this says so."),
+], "Restore", () => post(`${url}/restore`, {}));
+
+const restore = (b, url, N) => b.container ? restoreBox(b, url) : attempt(readyStorage(N).then(() => openDialog(`Restore ${b.name}`, [
   h("p", {}, `A new machine is created as it was on ${date(b.created)}. No existing machine is changed.`),
   field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
@@ -143,14 +153,14 @@ const lessHere = (role) => less(role) ?? (everywhere(role) ? null : "You see onl
 const mine = (b, S) => b.of === "own" && S.vms.find((v) => v.id === b.vm);
 export const backupMenu = (b, S) => [
   { label: "Restore…", icon: "reset", why: lessHere("operator"), run: () => restore(b, b.url, b.home) },
-  { label: "Start from the backup…", icon: "play", why: lessHere("operator"), run: () => runIt(b, b.home) },
-  { label: "Start without network…", icon: "play", why: lessHere("operator"), run: () => isolate(b, b.home) },
+  ...(b.container ? [] : [{ label: "Start from the backup…", icon: "play", why: lessHere("operator"), run: () => runIt(b, b.home) },
+  { label: "Start without network…", icon: "play", why: lessHere("operator"), run: () => isolate(b, b.home) }]),
   ...(S && mine(b, S) ? [{ label: "Restore over the machine…", icon: "reset", why: less("administrator") ?? (mine(b, S).status === "stopped" ? null : "Shut the machine down first"), run: () => putBack(b, mine(b, S)) }] : []),
   ...(S && mine(b, S) ? [{ label: "Signs of an attack", icon: "alert", why: less("operator"), run: () => { location.hash = `${S.link}/backups/signs/${b.vm}`; } }] : []),
   ...(S ? [{ label: "Browse files", icon: "search", why: less("operator"), run: () => { location.hash = `${S.link}/backups/${b.id}/files`; } }] : []),
   { label: "Verify again", icon: "search", why: less("operator"), run: () => attempt(post(`${b.url}/verify`)) },
-  b.trial?.outcome === "running" ? { label: "Cancel test", icon: "stop", why: lessHere("operator"), run: () => attempt(api(`${b.url}/trial/cancel`, { method: "POST" })) }
-    : { label: "Test restore…", icon: "play", why: lessHere("operator"), run: () => tryIt(b) },
+  ...(b.container ? [] : [b.trial?.outcome === "running" ? { label: "Cancel test", icon: "stop", why: lessHere("operator"), run: () => attempt(api(`${b.url}/trial/cancel`, { method: "POST" })) }
+    : { label: "Test restore…", icon: "play", why: lessHere("operator"), run: () => tryIt(b) }]),
   ...(b.trial && b.trial.outcome !== "running" ? [{ label: "Result of the test…", icon: "log", run: () => result(b) }] : []),
   ...(b.copy?.reason ? [{ label: "Why it is not copied…", icon: "log", run: () => show(`Second copy of ${b.name}`, h("p", {}, `${b.copy.reason}.`)) }] : []),
   { label: "Protect…", icon: "save", why: less("administrator"), run: () => protect(b) },
@@ -216,7 +226,7 @@ export function backupsPage(S, nameOf) {
     label: "Backups", id: (b) => b.id, menu: (b) => backupMenu(b, S), inside: groups.inside,
     columns: groups.columns([
       { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${nameOf(b.vm)} ${b.of} ${b.deleted}`,
-        cell: (b) => { const from = origin(b, nameOf(b.vm)); return h("div", { class: from && "alert-text" }, from ? b.name : h("a", { href: `${S.link}/vm/${b.vm}` }, b.name), from && h("small", { class: "origin" }, from), h("small", { class: "only-narrow" }, date(b.created))); } },
+        cell: (b) => { const from = origin(b, nameOf(b.vm)); return h("div", { class: from && "alert-text" }, from ? b.name : h("a", { href: placeOf(b.vm, S) }, b.name), from && h("small", { class: "origin" }, from), h("small", { class: "only-narrow" }, date(b.created))); } },
       { id: "created", label: "Made", hide: "narrow", value: (b) => b.created, cell: (b) => date(b.created) },
       { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.protected_until} ${b.kept_because}`, cell: checked },
       { id: "copy", label: "Second copy", hide: "medium", value: (b) => b.copy?.state ?? "", cell: (b) => (b.copy ? state(...{ copied: ["running", "Copied"], pending: ["stopped", "Pending"], failed: ["failed", "Failed"] }[b.copy.state]) : "–") },
@@ -268,7 +278,7 @@ export function backupsPage(S, nameOf) {
   /** Those that no rule here deletes: of machines that are not here, or of nobody knows which. */
   const staying = () => S.backups.items.filter((b) => whose(b) === "unknown" || (b.automatic && whose(b) === "earlier"));
   function unruled(all, vms) {
-    const old = all.filter((b) => whose(b) === "unknown").length, why = [all.length > old && "of machines that are not here", old && "from before machines had an identity"].filter(Boolean).join(" or ");
+    const old = all.filter((b) => whose(b) === "unknown").length, why = [all.length > old && `of machines${all.some((b) => b.container) ? " or containers" : ""} that are not here`, old && "from before machines had an identity"].filter(Boolean).join(" or ");
     return row("Not under any rule", `${plural(all.length, "backup")} ${why}. ${all.length === 1 ? "It stays" : "They stay"} until somebody deletes ${all.length === 1 ? "it" : "them"}${vms.length ? " or says whose they are" : ""}`, admin && vms.slice(0, 5).map((v) => btn(`${v.settings.name}…`, () => claim(v), "plain", { "aria-label": `Say whose the backups of machine ${v.id} are` })), vms.length > 5 && h("span", { class: "muted" }, `and ${vms.length - 5} more machines`));
   }
 
@@ -285,13 +295,13 @@ export function backupsPage(S, nameOf) {
         ...(copy && ["absent", "error"].includes(copy.state) ? [`Second copy: ${copy.message}`] : copy?.error ? [`Second copy: ${copy.error}`] : []),
         ...(copy?.same_drive ? ["The second copy is on the same drive as the first, or its drive is not mounted: a broken drive would take both."] : []),
         ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
-      const now = JSON.stringify([warnings, b.held, r, b.policy, own, b.trials, b.items.map((x) => x.copy?.state), doubtful().map((v) => [v.id, v.settings.name, unknownBackups(v).length]), staying().map(whose)]);
+      const now = JSON.stringify([warnings, S.containers.data?.length > 0, b.held, r, b.policy, own, b.trials, b.items.map((x) => x.copy?.state), doubtful().map((v) => [v.id, v.settings.name, unknownBackups(v).length]), staying().map(whose)]);
       if (now !== key) {
         const at = [...rules.querySelectorAll(".btn")].indexOf(document.activeElement);
         key = now;
         notes.replaceChildren(...heldNotes(S, nameOf), ...warnings.map((w) => h("li", {}, h("div", { class: "line" }, w))));
         rules.replaceChildren(...[
-          row("Automatic", b.policy.every_hours ? `Every machine, ${every(b.policy.every_hours)}, keeping ${keepText(b.policy.keep)}${protectText(b.policy.protect_days)}${own ? `. ${plural(own, "machine")} with a rule of ${own === 1 ? "its" : "their"} own` : ""}` : "Off", admin && btn("Change", edit, "plain")),
+          row("Automatic", b.policy.every_hours ? `Every machine${S.containers.data?.length ? " and container" : ""}, ${every(b.policy.every_hours)}, keeping ${keepText(b.policy.keep)}${protectText(b.policy.protect_days)}${own ? `. ${plural(own, "machine")} with a rule of ${own === 1 ? "its" : "their"} own` : ""}` : "Off", admin && btn("Change", edit, "plain")),
           r && encryption(r.first), r && previous(r.first), r && second(copy, b.items),
           staying().length > 0 && unruled(staying(), doubtful()),
           b.trials && row("Test restores", b.trials.every_days ? `Each machine, ${every(b.trials.every_days * 24)}` : "Only by hand", admin && btn("Change", editTrials, "plain")),

@@ -12,7 +12,9 @@ import { backUp, ownBackups, unknownBackups } from "./backups.js";
 import { editVm, post } from "./settings.js";
 
 export const go = (hash) => { location.hash = hash; };
-export const nameOf = (id, N) => N.vms.find((v) => v.id === id)?.settings.name;
+/** Also of a container, whose numbers are above those of the machines. */
+export const nameOf = (id, N) => (N.vms.find((v) => v.id === id) ?? N.containers.data?.find((c) => c.id === id))?.settings.name;
+export const placeOf = (id, N) => `${N.link}/${id > 1_000_000 ? "containers" : "vm"}/${id}`;
 /** Its name and, if there are several nodes, where it is. */
 export const fullName = (v) => `${v.settings.name}${fleet.several() ? ` on ${v.home.name}` : ""}`;
 export const memoryShare = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;

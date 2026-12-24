@@ -18,6 +18,8 @@ pub enum LinkKind {
     Vxlan { vni: u32, local: Ipv4Addr, port: u16 },
     /// Card of a VM. It outlives its program and this one; only `owner` may open it.
     Tap { owner: u32 },
+    /// Card of a container: a cable whose other end goes into it, and that ends with it.
+    Cable,
     /// WireGuard interface; the rest of it is in `Mesh`.
     Mesh,
     /// Geneve tunnel to a node, inside the encrypted interface.
@@ -187,6 +189,7 @@ impl Step {
                     LinkKind::Mesh => format!("link add name {name} type wireguard"),
                     LinkKind::Tunnel { vni, remote, port } => format!("link add name {name} type geneve id {vni} remote {remote} dstport {port}"),
                     LinkKind::Tap { owner } => format!("tuntap add dev {name} mode tap user {owner}"),
+                    LinkKind::Cable => format!("link add dev {name} type veth peer name {}", crate::model::far_end(name)),
                 };
                 ip(format!("{add}\nlink set dev {name} alias {ALIAS}"))
             }
@@ -236,7 +239,7 @@ impl Step {
                 LinkKind::Vxlan { vni, local, .. } => format!("Create {name}: tunnel {vni} between nodes, from {local}"),
                 LinkKind::Bond { mode: BondMode::Backup } => format!("Create {name}, a group of cards where one works and the others wait"),
                 LinkKind::Bond { mode: BondMode::Lacp } => format!("Create {name}, a group of cards that work at once (LACP)"),
-                LinkKind::Tap { .. } => format!("Create the machine port {name}"),
+                LinkKind::Tap { .. } | LinkKind::Cable => format!("Create the machine port {name}"),
                 LinkKind::Giver => format!("Create {name}, where addresses are given"),
                 LinkKind::Mesh => format!("Create {name}, the encrypted interface between nodes"),
                 LinkKind::Tunnel { .. } => format!("Create {name}: encrypted tunnel to another node"),

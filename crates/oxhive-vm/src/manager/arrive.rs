@@ -111,12 +111,13 @@ impl Note {
 struct Progress {
     done: u64,
     pending: bool,
+    paused: bool,
     failed: bool,
 }
 
 fn progress(jobs: &Value, i: usize) -> Option<Progress> {
     let j = jobs.as_array()?.iter().find(|j| j["device"] == job(i))?;
-    Some(Progress { done: j["offset"].as_u64().unwrap_or(0), pending: j["status"] == "pending", failed: j["io-status"] != "ok" })
+    Some(Progress { done: j["offset"].as_u64().unwrap_or(0), pending: j["status"] == "pending", paused: j["status"] == "paused", failed: j["io-status"] != "ok" })
 }
 
 impl Entry {
@@ -476,11 +477,8 @@ impl Manager {
                 Some(p) => {
                     done += p.done;
                     if p.pending {
-                        if running {
-                            q.ask("human-monitor-command", Some(json!({ "command-line": format!("qemu-io {device} flush") }))).await?;
-                        } else {
-                            q.ask("human-monitor-command", Some(json!({ "command-line": format!("qemu-io -n {device} flush") }))).await?;
-                        }
+                        let said = q.ask("human-monitor-command", Some(json!({ "command-line": format!("qemu-io {device} flush") }))).await?;
+                        ensure!(said.as_str().is_none_or(str::is_empty), "QEMU did not write what it had: {said}");
                         if !note.whole.contains(&i) && self.has_everything(&self.disk_file(&vm, i).map_err(|e| anyhow::anyhow!(e.message))?).await? {
                             note.whole.push(i);
                             self.save_note(e, note.clone())?;
@@ -490,6 +488,10 @@ impl Manager {
                         }
                     } else if p.failed && well {
                         q.ask("block-job-resume", Some(json!({ "device": job(i) }))).await?;
+                    } else if p.paused && well {
+                        // Going on with the machine forgets the error, but leaves the job stopped. If it
+                        // only stopped for a moment by itself, this is refused.
+                        let _ = q.ask("block-job-resume", Some(json!({ "device": job(i) }))).await;
                     }
                 }
                 // The node behind can only be removed once nobody uses it.
@@ -767,6 +769,43 @@ mod tests {
         }
         lab.same_disks(100, id).await;
         assert!(m.repo(|r| Ok(r.list()?.0[0].guard.users.is_empty())).await.unwrap());
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_disks_of_one_that_is_off_arrive_too() {
+        let (lab, b) = made(40).await;
+        let m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], false, false).await.unwrap();
+        arrived(&m, id).await;
+        lab.same_disks(100, id).await;
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_copy_goes_on_after_the_machine_was_paused() {
+        let (lab, b) = made(40).await;
+        let m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], true, false).await.unwrap();
+        let (chunks, away) = (lab.1.join("backups/chunks"), lab.1.join("away"));
+        std::fs::rename(&chunks, &away).unwrap();
+        tend(&m, id).await;
+        let e = m.entry(id).unwrap();
+        // QEMU may not answer while a read is being tried.
+        let until = Instant::now() + Duration::from_secs(120);
+        while !e.qmp("query-block-jobs", None).await.is_ok_and(|j| (0..2).all(|i| progress(&j, i).is_some_and(|p| p.failed))) {
+            assert!(Instant::now() < until, "the copy does not fail");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        e.qmp("stop", None).await.unwrap();
+        e.qmp("cont", None).await.unwrap();
+        let jobs = e.qmp("query-block-jobs", None).await.unwrap();
+        assert!(jobs[0]["status"] == "paused" && jobs[0]["io-status"] == "ok", "{jobs}");
+        std::fs::rename(&away, &chunks).unwrap();
+        arrived(&m, id).await;
+        assert_eq!(status(&m, id).await, "running");
+        m.stop(id).await.unwrap();
+        lab.same_disks(100, id).await;
         lab.end().await;
     }
 

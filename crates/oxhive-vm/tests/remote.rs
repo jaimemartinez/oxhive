@@ -170,7 +170,7 @@ async fn two(role: Option<Role>) -> (Node, Node, String) {
 
 fn url(path: &str) -> String {
     // Nothing that exists, but with the shape of the route.
-    path.replace("{id}", "100").replace("{index}", "0").replace("{volume}", "0").replace("{action}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
+    path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{volume}", "0").replace("{action}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
 }
 
 /// What each role granted to a node lets through, over the whole table.
@@ -182,6 +182,8 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p.starts_with("/at/") || p == "/fleet" => "nnn",
         ("POST", "/nodes") | (_, "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
         ("GET", "/vms/{id}/screen" | "/backups/{backup}/trial/screen") => "nyy",
+        ("GET", "/containers/systems") | (_, "/containers/{id}/copy") => "nny",
+        (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyy",
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyy",
         (_, "/vms/{id}/looks") => "nyy",
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",

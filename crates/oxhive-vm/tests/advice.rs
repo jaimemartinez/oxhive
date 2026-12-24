@@ -93,6 +93,32 @@ async fn it_only_reads_what_it_needs() {
 }
 
 #[tokio::test]
+async fn what_was_asked_of_a_machine_is_not_done_to_the_next_one_with_its_number() {
+    let n = Node::new().await;
+    let identity = async || n.ask("GET", "/vms/100", Value::Null).await.1["identity"].as_str().unwrap().to_string();
+    let first = identity().await;
+    assert_eq!(n.ask("GET", &format!("/vms/100?machine={first}"), Value::Null).await.0, 200);
+    assert_eq!(n.done("DELETE", &format!("/vms/100?machine={first}"), Value::Null).await["state"], "ok");
+    assert_eq!(n.ask("DELETE", &format!("/vms/100?machine={first}"), Value::Null).await.0, 404);
+
+    let settings: oxhive_vm::model::Settings = serde_json::from_value(json!({ "name": "web", "cores": 2, "memory_mib": 64, "networks": [] })).unwrap();
+    n.manager.create(Some(100), settings.clone(), vec![]).await.unwrap();
+    let larger = json!({ "name": "web", "cores": 4, "memory_mib": 64, "networks": [] });
+    for (method, path, body) in [("DELETE", "", Value::Null), ("PUT", "", larger), ("POST", "/power/shutdown", Value::Null), ("POST", "/power/reboot", Value::Null), ("POST", "/backups", Value::Null), ("DELETE", "/snapshots/old", Value::Null)] {
+        let more = if method == "PUT" { "at=next-start&" } else { "" };
+        for said in [first.as_str(), "", "%00"] {
+            let (status, a) = n.ask(method, &format!("/vms/100{path}?{more}machine={said}"), body.clone()).await;
+            assert!(status == 409 && a["error"].as_str().unwrap().contains("Nothing was done"), "{method} {path}: {status} {a}");
+        }
+    }
+    let now = n.ask("GET", "/vms/100", Value::Null).await.1;
+    assert!(now["settings"]["cores"] == 2 && now["identity"] != json!(first), "{now}");
+    assert_eq!(n.done("DELETE", &format!("/vms/100?machine={}", identity().await), Value::Null).await["state"], "ok");
+    n.manager.disconnect().await;
+    std::fs::remove_dir_all(&n.data).unwrap();
+}
+
+#[tokio::test]
 async fn its_answers_reach_the_browser() {
     let n = Node::new().await;
     assert_eq!(n.ask("GET", "/advice", Value::Null).await.1, json!({ "state": "absent" }));

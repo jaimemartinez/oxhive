@@ -1,0 +1,123 @@
+# Containers
+
+`oxhive-box` runs Linux containers beside the machines: whole systems (Debian, Ubuntu, Alpine…) and
+applications published as OCI images. For whoever uses them, a container is one more thing in the list,
+with the same permissions, tasks, audit log, networks and backups as a machine.
+
+It works only on Linux with systemd and version 2 of the control groups. Elsewhere it says so, and
+everything else works.
+
+## To begin
+
+```sh
+sudo apt install runc xz-utils dmsetup nftables
+sudo systemctl enable --now oxhive-box
+sudo /usr/lib/oxhive/oxhive-box check
+```
+
+Then "New container" appears in the web interface.
+
+## What others get wrong, and what this does
+
+| Elsewhere | Here |
+|---|---|
+| A container may be privileged, or stops being unprivileged with a click | There is no such option. Root inside is a user of the node that owns nothing, and another one in each container |
+| Host folders are mounted inside, and permissions break or open too much | Only volumes, which are disks of their own. There is no way to give it a folder of the node |
+| Published ports are open to the whole network | They are for the node itself until "Everybody" is chosen |
+| Containers behind NAT see each other and the node | They only reach out. What has to talk goes in a network, with its firewall groups |
+| The data of an application disappears with the container, because nobody said it had to be kept | The folders that the image declares as data are offered as volumes when it is created |
+| One container fills the drive and the others lose data | Each has a disk with a size. If the drive of the node runs out, containers wait and go on by themselves |
+| Secrets are seen in the settings, the logs and the list of processes | A secret is written once and never shown. Backups do not have it |
+| An image layer can write outside through a link | Images are unpacked by a process without privileges that sees nothing but the disk of that container |
+
+## How it is made
+
+```
+ oxhive-vm (no privileges)          who may do what, networks, when they start, backups
+      │  /run/oxhive-box/vm.sock    closed questions; the kernel says who asks
+ oxhive-box serve (root)            disks, limits, the filter of NAT, runc
+      ├─ fetch   (nobody)           talks to the registry
+      ├─ unpack  (nobody, locked)   opens the image in the disk of the container
+      └─ keep    (one each)         stays with the container: its output and how it ended
+             └─ runc → the container
+```
+
+**The runtime is `runc`**, the program of the distribution. Entering namespaces safely is where the
+serious bugs of containers have been, and the distribution corrects them for everybody. A runtime of our
+own would have to find them again. What is ours is what surrounds it: the configuration it receives, which has no choices
+that weaken it, the disks, the images and the way back after a failure. Keep `runc` up to date.
+
+**They outlive us.** Each container is in a control group of systemd, with a small process that keeps its
+output and the code it ends with. If `oxhive-box` dies or is upgraded, it finds them again; if the small one
+dies, it gets another. What was halfway, such as an image being unpacked, is taken away when starting again.
+
+**Stopping is never refused.** One that ends at once and is started again and again is almost always "starting", and
+that is when somebody wants to stop it. The order waits for what is being done, or cancels the start that was
+going to come, and it is not started again by itself afterwards. A forced stop also cuts short an orderly one
+that is waiting for its programs.
+
+**The disk** of each container is a file with its own ext4, so its size holds and a backup is of one instant.
+It is mounted with the users shifted, without devices and without programs that change user. A backup of a
+running container reads the contents of the moment it began, volumes included, while it goes on: only its writes wait,
+while that moment is marked in all its disks. If it writes more meanwhile than there is room to set aside, the
+backup is the one that fails.
+
+**Images** are checked against their checksum when they arrive and again each time they are unpacked, with
+limits for sizes and entries. Nothing is downloaded unless somebody asks for it, and a download that is cut goes on
+where it was. Those of systems come from `images.linuxcontainers.org`, whose list arrives over HTTPS: its
+signature is not checked.
+
+## What keeps them apart
+
+- Its own user, process, network, mount, IPC, name and control group namespaces, always.
+- Limits of processor, memory (without swap), processes, disk and open files.
+- A list of the system calls that are allowed. Applications cannot gain privileges at all. Systems keep the calls
+  that their services need, such as mounting inside themselves.
+- `/proc` and `/sys` without what tells about the node or changes it, and no devices.
+- No permission to change its own network: neither its address nor its card.
+
+Whose a backup is does not depend on that number, because several nodes may share a repository and all of them begin at
+the same one: each container has an identity of its own, which its backups carry. The rules that delete old backups only
+touch those with it, and a copy or a restored container has another. Containers follow the general rule: how many are
+kept, for how long nobody can delete them, and every how many hours one is made. They cannot have a rule of their own
+yet, and their backups are not searched for signs of an attack.
+
+Machines and containers share the lists of what each user may reach, but never a number: those of containers begin
+where those of machines end, and the door checks that the number is of the kind that the route is for. A number is not
+given twice, not even if the module loses its folder: the server remembers the last one.
+
+A container shares the kernel of the node, and a machine does not. For something that you do not trust at all, use a machine.
+
+## Networks
+
+- **NAT**: it reaches out with the address of the node, and only its published ports get in.
+- **A network of Oxhive**: the same switch, groups and rules as the machines ([NETWORKS.md](NETWORKS.md)).
+  It has what a machine would be given there: address, router, names (`web.lan.internal`) and IPv6. Nobody asks
+  for them from inside: `oxhive-net` says them when it starts, so any image works, also one without a DHCP client.
+  Where nobody gives addresses, write it. Its IPv6 is always the one that comes from its card.
+- **Not connected**.
+
+## Backups, snapshots and copies
+
+Backups go to the same repository as those of the machines, with the same schedule and the same second copy. Restoring always makes
+a new container. Its secrets have to be written again, and it does not start until then.
+
+A snapshot is of the disk of the container and not of its volumes: going back to one must not undo the data.
+It is a copy, so it takes what the disk takes, except on drives that can share it (Btrfs, XFS).
+
+## Limits that are known
+
+- The memory that `free` shows inside is that of the node, though it can use only its own.
+- NAT is only IPv4. A container that needs IPv6 goes in a network that has it.
+- One with NAT and a network with names asks both servers for each name. If that of the NAT says first that a name
+  of the network does not exist, some programs believe it.
+- A firewall that drops forwarded traffic by default, such as those of Docker or ufw, also stops the NAT of these containers.
+- A volume is of one container.
+- A container does not move to another node, nor does it start elsewhere if its node fails. Emptying a node for
+  maintenance says which ones stay, and leaves them running.
+- A system writes its console through the process that stays with it. If that process is ended by force, the system goes
+  on, but its console is lost until it starts again, and it waits a second for each thing it wants to say there.
+- They do not move between nodes yet, and high availability does not start them on another one: back up on one and restore on the other.
+- The automatic tests of backups are for machines.
+- Whoever can write in the backup repository decides what is in a restored disk. It is checked before mounting it, but
+  a file system made to attack the kernel is outside what that check can promise. Encrypt the repository if it is not on a drive of yours.

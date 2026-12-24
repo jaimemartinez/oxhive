@@ -35,7 +35,7 @@ fi
 dpkg --validate-version "$version"
 
 # oxhive-store is experimental and nothing uses it yet, so it is not installed.
-binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-placement oxhive-net oxhive-volumes oxhive-backup)
+binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-placement oxhive-net oxhive-volumes oxhive-box oxhive-backup)
 for b in "${binaries[@]}"; do
     [ -x "$bin_dir/$b" ] || { echo "$bin_dir/$b is missing: run cargo build --release first" >&2; exit 1; }
 done
@@ -51,7 +51,7 @@ for b in "${binaries[@]}"; do
 done
 # The supervisor looks for the modules next to its real file.
 ln -s ../lib/oxhive/oxhive "$root/usr/bin/oxhive"
-for unit in oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service; do
+for unit in oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-box.service; do
     install -D -m 0644 "$here/systemd/$unit" "$root/usr/lib/systemd/system/$unit"
 done
 install -m 0644 "$here/etc/oxhive.toml" "$root/etc/oxhive/oxhive.toml"
@@ -78,7 +78,7 @@ Maintainer: Oxhive contributors <oxhive@localhost>
 Installed-Size: $size
 Depends: $libs, adduser, ca-certificates, init-system-helpers, qemu-system-x86, qemu-utils
 Recommends: ovmf, swtpm
-Suggests: iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux
+Suggests: iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux, runc, dmsetup, xz-utils
 Section: admin
 Priority: optional
 Description: Modular manager of QEMU virtual machines
