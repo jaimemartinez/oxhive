@@ -52,7 +52,7 @@ pub fn vars_path(vm_dir: &Path) -> PathBuf {
 }
 
 /// In QEMU options a literal comma is written twice.
-fn esc(p: &Path) -> String {
+pub fn esc(p: &Path) -> String {
     p.to_string_lossy().replace(',', ",,")
 }
 
@@ -62,6 +62,13 @@ pub fn disk_path(vm_dir: &Path, index: usize) -> PathBuf {
 
 pub fn process_name(id: u32) -> String {
     format!("oxhive-{id}")
+}
+
+pub fn qmp_option(e: &Endpoint) -> String {
+    match e {
+        Endpoint::Tcp(port) => format!("tcp:127.0.0.1:{port},server=on,wait=off"),
+        Endpoint::Unix(path) => format!("unix:{},server=on,wait=off", esc(Path::new(path))),
+    }
 }
 
 pub fn build_args(
@@ -97,13 +104,7 @@ pub fn build_args(
     opt("vga", "std".into());
     opt("device", "qemu-xhci".into());
     opt("device", "usb-tablet".into());
-    opt(
-        "qmp",
-        match qmp {
-            Endpoint::Tcp(port) => format!("tcp:127.0.0.1:{port},server=on,wait=off"),
-            Endpoint::Unix(path) => format!("unix:{},server=on,wait=off", esc(Path::new(path))),
-        },
-    );
+    opt("qmp", qmp_option(qmp));
 
     let (disk_base, cd_index) = match s.boot {
         Boot::Disk => (1, 100),
@@ -124,9 +125,7 @@ pub fn build_args(
         opt("device", format!("ide-cd,bus=ide.5,drive=cd,bootindex={cd_index}"));
     }
 
-    // Stable MAC derived from the id, in QEMU's locally administered range.
-    let [_, b1, b2, b3] = vm.id.to_be_bytes();
-    let nic = format!("virtio-net-pci,netdev=net0,mac=52:54:00:{b1:02x}:{b2:02x}:{b3:02x}");
+    let nic = format!("virtio-net-pci,netdev=net0,mac={}", vm.mac());
     match &s.network {
         Network::None => opt("nic", "none".into()),
         Network::User { forwards } => {

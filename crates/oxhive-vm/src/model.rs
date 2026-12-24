@@ -90,6 +90,18 @@ pub struct Vm {
     pub id: u32,
     pub settings: Settings,
     pub disks: Vec<Disk>,
+    /// Id its network address comes from, when it is not its own: a restored machine keeps the
+    /// address it had, because many systems tie their network settings to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_of: Option<u32>,
+}
+
+impl Vm {
+    /// In QEMU's locally administered range.
+    pub fn mac(&self) -> String {
+        let [_, a, b, c] = self.address_of.unwrap_or(self.id).to_be_bytes();
+        format!("52:54:00:{a:02x}:{b:02x}:{c:02x}")
+    }
 }
 
 /// Letters, digits, dot, hyphen and underscore, starting with an alphanumeric.

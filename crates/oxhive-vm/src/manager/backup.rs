@@ -1,0 +1,897 @@
+//! Backups of machines, running or stopped.
+//!
+//! A running machine is never held back: QEMU sets aside the old contents of whatever the
+//! guest overwrites (`copy-before-write`) and, if that fails or takes too long, what breaks is
+//! the backup, not the guest's write. A stopped machine is read through an auxiliary QEMU.
+
+use super::*;
+use crate::tasks::{Tasks, now};
+use anyhow::{bail, ensure};
+use futures_util::future::try_join_all;
+use oxhive_backup::{Backup, Meta, Repo, Source, Verified, nbd};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Longest a write of the guest may wait for the old contents to be set aside.
+const GUEST_WAIT_SECS: u32 = 10;
+const VARS: &str = "efi-vars";
+const RETRY: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+pub(super) struct Busy {
+    done: AtomicU64,
+    total: AtomicU64,
+    cancel: AtomicBool,
+}
+
+impl Busy {
+    pub(super) fn view(&self) -> Value {
+        json!({ "done": self.done.load(Ordering::Relaxed), "total": self.total.load(Ordering::Relaxed) })
+    }
+
+    fn step(&self, done: u64) -> anyhow::Result<()> {
+        self.done.store(done, Ordering::Relaxed);
+        ensure!(!self.cancel.load(Ordering::Relaxed), "Backup cancelled");
+        Ok(())
+    }
+}
+
+/// While it exists, nobody else may change the disks of the machine.
+struct Occupied(Arc<Entry>);
+
+impl Drop for Occupied {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap() = None;
+    }
+}
+
+/// How each disk was connected before we stepped in. It is on disk so that a new server can
+/// put everything back if this one dies halfway.
+#[derive(Serialize, Deserialize)]
+struct Tapped {
+    disks: Vec<Tap>,
+    /// We paused the machine and have not resumed it yet.
+    resume: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Tap {
+    device: String,
+    node: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    /// Hours between automatic backups; null turns them off.
+    pub every_hours: Option<u32>,
+    /// Good automatic backups kept for each machine.
+    pub keep: u32,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self { every_hours: None, keep: 7 }
+    }
+}
+
+/// QEMU without a machine: it only opens disks and shares them with us.
+struct Helper {
+    child: tokio::process::Child,
+    endpoint: Endpoint,
+    qmp: qmp::Connection,
+    dir: PathBuf,
+}
+
+fn helper_name(dir: &Path) -> String {
+    format!("oxhive-helper-{}", dir.file_name().unwrap_or_default().to_string_lossy())
+}
+
+/// Closes an auxiliary QEMU left behind by a server that died.
+pub(super) fn kill_stray_helper(dir: &Path) {
+    let file = dir.join("helper.pid");
+    let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse().ok()).map(Pid::from_u32) else {
+        return;
+    };
+    let mut sys = System::new();
+    let kind = ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
+    let name = helper_name(dir);
+    if let Some(p) = sys.process(pid)
+        && p.name().to_string_lossy().starts_with("qemu-system")
+        && p.cmd().iter().any(|a| a.to_string_lossy() == name)
+    {
+        p.kill();
+        p.wait();
+    }
+    let _ = std::fs::remove_file(file);
+}
+
+fn share_address(dir: &Path) -> anyhow::Result<nbd::Address> {
+    if cfg!(unix) {
+        let path = dir.join("nbd.sock");
+        let _ = std::fs::remove_file(&path);
+        return Ok(nbd::Address::Unix(path));
+    }
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(nbd::Address::Tcp(l.local_addr()?.port()))
+}
+
+/// QMP commands that share `nodes` as `disk0`, `disk1`…
+fn share_commands(address: &nbd::Address, nodes: &[String], writable: bool) -> Vec<(&'static str, Value)> {
+    let addr = match address {
+        nbd::Address::Tcp(port) => json!({ "type": "inet", "data": { "host": "127.0.0.1", "port": port.to_string() } }),
+        nbd::Address::Unix(path) => json!({ "type": "unix", "data": { "path": path.to_string_lossy() } }),
+    };
+    let mut out = vec![("nbd-server-start", json!({ "addr": addr }))];
+    for (i, node) in nodes.iter().enumerate() {
+        let export = json!({ "type": "nbd", "id": format!("share{i}"), "node-name": node, "name": format!("disk{i}"), "writable": writable });
+        out.push(("block-export-add", export));
+    }
+    out
+}
+
+impl Helper {
+    async fn exec(&mut self, cmd: &str, args: Option<Value>) -> anyhow::Result<Value> {
+        self.qmp.execute(&self.endpoint, cmd, args).await
+    }
+
+    async fn close(mut self) -> anyhow::Result<()> {
+        let _ = self.exec("quit", None).await;
+        self.qmp.close();
+        let status = tokio::time::timeout(Duration::from_secs(60), self.child.wait()).await.context("the auxiliary QEMU does not exit")??;
+        let _ = std::fs::remove_file(self.dir.join("helper.pid"));
+        ensure!(status.success(), "the auxiliary QEMU failed: {}", self.log());
+        let _ = std::fs::remove_file(self.dir.join("helper.log"));
+        Ok(())
+    }
+
+    fn log(&self) -> String {
+        let text = std::fs::read(self.dir.join("helper.log")).unwrap_or_default();
+        String::from_utf8_lossy(&text).trim().to_string()
+    }
+}
+
+/// A single error message from work done in its own thread.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(f).await.context("internal failure")?
+}
+
+fn bytes_source(name: &str, data: Vec<u8>) -> Source<'static> {
+    let size = data.len() as u64;
+    let read = move |at: u64, buf: &mut [u8]| {
+        buf.copy_from_slice(&data[at as usize..at as usize + buf.len()]);
+        Ok(())
+    };
+    Source { name: name.into(), size, zeros: vec![], read: Box::new(read) }
+}
+
+impl Entry {
+    /// Nobody is reading or writing the disks on our behalf.
+    pub(super) fn require_idle(&self) -> Result<()> {
+        match *self.busy.lock().unwrap() {
+            None => Ok(()),
+            Some(_) => Err(Error::conflict("A backup is reading the disks of this machine: wait for it or cancel it")),
+        }
+    }
+}
+
+impl Manager {
+    // ---- Repository ----
+
+    /// If the repository existed and is not there, its drive is probably not mounted: creating
+    /// another one in its place would hide the problem.
+    fn open_repo(&self) -> anyhow::Result<Repo> {
+        let (dir, mark) = (&self.backup_dir, self.data.join("backup-location"));
+        let known = std::fs::read_to_string(&mark).is_ok_and(|t| Path::new(&t) == dir);
+        if known && !dir.join("format.json").is_file() {
+            bail!("The backups are not in {}: is that drive connected?", dir.display());
+        }
+        let repo = Repo::open(dir)?;
+        if !known {
+            write_atomic(&mark, dir.to_string_lossy().as_bytes())?;
+        }
+        Ok(repo)
+    }
+
+    async fn repo<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Repo) -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+        let this = self.clone();
+        blocking(move || f(&this.open_repo()?)).await
+    }
+
+    pub fn backup_policy(&self) -> Policy {
+        std::fs::read(self.data.join("backup.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn set_backup_policy(&self, p: Policy) -> Result<()> {
+        if p.every_hours.is_some_and(|h| !(1..=8760).contains(&h)) || !(1..=1000).contains(&p.keep) {
+            return Err(Error::bad("Backups run every 1 to 8760 hours and keep 1 to 1000 copies"));
+        }
+        Ok(write_atomic(&self.data.join("backup.json"), &serde_json::to_vec_pretty(&p)?)?)
+    }
+
+    pub async fn backups(self: &Arc<Self>) -> Result<Value> {
+        let (good, unreadable) = self.repo(Repo::list).await?;
+        let items: Vec<Value> = good
+            .into_iter()
+            .map(|l| {
+                let b = l.backup;
+                let size: u64 = b.disks.iter().filter(|d| d.name != VARS).map(|d| d.size).sum();
+                json!({
+                    "id": b.id, "vm": b.meta.owner.parse::<u32>().ok(), "name": b.meta.label, "created": b.created,
+                    "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "location": self.backup_dir, "beside_machines": self.backup_dir.starts_with(&self.data),
+            "policy": self.backup_policy(), "unreadable": unreadable, "items": items,
+        }))
+    }
+
+    pub async fn verify_backup(self: &Arc<Self>, id: String) -> Result<()> {
+        let report = self.repo(move |r| r.verify(&id, &mut |_| Ok(()))).await?;
+        if let Some(d) = report.damage.first() {
+            let n = report.damage.len();
+            return Err(anyhow::anyhow!("The backup is damaged in {n} places, the first in {} at byte {}. A new backup may repair it", d.disk, d.offset).into());
+        }
+        Ok(())
+    }
+
+    pub async fn delete_backup(self: &Arc<Self>, id: String) -> Result<()> {
+        Ok(self.repo(move |r| { r.delete(&id)?; r.clean() }).await.map(|_| ())?)
+    }
+
+    // ---- Reading the disks ----
+
+    async fn helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
+        kill_stray_helper(dir);
+        let endpoint = Self::endpoint_in(dir, "helper.sock")?;
+        let log = std::fs::File::create(dir.join("helper.log"))?;
+        let mut cmd = Command::new(&self.tools.system);
+        let name = helper_name(dir);
+        cmd.args(["-machine", "none", "-nodefaults", "-display", "none", "-name", &name, "-qmp", &qemu::qmp_option(&endpoint)])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .kill_on_drop(true);
+        qemu::detach(&mut cmd);
+        let child = cmd.spawn().context("could not run QEMU")?;
+        let pid = child.id().context("QEMU exited on startup")?;
+        let mut h = Helper { child, endpoint, qmp: Default::default(), dir: dir.into() };
+        std::fs::write(dir.join("helper.pid"), pid.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Err(e) = h.exec("query-status", None).await {
+            if h.child.try_wait()?.is_some() || Instant::now() > deadline {
+                bail!("the auxiliary QEMU did not start: {} {e:#}", h.log());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut nodes = vec![];
+        for (i, image) in images.iter().enumerate() {
+            let node = format!("image{i}");
+            let file = json!({ "driver": "file", "filename": image.to_string_lossy() });
+            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "file": file }))).await?;
+            nodes.push(node);
+        }
+        let address = share_address(dir)?;
+        for (cmd, args) in share_commands(&address, &nodes, writable) {
+            h.exec(cmd, Some(args)).await?;
+        }
+        Ok((h, address))
+    }
+
+    fn fleece(&self, id: u32, disk: usize) -> PathBuf {
+        self.vm_dir(id).join(format!("backup-{disk}.tmp"))
+    }
+
+    fn save_taps(&self, id: u32, taps: &Tapped) -> anyhow::Result<()> {
+        write_atomic(&self.vm_dir(id).join("tapped.json"), &serde_json::to_vec(taps)?)
+    }
+
+    /// Freezes the current contents of every disk, all at the same instant, and shares them.
+    /// Whatever happens, `release` must be called afterwards.
+    async fn tap(&self, e: &Entry) -> Result<nbd::Address> {
+        self.release(e).await?;
+        let vm = e.vm();
+        let mut taps = Tapped { disks: vec![], resume: false };
+        for d in e.block_devices(vm.disks.len()).await? {
+            let size = d.size.to_string();
+            let file = self.fleece(vm.id, taps.disks.len());
+            qemu::img(&self.tools, ["create".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), file.as_os_str(), size.as_ref()]).await?;
+            taps.disks.push(Tap { device: d.qdev, node: d.node });
+        }
+        // One disk switches in a single step; several need the guest to hold still for a moment.
+        let running = e.qmp("query-status", None).await?["status"] == "running";
+        taps.resume = running && taps.disks.len() > 1;
+        self.save_taps(vm.id, &taps)?;
+        if taps.resume {
+            e.qmp("stop", None).await?;
+        }
+        let insert = async {
+            for (i, t) in taps.disks.iter().enumerate() {
+                let file = json!({ "driver": "file", "filename": self.fleece(vm.id, i).to_string_lossy() });
+                e.qmp("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": format!("aside{i}"), "file": file }))).await?;
+                e.qmp("blockdev-add", Some(json!({
+                    "driver": "copy-before-write", "node-name": format!("filter{i}"), "file": t.node, "target": format!("aside{i}"),
+                    "on-cbw-error": "break-snapshot", "cbw-timeout": GUEST_WAIT_SECS,
+                }))).await?;
+                e.qmp("qom-set", Some(json!({ "path": t.device, "property": "drive", "value": format!("filter{i}") }))).await?;
+            }
+            Ok::<_, Error>(())
+        };
+        let inserted = insert.await;
+        if taps.resume {
+            e.qmp("cont", None).await?;
+            taps.resume = false;
+            self.save_taps(vm.id, &taps)?;
+        }
+        inserted?;
+        let mut nodes = vec![];
+        for i in 0..taps.disks.len() {
+            let node = format!("frozen{i}");
+            e.qmp("blockdev-add", Some(json!({ "driver": "snapshot-access", "node-name": node, "file": format!("filter{i}") }))).await?;
+            nodes.push(node);
+        }
+        let address = share_address(&self.vm_dir(vm.id))?;
+        for (cmd, args) in share_commands(&address, &nodes, false) {
+            e.qmp(cmd, Some(args)).await?;
+        }
+        Ok(address)
+    }
+
+    /// Leaves the disks connected as they were. It can be repeated and called at any point.
+    pub(super) async fn release(&self, e: &Entry) -> Result<()> {
+        let id = e.vm().id;
+        let file = self.vm_dir(id).join("tapped.json");
+        let Ok(text) = std::fs::read(&file) else { return Ok(()) };
+        let taps: Tapped = serde_json::from_slice(&text)?;
+        if e.runtime().is_some() {
+            let _ = e.qmp("nbd-server-stop", None).await;
+            // Failures here mean "it is not there"; the check below decides.
+            for (i, t) in taps.disks.iter().enumerate() {
+                let remove = |node: String| e.qmp("blockdev-del", Some(json!({ "node-name": node })));
+                let _ = remove(format!("frozen{i}")).await;
+                let _ = e.qmp("qom-set", Some(json!({ "path": t.device, "property": "drive", "value": t.node }))).await;
+                let _ = remove(format!("filter{i}")).await;
+                let _ = remove(format!("aside{i}")).await;
+            }
+            if taps.resume {
+                e.qmp("cont", None).await?;
+            }
+            // It may have been switched off in the meantime, and then there is nothing to put back.
+            match e.block_devices(taps.disks.len()).await {
+                Ok(now) if now.iter().zip(&taps.disks).all(|(a, b)| a.node == b.node) => {}
+                Err(_) if self.probe(e.runtime().map_or(0, |r| r.pid)).is_none() => {}
+                Ok(_) => return Err(anyhow::anyhow!("QEMU did not release the disks after the backup; restart the machine").into()),
+                Err(err) => return Err(err),
+            }
+        }
+        for i in 0..taps.disks.len() {
+            let _ = std::fs::remove_file(self.fleece(id, i));
+        }
+        Ok(std::fs::remove_file(file)?)
+    }
+
+    /// Areas that QEMU knows to be empty.
+    async fn zeros(&self, address: &nbd::Address, disk: usize) -> anyhow::Result<Vec<(u64, u64)>> {
+        #[derive(Deserialize)]
+        struct Area {
+            start: u64,
+            length: u64,
+            zero: bool,
+        }
+        let server = match address {
+            nbd::Address::Tcp(port) => format!("server.type=inet,server.host=127.0.0.1,server.port={port}"),
+            nbd::Address::Unix(path) => format!("server.type=unix,server.path={}", qemu::esc(path)),
+        };
+        let image = format!("driver=nbd,{server},export=disk{disk}");
+        let out = qemu::img(&self.tools, ["map", "--output=json", "--image-opts", &image]).await?;
+        let mut zeros: Vec<(u64, u64)> = vec![];
+        for a in serde_json::from_str::<Vec<Area>>(&out)?.into_iter().filter(|a| a.zero) {
+            match zeros.last_mut() {
+                Some(last) if last.1 == a.start => last.1 += a.length,
+                _ => zeros.push((a.start, a.start + a.length)),
+            }
+        }
+        Ok(zeros)
+    }
+
+    async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, vars: Option<Vec<u8>>, automatic: bool, busy: Arc<Busy>) -> anyhow::Result<Backup> {
+        let zeros = try_join_all((0..vm.disks.len()).map(|i| self.zeros(&address, i))).await?;
+        let meta = Meta { owner: vm.id.to_string(), label: vm.settings.name.clone(), automatic, config: serde_json::to_value(vm)? };
+        self.repo(move |repo| {
+            let mut sources = vec![];
+            for (i, zeros) in zeros.into_iter().enumerate() {
+                let mut c = nbd::Client::connect(&address, &format!("disk{i}"))?;
+                sources.push(Source { name: format!("disk-{i}"), size: c.size, zeros, read: Box::new(move |at, buf| c.read(at, buf)) });
+            }
+            sources.extend(vars.map(|v| bytes_source(VARS, v)));
+            busy.total.store(sources.iter().map(Source::data).sum(), Ordering::Relaxed);
+            repo.create(meta, sources, &mut |done| busy.step(done))
+        })
+        .await
+    }
+
+    // ---- Backup and restore ----
+
+    /// Copies the machine and then reads the copy back: it only succeeds if it is verified.
+    pub async fn backup(self: &Arc<Self>, id: u32, automatic: bool) -> Result<()> {
+        // One at a time, so as not to saturate the disks of the node.
+        let _turn = self.backup_turn.lock().await;
+        let e = self.entry(id)?;
+        let backup = self.copy(&e, automatic).await?;
+        let bid = backup.id.clone();
+        self.verify_backup(bid.clone()).await?;
+        if automatic {
+            self.prune(id).await?;
+        }
+        Ok(())
+    }
+
+    async fn copy(self: &Arc<Self>, e: &Arc<Entry>, automatic: bool) -> Result<Backup> {
+        let op = e.op.lock().await;
+        e.require_idle()?;
+        let vm = e.vm();
+        self.entry(vm.id)?;
+        if vm.disks.is_empty() {
+            return Err(Error::bad("The machine has no disks to back up"));
+        }
+        let busy = Arc::new(Busy::default());
+        *e.busy.lock().unwrap() = Some(busy.clone());
+        let _occupied = Occupied(e.clone());
+        let dir = self.vm_dir(vm.id);
+        let vars = std::fs::read(qemu::vars_path(&dir)).ok().filter(|_| vm.settings.firmware == Firmware::Uefi);
+
+        let Some(rt) = e.runtime() else {
+            drop(op);
+            let images: Vec<_> = (0..vm.disks.len()).map(|i| disk_path(&dir, i)).collect();
+            let (helper, address) = self.helper(&dir, &images, false).await?;
+            let saved = self.save_disks(&vm, address, vars, automatic, busy).await;
+            let closed = helper.close().await;
+            let saved = saved?;
+            closed?;
+            return Ok(saved);
+        };
+        let tapped = self.tap(e).await;
+        // From here on the machine can be shut down or stopped as usual.
+        drop(op);
+        let saved = match tapped {
+            Ok(address) => self.save_disks(&vm, address, vars, automatic, busy.clone()).await.map_err(Error::from),
+            Err(err) => Err(err),
+        };
+        let _op = e.op.lock().await;
+        let gone = self.probe(rt.pid).is_none();
+        let released = self.release(e).await;
+        let saved = saved.map_err(|err| {
+            if busy.cancel.load(Ordering::Relaxed) {
+                Error::conflict("Backup cancelled")
+            } else if gone {
+                Error::conflict("The machine was switched off during the backup")
+            } else {
+                Error { message: format!("The backup failed; the machine was not affected. {}", err.message), ..err }
+            }
+        });
+        released?;
+        saved
+    }
+
+    pub fn cancel_backup(&self, id: u32) -> Result<()> {
+        match &*self.entry(id)?.busy.lock().unwrap() {
+            Some(b) => b.cancel.store(true, Ordering::Relaxed),
+            None => return Err(Error::conflict("No backup of this machine is running")),
+        }
+        Ok(())
+    }
+
+    /// Creates a new machine from a backup. An existing one is never overwritten.
+    pub async fn restore_backup(self: &Arc<Self>, backup: String, id: Option<u32>, new_address: bool) -> Result<u32> {
+        if let Some(id) = id {
+            self.pick_id(Some(id))?;
+        }
+        let b = self.repo(move |r| r.get(&backup)).await?;
+        let mut vm: Vm = serde_json::from_value(b.meta.config.clone()).context("the backup is from an incompatible version")?;
+        vm.settings.validate()?;
+        vm.address_of = (!new_address).then(|| vm.address_of.unwrap_or(vm.id));
+        if self.check_iso(&vm.settings).is_err() {
+            vm.settings.iso = None;
+        }
+        // Built in a separate folder: it only becomes a machine once it is complete.
+        let dir = self.data.join("vms").join(format!(".restore-{}", crate::auth::random_hex(6)?));
+        std::fs::create_dir(&dir)?;
+        let done = self.fill(&dir, &b, &vm).await;
+        let done = match done {
+            Ok(()) => self.adopt_restored(&dir, vm, id).await,
+            Err(e) => Err(e.into()),
+        };
+        if done.is_err() {
+            // Ours, created a few lines above.
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        done
+    }
+
+    async fn fill(self: &Arc<Self>, dir: &Path, b: &Backup, vm: &Vm) -> anyhow::Result<()> {
+        let disks: Vec<_> = b.disks.iter().filter(|d| d.name != VARS).cloned().collect();
+        ensure!(disks.len() == vm.disks.len(), "the backup does not contain all the disks");
+        let mut images = vec![];
+        for (i, d) in disks.iter().enumerate() {
+            ensure!(d.size == vm.disks[i].size_gib << 30, "disk {i} of the backup has an unexpected size");
+            self.create_disk(dir, i, &vm.disks[i]).await.map_err(|e| anyhow::anyhow!(e.message))?;
+            images.push(disk_path(dir, i));
+        }
+        let (helper, address) = self.helper(dir, &images, true).await?;
+        let vars = b.disks.iter().find(|d| d.name == VARS).cloned();
+        let vars_path = qemu::vars_path(dir);
+        let written = self
+            .repo(move |repo| {
+                for (i, d) in disks.iter().enumerate() {
+                    let mut c = nbd::Client::connect(&address, &format!("disk{i}"))?;
+                    repo.restore(d, &mut |at, data| c.write(at, data))?;
+                    c.flush()?;
+                }
+                if let Some(v) = vars {
+                    write_atomic(&vars_path, &repo.read_all(&v)?)?;
+                }
+                Ok(())
+            })
+            .await;
+        let closed = helper.close().await;
+        written?;
+        closed
+    }
+
+    async fn adopt_restored(&self, dir: &Path, vm: Vm, id: Option<u32>) -> Result<u32> {
+        let _guard = self.create.lock().await;
+        let id = match id {
+            Some(id) => self.pick_id(Some(id))?,
+            None => self.pick_id(Some(vm.id)).or_else(|_| self.pick_id(None))?,
+        };
+        let mut vm = Vm { id, address_of: vm.address_of.filter(|a| *a != id), ..vm };
+        // Two machines with the same name would be easy to mix up.
+        if self.entries().iter().any(|e| e.vm().settings.name == vm.settings.name) {
+            let mut name = vm.settings.name.clone();
+            name.truncate(63 - 9 - id.to_string().len());
+            vm.settings.name = format!("{name}-restored{id}");
+        }
+        write_atomic(&dir.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
+        std::fs::rename(dir, self.vm_dir(id))?;
+        self.vms.write().unwrap().insert(id, Entry::new(vm, None));
+        Ok(id)
+    }
+
+    // ---- Automatic backups ----
+
+    /// Deletes the automatic copies of a machine beyond the good ones that must be kept.
+    async fn prune(self: &Arc<Self>, id: u32) -> Result<()> {
+        let keep = self.backup_policy().keep as usize;
+        let owner = id.to_string();
+        self.repo(move |r| {
+            let mut good = 0;
+            let mut deleted = false;
+            for l in r.list()?.0.into_iter().filter(|l| l.backup.meta.automatic && l.backup.meta.owner == owner) {
+                if good >= keep {
+                    r.delete(&l.backup.id)?;
+                    deleted = true;
+                }
+                good += usize::from(is_good(&l.verified));
+            }
+            if deleted {
+                r.clean()?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Machines without a recent good backup. A machine that was off at its time is not skipped.
+    async fn due(self: &Arc<Self>) -> anyhow::Result<Vec<u32>> {
+        let Some(hours) = self.backup_policy().every_hours else { return Ok(vec![]) };
+        let mut last: HashMap<String, u64> = HashMap::new();
+        for l in self.repo(Repo::list).await?.0.into_iter().filter(|l| is_good(&l.verified)) {
+            let t = last.entry(l.backup.meta.owner).or_default();
+            *t = (*t).max(l.backup.created);
+        }
+        let old = |id: u32| last.get(&id.to_string()).is_none_or(|t| now().saturating_sub(*t) >= hours as u64 * 3600);
+        Ok(self.entries().iter().map(|e| e.vm()).filter(|v| !v.disks.is_empty() && old(v.id)).map(|v| v.id).collect())
+    }
+
+    pub async fn schedule_backups(self: Arc<Self>, tasks: Arc<Tasks>) {
+        let mut tried: HashMap<u32, Instant> = HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            for id in self.due().await.unwrap_or_default() {
+                if tried.get(&id).is_some_and(|t| t.elapsed() < RETRY) {
+                    continue;
+                }
+                let this = self.clone();
+                let task = tasks.spawn("automatic backup", Some(id), "oxhive", async move { this.backup(id, true).await });
+                while tasks.get(task).is_some_and(|t| t.ended.is_none()) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                tried.insert(id, Instant::now());
+            }
+        }
+    }
+}
+
+fn is_good(v: &Option<Verified>) -> bool {
+    v.as_ref().is_some_and(|v| v.damaged == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Bus;
+
+    const MIB: usize = 1 << 20;
+
+    struct Lab(Arc<Manager>, PathBuf);
+
+    impl Lab {
+        /// Machine 100 with two disks. It has nothing to boot: the tests write for the guest.
+        async fn new() -> Self {
+            let data = std::env::temp_dir().join(format!("oxhive-lab-{}", crate::auth::random_hex(6).unwrap()));
+            std::fs::create_dir_all(&data).unwrap();
+            let m = Self::open(&data);
+            let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "iso": "gone.iso", "network": { "mode": "none" } });
+            std::fs::write(data.join("iso/gone.iso"), b"x").unwrap();
+            let disks = vec![Disk { size_gib: 1, bus: Bus::Virtio }, Disk { size_gib: 1, bus: Bus::Sata }];
+            m.create(None, serde_json::from_value(settings).unwrap(), disks).await.unwrap();
+            Self(m, data)
+        }
+
+        fn open(data: &Path) -> Arc<Manager> {
+            let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
+            Manager::new(data.into(), data.join("backups"), Tools::find(None).unwrap(), vec![accel]).unwrap()
+        }
+
+        /// Writes to a disk as the guest would: `write -P 1 0 1M`. QEMU does not report failures
+        /// here, so the tests always read the data afterwards.
+        async fn guest(&self, disk: usize, io: &str) {
+            let line = format!("qemu-io disk{disk} \"{io}\"");
+            let e = self.0.entry(100).unwrap();
+            e.qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
+        }
+
+        /// What the disk of the running machine contains now, in the MiB that starts at `at`.
+        async fn now(&self, disk: usize, at: usize) -> u8 {
+            let e = self.0.entry(100).unwrap();
+            let address = self.0.tap(&e).await.unwrap();
+            let value = tokio::task::spawn_blocking(move || read(&address, disk, at)).await.unwrap();
+            self.0.release(&e).await.unwrap();
+            value
+        }
+
+        async fn same_disks(&self, a: u32, b: u32) {
+            for i in 0..2 {
+                let (a, b) = (disk_path(&self.0.vm_dir(a), i), disk_path(&self.0.vm_dir(b), i));
+                qemu::img(&self.0.tools, ["compare".as_ref(), a.as_os_str(), b.as_os_str()]).await.unwrap();
+            }
+        }
+
+        async fn newest(&self) -> Value {
+            self.0.backups().await.unwrap()["items"][0].clone()
+        }
+
+        async fn end(self) {
+            for e in self.0.entries() {
+                if e.runtime().is_some() {
+                    self.0.stop(e.vm().id).await.unwrap();
+                }
+            }
+        }
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            for e in self.0.entries() {
+                if let Some(rt) = e.runtime()
+                    && self.0.probe(rt.pid).is_some()
+                    && let Some(p) = self.0.sys.lock().unwrap().process(Pid::from_u32(rt.pid))
+                {
+                    p.kill();
+                    p.wait();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    fn read(address: &nbd::Address, disk: usize, at: usize) -> u8 {
+        let mut c = nbd::Client::connect(address, &format!("disk{disk}")).unwrap();
+        let mut buf = vec![0; MIB];
+        c.read(at as u64, &mut buf).unwrap();
+        assert!(buf.iter().all(|b| *b == buf[0]));
+        buf[0]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_copy_does_not_see_what_the_guest_writes_later() {
+        let lab = Lab::new().await;
+        lab.0.start(100).await.unwrap();
+        lab.guest(0, "write -P 1 0 2M").await;
+        lab.guest(1, "write -P 2 0 2M").await;
+        let e = lab.0.entry(100).unwrap();
+        let before: Vec<_> = e.block_devices(2).await.unwrap().into_iter().map(|d| d.node).collect();
+        let address = lab.0.tap(&e).await.unwrap();
+        assert_eq!(e.qmp("query-status", None).await.unwrap()["status"], "running");
+        lab.guest(0, "write -P 9 0 8M").await;
+        lab.guest(1, "write -z 0 1M").await;
+        let a = address.clone();
+        tokio::task::spawn_blocking(move || {
+            assert_eq!((read(&a, 0, 0), read(&a, 0, MIB), read(&a, 0, 4 * MIB)), (1, 1, 0));
+            assert_eq!((read(&a, 1, 0), read(&a, 1, MIB)), (2, 2));
+        })
+        .await
+        .unwrap();
+        assert_eq!(lab.0.zeros(&address, 0).await.unwrap(), [(2 * MIB as u64, 1 << 30)]);
+
+        lab.0.release(&e).await.unwrap();
+        let after: Vec<_> = e.block_devices(2).await.unwrap().into_iter().map(|d| d.node).collect();
+        assert_eq!(before, after, "the disks are connected as before");
+        assert_eq!((lab.now(0, 0).await, lab.now(0, 7 * MIB).await, lab.now(1, 0).await, lab.now(1, MIB).await), (9, 9, 0, 2));
+        assert!(!lab.0.fleece(100, 0).exists());
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_server_undoes_what_a_dead_one_left() {
+        let lab = Lab::new().await;
+        lab.0.start(100).await.unwrap();
+        let e = lab.0.entry(100).unwrap();
+        let nodes = |e: Arc<Entry>| async move { e.block_devices(2).await.unwrap().into_iter().map(|d| d.node).collect::<Vec<_>>() };
+        let before = nodes(e.clone()).await;
+        lab.0.tap(&e).await.unwrap();
+        lab.guest(0, "write -P 5 0 1M").await;
+        // The worst moment: with the machine paused by us.
+        e.qmp("stop", None).await.unwrap();
+        let file = lab.0.vm_dir(100).join("tapped.json");
+        let mut t: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        t["resume"] = json!(true);
+        std::fs::write(&file, t.to_string()).unwrap();
+        lab.0.disconnect().await;
+
+        let second = Lab::open(&lab.1);
+        second.adopt().await;
+        let e2 = second.entry(100).unwrap();
+        assert_eq!(nodes(e2.clone()).await, before);
+        assert_eq!(e2.qmp("query-status", None).await.unwrap()["status"], "running");
+        assert!(!file.exists());
+        second.disconnect().await;
+        assert_eq!(lab.now(0, 0).await, 5);
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backs_up_and_restores_running_and_stopped_machines() {
+        let lab = Lab::new().await;
+        lab.0.start(100).await.unwrap();
+        lab.guest(0, "write -P 3 5M 3M").await;
+        lab.guest(1, "write -P 4 1000M 1M").await;
+        lab.0.backup(100, false).await.unwrap();
+        let live = lab.newest().await;
+        assert_eq!((&live["vm"], &live["read"], &live["verified"]["damaged"]), (&json!(100), &json!(4 * MIB), &json!(0)));
+        lab.0.stop(100).await.unwrap();
+
+        // The disc it had is gone, so the new machine starts without one.
+        std::fs::remove_file(lab.1.join("iso/gone.iso")).unwrap();
+        let id = live["id"].as_str().unwrap().to_string();
+        let new = lab.0.restore_backup(id.clone(), None, false).await.unwrap();
+        assert_eq!(new, 101, "the original is never overwritten");
+        lab.same_disks(100, 101).await;
+        let (original, mut copy) = (lab.0.entry(100).unwrap().vm(), lab.0.entry(101).unwrap().vm());
+        assert_eq!(copy.mac(), original.mac(), "the guest finds the network card it knows");
+        // Pretends that the original is running, connected to a bridge.
+        let e = lab.0.entry(100).unwrap();
+        copy.settings.network = Network::Bridge { bridge: "br0".into() };
+        e.vm.write().unwrap().settings.network = copy.settings.network.clone();
+        let qmp = Endpoint::Tcp(1);
+        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0 });
+        assert_eq!(lab.0.address_clash(&copy), Some(100), "both cannot run on a bridge");
+        *e.runtime.write().unwrap() = None;
+        *e.vm.write().unwrap() = original;
+        assert_eq!(lab.0.address_clash(&copy), None);
+        let other = lab.0.restore_backup(id.clone(), None, true).await.unwrap();
+        assert_ne!(lab.0.entry(other).unwrap().vm().mac(), copy.mac());
+        lab.0.delete(other).await.unwrap();
+        let copy = lab.0.entry(101).unwrap().vm().settings;
+        assert_eq!((copy.iso, copy.name.as_str()), (None, "lab-restored101"));
+        assert!(lab.0.restore_backup(id.clone(), Some(100), false).await.is_err());
+        lab.0.start(101).await.unwrap();
+        lab.0.stop(101).await.unwrap();
+
+        lab.0.backup(100, false).await.unwrap();
+        assert_eq!(lab.newest().await["added"], 0, "nothing changed since the previous one");
+        lab.0.delete(100).await.unwrap();
+        assert_eq!(lab.0.restore_backup(id, None, true).await.unwrap(), 100, "its old id is free again");
+        assert_eq!(lab.0.entry(100).unwrap().vm().settings.name, "lab");
+        lab.same_disks(100, 101).await;
+        let left: Vec<_> = std::fs::read_dir(lab.1.join("vms")).unwrap().map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_machine_can_be_stopped_during_a_backup() {
+        let lab = Lab::new().await;
+        lab.0.start(100).await.unwrap();
+        lab.guest(0, "write -P 6 0 512M").await;
+        let m = lab.0.clone();
+        let task = tokio::spawn(async move { m.backup(100, false).await });
+        let e = lab.0.entry(100).unwrap();
+        while e.busy.lock().unwrap().as_ref().is_none_or(|b| b.done.load(Ordering::Relaxed) == 0) {
+            assert!(!task.is_finished());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let refused = lab.0.snapshot_create(100, "x").await.unwrap_err().message;
+        assert!(refused.contains("backup"), "{refused}");
+        lab.0.stop(100).await.unwrap();
+        let err = task.await.unwrap().unwrap_err().message;
+        assert!(err.contains("switched off"), "{err}");
+        assert_eq!(lab.0.backups().await.unwrap()["items"], json!([]));
+        lab.0.start(100).await.unwrap();
+
+        // And cancelling leaves everything ready for the next one.
+        let m = lab.0.clone();
+        let task = tokio::spawn(async move { m.backup(100, false).await });
+        while lab.0.cancel_backup(100).is_err() {
+            assert!(!task.is_finished());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(task.await.unwrap().unwrap_err().message.contains("cancelled"));
+        lab.guest(0, "write -P 7 0 512M").await;
+        lab.0.backup(100, false).await.unwrap();
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshots_of_a_running_machine() {
+        let lab = Lab::new().await;
+        lab.0.start(100).await.unwrap();
+        lab.guest(0, "write -P 1 0 1M").await;
+        lab.guest(1, "write -P 1 0 1M").await;
+        lab.0.snapshot_create(100, "live").await.unwrap();
+        assert!(lab.0.snapshot_create(100, "live").await.is_err());
+        lab.guest(0, "write -P 2 0 1M").await;
+        lab.guest(1, "write -P 2 0 1M").await;
+        assert_eq!((lab.now(0, 0).await, lab.now(1, 0).await), (2, 2));
+        lab.0.snapshot_create(100, "later").await.unwrap();
+        lab.0.snapshot_delete(100, "later").await.unwrap();
+        let names: Vec<_> = lab.0.snapshots(100).await.unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["live"]);
+        assert!(lab.0.snapshot_rollback(100, "live").await.is_err(), "going back needs the machine stopped");
+        lab.0.stop(100).await.unwrap();
+        lab.0.snapshot_rollback(100, "live").await.unwrap();
+        lab.0.start(100).await.unwrap();
+        assert_eq!((lab.now(0, 0).await, lab.now(1, 0).await), (1, 1));
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeps_only_the_newest_automatic_copies() {
+        let lab = Lab::new().await;
+        assert!(lab.0.due().await.unwrap().is_empty(), "off by default");
+        assert!(lab.0.set_backup_policy(Policy { every_hours: Some(0), keep: 1 }).is_err());
+        lab.0.set_backup_policy(Policy { every_hours: Some(24), keep: 2 }).unwrap();
+        assert_eq!(lab.0.due().await.unwrap(), [100]);
+        lab.0.backup(100, false).await.unwrap();
+        assert!(lab.0.due().await.unwrap().is_empty());
+        for _ in 0..4 {
+            lab.0.backup(100, true).await.unwrap();
+        }
+        let list = lab.0.backups().await.unwrap()["items"].as_array().unwrap().clone();
+        let automatic = list.iter().filter(|b| b["automatic"] == true).count();
+        assert_eq!((list.len(), automatic), (3, 2), "the manual one stays");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn does_not_replace_a_repository_that_is_not_connected() {
+        let lab = Lab::new().await;
+        lab.0.backup(100, false).await.unwrap();
+        std::fs::rename(lab.1.join("backups"), lab.1.join("unplugged")).unwrap();
+        std::fs::create_dir(lab.1.join("backups")).unwrap(); // an empty mount point
+        assert!(lab.0.backup(100, false).await.unwrap_err().message.contains("connected"));
+        assert_eq!(std::fs::read_dir(lab.1.join("backups")).unwrap().count(), 0);
+    }
+}

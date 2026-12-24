@@ -31,6 +31,9 @@ enum Cmd {
         /// Data folder of oxhive-cluster (default: `cluster` in the data folder)
         #[arg(long, env = "OXHIVE_CLUSTER_DATA")]
         cluster_dir: Option<PathBuf>,
+        /// Folder for the backups, better on another drive (default: `backups` in the data folder)
+        #[arg(long, env = "OXHIVE_BACKUP_DIR")]
+        backup_dir: Option<PathBuf>,
         /// Status address of the supervisor
         #[arg(long, default_value = "127.0.0.1:8090")]
         supervisor: SocketAddr,
@@ -75,7 +78,7 @@ async fn main() -> Result<()> {
             auth::set_password(&data, p.trim_end_matches(['\r', '\n']))?;
             eprintln!("Password changed. Restart the server if it is running.");
         }
-        Cmd::Serve { listen, qemu_dir, accel, cluster_dir, supervisor, supervised } => {
+        Cmd::Serve { listen, qemu_dir, accel, cluster_dir, backup_dir, supervisor, supervised } => {
             qemu::keep_stdio_private();
             // Two servers on the same disks would corrupt them.
             let lock = std::fs::File::create(data.join("lock"))?;
@@ -83,9 +86,11 @@ async fn main() -> Result<()> {
 
             let tools = Tools::find(qemu_dir.as_deref())?;
             let (auth, generated) = auth::Auth::load(&data)?;
-            let manager = Manager::new(data.clone(), tools, accel)?;
+            let backup_dir = std::path::absolute(backup_dir.unwrap_or_else(|| data.join("backups")))?;
+            let manager = Manager::new(data.clone(), backup_dir, tools, accel)?;
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
             let monitor = tokio::spawn(manager.clone().monitor());
+            tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
 
             let listener = tokio::net::TcpListener::bind(listen).await?;
             println!("Oxhive at http://{}  (data: {})", listener.local_addr()?, data.display());

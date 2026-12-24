@@ -19,6 +19,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-cluster` | Membership, consensus and HA leases | — |
 | `oxhive-placement` | Decides and explains which node each VM goes to | — |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
+| `oxhive-backup` | Deduplicated and verified backup repository; library and command | — |
 | `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
 
 ### Module contract
@@ -55,8 +56,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | Hot changes and GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
 | Compute | Confinement of each QEMU | Landlock and seccomp, as in [WordJS](WORDJS.md) | 4 | Pending |
 | Compute | Linux containers | Separate module, unprivileged by default | 5 | Pending |
-| Storage | Disks and snapshots while the VM is stopped | qcow2 | 1 | Done |
-| Storage | Live snapshots | With optional memory | 4 | Pending |
+| Storage | Disks and snapshots | qcow2; running or stopped, all disks at the same instant | 1 | Done |
+| Storage | Snapshots with memory | To return to a running machine | 4 | Pending |
 | Storage | Several stores: folder, NFS, LVM, ZFS | One module per type | 5 | Pending |
 | Storage | Storage replicated across nodes | Each VM declares copies and failures to tolerate | 2 and 6 | In progress |
 | Network | NAT and published ports | Loopback only by default | 1 | Done |
@@ -68,7 +69,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Cluster | Maintenance mode | Simulated first; refused if unsafe | 3 | Pending |
 | Cluster | Live migration | Prior check and rollback | 4 | Pending |
 | Cluster | High availability | Leases with epochs, no double start | 4 | Pending |
-| Protection | Full and incremental backups | Deduplicated, encrypted and verified | 4 | Pending |
+| Protection | Backups | Always complete, deduplicated, verified by reading them back; manual or scheduled | 4 | Done |
+| Protection | Backup encryption and remote copies | With the key outside the repository | 4 | Pending |
 | Protection | Automatic test restore | Boots the backup in isolation and confirms it | 4 | Pending |
 | Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place | 5 | Pending |

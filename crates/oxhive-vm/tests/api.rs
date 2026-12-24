@@ -87,7 +87,7 @@ fn open(data: &std::path::Path) -> (Router, Arc<Manager>, Option<String>) {
     let tools = Tools::find(None).expect("these tests need QEMU installed");
     let (auth, password) = auth::Auth::load(data).unwrap();
     let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
-    let manager = Manager::new(data.into(), tools, vec![accel]).unwrap();
+    let manager = Manager::new(data.into(), data.join("backups"), tools, vec![accel]).unwrap();
     let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
     let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
     let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth), modules: Arc::new(modules) })
@@ -197,7 +197,23 @@ async fn runs_a_real_machine() {
     // While running it cannot be changed or deleted.
     assert!(s.task("POST", "/api/vms/100/power/start", None).await.is_err());
     assert!(s.task("DELETE", "/api/vms/100", None).await.is_err());
-    assert!(s.task("POST", "/api/vms/100/snapshots", Some(json!({"name":"x"}))).await.is_err());
+    s.task("POST", "/api/vms/100/snapshots", Some(json!({"name":"x"}))).await.unwrap();
+    assert_eq!(s.json("/api/vms/100/snapshots").await[0]["name"], "x");
+
+    // Backed up while running, restored as another machine and deleted.
+    s.task("POST", "/api/vms/100/backups", None).await.unwrap();
+    let list = s.json("/api/backups").await;
+    assert_eq!((list["items"][0]["name"].as_str(), &list["items"][0]["verified"]["damaged"]), (Some("test"), &json!(0)));
+    let backup = format!("/api/backups/{}", list["items"][0]["id"].as_str().unwrap());
+    s.task("POST", &format!("{backup}/verify"), None).await.unwrap();
+    s.task("POST", &format!("{backup}/restore"), Some(json!({}))).await.unwrap();
+    assert_eq!(s.json("/api/vms/101").await["settings"]["firmware"], "uefi");
+    assert!(s.data.join("vms/101/efi-vars.fd").is_file());
+    s.task("DELETE", "/api/vms/101", None).await.unwrap();
+    s.task("DELETE", &backup, None).await.unwrap();
+    assert!(s.task("DELETE", "/api/backups/..%2Fformat", None).await.is_err());
+    s.task("PUT", "/api/backups/policy", Some(json!({ "every_hours": 24, "keep": 3 }))).await.unwrap();
+    assert_eq!(s.json("/api/backups").await["policy"]["keep"], 3);
 
     let (status, png) = s.call("GET", "/api/vms/100/screen", None).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&png));

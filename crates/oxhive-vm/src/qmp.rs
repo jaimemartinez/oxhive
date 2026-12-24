@@ -8,6 +8,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Commands that write to the disks and wait for them.
+const SLOW: [&str; 3] = ["transaction", "blockdev-snapshot-delete-internal-sync", "stop"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -84,7 +86,8 @@ impl Connection {
         // Taken out of `self` while in use: if the request is cancelled halfway, the connection
         // is closed instead of being left with a pending reply.
         let mut client = self.0.take();
-        let reply = tokio::time::timeout(TIMEOUT, async {
+        let limit = if SLOW.contains(&cmd) { TIMEOUT * 12 } else { TIMEOUT };
+        let reply = tokio::time::timeout(limit, async {
             let c = match &mut client {
                 Some(c) => c,
                 None => client.insert(connect(ep).await?),

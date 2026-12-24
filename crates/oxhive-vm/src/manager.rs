@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::process::Command;
 
+mod backup;
+pub use backup::Policy;
+
 const SAMPLE_SECS: u64 = 5;
 const SAMPLES: usize = 120;
 
@@ -65,6 +68,16 @@ struct Entry {
     op: tokio::sync::Mutex<()>,
     qmp: tokio::sync::Mutex<qmp::Connection>,
     usage: Mutex<Usage>,
+    /// Set while a backup uses the disks.
+    busy: Mutex<Option<Arc<backup::Busy>>>,
+}
+
+/// A disk as the running QEMU sees it.
+struct BlockDevice {
+    qdev: String,
+    node: String,
+    size: u64,
+    snapshots: Vec<Snapshot>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +90,8 @@ pub struct VmView {
     memory_used: u64,
     /// Unix seconds; null while stopped.
     started: Option<u64>,
+    /// Bytes done and total of the backup under way.
+    backup: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -106,6 +121,8 @@ pub enum Button {
 
 pub struct Manager {
     pub data: PathBuf,
+    backup_dir: PathBuf,
+    backup_turn: tokio::sync::Mutex<()>,
     tools: Tools,
     accel: Vec<String>,
     vms: RwLock<BTreeMap<u32, Arc<Entry>>>,
@@ -125,9 +142,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// From the description of an image given by QEMU or qemu-img.
+fn snapshots_in(image: &Value) -> Vec<Snapshot> {
+    let list = image["snapshots"].as_array().map(Vec::as_slice).unwrap_or_default();
+    list.iter()
+        .map(|s| Snapshot { name: s["name"].as_str().unwrap_or_default().into(), created: s["date-sec"].as_u64().unwrap_or(0) })
+        .collect()
+}
+
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -142,23 +167,46 @@ impl Entry {
         match self.runtime() {
             None => Ok(()),
             Some(_) => Err(Error::conflict("The machine must be stopped to do this")),
-        }
+        }?;
+        self.require_idle()
     }
 
     async fn qmp(&self, cmd: &str, args: Option<Value>) -> Result<Value> {
         let rt = self.runtime().ok_or_else(|| Error::conflict("The machine is not running"))?;
         Ok(self.qmp.lock().await.execute(&rt.qmp, cmd, args).await?)
     }
+
+    /// The first `count` disks, in order.
+    async fn block_devices(&self, count: usize) -> Result<Vec<BlockDevice>> {
+        let all = self.qmp("query-block", None).await?;
+        let find = |i: usize| {
+            let b = all.as_array()?.iter().find(|b| b["device"] == format!("disk{i}"))?;
+            let (media, image) = (&b["inserted"], &b["inserted"]["image"]);
+            Some(BlockDevice {
+                qdev: b["qdev"].as_str()?.into(),
+                node: media["node-name"].as_str()?.into(),
+                size: image["virtual-size"].as_u64()?,
+                snapshots: snapshots_in(image),
+            })
+        };
+        (0..count).map(|i| find(i).ok_or_else(|| Error::conflict(format!("QEMU does not report disk {i}")))).collect()
+    }
 }
 
 impl Manager {
-    pub fn new(data: PathBuf, tools: Tools, accel: Vec<String>) -> anyhow::Result<Arc<Self>> {
+    pub fn new(data: PathBuf, backup_dir: PathBuf, tools: Tools, accel: Vec<String>) -> anyhow::Result<Arc<Self>> {
         for d in ["vms", "iso"] {
             std::fs::create_dir_all(data.join(d))?;
         }
         let mut vms = BTreeMap::new();
         for e in std::fs::read_dir(data.join("vms"))? {
             let dir = e?.path();
+            backup::kill_stray_helper(&dir);
+            // A restore that was cut short: it never became a machine.
+            if dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".restore-")) {
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
             let Some(id) = dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<u32>().ok()) else {
                 continue;
             };
@@ -176,6 +224,8 @@ impl Manager {
         }
         Ok(Arc::new(Self {
             data,
+            backup_dir,
+            backup_turn: Default::default(),
             tools,
             accel,
             vms: RwLock::new(vms),
@@ -216,6 +266,7 @@ impl Manager {
             cpu_percent: rt.as_ref().map_or(0.0, |r| (r.cpu / vm.settings.cores as f32).min(100.0)),
             memory_used: rt.as_ref().map_or(0, |r| r.memory),
             started: rt.as_ref().map(|r| r.started).filter(|s| *s > 0),
+            backup: entry.busy.lock().unwrap().as_ref().map(|b| b.view()),
             vm,
         }
     }
@@ -313,6 +364,13 @@ impl Manager {
             {
                 self.clear_runtime(&e, rt.pid);
             }
+            // A backup that the previous server left halfway.
+            let _op = e.op.lock().await;
+            if e.require_idle().is_ok()
+                && let Err(err) = self.release(&e).await
+            {
+                eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
+            }
         }
     }
 
@@ -363,6 +421,16 @@ impl Manager {
         Ok(())
     }
 
+    fn pick_id(&self, id: Option<u32>) -> Result<u32> {
+        let free = |id: u32| !self.vms.read().unwrap().contains_key(&id) && !self.vm_dir(id).exists();
+        match id {
+            Some(id) if !(MIN_ID..=MAX_ID).contains(&id) => Err(Error::bad(format!("The id must be between {MIN_ID} and {MAX_ID}"))),
+            Some(id) if !free(id) => Err(Error::conflict(format!("Id {id} is already in use"))),
+            Some(id) => Ok(id),
+            None => (MIN_ID..=MAX_ID).find(|id| free(*id)).ok_or_else(|| Error::conflict("No free ids left")),
+        }
+    }
+
     pub async fn create(&self, id: Option<u32>, settings: Settings, disks: Vec<Disk>) -> Result<u32> {
         settings.validate()?;
         self.check_iso(&settings)?;
@@ -372,15 +440,7 @@ impl Manager {
         disks.iter().try_for_each(Disk::validate)?;
 
         let _guard = self.create.lock().await;
-        let free = |id: u32| !self.vms.read().unwrap().contains_key(&id) && !self.vm_dir(id).exists();
-        let id = match id {
-            Some(id) if !(MIN_ID..=MAX_ID).contains(&id) => {
-                return Err(Error::bad(format!("The id must be between {MIN_ID} and {MAX_ID}")));
-            }
-            Some(id) if !free(id) => return Err(Error::conflict(format!("Id {id} is already in use"))),
-            Some(id) => id,
-            None => (MIN_ID..=MAX_ID).find(|id| free(*id)).ok_or_else(|| Error::conflict("No free ids left"))?,
-        };
+        let id = self.pick_id(id)?;
 
         let dir = self.vm_dir(id);
         std::fs::create_dir(&dir)?;
@@ -388,7 +448,7 @@ impl Manager {
             for (i, d) in disks.iter().enumerate() {
                 self.create_disk(&dir, i, d).await?;
             }
-            let vm = Vm { id, settings, disks: disks.clone() };
+            let vm = Vm { id, settings, disks: disks.clone(), address_of: None };
             let entry = Entry::new(vm.clone(), None);
             self.save(&entry, vm)?;
             Ok(entry)
@@ -464,13 +524,20 @@ impl Manager {
 
     // ---- Power ----
 
-    fn pick_endpoint(&self, id: u32) -> anyhow::Result<Endpoint> {
+    fn endpoint_in(dir: &Path, name: &str) -> anyhow::Result<Endpoint> {
         if cfg!(unix) {
-            let path = self.vm_dir(id).join("qmp.sock");
+            let path = dir.join(name);
             return Ok(Endpoint::Unix(path.to_string_lossy().into_owned()));
         }
         let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         Ok(Endpoint::Tcp(l.local_addr()?.port()))
+    }
+
+    /// Another running machine on a bridge with the same address. Behind NAT each one is alone.
+    fn address_clash(&self, vm: &Vm) -> Option<u32> {
+        let bridged = |v: &Vm| matches!(v.settings.network, Network::Bridge { .. });
+        let others = self.entries().into_iter().filter(|e| e.runtime().is_some()).map(|e| e.vm());
+        others.filter(|o| o.id != vm.id && bridged(o) && bridged(vm) && o.mac() == vm.mac()).map(|o| o.id).next()
     }
 
     pub async fn start(self: &Arc<Self>, id: u32) -> Result<()> {
@@ -479,6 +546,8 @@ impl Manager {
         if e.runtime().is_some() {
             return Err(Error::conflict("The machine is already running"));
         }
+        e.require_idle()?;
+        self.release(&e).await?;
         // It may have been deleted while we waited for our turn.
         self.entry(id)?;
         let vm = e.vm();
@@ -491,6 +560,10 @@ impl Manager {
             }
         }
 
+        if let Some(other) = self.address_clash(&vm) {
+            return Err(Error::conflict(format!("Machine {other} is running with the same network address, {}", vm.mac())));
+        }
+
         let dir = self.vm_dir(id);
         if vm.settings.firmware == Firmware::Uefi {
             let (_, template) =
@@ -501,7 +574,7 @@ impl Manager {
                 write_atomic(&vars, &std::fs::read(template)?)?;
             }
         }
-        let endpoint = self.pick_endpoint(id)?;
+        let endpoint = Self::endpoint_in(&dir, "qmp.sock")?;
         let log_path = dir.join("qemu.log");
         let log = std::fs::File::create(&log_path)?;
         let mut cmd = Command::new(&self.tools.system);
@@ -591,27 +664,24 @@ impl Manager {
         Ok(())
     }
 
-    // ---- Snapshots (while the VM is stopped) ----
+    // ---- Snapshots ----
+    //
+    // On a running machine QEMU takes them itself, on all disks at the same instant. They hold
+    // the disks as a power cut would leave them, not the memory.
 
     async fn disk_snapshots(&self, path: &Path) -> Result<Vec<Snapshot>> {
         let out = qemu::img(&self.tools, ["info".as_ref(), "--output=json".as_ref(), path.as_os_str()]).await?;
-        let info: Value = serde_json::from_str(&out)?;
-        let list = info["snapshots"].as_array().cloned().unwrap_or_default();
-        Ok(list
-            .iter()
-            .map(|s| Snapshot {
-                name: s["name"].as_str().unwrap_or_default().into(),
-                created: s["date-sec"].as_u64().unwrap_or(0),
-            })
-            .collect())
+        Ok(snapshots_in(&serde_json::from_str(&out)?))
     }
 
     pub async fn snapshots(&self, id: u32) -> Result<Vec<Snapshot>> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
-        e.require_stopped()?;
         if e.vm().disks.is_empty() {
             return Ok(vec![]);
+        }
+        if e.runtime().is_some() {
+            return Ok(e.block_devices(1).await?.remove(0).snapshots);
         }
         self.disk_snapshots(&disk_path(&self.vm_dir(id), 0)).await
     }
@@ -623,7 +693,7 @@ impl Manager {
 
     /// Checks the state and returns, per disk, whether it already contains the snapshot.
     async fn snapshot_presence(&self, e: &Entry, name: &str) -> Result<Vec<(PathBuf, bool)>> {
-        e.require_stopped()?;
+        e.require_idle()?;
         // Not digits only: qemu-img would mistake them for the internal id.
         if !is_safe_name(name, 40) || name.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Error::bad("Invalid name: up to 40 letters, digits, '.', '-' or '_', with at least one letter"));
@@ -633,6 +703,11 @@ impl Manager {
             return Err(Error::bad("The machine has no disks"));
         }
         let mut out = vec![];
+        if e.runtime().is_some() {
+            let disks = e.block_devices(vm.disks.len()).await?;
+            let has = |d: &BlockDevice| d.snapshots.iter().any(|s| s.name == name);
+            return Ok(disks.iter().enumerate().map(|(i, d)| (disk_path(&self.vm_dir(vm.id), i), has(d))).collect());
+        }
         for i in 0..vm.disks.len() {
             let p = disk_path(&self.vm_dir(vm.id), i);
             let has = self.disk_snapshots(&p).await?.iter().any(|s| s.name == name);
@@ -648,6 +723,12 @@ impl Manager {
         if disks.iter().any(|(_, has)| *has) {
             return Err(Error::conflict(format!("Snapshot {name} already exists")));
         }
+        if e.runtime().is_some() {
+            let take = |i| json!({ "type": "blockdev-snapshot-internal-sync", "data": { "device": format!("disk{i}"), "name": name } });
+            let actions: Vec<_> = (0..disks.len()).map(take).collect();
+            e.qmp("transaction", Some(json!({ "actions": actions }))).await?;
+            return Ok(());
+        }
         for (i, (p, _)) in disks.iter().enumerate() {
             if let Err(err) = self.snapshot_cmd("-c", name, p).await {
                 for (p, _) in &disks[..i] {
@@ -662,6 +743,7 @@ impl Manager {
     pub async fn snapshot_rollback(&self, id: u32, name: &str) -> Result<()> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
+        e.require_stopped()?;
         let disks = self.snapshot_presence(&e, name).await?;
         if !disks.iter().all(|(_, has)| *has) {
             return Err(Error::conflict(format!("Snapshot {name} does not exist on all disks")));
@@ -687,7 +769,11 @@ impl Manager {
         if !disks.iter().any(|(_, has)| *has) {
             return Err(Error::not_found(format!("Snapshot {name} does not exist")));
         }
-        for (p, _) in disks.iter().filter(|(_, has)| *has) {
+        for (i, (p, _)) in disks.iter().enumerate().filter(|(_, (_, has))| *has) {
+            if e.runtime().is_some() {
+                e.qmp("blockdev-snapshot-delete-internal-sync", Some(json!({ "device": format!("disk{i}"), "name": name }))).await?;
+                continue;
+            }
             self.snapshot_cmd("-d", name, p).await?;
         }
         Ok(())

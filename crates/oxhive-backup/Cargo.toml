@@ -1,0 +1,15 @@
+[package]
+name = "oxhive-backup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deduplicated and verified backups of virtual machine disks"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+lz4_flex = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

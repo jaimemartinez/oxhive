@@ -6,7 +6,7 @@ import { createConsole } from "./console.js";
 
 const root = document.getElementById("app");
 /** Last data received; every view draws from here. */
-const S = { node: null, vms: [], tasks: [], history: null, cluster: { state: "absent" }, modules: { state: "absent" } };
+const S = { node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" } };
 const nameOf = (id) => S.vms.find((v) => v.id === id)?.settings.name;
 const vmMemory = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
 const go = (hash) => { location.hash = hash; };
@@ -79,6 +79,61 @@ const deleteVm = (vm) => openDialog(`Delete ${vm.settings.name}`, [
   if (location.hash === `#/vm/${vm.id}`) go("#/");
 }, { danger: true });
 
+// ---- Backups ----
+
+const backUp = (vm) => attempt(post(`/vms/${vm.id}/backups`));
+const progress = (b) => (b.total ? Math.min(99, (b.done / b.total) * 100) : 0);
+const checked = (b) => (!b.verified ? state("stopped", "Not verified") : b.verified.damaged ? state("failed", "Damaged") : state("running", "Verified"));
+const restore = (b) => openDialog(`Restore ${b.name}`, [
+  h("p", {}, `A new machine is created as it was on ${date(b.created)}. No existing machine is changed.`),
+  field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
+  select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
+  h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
+], "Restore", (f) => post(`/backups/${b.id}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new" }));
+const backupMenu = (b) => [
+  { label: "Restore…", icon: "reset", run: () => restore(b) },
+  { label: "Verify again", icon: "search", run: () => attempt(post(`/backups/${b.id}/verify`)) },
+  { label: "Delete…", icon: "trash", danger: true, run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected.`, "Delete", () => run(`/backups/${b.id}`, { method: "DELETE" })) },
+];
+
+function backupsPage() {
+  const detail = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), rule = h("span", { class: "grow" });
+  const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} days` : `every ${plural(n, "hour")}`);
+  const edit = () => openDialog("Automatic backups", [
+    select("Back up", "every", [["", "Never"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Every day"], [168, "Every week"]].concat([null, 6, 12, 24, 168].includes(S.backups.policy.every_hours) ? [] : [[S.backups.policy.every_hours, every(S.backups.policy.every_hours)]]), S.backups.policy.every_hours ?? ""),
+    field("Keep", "keep", { type: "number", min: 1, max: 1000, value: S.backups.policy.keep }, "copies of each machine"),
+    h("p", { class: "muted" }, "Applies to every machine. Only verified copies count, and the ones you make by hand are never deleted automatically."),
+  ], "Save", (f) => run("/backups/policy", { method: "PUT", body: { every_hours: f.get("every") ? Number(f.get("every")) : null, keep: Number(f.get("keep")) } }));
+  const list = table({
+    label: "Backups", id: (b) => b.id, menu: backupMenu,
+    columns: [
+      { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${nameOf(b.vm)}`, cell: (b) => (nameOf(b.vm) ? h("a", { href: `#/vm/${b.vm}` }, b.name) : `${b.name} (deleted)`) },
+      { id: "created", label: "Made", value: (b) => b.created, cell: (b) => date(b.created) },
+      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), cell: checked },
+      { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.automatic ? "Automatic" : "Manual") },
+      { id: "size", label: "Disks", num: true, hide: "medium", value: (b) => b.size, cell: (b) => bytes(b.size) },
+      { id: "read", label: "Data", num: true, hide: "narrow", value: (b) => b.read, cell: (b) => bytes(b.read) },
+      { id: "added", label: "Space added", num: true, hide: "narrow", value: (b) => b.added, cell: (b) => bytes(b.added) },
+      { id: "more", label: "", value: () => 0, cell: (b) => menuButton(() => backupMenu(b), `Actions for ${b.id}`) },
+    ],
+    empty: () => h("p", {}, "There are no backups yet. Open a machine to make its first one."),
+  });
+  return {
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Backups"), detail)), notes,
+      h("div", { class: "bar" }, h("h2", {}, "Automatic"), rule, btn("Change", edit, "plain")), list.el],
+    update() {
+      const b = S.backups;
+      detail.textContent = b.error ? "Not available" : `Stored in ${b.location}`;
+      const warnings = b.error ? [b.error] : [
+        ...(b.beside_machines ? ["The backups are in the same folder as the machines, so a broken drive would take both. Choose another drive with --backup-dir."] : []),
+        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
+      if (notes.dataset.key !== warnings.join()) { notes.dataset.key = warnings.join(); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
+      rule.textContent = b.policy.every_hours ? `Every machine, ${every(b.policy.every_hours)}, keeping ${b.policy.keep}` : "Off";
+      list.set(b.items);
+    },
+  };
+}
+
 // ---- What can be done with a machine: the same list feeds buttons, menus and search ----
 
 const power = (vm, action) => post(`/vms/${vm.id}/power/${action}`);
@@ -91,22 +146,28 @@ async function each(vms, action) {
   if (bad.length) throw new Error(bad.join(". "));
 }
 
+/** The guest was asked to shut down and has not finished. */
+const leaving = (vm) => vm.status !== "stopped" && S.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "shut down");
+const vmLabel = (vm) => (leaving(vm) ? state("busy", "Shutting down") : vmState(vm.status));
+
 function actions(vm) {
   const off = vm.status === "stopped", paused = vm.status === "paused";
   return {
     start: paused ? { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) }
       : { label: "Start", icon: "play", enabled: off, run: () => attempt(power(vm, "start")) },
-    shutdown: { label: "Shut down", icon: "power", enabled: !off && !paused, run: () => attempt(power(vm, "shutdown")) },
+    shutdown: { label: "Shut down", icon: "power", enabled: !off && !paused && !leaving(vm), run: () => attempt(power(vm, "shutdown")) },
     pause: { label: "Pause", icon: "pause", enabled: vm.status === "running", run: () => attempt(power(vm, "pause")) },
     reset: { label: "Reset", icon: "reset", enabled: !off, run: () => attempt(power(vm, "reset")) },
     stop: { label: "Force stop…", icon: "stop", enabled: !off, danger: true, run: () => forceStop([vm]) },
+    backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`/vms/${vm.id}/backups/cancel`, { method: "POST" })) }
+      : { label: "Back up now", icon: "save", enabled: vm.disks.length > 0, run: () => backUp(vm) },
     edit: { label: "Settings…", icon: "edit", enabled: off, run: () => editVm(vm) },
     remove: { label: "Delete…", icon: "trash", enabled: off, danger: true, run: () => deleteVm(vm) },
   };
 }
 function vmMenu(vm) {
   const a = actions(vm);
-  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.pause, a.reset, a.stop, null, a.edit, a.remove];
+  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.pause, a.reset, a.stop, null, a.backup, a.edit, a.remove];
 }
 
 // ---- Pages. Each one returns { el, update, stop } ----
@@ -129,7 +190,7 @@ function nodePage() {
     columns: [
       { id: "name", label: "Name", value: (v) => v.settings.name, cell: (v) => h("a", { href: `#/vm/${v.id}` }, v.settings.name) },
       { id: "id", label: "ID", num: true, value: (v) => v.id },
-      { id: "status", label: "State", value: (v) => statusName(v.status), cell: (v) => vmState(v.status) },
+      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${leaving(v)} ${v.backup ? Math.round(progress(v.backup)) : ""}`, cell: (v) => (v.backup ? [vmLabel(v), h("span", { class: "muted" }, ` backing up ${pct(progress(v.backup))}`)] : vmLabel(v)) },
       { id: "cpu", label: "Processor", value: (v) => (v.status === "stopped" ? -1 : v.cpu_percent), hide: "narrow", sig: (v) => (v.status === "stopped" ? "" : `${recent(v)}`),
         cell: (v) => (v.status === "stopped" ? "" : h("span", { class: "use" }, spark(recent(v)), h("span", {}, pct(v.cpu_percent)))) },
       { id: "cores", label: "Cores", num: true, hide: "medium", value: (v) => v.settings.cores },
@@ -138,7 +199,7 @@ function nodePage() {
       { id: "disk", label: "Disk", num: true, hide: "medium", value: (v) => v.disks.reduce((n, d) => n + d.size_gib, 0), cell: (v) => (v.disks.length ? `${v.disks.reduce((n, d) => n + d.size_gib, 0)} GiB` : "–") },
       { id: "network", label: "Network", hide: "wide", value: (v) => network(v.settings.network) },
       { id: "uptime", label: "Uptime", num: true, hide: "medium", value: (v) => (v.started ? Date.now() / 1000 - v.started : 0), sig: (v) => (v.started ? Math.floor((Date.now() / 1000 - v.started) / 60) : ""), cell: (v) => (v.started ? minutes(v.started) : "") },
-      { id: "more", label: "", value: () => 0, sig: (v) => v.status, cell: (v) => menuButton(() => vmMenu(S.vms.find((x) => x.id === v.id) ?? v), `Actions for ${v.settings.name}`) },
+      { id: "more", label: "", value: () => 0, cell: (v) => menuButton(() => vmMenu(S.vms.find((x) => x.id === v.id) ?? v), `Actions for ${v.settings.name}`) },
     ],
     empty: () => S.vms.length ? h("p", {}, "No machine matches the filter.")
       : [h("p", {}, "There are no machines on this node yet."), btn("New machine", newVm)],
@@ -187,6 +248,8 @@ function vmPage(id) {
   const title = h("h1"), status = h("span"), tools = h("div", { class: "tools" });
   const con = createConsole(id);
   const cpu = chart("Processor"), memory = chart("Memory");
+  const copies = h("section", { class: "panel" });
+  let copiesKey = "";
   const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = h("section", { class: "panel" });
   let last = "", snapKey = "", list = [];
   const find = () => S.vms.find((v) => v.id === id);
@@ -195,10 +258,10 @@ function vmPage(id) {
 
   function draw(vm) {
     const s = vm.settings, off = vm.status === "stopped", a = actions(vm);
-    const main = off || vm.status === "paused" ? a.start : a.shutdown;
+    const main = off || vm.status === "paused" ? a.start : leaving(vm) ? a.stop : a.shutdown;
     const button = (x, kind = "") => btn([icon(x.icon), x.label], x.run, kind, { disabled: x.enabled === false });
     title.textContent = s.name;
-    status.replaceChildren(vmState(vm.status));
+    status.replaceChildren(vmLabel(vm));
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm).slice(2)));
     hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(vm), "plain", { disabled: !off, title: off ? null : "Shut the machine down to edit it" })), lines([
       ["Processor", plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"],
@@ -214,25 +277,39 @@ function vmPage(id) {
         btn("Grow", () => grow(d, i), "plain", { disabled: !off })))) : h("p", { class: "muted" }, "No disks"));
   }
 
+  function drawCopies(vm) {
+    const mine = S.backups.items.filter((b) => b.vm === id), b = vm.backup;
+    const key = JSON.stringify([b, mine.map((x) => [x.id, x.verified]), vm.disks.length]);
+    if (key === copiesKey) return;
+    const focused = copies.contains(document.activeElement);
+    copiesKey = key;
+    const x = actions(vm).backup;
+    copies.replaceChildren(panel("Backups", btn(b ? "Cancel" : "Back up now", x.run, "plain", { disabled: x.enabled === false })),
+      ...(b ? [h("p", { class: "use" }, ...usage(progress(b), b.total ? `${bytes(b.done)} of ${bytes(b.total)}` : "Preparing"))] : []),
+      mine.length ? h("ul", {}, mine.slice(0, 6).map((c) => h("li", {}, h("span", { class: "grow" }, date(c.created), h("small", {}, checked(c))), menuButton(() => backupMenu(c), `Actions for ${c.id}`))))
+        : b ? "" : h("p", { class: "muted" }, "None yet"),
+      mine.length > 6 ? h("p", {}, h("a", { href: "#/backups" }, `All ${mine.length}`)) : "");
+    if (focused) copies.querySelector("button")?.focus();
+  }
+
   function drawSnaps(vm) {
     const off = vm.status === "stopped";
     const add = () => openDialog("Take snapshot", field("Name", "name", { maxlength: 40, ...NAME, placeholder: "before-upgrade", autocomplete: "off" }), "Take", (f) => post(`/vms/${id}/snapshots`, { name: f.get("name") }));
     const items = (x) => {
       const url = `/vms/${id}/snapshots/${encodeURIComponent(x.name)}`;
       return [
-        { label: "Restore…", icon: "reset", run: () => ask(`Restore ${x.name}`, "The disks return to that point and everything written since then is lost.", "Restore", () => post(`${url}/rollback`)) },
+        { label: off ? "Restore…" : "Restore (shut down first)", icon: "reset", enabled: off, run: () => ask(`Restore ${x.name}`, "The disks return to that point and everything written since then is lost.", "Restore", () => post(`${url}/rollback`)) },
         { label: "Delete…", icon: "trash", danger: true, run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(url, { method: "DELETE" })) },
       ];
     };
-    snaps.replaceChildren(panel("Snapshots", btn("Take", add, "plain", { disabled: !off || !vm.disks.length, title: off ? null : "Shut the machine down to take a snapshot" })),
-      !off ? h("p", { class: "muted" }, "Available while the machine is off")
-        : list.length ? h("ul", {}, list.map((x) => h("li", {}, h("span", { class: "grow" }, x.name, h("small", {}, date(x.created))), menuButton(() => items(x), `Actions for ${x.name}`))))
-          : h("p", { class: "muted" }, "None yet"));
+    snaps.replaceChildren(panel("Snapshots", btn("Take", add, "plain", { disabled: !vm.disks.length })),
+      list.length ? h("ul", {}, list.map((x) => h("li", {}, h("span", { class: "grow" }, x.name, h("small", {}, date(x.created))), menuButton(() => items(x), `Actions for ${x.name}`))))
+        : h("p", { class: "muted" }, "None yet"));
   }
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), h("p", { class: "muted" }, `Machine ${id}`)), tools),
-      h("div", { class: "detail" }, con.el, h("aside", {}, cpu.el, memory.el, hardware, disks, snaps))],
+      h("div", { class: "detail" }, con.el, h("aside", {}, cpu.el, memory.el, hardware, disks, snaps, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
@@ -242,13 +319,14 @@ function vmPage(id) {
       cpu.set(past.cpu, S.history.interval, off ? null : vm.cpu_percent, `of ${plural(vm.settings.cores, "core")}`);
       memory.set(past.memory, S.history.interval, off ? null : vmMemory(vm), off ? mib(vm.settings.memory_mib) : `${bytes(vm.memory_used)} of ${mib(vm.settings.memory_mib)}`);
       // Interactive parts are redrawn only if something changed, so focus is not lost.
-      const key = JSON.stringify([vm.status, vm.settings, vm.disks]);
+      const key = JSON.stringify([vm.status, vm.settings, vm.disks, leaving(vm)]);
       if (key !== last) { last = key; draw(vm); }
+      drawCopies(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;
       const now = `${key} ${tasks}`;
       if (now === snapKey) return;
       snapKey = now;
-      if (off) list = await api(`/vms/${id}/snapshots`);
+      list = vm.disks.length ? await api(`/vms/${id}/snapshots`).catch(() => { snapKey = ""; return list; }) : [];
       drawSnaps(vm);
     },
   };
@@ -430,7 +508,7 @@ function sidebar() {
   const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
   const node = h("a", { href: "#/" }), vms = h("ul");
   const place = (href, name, text) => h("li", {}, h("a", { href }, icon(name), h("span", { class: "grow" }, text), h("i", { class: "badge" })));
-  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"));
+  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"));
   let last = "";
   function draw(force) {
     const text = filter.value.trim().toLowerCase();
@@ -446,7 +524,8 @@ function sidebar() {
         : [h("li", { class: "muted" }, S.vms.length ? "No match" : "No machines")]));
       if (focused) vms.querySelector(`a[href="${focused}"]`)?.focus();
     }
-    const [, cluster, modules] = [...more.querySelectorAll(".badge")];
+    const [, backups, cluster, modules] = [...more.querySelectorAll(".badge")];
+    backups.hidden = !(S.backups.error || S.backups.unreadable.length || S.backups.items.some((b) => b.verified?.damaged));
     cluster.hidden = !(S.cluster.state === "error" || S.cluster.data?.quorum === false);
     modules.hidden = !(S.modules.state === "error" || S.modules.data?.modules.some((m) => m.state === "failed"));
     more.querySelector(".badge").hidden = true;
@@ -460,7 +539,7 @@ function sidebar() {
 function commands() {
   const list = [
     { label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
-    { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
+    { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, { label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
     { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
   const open = S.vms.map((v) => ({ label: v.settings.name, hint: `${statusName(v.status)}, ${v.id}`, icon: "vm", run: () => go(`#/vm/${v.id}`) }));
   const acts = S.vms.flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled !== false).map((a) => ({ label: `${a.label.replace("…", "")} ${v.settings.name}`, hint: String(v.id), icon: a.icon, run: a.run })));
@@ -481,7 +560,10 @@ async function refresh() {
     const side = Date.now() - slow > 6000;
     if (side) slow = Date.now();
     const keys = ["node", "vms", "tasks", "history", ...(side ? ["cluster", "modules"] : [])];
+    // Without the drive of the backups everything else keeps working.
+    const extra = side ? api("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })) : null;
     const got = await Promise.all(keys.map((k) => api(`/${k}`)));
+    if (extra) S.backups = await extra;
     if (mine === shell) {
       keys.forEach((k, i) => { S[k] = got[i]; });
       shell.lost.hidden = true;
@@ -504,7 +586,7 @@ function route() {
   page?.stop?.();
   const hash = location.hash || "#/";
   const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/cluster" ? clusterPage() : hash === "#/modules" ? modulesPage() : nodePage();
+  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" ? clusterPage() : hash === "#/modules" ? modulesPage() : nodePage();
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");
@@ -554,7 +636,7 @@ function showLogin() {
 }
 
 whenExpired(() => { if (shell || !root.hasChildNodes()) showLogin(); });
-whenChanged(refresh);
+whenChanged(() => { slow = 0; refresh(); });
 addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k" && shell && !e.target.closest?.(".screen")) { e.preventDefault(); palette(commands); }
 });

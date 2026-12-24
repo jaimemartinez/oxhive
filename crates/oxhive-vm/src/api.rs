@@ -2,7 +2,7 @@
 
 use crate::auth::{Auth, Login, SESSION_SECS, USER};
 use crate::error::{Error, Result};
-use crate::manager::{Input, Manager, Snapshot, VmView};
+use crate::manager::{Input, Manager, Policy, Snapshot, VmView};
 use crate::model::{Disk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::tasks::{Task, Tasks};
@@ -64,6 +64,13 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/snapshots", get(list_snapshots).post(create_snapshot))
         .route("/vms/{id}/snapshots/{name}", delete(delete_snapshot))
         .route("/vms/{id}/snapshots/{name}/rollback", post(rollback_snapshot))
+        .route("/vms/{id}/backups", post(backup_vm))
+        .route("/vms/{id}/backups/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_backup(id).map(|_| StatusCode::NO_CONTENT)))
+        .route("/backups", get(async |State(a): State<App>| a.manager.backups().await.map(Json)))
+        .route("/backups/policy", put(backup_policy))
+        .route("/backups/{backup}", delete(delete_backup))
+        .route("/backups/{backup}/verify", post(verify_backup))
+        .route("/backups/{backup}/restore", post(restore_backup))
         .route("/vms/{id}/screen", get(screen))
         .route("/vms/{id}/input", post(input))
         .route("/isos", get(list_isos))
@@ -168,6 +175,38 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> impl IntoResponse
     }
     let cookie = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
     ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT)
+}
+
+// ---- Backups ----
+
+async fn backup_vm(State(app): State<App>, Path(id): Path<u32>) -> Accepted {
+    app.run("back up", Some(id), |m| async move { m.backup(id, false).await })
+}
+
+async fn verify_backup(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
+    app.run(&format!("verify backup {backup}"), None, |m| async move { m.verify_backup(backup).await })
+}
+
+async fn delete_backup(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
+    app.run(&format!("delete backup {backup}"), None, |m| async move { m.delete_backup(backup).await })
+}
+
+#[derive(Deserialize)]
+struct Restore {
+    /// Id of the new machine; by default the original one if it is free.
+    #[serde(default)]
+    id: Option<u32>,
+    /// Gives it a network address of its own instead of the one it had.
+    #[serde(default)]
+    new_address: bool,
+}
+
+async fn restore_backup(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
+    app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address).await.map(|_| ()) })
+}
+
+async fn backup_policy(State(app): State<App>, Json(p): Json<Policy>) -> Accepted {
+    app.run("change automatic backups", None, |m| async move { m.set_backup_policy(p) })
 }
 
 // ---- Cluster ----

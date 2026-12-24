@@ -6,7 +6,7 @@ Independent project at an early stage: **do not use it in production yet**.
 ## What works today
 
 A single node: create, start, pause, shut down and delete VMs; add and grow disks;
-snapshots while the VM is stopped; a console in the browser; ISO uploads; NAT networking
+snapshots and verified backups of running or stopped VMs; a console in the browser; ISO uploads; NAT networking
 with published ports (or a bridge on Linux); and an activity log.
 
 The cluster, placement, network and storage modules exist and are tested on their own, but
@@ -35,7 +35,15 @@ Data is stored in `.oxhive` in your home folder (change it with `--data`).
   programs on the same machine could control the VMs. Linux uses a private socket.
 - On Windows, VMs with legacy BIOS run without acceleration, because WHPX stops with it.
   Use UEFI whenever you can.
-- Snapshots cover the disks, not the UEFI variables or the configuration.
+- Snapshots cover the disks, not the memory, the UEFI variables or the configuration. Going
+  back to one needs the VM stopped.
+- A backup of a running VM is what a power cut would leave: the guest recovers as it would
+  after one. A restored VM is always a new one and keeps the network address it had, unless you
+  ask for another. Backups are not encrypted, and by default they are stored next to the VMs:
+  choose another drive with `--backup-dir`.
+- While a VM is being backed up, a write may wait for up to 10 seconds for the old contents to
+  be set aside; beyond that, the backup fails and the VM goes on. That needs free space in the
+  data folder, at most what the guest overwrites meanwhile.
 - The console sends periodic screenshots: good for installing and administering, not for video.
 
 ## Development
