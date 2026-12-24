@@ -6,7 +6,7 @@ use axum::{
     extract::connect_info::MockConnectInfo,
     http::{Request, StatusCode, header},
 };
-use oxhive_vm::{api, auth, manager::Manager, modules::Modules, qemu::Tools, tasks::{Tasks, now}, users_api::RULES, users_totp as totp};
+use oxhive_vm::{api, auth, manager::{Manager, Places}, modules::Modules, qemu::Tools, tasks::{Tasks, now}, users_api::RULES, users_totp as totp};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,10 @@ fn folder() -> PathBuf {
 
 fn open(data: &Path) -> (Router, Arc<Manager>, Option<String>) {
     let (auth, password) = auth::Auth::load(data).unwrap();
-    let manager = Manager::new(data.into(), data.join("backups"), Tools::find(None).expect("these tests need QEMU installed"), vec!["tcg".into()]).unwrap();
+    // Encrypted only in the test that leaves the keys there.
+    let key = |name: &str| Some(data.join(name)).filter(|k| k.exists());
+    let places = Places { first: data.join("backups"), first_key: key("first.key"), second: key("second.key").map(|k| (data.join("second"), k)) };
+    let manager = Manager::with_backups(data.into(), places, Tools::find(None).expect("these tests need QEMU installed"), vec!["tcg".into()]).unwrap();
     let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
     let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
     let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth), modules: Arc::new(modules) });
@@ -161,16 +164,17 @@ async fn each_role_reaches_only_its_routes() {
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
         (_, p) if p.starts_with("/users") => "nnny",
-        ("GET", "/cluster" | "/modules" | "/alerts" | "/nodes") => "yynn+",
+        ("GET", "/cluster" | "/modules" | "/alerts" | "/nodes" | "/backups/copy") => "yynn+",
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, p) if p.starts_with("/alerts/") => "nynn+",
+        ("GET", "/backups/{backup}/trial/screen") => "nyhy",
         ("GET", "/imports") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen") => "nyyy",
         ("GET", _) => "yyyy",
         ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize") => "nnyy",
         (_, p) if p.starts_with("/vms/") => "nyyy",
-        ("POST", "/backups/{backup}/restore") => "nynn+",
+        ("POST", p) if p == "/backups/{backup}/restore" || p.starts_with("/backups/{backup}/trial") || p.starts_with("/backups/copy") => "nynn+",
         // The one made up belongs to nobody.
         ("POST", "/backups/{backup}/verify") => "nyhy",
         ("DELETE", "/backups/{backup}") => "nnhy",
@@ -332,6 +336,57 @@ async fn tokens_never_exceed_their_owner() {
     assert_eq!(s.status(&s.admin, "DELETE", &format!("/account/tokens/{id}"), None).await, 404);
     assert_eq!(s.status(&ana, "DELETE", &format!("/account/tokens/{id}"), None).await, 204);
     assert_eq!(s.status(token, "GET", "/me", None).await, 401);
+}
+
+#[tokio::test]
+async fn only_an_administrator_in_a_session_handles_the_backup_keys() {
+    let mut s = Server::new().await;
+    for name in ["first.key", "second.key"] {
+        let key = s.data.join(name);
+        std::fs::write(&key, format!("a passphrase for the {name} of this test\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    }
+    (s.app, s.manager, _) = open(&s.data);
+    s.admin = s.login("admin", &s.admin_password).await;
+    let ana = s.user("ana", "administrator", json!([100])).await;
+    let oscar = s.user("oscar", "operator", json!(null)).await;
+    let root = s.token(&s.admin, &s.admin_password, "root", "administrator", json!(null)).await.1["token"].as_str().unwrap().to_string();
+    let ask = Some(json!({ "again": false }));
+    for who in [&ana, &oscar, &root] {
+        for place in ["first", "copy"] {
+            let url = format!("/backups/key/{place}");
+            assert_eq!(s.status(who, "POST", &url, ask.clone()).await, 403);
+            assert_eq!(s.status(who, "PUT", &url, Some(json!({ "recovery": "x", "again": false }))).await, 403);
+        }
+    }
+
+    for place in ["first", "copy"] {
+        let url = format!("/backups/key/{place}");
+        let (status, offer) = s.call(&s.admin, "POST", &url, ask.clone()).await;
+        assert_eq!(status, 200, "{offer}");
+        // Another session of the same person did not see that key.
+        let other = s.login("admin", &s.admin_password).await;
+        let typed = Some(json!({ "recovery": offer["recovery"], "again": false }));
+        let (_, task) = s.call(&other, "PUT", &url, typed.clone()).await;
+        while s.get(&other, &format!("/tasks/{}", task["task"])).await["state"] == "running" {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(s.get(&other, &format!("/tasks/{}", task["task"])).await["state"], "error");
+        s.done(&s.admin, "PUT", &url, typed).await;
+        assert_eq!(s.get(&s.admin, "/backups").await["repositories"][place]["state"], "ready");
+        let recovery = offer["recovery"].as_str().unwrap();
+        for text in [s.get(&s.admin, "/tasks").await.to_string(), s.get(&s.admin, "/backups").await.to_string(), std::fs::read_to_string(s.data.join("tasks.jsonl")).unwrap()] {
+            assert!(!text.contains(recovery) && !text.contains("a passphrase for"));
+        }
+    }
+
+    // Somebody limited to a machine learns nothing about where or how the backups are kept.
+    s.done(&s.admin, "POST", "/vms/101/backups", None).await;
+    let seen = s.get(&ana, "/backups").await;
+    assert!(seen["repositories"].is_null() && seen["items"].as_array().unwrap().is_empty(), "{seen}");
+    assert!(!seen.to_string().contains("second"), "{seen}");
+    assert_eq!(s.status(&ana, "GET", "/backups/copy", None).await, 403);
 }
 
 #[tokio::test]

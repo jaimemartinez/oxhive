@@ -1,0 +1,563 @@
+//! Copies of the backups in a second repository, on another drive.
+//!
+//! It never makes a backup fail and never deletes anything there. What is known about the
+//! copies is kept here too, so that listing the backups does not wait for a slow or absent drive.
+
+use super::backup::{Busy, Job, blocking, damage, item};
+use super::template::RESERVE;
+use super::vault::same_drive;
+use super::*;
+use crate::tasks::{Tasks, now};
+use anyhow::ensure;
+use oxhive_backup::{Repo, Selection, Synced};
+use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::Ordering;
+
+const CANCELLED: &str = "Copy cancelled";
+const CHECK: Duration = Duration::from_secs(60);
+/// A drive that takes longer than this to answer is given for disconnected.
+const PATIENCE: Duration = Duration::from_secs(20);
+const RETRY: Duration = Duration::from_secs(3600);
+
+/// The state of the copies the last time the second repository was seen.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Known {
+    location: PathBuf,
+    /// When everything was copied without failures.
+    at: Option<u64>,
+    /// Why the last attempt stopped.
+    error: Option<String>,
+    /// Ids in the first repository.
+    copied: BTreeSet<String>,
+    failed: BTreeMap<String, String>,
+}
+
+struct Running {
+    busy: Arc<Busy>,
+    backup: Mutex<String>,
+}
+
+type Slot = Mutex<Option<Arc<Running>>>;
+
+/// While it exists, a copy is under way.
+struct Turn<'a>(&'a Slot, Arc<Running>);
+
+impl<'a> Turn<'a> {
+    fn new(slot: &'a Slot) -> Self {
+        let r = Arc::new(Running { busy: Busy::new(Job::Backup), backup: Default::default() });
+        *slot.lock().unwrap() = Some(r.clone());
+        Self(slot, r)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        // The thread that copies may go on without us, for example when the server closes.
+        self.1.busy.cancel();
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Copies {
+    known: Mutex<Known>,
+    /// State of the second repository, reason, free bytes and whether it shares the drive of the first.
+    seen: Mutex<Value>,
+    copying: Slot,
+    bringing: Slot,
+    turn: tokio::sync::Mutex<()>,
+    pub(super) wake: tokio::sync::Notify,
+}
+
+impl Copies {
+    pub(super) fn load(data: &Path, second: Option<&Vault>) -> Self {
+        let known: Option<Known> = std::fs::read(data.join("backup-copy.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let known = known.filter(|k| second.is_some_and(|s| s.dir == k.location)).unwrap_or_default();
+        Self { known: Mutex::new(known), seen: Mutex::new(json!({ "state": "checking" })), ..Default::default() }
+    }
+
+    /// The threads that copy notice it at the next chunk.
+    pub(super) fn cancel(&self) {
+        for slot in [&self.copying, &self.bringing] {
+            if let Some(r) = &*slot.lock().unwrap() {
+                r.busy.cancel();
+            }
+        }
+    }
+}
+
+fn progress(slot: &Slot) -> Option<Value> {
+    let r = slot.lock().unwrap().clone()?;
+    let mut v = r.busy.view();
+    v["backup"] = json!(*r.backup.lock().unwrap());
+    Some(v)
+}
+
+/// Everything that `to` lacks. A shared destination may hold backups of others, so nothing is
+/// chosen or deleted by owner.
+fn copy(from: &Repo, to: &Repo, to_dir: &Path, r: &Running) -> anyhow::Result<Synced> {
+    let mut steps = 0u32;
+    from.sync(to, &Selection::default(), &mut |s| {
+        ensure!(!r.busy.cancelled(), CANCELLED);
+        let mut backup = r.backup.lock().unwrap();
+        if *backup != s.backup {
+            *backup = s.backup.into();
+        }
+        // The last step of each backup is only to be able to cancel before it is written.
+        if s.total > 1 {
+            r.busy.done.store(s.done, Ordering::Relaxed);
+            r.busy.total.store(s.total, Ordering::Relaxed);
+        }
+        if steps.is_multiple_of(64) {
+            ensure!(free_space(to_dir)? >= RESERVE, "there is not enough free space in the destination: delete old copies there or use a bigger drive");
+        }
+        steps += 1;
+        Ok(())
+    })
+}
+
+/// An error if some could not be copied; the others were.
+fn all_copied(s: &Synced) -> Result<()> {
+    match s.failed.first() {
+        None => Ok(()),
+        Some((id, e)) => Err(anyhow::anyhow!("{} could not be copied, the first {id}: {e:#}", s.failed.len()).into()),
+    }
+}
+
+impl Manager {
+    fn second(&self) -> Result<Arc<Vault>> {
+        self.second.clone().ok_or_else(|| Error::bad("The server has no second repository: give it one with --backup-copy-dir"))
+    }
+
+    pub(super) fn vault(&self, place: Place) -> Result<Arc<Vault>> {
+        if place == Place::First { Ok(self.first.clone()) } else { self.second() }
+    }
+
+    /// Updates what is known about each copy, from what is really there.
+    fn refresh_copies(&self, from: &Repo, to: &Repo, change: impl FnOnce(&mut Known)) -> anyhow::Result<()> {
+        let there: HashSet<String> = to.list()?.0.into_iter().map(|l| l.origin).collect();
+        let (mine, unreadable) = from.list()?;
+        let mut k = self.copies.known.lock().unwrap();
+        change(&mut k);
+        k.location = self.second.as_ref().map(|s| s.dir.clone()).unwrap_or_default();
+        k.copied = mine.iter().filter(|l| there.contains(&l.origin)).map(|l| l.backup.id.clone()).collect();
+        let Known { failed, copied, .. } = &mut *k;
+        failed.retain(|id, _| !copied.contains(id) && (unreadable.contains(id) || mine.iter().any(|l| l.backup.id == *id)));
+        write_atomic(&self.data.join("backup-copy.json"), &serde_json::to_vec(&*k)?)
+    }
+
+    /// Copies what is missing in the second repository. It can be repeated: it goes on from there.
+    pub async fn copy_backups(self: &Arc<Self>) -> Result<()> {
+        let second = self.second()?;
+        let _one = self.copies.turn.lock().await;
+        let turn = Turn::new(&self.copies.copying);
+        let (this, r) = (self.clone(), turn.1.clone());
+        let done = blocking(move || {
+            let (from, to) = (this.first.get()?, second.get()?);
+            let done = copy(&from, &to, &second.dir, &r);
+            let cancelled = r.busy.cancelled();
+            // The drive may be gone by now, and that must not hide the first error.
+            let noted = this.refresh_copies(&from, &to, |k| match &done {
+                Ok(s) => {
+                    k.failed = s.failed.iter().map(|(id, e)| (id.clone(), format!("{e:#}"))).collect();
+                    k.error = None;
+                    if s.failed.is_empty() {
+                        k.at = Some(now());
+                    }
+                }
+                Err(_) if cancelled => k.error = None,
+                Err(e) => {
+                    k.error = Some(format!("{e:#}"));
+                    let backup = r.backup.lock().unwrap().clone();
+                    if !backup.is_empty() {
+                        k.failed.insert(backup, format!("{e:#}"));
+                    }
+                }
+            });
+            let done = done?;
+            noted?;
+            Ok(done)
+        })
+        .await;
+        match done {
+            Ok(s) => all_copied(&s),
+            Err(_) if turn.1.busy.cancelled() => Err(Error::conflict(CANCELLED)),
+            Err(e) => {
+                self.copies.known.lock().unwrap().error = Some(format!("{e:#}"));
+                Err(e.into())
+            }
+        }
+    }
+
+    pub fn cancel_copies(&self) -> Result<()> {
+        match (&*self.copies.copying.lock().unwrap(), &*self.copies.bringing.lock().unwrap()) {
+            (None, None) => return Err(Error::conflict("Nothing is being copied")),
+            (a, b) => a.iter().chain(b).for_each(|r| r.busy.cancel()),
+        }
+        Ok(())
+    }
+
+    /// Brings the backups of the repository there was before, for example an unencrypted one,
+    /// and reads them back. The old folder is left as it was.
+    pub async fn bring_backups(self: &Arc<Self>) -> Result<()> {
+        let _one = self.copies.turn.lock().await;
+        let turn = Turn::new(&self.copies.bringing);
+        let (this, r) = (self.clone(), turn.1.clone());
+        let done = blocking(move || {
+            let (from, to) = (this.first.open_previous()?, this.first.get()?);
+            let s = copy(&from, &to, &this.first.dir, &r)?;
+            // Also those of an attempt that was cut short.
+            for l in to.list()?.0.iter().filter(|l| l.verified.is_none()) {
+                *r.backup.lock().unwrap() = l.backup.id.clone();
+                r.busy.total.store(l.backup.read, Ordering::Relaxed);
+                let report = to.verify(&l.backup.id, &mut |done| {
+                    ensure!(!r.busy.cancelled(), CANCELLED);
+                    r.busy.done.store(done, Ordering::Relaxed);
+                    Ok(())
+                })?;
+                damage(&report)?;
+            }
+            if s.failed.is_empty() {
+                this.first.forget_previous()?;
+            }
+            Ok(s)
+        })
+        .await;
+        match done {
+            Ok(s) => {
+                self.copies.wake.notify_one();
+                all_copied(&s)
+            }
+            Err(_) if turn.1.busy.cancelled() => Err(Error::conflict(CANCELLED)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn leave_previous(&self) -> Result<()> {
+        Ok(self.first.forget_previous()?)
+    }
+
+    // ---- What the interface shows ----
+
+    pub(super) fn copy_state(&self, id: &str) -> Value {
+        if self.second.is_none() {
+            return Value::Null;
+        }
+        let k = self.copies.known.lock().unwrap();
+        match k.failed.get(id) {
+            _ if k.copied.contains(id) => json!({ "state": "copied" }),
+            Some(reason) => json!({ "state": "failed", "reason": reason }),
+            None => json!({ "state": "pending" }),
+        }
+    }
+
+    /// Both repositories, for those who see the whole node.
+    pub async fn repositories(self: &Arc<Self>) -> Result<Value> {
+        let first = self.first.clone();
+        let (state, free, previous) = blocking(move || Ok((first.state(), first.free(), first.previous()))).await?;
+        let copy = self.second.as_ref().map(|s| {
+            let mut v = self.copies.seen.lock().unwrap().clone();
+            let k = self.copies.known.lock().unwrap();
+            (v["location"], v["last"], v["error"], v["running"]) = (json!(s.dir), json!(k.at), json!(k.error), json!(progress(&self.copies.copying)));
+            v
+        });
+        Ok(json!({
+            "first": { "state": state.0, "message": state.1, "encrypted": self.first.encrypted(), "free": free, "previous": previous, "bringing": progress(&self.copies.bringing) },
+            "copy": copy,
+        }))
+    }
+
+    /// The backups in the second repository, whoever they belong to.
+    pub async fn copies(self: &Arc<Self>) -> Result<Value> {
+        let second = self.second()?;
+        let location = second.dir.clone();
+        let (good, unreadable) = blocking(move || second.get()?.list()).await?;
+        let items: Vec<Value> = good.into_iter().map(item).collect();
+        Ok(json!({ "location": location, "unreadable": unreadable, "items": items }))
+    }
+
+    // ---- Repositories with a key ----
+
+    /// The recovery key of a repository that does not exist yet. Shown once, never stored.
+    pub async fn offer_key(&self, place: Place, by: String, again: bool) -> Result<String> {
+        let v = self.vault(place)?;
+        tokio::task::spawn_blocking(move || v.offer(by, again)).await?
+    }
+
+    pub async fn create_repository(self: &Arc<Self>, place: Place, by: String, typed: String, again: bool) -> Result<()> {
+        let v = self.vault(place)?;
+        tokio::task::spawn_blocking(move || v.create(&by, &typed, again)).await??;
+        if place == Place::Copy {
+            self.look_at_second().await;
+            self.copies.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    // ---- In the background ----
+
+    /// Whether the second repository can be used now.
+    async fn look_at_second(self: &Arc<Self>) -> bool {
+        let Some(second) = self.second.clone() else { return false };
+        let first = self.first.dir.clone();
+        let mut look = tokio::task::spawn_blocking(move || {
+            let (state, message) = second.state();
+            json!({ "state": state, "message": message, "free": second.free(), "same_drive": same_drive(&first, &second.dir) })
+        });
+        // A network drive may hang instead of failing. The same thread is waited for, not another.
+        let seen = loop {
+            match tokio::time::timeout(PATIENCE, &mut look).await {
+                Ok(v) => break v.unwrap_or_else(|_| json!({ "state": "error", "message": "internal failure" })),
+                Err(_) => *self.copies.seen.lock().unwrap() = json!({ "state": "absent", "message": "The drive of the second copy does not answer" }),
+            }
+        };
+        let ready = seen["state"] == "ready";
+        *self.copies.seen.lock().unwrap() = seen;
+        ready
+    }
+
+    async fn pending_copies(self: &Arc<Self>, look: bool) -> bool {
+        let this = self.clone();
+        let pending = blocking(move || {
+            let from = this.first.get()?;
+            if look {
+                let second = this.second.as_ref().context("there is no second repository")?;
+                this.refresh_copies(&from, &*second.get()?, |_| {})?;
+            }
+            let k = this.copies.known.lock().unwrap();
+            Ok(from.list()?.0.iter().any(|l| !k.copied.contains(&l.backup.id)))
+        });
+        pending.await.unwrap_or(false)
+    }
+
+    /// Copies after each backup, when the drive comes back and, after a failure, every hour.
+    pub async fn keep_copies(self: Arc<Self>, tasks: Arc<Tasks>) {
+        if self.second.is_none() {
+            return;
+        }
+        let (mut was_ready, mut woken, mut tried) = (false, false, Instant::now());
+        loop {
+            let ready = self.look_at_second().await;
+            if ready && self.pending_copies(!was_ready).await && (woken || !was_ready || tried.elapsed() >= RETRY) {
+                let this = self.clone();
+                let task = tasks.spawn("copy backups to the second repository", None, "oxhive", async move { this.copy_backups().await });
+                tasks.finished(task).await;
+                tried = Instant::now();
+            }
+            was_ready = ready;
+            woken = tokio::time::timeout(CHECK, self.copies.wake.notified()).await.is_ok();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::backup::tests::Lab;
+    use super::*;
+
+    /// The same machines with a server that has these repositories, each with its key.
+    fn serve(lab: &mut Lab, first: Option<&str>, second: bool) {
+        let key = |name: &str| {
+            let f = lab.1.join(format!("{name}.key"));
+            if !f.exists() {
+                std::fs::write(&f, format!("a passphrase for {name}\n")).unwrap();
+                #[cfg(unix)]
+                std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            }
+            f
+        };
+        let places = Places {
+            first: lab.1.join(first.unwrap_or("backups")),
+            first_key: first.map(key),
+            second: second.then(|| (lab.1.join("second"), key("second"))),
+        };
+        lab.0 = Manager::with_backups(lab.1.clone(), places, Tools::find(None).unwrap(), vec!["tcg".into()]).unwrap();
+    }
+
+    async fn create(m: &Arc<Manager>, place: Place) {
+        let key = m.offer_key(place, "me".into(), false).await.unwrap();
+        m.create_repository(place, "me".into(), key, false).await.unwrap();
+    }
+
+    async fn error<T>(f: impl Future<Output = Result<T>>) -> String {
+        f.await.err().expect("it should have failed").message
+    }
+
+    async fn first_state(m: &Arc<Manager>) -> String {
+        m.repositories().await.unwrap()["first"]["state"].as_str().unwrap().into()
+    }
+
+    async fn write(lab: &Lab, io: &str) {
+        lab.0.start(100).await.unwrap();
+        lab.guest(0, io).await;
+        lab.0.stop(100).await.unwrap();
+    }
+
+    fn unplug(lab: &Lab, name: &str) {
+        std::fs::rename(lab.1.join(name), lab.1.join("unplugged")).unwrap();
+        std::fs::create_dir(lab.1.join(name)).unwrap(); // an empty mount point
+    }
+
+    fn plug(lab: &Lab, name: &str) {
+        std::fs::remove_dir(lab.1.join(name)).expect("nothing was written where it was mounted");
+        std::fs::rename(lab.1.join("unplugged"), lab.1.join(name)).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_encrypted_repository_needs_its_recovery_key_kept_and_its_passphrase() {
+        let mut lab = Lab::new().await;
+        serve(&mut lab, Some("vault"), false);
+        let (m, dir) = (lab.0.clone(), lab.1.join("vault"));
+        assert_eq!(first_state(&m).await, "new");
+        assert!(error(m.backup(100, false)).await.contains("create it"));
+
+        let shown = m.offer_key(Place::First, "me".into(), false).await.unwrap();
+        let wrong = shown.replace(|c: char| c.is_ascii_digit(), "a");
+        assert!(m.create_repository(Place::First, "me".into(), wrong, false).await.is_err());
+        assert!(m.create_repository(Place::First, "another session".into(), shown.clone(), false).await.is_err());
+        assert!(!dir.exists(), "nothing is created until the key comes back");
+        m.create_repository(Place::First, "me".into(), shown.clone(), false).await.unwrap();
+        assert!(error(m.create_repository(Place::First, "me".into(), shown, true)).await.contains("already a repository"));
+        assert_eq!(first_state(&m).await, "ready");
+        m.backup(100, false).await.unwrap();
+        assert!(Arc::ptr_eq(&m.first.get().unwrap(), &m.first.get().unwrap()), "the passphrase is worked out once");
+        let page = m.backups_page().await.unwrap().to_string();
+        assert!(!page.contains("passphrase for") && !page.contains("oxhive-recovery"), "{page}");
+
+        // Unplugged and plugged again, with the server running.
+        unplug(&lab, "vault");
+        assert_eq!(first_state(&m).await, "absent");
+        assert!(error(m.backup(100, false)).await.contains("connected"));
+        assert!(error(m.offer_key(Place::First, "me".into(), false)).await.contains("disconnected"));
+        plug(&lab, "vault");
+        m.backup(100, false).await.unwrap();
+
+        // Another passphrase, none, and one kept beside the data.
+        let key = lab.1.join("vault.key");
+        for bad in ["not the passphrase of this one", "short"] {
+            std::fs::write(&key, bad).unwrap();
+            serve(&mut lab, Some("vault"), false);
+            assert_eq!(first_state(&lab.0).await, "error");
+            let e = error(lab.0.backup(100, false)).await;
+            assert!(!e.contains(bad), "{e}");
+        }
+        std::fs::remove_file(&key).unwrap();
+        assert_eq!(first_state(&lab.0).await, "error");
+        lab.0 = Manager::new(lab.1.clone(), dir.clone(), Tools::find(None).unwrap(), vec!["tcg".into()]).unwrap();
+        assert!(error(lab.0.backup(100, false)).await.contains("is encrypted"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moves_an_unencrypted_repository_to_an_encrypted_one() {
+        let mut lab = Lab::new().await;
+        write(&lab, "write -P 7 0 3M").await;
+        lab.0.backup(100, false).await.unwrap();
+        serve(&mut lab, Some("backups"), false);
+        assert!(error(lab.0.backup(100, false)).await.contains("not encrypted"), "never downgraded nor converted on the spot");
+
+        serve(&mut lab, Some("vault"), false);
+        create(&lab.0, Place::First).await;
+        assert_eq!(lab.0.first.previous(), Some(lab.1.join("backups")));
+        lab.0.bring_backups().await.unwrap();
+        let b = lab.newest().await;
+        assert_eq!((&b["vm"], &b["verified"]["damaged"]), (&json!(100), &json!(0)));
+        assert_eq!(lab.0.first.previous(), None);
+        assert!(lab.1.join("backups/format.json").exists(), "the old one is left as it was");
+        assert_eq!(lab.0.restore_backup(b["id"].as_str().unwrap().into(), None, false).await.unwrap(), 101);
+        lab.same_disks(100, 101).await;
+    }
+
+    /// Backups are ordered by the second in which they were made.
+    async fn next_second() {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_second_copy_never_gets_in_the_way_and_is_enough_alone() {
+        let mut lab = Lab::new().await;
+        serve(&mut lab, Some("vault"), true);
+        let m = lab.0.clone();
+        create(&m, Place::First).await;
+        write(&lab, "write -P 7 0 3M").await;
+        m.backup(100, false).await.unwrap();
+        assert_eq!(lab.newest().await["copy"]["state"], "pending");
+        assert!(error(m.copy_backups()).await.contains("no encrypted repository"), "the second one is not created on its own");
+        assert!(!lab.1.join("second").exists());
+        create(&m, Place::Copy).await;
+        m.copy_backups().await.unwrap();
+        assert_eq!(lab.newest().await["copy"]["state"], "copied");
+
+        // Without the second drive there are backups all the same.
+        unplug(&lab, "second");
+        assert!(!m.look_at_second().await);
+        next_second().await;
+        write(&lab, "write -P 8 8M 3M").await;
+        m.backup(100, false).await.unwrap();
+        assert!(error(m.copy_backups()).await.contains("connected"));
+        let copy = m.repositories().await.unwrap()["copy"].clone();
+        assert_eq!(copy["state"], "absent");
+        assert!(copy["error"].as_str().unwrap().contains("connected"), "{copy}");
+        let states = |v: Value| v["items"].as_array().unwrap().iter().map(|b| b["copy"]["state"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(states(m.backups().await.unwrap()), ["pending", "copied"], "newest first");
+        plug(&lab, "second");
+
+        // Cancelled halfway, it goes on the next time.
+        let task = tokio::spawn({ let m = m.clone(); async move { m.copy_backups().await } });
+        while m.cancel_copies().is_err() {
+            assert!(!task.is_finished());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(task.await.unwrap().unwrap_err().message, CANCELLED);
+        assert_eq!(states(m.backups().await.unwrap()), ["pending", "copied"]);
+        m.copy_backups().await.unwrap();
+        assert_eq!(states(m.backups().await.unwrap()), ["copied", "copied"]);
+
+        // One that cannot be read does not stop the others, and says why.
+        next_second().await;
+        write(&lab, "write -P 9 16M 3M").await;
+        m.backup(100, false).await.unwrap();
+        let damaged = lab.newest().await["id"].as_str().unwrap().to_string();
+        std::fs::write(lab.1.join(format!("vault/backups/{damaged}.json")), b"broken").unwrap();
+        next_second().await;
+        write(&lab, "write -P 5 24M 3M").await;
+        m.backup(100, false).await.unwrap();
+        assert!(error(m.copy_backups()).await.contains(&damaged));
+        assert_eq!(states(m.backups().await.unwrap()), ["copied", "copied", "copied"]);
+        assert_eq!(m.copy_state(&damaged)["state"], "failed");
+        assert!(m.copy_state(&damaged)["reason"].as_str().unwrap().contains("damaged"));
+        serve(&mut lab, Some("vault"), true);
+        assert_eq!(lab.0.copy_state(&damaged)["state"], "failed", "it is remembered");
+
+        // The first one is lost.
+        std::fs::remove_dir_all(lab.1.join("vault")).unwrap();
+        let page = lab.0.backups_page().await.unwrap();
+        assert!(page["error"].as_str().unwrap().contains("connected"));
+        let copies = lab.0.copies().await.unwrap();
+        assert_eq!(copies["items"].as_array().unwrap().len(), 3);
+        let id = copies["items"][0]["id"].as_str().unwrap().to_string();
+        lab.0.verify_backup(Place::Copy, id.clone()).await.unwrap();
+        assert_eq!(lab.0.restore_from(Place::Copy, id, None, false).await.unwrap(), 101);
+        lab.same_disks(100, 101).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copies_on_its_own_after_a_backup() {
+        let mut lab = Lab::new().await;
+        serve(&mut lab, Some("vault"), true);
+        let m = lab.0.clone();
+        create(&m, Place::First).await;
+        create(&m, Place::Copy).await;
+        let tasks = Arc::new(Tasks::load(lab.1.join("tasks.jsonl")));
+        let keeper = tokio::spawn(m.clone().keep_copies(tasks.clone()));
+        m.backup(100, false).await.unwrap();
+        for _ in 0..200 {
+            if lab.newest().await["copy"]["state"] == "copied" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(lab.newest().await["copy"]["state"], "copied");
+        assert_eq!(tasks.list().len(), 1);
+        keeper.abort();
+    }
+}

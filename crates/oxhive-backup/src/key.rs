@@ -147,10 +147,12 @@ impl RecoveryKey {
         Ok(f.sync_all()?)
     }
 
-    /// `typed` is what the person kept. Until it matches, nothing can be created with this key.
-    pub fn confirm(self, typed: &str) -> Result<Confirmed> {
-        ensure!(Self::parse(typed)?.0 == self.0, "that is not the recovery key that was shown");
-        Ok(Confirmed(self))
+    /// `typed` is what the person kept. Until it matches, nothing can be created with this key;
+    /// after a mistake it can be tried again.
+    pub fn confirm(&self, typed: &str) -> Result<Confirmed> {
+        let typed = Self::parse(typed)?;
+        ensure!(typed.0 == self.0, "that is not the recovery key that was shown");
+        Ok(Confirmed(typed))
     }
 
     fn plain(text: &str) -> Zeroizing<String> {

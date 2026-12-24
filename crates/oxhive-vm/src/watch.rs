@@ -106,7 +106,7 @@ async fn backups(app: &App, pending: &Pending) -> Result<(Value, Option<Value>)>
         let m = app.manager.clone();
         tokio::spawn(async move {
             let all = m.backups().await?;
-            let (dir, data) = (PathBuf::from(all["location"].as_str().unwrap_or_default()), m.data.clone());
+            let (dir, data) = (m.backup_dir(), m.data.clone());
             let drive = tokio::task::spawn_blocking(move || (!same_drive(&dir, &data)).then(|| space("backups", dir)).flatten()).await?;
             Ok((summary(&all), drive))
         })

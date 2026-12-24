@@ -55,6 +55,21 @@ To receive machines, a node needs an address for the others: `oxhive-vm serve --
 (or `OXHIVE_NODE_LISTEN`). Then enter the fingerprint of each node on the other, in *Paired nodes*,
 and use *Migrate…* in the menu of a machine. [How it works and what happens if it fails](docs/MIGRATION.md).
 
+### Encrypted backups and a second copy
+
+Write a long passphrase in a file with a single line, outside the folder of the backups (on Linux,
+with permissions 600), and give a folder on another drive for each repository:
+
+```sh
+oxhive-vm serve --backup-dir DIR --backup-key-file KEY \
+  --backup-copy-dir OTHER_DIR --backup-copy-key-file OTHER_KEY
+```
+
+With `oxhive run`, set `OXHIVE_BACKUP_DIR`, `OXHIVE_BACKUP_KEY_FILE`, `OXHIVE_BACKUP_COPY_DIR` and
+`OXHIVE_BACKUP_COPY_KEY_FILE` instead. Then create each repository in "Backups", which shows its
+recovery key once. **Whoever loses both the passphrase and the recovery key loses the backups.**
+To encrypt existing backups, give a new folder: the page offers to bring the previous ones.
+
 ## Limitations
 
 - Each user has a role (viewer, operator or administrator) over everything or over a list of VMs.
@@ -79,8 +94,13 @@ and use *Migrate…* in the menu of a machine. [How it works and what happens if
   back to one needs the VM stopped.
 - A backup of a running VM is what a power cut would leave: the guest recovers as it would
   after one. A restored VM is always a new one and keeps the network address it had, unless you
-  ask for another. Backups are not encrypted, and by default they are stored next to the VMs:
-  choose another drive with `--backup-dir`.
+  ask for another. By default backups are not encrypted and are stored next to the VMs: see above.
+- The second copy is made after each backup. Nothing is ever deleted there automatically, because
+  the folder may be shared with other servers: old copies are deleted by hand. A copy is only read
+  back when you ask for it.
+- A test restore starts the last backup in a temporary VM without network and with at most 2 cores
+  and 4 GiB. "Started" means that an operating system took control and went on using its disks, not
+  that its services work. It is off by default and always uses the first repository.
 - While a VM is being backed up, a write may wait for up to 10 seconds for the old contents to
   be set aside; beyond that, the backup fails and the VM goes on. That needs free space in the
   data folder, at most what the guest overwrites meanwhile.

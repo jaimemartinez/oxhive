@@ -7,7 +7,8 @@ import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./us
 import { alarming, alertsPage } from "./alerts.js";
 import { migrateAction, moveLabel, movePanel, moveProgress, nodesPage } from "./migrate.js";
 import { guestLines, importsPage, templateActions } from "./templates.js";
-import { editSecurity, followFirmware, presetField, readSecurity, restoreNote, securityFields, securityLines, securityMark, snapshotNote } from "./security.js";
+import { editSecurity, followFirmware, presetField, readSecurity, securityFields, securityLines, securityMark, snapshotNote } from "./security.js";
+import { backUp, backupMenu, backupsAlert, backupsPage, checked, copiesPage, progress } from "./backups.js";
 
 const root = document.getElementById("app");
 /** Last data received; every view draws from here. */
@@ -135,62 +136,6 @@ const deleteVm = (vm) => openDialog(`Delete ${vm.settings.name}`, [
   await run(`/vms/${vm.id}`, { method: "DELETE" });
   if (location.hash === `#/vm/${vm.id}`) go("#/");
 }, { danger: true });
-
-// ---- Backups ----
-
-const backUp = (vm) => attempt(post(`/vms/${vm.id}/backups`));
-const progress = (b) => (b.total ? Math.min(99, (b.done / b.total) * 100) : 0);
-const checked = (b) => (!b.verified ? state("stopped", "Not verified") : b.verified.damaged ? state("failed", "Damaged") : state("running", "Verified"));
-const restore = (b) => openDialog(`Restore ${b.name}`, [
-  h("p", {}, `A new machine is created as it was on ${date(b.created)}. No existing machine is changed.`),
-  field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
-  select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
-  h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
-  restoreNote(b),
-], "Restore", (f) => post(`/backups/${b.id}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new" }));
-const backupMenu = (b) => [
-  { label: "Restore…", icon: "reset", enabled: everywhere("operator"), run: () => restore(b) },
-  { label: "Verify again", icon: "search", enabled: can("operator"), run: () => attempt(post(`/backups/${b.id}/verify`)) },
-  { label: "Delete…", icon: "trash", danger: true, enabled: can("administrator"), run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected.`, "Delete", () => run(`/backups/${b.id}`, { method: "DELETE" })) },
-];
-
-function backupsPage() {
-  const detail = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), rule = h("span", { class: "grow" });
-  const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} days` : `every ${plural(n, "hour")}`);
-  const edit = () => openDialog("Automatic backups", [
-    select("Back up", "every", [["", "Never"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Every day"], [168, "Every week"]].concat([null, 6, 12, 24, 168].includes(S.backups.policy.every_hours) ? [] : [[S.backups.policy.every_hours, every(S.backups.policy.every_hours)]]), S.backups.policy.every_hours ?? ""),
-    field("Keep", "keep", { type: "number", min: 1, max: 1000, value: S.backups.policy.keep }, "copies of each machine"),
-    h("p", { class: "muted" }, "Applies to every machine. Only verified copies count, and the ones you make by hand are never deleted automatically."),
-  ], "Save", (f) => run("/backups/policy", { method: "PUT", body: { every_hours: f.get("every") ? Number(f.get("every")) : null, keep: Number(f.get("keep")) } }));
-  const list = table({
-    label: "Backups", id: (b) => b.id, menu: backupMenu,
-    columns: [
-      { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${nameOf(b.vm)}`, cell: (b) => (nameOf(b.vm) ? h("a", { href: `#/vm/${b.vm}` }, b.name) : `${b.name} (deleted)`) },
-      { id: "created", label: "Made", value: (b) => b.created, cell: (b) => date(b.created) },
-      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), cell: checked },
-      { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.automatic ? "Automatic" : "Manual") },
-      { id: "size", label: "Disks", num: true, hide: "medium", value: (b) => b.size, cell: (b) => bytes(b.size) },
-      { id: "read", label: "Data", num: true, hide: "narrow", value: (b) => b.read, cell: (b) => bytes(b.read) },
-      { id: "added", label: "Space added", num: true, hide: "narrow", value: (b) => b.added, cell: (b) => (b.added === null ? "" : bytes(b.added)) },
-      { id: "more", label: "", value: () => 0, cell: (b) => menuButton(() => backupMenu(b), `Actions for ${b.id}`) },
-    ],
-    empty: () => h("p", {}, "There are no backups yet. Open a machine to make its first one."),
-  });
-  return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Backups"), detail)), notes,
-      h("div", { class: "bar" }, h("h2", {}, "Automatic"), rule, everywhere("administrator") && btn("Change", edit, "plain")), list.el],
-    update() {
-      const b = S.backups;
-      detail.textContent = b.error ? "Not available" : b.location ? `Stored in ${b.location}` : "Of the machines you can use";
-      const warnings = b.error ? [b.error] : [
-        ...(b.beside_machines ? ["The backups are in the same folder as the machines, so a broken drive would take both. Choose another drive with --backup-dir."] : []),
-        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
-      if (notes.dataset.key !== warnings.join()) { notes.dataset.key = warnings.join(); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
-      rule.textContent = b.policy.every_hours ? `Every machine, ${every(b.policy.every_hours)}, keeping ${b.policy.keep}` : "Off";
-      list.set(b.items);
-    },
-  };
-}
 
 // ---- What can be done with a machine: the same list feeds buttons, menus and search ----
 
@@ -351,7 +296,7 @@ function vmPage(id) {
 
   function drawCopies(vm) {
     const mine = S.backups.items.filter((b) => b.vm === id), b = vm.backup;
-    const key = JSON.stringify([b, mine.map((x) => [x.id, x.verified]), vm.disks.length]);
+    const key = JSON.stringify([b, mine.map((x) => [x.id, x.verified, x.trial?.outcome, x.copy]), vm.disks.length]);
     if (key === copiesKey) return;
     const focused = copies.contains(document.activeElement);
     copiesKey = key;
@@ -602,7 +547,7 @@ function sidebar() {
       if (focused) vms.querySelector(`a[href="${focused}"]`)?.focus();
     }
     const [, imports, backups, cluster, modules, nodes, alerts, users] = [...more.querySelectorAll(".badge")];
-    backups.hidden = !(S.backups.error || S.backups.unreadable.length || S.backups.items.some((b) => b.verified?.damaged));
+    backups.hidden = !backupsAlert(S.backups);
     cluster.hidden = !(S.cluster.state === "error" || S.cluster.data?.quorum === false);
     modules.hidden = !(S.modules.state === "error" || S.modules.data?.modules.some((m) => m.state === "failed"));
     alerts.hidden = !everywhere() || !alarming(S.alerts);
@@ -665,7 +610,7 @@ function route() {
   page?.stop?.();
   const hash = location.hash || "#/";
   const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
+  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage(S, nameOf) : hash === "#/backups/copy" && everywhere() ? copiesPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");

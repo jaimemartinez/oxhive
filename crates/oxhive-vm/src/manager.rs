@@ -25,12 +25,18 @@ mod autostart;
 mod backup;
 mod import;
 mod migrate;
+mod second_copy;
 mod security;
 mod template;
+mod trial;
+mod vault;
 pub use backup::Policy;
 pub use import::{NewImport, check_image_name};
 pub use migrate::Trip;
 pub use template::{NewClone, free_space};
+pub use trial::TrialPolicy;
+pub use vault::{Place, Places};
+use vault::Vault;
 
 const SAMPLE_SECS: u64 = 5;
 const SAMPLES: usize = 120;
@@ -149,7 +155,10 @@ pub enum Button {
 
 pub struct Manager {
     pub data: PathBuf,
-    backup_dir: PathBuf,
+    first: Arc<Vault>,
+    second: Option<Arc<Vault>>,
+    copies: second_copy::Copies,
+    trials: trial::Trials,
     backup_turn: tokio::sync::Mutex<()>,
     copy_turn: tokio::sync::Mutex<()>,
     /// Images being converted, by name.
@@ -229,6 +238,11 @@ impl Entry {
 
 impl Manager {
     pub fn new(data: PathBuf, backup_dir: PathBuf, tools: Tools, accel: Vec<String>) -> anyhow::Result<Arc<Self>> {
+        Self::with_backups(data, Places { first: backup_dir, ..Default::default() }, tools, accel)
+    }
+
+    pub fn with_backups(data: PathBuf, places: Places, tools: Tools, accel: Vec<String>) -> anyhow::Result<Arc<Self>> {
+        let (first, second) = Vault::both(&data, places)?;
         for d in ["vms", "iso", "import"] {
             std::fs::create_dir_all(data.join(d))?;
         }
@@ -266,8 +280,11 @@ impl Manager {
         Ok(Arc::new(Self {
             nodes: Nodes::load(&data)?,
             moves: Mutex::new(moves),
+            copies: second_copy::Copies::load(&data, second.as_deref()),
+            trials: trial::Trials::load(&data),
             data,
-            backup_dir,
+            first,
+            second,
             backup_turn: Default::default(),
             copy_turn: Default::default(),
             imports: Default::default(),
@@ -469,6 +486,8 @@ impl Manager {
 
     /// Releases the QEMU connections so that another process can take control.
     pub async fn disconnect(&self) {
+        self.copies.cancel();
+        self.trials.cancel();
         for e in self.entries() {
             e.qmp.lock().await.close();
         }

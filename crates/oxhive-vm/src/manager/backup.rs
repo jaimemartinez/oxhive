@@ -8,7 +8,7 @@ use super::*;
 use crate::tasks::{Tasks, now};
 use anyhow::{bail, ensure};
 use futures_util::future::try_join_all;
-use oxhive_backup::{Backup, Meta, Repo, Source, Verified, nbd};
+use oxhive_backup::{Backup, Listed, Meta, Repo, Report, Source, Verified, nbd};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -108,13 +108,13 @@ impl Default for Policy {
 
 /// QEMU without a machine: it only opens disks and shares them with us.
 pub(super) struct Helper {
-    child: tokio::process::Child,
+    pub(super) child: tokio::process::Child,
     endpoint: Endpoint,
     qmp: qmp::Connection,
     dir: PathBuf,
 }
 
-fn helper_name(dir: &Path) -> String {
+pub(super) fn helper_name(dir: &Path) -> String {
     format!("oxhive-helper-{}", dir.file_name().unwrap_or_default().to_string_lossy())
 }
 
@@ -177,7 +177,11 @@ impl Helper {
         Ok(())
     }
 
-    fn log(&self) -> String {
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(super) fn log(&self) -> String {
         let text = std::fs::read(self.dir.join("helper.log")).unwrap_or_default();
         String::from_utf8_lossy(&text).trim().to_string()
     }
@@ -186,6 +190,24 @@ impl Helper {
 /// A single error message from work done in its own thread.
 pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
     tokio::task::spawn_blocking(f).await.context("internal failure")?
+}
+
+pub(super) fn damage(r: &Report) -> anyhow::Result<()> {
+    if let Some(d) = r.damage.first() {
+        bail!("The backup is damaged in {} places, the first in {} at byte {}. A new backup may repair it", r.damage.len(), d.disk, d.offset);
+    }
+    Ok(())
+}
+
+/// What the interface shows of a backup.
+pub(super) fn item(l: Listed) -> Value {
+    let b = l.backup;
+    let size: u64 = b.disks.iter().filter(|d| is_disk(&d.name)).map(|d| d.size).sum();
+    json!({
+        "id": b.id, "vm": b.meta.owner.parse::<u32>().ok(), "name": b.meta.label, "created": b.created,
+        "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
+        "tpm": b.disks.iter().any(|d| d.name == TPM),
+    })
 }
 
 fn bytes_source(name: &str, data: Vec<u8>) -> Source<'static> {
@@ -212,24 +234,9 @@ impl Entry {
 impl Manager {
     // ---- Repository ----
 
-    /// If the repository existed and is not there, its drive is probably not mounted: creating
-    /// another one in its place would hide the problem.
-    fn open_repo(&self) -> anyhow::Result<Repo> {
-        let (dir, mark) = (&self.backup_dir, self.data.join("backup-location"));
-        let known = std::fs::read_to_string(&mark).is_ok_and(|t| Path::new(&t) == dir);
-        if known && !dir.join("format.json").is_file() {
-            bail!("The backups are not in {}: is that drive connected?", dir.display());
-        }
-        let repo = Repo::open(dir)?;
-        if !known {
-            write_atomic(&mark, dir.to_string_lossy().as_bytes())?;
-        }
-        Ok(repo)
-    }
-
-    async fn repo<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Repo) -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
-        let this = self.clone();
-        blocking(move || f(&this.open_repo()?)).await
+    pub(super) async fn repo<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Repo) -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+        let first = self.first.clone();
+        blocking(move || f(&*first.get()?)).await
     }
 
     pub fn backup_policy(&self) -> Policy {
@@ -248,32 +255,42 @@ impl Manager {
         let items: Vec<Value> = good
             .into_iter()
             .map(|l| {
-                let b = l.backup;
-                let size: u64 = b.disks.iter().filter(|d| is_disk(&d.name)).map(|d| d.size).sum();
-                json!({
-                    "id": b.id, "vm": b.meta.owner.parse::<u32>().ok(), "name": b.meta.label, "created": b.created,
-                    "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
-                    "tpm": b.disks.iter().any(|d| d.name == TPM),
-                })
+                let (copy, trial) = (self.copy_state(&l.backup.id), self.trial_state(&l.backup.id));
+                let mut v = item(l);
+                (v["copy"], v["trial"]) = (copy, trial);
+                v
             })
             .collect();
-        Ok(json!({
-            "location": self.backup_dir, "beside_machines": self.backup_dir.starts_with(&self.data),
-            "policy": self.backup_policy(), "unreadable": unreadable, "items": items,
-        }))
+        Ok(json!({ "unreadable": unreadable, "items": items }))
     }
 
-    pub async fn verify_backup(self: &Arc<Self>, id: String) -> Result<()> {
-        let report = self.repo(move |r| r.verify(&id, &mut |_| Ok(()))).await?;
-        if let Some(d) = report.damage.first() {
-            let n = report.damage.len();
-            return Err(anyhow::anyhow!("The backup is damaged in {n} places, the first in {} at byte {}. A new backup may repair it", d.disk, d.offset).into());
+    /// The same with the state of everything around them. Without the drive of the backups there
+    /// is an `error` instead, because the second copy may be what is needed then.
+    pub async fn backups_page(self: &Arc<Self>) -> Result<Value> {
+        let mut v = match self.backups().await {
+            Ok(v) => v,
+            Err(e) => json!({ "error": e.message, "unreadable": [], "items": [] }),
+        };
+        let dir = &self.first.dir;
+        (v["location"], v["beside_machines"]) = (json!(dir), json!(dir.starts_with(&self.data)));
+        (v["policy"], v["trials"]) = (json!(self.backup_policy()), json!(self.trial_policy()));
+        v["repositories"] = self.repositories().await?;
+        Ok(v)
+    }
+
+    pub async fn verify_backup(self: &Arc<Self>, place: Place, id: String) -> Result<()> {
+        let v = self.vault(place)?;
+        Ok(blocking(move || damage(&v.get()?.verify(&id, &mut |_| Ok(()))?)).await?)
+    }
+
+    pub async fn delete_backup(self: &Arc<Self>, place: Place, id: String) -> Result<()> {
+        let v = self.vault(place)?;
+        let b = id.clone();
+        blocking(move || { let r = v.get()?; r.delete(&b)?; r.clean() }).await?;
+        if place == Place::First {
+            self.forget_trials(|t| t == id);
         }
         Ok(())
-    }
-
-    pub async fn delete_backup(self: &Arc<Self>, id: String) -> Result<()> {
-        Ok(self.repo(move |r| { r.delete(&id)?; r.clean() }).await.map(|_| ())?)
     }
 
     // ---- Reading the disks ----
@@ -289,12 +306,40 @@ impl Manager {
     }
 
     async fn open_helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
+        let mut h = self.launch_helper(dir, |qmp| ["-machine", "none", "-nodefaults", "-display", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await?;
+        let mut nodes = vec![];
+        for (i, image) in images.iter().enumerate() {
+            let node = format!("image{i}");
+            let file = json!({ "driver": "file", "filename": image.to_string_lossy() });
+            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "file": file }))).await?;
+            nodes.push(node);
+        }
+        let address = share_address(dir)?;
+        for (cmd, args) in share_commands(&address, &nodes, writable) {
+            h.exec(cmd, Some(args)).await?;
+        }
+        Ok((h, address))
+    }
+
+    /// A QEMU of our own in `dir`, which does not outlive us: if we die, the next server closes it.
+    pub(super) async fn launch_helper(&self, dir: &Path, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
+        for _ in 0..4 {
+            match self.launch_helper_once(dir, &args).await {
+                Err(e) if port_taken(&format!("{e:#}")) => {}
+                done => return done,
+            }
+        }
+        self.launch_helper_once(dir, &args).await
+    }
+
+    async fn launch_helper_once(&self, dir: &Path, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
         kill_stray_helper(dir);
         let endpoint = Self::endpoint_in(dir, "helper.sock")?;
         let log = std::fs::File::create(dir.join("helper.log"))?;
         let mut cmd = Command::new(&self.tools.system);
         let name = helper_name(dir);
-        cmd.args(["-machine", "none", "-nodefaults", "-display", "none", "-name", &name, "-qmp", &qemu::qmp_option(&endpoint)])
+        cmd.args(["-name", &name])
+            .args(args(&endpoint))
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -311,18 +356,7 @@ impl Manager {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let mut nodes = vec![];
-        for (i, image) in images.iter().enumerate() {
-            let node = format!("image{i}");
-            let file = json!({ "driver": "file", "filename": image.to_string_lossy() });
-            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "file": file }))).await?;
-            nodes.push(node);
-        }
-        let address = share_address(dir)?;
-        for (cmd, args) in share_commands(&address, &nodes, writable) {
-            h.exec(cmd, Some(args)).await?;
-        }
-        Ok((h, address))
+        Ok(h)
     }
 
     fn fleece(&self, id: u32, disk: usize) -> PathBuf {
@@ -475,7 +509,8 @@ impl Manager {
         let e = self.entry(id)?;
         let backup = self.copy(&e, automatic).await?;
         let bid = backup.id.clone();
-        self.verify_backup(bid.clone()).await?;
+        self.verify_backup(Place::First, bid).await?;
+        self.copies.wake.notify_one();
         if automatic {
             self.prune(id).await?;
         }
@@ -540,12 +575,22 @@ impl Manager {
         Ok(())
     }
 
+    pub fn backup_dir(&self) -> PathBuf {
+        self.first.dir.clone()
+    }
+
     /// Creates a new machine from a backup. An existing one is never overwritten.
     pub async fn restore_backup(self: &Arc<Self>, backup: String, id: Option<u32>, new_address: bool) -> Result<u32> {
+        self.restore_from(Place::First, backup, id, new_address).await
+    }
+
+    /// The second copy is enough by itself, even if the first repository is lost.
+    pub async fn restore_from(self: &Arc<Self>, place: Place, backup: String, id: Option<u32>, new_address: bool) -> Result<u32> {
         if let Some(id) = id {
             self.pick_id(Some(id))?;
         }
-        let b = self.repo(move |r| r.get(&backup)).await?;
+        let repo = { let v = self.vault(place)?; blocking(move || v.get()).await? };
+        let b = { let repo = repo.clone(); blocking(move || repo.get(&backup)).await? };
         let mut vm: Vm = serde_json::from_value(b.meta.config.clone()).context("the backup is from an incompatible version")?;
         vm.settings.validate()?;
         vm.address_of = (!new_address).then(|| vm.address_of.unwrap_or(vm.id));
@@ -555,7 +600,7 @@ impl Manager {
         // Built in a separate folder: it only becomes a machine once it is complete.
         let dir = self.data.join("vms").join(format!(".restore-{}", crate::auth::random_hex(6)?));
         std::fs::create_dir(&dir)?;
-        let done = self.fill(&dir, &b, &vm).await;
+        let done = self.fill(&dir, repo, &b, &vm, Default::default()).await;
         let done = match done {
             Ok(()) => self.adopt_restored(&dir, vm, id).await,
             Err(e) => Err(e.into()),
@@ -567,7 +612,7 @@ impl Manager {
         done
     }
 
-    async fn fill(self: &Arc<Self>, dir: &Path, b: &Backup, vm: &Vm) -> anyhow::Result<()> {
+    pub(super) async fn fill(self: &Arc<Self>, dir: &Path, repo: Arc<Repo>, b: &Backup, vm: &Vm, busy: Arc<Busy>) -> anyhow::Result<()> {
         let disks: Vec<_> = b.disks.iter().filter(|d| is_disk(&d.name)).cloned().collect();
         ensure!(disks.len() == vm.disks.len(), "the backup does not contain all the disks");
         let mut images = vec![];
@@ -580,22 +625,27 @@ impl Manager {
         let vars = b.disks.iter().find(|d| d.name == VARS).cloned();
         let state = b.disks.iter().find(|d| d.name == TPM).cloned();
         let (vars_path, own) = (qemu::vars_path(dir), dir.to_path_buf());
-        let written = self
-            .repo(move |repo| {
-                for (i, d) in disks.iter().enumerate() {
-                    let mut c = nbd::Client::connect(&address, &format!("disk{i}"))?;
-                    repo.restore(d, &mut |at, data| c.write(at, data))?;
-                    c.flush()?;
-                }
-                if let Some(v) = vars {
-                    write_atomic(&vars_path, &repo.read_all(&v)?)?;
-                }
-                if let Some(s) = state {
-                    tpm::write(&own, &repo.read_all(&s)?)?;
-                }
-                Ok(())
-            })
-            .await;
+        let written = blocking(move || {
+            let mut done = 0;
+            for (i, d) in disks.iter().enumerate() {
+                let mut c = nbd::Client::connect(&address, &format!("disk{i}"))?;
+                repo.restore(d, &mut |at, data| {
+                    done += data.len() as u64;
+                    busy.done.store(done, Ordering::Relaxed);
+                    ensure!(!busy.cancelled(), "Cancelled");
+                    c.write(at, data)
+                })?;
+                c.flush()?;
+            }
+            if let Some(v) = vars {
+                write_atomic(&vars_path, &repo.read_all(&v)?)?;
+            }
+            if let Some(s) = state {
+                tpm::write(&own, &repo.read_all(&s)?)?;
+            }
+            Ok(())
+        })
+        .await;
         let closed = helper.close().await;
         written?;
         closed
@@ -631,22 +681,23 @@ impl Manager {
     async fn prune(self: &Arc<Self>, id: u32) -> Result<()> {
         let keep = self.backup_policy().keep as usize;
         let owner = id.to_string();
-        self.repo(move |r| {
+        let deleted = self.repo(move |r| {
             let mut good = 0;
-            let mut deleted = false;
+            let mut deleted = vec![];
             for l in r.list()?.0.into_iter().filter(|l| l.backup.meta.automatic && l.backup.meta.owner == owner) {
                 if good >= keep {
                     r.delete(&l.backup.id)?;
-                    deleted = true;
+                    deleted.push(l.backup.id);
                 }
                 good += usize::from(is_good(&l.verified));
             }
-            if deleted {
+            if !deleted.is_empty() {
                 r.clean()?;
             }
-            Ok(())
+            Ok(deleted)
         })
         .await?;
+        self.forget_trials(|t| deleted.iter().any(|d| d == t));
         Ok(())
     }
 
@@ -672,9 +723,7 @@ impl Manager {
                 }
                 let this = self.clone();
                 let task = tasks.spawn("automatic backup", Some(id), "oxhive", async move { this.backup(id, true).await });
-                while tasks.get(task).is_some_and(|t| t.ended.is_none()) {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                tasks.finished(task).await;
                 tried.insert(id, Instant::now());
             }
         }
@@ -686,7 +735,7 @@ fn is_disk(name: &str) -> bool {
     name.starts_with("disk-")
 }
 
-fn is_good(v: &Option<Verified>) -> bool {
+pub(super) fn is_good(v: &Option<Verified>) -> bool {
     v.as_ref().is_some_and(|v| v.damaged == 0)
 }
 

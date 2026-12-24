@@ -107,6 +107,23 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/backups/{backup}/verify", Backup(Operator)),
     // It creates a machine, and the ids in use would tell which others exist.
     ("POST", "/backups/{backup}/restore", Node(Operator)),
+    // It takes memory and disk from the whole node.
+    ("POST", "/backups/{backup}/trial", Node(Operator)),
+    ("POST", "/backups/{backup}/trial/cancel", Node(Operator)),
+    ("GET", "/backups/{backup}/trial/screen", Backup(Operator)),
+    ("PUT", "/backups/trials", Node(Administrator)),
+    ("POST", "/backups/previous", Node(Administrator)),
+    ("DELETE", "/backups/previous", Node(Administrator)),
+    // The second repository may also have backups of other servers.
+    ("GET", "/backups/copy", Node(Viewer)),
+    ("POST", "/backups/copy", Node(Operator)),
+    ("POST", "/backups/copy/cancel", Node(Operator)),
+    ("DELETE", "/backups/copy/{backup}", Node(Administrator)),
+    ("POST", "/backups/copy/{backup}/verify", Node(Operator)),
+    ("POST", "/backups/copy/{backup}/restore", Node(Operator)),
+    // About the keys of the backups, like about users, only a person at the browser.
+    ("POST", "/backups/key/{place}", Need::Users),
+    ("PUT", "/backups/key/{place}", Need::Users),
     // Whatever the guest has on screen may be private.
     ("GET", "/vms/{id}/screen", Vm(Operator)),
     ("POST", "/vms/{id}/input", Vm(Operator)),
@@ -261,13 +278,18 @@ pub async fn links(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<V
 }
 
 pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
-    let (mut v, access) = (app.manager.backups().await?, &me().access);
+    let (mut v, access) = (app.manager.backups_page().await?, &me().access);
     if !access.everywhere() {
-        (v["location"], v["beside_machines"], v["unreadable"]) = (Value::Null, json!(false), json!([]));
+        (v["location"], v["beside_machines"], v["unreadable"], v["repositories"]) = (Value::Null, json!(false), json!([]), Value::Null);
+        if v.get("error").is_some() {
+            v["error"] = json!("The backups are not available now");
+        }
         if let Some(items) = v["items"].as_array_mut() {
             items.retain(|b| owner_of(b, "vm").is_some_and(|id| access.sees(id)));
             // What was not added is already in the backup of someone else.
             items.iter_mut().for_each(|b| b["added"] = Value::Null);
+            // The reason may be about the drive or the backups of someone else.
+            items.iter_mut().filter_map(|b| b["copy"].as_object_mut()).for_each(|c| drop(c.remove("reason")));
         }
     }
     Ok(Json(v))

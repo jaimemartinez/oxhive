@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use oxhive_vm::{api, auth, manager::Manager, modules::Modules, qemu::{self, Tools}, tasks::Tasks, tls};
+use oxhive_vm::{api, auth, manager::{Manager, Places}, modules::Modules, qemu::{self, Tools}, tasks::Tasks, tls};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,6 +57,16 @@ enum Cmd {
         /// (default: machines can leave but not arrive)
         #[arg(long, env = "OXHIVE_NODE_LISTEN")]
         node_listen: Option<SocketAddr>,
+        /// File with the passphrase of the backups, outside their folder. The repository is then
+        /// encrypted: create it from the web interface or with `oxhive-backup init`
+        #[arg(long, env = "OXHIVE_BACKUP_KEY_FILE")]
+        backup_key_file: Option<PathBuf>,
+        /// Folder of another drive for a second copy of the backups, always encrypted
+        #[arg(long, env = "OXHIVE_BACKUP_COPY_DIR", requires = "backup_copy_key_file")]
+        backup_copy_dir: Option<PathBuf>,
+        /// File with the passphrase of the second copy
+        #[arg(long, env = "OXHIVE_BACKUP_COPY_KEY_FILE", requires = "backup_copy_dir")]
+        backup_copy_key_file: Option<PathBuf>,
         /// Status address of the supervisor
         #[arg(long, default_value = "127.0.0.1:8090")]
         supervisor: SocketAddr,
@@ -110,7 +120,7 @@ async fn main() -> Result<()> {
             auth::set_password(&data, &user, p.trim_end_matches(['\r', '\n']), drop_second_factor).map_err(|e| anyhow::anyhow!(e.message))?;
             eprintln!("Password changed; the API tokens of {user} are revoked.");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, node_listen, supervisor, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
@@ -119,11 +129,18 @@ async fn main() -> Result<()> {
 
             let tools = Tools::find(qemu_dir.as_deref())?;
             let (auth, generated) = auth::Auth::load(&data)?;
-            let backup_dir = std::path::absolute(backup_dir.unwrap_or_else(|| data.join("backups")))?;
-            let manager = Manager::new(data.clone(), backup_dir, tools, accel)?;
+            let full = |p: Option<PathBuf>| p.map(std::path::absolute).transpose();
+            let backups = Places {
+                first: full(backup_dir)?.unwrap_or_else(|| data.join("backups")),
+                first_key: full(backup_key_file)?,
+                second: full(backup_copy_dir)?.zip(full(backup_copy_key_file)?),
+            };
+            let manager = Manager::with_backups(data.clone(), backups, tools, accel)?;
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
             let monitor = tokio::spawn(manager.clone().monitor());
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
+            tokio::spawn(manager.clone().keep_copies(tasks.clone()));
+            tokio::spawn(manager.clone().schedule_trials(tasks.clone()));
             let autostart = tokio::spawn(manager.clone().autostart(tasks.clone()));
 
             let moves = tokio::spawn(manager.clone().follow_moves(tasks.clone()));

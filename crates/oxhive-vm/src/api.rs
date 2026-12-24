@@ -2,7 +2,7 @@
 
 use crate::auth::{Auth, Login, SESSION_SECS};
 use crate::error::{Error, Result};
-use crate::manager::{Input, Manager, NewClone, NewImport, Policy, Snapshot, Trip, check_image_name, free_space};
+use crate::manager::{Input, Manager, NewClone, NewImport, Place, Policy, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{Disk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::nodes::Peer;
@@ -89,6 +89,17 @@ pub fn router(app: App) -> Router {
         .route("/backups/{backup}", delete(delete_backup))
         .route("/backups/{backup}/verify", post(verify_backup))
         .route("/backups/{backup}/restore", post(restore_backup))
+        .route("/backups/{backup}/trial", post(try_backup))
+        .route("/backups/{backup}/trial/cancel", post(async |State(a): State<App>, Path(id): Path<String>| a.manager.cancel_trial(&id).map(|_| StatusCode::NO_CONTENT)))
+        .route("/backups/{backup}/trial/screen", get(trial_screen))
+        .route("/backups/trials", put(trial_policy))
+        .route("/backups/previous", post(bring_backups).delete(leave_previous))
+        .route("/backups/copy", get(async |State(a): State<App>| a.manager.copies().await.map(Json)).post(copy_backups))
+        .route("/backups/copy/cancel", post(async |State(a): State<App>| a.manager.cancel_copies().map(|_| StatusCode::NO_CONTENT)))
+        .route("/backups/copy/{backup}", delete(delete_copy))
+        .route("/backups/copy/{backup}/verify", post(verify_copy))
+        .route("/backups/copy/{backup}/restore", post(restore_copy))
+        .route("/backups/key/{place}", post(offer_key).put(create_repository))
         .route("/vms/{id}/screen", get(screen))
         .route("/vms/{id}/input", post(input))
         .route("/isos", get(list_isos))
@@ -126,6 +137,7 @@ pub fn router(app: App) -> Router {
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
+        .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
@@ -206,11 +218,11 @@ async fn backup_vm(State(app): State<App>, Path(id): Path<u32>) -> Accepted {
 }
 
 async fn verify_backup(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
-    app.run(&format!("verify backup {backup}"), None, |m| async move { m.verify_backup(backup).await })
+    app.run(&format!("verify backup {backup}"), None, |m| async move { m.verify_backup(Place::First, backup).await })
 }
 
 async fn delete_backup(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
-    app.run(&format!("delete backup {backup}"), None, |m| async move { m.delete_backup(backup).await })
+    app.run(&format!("delete backup {backup}"), None, |m| async move { m.delete_backup(Place::First, backup).await })
 }
 
 #[derive(Deserialize)]
@@ -225,6 +237,69 @@ struct Restore {
 
 async fn restore_backup(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
     app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address).await.map(|_| ()) })
+}
+
+async fn try_backup(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
+    app.run(&format!("test restore of backup {backup}"), None, |m| async move { m.try_backup(backup).await })
+}
+
+async fn trial_screen(State(app): State<App>, Path(backup): Path<String>) -> Result<impl IntoResponse> {
+    Ok(([(header::CONTENT_TYPE, "image/png")], app.manager.trial_screen(&backup).await?))
+}
+
+async fn trial_policy(State(app): State<App>, Json(p): Json<TrialPolicy>) -> Accepted {
+    app.run("change automatic test restores", None, |m| async move { m.set_trial_policy(p) })
+}
+
+async fn bring_backups(State(app): State<App>) -> Accepted {
+    app.run("bring the backups of the previous repository", None, |m| async move { m.bring_backups().await })
+}
+
+async fn leave_previous(State(app): State<App>) -> Accepted {
+    app.run("leave the backups of the previous repository where they are", None, |m| async move { m.leave_previous() })
+}
+
+async fn copy_backups(State(app): State<App>) -> Accepted {
+    app.run("copy backups to the second repository", None, |m| async move { m.copy_backups().await })
+}
+
+async fn verify_copy(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
+    app.run(&format!("verify second copy {backup}"), None, |m| async move { m.verify_backup(Place::Copy, backup).await })
+}
+
+async fn delete_copy(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
+    app.run(&format!("delete second copy {backup}"), None, |m| async move { m.delete_backup(Place::Copy, backup).await })
+}
+
+async fn restore_copy(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
+    app.run(&format!("restore second copy {backup}"), None, |m| async move { m.restore_from(Place::Copy, backup, r.id, r.new_address).await.map(|_| ()) })
+}
+
+/// To create an encrypted repository where there is none. The recovery key is given only in the
+/// reply to the first request, and nothing is created until the second one brings it back.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewRepository {
+    #[serde(default)]
+    recovery: String,
+    /// Accepts that the repository there was before is lost.
+    #[serde(default)]
+    again: bool,
+}
+
+/// The key is only for the session that asked for it.
+fn asking() -> String {
+    let me = me();
+    format!("{} {}", me.user, me.session.as_deref().unwrap_or_default())
+}
+
+async fn offer_key(State(app): State<App>, Path(place): Path<Place>, Json(b): Json<NewRepository>) -> Result<Json<Value>> {
+    Ok(Json(json!({ "recovery": app.manager.offer_key(place, asking(), b.again).await? })))
+}
+
+async fn create_repository(State(app): State<App>, Path(place): Path<Place>, Json(b): Json<NewRepository>) -> Accepted {
+    let by = asking();
+    app.run("create encrypted backup repository", None, |m| async move { m.create_repository(place, by, b.recovery, b.again).await })
 }
 
 async fn backup_policy(State(app): State<App>, Json(p): Json<Policy>) -> Accepted {

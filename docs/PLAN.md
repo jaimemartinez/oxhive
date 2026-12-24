@@ -71,8 +71,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)) | 4 | Done with emulation on Windows; untested on Linux, with KVM and between two real servers |
 | Cluster | High availability | Leases with epochs, no double start | 4 | Pending |
 | Protection | Backups | Always complete, deduplicated, verified by reading them back; manual or scheduled | 4 | Done |
-| Protection | Backup encryption and second copies | With the key outside the repository; library and command, not in the interface yet | 4 | In progress |
-| Protection | Automatic test restore | Boots the backup in isolation and confirms it | 4 | Pending |
+| Protection | Backup encryption and second copies | With the key outside the repository; a second repository with its own key, after each backup. Not tested yet with a real network drive | 4 | Done |
+| Protection | Automatic test restore | Boots the backup without network and says whether a system starts, not whether it works. Tested with a small Linux, without KVM; not yet with Windows | 4 | In progress |
 | Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place; a route without a declared permission is refused | 5 | Done |
 | Administration | Built-in HTTPS | Remote access without a separate proxy; own certificate, reloaded when it changes, or a self-signed one that renews itself | 5 | Done |

@@ -465,9 +465,9 @@ fn the_prior_check_gives_every_reason() {
         o.used = 1 << 60;
         o.vm.settings.memory_mib = 1 << 20;
         let (version, _) = lab.a.m().versions().await.unwrap();
-        o.live = Some(Live { version: (version.0 + 1, 0), machine: "pc-q35-99.0".into(), accel: "kvm".into(), cpu: "max".into(), processor: Processor { model: "Other".into(), features: String::new() }, running: true });
+        o.live = Some(Live { version: (version.0 + 1, 0), machine: "pc-q35-99.0".into(), accel: "hvf".into(), cpu: "max".into(), processor: Processor { model: "Other".into(), features: String::new() }, running: true });
         let all = lab.b.m().objections(&o).await.join("\n");
-        for part in ["space", "memory", "the same version", "pc-q35-99.0", "kvm", "processors are different"] {
+        for part in ["space", "memory", "the same version", "pc-q35-99.0", "hvf", "processors are different"] {
             assert!(all.contains(part), "{part}: {all}");
         }
     });

@@ -76,6 +76,12 @@ impl Tasks {
         self.list.lock().unwrap().iter().find(|t| t.id == id).cloned()
     }
 
+    pub async fn finished(&self, id: u64) {
+        while self.get(id).is_some_and(|t| t.ended.is_none()) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
     /// Runs the operation detached from the HTTP request: it completes even if the client leaves.
     pub fn spawn<F, T: Summary>(self: &Arc<Self>, action: &str, vm: Option<u32>, user: &str, work: F) -> u64
     where

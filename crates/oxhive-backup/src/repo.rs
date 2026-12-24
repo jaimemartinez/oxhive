@@ -96,6 +96,8 @@ pub struct Listed {
     pub backup: Backup,
     /// `None` until its contents have been read back once.
     pub verified: Option<Verified>,
+    /// The same for a backup and all its copies, whatever repository they are in.
+    pub origin: String,
 }
 
 #[derive(Debug)]
@@ -395,10 +397,10 @@ impl Repo {
     pub fn list(&self) -> Result<(Vec<Listed>, Vec<String>)> {
         let (mut good, mut bad) = (vec![], vec![]);
         for id in self.ids()? {
-            match self.get(&id) {
-                Ok(backup) => {
+            match self.record(&id) {
+                Ok((backup, origin)) => {
                     let verified = self.verified(&id);
-                    good.push(Listed { backup, verified });
+                    good.push(Listed { backup, verified, origin });
                 }
                 // Deleted while we were listing.
                 Err(_) if !self.manifest_path(&id)?.exists() => {}
