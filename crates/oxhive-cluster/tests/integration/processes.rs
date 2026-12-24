@@ -142,7 +142,12 @@ fn three_processes() {
     // Write on one, see it on another.
     let c_id = c.status()["id"].as_u64().unwrap();
     let path = format!("/v1/nodes/{c_id}/maintenance");
-    assert_eq!(b.api("PUT", &path, Some(json!({"active": true}))).0, 204);
+    // On a slow disk the answer may be "uncertain" (504), which asks to look and repeat.
+    wait_until("the maintenance is accepted", || match b.api("PUT", &path, Some(json!({"active": true}))).0 {
+        204 => true,
+        504 => false,
+        other => panic!("{other}"),
+    });
     let in_maintenance = |p: &Process| {
         let e = p.status();
         e["nodes"].as_array().unwrap().iter().any(|n| n["id"] == c_id && n["maintenance"] == true)
