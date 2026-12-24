@@ -20,6 +20,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-placement` | Decides and explains which node each VM goes to | — |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
 | `oxhive-backup` | Deduplicated and verified backup repository; library and command | — |
+| `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
 | `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
 
 ### Module contract
@@ -75,9 +76,10 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place | 5 | Pending |
 | Administration | Built-in HTTPS | Remote access without a separate proxy | 5 | Pending |
-| Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design | 5 | Pending |
+| Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design | 5 | Signed notifications: done; audit log pending |
 | Administration | Second factor and single sign-on (OIDC) | A single authentication path | 5 | Pending |
-| Administration | Metrics, history and alerts | Built in, and exportable to Prometheus | 5 | Pending |
+| Administration | Metrics, history and alerts | Prometheus; few alerts, told once when they start and once when they end; no data is never "all well" | 5 | Done, except long-term history; tested with fake receivers, not with a real mail server or several nodes |
+| Administration | Linux package | `.deb` with a user of its own, no privileges, and machines that outlive the service | 5 | Written, not tested on Linux yet |
 | Administration | Import VMs from other platforms | From VMDK, OVA or qcow2 | 5 | Pending |
 | Administration | Updates without stopping VMs | Module by module, with rollback | 5 | Pending |
 | Administration | Module supervision | Isolated restarts | 2 | Done |

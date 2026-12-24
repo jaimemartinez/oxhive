@@ -1,0 +1,85 @@
+# oxhive-watch
+
+Metrics for Prometheus and alerts of the node, as a separate process. It only reads: from
+`oxhive-vm`, from the supervisor and, if there is one, from the cluster, every 15 seconds and
+over loopback. If it dies, the machines and the rest go on; the interface says that nobody is
+watching.
+
+```
+oxhive-watch serve                    # the supervisor starts it by default
+oxhive-watch check                    # reads watch.toml and says whether it is valid
+```
+
+It keeps everything in `DATA/watch`: `state.json` (alerts, silences and messages not delivered
+yet), the tokens and, if you write it, `watch.toml`. [watch.example.toml](watch.example.toml)
+documents every option. Without destinations, alerts only show in the interface.
+
+## Alerts
+
+| Rule | When | Must last |
+|---|---|---|
+| `vm_stopped` | A machine that was running is stopped and nobody asked Oxhive for it, or QEMU halted it | 30 s |
+| `disk_space` | Less than 10% free, or full within 24 hours at the rate of the last 6 hours and of the last one | 5 min |
+| `backup` | A damaged backup or, with automatic backups on, none good for one and a half intervals (between 2 and 24 hours of margin) | 1 min |
+| `backup_store` | The backups, or some record, cannot be read | 10 min |
+| `module` | The supervisor gave up on a module, it failed 3 times in a row or it does not answer | 1 min |
+| `node` | Another node of the cluster does not accept connections on its cluster port, and is not in maintenance | 2 min |
+| `no_data` | `oxhive-vm`, the supervisor or the cluster do not answer | 2 min |
+
+- One message when it starts and one when it ends. What starts or ends within 30 seconds
+  travels together. The end also has to last, so that something that comes and goes is one alert.
+- Without data nothing starts and nothing ends: the alert stays, marked as "no news", and the
+  lack of data is an alert of its own. Metrics that are not known are missing, never zero.
+- A silence always has an end, 30 days at most. If it is still wrong by then, the message is sent.
+- A machine switched off from inside counts as stopped without being asked to. If it is meant to
+  be so, say it in the interface and the alert ends.
+
+## Deliveries
+
+Each destination has its own queue, in order, on disk. Retries wait from 10 seconds up to an
+hour, for 3 days; a receiver that refuses the message is given up after 8 attempts. A message
+may arrive twice if the process dies just after sending it: discard those with a repeated id.
+
+**Webhook.** A `POST` with JSON, signed as in
+[Standard Webhooks](https://www.standardwebhooks.com): `webhook-id`, `webhook-timestamp` and
+`webhook-signature: v1,` plus the HMAC-SHA256 in base64 of `id.timestamp.body`. Check the
+signature and refuse old timestamps.
+
+```json
+{"id":"…","at":1800000000,"node":"hive1","test":false,"alerts":[{"key":"vm_stopped:100",
+ "status":"started","severity":"critical","title":"…","detail":"…","started":1800000000,"ended":null}]}
+```
+
+It never follows redirects, ignores proxies and only connects to public addresses, checked
+when connecting. `allow_private` opens private networks and this machine, never link-local ones.
+
+**E-mail.** SMTP always with TLS and a checked certificate; without them, nothing is sent.
+
+Secrets are read from files when it starts. The interface only shows the host of a webhook,
+because many services put a password in the rest.
+
+## Metrics
+
+`GET /metrics` on `127.0.0.1:8094`, with the token in `DATA/watch/metrics.token`, which is good
+for nothing else. For a Prometheus on another machine, add `--metrics-listen IP:PORT`: that
+address serves the metrics and nothing else. It is not encrypted, so use a network you trust or
+an HTTPS proxy.
+
+```yaml
+scrape_configs:
+  - job_name: oxhive
+    authorization: { credentials_file: /etc/prometheus/oxhive.token }
+    static_configs: [{ targets: ["127.0.0.1:8094"] }]
+```
+
+## Limitations
+
+- If the whole node goes down, only the other nodes of its cluster can tell. Each node sends its
+  own messages: with destinations on all of them, all of them tell.
+- Destinations and rules change in the file, and need a restart of the module.
+- With the alert of `disk_space` under way, nothing new is sent if it gets worse.
+
+## Tests
+
+`cargo test -p oxhive-watch`: a made-up clock for the life of the alerts, and fake web and mail
+servers on this machine for the deliveries. Nothing leaves it.

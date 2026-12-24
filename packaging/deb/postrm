@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+fi
+
+if [ "$1" = purge ]; then
+    if command -v deb-systemd-helper >/dev/null; then
+        deb-systemd-helper purge oxhive.service oxhive-net.service >/dev/null || true
+        deb-systemd-helper unmask oxhive.service oxhive-net.service >/dev/null || true
+    fi
+    # Machines and backups are never deleted from here, nor the user that owns them.
+    if [ -e /var/lib/oxhive ]; then
+        echo "The machines and their backups are still in /var/lib/oxhive. If you are sure that you"
+        echo "do not want them, delete that folder and the user oxhive yourself."
+    fi
+fi
+exit 0

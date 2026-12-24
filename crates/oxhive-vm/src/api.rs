@@ -6,6 +6,7 @@ use crate::manager::{Input, Manager, Policy, Snapshot, VmView};
 use crate::model::{Disk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::tasks::{Task, Tasks};
+use crate::watch;
 use axum::{
     Json, Router,
     body::Body,
@@ -38,7 +39,7 @@ type Accepted = (StatusCode, Json<Value>);
 
 impl App {
     /// Runs an operation as a task and answers with its id.
-    fn run<F>(&self, action: &str, vm: Option<u32>, work: impl FnOnce(Arc<Manager>) -> F) -> Accepted
+    pub(crate) fn run<F>(&self, action: &str, vm: Option<u32>, work: impl FnOnce(Arc<Manager>) -> F) -> Accepted
     where
         F: Future<Output = Result<()>> + Send + 'static,
     {
@@ -77,6 +78,7 @@ pub fn router(app: App) -> Router {
         .route("/isos/{name}", put(upload_iso).layer(DefaultBodyLimit::disable()).delete(delete_iso))
         .route("/tasks", get(async |State(a): State<App>| Json(a.tasks.list())))
         .route("/tasks/{id}", get(get_task))
+        .merge(watch::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), require_session));
 
     let api = Router::new()
@@ -88,10 +90,12 @@ pub fn router(app: App) -> Router {
     Router::new()
         .nest("/api", api)
         .route("/healthz", get(async || "ok"))
+        .merge(watch::feed())
         .route("/", get(async || asset("text/html; charset=utf-8", include_str!("../ui/index.html"))))
         .route("/app.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/app.js"))))
         .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
+        .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
         .layer(middleware::from_fn(security_headers))

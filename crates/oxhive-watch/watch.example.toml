@@ -1,0 +1,24 @@
+# Copy it to DATA/watch/watch.toml and check it with `oxhive-watch check`. Everything is optional.
+# Paths are relative to this file. The files with secrets must not be readable by everybody.
+
+[rules]
+disabled = []                 # rules ("backup") or one subject of a rule ("vm_stopped:104")
+disk_free_percent = 10.0      # warn below this free space
+disk_full_hours = 24          # or if it will fill up within these hours at the present rate
+
+[[webhooks]]
+name = "operations"
+url = "https://hooks.example.com/oxhive"
+secret_file = "hook.secret"   # at least 16 characters; signs every message
+allow_private = false         # true: private networks, this machine and plain http://
+# ca_file = "internal-ca.pem"
+
+[[email]]
+name = "admins"
+server = "smtp.example.com"
+tls = "implicit"              # port 465; "starttls" uses 587. Never without encryption
+# port = 465
+from = "Oxhive <oxhive@example.com>"
+to = ["admins@example.com"]
+user = "oxhive@example.com"   # together with password_file; leave both out if not needed
+password_file = "mail.password"

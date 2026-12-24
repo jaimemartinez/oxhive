@@ -1,0 +1,464 @@
+//! Alerts from start to end over a made-up clock, without network.
+
+use oxhive_watch::config::{Config, Secret, Webhook};
+use oxhive_watch::engine::{Engine, Event, Failure};
+use oxhive_watch::metrics::render;
+use oxhive_watch::source::*;
+use std::collections::BTreeMap;
+
+const GIB: u64 = 1 << 30;
+const START: u64 = 1_800_000_000;
+
+fn vm(status: &str) -> Vm {
+    Vm { id: 100, name: "web".into(), status: status.into(), cores: 2, memory: GIB, disks: 1, ..Vm::default() }
+}
+
+fn feed(vms: Vec<Vm>) -> Feed {
+    let node = Node { hostname: Some("hive1".into()), version: "1".into(), uptime: 5, cores: 4, cpu_percent: 50.0, memory_total: 8 * GIB, memory_used: GIB };
+    let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB }];
+    Feed { node, stores, vms, backups: Some(Backups::default()), backups_error: None, tasks: vec![] }
+}
+
+struct Lab {
+    engine: Engine,
+    obs: Observation,
+}
+
+impl Lab {
+    fn new(vms: Vec<Vm>) -> Self {
+        Self::with(vms, true, "")
+    }
+
+    fn with(vms: Vec<Vm>, destination: bool, rules: &str) -> Self {
+        let mut config = Config::parse(rules, std::path::Path::new(".")).unwrap();
+        if destination {
+            let hook = Webhook { name: "ops".into(), url: "https://example.com/T0KEN".into(), secret_file: "x".into(), allow_private: false, ca_file: None, secret: Secret("s".into()) };
+            config.webhooks.push(hook);
+        }
+        let obs = Observation { at: START, vm: Reading::Ok(feed(vms)), supervisor: Reading::Absent, cluster: Reading::Absent };
+        let mut lab = Self { engine: Engine::new(config, false), obs };
+        lab.engine.tick(&lab.obs);
+        lab
+    }
+
+    fn feed(&mut self) -> &mut Feed {
+        let Reading::Ok(f) = &mut self.obs.vm else { panic!("no feed") };
+        f
+    }
+
+    fn status(&mut self, s: &str) {
+        self.feed().vms[0].status = s.into();
+    }
+
+    fn pass(&mut self, secs: u64) {
+        for _ in 0..secs.div_ceil(15) {
+            self.obs.at += 15;
+            self.engine.tick(&self.obs);
+        }
+    }
+
+    /// A process that died and another one that takes over from what was on disk.
+    fn restart(&mut self, away: u64) {
+        let mut e = Engine::new(self.engine.config.clone(), false);
+        e.restore(&self.engine.save()).unwrap();
+        self.engine = e;
+        self.obs.at += away;
+        self.engine.tick(&self.obs);
+    }
+
+    fn firing(&self) -> Vec<String> {
+        self.engine.firing().map(|a| a.key.clone()).collect()
+    }
+
+    /// Delivers what is waiting; one entry per message.
+    fn mail(&mut self) -> Vec<Vec<(String, String)>> {
+        let mut out = vec![];
+        while let Some(i) = self.engine.next("ops", self.obs.at) {
+            self.engine.delivered("ops", &i.message.id, Ok(()), self.obs.at, 0.0);
+            assert_eq!(i.message.node, "hive1");
+            out.push(i.message.alerts.iter().map(|e: &Event| (e.key.clone(), e.status.clone())).collect());
+        }
+        out
+    }
+}
+
+fn ev(key: &str, status: &str) -> (String, String) {
+    (key.into(), status.into())
+}
+
+#[test]
+fn one_message_when_it_starts_and_one_when_it_ends() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.pass(60);
+    l.status("stopped");
+    l.pass(15);
+    assert!(l.firing().is_empty(), "it has to last");
+    l.pass(30);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    l.pass(3600);
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "started")]]);
+    l.status("running");
+    l.pass(120);
+    assert!(l.firing().is_empty());
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "ended")]]);
+    l.pass(3600);
+    assert!(l.mail().is_empty());
+}
+
+#[test]
+fn what_was_asked_for_is_not_an_alert() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.status("stopped");
+    l.feed().vms[0].stop_asked = true;
+    l.pass(600);
+    assert!(l.firing().is_empty());
+    // The request leaves the task log, but the machine did not stop again.
+    l.feed().vms[0].stop_asked = false;
+    l.pass(600);
+    l.restart(3600);
+    l.pass(600);
+    assert!(l.firing().is_empty());
+    // Neither is one that was always stopped, nor one waiting for its automatic start.
+    let mut l = Lab::new(vec![vm("stopped")]);
+    l.pass(600);
+    assert!(l.firing().is_empty());
+    let mut l = Lab::new(vec![vm("running")]);
+    l.status("stopped");
+    l.feed().vms[0].waiting = true;
+    l.pass(600);
+    assert!(l.firing().is_empty());
+    l.feed().vms[0].waiting = false;
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"], "its automatic start failed");
+}
+
+#[test]
+fn a_flapping_condition_makes_no_noise() {
+    let mut l = Lab::new(vec![vm("running")]);
+    let module = |healthy, failures| Module { name: "net".into(), state: "running".into(), healthy: Some(healthy), restarts: 1, failures, last_exit: Some("code 1".into()) };
+    for i in 0..200 {
+        l.obs.supervisor = Reading::Ok(vec![module(i % 3 != 0, 1)]);
+        l.pass(15);
+    }
+    assert!(l.firing().is_empty() && l.mail().is_empty(), "it never lasted");
+    // One that really fails, and then comes and goes: a single start.
+    l.obs.supervisor = Reading::Ok(vec![module(false, 5)]);
+    l.pass(120);
+    assert_eq!(l.mail(), [[ev("module:net", "started")]]);
+    for i in 0..200 {
+        l.obs.supervisor = Reading::Ok(vec![if i % 5 == 0 { module(false, 5) } else { module(true, 0) }]);
+        l.pass(15);
+    }
+    assert!(l.mail().is_empty());
+    assert_eq!(l.firing(), ["module:net"]);
+    l.pass(400);
+    assert_eq!(l.mail(), [[ev("module:net", "ended")]]);
+}
+
+#[test]
+fn no_data_is_never_all_well() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.status("stopped");
+    l.pass(90);
+    l.mail();
+    let before = l.obs.vm.clone();
+    l.obs.vm = Reading::Error("no answer in time".into());
+    l.pass(600);
+    assert_eq!(l.firing(), ["no_data:vm", "vm_stopped:100"], "the old one does not end by itself");
+    assert!(l.engine.firing().any(|a| a.key == "vm_stopped:100" && a.stale));
+    assert_eq!(l.mail(), [[ev("no_data:vm", "started")]]);
+    let page = render(&l.engine, Some(&l.obs), l.obs.at);
+    assert!(page.contains("oxhive_source_up{source=\"vm\"} 0") && !page.contains("oxhive_vm_state"), "{page}");
+    assert!(!page.contains("oxhive_storage_free_bytes"));
+    let gone = Observation { vm: Reading::Absent, ..l.obs.clone() };
+    assert!(render(&l.engine, Some(&gone), l.obs.at).contains("oxhive_source_up{source=\"vm\"} 0"));
+    let page = render(&l.engine, None, l.obs.at);
+    assert!(!page.contains("source_up") && page.contains("oxhive_alerts{rule=\"no_data\"} 1"));
+    l.obs.vm = before;
+    l.pass(120);
+    assert_eq!(l.mail(), [[ev("no_data:vm", "ended")]]);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+}
+
+#[test]
+fn a_suspicion_does_not_grow_without_data_or_while_closed() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.status("stopped");
+    l.pass(15);
+    l.restart(7200);
+    assert!(l.firing().is_empty(), "nobody saw those two hours");
+    l.pass(45);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+}
+
+#[test]
+fn restarts_neither_repeat_nor_lose_messages() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.status("stopped");
+    l.pass(45);
+    // It died between noticing it and sending it.
+    l.restart(5);
+    l.pass(60);
+    let item = l.engine.next("ops", l.obs.at).unwrap();
+    l.restart(5);
+    assert_eq!(l.engine.next("ops", l.obs.at).unwrap().message, item.message, "same id, so that the receiver can tell");
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "started")]]);
+    l.restart(5);
+    l.pass(600);
+    assert!(l.mail().is_empty());
+    l.status("running");
+    l.pass(15);
+    l.restart(5);
+    l.pass(90);
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "ended")]]);
+}
+
+#[test]
+fn what_happened_while_closed_is_noticed() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.pass(30);
+    l.status("stopped");
+    l.restart(86400);
+    l.pass(90);
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "started")]]);
+}
+
+#[test]
+fn several_at_once_travel_together() {
+    let vms = (0..20).map(|i| Vm { id: 100 + i, ..vm("running") }).collect();
+    let mut l = Lab::new(vms);
+    l.feed().vms.iter_mut().for_each(|v| v.status = "stopped".into());
+    l.pass(120);
+    let mail = l.mail();
+    assert_eq!((mail.len(), mail[0].len()), (1, 20));
+}
+
+#[test]
+fn silences_have_an_end() {
+    let mut l = Lab::new(vec![vm("running")]);
+    assert!(l.engine.silence("nope", 60, "", l.obs.at).is_err());
+    assert!(l.engine.silence("vm_stopped", 0, "", l.obs.at).is_err());
+    assert!(l.engine.silence("vm_stopped", 60 * 24 * 31, "", l.obs.at).is_err());
+    // Only that machine, not the ones that start the same.
+    l.engine.silence("vm_stopped:10", 600, "", l.obs.at).unwrap();
+    let id = l.engine.silence("vm_stopped:100", 60, "moving\r\nit", l.obs.at).unwrap();
+    l.status("stopped");
+    l.pass(1800);
+    assert_eq!(l.firing(), ["vm_stopped:100"], "it is still shown");
+    assert!(l.mail().is_empty());
+    l.restart(5);
+    l.pass(1700);
+    assert!(l.mail().is_empty());
+    l.pass(200);
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "started")]], "still wrong when the silence ended");
+    assert!(!l.engine.unsilence(id));
+}
+
+#[test]
+fn a_stop_can_be_accepted() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.status("stopped");
+    l.pass(90);
+    l.mail();
+    assert!(l.engine.accept("vm_stopped:7", l.obs.at).is_err() && l.engine.accept("module:vm", l.obs.at).is_err());
+    l.engine.accept("vm_stopped:100", l.obs.at).unwrap();
+    l.pass(600);
+    assert!(l.firing().is_empty());
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "ended")]]);
+    l.status("running");
+    l.pass(60);
+    l.status("io-error");
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    assert!(l.engine.accept("vm_stopped:100", l.obs.at).is_err(), "a halted machine is not a stopped one");
+}
+
+#[test]
+fn a_deleted_machine_ends_its_alert() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.status("stopped");
+    l.pass(90);
+    l.feed().vms.clear();
+    l.pass(90);
+    assert!(l.firing().is_empty());
+}
+
+#[test]
+fn without_destinations_it_stays_pending() {
+    let mut l = Lab::with(vec![vm("running")], false, "");
+    l.status("stopped");
+    l.pass(600);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    let state = l.engine.save();
+    let mut later = Lab::new(vec![vm("stopped")]);
+    later.engine.restore(&state).unwrap();
+    later.obs.at = l.obs.at;
+    later.pass(60);
+    assert_eq!(later.mail(), [[ev("vm_stopped:100", "started")]]);
+}
+
+#[test]
+fn disk_space() {
+    let mut l = Lab::new(vec![]);
+    let free = |l: &mut Lab, gib: u64| l.feed().stores[0].free = gib * GIB;
+    // A single large copy is not a trend.
+    free(&mut l, 300);
+    l.pass(4 * 3600);
+    assert!(l.firing().is_empty());
+    // 10 GiB per hour: it is full in less than a day from 240 GiB on.
+    for i in 0..12 * 6 {
+        free(&mut l, 300 - i * 10 / 6);
+        l.pass(600);
+        if 300 - i * 10 / 6 > 245 {
+            assert!(l.firing().is_empty(), "{i}");
+        }
+    }
+    assert_eq!(l.firing(), ["disk_space:machines"]);
+    assert_eq!(l.mail().len(), 1);
+    // It stops growing: the forecast goes away.
+    l.pass(3 * 3600);
+    assert!(l.firing().is_empty());
+    l.mail();
+    // Around the threshold there is a single alert.
+    for i in 0..100 {
+        free(&mut l, if i % 2 == 0 { 99 } else { 101 });
+        l.pass(300);
+    }
+    assert_eq!(l.mail(), [[ev("disk_space:machines", "started")]]);
+    free(&mut l, 130);
+    l.pass(900);
+    assert_eq!(l.mail(), [[ev("disk_space:machines", "ended")]]);
+}
+
+#[test]
+fn backups_missing_damaged_and_unreachable() {
+    let mut l = Lab::new(vec![vm("running"), Vm { id: 101, disks: 0, ..vm("running") }]);
+    l.pass(3 * 86400);
+    assert!(l.firing().is_empty(), "nobody asked for automatic backups");
+    let set = |l: &mut Lab, b: Option<VmBackups>| {
+        l.feed().backups = Some(Backups { every_hours: Some(24), unreadable: 0, vms: b.into_iter().map(|b| (100, b)).collect::<BTreeMap<_, _>>() });
+    };
+    set(&mut l, None);
+    l.pass(35 * 3600);
+    assert!(l.firing().is_empty(), "the schedule has just been set");
+    l.pass(2 * 3600);
+    assert_eq!(l.firing(), ["backup:100"], "the one without disks does not count");
+    let at = l.obs.at;
+    set(&mut l, Some(VmBackups { good: 1, damaged: 0, last_good: Some(at), last_ok: true }));
+    l.pass(120);
+    assert!(l.firing().is_empty());
+    set(&mut l, Some(VmBackups { good: 1, damaged: 1, last_good: Some(at), last_ok: false }));
+    l.pass(120);
+    assert_eq!(l.firing(), ["backup:100"]);
+    // The drive is unplugged: another alert, and the previous one is neither ended nor renewed.
+    l.feed().backups = None;
+    l.feed().backups_error = Some("is that drive connected?".into());
+    l.pass(3600);
+    assert_eq!(l.firing(), ["backup:100", "backup_store:location"]);
+    let page = render(&l.engine, Some(&l.obs), l.obs.at);
+    assert!(page.contains("oxhive_backups_available 0") && !page.contains("oxhive_vm_backup"));
+}
+
+#[test]
+fn nodes() {
+    let mut l = Lab::new(vec![]);
+    let peer = |id, up, maintenance| Peer { id, name: format!("n{id}"), address: "a:1".into(), maintenance, up };
+    l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, nodes: vec![peer(1, true, false), peer(2, false, false), peer(3, false, true)] });
+    l.pass(300);
+    assert_eq!(l.firing(), ["node:2"], "one in maintenance is expected to go away");
+}
+
+#[test]
+fn disabled_rules() {
+    let mut l = Lab::with(vec![vm("running"), Vm { id: 101, ..vm("running") }], true, "[rules]\ndisabled=['vm_stopped:100','backup']");
+    l.feed().vms.iter_mut().for_each(|v| v.status = "stopped".into());
+    l.pass(90);
+    assert_eq!(l.firing(), ["vm_stopped:101"]);
+}
+
+#[test]
+fn a_receiver_that_is_down_gets_everything_in_order_or_it_is_admitted() {
+    let mut l = Lab::new(vec![vm("running")]);
+    let mut now = l.obs.at;
+    let down = || Err(Failure { text: "down".into(), refused: false });
+    for i in 0..300 {
+        l.status(if i % 2 == 0 { "stopped" } else { "running" });
+        l.pass(90);
+        now = l.obs.at;
+        if let Some(item) = l.engine.next("ops", now) {
+            l.engine.delivered("ops", &item.message.id, down(), now, 0.5);
+        }
+    }
+    let (stats, queued) = l.engine.delivery("ops");
+    assert!(queued <= 200 && stats.dropped > 0 && stats.error.as_deref() == Some("down"), "{queued} {}", stats.dropped);
+    l.obs.at += 7200;
+    let states: Vec<_> = l.mail().concat().into_iter().map(|e| e.1).collect();
+    assert!(states.windows(2).all(|w| w[0] != w[1]), "start and end alternate");
+    // One that refuses is not insisted on for days, and does not block the rest.
+    l.engine.test("ops", now).unwrap();
+    let mut tries = 0;
+    while let Some(i) = l.engine.next("ops", now) {
+        l.engine.delivered("ops", &i.message.id, Err(Failure { text: "code 400".into(), refused: true }), now, 0.0);
+        now += 7000;
+        tries += 1;
+    }
+    assert!(tries <= 8, "{tries}");
+}
+
+#[test]
+fn failed_tasks_are_counted_once() {
+    let mut l = Lab::new(vec![]);
+    let task = |id, ok| Task { id, started: START + id, ok };
+    l.feed().tasks = vec![task(1, Some(false)), task(2, None)];
+    let mut l2 = Lab { engine: Engine::new(Config::default(), false), obs: l.obs.clone() };
+    l2.pass(15);
+    assert_eq!(l2.engine.tasks(), (0, 0), "what was there before does not count");
+    l2.feed().tasks = vec![task(3, Some(true)), task(2, Some(false)), task(1, Some(false))];
+    l2.pass(60);
+    assert_eq!(l2.engine.tasks(), (1, 1));
+    l2.restart(100);
+    assert_eq!(l2.engine.tasks(), (1, 1));
+}
+
+#[test]
+fn the_page_follows_the_format() {
+    let mut l = Lab::new(vec![Vm { name: "a\"b\\c\nd".into(), started: Some(7), cpu_percent: 25.0, ..vm("running") }, Vm { id: 101, ..vm("unknown") }]);
+    let at = l.obs.at;
+    l.feed().backups.as_mut().unwrap().vms.insert(100, VmBackups { good: 2, damaged: 0, last_good: Some(at - 50), last_ok: true });
+    l.obs.supervisor = Reading::Ok(vec![Module { name: "vm".into(), state: "running".into(), healthy: Some(true), restarts: 3, failures: 0, last_exit: None }]);
+    let page = render(&l.engine, Some(&l.obs), at);
+    for line in [
+        r#"oxhive_vm_info{vm="100",name="a\"b\\c\nd"} 1"#,
+        r#"oxhive_vm_state{vm="100",state="running"} 1"#,
+        r#"oxhive_vm_state{vm="101",state="other"} 1"#,
+        r#"oxhive_vm_cpu_usage_ratio{vm="100"} 0.25"#,
+        r#"oxhive_vm_backup_last_good_age_seconds{vm="100"} 50"#,
+        r#"oxhive_vm_backup_last_ok{vm="100"} 1"#,
+        r#"oxhive_vm_backups{vm="101"} 0"#,
+        r#"oxhive_module_restarts_total{module="vm"} 3"#,
+        "oxhive_node_memory_total_bytes 8589934592",
+        "# TYPE oxhive_module_restarts_total counter",
+    ] {
+        assert!(page.lines().any(|l| l == line), "{line} is missing in\n{page}");
+    }
+    // Every family is declared once, before its samples, and none is split.
+    let mut seen = std::collections::HashSet::new();
+    let mut current = String::new();
+    for line in page.lines() {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            current = rest.split(' ').next().unwrap().into();
+            assert!(seen.insert(current.clone()), "{current} twice");
+        } else if !line.starts_with('#') {
+            assert_eq!(line.split(['{', ' ']).next().unwrap(), current);
+            assert!(line.rsplit(' ').next().unwrap().parse::<f64>().unwrap().is_finite());
+        }
+    }
+    assert!(!page.contains("T0KEN") && page.ends_with('\n'));
+}
+
+#[test]
+fn the_view_hides_the_address_of_the_webhook() {
+    let l = Lab::new(vec![vm("running")]);
+    let v = l.engine.view(Some(START), &l.obs.sources(), Some(false), START).to_string();
+    assert!(v.contains("example.com") && !v.contains("T0KEN"));
+}

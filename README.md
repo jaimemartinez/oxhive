@@ -8,7 +8,8 @@ Independent project at an early stage: **do not use it in production yet**.
 A single node: create, start, pause, shut down and delete VMs; add and grow disks;
 snapshots and verified backups of running or stopped VMs; a console in the browser; ISO uploads; NAT networking
 with published ports (or a bridge on Linux), with up to 8 network cards per VM; automatic start
-with the node, in order; and an activity log.
+with the node, in order; an activity log; and metrics for Prometheus and alerts by webhook or
+e-mail ([how to set them up](crates/oxhive-watch/README.md)).
 
 The cluster, placement, network and storage modules exist and are tested on their own, but
 machines do not use them yet. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
@@ -28,6 +29,9 @@ To use only the VM manager: `cargo run --release -p oxhive-vm -- serve`.
 Open http://127.0.0.1:8080. On first start, the `admin` password is printed to
 `.oxhive/logs/vm.log` (or to the terminal, if you run `oxhive-vm` directly).
 Data is stored in `.oxhive` in your home folder (change it with `--data`).
+
+On Debian and Ubuntu there is also a [package](packaging/README.md) that installs it as a
+service. It has not been tested on a real system yet.
 
 ## Limitations
 

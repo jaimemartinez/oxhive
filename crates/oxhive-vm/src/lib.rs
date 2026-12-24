@@ -7,3 +7,4 @@ pub mod modules;
 pub mod qemu;
 pub mod qmp;
 pub mod tasks;
+pub mod watch;
