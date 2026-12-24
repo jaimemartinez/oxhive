@@ -51,7 +51,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them | 4 | Pending |
 | Compute | Automatic start | Order and delay between VMs, once per boot of the node; failures are retried without holding up the rest | 4 | Done |
 | Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |
-| Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Partial |
+| Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Done |
 | Compute | Guest agent | Shutdown, IP and consistent backups | 4 | Pending |
 | Compute | Hot changes and GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
 | Compute | Confinement of each QEMU | Landlock and seccomp, as in [WordJS](WORDJS.md) | 4 | Pending |
