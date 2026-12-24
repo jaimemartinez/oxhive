@@ -91,7 +91,7 @@ impl Manager {
                     None => addresses,
                 };
                 cards.push(json!({
-                    "vm": vm.id, "network": network, "mac": vm.mac(c), "ips": addresses, "any_address": any_address,
+                    "vm": vm.id, "name": crate::seed::hostname_from(&vm.settings.name), "network": network, "mac": vm.mac(c), "ips": addresses, "any_address": any_address,
                     "dhcp_server": dhcp_server, "running": *runs || starting.contains(&vm.id),
                 }));
             }

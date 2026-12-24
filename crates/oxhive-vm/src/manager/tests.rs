@@ -37,6 +37,10 @@ async fn what_waited_for_an_old_entry_does_not_touch_the_machine_that_has_its_nu
         ("set_security", m.set_security(100, false, false).boxed()),
         ("move_disk", m.move_disk(100, 0, Some("fast".into())).boxed()),
         ("trim", m.trim(100).map(|r| r.map(drop)).boxed()),
+        ("keep_restored", m.keep_restored(100).boxed()),
+        ("go_back", m.go_back(100).boxed()),
+        ("connect_isolated", m.connect_isolated(100).boxed()),
+        ("claim_backups", m.claim_backups(100).boxed()),
     ];
     for (what, f) in &mut all {
         assert!(f.now_or_never().is_none(), "{what} did not wait");

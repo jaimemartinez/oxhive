@@ -28,11 +28,18 @@ mod brake;
 mod guest;
 mod ha;
 mod host;
+mod identity;
 mod import;
 mod measure;
 mod migrate;
 mod move_disk;
+mod clean_room;
+mod files;
 mod ports;
+mod arrive;
+pub mod feed;
+mod put_back;
+mod retain;
 mod second_copy;
 mod security;
 mod shared_copy;
@@ -43,11 +50,12 @@ mod template;
 mod tests;
 mod trial;
 mod vault;
-pub use backup::Policy;
 pub use brake::stand_guard;
 pub use host::Limits;
 pub use import::{NewImport, check_image_name};
 pub use migrate::Trip;
+pub use files::{Download, this_is_the_program};
+pub use retain::{OwnRule, Policy};
 pub use storage::free_space;
 pub use template::NewClone;
 pub use trial::TrialPolicy;
@@ -110,6 +118,10 @@ struct Entry {
     tpm_lost: AtomicBool,
     /// Set while it is being moved to or from another node.
     moving: Mutex<Option<Arc<migrate::Move>>>,
+    /// Until somebody decides, what it was restored from and what it was before.
+    restored: RwLock<Option<(put_back::Restored, Vm)>>,
+    /// It runs from a backup, and its disks do not have everything yet.
+    arriving: RwLock<Option<arrive::Arriving>>,
     guest: guest::Guest,
     /// What high availability knows of it.
     ha: ha::Mine,
@@ -130,6 +142,9 @@ pub struct VmView {
     vm: Vm,
     /// Addresses of its network cards, in order.
     macs: Vec<String>,
+    /// For each card, the address of IPv6 that its network gives it. Only if some network does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv6: Option<Vec<Option<std::net::Ipv6Addr>>>,
     status: String,
     /// It will be started automatically when its turn comes.
     waiting: bool,
@@ -144,6 +159,12 @@ pub struct VmView {
     clone: Option<Value>,
     /// The same for a disk being moved to another location of this node.
     disk_move: Option<Value>,
+    /// The same for a backup being restored over it.
+    restoring: Option<Value>,
+    /// It was restored, and it can still go back to what it was.
+    restored: Option<put_back::Restored>,
+    /// It runs from a backup: how much of its disks has arrived, and why it does not go on.
+    arriving: Option<Value>,
     /// Why it is paused, when it was not the user who paused it.
     problem: Option<String>,
     /// Initial guest configuration, without secrets.
@@ -200,7 +221,11 @@ pub struct Manager {
     copies: second_copy::Copies,
     trials: trial::Trials,
     backup_turn: tokio::sync::Mutex<()>,
+    /// Held while the rules of the backups are changed.
+    rules_turn: Mutex<()>,
     copy_turn: tokio::sync::Mutex<()>,
+    /// Places to read the files inside the backups.
+    readers: Arc<tokio::sync::Semaphore>,
     /// Images being converted, by name.
     imports: Mutex<BTreeMap<String, Arc<backup::Busy>>>,
     tools: Tools,
@@ -243,7 +268,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), guest: Default::default(), meter: Default::default(), ha: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), ha: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -259,7 +284,7 @@ impl Entry {
             None => Ok(()),
             Some(_) => Err(Error::conflict("The machine must be stopped to do this")),
         }?;
-        self.require_idle()
+        self.require_unused()
     }
 
     async fn qmp(&self, cmd: &str, args: Option<Value>) -> Result<Value> {
@@ -297,6 +322,7 @@ impl Manager {
         import::remove_partial_uploads(&data.join("import"))?;
         let storage = storage::Storage::load(&data)?;
         let moves = migrate::load(&data, &storage)?;
+        let needed = put_back::finish_all(&data.join("vms"))?;
         let mut vms = BTreeMap::new();
         for e in std::fs::read_dir(data.join("vms"))? {
             let dir = e?.path();
@@ -304,7 +330,7 @@ impl Manager {
             // A restore, a clone or an import that was cut short: it never became a machine.
             if dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with(template::HIDDEN)) {
                 // Its folder says which process it is, for the next time.
-                if template::kill_stray_copy(&dir) && ended {
+                if !needed.contains(&dir) && template::kill_stray_copy(&dir) && ended {
                     drop(template::Building(dir));
                 }
                 continue;
@@ -325,7 +351,10 @@ impl Manager {
             anyhow::ensure!(vm.id == id, "the id in {} does not match its folder", file.display());
             // VMs that kept running after the server closed; polling confirms whether they are still alive.
             let rt = std::fs::read(dir.join("runtime.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-            vms.insert(id, Entry::new(vm, rt));
+            let e = Entry::new(vm, rt);
+            *e.restored.write().unwrap() = put_back::read(&dir);
+            *e.arriving.write().unwrap() = arrive::read(&dir);
+            vms.insert(id, e);
         }
         migrate::attach(&moves, &vms);
         let ha = ha::Ha::load(&data)?;
@@ -340,7 +369,9 @@ impl Manager {
             first,
             second,
             backup_turn: Default::default(),
+            rules_turn: Default::default(),
             copy_turn: Default::default(),
+            readers: files::readers(),
             imports: Default::default(),
             tools,
             accel,
@@ -403,6 +434,7 @@ impl Manager {
         let progress = |job| busy.as_ref().filter(|b| b.job == job).map(|b| b.view());
         VmView {
             macs: vm.settings.networks.iter().map(|c| vm.mac(c)).collect(),
+            ipv6: Some(self.addresses6(&vm)).filter(|l| l.iter().any(Option::is_some)),
             waiting: self.is_waiting(vm.id),
             status: rt.as_ref().map_or("stopped".into(), |r| r.status.clone()),
             cpu_percent: rt.as_ref().map_or(0.0, |r| (r.cpu / vm.settings.cores as f32).min(100.0)),
@@ -411,6 +443,9 @@ impl Manager {
             backup: progress(backup::Job::Backup),
             clone: progress(backup::Job::Clone),
             disk_move: progress(backup::Job::Move),
+            restoring: progress(backup::Job::Restore),
+            arriving: entry.arriving_view(),
+            restored: entry.restored.read().unwrap().as_ref().map(|r| r.0.clone()),
             problem: rt.as_ref().and_then(|_| entry.problem.lock().unwrap().clone()),
             guest,
             agent: entry.guest_view(),
@@ -519,7 +554,7 @@ impl Manager {
                 };
                 let paused_itself = status == "io-error";
                 *entry.problem.lock().unwrap() = if paused_itself {
-                    storage::fault(&entry.vm(), &c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default())
+                    entry.arriving_problem().or(storage::fault(&entry.vm(), &c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default()))
                 } else {
                     None
                 };
@@ -590,6 +625,7 @@ impl Manager {
     pub async fn disconnect(&self) {
         self.copies.cancel();
         self.trials.cancel();
+        self.leave_arrivals().await;
         self.release_guests().await;
         self.save_usage().await;
         for e in self.entries() {
@@ -665,7 +701,7 @@ impl Manager {
                 files.push(self.create_disk(&dir, i, &settings.name, d).await?);
             }
             let disks = disks.iter().zip(&files).map(|(d, f)| d.at(f.place.clone())).collect();
-            let vm = Vm { id, identity: None, settings, disks, address_of: None, template: false, guest: None, next: None };
+            let vm = Vm { id, identity: None, settings, disks, address_of: None, template: false, guest: None, next: None, isolated: None };
             let entry = Entry::new(vm.clone(), None);
             self.save(&entry, vm)?;
             Ok(entry)
@@ -691,6 +727,9 @@ impl Manager {
         e.require_not_handed()?;
         self.require_free(&e)?;
         let vm = e.vm();
+        if vm.isolated.is_some() && !settings.networks.is_empty() {
+            return Err(Error::conflict("This machine is isolated until somebody decides that it can be connected: do that first"));
+        }
         settings.number_cards(&vm.settings.networks);
         self.give_macs(vm.address_of.unwrap_or(id), &mut settings, &vm.settings.networks);
         // The name, automatic start, tags and note do not concern QEMU, so they can be changed at any time.
@@ -728,13 +767,15 @@ impl Manager {
         self.require_unlinked(id)?;
         e.require_settled()?;
         // Those in other locations are deleted once the machine is gone, as soon as they can be.
-        let _held = self.hold_disks(&e.vm())?;
+        self.end_arrival(&e).await?;
+        let before = e.restored.read().unwrap().as_ref().map(|r| r.1.clone());
+        let _held = (self.hold_disks(&e.vm())?, before.map(|b| self.hold_disks(&b)).transpose()?);
         self.cancel_autostart(id);
         tpm::settle(&self.vm_dir(id)).await;
         let history = e.meter.history.hold().await?;
         // Removed from the list first so that nobody starts it half-deleted.
         self.vms.write().unwrap().remove(&id);
-        if let Err(err) = self.release_id(id).await {
+        if let Err(err) = self.release_backups(&e.vm()).and(self.release_id(id).await) {
             self.vms.write().unwrap().insert(id, e.clone());
             return Err(err);
         }
@@ -831,6 +872,7 @@ impl Manager {
     async fn bring_up(self: &Arc<Self>, e: &Arc<Entry>, until: Option<u64>) -> Result<()> {
         let id = e.vm().id;
         e.require_idle_disks()?;
+        self.settle_restore(e)?;
         self.release(e).await?;
         // It may have been deleted while we waited for our turn.
         self.entry(id)?;
@@ -864,7 +906,7 @@ impl Manager {
             return Err(Error::conflict(format!("Another running machine has the same network address, {mac}")));
         }
 
-        let drives = self.drives(&vm).await?;
+        let drives = self.drives_from(&vm, self.ready_arrival(e).await?).await?;
         let dir = self.vm_dir(id);
         self.prepare_firmware(&vm.settings, &dir)?;
         if let Some(g) = &vm.guest {

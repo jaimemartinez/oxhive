@@ -20,6 +20,20 @@ function blind(a) {
   return lost.length ? `There is no data about ${lost.join(" and ")}` : "";
 }
 
+/** The place whose space an alert is about, as the storage page names it: "" is the data folder. */
+export function placeOf(key) {
+  const [rule, id] = [key.split(":")[0], key.split(":").at(-1)];
+  return rule !== "disk_space" || id === "backups" ? null : id.startsWith("location-") ? id.slice(9) : "";
+}
+/** What can be done about an alert: what cures it, if there is something, and where to look. */
+function answer(N, x, act) {
+  const [rule, id] = [x.key.split(":")[0], x.key.split(":").at(-1)], vm = ["vm_stopped", "backup"].includes(rule) && N.vms.find((v) => String(v.id) === id), place = placeOf(x.key);
+  const a = vm && actions(vm), cure = a && (rule === "backup" ? a.backup : vm.status === "stopped" && a.start), look = vm ? { label: "Open", href: vm.href } : act;
+  if (cure && !cure.why) return { act: { label: cure.label, run: cure.run }, also: look };
+  if (place !== null && !/not available$/.test(x.title)) return { act: { label: "Free space…", run: () => freeSpace(N, place || null) }, also: act };
+  return { act: look };
+}
+
 /** What is wrong and, if nobody is watching, that. A service that is off is no alarm: it is something to know. */
 export function alertSigns(N) {
   const a = N.alerts, act = { label: "Open alerts", href: `${N.link}/alerts` }, one = (level, title, detail, more) => ({ key: `alerts:${title}`, level, path: "/alerts", title, detail, act, ...more });
@@ -28,12 +42,7 @@ export function alertSigns(N) {
   if (a.state !== "ok") return [one("warn", "The alerts service does not answer", `${a.message ?? ""}. Something may be wrong without showing here.`.replace(/^\. /, ""))];
   const why = a.data.checked && blind(a);
   return [
-    ...a.data.alerts.filter((x) => !x.silenced_until).map((x) => {
-      const [rule, id] = [x.key.split(":")[0], x.key.split(":").at(-1)], vm = ["vm_stopped", "backup"].includes(rule) && N.vms.find((v) => String(v.id) === id);
-      const a = vm && actions(vm), cure = a && (rule === "backup" ? a.backup : vm.status === "stopped" && a.start), look = vm ? { label: "Open", href: vm.href } : act;
-      return one(x.critical ? "bad" : "warn", x.title, x.stale ? `${x.detail} There is no news of it.` : x.detail, { alert: x.key, act: look,
-        ...(cure && !cure.why && { act: { label: cure.label, run: cure.run }, also: look }), ...(rule === "disk_space" && id !== "backups" && !/not available$/.test(x.title) && { act: { label: "Free space…", run: () => freeSpace(N, id.startsWith("location-") ? id.slice(9) : null) }, also: act }) });
-    }),
+    ...a.data.alerts.filter((x) => !x.silenced_until).map((x) => one(x.critical ? "bad" : "warn", x.title, x.stale ? `${x.detail} There is no news of it.` : x.detail, { alert: x.key, ...answer(N, x, act) })),
     ...(why ? [one("warn", why, "Something may be wrong without showing here.")] : []),
     ...a.data.destinations.filter((d) => d.error).map((d) => one("warn", `Alerts do not reach ${d.name}`, d.error)),
     ...(a.data.destinations.length ? [] : [one("note", "Alerts are not sent to anybody", "They are only seen by whoever opens this page.", { act: { ...act, label: "How to send them" } })])];
@@ -58,13 +67,15 @@ export function alertsPage(S) {
     ...(a.acceptable ? [{ label: "It is meant to be stopped", icon: "stop", run: () => attempt(run(`${S.base}/alerts/${encodeURIComponent(a.key)}/accept`, { method: "POST" })) }] : []),
   ];
 
+  const signature = (a) => JSON.stringify(answer(S, a)), fix = (a) => { const { act } = answer(S, a); return act && (act.run ? btn(act.label, act.run) : h("a", { class: "btn", href: act.href }, act.label)); };
   const alerts = table({
-    label: "Alerts", id: (a) => a.key, sort: "since", menu: everywhere("operator") ? menu : undefined,
+    label: "Alerts", id: (a) => a.key, sort: "state", menu: everywhere("operator") ? menu : undefined,
     columns: [
       { id: "state", label: "State", value: (a) => (a.stale ? 2 : a.critical ? 0 : 1), sig: (a) => `${a.stale} ${a.critical} ${a.silenced_until}`,
         cell: (a) => [a.stale ? state("warn", "No news") : a.critical ? state("failed", "Critical") : state("warn", "Warning"), a.silenced_until && h("small", {}, `Silenced until ${date(a.silenced_until)}`)] },
-      { id: "title", label: "Alert", value: (a) => a.title, sig: (a) => `${a.title} ${a.detail}`, cell: (a) => h("div", { class: "alert-text" }, a.title, h("small", {}, a.detail)) },
+      { id: "title", label: "Alert", value: (a) => a.title, sig: (a) => `${a.title} ${a.detail} ${signature(a)}`, cell: (a) => h("div", { class: "alert-text" }, a.title, h("small", {}, a.detail), h("div", { class: "only-narrow" }, fix(a))) },
       { id: "since", label: "Since", hide: "narrow", value: (a) => a.since, cell: (a) => date(a.since) },
+      { id: "cure", label: "", hide: "narrow", value: () => 0, sig: signature, cell: fix },
       { id: "more", label: "", value: () => 0, cell: (a) => everywhere("operator") && menuButton(() => menu(S.alerts.data?.alerts.find((x) => x.key === a.key) ?? a), `Actions for ${a.title}`) },
     ],
     empty: () => h("p", {}, "Nothing to show."),

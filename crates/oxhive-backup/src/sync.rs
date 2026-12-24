@@ -39,7 +39,7 @@ pub struct Synced {
 
 impl Repo {
     /// Copies to `to` the selected backups it lacks, newest first, and repairs the copies with
-    /// missing chunks. It never deletes anything. `progress` can cancel by failing; calling this
+    /// missing chunks. It never deletes anything. The marks that stop the rules go too. `progress` can cancel by failing; calling this
     /// again goes on from there.
     pub fn sync(&self, to: &Repo, what: &Selection, progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Synced> {
         ensure!(self.dir.canonicalize()? != to.dir.canonicalize()?, "the source and the destination are the same repository");
@@ -48,6 +48,10 @@ impl Repo {
             "the destination is not encrypted, and the source is: that must be allowed explicitly (--decrypt)"
         );
         let _locks = (self.shared()?, to.shared().context("cannot use the destination")?);
+        // First: what comes after may take hours, and whoever uses the destination may delete meanwhile.
+        for (whose, why) in self.holds()? {
+            to.hold(&whose, &why)?;
+        }
         let mut out = Synced::default();
         let mut from = vec![];
         for id in self.ids()? {
@@ -77,6 +81,10 @@ impl Repo {
                 continue;
             }
             let copy = copies.get(origin);
+            let until = self.guard(&b.id)?.until;
+            if let Some(copy) = copy {
+                to.follow_guard(&copy.id, until)?;
+            }
             if copy.is_some_and(|copy| c.whole(copy)) {
                 out.already += 1;
                 continue;
@@ -107,6 +115,7 @@ impl Repo {
                 bail!("the destination has another backup called {id}");
             }
             let made = Backup { format: to.format(), id, disks, added: c.w.added - before, origin: Some(origin.clone()), ..b.clone() };
+            to.guard_new(&made.id, until)?;
             to.write_record(&made)?;
             out.copied.push(made);
         }

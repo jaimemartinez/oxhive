@@ -78,6 +78,9 @@ pub struct Backups {
     pub every_hours: Option<u64>,
     pub unreadable: u32,
     pub vms: BTreeMap<u32, VmBackups>,
+    /// Machines whose last backups look like an attack, and why.
+    #[serde(default)]
+    pub suspicious: BTreeMap<u32, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]

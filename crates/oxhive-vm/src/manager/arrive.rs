@@ -1,0 +1,907 @@
+//! Starts a machine directly from a backup: it runs at once, and its disks arrive meanwhile.
+//!
+//! Each disk is a new one that has nothing yet. What it lacks, QEMU asks of a process of ours
+//! (`feed.rs`), which reads the backup and checks every piece. In the background QEMU copies all
+//! of it to the disk, and in the end the machine is like any other.
+//!
+//! A disk that lacks something must never be taken for a whole one: the missing parts would read
+//! as zeros. So until it is whole its header names a disk that does not exist, `MARK`, and nobody
+//! can open it unless told what is behind. It is whole when the file itself, read from outside
+//! QEMU and synced, has everything; only then is it written down and the mark taken away.
+
+use super::backup::{Helper, blocking, is_disk, own_state};
+use super::feed::{Feed, Source, State};
+use super::*;
+use crate::tasks::now;
+use anyhow::ensure;
+use oxhive_backup::{Backup, Reader, Repo, nbd};
+use std::sync::atomic::AtomicU64;
+
+pub(super) const MARK: &str = "arriving-from-backup";
+pub(super) const JOURNAL: &str = "arriving.json";
+const STATE: &str = "arrive-state.json";
+const SOCKET: &str = "arrive.sock";
+const PID: &str = "arrive.pid";
+/// While nobody attends, QEMU waits this long before it gives the machine an error and pauses it.
+const AWAY: u32 = 30;
+/// Whoever starts a machine is not kept waiting longer than this.
+const READY: Duration = Duration::from_secs(10);
+const EACH: Duration = Duration::from_secs(2);
+const PIECE: u64 = 1 << 30;
+
+/// What still has to arrive. It is on disk, so any server can go on with it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Note {
+    pub(super) backup: String,
+    /// When that backup was made.
+    created: u64,
+    since: u64,
+    /// Disks that lack something, or may.
+    left: Vec<usize>,
+    /// Of those, the ones that were checked to have everything.
+    whole: Vec<usize>,
+    /// The name of the disks to share has it, so that nobody else on this node reads them.
+    tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+}
+
+#[derive(Default)]
+struct Live {
+    done: AtomicU64,
+    trouble: Mutex<Option<String>>,
+    /// The machine may be paused because of us.
+    owed: AtomicBool,
+    /// Errors that our process has given, as of the last time.
+    failures: AtomicU64,
+    /// Copies the disks while the machine is off.
+    helper: tokio::sync::Mutex<Option<Helper>>,
+}
+
+#[derive(Clone)]
+pub(super) struct Arriving {
+    pub(super) note: Note,
+    live: Arc<Live>,
+}
+
+pub(super) fn read(dir: &Path) -> Option<Arriving> {
+    let bytes = std::fs::read(dir.join(JOURNAL)).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(note) => Some(Arriving { note, live: Default::default() }),
+        Err(e) => {
+            // Its disks still have the mark, so nobody can take them for whole ones.
+            eprintln!("Warning: {} is damaged: {e}", dir.join(JOURNAL).display());
+            None
+        }
+    }
+}
+
+pub(super) fn marked(disk: &Path) -> std::io::Result<bool> {
+    Ok(template::backing(disk)?.is_some_and(|b| b.ends_with(MARK)))
+}
+
+fn node(i: usize) -> String {
+    format!("from{i}")
+}
+
+fn job(i: usize) -> String {
+    format!("arrive{i}")
+}
+
+impl Note {
+    fn export(&self, i: usize) -> String {
+        format!("disk{i}-{}", self.tag)
+    }
+
+    /// Options of QEMU for what is behind a disk.
+    fn behind(&self, dir: &Path, i: usize) -> Value {
+        let server = match self.port {
+            Some(p) => json!({ "type": "inet", "host": "127.0.0.1", "port": p.to_string() }),
+            None => json!({ "type": "unix", "path": dir.join(SOCKET).to_string_lossy() }),
+        };
+        json!({ "driver": "nbd", "node-name": node(i), "read-only": true, "server": server, "export": self.export(i), "reconnect-delay": AWAY })
+    }
+
+    fn address(&self, dir: &Path) -> nbd::Address {
+        self.port.map_or_else(|| nbd::Address::Unix(dir.join(SOCKET)), nbd::Address::Tcp)
+    }
+}
+
+/// Blocks of one job of a disk, as QEMU tells them.
+struct Progress {
+    done: u64,
+    pending: bool,
+    failed: bool,
+}
+
+fn progress(jobs: &Value, i: usize) -> Option<Progress> {
+    let j = jobs.as_array()?.iter().find(|j| j["device"] == job(i))?;
+    Some(Progress { done: j["offset"].as_u64().unwrap_or(0), pending: j["status"] == "pending", failed: j["io-status"] != "ok" })
+}
+
+impl Entry {
+    pub(super) fn arriving(&self) -> Option<Arriving> {
+        self.arriving.read().unwrap().clone()
+    }
+
+    /// Its disks are its own already.
+    pub(super) fn require_arrived(&self) -> Result<()> {
+        match *self.arriving.read().unwrap() {
+            Some(_) => Err(Error::conflict("The disks of this machine are still arriving from its backup: wait until they are here")),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn arriving_view(&self) -> Option<Value> {
+        let a = self.arriving()?;
+        let vm = self.vm();
+        let size = |i: usize| vm.disks.get(i).map_or(0, |d| d.size_gib << 30);
+        let total: u64 = (0..vm.disks.len()).map(size).sum();
+        let here: u64 = (0..vm.disks.len()).filter(|i| !a.note.left.contains(i)).map(size).sum();
+        let done = (here + a.live.done.load(Ordering::Relaxed)).min(total);
+        Some(json!({ "backup": a.note.backup, "created": a.note.created, "since": a.note.since, "done": done, "total": total, "trouble": *a.live.trouble.lock().unwrap() }))
+    }
+
+    /// Why it is paused, if it is because of us.
+    pub(super) fn arriving_problem(&self) -> Option<String> {
+        let why = self.arriving()?.live.trouble.lock().unwrap().clone()?;
+        Some(format!("Paused: it is still running from its backup, which cannot be read now ({why}). Nothing was lost, and it goes on by itself as soon as the backup can be read"))
+    }
+}
+
+impl Manager {
+    fn user_of(&self, id: u32) -> String {
+        format!("machine {id} ({})", self.storage.server_id())
+    }
+
+    /// Creates the disks of a machine that will run from a backup, with nothing but where they
+    /// are empty. In `dir` it leaves the note that says so.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn promise_disks(self: &Arc<Self>, dir: &Path, readers: Vec<Reader>, repo: Arc<Repo>, b: &Backup, vm: &mut Vm, locations: &[Option<String>], only: &[usize], files: &mut Vec<storage::NewFile>) -> anyhow::Result<()> {
+        let count = readers.len();
+        ensure!(!only.is_empty() || count == vm.disks.len(), "the backup does not contain all the disks");
+        let which: Vec<usize> = if only.is_empty() { (0..count).collect() } else { only.to_vec() };
+        let mut zeros = vec![];
+        let mut images = vec![];
+        for (i, r) in readers.iter().enumerate().filter(|(i, _)| which.contains(i)) {
+            ensure!(r.size == vm.disks[i].size_gib << 30, "disk {i} of the backup has an unexpected size");
+            let new = self.create_as(dir, i, vm, locations).await?;
+            images.push(new.path.clone());
+            files.push(new);
+            zeros.push(r.zeros());
+        }
+        let (helper, address) = self.helper(dir, &images, true).await?;
+        let (backup, created) = (b.id.clone(), b.created);
+        let (b, own, whole) = (b.clone(), dir.to_path_buf(), only.is_empty());
+        let written = blocking(move || {
+            for (n, zeros) in zeros.into_iter().enumerate() {
+                let mut c = nbd::Client::connect(&address, &format!("disk{n}"))?;
+                for (mut at, end) in zeros {
+                    while at < end {
+                        let len = (end - at).min(PIECE);
+                        c.zero(at, len as u32)?;
+                        at += len;
+                    }
+                }
+                c.flush()?;
+            }
+            if whole { own_state(&repo, &b, &own) } else { Ok(()) }
+        })
+        .await;
+        let closed = helper.close().await;
+        written?;
+        closed?;
+        for i in &images {
+            self.set_mark(i, true).await?;
+        }
+        let note = Note { backup, created, since: now(), left: which, whole: vec![], tag: crate::auth::random_hex(16)?, port: None };
+        write_atomic(&dir.join(JOURNAL), &serde_json::to_vec(&note)?)?;
+        // Until here they kept what they read from being cleaned.
+        drop(readers);
+        Ok(())
+    }
+
+    async fn set_mark(&self, disk: &Path, on: bool) -> anyhow::Result<()> {
+        let mut args: Vec<std::ffi::OsString> = ["rebase", "-u", "-f", "qcow2", "-b", if on { MARK } else { "" }].map(Into::into).into();
+        if on {
+            args.extend(["-F", "raw"].map(Into::into));
+        }
+        args.push(disk.into());
+        qemu::img(&self.tools, args).await?;
+        let disk = disk.to_path_buf();
+        blocking(move || Ok(std::fs::OpenOptions::new().write(true).open(disk)?.sync_all()?)).await
+    }
+
+    /// Creates a machine that runs from a backup, and starts it unless told otherwise. If it is to be
+    /// isolated, without network until somebody connects it.
+    pub async fn run_backup(self: &Arc<Self>, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>, start: bool, isolated: bool) -> Result<u32> {
+        if let Some(id) = id {
+            self.pick_id(Some(id))?;
+        }
+        let (repo, b, readers) = self.open_backup(backup).await?;
+        let mut vm = self.machine_in(&b, new_address)?;
+        if isolated {
+            Self::isolate(&mut vm);
+        }
+        storage::check_choice(&locations, vm.disks.len())?;
+        let dir = self.building()?;
+        let mut files = vec![];
+        self.promise_disks(&dir.0, readers, repo, &b, &mut vm, &locations, &[], &mut files).await?;
+        let id = self.adopt_restored(&dir.0, vm, id).await?;
+        if start {
+            self.start(id).await.map_err(|e| Error { message: format!("The machine was created with number {id}, but it did not start: {}", e.message), ..e })?;
+        }
+        Ok(id)
+    }
+
+    /// The disks, open: while they are, nothing of the repository is cleaned.
+    pub(super) async fn open_backup(self: &Arc<Self>, backup: String) -> anyhow::Result<(Arc<Repo>, Backup, Vec<Reader>)> {
+        let v = self.first.clone();
+        blocking(move || {
+            let repo = v.get()?;
+            let b = repo.get(&backup)?;
+            let readers = b.disks.iter().filter(|d| is_disk(&d.name)).map(|d| Reader::open(&repo, &b, &d.name)).collect::<anyhow::Result<_>>()?;
+            Ok((repo, b, readers))
+        })
+        .await
+    }
+
+    /// Before the machine has its disks in place: from then on nobody deletes the backup.
+    pub(super) async fn enter_backup(self: &Arc<Self>, id: u32, dir: &Path) -> anyhow::Result<()> {
+        let Some(a) = read(dir) else { return Ok(()) };
+        let user = self.user_of(id);
+        self.repo(move |r| r.enter(&a.note.backup, &user)).await
+    }
+
+    fn save_note(&self, e: &Entry, note: Note) -> anyhow::Result<()> {
+        write_atomic(&self.vm_dir(e.vm().id).join(JOURNAL), &serde_json::to_vec(&note)?)?;
+        if let Some(a) = e.arriving.write().unwrap().as_mut() {
+            a.note = note;
+        }
+        Ok(())
+    }
+
+    // ---- The process that reads the backup ----
+
+    /// Whether it is there and answers. Its trouble is another matter.
+    async fn attended(&self, dir: &Path, note: &Note) -> bool {
+        let at = note.address(dir);
+        tokio::time::timeout(Duration::from_secs(3), blocking(move || at.reach())).await.is_ok_and(|r| r.is_ok())
+    }
+
+    fn feed_state(dir: &Path) -> Option<State> {
+        serde_json::from_slice(&std::fs::read(dir.join(STATE)).ok()?).ok()
+    }
+
+    fn end_feed(dir: &Path, note: &Note) {
+        if let Some(pid) = std::fs::read_to_string(dir.join(PID)).ok().and_then(|t| t.trim().parse().ok()) {
+            let tag = note.tag.clone();
+            backup::end_stray(Pid::from_u32(pid), "oxhive-vm", move |a| a.contains(&tag));
+        }
+        for f in [PID, SOCKET, STATE, "arrive.log"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+    }
+
+    /// Runs it, or leaves the one there is. It goes on without us, like the machine it serves.
+    async fn attend_arrival(self: &Arc<Self>, e: &Entry) -> anyhow::Result<()> {
+        let id = e.vm().id;
+        let dir = self.vm_dir(id);
+        let mut note = e.arriving().context("nothing is arriving")?.note;
+        if self.attended(&dir, &note).await {
+            return Ok(());
+        }
+        { let (dir, note) = (dir.clone(), note.clone()); blocking(move || { Self::end_feed(&dir, &note); Ok(()) }).await?; }
+        let mut from = vec![Source { dir: self.first.dir.clone(), key: self.first.key_file().cloned(), backup: note.backup.clone() }];
+        from.extend(self.copy_of(note.backup.clone()).await);
+        let feed = Feed { state: dir.join(STATE), note: dir.join(JOURNAL), socket: cfg!(unix).then(|| dir.join(SOCKET)), port: note.port, repos: self.first.repos().to_vec(), from, exports: note.left.iter().map(|i| (note.export(*i), format!("disk-{i}"))).collect() };
+        let mut cmd = Command::new(files::own_program()?);
+        let log = std::fs::File::create(dir.join("arrive.log"))?;
+        cmd.arg("feed").arg(serde_json::to_string(&feed)?).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+        qemu::detach(&mut cmd);
+        let mut child = cmd.spawn().context("could not run what reads the backup")?;
+        std::fs::write(dir.join(PID), child.id().unwrap_or(0).to_string())?;
+        let until = Instant::now() + READY;
+        loop {
+            if child.try_wait()?.is_some() {
+                let text = std::fs::read_to_string(dir.join("arrive.log")).unwrap_or_default();
+                anyhow::bail!("{}", text.trim().lines().last().unwrap_or("it stopped").trim_start_matches("Error: "));
+            }
+            if let Some(s) = Self::feed_state(&dir) {
+                if s.port != note.port {
+                    note.port = s.port;
+                    self.save_note(e, note.clone())?;
+                }
+                if self.attended(&dir, &note).await {
+                    break;
+                }
+            }
+            if Instant::now() > until {
+                let _ = child.kill().await;
+                anyhow::bail!("the backup does not answer");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::spawn(async move { child.wait().await });
+        Ok(())
+    }
+
+    /// The same backup in the second copy, for what is damaged or missing in the first.
+    async fn copy_of(self: &Arc<Self>, backup: String) -> Option<Source> {
+        let (first, second) = (self.first.clone(), self.second.clone()?);
+        let found = blocking(move || {
+            let origin = first.get()?.list()?.0.into_iter().find(|l| l.backup.id == backup).context("not there")?.origin;
+            let copy = second.get()?.list()?.0.into_iter().find(|l| l.origin == origin).context("not copied")?;
+            Ok(Source { dir: second.dir.clone(), key: second.key_file().cloned(), backup: copy.backup.id })
+        });
+        tokio::time::timeout(Duration::from_secs(3), found).await.ok()?.ok()
+    }
+
+    // ---- Starting and following it ----
+
+    /// With `op` held, before the machine starts: what is behind its disks is ready, or a reason.
+    pub(super) async fn ready_arrival(self: &Arc<Self>, e: &Arc<Entry>) -> Result<Vec<Option<Value>>> {
+        let vm = e.vm();
+        let mut behind = vec![None; vm.disks.len()];
+        let Some(a) = e.arriving() else { return Ok(behind) };
+        self.close_helper(&a).await;
+        let mut note = a.note;
+        for i in note.left.clone() {
+            let path = self.disk_file(&vm, i)?;
+            let has = marked(&path)?;
+            if note.whole.contains(&i) {
+                if has {
+                    self.set_mark(&path, false).await?;
+                }
+                note.left.retain(|l| *l != i);
+            } else if !has {
+                // Nobody has checked that it has everything, so it does not count as whole.
+                self.set_mark(&path, true).await?;
+            }
+        }
+        self.save_note(e, note)?;
+        if !self.settle_arrival(e).await? {
+            self.attend_arrival(e).await.map_err(|err| Error::conflict(format!("The machine is still running from its backup, which cannot be read now: {err:#}")))?;
+        }
+        if let Some(a) = e.arriving() {
+            a.live.owed.store(true, Ordering::Relaxed);
+            for i in &a.note.left {
+                behind[*i] = Some(a.note.behind(&self.vm_dir(vm.id), *i));
+            }
+        }
+        Ok(behind)
+    }
+
+    async fn close_helper(&self, a: &Arriving) {
+        if let Some(h) = a.live.helper.lock().await.take()
+            && let Err(e) = h.close().await
+        {
+            eprintln!("Warning: {e:#}");
+        }
+    }
+
+    /// If nothing is left, forgets that it came from a backup. True if so.
+    async fn settle_arrival(self: &Arc<Self>, e: &Entry) -> Result<bool> {
+        let Some(a) = e.arriving() else { return Ok(true) };
+        if !a.note.left.is_empty() {
+            return Ok(false);
+        }
+        self.end_arrival(e).await
+    }
+
+    /// Stops everything about it, without touching the disks. Only when they are whole or are
+    /// going to be deleted or set aside.
+    pub(super) async fn end_arrival(self: &Arc<Self>, e: &Entry) -> Result<bool> {
+        let Some(a) = e.arriving() else { return Ok(true) };
+        let id = e.vm().id;
+        let dir = self.vm_dir(id);
+        self.close_helper(&a).await;
+        { let (dir, note) = (dir.clone(), a.note.clone()); blocking(move || { Self::end_feed(&dir, &note); Ok(()) }).await?; }
+        if let Err(err) = std::fs::remove_file(dir.join(JOURNAL))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+        storage::sync_folder(&dir.join(JOURNAL))?;
+        *e.arriving.write().unwrap() = None;
+        let user = self.user_of(id);
+        // Without the repository, `sweep_arrivals` does it later.
+        if let Err(err) = self.repo(move |r| r.leave(&a.note.backup, &user)).await {
+            eprintln!("Backup of machine {id} could not be released yet: {err:#}");
+        }
+        Ok(true)
+    }
+
+    /// Whether the file itself has everything, seen from outside QEMU and with nothing left to write.
+    async fn has_everything(&self, disk: &Path) -> anyhow::Result<bool> {
+        #[derive(Deserialize)]
+        struct Area {
+            present: bool,
+        }
+        let file = json!({ "driver": storage::driver_of(disk), "filename": disk.to_string_lossy() });
+        let image = format!("json:{}", json!({ "driver": "qcow2", "backing": null, "file": file }));
+        let out = qemu::img(&self.tools, ["map", "-U", "--output=json", &image]).await?;
+        let all = serde_json::from_str::<Vec<Area>>(&out)?;
+        if all.is_empty() || !all.iter().all(|a| a.present) {
+            return Ok(false);
+        }
+        let disk = disk.to_path_buf();
+        // The data was written before what was just read, so this reaches it too.
+        blocking(move || Ok(std::fs::OpenOptions::new().write(true).open(disk)?.sync_all()?)).await?;
+        Ok(true)
+    }
+
+    /// One look at a machine that is arriving: starts what is missing, takes note of what ended.
+    async fn tend(self: &Arc<Self>, e: &Arc<Entry>) -> anyhow::Result<()> {
+        // Whoever holds it is starting or changing the machine: the next time.
+        let Ok(_op) = e.op.try_lock() else { return Ok(()) };
+        if e.require_unused().is_err() {
+            return Ok(());
+        }
+        let Some(a) = e.arriving() else { return Ok(()) };
+        let (vm, live) = (e.vm(), a.live.clone());
+        let dir = self.vm_dir(vm.id);
+        let running = e.runtime().is_some();
+        if !running && live.helper.lock().await.is_none() {
+            // It is also what finishes what a cut left halfway.
+            let behind = self.ready_arrival(e).await.map_err(|e| anyhow::anyhow!(e.message))?;
+            let Some(a) = e.arriving() else { return Ok(()) };
+            let helper = self.open_arriving(&dir, &vm, &a.note, &behind).await?;
+            *live.helper.lock().await = Some(helper);
+        } else if !self.attended(&dir, &a.note).await {
+            live.owed.store(true, Ordering::Relaxed);
+            self.attend_arrival(e).await?;
+        }
+        let Some(a) = e.arriving() else { return Ok(()) };
+        let state = Self::feed_state(&dir).context("what reads the backup does not say how it is")?;
+        if state.failures != live.failures.swap(state.failures, Ordering::Relaxed) {
+            live.owed.store(true, Ordering::Relaxed);
+        }
+        let well = state.trouble.is_none();
+        *live.trouble.lock().unwrap() = state.trouble;
+        let mut helper = live.helper.lock().await;
+        let mut q = Asked { e, helper: if running { None } else { helper.as_mut() } };
+        if running && well && live.owed.load(Ordering::Relaxed) {
+            if q.ask("query-status", None).await?["status"] == "io-error" {
+                q.ask("cont", None).await?;
+            }
+            live.owed.store(false, Ordering::Relaxed);
+        }
+        let jobs = q.ask("query-block-jobs", None).await?;
+        let mut note = a.note.clone();
+        let mut done = 0;
+        for i in a.note.left.clone() {
+            let device = if running { format!("disk{i}") } else { format!("image{i}") };
+            match progress(&jobs, i) {
+                Some(p) => {
+                    done += p.done;
+                    if p.pending {
+                        if running {
+                            q.ask("human-monitor-command", Some(json!({ "command-line": format!("qemu-io {device} flush") }))).await?;
+                        } else {
+                            q.ask("human-monitor-command", Some(json!({ "command-line": format!("qemu-io -n {device} flush") }))).await?;
+                        }
+                        if !note.whole.contains(&i) && self.has_everything(&self.disk_file(&vm, i).map_err(|e| anyhow::anyhow!(e.message))?).await? {
+                            note.whole.push(i);
+                            self.save_note(e, note.clone())?;
+                        }
+                        if note.whole.contains(&i) {
+                            q.ask("job-finalize", Some(json!({ "id": job(i) }))).await?;
+                        }
+                    } else if p.failed && well {
+                        q.ask("block-job-resume", Some(json!({ "device": job(i) }))).await?;
+                    }
+                }
+                // The node behind can only be removed once nobody uses it.
+                None if note.whole.contains(&i) => {
+                    q.ask("blockdev-del", Some(json!({ "node-name": node(i) }))).await?;
+                    note.left.retain(|l| *l != i);
+                    self.save_note(e, note.clone())?;
+                }
+                None => {
+                    q.ask("block-stream", Some(json!({ "device": device, "job-id": job(i), "on-error": "stop", "auto-finalize": false }))).await?;
+                }
+            }
+        }
+        live.done.store(done, Ordering::Relaxed);
+        drop(helper);
+        self.settle_arrival(e).await.map_err(|e| anyhow::anyhow!(e.message))?;
+        Ok(())
+    }
+
+    /// Without a machine: a QEMU that only copies.
+    async fn open_arriving(&self, dir: &Path, vm: &Vm, note: &Note, behind: &[Option<Value>]) -> anyhow::Result<Helper> {
+        let mut h = self.launch_helper(dir, |qmp| ["-machine", "none", "-nodefaults", "-display", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await?;
+        for i in &note.left {
+            let path = self.disk_file(vm, *i).map_err(|e| anyhow::anyhow!(e.message))?;
+            h.exec("blockdev-add", behind[*i].clone()).await?;
+            let file = json!({ "driver": storage::driver_of(&path), "filename": path.to_string_lossy() });
+            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": format!("image{i}"), "file": file, "backing": node(*i) }))).await?;
+        }
+        Ok(h)
+    }
+
+    /// The machines that run go on without us; the copies of those that are off wait for the next server.
+    pub(super) async fn leave_arrivals(&self) {
+        for e in self.entries() {
+            if let Some(a) = e.arriving() {
+                self.close_helper(&a).await;
+            }
+        }
+    }
+
+    pub async fn follow_arrivals(self: Arc<Self>) {
+        let mut swept = false;
+        loop {
+            if !swept {
+                swept = self.sweep_arrivals().await.is_ok();
+            }
+            futures_util::future::join_all(self.entries().into_iter().filter(|e| e.arriving().is_some()).map(async |e| {
+                if let Err(err) = self.tend(&e).await
+                    && let Some(a) = e.arriving()
+                {
+                    let mut t = a.live.trouble.lock().unwrap();
+                    let why = format!("{err:#}");
+                    if t.as_ref() != Some(&why) {
+                        eprintln!("The disks of machine {} do not arrive: {why}", e.vm().id);
+                        *t = Some(why);
+                    }
+                }
+            }))
+            .await;
+            tokio::time::sleep(EACH).await;
+        }
+    }
+
+    /// Releases the backups that were held for machines that no longer need them.
+    pub(super) async fn sweep_arrivals(self: &Arc<Self>) -> anyhow::Result<()> {
+        let mine = format!("({})", self.storage.server_id());
+        let this = self.clone();
+        self.repo(move |r| {
+            for l in r.list()?.0 {
+                for user in l.guard.users.keys().filter(|u| u.ends_with(&mine)) {
+                    let id = user.split(' ').nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+                    let needed = || this.is_halfway(id) || this.entry(id).ok().is_some_and(|e| e.arriving().is_some_and(|a| a.note.backup == l.backup.id));
+                    // One that is being created now is not in the list of machines yet.
+                    let _creating = this.create.blocking_lock();
+                    if !needed() {
+                        r.leave(&l.backup.id, user)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// The QEMU of the machine, or the one that copies while it is off.
+struct Asked<'a> {
+    e: &'a Entry,
+    helper: Option<&'a mut Helper>,
+}
+
+impl Asked<'_> {
+    async fn ask(&mut self, cmd: &str, args: Option<Value>) -> anyhow::Result<Value> {
+        match &mut self.helper {
+            Some(h) => h.exec(cmd, args).await,
+            None => self.e.qmp(cmd, args).await.map_err(|e| anyhow::anyhow!(e.message)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::backup::tests::Lab;
+    use super::*;
+
+    /// Different in each MiB, so that a piece out of place is noticed.
+    async fn pattern(lab: &Lab, disk: usize, mib: usize, seed: usize) {
+        for at in 0..mib {
+            lab.guest(disk, &format!("write -P {} {at}M 1M", (at * 7 + seed) % 250 + 1)).await;
+        }
+    }
+
+    /// Machine 100, off, with its contents and its backup.
+    async fn made(mib: usize) -> (Lab, String) {
+        let lab = Lab::new().await;
+        lab.0.start(100).await.unwrap();
+        pattern(&lab, 0, mib, 1).await;
+        pattern(&lab, 1, 3, 90).await;
+        lab.guest(1, "write -P 5 900M 1M").await;
+        lab.0.stop(100).await.unwrap();
+        lab.0.backup(100, false).await.unwrap();
+        let id = lab.newest().await["id"].as_str().unwrap().to_string();
+        (lab, id)
+    }
+
+    async fn tend(m: &Arc<Manager>, id: u32) {
+        m.tend(&m.entry(id).unwrap()).await.unwrap();
+    }
+
+    async fn arrived(m: &Arc<Manager>, id: u32) {
+        let until = Instant::now() + Duration::from_secs(120);
+        let e = m.entry(id).unwrap();
+        while e.arriving().is_some() {
+            assert!(Instant::now() < until, "{:?}", e.arriving_view());
+            m.tend(&e).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn status(m: &Arc<Manager>, id: u32) -> String {
+        m.entry(id).unwrap().qmp("query-status", None).await.unwrap()["status"].as_str().unwrap().into()
+    }
+
+    /// Of the disk of a running machine, without waiting for the answer: with an error QEMU holds it.
+    async fn reads(m: &Arc<Manager>, id: u32, disk: usize, value: usize, at: usize) -> bool {
+        let line = format!("qemu-io disk{disk} \"read -P {value} {at}M 1M\"");
+        let log = m.vm_dir(id).join("qemu.log");
+        let before = std::fs::read_to_string(&log).unwrap().len();
+        m.entry(id).unwrap().qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
+        let text = std::fs::read_to_string(&log).unwrap()[before..].to_string();
+        assert!(!text.contains("verification failed"), "wrong data: {text}");
+        text.contains("read 1048576")
+    }
+
+    fn feed_pid(m: &Manager, id: u32) -> Option<u32> {
+        std::fs::read_to_string(m.vm_dir(id).join(PID)).ok()?.trim().parse().ok()
+    }
+
+    fn kill(pid: u32) {
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
+        let p = sys.process(Pid::from_u32(pid)).expect("it is running");
+        p.kill();
+        p.wait();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_runs_at_once_and_ends_up_like_any_other() {
+        let (lab, b) = made(64).await;
+        let m = lab.0.clone();
+        let start = Instant::now();
+        let id = m.run_backup(b.clone(), None, false, vec![], true, false).await.unwrap();
+        println!("running after {:?}", start.elapsed());
+        assert_eq!((id, status(&m, id).await.as_str()), (101, "running"));
+        let v = m.entry(id).unwrap().arriving_view().unwrap();
+        assert_eq!((&v["trouble"], &v["done"]), (&Value::Null, &json!(0)));
+        assert!(reads(&m, id, 0, 211 + 1, 30).await && reads(&m, id, 1, 5, 900).await);
+        assert!(reads(&m, id, 0, 0, 700).await, "what was empty is empty");
+
+        // Nobody takes its disks for whole ones, nor deletes what it runs from.
+        let refused = |r: Result<()>| r.unwrap_err().message;
+        assert!(refused(m.backup(id, false).await.map(|_| ())).contains("arriving"));
+        assert!(refused(m.snapshot_create(id, "x").await.map(|_| ())).contains("arriving"));
+        assert!(refused(m.delete_backup(Place::First, b.clone()).await).contains("in use by machine 101"));
+        assert!(m.drives(&m.entry(id).unwrap().vm()).await.is_err());
+
+        // What the guest writes meanwhile is newer than what arrives.
+        m.entry(id).unwrap().qmp("human-monitor-command", Some(json!({ "command-line": "qemu-io disk0 \"write -P 222 10M 2M\"" }))).await.unwrap();
+        tend(&m, id).await;
+        arrived(&m, id).await;
+        assert!(reads(&m, id, 0, 222, 11).await && reads(&m, id, 0, 85 + 1, 12).await);
+        assert_eq!(status(&m, id).await, "running");
+        m.stop(id).await.unwrap();
+        m.start(100).await.unwrap();
+        lab.guest(0, "write -P 222 10M 2M").await;
+        m.stop(100).await.unwrap();
+        lab.same_disks(100, id).await;
+        let dir = m.vm_dir(id);
+        assert!([JOURNAL, STATE, SOCKET, PID].iter().all(|f| !dir.join(f).exists()));
+        m.delete_backup(Place::First, b).await.unwrap();
+        m.start(id).await.unwrap();
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_machine_waits_for_a_repository_that_leaves() {
+        let (lab, b) = made(40).await;
+        let m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], true, false).await.unwrap();
+        let (chunks, away) = (lab.1.join("backups/chunks"), lab.1.join("away"));
+        std::fs::rename(&chunks, &away).unwrap();
+        // Through the device of the guest it would pause; from here, at least there are no zeros.
+        assert!(!reads(&m, id, 0, 0, 35).await, "an error, not zeros");
+        let e = m.entry(id).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        while e.arriving_view().unwrap()["trouble"].is_null() {
+            assert!(Instant::now() < until);
+            tend(&m, id).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(e.arriving_problem().unwrap().contains("goes on by itself"));
+        let marked = |i: usize| marked(&m.disk_file(&e.vm(), i).unwrap()).unwrap();
+        assert!(marked(0), "it is not whole");
+        std::fs::rename(&away, &chunks).unwrap();
+        arrived(&m, id).await;
+        assert!(!marked(0) && !marked(1));
+        m.stop(id).await.unwrap();
+        lab.same_disks(100, id).await;
+        lab.end().await;
+    }
+
+    /// Kills whoever reads the backup, QEMU, and the server, at many moments.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dying_at_any_moment_leaves_no_disk_with_holes() {
+        let (lab, b) = made(200).await;
+        let mut m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], true, false).await.unwrap();
+        let mut deaths = 0;
+        for turn in 0.. {
+            let e = m.entry(id).unwrap();
+            for _ in 0..turn % 5 + 1 {
+                if e.arriving().is_some() {
+                    m.tend(&e).await.unwrap();
+                }
+            }
+            if e.arriving().is_none() {
+                break;
+            }
+            deaths += 1;
+            match turn % 4 {
+                0 => {
+                    if let Some(rt) = e.runtime() {
+                        kill(rt.pid);
+                        m.clear_runtime(&e, rt.pid);
+                    }
+                }
+                1 => feed_pid(&m, id).into_iter().for_each(kill),
+                2 => {
+                    // Off, the disks go on arriving.
+                    m.disconnect().await;
+                    m = Lab::open(&lab.1);
+                    m.adopt().await;
+                }
+                _ => {
+                    if e.runtime().is_none() {
+                        m.start(id).await.unwrap();
+                    }
+                }
+            }
+        }
+        println!("{deaths} deaths");
+        assert!(deaths > 3);
+        if m.entry(id).unwrap().runtime().is_some() {
+            m.stop(id).await.unwrap();
+        }
+        lab.same_disks(100, id).await;
+        assert!(m.repo(|r| Ok(r.list()?.0[0].guard.users.is_empty())).await.unwrap());
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disk_that_was_not_checked_is_never_whole() {
+        let (lab, b) = made(8).await;
+        let m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], false, false).await.unwrap();
+        let disk = m.disk_file(&m.entry(id).unwrap().vm(), 0).unwrap();
+        assert!(!m.has_everything(&disk).await.unwrap());
+        // As if QEMU had taken the mark away and died before writing the rest.
+        m.set_mark(&disk, false).await.unwrap();
+        m.start(id).await.unwrap();
+        assert!(marked(&disk).unwrap());
+        arrived(&m, id).await;
+        m.stop(id).await.unwrap();
+        lab.same_disks(100, id).await;
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_the_same_machine_and_back() {
+        let (lab, b) = made(8).await;
+        let m = lab.0.clone();
+        m.start(100).await.unwrap();
+        lab.guest(0, "write -P 200 0 8M").await;
+        m.stop(100).await.unwrap();
+        m.put_back(b.clone(), vec![], true).await.unwrap();
+        assert_eq!(status(&m, 100).await, "running");
+        assert!(reads(&m, 100, 0, 2, 0).await);
+        m.stop(100).await.unwrap();
+        m.go_back(100).await.unwrap();
+        assert!(m.entry(100).unwrap().arriving().is_none());
+        m.start(100).await.unwrap();
+        assert!(reads(&m, 100, 0, 200, 0).await);
+        m.stop(100).await.unwrap();
+        // Only one disk, and kept.
+        m.put_back(b, vec![0], true).await.unwrap();
+        arrived(&m, 100).await;
+        m.keep_restored(100).await.unwrap();
+        assert!(reads(&m, 100, 0, 2, 0).await && reads(&m, 100, 1, 5, 900).await);
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_the_machine_releases_the_backup() {
+        let (lab, b) = made(8).await;
+        let m = lab.0.clone();
+        let id = m.run_backup(b.clone(), None, false, vec![], true, false).await.unwrap();
+        let pid = feed_pid(&m, id).unwrap();
+        m.stop(id).await.unwrap();
+        m.delete(id).await.unwrap();
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
+        assert!(sys.process(Pid::from_u32(pid)).is_none_or(|p| p.status() == sysinfo::ProcessStatus::Zombie));
+        m.delete_backup(Place::First, b).await.unwrap();
+    }
+
+    /// `OXHIVE_TEST_SMALL` is an empty folder in a file system of about 60 MiB.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a small file system"]
+    async fn a_full_drive_makes_it_wait() {
+        let small = PathBuf::from(std::env::var_os("OXHIVE_TEST_SMALL").expect("OXHIVE_TEST_SMALL"));
+        let (lab, b) = made(48).await;
+        let m = lab.0.clone();
+        let folder = small.join("machines");
+        std::fs::create_dir(&folder).unwrap();
+        m.add_location("small", folder.to_str().unwrap()).await.unwrap();
+        // Less than what is going to arrive.
+        std::fs::write(small.join("full"), vec![1; 40 << 20]).unwrap();
+        let place = Some("small".to_string());
+        let id = m.run_backup(b, None, false, vec![place.clone(), place], true, false).await.unwrap();
+        let e = m.entry(id).unwrap();
+        for _ in 0..40 {
+            let _ = m.tend(&e).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("{} {}", status(&m, id).await, e.arriving_view().unwrap());
+        assert!(marked(&m.disk_file(&e.vm(), 0).unwrap()).unwrap(), "it is not taken for whole");
+        std::fs::remove_file(small.join("full")).unwrap();
+        arrived(&m, id).await;
+        m.stop(id).await.unwrap();
+        lab.same_disks(100, id).await;
+        m.delete(id).await.unwrap();
+        lab.end().await;
+    }
+
+    /// `OXHIVE_TEST_GIB` of data that does not compress, for the numbers of the documentation.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "only measures"]
+    async fn cost() {
+        let gib: usize = std::env::var("OXHIVE_TEST_GIB").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+        let (lab, _) = made(1).await;
+        let m = lab.0.clone();
+        let raw = lab.1.join("raw");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&raw).unwrap();
+            let mut x = 1u64;
+            for _ in 0..gib << 10 {
+                let v: Vec<u8> = (0..1 << 17).flat_map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x.to_le_bytes() }).collect();
+                f.write_all(&v).unwrap();
+            }
+        }
+        let vm = m.entry(100).unwrap().vm();
+        let disk = m.disk_file(&vm, 0).unwrap();
+        m.resize_disk(100, 0, gib as u64 + 1).await.unwrap();
+        qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "raw".as_ref(), "-O".as_ref(), "qcow2".as_ref(), raw.as_os_str(), disk.as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["resize".as_ref(), disk.as_os_str(), format!("{}G", gib + 1).as_ref()]).await.unwrap();
+        std::fs::remove_file(&raw).unwrap();
+        // It may have to be built, and that is not what is measured.
+        files::own_program().unwrap();
+        let t = Instant::now();
+        m.backup(100, false).await.unwrap();
+        println!("backup of {gib} GiB, read back: {:?}", t.elapsed());
+        let b = lab.newest().await["id"].as_str().unwrap().to_string();
+        let t = Instant::now();
+        let id = m.restore_backup(b.clone(), None, false, vec![]).await.unwrap();
+        println!("restored whole: {:?}", t.elapsed());
+        m.delete(id).await.unwrap();
+        let t = Instant::now();
+        let id = m.run_backup(b, None, false, vec![], true, false).await.unwrap();
+        println!("running from the backup: {:?}", t.elapsed());
+        let t = Instant::now();
+        let e = m.entry(id).unwrap();
+        while e.arriving().is_some() {
+            m.tend(&e).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!("its disks arrived: {:?}", t.elapsed());
+        m.stop(id).await.unwrap();
+        let t = Instant::now();
+        m.put_back(lab.newest().await["id"].as_str().unwrap().into(), vec![], true).await.unwrap();
+        println!("over the same machine, running: {:?}", t.elapsed());
+        m.stop(100).await.unwrap();
+        lab.end().await;
+    }
+}

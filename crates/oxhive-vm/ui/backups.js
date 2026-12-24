@@ -1,9 +1,13 @@
 // Backups: the list, their encryption, the second copy and the test restores.
 
-import { api, ask, attempt, btn, bytes, date, field, h, openDialog, pct, plural, run, select, state } from "./lib.js";
+import { api, ask, attempt, btn, bytes, date, field, h, icon, openDialog, pct, plural, run, select, state } from "./lib.js";
+import { editOwnRule, editPolicy, keepText, protect, protectText } from "./retain.js";
+export { editPolicy };
+import { heldNotes, isolate } from "./looks.js";
+import { putBack } from "./putback.js";
 import { restoreNote } from "./security.js";
 import { copiedField, readCopied, readyStorage } from "./storage.js";
-import { can, everywhere } from "./users.js";
+import { beyond, can, everywhere } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 import { actions } from "./machines.js";
 import { guide, onLinux, withOptions } from "./steps.js";
@@ -14,17 +18,75 @@ export const progress = (b) => (b.total ? Math.min(99, (b.done / b.total) * 100)
 /** A copy of a running machine whose guest could not be put at rest. */
 const CUT = "Consistent as after a power cut";
 const verdict = (b) => (!b.verified ? state("stopped", "Not verified") : b.verified.damaged ? state("failed", "Damaged") : state("running", "Verified"));
-export const checked = (b) => [verdict(b), b.at_rest === false && h("small", {}, CUT)].filter(Boolean);
+export const checked = (b) => [verdict(b), b.kept_because && h("small", {}, b.protected_until ? `Protected until ${date(b.protected_until)}` : "Cannot be deleted now"), b.at_rest === false && h("small", {}, CUT)].filter(Boolean);
+// Numbers of machines are used again, so a backup says whose it is. An older node does not: it goes by the number.
+const whose = (b) => b.of ?? "own";
+const numbered = (vm, of) => vm.home.backups.items.filter((b) => b.vm === vm.id && whose(b) === of).sort((a, b) => b.created - a.created);
+/** Those that are surely of this machine, the newest first. */
+export const ownBackups = (vm) => numbered(vm, "own");
+/** Those with its number made before machines had an identity. */
+export const unknownBackups = (vm) => numbered(vm, "unknown");
+export const earlierBackups = (vm) => numbered(vm, "earlier");
+/** In words, when it is not of the machine that has its number now. */
+const origin = (b, now) => (whose(b) === "earlier" ? b.deleted ? `From an earlier machine ${b.vm}, deleted on ${date(b.deleted)}` : `Of a machine ${b.vm} that is not on this node` : !now ? `Machine ${b.vm}, ${b.deleted ? `deleted on ${date(b.deleted)}` : "not here any more"}` : whose(b) === "unknown" ? `May be of an earlier machine ${b.vm}` : null);
+/** Those of a machine that is not here, or that may not be, in one row that opens. `draw` is called when one does. */
+function folded(draw, from) {
+  const open = new Set();
+  const damaged = (g) => g.items.filter((b) => b.verified?.damaged).length, unread = (g) => g.items.filter((b) => !b.verified).length;
+  const day = (t) => new Date(t * 1000).toLocaleDateString("en", { dateStyle: "medium" });
+  const days = (g) => { const [a, b] = [day(g.items.at(-1).created), day(g.created)]; return a === b ? a : `${a} to ${b}`; };
+  /** What a group says in each column. In the others, nothing. */
+  const says = {
+    name(g) {
+      const b = h("button", { type: "button", class: "fold", "aria-expanded": String(open.has(g.id)), "aria-label": `The ${g.items.length} backups of ${g.name}`, onclick: () => { open.has(g.id) ? open.delete(g.id) : open.add(g.id); b.setAttribute("aria-expanded", String(open.has(g.id))); draw(); } }, icon("down"));
+      return h("div", { class: "gathers" }, b, h("div", { class: "alert-text" }, g.name, h("small", {}, `${g.items.length} backups. ${from(g)}`), h("small", { class: "only-narrow" }, days(g))));
+    },
+    created: days,
+    state: (g) => (damaged(g) ? state("failed", `${damaged(g)} damaged`) : unread(g) ? state("stopped", `${unread(g)} not verified`) : state("running", "All verified")),
+    added: (g) => bytes(g.added),
+  };
+  return {
+    rows(items) {
+      const groups = new Map(), out = [];
+      for (const b of items) {
+        if (!from(b)) { out.push(b); continue; }
+        const id = `of ${whose(b)} ${b.vm} ${b.deleted ?? b.name}`;
+        if (!groups.has(id)) out.push(id);
+        groups.set(id, [...(groups.get(id) ?? []), b]);
+      }
+      return out.map((x) => {
+        const list = groups.get(x)?.sort((a, b) => b.created - a.created);
+        return !list ? x : list.length === 1 ? list[0] : { ...list[0], id: x, items: list, added: list.reduce((n, b) => n + (b.added ?? 0), 0) };
+      });
+    },
+    inside: (g) => g.items && (open.has(g.id) ? g.items : []),
+    columns: (list) => list.map((c) => ({ ...c, sig: (b) => (b.items ? JSON.stringify([b.items.map((x) => [x.id, x.verified]), from(b)]) : String((c.sig ?? c.value)(b))), cell: (b) => (b.items ? says[c.id]?.(b) ?? "" : c.cell ? c.cell(b) : String(c.value(b))) })),
+  };
+}
+
+/** Only a person can know it: what may tell them is shown, the names they had above all. */
+export function claim(vm) {
+  const list = unknownBackups(vm), names = [...new Set(list.map((b) => b.name))], other = names.filter((n) => n !== vm.settings.name);
+  openDialog(`Backups of machine ${vm.id}`, [
+    h("p", {}, `${plural(list.length, "backup")} with the number ${vm.id} ${list.length === 1 ? "was" : "were"} made before machines had an identity. If a machine ${vm.id} was deleted once and ${vm.settings.name} took its number, some may be of the other one.`),
+    h("ul", { class: "plan" }, list.slice(0, 12).map((b) => h("li", {}, h("div", { class: "grow" }, b.name, h("small", {}, date(b.created)))))),
+    list.length > 12 && h("p", { class: "muted" }, `And ${list.length - 12} older.`),
+    other.length > 0 && h("p", {}, `Some were made with another name: ${other.join(", ")}. It was renamed, or it is another machine.`),
+    h("p", { class: "muted" }, "Once they are its own, they count as its backups, and the old automatic ones are deleted as the new ones are made. This cannot be undone. Until then they stay, and can be restored."),
+  ], `All are of ${vm.settings.name}`, () => post(`${vm.url}/backups/claim`));
+}
+
 export function backupSigns(N) {
   const b = N.backups, copy = b.repositories?.copy, act = { label: "Open backups", href: `${N.link}/backups` };
   const one = (key, level, title, detail, more) => ({ key, level, path: "/backups", title, detail, act, ...more });
   if (b.error) return [one("backups", b.repositories?.first.state === "new" ? "warn" : "bad", b.repositories?.first.state === "new" ? "The backup repository has not been created yet" : "Backups are not available", b.error)];
   const bad = b.items.filter((x) => x.verified?.damaged), dead = b.items.filter((x) => x.trial?.outcome === "failed"), late = b.items.filter((x) => x.copy?.state === "failed");
   /** Another copy of the machines of these, if they are still here. */
-  const again = (list) => { const vms = N.vms.filter((v) => list.some((x) => x.vm === v.id) && !actions(v).backup.why && !v.backup); return vms.length ? { act: { label: "Back up now", run: () => vms.forEach(backUp) }, also: act } : {}; };
+  const again = (list) => { const vms = N.vms.filter((v) => list.some((x) => x.vm === v.id && whose(x) === "own") && !actions(v).backup.why && !v.backup); return vms.length ? { act: { label: "Back up now", run: () => vms.forEach(backUp) }, also: act } : {}; };
   const of = (list) => [...new Set(list.map((x) => x.name))].join(", ");
   return [
     ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.", again(bad))] : []),
+    ...Object.entries(b.held ?? {}).map(([id, x]) => one(`backups:held:${id}`, "bad", Number(id) ? `The last backup of ${N.vms.find((v) => v.id === Number(id))?.settings.name ?? `machine ${id}`} looks like an attack` : "It is not known whether some backup looks like an attack", `${x.reasons.join(". ")}. No old backup is deleted by its rule until somebody decides.`, Number(id) ? { act: { label: "See the signs", href: `${N.link}/backups/signs/${id}` }, also: act } : {})),
     ...(b.unreadable.length ? [one("backups:unreadable", "warn", `The record of ${plural(b.unreadable.length, "backup")} cannot be read`, "Nothing old is cleaned up until it is deleted.")] : []),
     ...(dead.length ? [one("backups:trial", "bad", `A restored copy of ${of(dead)} did not start`, "It was tried without network. The original machine is not affected.")] : []),
     ...(copy && ["absent", "error"].includes(copy.state) ? [one("backups:copy", "warn", "The second copy of the backups is not available", copy.message)] : copy?.error || late.length ? [one("backups:copy", "warn", "The second copy of the backups is not complete", copy?.error ?? `Of ${of(late)}`)] : []),
@@ -33,15 +95,6 @@ export function backupSigns(N) {
 }
 
 const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} days` : `every ${plural(n, "hour")}`);
-export const editPolicy = (S) => {
-  const { every_hours: now, keep } = S.backups.policy;
-  openDialog("Automatic backups", [
-    // Whoever opens this while they are off wants them on.
-    select("Back up", "every", [["", "Never"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Every day"], [168, "Every week"]].concat([null, 6, 12, 24, 168].includes(now) ? [] : [[now, every(now)]]), now ?? 24),
-    field("Keep", "keep", { type: "number", min: 1, max: 1000, value: keep }, "copies of each machine"),
-    h("p", { class: "muted" }, "Applies to every machine. Only verified copies count, and the ones you make by hand are never deleted automatically."),
-  ], "Save", (f) => run(`${S.base}/backups/policy`, { method: "PUT", body: { every_hours: f.get("every") ? Number(f.get("every")) : null, keep: Number(f.get("keep")) } }));
-};
 
 const restore = (b, url, N) => attempt(readyStorage(N).then(() => openDialog(`Restore ${b.name}`, [
   h("p", {}, `A new machine is created as it was on ${date(b.created)}. No existing machine is changed.`),
@@ -52,6 +105,16 @@ const restore = (b, url, N) => attempt(readyStorage(N).then(() => openDialog(`Re
   restoreNote(b),
   b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
 ], "Restore", (f) => post(`${url}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }))));
+
+const runIt = (b, N) => attempt(readyStorage(N).then(() => openDialog(`Start ${b.name} from its backup`, [
+  h("p", {}, `A new machine runs in seconds as it was on ${date(b.created)}. It reads from the backup while its disks arrive; after that it is like any other. No existing machine is changed.`),
+  field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
+  select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
+  h("p", { class: "muted" }, "With the same address, the copy and the original cannot run at once on a bridge."),
+  copiedField(N, "Where they were"),
+  h("p", { class: "muted" }, "Until its disks have arrived it is slower, it cannot be backed up nor moved, and this backup cannot be deleted. If the backups cannot be reached, the machine pauses and goes on when they return."),
+  b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
+], "Start", (f) => post(`${b.url}/run`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }))));
 
 /** Only to be read. */
 function show(title, ...content) {
@@ -73,14 +136,26 @@ const result = (b) => show(`Test restore of ${b.name}`, h("p", {}, state(...TRIA
   h("p", { class: "muted" }, `Tested on ${date(b.trial.at)} with the backup of ${date(b.created)}.`),
   b.trial.screen && can("operator") && [h("p", {}, "The last thing on its screen:"), h("img", { class: "shot", src: `/api${b.url}/trial/screen`, alt: "Screen of the temporary machine" })]);
 
-export const backupMenu = (b) => [
-  { label: "Restore…", icon: "reset", enabled: everywhere("operator"), run: () => restore(b, b.url, b.home) },
-  { label: "Verify again", icon: "search", enabled: can("operator"), run: () => attempt(post(`${b.url}/verify`)) },
-  b.trial?.outcome === "running" ? { label: "Cancel test", icon: "stop", enabled: everywhere("operator"), run: () => attempt(api(`${b.url}/trial/cancel`, { method: "POST" })) }
-    : { label: "Test restore…", icon: "play", enabled: everywhere("operator"), run: () => tryIt(b) },
+/** Why somebody cannot do it, or null. The second also needs to see the whole node. */
+const less = (role) => (can(role) ? null : beyond(role));
+const lessHere = (role) => less(role) ?? (everywhere(role) ? null : "You see only some machines, and this is for those who see the whole node");
+/** The machine it was made from, if it is still there. */
+const mine = (b, S) => b.of === "own" && S.vms.find((v) => v.id === b.vm);
+export const backupMenu = (b, S) => [
+  { label: "Restore…", icon: "reset", why: lessHere("operator"), run: () => restore(b, b.url, b.home) },
+  { label: "Start from the backup…", icon: "play", why: lessHere("operator"), run: () => runIt(b, b.home) },
+  { label: "Start without network…", icon: "play", why: lessHere("operator"), run: () => isolate(b, b.home) },
+  ...(S && mine(b, S) ? [{ label: "Restore over the machine…", icon: "reset", why: less("administrator") ?? (mine(b, S).status === "stopped" ? null : "Shut the machine down first"), run: () => putBack(b, mine(b, S)) }] : []),
+  ...(S && mine(b, S) ? [{ label: "Signs of an attack", icon: "alert", why: less("operator"), run: () => { location.hash = `${S.link}/backups/signs/${b.vm}`; } }] : []),
+  ...(S ? [{ label: "Browse files", icon: "search", why: less("operator"), run: () => { location.hash = `${S.link}/backups/${b.id}/files`; } }] : []),
+  { label: "Verify again", icon: "search", why: less("operator"), run: () => attempt(post(`${b.url}/verify`)) },
+  b.trial?.outcome === "running" ? { label: "Cancel test", icon: "stop", why: lessHere("operator"), run: () => attempt(api(`${b.url}/trial/cancel`, { method: "POST" })) }
+    : { label: "Test restore…", icon: "play", why: lessHere("operator"), run: () => tryIt(b) },
   ...(b.trial && b.trial.outcome !== "running" ? [{ label: "Result of the test…", icon: "log", run: () => result(b) }] : []),
   ...(b.copy?.reason ? [{ label: "Why it is not copied…", icon: "log", run: () => show(`Second copy of ${b.name}`, h("p", {}, `${b.copy.reason}.`)) }] : []),
-  { label: "Delete…", icon: "trash", danger: true, enabled: can("administrator"), run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected${b.copy ? ", nor is its second copy" : ""}.`, "Delete", () => run(`${b.url}`, { method: "DELETE" })) },
+  { label: "Protect…", icon: "save", why: less("administrator"), run: () => protect(b) },
+  ...(S && mine(b, S) ? [{ label: "How long they stay…", icon: "edit", why: less("administrator"), run: () => editOwnRule(S, b.vm, b.name) }] : []),
+  { label: "Delete…", icon: "trash", danger: true, why: less("administrator") || b.kept_because, run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected${b.copy ? ", nor is its second copy" : ""}.`, "Delete", () => run(`${b.url}`, { method: "DELETE" })) },
 ];
 
 // ---- Repositories with a key ----
@@ -125,7 +200,7 @@ export function backupsPage(S, nameOf) {
   const admin = everywhere("administrator");
   // The recovery key is only shown at the node that will use it.
   const there = (state) => (S.base && ["new", "absent"].includes(state) ? `. It is created from the web interface of ${S.name}` : "");
-  const edit = () => editPolicy(S);
+  const edit = () => editPolicy(S, nameOf);
   const editTrials = () => {
     const now = S.backups.trials.every_days;
     const choices = [["", "Never"], [1, "Every day"], [7, "Every week"], [30, "Every 30 days"]];
@@ -136,20 +211,22 @@ export function backupsPage(S, nameOf) {
     ], "Save", (f) => run(`${S.base}/backups/trials`, { method: "PUT", body: { every_days: f.get("every") ? Number(f.get("every")) : null } }));
   };
 
+  const groups = folded(() => list.set(groups.rows(S.backups.items)), (b) => origin(b, nameOf(b.vm)));
   const list = table({
-    label: "Backups", id: (b) => b.id, menu: backupMenu,
-    columns: [
-      { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${nameOf(b.vm)}`, cell: (b) => (nameOf(b.vm) ? h("a", { href: `${S.link}/vm/${b.vm}` }, b.name) : `${b.name} (deleted)`) },
-      { id: "created", label: "Made", value: (b) => b.created, cell: (b) => date(b.created) },
-      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), cell: checked },
+    label: "Backups", id: (b) => b.id, menu: (b) => backupMenu(b, S), inside: groups.inside,
+    columns: groups.columns([
+      { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${nameOf(b.vm)} ${b.of} ${b.deleted}`,
+        cell: (b) => { const from = origin(b, nameOf(b.vm)); return h("div", { class: from && "alert-text" }, from ? b.name : h("a", { href: `${S.link}/vm/${b.vm}` }, b.name), from && h("small", { class: "origin" }, from), h("small", { class: "only-narrow" }, date(b.created))); } },
+      { id: "created", label: "Made", hide: "narrow", value: (b) => b.created, cell: (b) => date(b.created) },
+      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.protected_until} ${b.kept_because}`, cell: checked },
       { id: "copy", label: "Second copy", hide: "medium", value: (b) => b.copy?.state ?? "", cell: (b) => (b.copy ? state(...{ copied: ["running", "Copied"], pending: ["stopped", "Pending"], failed: ["failed", "Failed"] }[b.copy.state]) : "–") },
       { id: "trial", label: "Test restore", hide: "narrow", value: (b) => b.trial?.outcome ?? "", sig: (b) => (b.trial ? `${b.trial.outcome} ${Math.round(progress(b.trial))}` : ""), cell: (b) => trialState(b.trial) || "–" },
-      { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.unlimited ? "Automatic, stays" : b.automatic ? "Automatic" : "Manual") },
+      { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.automatic ? "Automatic" : "Manual") },
       { id: "size", label: "Disks", num: true, hide: "wide", value: (b) => b.size, cell: (b) => bytes(b.size) },
       { id: "read", label: "Data", num: true, hide: "medium", value: (b) => b.read, cell: (b) => bytes(b.read) },
       { id: "added", label: "Space added", num: true, hide: "wide", value: (b) => b.added, cell: (b) => (b.added === null ? "" : bytes(b.added)) },
-      { id: "more", label: "", value: () => 0, cell: (b) => menuButton(() => backupMenu(S.backups.items.find((x) => x.id === b.id) ?? b), `Actions for ${b.id}`) },
-    ],
+      { id: "more", label: "", value: () => 0, cell: (b) => menuButton(() => backupMenu(S.backups.items.find((x) => x.id === b.id) ?? b, S), `Actions for ${b.id}`) },
+    ]),
     empty: () => h("p", {}, S.backups.error ? "The backups cannot be listed now." : ["There are no backups yet.", everyone().length > 0 && [" ", btn(`Back up ${plural(everyone().length, "machine")} now`, () => everyone().forEach(backUp), "plain")]]),
   });
 
@@ -186,34 +263,42 @@ export function backupsPage(S, nameOf) {
       btn("Leave them", () => ask("Leave the previous backups", "They stay in their folder and this page stops offering them.", "Leave them", () => run(`${S.base}/backups/previous`, { method: "DELETE" })), "plain")]);
   }
 
+  /** Machines with backups that may not be theirs. */
+  const doubtful = () => S.vms.filter((v) => unknownBackups(v).length);
+  /** Those that no rule here deletes: of machines that are not here, or of nobody knows which. */
+  const staying = () => S.backups.items.filter((b) => whose(b) === "unknown" || (b.automatic && whose(b) === "earlier"));
+  function unruled(all, vms) {
+    const old = all.filter((b) => whose(b) === "unknown").length, why = [all.length > old && "of machines that are not here", old && "from before machines had an identity"].filter(Boolean).join(" or ");
+    return row("Not under any rule", `${plural(all.length, "backup")} ${why}. ${all.length === 1 ? "It stays" : "They stay"} until somebody deletes ${all.length === 1 ? "it" : "them"}${vms.length ? " or says whose they are" : ""}`, admin && vms.slice(0, 5).map((v) => btn(`${v.settings.name}…`, () => claim(v), "plain", { "aria-label": `Say whose the backups of machine ${v.id} are` })), vms.length > 5 && h("span", { class: "muted" }, `and ${vms.length - 5} more machines`));
+  }
+
   let key = "";
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Backups"), detail)), notes, rules, list.el],
     update() {
-      const b = S.backups, r = b.repositories, copy = r?.copy;
+      const b = S.backups, r = b.repositories, copy = r?.copy, own = Object.keys(b.own_rules ?? {}).length;
       detail.textContent = b.location ? `Stored in ${b.location}` : b.error ? "Not available" : "Of the machines you can use";
-      const stay = b.items.filter((x) => x.unlimited).length;
       const warnings = [
         ...(b.error && r?.first.state !== "new" ? [b.error] : []),
         ...(b.error && copy?.state === "ready" ? ["The second copy is connected: machines can be restored from it."] : []),
         ...(b.beside_machines ? [["The backups are on the same drive as the machines: if it broke, both would be lost.", admin && btn("Use another drive…", () => howToMove(S), "plain")]] : []),
         ...(copy && ["absent", "error"].includes(copy.state) ? [`Second copy: ${copy.message}`] : copy?.error ? [`Second copy: ${copy.error}`] : []),
         ...(copy?.same_drive ? ["The second copy is on the same drive as the first, or its drive is not mounted: a broken drive would take both."] : []),
-        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`),
-        ...(stay ? [`${plural(stay, "automatic backup")} will stay until somebody deletes ${stay === 1 ? "it" : "them"} by hand ("Automatic, stays" in the list). This server does not know that a machine of its own made ${stay === 1 ? "it" : "them"}: it may have been before an update, or a machine that was deleted or is in another server. Once there are newer ones, delete the ones that are not needed.`] : [])];
-      const now = JSON.stringify([warnings, r, b.policy, b.trials, b.items.map((x) => x.copy?.state)]);
+        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
+      const now = JSON.stringify([warnings, b.held, r, b.policy, own, b.trials, b.items.map((x) => x.copy?.state), doubtful().map((v) => [v.id, v.settings.name, unknownBackups(v).length]), staying().map(whose)]);
       if (now !== key) {
         const at = [...rules.querySelectorAll(".btn")].indexOf(document.activeElement);
         key = now;
-        notes.replaceChildren(...warnings.map((w) => h("li", {}, h("div", { class: "line" }, w))));
+        notes.replaceChildren(...heldNotes(S, nameOf), ...warnings.map((w) => h("li", {}, h("div", { class: "line" }, w))));
         rules.replaceChildren(...[
-          row("Automatic", b.policy.every_hours ? `Every machine, ${every(b.policy.every_hours)}, keeping ${b.policy.keep}` : "Off", admin && btn("Change", edit, "plain")),
+          row("Automatic", b.policy.every_hours ? `Every machine, ${every(b.policy.every_hours)}, keeping ${keepText(b.policy.keep)}${protectText(b.policy.protect_days)}${own ? `. ${plural(own, "machine")} with a rule of ${own === 1 ? "its" : "their"} own` : ""}` : "Off", admin && btn("Change", edit, "plain")),
           r && encryption(r.first), r && previous(r.first), r && second(copy, b.items),
+          staying().length > 0 && unruled(staying(), doubtful()),
           b.trials && row("Test restores", b.trials.every_days ? `Each machine, ${every(b.trials.every_days * 24)}` : "Only by hand", admin && btn("Change", editTrials, "plain")),
         ].filter(Boolean));
         if (at >= 0) rules.querySelectorAll(".btn")[at]?.focus();
       }
-      list.set(b.items);
+      list.set(groups.rows(b.items));
     },
   };
 }
@@ -224,25 +309,27 @@ export function copiesPage(S) {
   const url = (b) => `${S.base}/backups/copy/${b.id}`;
   const then = async (work) => { await work; await load(); };
   const menu = (b) => [
-    { label: "Restore…", icon: "reset", enabled: everywhere("operator"), run: () => restore(b, url(b), S) },
-    { label: "Verify", icon: "search", enabled: everywhere("operator"), run: () => attempt(then(post(`${url(b)}/verify`))) },
-    { label: "Delete…", icon: "trash", danger: true, enabled: everywhere("administrator"), run: () => ask("Delete second copy",
+    { label: "Restore…", icon: "reset", why: lessHere("operator"), run: () => restore(b, url(b), S) },
+    { label: "Verify", icon: "search", why: lessHere("operator"), run: () => attempt(then(post(`${url(b)}/verify`))) },
+    { label: "Delete…", icon: "trash", danger: true, why: lessHere("administrator"), run: () => ask("Delete second copy",
       `The copy of ${b.name} from ${date(b.created)} is deleted for good from ${place}. If the first repository still has that backup, it is copied again the next time. If other servers use this folder, make sure that it is not one of theirs.`,
       "Delete", () => then(run(url(b), { method: "DELETE" }))) },
   ];
   let place = "";
+  let copied = [];
+  const groups = folded(() => list.set(groups.rows(copied)), (b) => (whose(b) === "earlier" ? origin(b, true) : null));
   const list = table({
-    label: "Second copies", id: (b) => b.id, menu,
-    columns: [
-      { id: "name", label: "Machine", value: (b) => b.name },
+    label: "Second copies", id: (b) => b.id, menu, inside: groups.inside,
+    columns: groups.columns([
+      { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${b.of} ${b.deleted}`, cell: (b) => (whose(b) === "earlier" ? h("div", { class: "alert-text" }, b.name, h("small", { class: "origin" }, origin(b, true))) : b.name) },
       { id: "vm", label: "ID", num: true, value: (b) => b.vm ?? "" },
       { id: "created", label: "Made", value: (b) => b.created, cell: (b) => date(b.created) },
-      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), cell: checked },
+      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.protected_until} ${b.kept_because}`, cell: checked },
       { id: "size", label: "Disks", num: true, hide: "medium", value: (b) => b.size, cell: (b) => bytes(b.size) },
       { id: "read", label: "Data", num: true, hide: "narrow", value: (b) => b.read, cell: (b) => bytes(b.read) },
       { id: "added", label: "Space added", num: true, hide: "narrow", value: (b) => b.added, cell: (b) => bytes(b.added) },
       { id: "more", label: "", value: () => 0, cell: (b) => menuButton(() => menu(b), `Actions for ${b.id}`) },
-    ],
+    ]),
     empty: () => h("p", {}, "Nothing has been copied yet."),
   });
   async function load() {
@@ -250,7 +337,8 @@ export function copiesPage(S) {
     place = c.location;
     detail.textContent = `Stored in ${c.location}`;
     notes.replaceChildren(...c.unreadable.map((id) => h("li", {}, `The record of ${id} cannot be read. The next copy repairs it if the first repository still has it.`)));
-    list.set(c.items);
+    copied = c.items;
+    list.set(groups.rows(copied));
   }
   let first = true;
   return {

@@ -1,3 +1,4 @@
+use crate::guard::{Guard, LONGEST, steady};
 use crate::key::{Confirmed, Cost, Header, Keys, Secret, hex, random};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ const ENCRYPTED: u32 = 2;
 const MARK: &str = "format.json";
 /// Without the wrapped key not even the passphrase opens anything, so there are two copies.
 const SPARE: &str = "format.copy.json";
-const DIRS: [&str; 5] = ["chunks", "backups", "verified", "tmp", "damaged"];
+const DIRS: [&str; 6] = ["chunks", "backups", "verified", "guards", "tmp", "damaged"];
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
 
@@ -98,6 +99,8 @@ pub struct Listed {
     pub verified: Option<Verified>,
     /// The same for a backup and all its copies, whatever repository they are in.
     pub origin: String,
+    /// What keeps it from being deleted.
+    pub guard: Guard,
 }
 
 #[derive(Debug)]
@@ -138,18 +141,18 @@ pub(crate) fn chunks(size: u64) -> impl Iterator<Item = (u64, u64)> {
     (0..size.div_ceil(CHUNK as u64)).map(move |i| (i * CHUNK as u64, ((i + 1) * CHUNK as u64).min(size)))
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-fn safe(name: &str) -> bool {
+pub(crate) fn safe(name: &str) -> bool {
     (1..=80).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// So that a rename survives a power cut. Windows offers nothing equivalent.
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     if cfg!(unix) {
         File::open(dir)?.sync_all()?;
     }
@@ -272,7 +275,7 @@ impl Repo {
     }
 
     /// The drive may have been unmounted since the repository was opened.
-    fn present(&self) -> Result<()> {
+    pub(crate) fn present(&self) -> Result<()> {
         ensure!(self.dir.join(MARK).is_file(), "the repository is no longer in {}: is its drive connected?", self.dir.display());
         Ok(())
     }
@@ -298,7 +301,7 @@ impl Repo {
     }
 
     /// Durable and atomic: afterwards there is either the old file or the whole new one.
-    fn write(&self, path: &Path, data: &[u8]) -> Result<()> {
+    pub(crate) fn write(&self, path: &Path, data: &[u8]) -> Result<()> {
         let tmp = self.tmp();
         let mut f = File::create(&tmp)?;
         f.write_all(data)?;
@@ -367,33 +370,31 @@ impl Repo {
 
     /// Everything the backup needs must be safely on disk already.
     pub(crate) fn write_record(&self, b: &Backup) -> Result<()> {
-        let body = serde_json::to_string(b)?;
-        let bytes = match &self.keys {
-            Some(k) => k.seal_record("backups", &b.id, body.as_bytes())?,
-            None => format!("{}\n{body}", Id::of(body.as_bytes()).hex()).into_bytes(),
-        };
-        self.write(&self.manifest_path(&b.id)?, &bytes)
+        self.write(&self.manifest_path(&b.id)?, &self.record_bytes(b)?)
     }
 
-    /// A name for a new record. Until what is returned goes away nobody else takes it, not even
-    /// another server that shares the folder and has a machine with the same number.
-    fn take_name(&self, first: &str) -> Result<(String, Taken)> {
-        for n in 1..=1000 {
-            let id = if n == 1 { first.to_string() } else { format!("{first}-{n}") };
-            let taken = self.dir.join("tmp").join(format!("{id}.name"));
-            match OpenOptions::new().write(true).create_new(true).open(&taken) {
-                Ok(_) => {}
-                // On Windows, one that is being deleted is denied.
-                Err(e) if n < 1000 && [ErrorKind::AlreadyExists, ErrorKind::PermissionDenied].contains(&e.kind()) => continue,
-                Err(e) => return Err(e).context("cannot write in the repository"),
-            }
-            let taken = Taken(taken);
-            // Whoever had it before has already written its record.
-            if !self.manifest_path(&id)?.try_exists()? {
-                return Ok((id, taken));
-            }
-        }
-        bail!("no name is free for the backup")
+    fn record_bytes(&self, b: &Backup) -> Result<Vec<u8>> {
+        let body = serde_json::to_string(b)?;
+        Ok(match &self.keys {
+            Some(k) => k.seal_record("backups", &b.id, body.as_bytes())?,
+            None => format!("{}\n{body}", Id::of(body.as_bytes()).hex()).into_bytes(),
+        })
+    }
+
+    /// The same, but never in the place of another. False if there is one with that name.
+    fn write_new_record(&self, b: &Backup) -> Result<bool> {
+        let (path, whole) = (self.manifest_path(&b.id)?, self.tmp());
+        self.write(&whole, &self.record_bytes(b)?)?;
+        let done = match fs::hard_link(&whole, &path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+            // This file system has no links: the random part of the name is what is left.
+            Err(_) if path.exists() => false,
+            Err(_) => return fs::rename(&whole, &path).map_err(Into::into).and_then(|()| sync_dir(&self.dir.join("backups"))).map(|()| true),
+        };
+        fs::remove_file(&whole)?;
+        sync_dir(&self.dir.join("backups"))?;
+        Ok(done)
     }
 
     fn verified(&self, id: &str) -> Option<Verified> {
@@ -421,7 +422,8 @@ impl Repo {
             match self.record(&id) {
                 Ok((backup, origin)) => {
                     let verified = self.verified(&id);
-                    good.push(Listed { backup, verified, origin });
+                    let guard = self.guard(&id).unwrap_or(Guard { unreadable: true, ..Default::default() });
+                    good.push(Listed { backup, verified, origin, guard });
                 }
                 // Deleted while we were listing.
                 Err(_) if !self.manifest_path(&id)?.exists() => {}
@@ -452,7 +454,13 @@ impl Repo {
     /// Saves the sources. `progress` gets the bytes read so far and can cancel by failing.
     /// The backup exists only once everything it needs is safely on disk.
     pub fn create(&self, meta: Meta, sources: Vec<Source>, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Backup> {
+        self.create_protected(meta, sources, None, progress)
+    }
+
+    /// The same, and nobody can delete it for `protect` seconds.
+    pub fn create_protected(&self, meta: Meta, sources: Vec<Source>, protect: Option<u64>, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Backup> {
         ensure!(safe(&meta.owner), "invalid owner");
+        ensure!(protect.is_none_or(|p| p <= LONGEST), "a backup can be protected for ten years at most");
         let _lock = self.shared()?;
         let mut w = Writer { repo: self, known: self.referenced(false)?, listed: false, new: vec![], added: 0 };
         let (mut read, mut disks) = (0, vec![]);
@@ -475,16 +483,25 @@ impl Repo {
             disks.push(Disk { name: s.name, size: s.size, index });
         }
         w.sync()?;
-        let created = now();
-        // The name of a file cannot be encrypted, so it must not tell whose backup it is.
-        let first = match &self.keys {
-            Some(_) => format!("{created}-{}", hex(&random::<8>()?)),
-            None => format!("{}-{created}", meta.owner),
-        };
-        let (id, _name) = self.take_name(&first)?;
-        let b = Backup { format: self.format(), id, created, meta, disks, read, added: w.added, origin: None };
-        self.write_record(&b)?;
-        Ok(b)
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let created = at.as_secs();
+        let mut b = Backup { format: self.format(), id: String::new(), created, meta, disks, read, added: w.added, origin: None };
+        for _ in 0..9 {
+            // Two servers may each have a machine with this number, and end in the same second.
+            // The first digits keep the order of those of one server.
+            let tail = format!("{:08x}{}", at.subsec_nanos(), hex(&random::<4>()?));
+            // The name of a file cannot be encrypted, so it must not tell whose backup it is.
+            b.id = if self.encrypted() { format!("{created}-{tail}") } else { format!("{}-{created}-{tail}", b.meta.owner) };
+            if self.manifest_path(&b.id)?.exists() {
+                continue;
+            }
+            // Before the record: there is no moment in which it exists without its protection.
+            self.guard_new(&b.id, protect.map(|p| steady() + p))?;
+            if self.write_new_record(&b)? {
+                return Ok(b);
+            }
+        }
+        bail!("there is no free name for the backup")
     }
 
     /// Reads the whole backup again and records the result. Damaged chunks are set aside, so
@@ -556,14 +573,6 @@ impl Repo {
         Ok(out)
     }
 
-    pub fn delete(&self, id: &str) -> Result<()> {
-        let path = self.manifest_path(id)?;
-        fs::remove_file(&path).with_context(|| format!("cannot delete backup {id}"))?;
-        sync_dir(&self.dir.join("backups"))?;
-        let _ = fs::remove_file(self.dir.join("verified").join(format!("{id}.json")));
-        Ok(())
-    }
-
     /// Deletes the chunks nobody uses and returns the bytes freed, or `None` if the repository
     /// is in use: then nothing is touched and the next cleanup will do it.
     pub fn clean(&self) -> Result<Option<u64>> {
@@ -589,16 +598,22 @@ impl Repo {
         for f in fs::read_dir(self.dir.join("tmp"))? {
             fs::remove_file(f?.path())?;
         }
+        self.clean_guards()?;
         Ok(Some(freed))
     }
-}
 
-/// The name of a record that is about to be written. `clean` deletes those that a death left.
-struct Taken(PathBuf);
-
-impl Drop for Taken {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+    /// Bytes that deleting these backups would free: those of what nothing else uses.
+    pub fn would_free(&self, ids: &HashSet<String>) -> Result<u64> {
+        let (mut theirs, mut others) = (HashSet::new(), HashSet::new());
+        for id in self.ids()? {
+            let set = if ids.contains(&id) { &mut theirs } else { &mut others };
+            for d in self.get(&id)?.disks {
+                set.extend(self.index(&d)?);
+                set.extend(d.index);
+            }
+        }
+        // One that is missing takes no space.
+        Ok(theirs.difference(&others).filter_map(|id| fs::metadata(self.chunk_path(id)).ok()).map(|m| m.len()).sum())
     }
 }
 
@@ -664,5 +679,24 @@ impl Writer<'_> {
         sync_dir(&self.repo.dir.join("chunks"))?;
         self.new.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_never_replaces_another() {
+        let dir = std::env::temp_dir().join(format!("oxhive-names-{}", hex(&random::<6>().unwrap())));
+        let r = Repo::open(&dir).unwrap();
+        let mut b = r.create(Meta { owner: "100".into(), label: "one".into(), automatic: false, config: Default::default() }, vec![], &mut |_| Ok(())).unwrap();
+        b.meta.label = "two".into();
+        assert!(!r.write_new_record(&b).unwrap());
+        assert_eq!(r.get(&b.id).unwrap().meta.label, "one");
+        b.id.push('x');
+        assert!(r.write_new_record(&b).unwrap());
+        assert_eq!((r.get(&b.id).unwrap().meta.label.as_str(), fs::read_dir(dir.join("tmp")).unwrap().count()), ("two", 0));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -90,6 +90,12 @@ enum Cmd {
         #[arg(long)]
         supervised: bool,
     },
+    /// Used by the server to hand over a backup to the machine that runs from it
+    #[command(hide = true)]
+    Feed { request: String },
+    /// Used by the server to read the files inside a backup, apart from everything else
+    #[command(hide = true)]
+    ReadFiles { request: String },
     /// Shut down every running machine because the node is shutting down, once the server is
     /// closed. If the node is not shutting down it does nothing
     LeaveWithNode {
@@ -207,17 +213,22 @@ async fn node_is_leaving() -> bool {
 }
 
 fn main() -> Result<()> {
+    manager::this_is_the_program();
     // Before there are other threads, and without any of what the server needs.
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).is_some_and(|a| a == oxhive_vm::guard::GUARD) {
         oxhive_vm::guard::process::run();
     }
-    serve()
+    let cli = Cli::parse();
+    match &cli.command {
+        Cmd::Feed { request } => oxhive_vm::manager::feed::main(request),
+        Cmd::ReadFiles { request } => oxhive_files::main(request),
+        _ => serve(cli),
+    }
 }
 
 #[tokio::main]
-async fn serve() -> Result<()> {
-    let cli = Cli::parse();
+async fn serve(cli: Cli) -> Result<()> {
     if let Cmd::ReleaseDisks { qmp } = &cli.command {
         return manager::stand_guard(qmp).await;
     }
@@ -234,7 +245,7 @@ async fn serve() -> Result<()> {
     }
 
     match cli.command {
-        Cmd::ReleaseDisks { .. } => unreachable!("done before"),
+        Cmd::ReadFiles { .. } | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } => unreachable!("done before"),
         Cmd::LeaveWithNode { each, all, now } => {
             if !now && !node_is_leaving().await {
                 return Ok(());
@@ -302,6 +313,7 @@ async fn serve() -> Result<()> {
             tokio::spawn(manager.clone().follow_shared());
             tokio::spawn(manager.clone().follow_usage());
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
+            tokio::spawn(manager.clone().follow_arrivals());
             let watch = tokio::spawn(manager.clone().watch_storage());
             tokio::spawn(manager.clone().keep_copies(tasks.clone()));
             tokio::spawn(manager.clone().schedule_trials(tasks.clone()));

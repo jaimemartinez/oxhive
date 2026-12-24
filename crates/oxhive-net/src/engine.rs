@@ -5,12 +5,16 @@ use crate::compile::{NodeConfig, Tap, compile};
 use crate::error::{Error, Result};
 use crate::host::{Env, Host};
 use crate::model::{Desired, Key, VXLAN_OVERHEAD};
-use crate::plan::{LinkKind, NodeState, Step, plan};
+use crate::plan::{Joined, LinkKind, NodeState, Step, plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Which files say what is in effect: each is written anew every time.
+#[cfg(target_os = "linux")]
+pub(crate) type Stamp = [Option<(u64, u64, i64, i64)>; 2];
 
 pub const MIN_CONFIRM: u64 = 2;
 pub const MAX_CONFIRM: u64 = 3600;
@@ -33,6 +37,28 @@ struct Journal {
     next: Saved,
     /// Seconds since 1970. `None`: the change is still being applied.
     deadline: Option<u64>,
+    /// The same in seconds since the node started, which nobody can set.
+    #[serde(default)]
+    until: Option<u64>,
+    /// Which start of the node it belongs to: what was done does not outlive it.
+    #[serde(default)]
+    boot: Option<String>,
+}
+
+impl Journal {
+    fn is_of_another_boot(&self) -> bool {
+        self.boot.is_some() && self.boot != boot()
+    }
+
+    /// Time to confirm it. Nothing if it ran out or it is still being applied.
+    fn left(&self) -> Option<u64> {
+        let left = match (self.until, uptime()) {
+            _ if self.is_of_another_boot() => return None,
+            (Some(u), Some(n)) => u.checked_sub(n),
+            _ => self.deadline?.checked_sub(now()),
+        };
+        left.filter(|s| *s > 0)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -76,8 +102,17 @@ pub struct Engine<H> {
     pub node: String,
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn boot() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|s| s.trim().into())
+}
+
+/// The clock may be wrong until the network works, and then change at once.
+fn uptime() -> Option<u64> {
+    std::fs::read_to_string("/proc/uptime").ok()?.split('.').next()?.parse().ok()
 }
 
 /// Atomic replacement: after a power cut there is the old file or the new one, never half.
@@ -111,6 +146,20 @@ pub(crate) fn read_key(path: &Path) -> Result<([u8; 32], Key)> {
     Ok((private, Key(curve25519_dalek::MontgomeryPoint::mul_base_clamped(private).0)))
 }
 
+/// Why a card cannot be part of a bond. It would stop doing whatever it does now.
+fn unfit(env: &Env, card: &str, bond: &str) -> Option<String> {
+    let Some(i) = env.ifaces.get(card) else { return Some(format!("There is no interface {card} on this node")) };
+    // Those of our own switches and groups are taken out of them first.
+    let ours = |m: &String| m == bond || m.starts_with(crate::model::BRIDGE) || m.starts_with(crate::model::BOND);
+    if let Some(m) = i.master.as_ref().filter(|m| !ours(m)) {
+        return Some(format!("{card} already belongs to {m}; leaving it alone"));
+    }
+    if let Some(why) = env.protected.get(card) {
+        return Some(format!("{card} {why}: the node needs it for itself, so it cannot be part of a group"));
+    }
+    env.keepers.get(card).map(|k| format!("{card} is kept by {k}, which would take it out of the group. Take it out of there first"))
+}
+
 /// Checks the plan against what is foreign. Returns the risks that need consent.
 pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>> {
     let mut errors = Vec::new();
@@ -119,6 +168,8 @@ pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>>
         errors.push(format!("There is already an nftables table {} that is not Oxhive's; leaving it alone", crate::rules::TABLE));
     }
     let mut parent = |name: &str, need: u32| match env.ifaces.get(name) {
+        // Its size was checked with the declaration.
+        None if want.links.get(name).is_some_and(|l| matches!(l.kind, LinkKind::Bond { .. })) => {}
         None => errors.push(format!("There is no interface {name} on this node")),
         Some(i) if i.mtu < need => errors.push(format!("{name} has MTU {} and {need} is needed", i.mtu)),
         Some(_) => {}
@@ -126,7 +177,7 @@ pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>>
     let mut missing_ip = Vec::new();
     for l in want.links.values() {
         match &l.kind {
-            LinkKind::Bridge | LinkKind::Tap { .. } | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
+            LinkKind::Bridge | LinkKind::Bond { .. } | LinkKind::Tap { .. } | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
             LinkKind::Vlan { parent: p, .. } => parent(p, l.mtu),
             LinkKind::Vxlan { local, .. } => match env.addresses.get(local) {
                 Some(i) => parent(i, l.mtu + VXLAN_OVERHEAD),
@@ -148,6 +199,22 @@ pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>>
             }
             Step::Delete { name } if env.members.contains_key(name) => {
                 errors.push(format!("{name} has VMs connected ({}); disconnect them first", env.members[name].join(", ")));
+            }
+            Step::Delete { name } if name.starts_with(crate::model::BOND) => {
+                let deleted = |n: &String| steps.iter().any(|s| matches!(s, Step::Delete { name } if name == n));
+                if let Some(u) = env.uppers.get(name).into_iter().flatten().find(|u| !deleted(u)) {
+                    errors.push(format!("{name} is used by {u}, which Oxhive did not create; remove it first"));
+                }
+                if let Some(why) = env.protected.get(name) {
+                    risks.push(format!("{name} {why}: removing it may cut off your access to the node"));
+                }
+            }
+            Step::Join { iface, bond } => {
+                errors.extend(unfit(env, iface, bond));
+                let deleted = |n: &String| steps.iter().any(|s| matches!(s, Step::Delete { name } if name == n));
+                if let Some(u) = env.uppers.get(iface).into_iter().flatten().find(|u| !deleted(u)) {
+                    errors.push(format!("{iface} is used by {u} and cannot be part of a group"));
+                }
             }
             Step::Attach { iface, .. } => {
                 // If it already hangs from one of our switches, the plan detaches it first.
@@ -214,13 +281,20 @@ impl<H: Host> Engine<H> {
     /// The change waiting for confirmation and the time it has left.
     pub fn pending(&self) -> Result<Option<Pending>> {
         let j = read_json::<Journal>(&self.journal())?;
-        Ok(j.and_then(|j| Some(Pending { id: j.id, seconds: j.deadline?.checked_sub(now())? })))
+        Ok(j.and_then(|j| Some(Pending { seconds: j.left()?, id: j.id })))
     }
 
     /// What the node should look like now: also a change that is not confirmed yet.
     pub(crate) fn in_effect(&self) -> Result<Option<Saved>> {
-        let j = read_json::<Journal>(&self.journal())?.filter(|j| j.deadline.is_some());
+        let j = read_json::<Journal>(&self.journal())?.filter(|j| j.deadline.is_some() && !j.is_of_another_boot());
         Ok(j.map(|j| j.next).or(self.current()?))
+    }
+
+    /// Changes whenever `in_effect` may, whichever process did it, and costs much less.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stamp(&self) -> Stamp {
+        use std::os::unix::fs::MetadataExt;
+        [self.journal(), self.saved()].map(|p| std::fs::metadata(p).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec())))
     }
 
     /// Physical interfaces that the last applied declaration attached to a switch.
@@ -230,36 +304,84 @@ impl<H: Host> Engine<H> {
         Ok((cfg.state.attached.into_keys().collect(), s.accept_risk))
     }
 
+    /// Cards of the node that the last applied declaration uses whole, in a switch or in a bond.
+    pub(crate) fn taken_before(&self) -> Result<BTreeSet<String>> {
+        let Some(s) = self.current()? else { return Ok(Default::default()) };
+        let state = compile(&s.desired, &self.node)?.state;
+        Ok(state.attached.into_keys().chain(state.joined.into_keys()).collect())
+    }
+
     pub(crate) fn read_for(&self, cfg: &NodeConfig) -> Result<(NodeState, Env)> {
-        let mut known = self.attached_before()?.0;
-        known.extend(cfg.state.attached.keys().cloned());
+        let mut known = self.taken_before()?;
+        known.extend(cfg.state.attached.keys().chain(cfg.state.joined.keys()).cloned());
         self.host.read(&known)
     }
 
-    fn prepare(&self, desired: &Desired) -> Result<(NodeConfig, NodeState, Preview)> {
-        let cfg = compile(desired, &self.node)?;
+    /// Fits what is declared to the cards that there are. A card of a bond that broke does not stop
+    /// anything, because that is what a bond is for; and, when the node starts, one that is missing
+    /// does not leave the networks of the others without being made. Returns what is missing.
+    pub(crate) fn settle(&self, state: &mut NodeState, env: &Env, restoring: bool) -> Result<Vec<(String, String)>> {
+        let known = self.current()?.map(|s| s.desired).unwrap_or_default();
+        let mut missing = Vec::new();
+        state.joined.retain(|card, Joined { bond, .. }| {
+            let why = if known.bond(&self.node, bond).is_none_or(|b| !b.cards.contains(card)) {
+                None
+            } else if !env.ifaces.contains_key(card) {
+                Some(format!("The card {card} of the group {bond} is not on this node"))
+            } else {
+                unfit(env, card, bond).filter(|_| restoring && env.ifaces[card].master.as_ref() != Some(bond))
+            };
+            missing.extend(why.iter().map(|w| (bond.clone(), w.clone())));
+            why.is_none()
+        });
+        let there = |i: &String, links: &BTreeSet<String>| env.ifaces.contains_key(i) || links.contains(i);
+        if restoring {
+            let links: BTreeSet<_> = state.links.keys().cloned().collect();
+            state.links.retain(|name, l| match &l.kind {
+                LinkKind::Vlan { parent, .. } if !there(parent, &links) => {
+                    missing.push((name.clone(), format!("There is no interface {parent} on this node")));
+                    false
+                }
+                _ => true,
+            });
+            state.attached.retain(|i, _| there(i, &links) || { missing.push((i.clone(), format!("There is no interface {i} on this node"))); false });
+        }
+        // Turned off, nothing over it works. If another program keeps it, that one decides.
+        let parents = state.links.values().filter_map(|l| if let LinkKind::Vlan { parent, .. } = &l.kind { Some(parent) } else { None });
+        let joined = state.joined.iter().filter(|(c, j)| env.ifaces.get(*c).is_some_and(|i| i.master.as_ref() == Some(&j.bond))).map(|(c, _)| c);
+        let off = |i: &&String| env.ifaces.get(*i).is_some_and(|x| !x.up) && !env.keepers.contains_key(*i);
+        state.cards = parents.chain(state.attached.keys()).chain(joined).filter(off).map(|i| (i.clone(), true)).collect();
+        Ok(missing)
+    }
+
+    fn prepare(&self, desired: &Desired, restoring: bool) -> Result<(NodeConfig, NodeState, Preview)> {
+        let mut cfg = compile(desired, &self.node)?;
         let (actual, env) = self.read_for(&cfg)?;
+        let missing = self.settle(&mut cfg.state, &env, restoring)?;
         let p = plan(&actual, &cfg.state);
         let risks = check(&cfg.state, &p.steps, &env)?;
         let mut warnings = p.warnings;
+        warnings.extend(missing.into_iter().map(|(_, why)| why));
         warnings.extend(desired.warnings());
         warnings.extend(env.warnings);
-        for l in cfg.state.links.values() {
-            if let LinkKind::Vlan { parent, .. } = &l.kind
-                && env.ifaces.get(parent).is_some_and(|i| !i.up)
-            {
-                warnings.push(format!("{parent} is down; Oxhive does not bring it up"));
-            }
+        let parents = cfg.state.links.values().filter_map(|l| if let LinkKind::Vlan { parent, .. } = &l.kind { Some(parent) } else { None });
+        let used: BTreeSet<_> = parents.chain(cfg.state.attached.keys()).collect();
+        for (i, k) in used.into_iter().filter(|i| env.ifaces.get(*i).is_some_and(|i| !i.up)).filter_map(|i| Some((i, env.keepers.get(i)?))) {
+            warnings.push(format!("{i} is turned off, and only {k} may turn it on"));
         }
-        for i in cfg.state.attached.keys().filter(|i| env.ifaces.get(*i).is_some_and(|i| !i.up)) {
-            warnings.push(format!("{i} is down; Oxhive does not bring it up"));
+        for s in &p.steps {
+            if let Step::Attach { iface, .. } = s
+                && let Some(k) = env.keepers.get(iface)
+            {
+                warnings.push(format!("{iface} is kept by {k}, which may take it out of the switch when it starts again"));
+            }
         }
         let preview = Preview { steps: p.steps, warnings, risks, taps: cfg.taps.clone() };
         Ok((cfg, actual, preview))
     }
 
     pub fn preview(&self, desired: &Desired) -> Result<Preview> {
-        Ok(self.prepare(desired)?.2)
+        Ok(self.prepare(desired, false)?.2)
     }
 
     pub fn apply(&self, desired: &Desired, opts: &Options, guard: Guard) -> Result<Applied> {
@@ -288,7 +410,7 @@ impl<H: Host> Engine<H> {
 
     /// With the lock held.
     fn apply_inner(&self, desired: &Desired, opts: &Options, guard: Option<Guard>) -> Result<Applied> {
-        let (cfg, previous, p) = self.prepare(desired)?;
+        let (cfg, previous, p) = self.prepare(desired, guard.is_none())?;
         if !p.risks.is_empty() && !opts.accept_risk {
             return Err(Error::Conflict(format!(
                 "{}\nIf this is what you want, accept the risk explicitly; the change will undo itself unless you confirm it.",
@@ -299,7 +421,8 @@ impl<H: Host> Engine<H> {
         let (before, accepted) = self.attached_before()?;
         let now_attached: BTreeSet<_> = cfg.state.attached.keys().cloned().collect();
         let kept_risk = accepted && !now_attached.is_empty() && now_attached.is_subset(&before);
-        let physical = &before | &now_attached;
+        let mut physical = &self.taken_before()? | &now_attached;
+        physical.extend(cfg.state.joined.keys().cloned());
         let next = Saved { desired: desired.clone(), accept_risk: !p.risks.is_empty() || kept_risk };
         if p.steps.is_empty() {
             write_atomic(&self.saved(), &next)?;
@@ -321,14 +444,18 @@ impl<H: Host> Engine<H> {
         &self,
         steps: &[Step],
         want: &NodeState,
-        previous: NodeState,
+        mut previous: NodeState,
         physical: BTreeSet<String>,
         next: Saved,
         timer: Option<(u64, Guard)>,
         before: Option<&Env>,
     ) -> Result<Option<Pending>> {
         let creating = steps.iter().filter_map(|s| if let Step::Create { name, .. } = s { Some(name.clone()) } else { None });
-        let mut j = Journal { id: crate::api::random_hex(8)?, previous, creating: creating.collect(), physical, next, deadline: None };
+        // Only the cards that are touched go back to how they were. In a bond, it decides.
+        let touched = |n: &String| steps.iter().any(|s| matches!(s, Step::Turn { iface, .. } | Step::Join { iface, .. } | Step::Leave { iface } if iface == n));
+        let joined = &previous.joined;
+        previous.cards.retain(|n, _| touched(n) && !joined.contains_key(n));
+        let mut j = Journal { id: crate::api::random_hex(8)?, previous, creating: creating.collect(), physical, next, deadline: None, until: None, boot: boot() };
         write_atomic(&self.journal(), &j)?;
         if let Some((_, guard)) = &timer
             && let Err(e) = guard(&j.id)
@@ -344,7 +471,7 @@ impl<H: Host> Engine<H> {
         }
         Ok(match timer {
             Some((seconds, _)) => {
-                j.deadline = Some(now() + seconds);
+                (j.deadline, j.until) = (Some(now() + seconds), uptime().map(|u| u + seconds));
                 write_atomic(&self.journal(), &j)?;
                 Some(Pending { id: j.id, seconds })
             }
@@ -382,22 +509,28 @@ impl<H: Host> Engine<H> {
     }
 
     fn undo(&self, j: &Journal) -> Result<()> {
-        let (mut state, _) = self.host.read(&(&j.creating | &j.physical))?;
+        if j.is_of_another_boot() {
+            // The kernel forgot all of it. What there was before is what is saved.
+            std::fs::remove_file(self.journal())?;
+            return Ok(());
+        }
+        let (mut state, env) = self.host.read(&(&j.creating | &j.physical))?;
+        // One that is gone cannot go back, and does not keep the others from doing it.
+        let mut previous = j.previous.clone();
+        previous.joined.retain(|c, _| env.ifaces.contains_key(c));
+        previous.cards.retain(|c, _| env.ifaces.contains_key(c));
         // Half-created things are always deleted, even if the previous state had an equal one.
         // Uplinks first, then switches.
         let mut names: Vec<_> = j.creating.iter().filter(|n| state.links.contains_key(*n)).cloned().collect();
-        names.sort_by_key(|n| state.links[n].kind == LinkKind::Bridge);
-        let mut steps: Vec<_> = state
-            .attached
-            .iter()
-            .filter(|(_, b)| names.contains(b))
-            .map(|(i, _)| Step::Detach { iface: i.clone() })
-            .collect();
+        names.sort_by_key(|n| std::cmp::Reverse(state.links[n].kind.floor()));
+        let detach = state.attached.iter().filter(|(_, b)| names.contains(b)).map(|(i, _)| Step::Detach { iface: i.clone() });
+        let leave = state.joined.iter().filter(|(_, j)| names.contains(&j.bond)).map(|(i, _)| Step::Leave { iface: i.clone() });
+        let mut steps: Vec<_> = detach.chain(leave).collect();
         steps.extend(names.into_iter().map(|name| Step::Delete { name }));
         steps.iter().for_each(|s| s.apply_to(&mut state));
-        steps.extend(plan(&state, &j.previous).steps);
+        steps.extend(plan(&state, &previous).steps);
         self.host.run(&steps)?;
-        self.verify(&j.previous, &j.physical, None)?;
+        self.verify(&previous, &j.physical, None)?;
         std::fs::remove_file(self.journal())?;
         Ok(())
     }
@@ -407,7 +540,7 @@ impl<H: Host> Engine<H> {
     pub fn recover(&self) -> Result<Option<String>> {
         let _lock = self.lock()?;
         match read_json::<Journal>(&self.journal())? {
-            Some(j) if j.deadline.is_some_and(|d| now() < d) => Ok(Some(j.id)),
+            Some(j) if j.left().is_some() => Ok(Some(j.id)),
             _ => self.recover_locked().map(|()| None),
         }
     }
@@ -415,7 +548,7 @@ impl<H: Host> Engine<H> {
     pub(crate) fn recover_locked(&self) -> Result<()> {
         match read_json::<Journal>(&self.journal())? {
             None => Ok(()),
-            Some(j) if j.deadline.is_some_and(|d| now() < d) => {
+            Some(j) if j.left().is_some() => {
                 Err(Error::conflict(format!("There is an unconfirmed change ({}). Confirm or revert it before applying another.", j.id)))
             }
             Some(j) => self.undo(&j),
@@ -425,7 +558,7 @@ impl<H: Host> Engine<H> {
     pub fn confirm(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
         match read_json::<Journal>(&self.journal())? {
-            Some(j) if j.id == id && j.deadline.is_some_and(|d| now() < d) => self.commit(&j),
+            Some(j) if j.id == id && j.left().is_some() => self.commit(&j),
             _ => Err(Error::conflict("That change is no longer pending: it was confirmed or undone")),
         }
     }
@@ -444,9 +577,9 @@ impl<H: Host> Engine<H> {
             let wait = {
                 let _lock = self.lock()?;
                 match read_json::<Journal>(&self.journal())? {
-                    Some(j) if j.id == id => match j.deadline {
-                        Some(d) if now() < d => d - now(),
-                        _ => match self.undo(&j) {
+                    Some(j) if j.id == id => match j.left() {
+                        Some(s) => s,
+                        None => match self.undo(&j) {
                             Err(_) if attempts < 10 => {
                                 attempts += 1;
                                 1

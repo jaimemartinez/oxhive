@@ -52,7 +52,7 @@ fn desired() -> impl Strategy<Value = Desired> {
         }
         for (i, k) in kinds.iter().enumerate() {
             let cidrs = vec![format!("10.0.{i}.0/24").parse().unwrap()];
-            d.networks.push(Network { name: format!("net{i}"), kind: kind(i, *k), cidrs, mtu: None, gateway: None });
+            d.networks.push(Network { name: format!("net{i}"), kind: kind(i, *k), cidrs, mtu: None, gateway: None, ipv6: None, dhcp: None });
         }
         for (j, vm) in VMS.iter().enumerate() {
             for i in 0..kinds.len() {
@@ -61,12 +61,14 @@ fn desired() -> impl Strategy<Value = Desired> {
                     let ip = |k: usize| [10, 0, i as u8, (10 + j * 10 + k) as u8].into();
                     d.ports.push(Port {
                         vm: vm.to_string(),
+                        name: None,
                         network: format!("net{i}"),
                         mac: Mac([0x52, 0x54, 0, 0, i as u8, j as u8]),
                         ips: (0..ips as usize).map(ip).collect(),
                         any_address: flags & 3 == 3,
                         dhcp_server: flags & 12 == 12,
                         plug: (flags & 1 == 1).then(|| Plug { node: NODES[j % 2].into(), owner: 990 }),
+                        moved: None,
                     });
                 }
             }
@@ -125,6 +127,7 @@ fn intended(d: &Desired, src_vm: Option<&str>, ip: &str, dst: &Port, s: Service)
         let from = match &r.from {
             Source::Group(g) => src_vm.is_some_and(|vm| member(g, vm)),
             Source::Cidr(c) => in_block(ip, &c.to_string()),
+            Source::Cidr6(_) => false,
         };
         from && member(&r.to, &dst.vm) && r.services.iter().any(|x| x.covers(s))
     })
@@ -470,4 +473,37 @@ fn json_is_strict() {
     for bad in ["tcp/0", "tcp/65536", "tcp/9-1", "tcp/+1", "sctp/1", "tcp", "icmp/1", "tcp/1 accept"] {
         assert!(bad.parse::<Service>().is_err(), "{bad}");
     }
+}
+
+#[test]
+fn a_network_has_ipv6_only_if_it_says_so() {
+    let mut d = Desired::from_json(include_str!("../example.json")).unwrap();
+    let text = |d: &Desired| compile(d, "node-a").unwrap().rules.render();
+    assert!(!text(&d).contains("ip6 saddr") && text(&d).contains("IPv4 and ARP only"), "without it, the filter does not change");
+    let six = |s: &str| serde_json::from_str::<Six>(s).unwrap();
+    d.networks[0].ipv6 = Some(six(r#"{"cidr":"2001:db8:1::/64","router":"fe80::1"}"#));
+    d.validate().unwrap();
+    let t = text(&d);
+    assert!(t.contains("IP and ARP only") && t.contains("ether type ip6 counter drop comment \"this network has no IPv6\""), "{t}");
+
+    assert!(!t.contains("ipv6-icmp"), "nft only knows that name where there is a list of protocols: {t}");
+
+    let mac: Mac = "52:54:00:00:00:01".parse().unwrap();
+    assert_eq!(d.networks[0].ipv6.as_ref().unwrap().of(mac).map(|a| a.to_string()), ["2001:db8:1:0:5054:ff:fe00:1", "fe80::5054:ff:fe00:1"]);
+    for (bad, why) in [
+        (r#"{"cidr":"2001:db8:1::/48"}"#, "has to be a /64"),
+        (r#"{"cidr":"fe80::/64"}"#, "has to be a /64"),
+        (r#"{"cidr":"ff02::/64"}"#, "has to be a /64"),
+        (r#"{"cidr":"::/64"}"#, "has to be a /64"),
+        (r#"{"cidr":"2001:db8:1::/64","router":"2001:db8:2::1"}"#, "IPv6 router"),
+        (r#"{"cidr":"2001:db8:1::/64","router":"fe80::"}"#, "IPv6 router"),
+    ] {
+        d.networks[0].ipv6 = Some(six(bad));
+        let e = d.validate().unwrap_err().to_string();
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+    assert!(serde_json::from_str::<Six>(r#"{"cidr":"2001:db8:1::1/64"}"#).unwrap_err().to_string().contains("did you mean 2001:db8:1::/64"));
+    let same = Some(six(r#"{"cidr":"2001:db8:1::/64"}"#));
+    (d.networks[0].ipv6, d.networks[1].ipv6) = (same.clone(), same);
+    assert!(d.validate().unwrap_err().to_string().contains("the same IPv6 block"));
 }

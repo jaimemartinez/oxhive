@@ -21,6 +21,8 @@ import { backupsPage, copiesPage, editPolicy } from "./backups.js";
 import { clusterPage, modulesPage } from "./cluster.js";
 import { haPage, haSign, loadHa } from "./ha.js";
 import { isosPage } from "./images.js";
+import { filesPage } from "./files.js";
+import { looksPage } from "./looks.js";
 import { screenPage } from "./machine.js";
 import { nameOf } from "./machines.js";
 import { nodesPage, pair } from "./migrate.js";
@@ -49,7 +51,9 @@ export const PAGES = [
   { path: "/backups", label: "Backups", icon: "past", group: 2, needs: anyone, make: (N) => backupsPage(N, (id) => nameOf(id, N)), find: "restore copy schedule encryption",
     acts: (N) => acts({ label: "Automatic backups…", find: "schedule keep policy", run: () => editPolicy(N) })() },
   { path: "/backups/copy", label: "Second copy", under: "/backups", hidden: true, needs: all, make: copiesPage },
-  { path: "/availability", label: "Availability", icon: "shield", group: 2, needs: all, make: haPage, sign: (N) => haSign(N.ha), load: loadHa, every: 20, find: "high availability ha failover maintenance protect" },
+  { path: "/backups/files", match: /^\/backups\/([\w.-]+)\/files$/, label: "Files", under: "/backups", hidden: true, needs: () => can("operator"), make: filesPage },
+  { path: "/backups/signs", match: /^\/backups\/signs\/(\d+)$/, label: "Signs of an attack", under: "/backups", hidden: true, needs: () => can("operator"), make: (N, id) => looksPage(N, Number(id)) },
+  { path: "/availability", label: "Availability", icon: "shield", group: 2, needs: all, make: haPage, sign: (N) => haSign(N), load: loadHa, every: 20, find: "high availability ha failover maintenance protect" },
   { path: "/alerts", label: "Alerts", icon: "alert", group: 2, needs: all, make: alertsPage, find: "notifications mail webhook silence",
     acts: (N) => acts({ label: "Send alerts to somebody…", find: "webhook mail email destination", run: () => tell(N) })() },
 

@@ -148,3 +148,12 @@ holds up the rest of the page.
 Plain modules, one style sheet, nothing from outside, and `default-src 'self'` as the policy, so no
 inline style or script. Text is only inserted as text. Everything uses the public API. Texts are in
 English and stay beside the page that shows them.
+
+What it asks for at rest is kept small, because it is open all day and sometimes over a phone:
+
+- With the tab hidden it asks for nothing.
+- `api()` keeps the last answers in memory and sends their `ETag`: a list that did not change is a `304`.
+  It returns a new object each time, so a page may change what it gets.
+- What no page shows is not asked for. Charts ask for their own series, when they are seen.
+- Measured with 200 machines whose use was made to change all the time, in kbit/s at rest: 33 (it was
+  1183), and with 12 machines 14 (it was 94).

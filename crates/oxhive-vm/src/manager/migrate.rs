@@ -940,6 +940,12 @@ impl Manager {
         if self.has_disk_move(vm.id) {
             no.push("A disk of it is being moved to another storage location".into());
         }
+        if let Err(e) = e.require_arrived() {
+            no.push(e.message);
+        }
+        if e.restored.read().unwrap().is_some() {
+            no.push("It was restored from a backup and what it had before is still kept here: say first whether you keep the restored one or go back".into());
+        }
         if let Err(linked) = self.require_unlinked(vm.id) {
             no.push(format!("{}, so they would stop working", linked.message));
         }
@@ -948,7 +954,7 @@ impl Manager {
         }
         for f in std::fs::read_dir(&dir)? {
             let name = f?.file_name().to_string_lossy().into_owned();
-            if !is_known(&name) && !(vm.settings.tpm && name.starts_with("tpm")) {
+            if !is_known(&name) && name != "before" && !(vm.settings.tpm && name.starts_with("tpm")) {
                 no.push(format!("The folder of the machine contains {name}, which a migration does not know how to move"));
             }
         }

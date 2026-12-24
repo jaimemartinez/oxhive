@@ -241,7 +241,7 @@ impl Manager {
     }
 
     /// Two nodes may each have a machine 100. Those from before this existed get theirs here.
-    fn identify(&self, e: &Entry) -> Option<String> {
+    pub(super) fn identify(&self, e: &Entry) -> Option<String> {
         if e.vm().identity.is_none() {
             let _op = e.op.try_lock().ok()?;
             self.give_identity(e).ok()?;

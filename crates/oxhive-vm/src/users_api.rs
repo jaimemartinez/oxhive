@@ -99,6 +99,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/networks/revert", Node(Administrator)),
     // It changes nothing, but it talks about any machine.
     ("POST", "/networks/explain", Node(Viewer)),
+    ("GET", "/networks/talks", Node(Viewer)),
     // It lists machines of every node.
     ("GET", "/networks/shared", Node(Viewer)),
     ("POST", "/networks/shared", Node(Administrator)),
@@ -175,8 +176,28 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/backups/cancel", Vm(Operator)),
     ("GET", "/backups", Need::Some(Viewer)),
     ("PUT", "/backups/policy", Node(Administrator)),
+    ("POST", "/backups/policy/preview", Node(Administrator)),
+    ("PUT", "/vms/{id}/backups/policy", Vm(Administrator)),
+    ("POST", "/vms/{id}/backups/policy/preview", Vm(Administrator)),
+    // It cannot be undone, and it takes space.
+    ("PUT", "/backups/{backup}/protection", Backup(Administrator)),
     // The last line of defence of a machine: an operator can make them, not destroy them.
     ("DELETE", "/backups/{backup}", Backup(Administrator)),
+    // What is inside may be more than its operator sees on the screen, but it is of that machine.
+    ("GET", "/backups/{backup}/files", Backup(Operator)),
+    ("GET", "/backups/{backup}/files/{volume}", Backup(Operator)),
+    ("GET", "/backups/{backup}/files/{volume}/{node}", Backup(Operator)),
+    ("GET", "/backups/{backup}/files/{volume}/zip", Backup(Operator)),
+    ("POST", "/backups/{backup}/run", Node(Operator)),
+    ("POST", "/backups/{backup}/put-back", Backup(Administrator)),
+    ("GET", "/vms/{id}/looks", Vm(Operator)),
+    ("POST", "/vms/{id}/looks", Vm(Operator)),
+    ("POST", "/vms/{id}/looks/accept", Vm(Administrator)),
+    // It gives backups that may be of another machine to whoever sees this one.
+    ("POST", "/vms/{id}/backups/claim", FromVm(Administrator)),
+    ("POST", "/vms/{id}/connect", Vm(Administrator)),
+    ("POST", "/vms/{id}/restored/keep", Vm(Administrator)),
+    ("POST", "/vms/{id}/restored/back", Vm(Administrator)),
     ("POST", "/backups/{backup}/verify", Backup(Operator)),
     // It creates a machine, and the ids in use would tell which others exist.
     ("POST", "/backups/{backup}/restore", Node(Operator)),
@@ -301,7 +322,13 @@ async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, param: impl F
 
 async fn backup_owner(app: &App, id: &str) -> Option<u32> {
     let all = app.manager.backups().await.ok()?;
-    owner_of(all["items"].as_array()?.iter().find(|b| b["id"] == id)?, "vm")
+    own_machine(all["items"].as_array()?.iter().find(|b| b["id"] == id)?)
+}
+
+/// The machine that it is of. One of an earlier machine with the same number is of nobody who only
+/// sees some, and neither is one that nobody knows whose it is.
+fn own_machine(b: &Value) -> Option<u32> {
+    owner_of(b, "vm").filter(|_| b["of"] == "own")
 }
 
 fn owner_of(v: &Value, key: &str) -> Option<u32> {
@@ -395,12 +422,15 @@ pub async fn storage(State(app): State<App>) -> Json<Vec<Value>> {
 pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
     let (mut v, access) = (app.manager.backups_page().await?, &me().access);
     if !access.everywhere() {
-        (v["location"], v["beside_machines"], v["unreadable"], v["repositories"]) = (Value::Null, json!(false), json!([]), Value::Null);
+        (v["location"], v["beside_machines"], v["unreadable"], v["repositories"], v["unknown"]) = (Value::Null, json!(false), json!([]), Value::Null, json!({}));
         if v.get("error").is_some() {
             v["error"] = json!("The backups are not available now");
         }
+        if let Some(own) = v["own_rules"].as_object_mut() {
+            own.retain(|id, _| id.parse().is_ok_and(|id| access.sees(id)));
+        }
         if let Some(items) = v["items"].as_array_mut() {
-            items.retain(|b| owner_of(b, "vm").is_some_and(|id| access.sees(id)));
+            items.retain(|b| own_machine(b).is_some_and(|id| access.sees(id)));
             // What was not added is already in the backup of someone else.
             items.iter_mut().for_each(|b| b["added"] = Value::Null);
             // The reason may be about the drive or the backups of someone else.

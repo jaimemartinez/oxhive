@@ -13,6 +13,7 @@ pub enum Rule {
     DiskSpace,
     Backup,
     BackupStore,
+    Attack,
     Module,
     Node,
     Audit,
@@ -30,7 +31,7 @@ pub struct Spec {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 8] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Module, Rule::Node, Rule::Audit, Rule::NoData];
+    pub const ALL: [Rule; 9] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Audit, Rule::NoData];
 
     pub fn spec(self) -> Spec {
         let (name, label, critical, hold, clear) = match self {
@@ -38,6 +39,7 @@ impl Rule {
             Rule::DiskSpace => ("disk_space", "Disk space running out", true, 300, 600),
             Rule::Backup => ("backup", "Backup missing or damaged", false, 60, 60),
             Rule::BackupStore => ("backup_store", "Backups cannot be read", false, 600, 60),
+            Rule::Attack => ("attack", "Backups look like an attack", true, 0, 60),
             Rule::Module => ("module", "Module keeps failing", false, 60, 300),
             Rule::Node => ("node", "Node does not answer", true, 120, 60),
             Rule::Audit => ("audit", "Audit log cannot be written", true, 60, 60),
@@ -284,6 +286,12 @@ fn backups(f: &mut Findings, m: &mut Memory, now: u64, feed: &Feed) {
     };
     if b.unreadable > 0 {
         store("records", "Some backups are unreadable", format!("The record of {} cannot be read.", if b.unreadable == 1 { "1 backup".into() } else { format!("{} backups", b.unreadable) }));
+    }
+    f.known.insert(Rule::Attack);
+    for (id, why) in &b.suspicious {
+        let name = feed.vms.iter().find(|v| v.id == *id).map_or_else(|| id.to_string(), |v| v.name.clone());
+        let detail = format!("{why}. None of its backups is deleted by its rule until somebody looks at them, in Backups.");
+        f.problems.push(Problem { rule: Rule::Attack, subject: id.to_string(), title: format!("The last backup of machine {name} looks like an attack"), detail, acceptable: false });
     }
     f.known.insert(Rule::Backup);
     m.schedule = b.every_hours.map(|h| match m.schedule {

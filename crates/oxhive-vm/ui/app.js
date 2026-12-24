@@ -17,7 +17,7 @@ import { actions, go } from "./machines.js";
 const root = document.getElementById("app");
 /** Last data received; every view draws from here. One of these for each node: a function that takes
  * an `S` or an `N` is about that node, and `base` and `link` begin its requests and its addresses. */
-const blank = () => ({ base: "", link: "#", home: "#/local", state: "ok", node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" }, storage: [], alerts: null, nodes: { nodes: [], moves: [] } });
+const blank = () => ({ base: "", link: "#", home: "#/local", state: "ok", node: null, vms: [], tasks: [], backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" }, storage: [], alerts: null, nodes: { nodes: [], moves: [] } });
 const S = blank();
 fleet.begin(S, blank);
 
@@ -52,7 +52,7 @@ async function refresh() {
   try {
     const side = Date.now() - slow > 6000;
     if (side) slow = Date.now();
-    const keys = ["node", "vms", "tasks", "history", ...(side && S.whole ? ["cluster", "modules", "nodes", "alerts"] : []), ...(S.whole ? ["fleet"] : [])];
+    const keys = ["node", "vms", "tasks", ...(side && S.whole ? ["cluster", "modules", "nodes", "alerts"] : []), ...(S.whole ? ["fleet"] : [])];
     // Without the drive of the backups everything else keeps working.
     const extra = side ? get("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })) : null;
     const got = await Promise.all(keys.map((k) => get(`/${k}`)));
@@ -138,7 +138,7 @@ async function refreshFar(N) {
   const mine = shell, signal = AbortSignal.timeout(8000), began = Date.now();
   const take = (keys) => Promise.all(keys.map(async (k) => [k, await api(`${N.base}/${k}`, { signal })])).then((got) => { for (const [k, v] of got) N[k] = v; adopt(N); });
   try {
-    await take(["node", "vms", "tasks", "history"]);
+    await take(["node", "vms", "tasks"]);
     [N.read, N.at] = [began, Date.now()];
     if (began - (N.slow ?? 0) > 6000) {
       loadStorage(N).catch(() => {});
@@ -172,7 +172,7 @@ function route() {
   const far = /^#\/node\/([^/]+)(\/.*)?$/.exec(location.hash), N = far ? fleet.byName(far[1]) : S;
   const path = far ? far[2] ?? "/local" : location.hash.slice(1) || "/";
   limitTo(N?.limit);
-  if (far && !(N?.node && N.history)) page = waitingPage(far[1], route);
+  if (far && !N?.node) page = waitingPage(far[1], route);
   else page = pageOf(N, path);
   page.of = N ?? S;
   page.path = path;

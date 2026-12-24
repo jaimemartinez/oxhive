@@ -8,6 +8,8 @@ part that touches the kernel in `crates/oxhive-net` (`wg.rs`, `giver.rs`, `servi
 The networks of a single node, with or without a VLAN, are still those of
 [`oxhive-net`](../crates/oxhive-net/README.md).
 
+Its cards, and groups of them, are [at the end](#cards-of-the-node).
+
 ## Using it
 
 1. Pair the nodes, each one with the address of the others, and open UDP port 14790 between them.
@@ -95,6 +97,13 @@ until all the nodes have been heard, none has it, and a minute has gone by.
 
 An address chosen by hand has to be of the part of its node, or the one of the router.
 
+With **names**, a machine called `web` on the network `red` is `web.red.internal` on every node. The node of
+each machine answers, with what the others say of theirs, so names also go on working when the nodes are
+separated. The rules are [those of the networks of a node](../crates/oxhive-net/README.md#addresses-and-names):
+two machines with the same name have none, wherever they are, and each node asks by itself the DNS servers
+of the network, which therefore cannot be machines of it. They can only be turned on when every node has
+said that it understands them, and a node that has not cannot join afterwards.
+
 ## The way out
 
 The network has no way out by itself. If one is needed, a machine is the router: a card on this network
@@ -115,9 +124,14 @@ The target checks beforehand that it is on the same network, and the source that
 As the machine starts on the target, QEMU announces its card, and the target tells the other nodes at
 once, without waiting for the next round. Until they know, both nodes are taken as good for that card.
 
-The filter of the target has not seen the connections of the machine. They go on as soon as the machine
-says something, which TCP does by itself while there is something to confirm. One that only waits, without
-sending anything, may not receive until it speaks.
+The filter of the target has not seen the connections of the machine begin. As soon as the machine says
+something, its answers are known again. But one that is waiting for an answer has nothing to say: it is the
+other end that insists. So, from when it arrives until two minutes after, TCP packets of connections that had
+already begun are let in, from the machines of the network. One that begins still needs its rule.
+
+After that, a connection in which nobody spoke for those two minutes, and in which the other end speaks first,
+may not receive until the machine says something. The same goes for UDP, which does not tell a packet that
+answers from one that begins.
 
 ## If something fails
 
@@ -130,7 +144,63 @@ sending anything, may not receive until it speaks.
 ## Limits
 
 - Linux only. The kernel needs `wireguard` and `geneve`, which come with the usual distributions.
-- IPv4 only, as in the other networks.
+- IPv6 only with the address that each card is given, by DHCPv6, and with no way out. [Why](NETWORKS-IPV6.md).
 - Every node needs a direct path to the others: there is no relay. A node behind NAT only
   works if it reaches the others by itself, and two behind different ones never do.
 - Up to 32 nodes per network, chosen when it is created.
+
+# Cards of the node
+
+*Networks*, *Physical cards*: what each one is, its speed, whether it has a link, its errors, what uses
+it and which program keeps it. Two or more can be a **group** (a bond): networks use it like one card,
+and go on if a cable, a card or a switch fails.
+
+| They work | Needs of the switch | In Linux |
+|---|---|---|
+| One, and the others wait | Nothing. They may be on two different switches | `active-backup` |
+| All at once | Those ports as one LACP group | `802.3ad` |
+
+The other five modes of Linux are not offered: they need a switch set in a way that nothing checks, or
+confuse it when there are machines with cards of their own behind.
+
+## What others get wrong
+
+- The change is written in a file and applied by restarting the network. If it was wrong, somebody has to
+  go to the machine. Here every change is made with a journal on disk before it, is read again from the
+  kernel, and **undoes itself** unless the page confirms it within a minute, which it only can if the
+  node is still reached. Another process counts the time, so it also happens if `oxhive-net` dies.
+- After a power cut in the middle, half of a change is left. Here nothing of it outlives the node: it
+  starts with the last one that was confirmed. The time is that of the kernel, not of the clock, which
+  may be wrong when a node starts.
+- A group with one cable less looks fine, until the second one fails. Here the card says it, and so does
+  a group whose switch does not answer to LACP.
+- Errors are counted since the node started, so nobody knows whether they are of today. Here they are a
+  problem if there were any within the last hour.
+- One missing card keeps the whole network from being made at startup. Here the group works with those
+  that are left, a network whose only card is missing waits, and the others are made.
+
+## Beside other programs
+
+`oxhive-net` writes no file of netplan, `systemd-networkd`, NetworkManager or ifupdown, and does not
+take from them what they keep:
+
+- It reads from their own state which cards they keep, and the page says so.
+- A card that is kept by one of them, that has an address of the node or that supports whatever has it
+  **cannot be in a group**. The first would put it back sooner or later; the others would cut the node off.
+- A VLAN for a network does not change the card below, so any card will do for that.
+- A card that nobody keeps and is turned off is turned on when a network needs it. The preview says it.
+  The node takes no IPv6 address on it nor on a group, so nobody on that cable can reach it, or offer it a
+  way out.
+
+Tried beside a real `systemd-networkd` of versions 249, 255 and 259 (Ubuntu 22.04, 24.04 and 26.04), which
+was also started again with a group made. What NetworkManager and ifupdown keep is read from their files,
+and has only been tried with samples of them.
+
+## Limits
+
+- The card through which the node is managed cannot be in a group that is made here. Make that group
+  where its address is configured (netplan, for example): it is then one more card for the networks.
+- Speed and errors are what the driver says, and some say nothing.
+- The node has no address on the switches of the machines, so it does not matter that Linux changes the MAC
+  of a switch when a machine leaves it. Whatever routes there one day needs one that does not change.
+- A card that comes back after the node started is put in its group with *Repair*, not by itself.

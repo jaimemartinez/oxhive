@@ -114,7 +114,8 @@ async fn backups(app: &App, pending: &Pending) -> Result<(Value, Option<Value>)>
     let mut task = task.unwrap_or_else(|| {
         let m = app.manager.clone();
         tokio::spawn(async move {
-            let all = m.backups().await?;
+            let mut all = m.backups().await?;
+            all["held"] = m.held_reasons();
             let (dir, data) = (m.backup_dir(), m.data.clone());
             let drive = tokio::task::spawn_blocking(move || (!same_drive(&dir, &data)).then(|| space("backups", dir)).flatten()).await?;
             Ok((summary(&all), drive))
@@ -134,6 +135,9 @@ fn summary(all: &Value) -> Value {
     // From new to old. One not checked yet is neither good nor damaged.
     for b in all["items"].as_array().into_iter().flatten() {
         let (Some(id), Some(damaged)) = (b["vm"].as_u64(), b["verified"]["damaged"].as_u64()) else { continue };
+        if b["of"] != "own" {
+            continue;
+        }
         let good = damaged == 0;
         let v = vms.entry(id).or_insert_with(|| json!({ "good": 0, "damaged": 0, "last_good": null, "last_ok": good }));
         let count = if good { "good" } else { "damaged" };
@@ -142,7 +146,7 @@ fn summary(all: &Value) -> Value {
             v["last_good"] = b["created"].clone();
         }
     }
-    json!({ "every_hours": all["policy"]["every_hours"], "unreadable": all["unreadable"].as_array().map_or(0, Vec::len), "vms": vms })
+    json!({ "every_hours": all["policy"]["every_hours"], "unreadable": all["unreadable"].as_array().map_or(0, Vec::len), "vms": vms, "suspicious": all["held"] })
 }
 
 // ---- What the interface shows ----
@@ -244,9 +248,11 @@ mod tests {
 
     #[test]
     fn sums_up_the_backups() {
-        let b = |vm: u64, created: u64, damaged: Value| json!({ "vm": vm, "created": created, "verified": damaged });
+        let b = |vm: u64, created: u64, damaged: Value| json!({ "vm": vm, "of": "own", "created": created, "verified": damaged });
         let v = summary(&json!({ "policy": { "every_hours": 24 }, "unreadable": ["x"], "items": [
-            b(1, 9, json!(null)), b(1, 8, json!({ "damaged": 2 })), b(1, 7, json!({ "damaged": 0 })), b(1, 6, json!({ "damaged": 0 })), b(2, 5, json!({ "damaged": 0 }))] }));
+            b(1, 9, json!(null)), b(1, 8, json!({ "damaged": 2 })), b(1, 7, json!({ "damaged": 0 })), b(1, 6, json!({ "damaged": 0 })), b(2, 5, json!({ "damaged": 0 })),
+            // Of an earlier machine with that number.
+            json!({ "vm": 1, "of": "earlier", "created": 20, "verified": { "damaged": 0 } })] }));
         assert_eq!(v["vms"]["1"], json!({ "good": 2, "damaged": 1, "last_good": 7, "last_ok": false }));
         assert_eq!(v["vms"]["2"], json!({ "good": 1, "damaged": 0, "last_good": 5, "last_ok": true }));
         assert_eq!((&v["every_hours"], &v["unreadable"]), (&json!(24), &json!(1)));

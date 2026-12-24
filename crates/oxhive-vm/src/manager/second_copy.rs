@@ -272,7 +272,7 @@ impl Manager {
         let second = self.second()?;
         let location = second.dir.clone();
         let (good, unreadable) = blocking(move || second.get()?.list()).await?;
-        let items: Vec<Value> = good.into_iter().map(item).collect();
+        let items: Vec<Value> = { let o = self.owners(); good.into_iter().map(|l| item(l, &o)).collect() };
         Ok(json!({ "location": location, "unreadable": unreadable, "items": items }))
     }
 

@@ -3,12 +3,12 @@
 
 import { api, ask, attempt, date, duration, field, h, openDialog, plural, run, state, vmState } from "./lib.js";
 import { allow, can, everywhere, limitTo } from "./users.js";
-import { fleet, reached } from "./nodes.js";
+import { adopt, fleet, reached } from "./nodes.js";
 import { migrateAction, moveLabel } from "./migrate.js";
 import { trimAction } from "./guest.js";
 import { templateActions } from "./templates.js";
 import { editSecurity } from "./security.js";
-import { backUp } from "./backups.js";
+import { backUp, ownBackups, unknownBackups } from "./backups.js";
 import { editVm, post } from "./settings.js";
 
 export const go = (hash) => { location.hash = hash; };
@@ -24,12 +24,16 @@ export const KINDS = [["trouble", "With problems"], ["on", "On"], ["off", "Off"]
 export const kindOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
 export const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(a.delay_secs)} wait` : ""}`;
 
-const deleteVm = (vm) => {
-  const kept = vm.home.backups.items.filter((b) => b.vm === vm.id && b.verified && !b.verified.damaged).sort((a, b) => b.created - a.created);
+const deleteVm = async (vm) => {
+  // The summary of another node only brings the backups with a problem.
+  const N = vm.home, page = N.base ? await api(`${N.base}/backups`).catch((e) => ({ error: e.message })) : N.backups;
+  if (N.base && !page.error) { N.backups = page; adopt(N); }
+  const good = (b) => b.verified && !b.verified.damaged, kept = ownBackups(vm).filter(good), doubt = unknownBackups(vm).filter(good).length;
   const size = vm.disks.reduce((n, d) => n + d.size_gib, 0);
   return openDialog(`Delete ${fullName(vm)}`, [
     h("p", {}, `${vm.disks.length ? `Its ${vm.disks.length === 1 ? "disk" : `${vm.disks.length} disks`} (${size} GiB)` : "The machine"} and its snapshots are deleted. This cannot be undone.`),
-    h("p", { class: kept.length ? "muted" : "" }, kept.length ? `${plural(kept.length, "verified backup")} of it ${kept.length === 1 ? "stays" : "stay"}, the last one from ${date(kept[0].created)}.` : vm.disks.length ? "It has no verified backup on this node: what is in its disks is lost." : ""),
+    h("p", { class: kept.length ? "muted" : "" }, kept.length ? `${plural(kept.length, "verified backup")} of it ${kept.length === 1 ? "stays" : "stay"}, the last one from ${date(kept[0].created)}.` : !vm.disks.length ? "" : page.error ? "Its backups cannot be read now, so it is not known whether one could bring it back." : "It has no verified backup on this node: what is in its disks is lost."),
+    doubt > 0 && h("p", {}, `${doubt} with its number may be of an earlier machine ${vm.id}: look at ${doubt === 1 ? "it" : "them"} before counting on ${doubt === 1 ? "it" : "them"}.`),
     field(`Type ${vm.settings.name} to confirm`, "confirm", { autocomplete: "off" }),
   ], "Delete permanently", async (f) => {
     if (f.get("confirm") !== vm.settings.name) throw new Error("The name does not match");
@@ -85,7 +89,7 @@ function actionsHere(vm) {
     edit: { label: "Settings…", icon: "edit", why: vm.template && "Turn it back into a machine first", run: () => editVm(vm) },
     ...(vm.security_fixed && vm.settings.firmware === "uefi" && { security: { label: "Firmware security…", icon: "edit", why: still || (vm.backup && "Wait for its backup") || (vm.clone && "Wait for its copy"), run: () => editSecurity(vm, vm.home.node) } }),
     ...templateActions(vm),
-    remove: { label: "Delete…", icon: "trash", danger: true, why: live && "Shut it down first", run: () => deleteVm(vm) },
+    remove: { label: "Delete…", icon: "trash", danger: true, why: live && "Shut it down first", run: () => attempt(deleteVm(vm)) },
   });
 }
 /** What needs the machine stopped goes together, so that the reason is said once. */

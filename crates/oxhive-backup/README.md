@@ -24,12 +24,17 @@ encrypt an existing one, create another and `sync` to it.
 | `chunks/ab/ab…` | Up to 1 MiB of data, named by the BLAKE3 of its plain contents, with LZ4 when it helps |
 | `backups/ID.json` | A checksum and the record: owner, configuration, disks and the chunks of their indexes |
 | `verified/ID.json` | When it was last read back, and how much was damaged |
+| `guards/ID.json` | Until when it cannot be deleted, and who is using it |
+| `holds/MACHINE.json` | That no rule deletes backups of a machine until a person decides, and why |
 | `damaged/` | Chunks set aside by a verification |
 
 Chunks full of zeros are not stored. The list of chunks of each disk is stored as chunks too.
 
 ## Rules
 
+- **A machine that is held loses no backup by a rule.** The mark is beside the backups, so that every
+  server that uses the repository respects it. The rules are of those servers: this library only keeps
+  the mark, and versions of the server from before it do not know it.
 - **Every backup is complete.** All the data in use is read each time; only what is missing is
   stored. There is no changed-block tracking to go wrong, and no chain: any backup can be
   deleted without affecting the others. The price is reading more.
@@ -39,8 +44,17 @@ Chunks full of zeros are not stored. The list of chunks of each disk is stored a
   uses those of its previous attempt, after reading and checking each one.
 - **Verifying means reading.** Every chunk is read, decompressed and checked. A damaged one is
   set aside, so the next backup with the same data stores it again and repairs the old ones.
+- **A protected backup is not deleted before its date**, by anyone who goes through this library
+  or its command. The date can only be put off. It does not stop somebody who can delete files in
+  the folder. What that covers is in [PROTECTION.md](../../docs/PROTECTION.md).
 - **When in doubt, nothing is deleted.** If the record of any backup cannot be read, cleaning
   stops, because it is unknown which chunks it needs. Cleaning never runs alongside a backup.
+
+- **A record never takes the place of another.** Names have a random part, and a record is written
+  only if there is none with its name. Versions before this one called an unencrypted backup by
+  the number of its machine and the second: two servers with a machine of the same number could
+  end in the same second, and one backup was lost. Update every server that shares a repository;
+  one that is not updated can still lose its own that way, but not those of an updated one.
 
 On Windows a folder cannot be fsynced, so a power cut may lose the most recent backup.
 

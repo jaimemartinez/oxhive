@@ -1,0 +1,316 @@
+//! Groups of cards with real interfaces and a real `systemd-networkd` beside them. As in
+//! `netns.rs`, everything is inside `oxhcard-…` namespaces that are deleted at the end.
+//!
+//!   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -n" \
+//!     cargo test -p oxhive-net --test cards_netns -- --ignored --test-threads=1
+#![cfg(target_os = "linux")]
+
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const NETWORKD: &str = "/usr/lib/systemd/systemd-networkd";
+
+struct Lab {
+    prefix: String,
+    dir: PathBuf,
+    module: Option<Child>,
+    others: Vec<Child>,
+}
+
+fn sh(script: &str) -> String {
+    let o = Command::new("sh").args(["-ec", script]).stdin(Stdio::null()).output().unwrap();
+    assert!(o.status.success(), "{script}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn wait(what: &str, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < Duration::from_secs(20), "did not happen: {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        for c in self.others.iter_mut().chain(&mut self.module) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        for n in ["node", "switch", "vm"] {
+            let _ = Command::new("ip").args(["netns", "delete", &format!("{}{n}", self.prefix)]).stderr(Stdio::null()).status();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Lab {
+    /// A node with the cards `c1`, `c2` and `c3`, whose cables go to the ports `p1`… of a switch.
+    fn new(name: &str) -> Self {
+        let id = format!("oxhcard-{}-{name}", std::process::id());
+        let lab = Self { prefix: format!("{id}-"), dir: std::env::temp_dir().join(id), module: None, others: vec![] };
+        std::fs::create_dir_all(lab.dir.join("netif")).unwrap();
+        for n in ["node", "switch", "vm"] {
+            sh(&format!("ip netns add {0}{n}; ip -n {0}{n} link set lo up", lab.prefix));
+        }
+        for i in 1..=3 {
+            sh(&format!("ip link add c{i} netns {0}node type veth peer name p{i} netns {0}switch; ip -n {0}switch link set p{i} up", lab.prefix));
+        }
+        // `c1` is found turned on, and the rest are not.
+        lab.ip("node", "link set c1 up");
+        lab
+    }
+
+    fn ip(&self, ns: &str, args: &str) -> String {
+        sh(&format!("ip -n {}{ns} {args}", self.prefix))
+    }
+
+    /// Where the kernel numbers interfaces from 1, what other programs of this machine say of the
+    /// numbers is of others: they are hidden, and replaced by what is in `netif`.
+    fn command(&self, script: &str) -> Command {
+        let mut c = Command::new("ip");
+        let dir = self.dir.display();
+        c.args(["netns", "exec", &format!("{}node", self.prefix), "sh", "-ec"]);
+        c.arg(format!("mkdir -p /run/systemd/netif; mount --bind {dir}/netif /run/systemd/netif; {script}")).stdin(Stdio::null());
+        c
+    }
+
+    fn serve(&mut self) {
+        let (dir, program) = (self.dir.display(), env!("CARGO_BIN_EXE_oxhive-net"));
+        let script = format!("exec {program} --data {dir}/data serve --listen 127.0.0.1:0 --node a --restore --vm-user 0 --vm-socket {dir}/vm.sock --uplinks c1,c2,c3");
+        self.module = Some(self.command(&script).spawn().unwrap());
+        let socket = self.dir.join("vm.sock");
+        wait("the module listens", || UnixStream::connect(&socket).is_ok());
+    }
+
+    fn kill(&mut self) {
+        let mut c = self.module.take().unwrap();
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+
+    fn call(&self, method: &str, path: &str, body: Value) -> Result<Value, String> {
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let mut s = UnixStream::connect(self.dir.join("vm.sock")).unwrap();
+        write!(s, "{method} {path} HTTP/1.0\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        let v: Value = serde_json::from_str(body).unwrap();
+        if head.contains(" 200 ") { Ok(v) } else { Err(v["error"].as_str().unwrap_or(body).into()) }
+    }
+
+    fn state(&self) -> Value {
+        self.call("GET", "/v1/vm/state", Value::Null).unwrap()
+    }
+
+    fn change(&self, secs: u64, f: impl FnOnce(&mut Value)) -> Result<Value, String> {
+        let now = self.state();
+        let mut intent = now["intent"].clone();
+        f(&mut intent);
+        self.call("POST", "/v1/vm/change", json!({ "change": { "revision": now["revision"], "intent": intent }, "confirm_secs": secs }))
+    }
+
+    fn keep(&self, r: Result<Value, String>) {
+        self.call("POST", "/v1/vm/confirm", json!({ "id": r.unwrap()["pending"]["id"] })).unwrap();
+    }
+
+    fn card(&self, name: &str) -> Value {
+        self.state()["interfaces"].as_array().unwrap().iter().find(|i| i["name"] == name).cloned().unwrap_or_else(|| panic!("{name}: {}", self.state()))
+    }
+
+    /// Whether a card is turned on, and where it is.
+    fn found(&self) -> Vec<(bool, Option<String>)> {
+        let all: Value = serde_json::from_str(&self.ip("node", "-j link show")).unwrap();
+        let of = |n: &str| all.as_array().unwrap().iter().find(|l| l["ifname"] == n).unwrap().clone();
+        ["c1", "c2", "c3"].map(of).iter().map(|l| (l["flags"].as_array().unwrap().iter().any(|f| f == "UP"), l["master"].as_str().map(String::from))).collect()
+    }
+
+    /// A machine at 10.20.0.2, on the network `lan`.
+    fn plug(&self) {
+        let card = json!({ "vm": 1, "network": "lan", "mac": "52:54:00:00:00:01", "ips": ["10.20.0.2"], "running": false });
+        self.call("PUT", "/v1/vm/ports", json!({ "vms": [1], "cards": [card] })).unwrap();
+        let tap = oxhive_net::model::Port { vm: "vm-1".into(), name: None, network: "lan".into(), mac: "52:54:00:00:00:01".parse().unwrap(), ips: vec![], any_address: false, dhcp_server: false, plug: None, moved: None }.tap();
+        let p = &self.prefix;
+        sh(&format!("ip link add {tap} netns {p}node type veth peer name eth0 netns {p}vm; ip -n {p}node link set {tap} master oxb-lan up; ip -n {p}vm link set eth0 address 52:54:00:00:00:01 up; ip -n {p}vm addr add 10.20.0.2/24 dev eth0"));
+    }
+
+    fn pings(&self) -> bool {
+        Command::new("ip").args(["netns", "exec", &format!("{}vm", self.prefix), "ping", "-c1", "-W1", "10.20.0.1"]).stdout(Stdio::null()).status().unwrap().success()
+    }
+
+    /// The machine reaches the other end. If not, everything that a packet goes through is said, and
+    /// whether it was only late.
+    fn reaches(&self, what: &str) {
+        let start = Instant::now();
+        while !self.pings() {
+            if start.elapsed() < Duration::from_secs(20) {
+                continue;
+            }
+            let look = |ns: &str, script: &str| {
+                let o = Command::new("ip").args(["netns", "exec", &format!("{}{ns}", self.prefix), "sh", "-c", script]).output().unwrap();
+                eprintln!("==== {ns}: {script}\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            };
+            let all = "ip -d -s link; ip addr; ip neigh; bridge -d link; bridge fdb";
+            look("node", "cat /proc/net/bonding/*; nft list ruleset");
+            ["node", "switch", "vm"].iter().for_each(|ns| look(ns, all));
+            eprintln!("==== module: {}", self.state());
+            let healed = (0..40).any(|_| self.pings());
+            look("node", "nft list ruleset | grep counter; ip -s link");
+            panic!("did not happen: {what}. Later it {}, after {:?}", if healed { "did" } else { "did not either" }, start.elapsed());
+        }
+        eprintln!("{what}: after {:?}", start.elapsed());
+    }
+
+    /// The other end, on VLAN 20 of `over`.
+    fn answer(&self, over: &str) {
+        self.ip("switch", &format!("link set {over} up"));
+        self.ip("switch", &format!("link add link {over} name far type vlan id 20"));
+        self.ip("switch", "addr add 10.20.0.1/24 dev far");
+        self.ip("switch", "link set far up");
+    }
+}
+
+fn group(mode: &str, cards: &[&str]) -> Value {
+    json!([{ "name": "up", "node": "a", "cards": cards, "mode": mode }])
+}
+
+fn lan(over: &str) -> Value {
+    json!([{ "name": "lan", "kind": { "vlan": { "vlan": 20, "interfaces": { "a": over } } }, "cidrs": ["10.20.0.0/24"] }])
+}
+
+#[test]
+#[ignore = "needs Linux, root, iproute2 and nftables"]
+fn a_cable_is_pulled_and_the_machine_does_not_notice() {
+    let mut lab = Lab::new("backup");
+    // With an address of its own. Otherwise it takes the lowest of its ports, and when that port
+    // goes away the machine goes on calling the old one for up to a minute.
+    lab.ip("switch", "link set p3 address 02:00:00:00:00:01");
+    lab.ip("switch", "link add br0 address 02:00:00:00:00:02 type bridge");
+    for p in ["p1", "p2", "p3"] {
+        lab.ip("switch", &format!("link set {p} master br0"));
+    }
+    lab.answer("br0");
+    lab.serve();
+    let before = lab.found();
+    assert_eq!(before, [(true, None), (false, None), (false, None)]);
+
+    // Nobody keeps it, and the module dies in the meantime: every card goes back to how it was.
+    lab.change(4, |i| (i["bonds"], i["networks"]) = (group("backup", &["c1", "c2"]), lan("oxn-up"))).unwrap();
+    assert_eq!(lab.found()[1], (true, Some("oxn-up".into())));
+    lab.kill();
+    // Not by the cards: one that leaves a group is off for a moment, with the group still there.
+    let journal = lab.dir.join("data/change.json");
+    assert!(journal.exists());
+    wait("the change undoes itself without the module", || !journal.exists());
+    assert_eq!(lab.found(), before);
+    let left = lab.ip("node", "link show");
+    assert!(!left.contains("oxn-up") && !left.contains("oxv-lan") && !left.contains("oxb-lan"), "{left}");
+    lab.serve();
+    assert_eq!(lab.state()["intent"]["networks"], json!([]));
+
+    lab.keep(lab.change(60, |i| (i["bonds"], i["networks"]) = (group("backup", &["c1", "c2"]), lan("oxn-up"))));
+    lab.plug();
+    lab.reaches("the machine reaches the other end");
+    assert!(!lab.ip("node", "-6 addr show dev oxn-up").contains("inet6"), "the node took an address on a cable of the machines");
+    for (pulled, left) in [("1", "2"), ("2", "1")] {
+        lab.ip("switch", &format!("link set p{pulled} down"));
+        lab.reaches("the other card takes over");
+        let (p, l) = (lab.card(&format!("c{pulled}")), lab.card(&format!("c{left}")));
+        assert!(p["problems"][0].as_str().unwrap().contains("one card less") && l["facts"]["member"]["working"] == true, "{p} {l}");
+        assert_eq!(lab.state()["networks"][0]["problems"], json!([]));
+        lab.ip("switch", &format!("link set p{pulled} up"));
+        wait("the cable is back", || lab.card(&format!("c{pulled}"))["problems"] == json!([]));
+    }
+
+    // Another card, a preferred one, and none of them any more; the machine goes on.
+    lab.keep(lab.change(60, |i| {
+        i["bonds"] = group("backup", &["c1", "c3"]);
+        i["bonds"][0]["preferred"] = "c3".into();
+    }));
+    wait("the preferred one works", || lab.card("c3")["facts"]["member"]["working"] == true && lab.pings());
+    assert_eq!(lab.found()[1], (true, None), "it can be used for something else");
+    lab.keep(lab.change(60, |i| i["bonds"] = group("backup", &["c1", "c3"])));
+    assert_eq!(sh(&format!("ip netns exec {}node cat /sys/class/net/oxn-up/bonding/primary", lab.prefix)).trim(), "");
+
+    // Everything that was made is lost, as when the node starts, and one card did not come back.
+    lab.kill();
+    sh(&format!("ip netns exec {0}node nft flush ruleset; for i in oxv-lan oxn-up; do ip -n {0}node link delete $i; done; ip -n {0}node link delete c3", lab.prefix));
+    lab.serve();
+    lab.reaches("the machine works with one card");
+    let up = lab.card("oxn-up");
+    assert!(up["problems"][0].as_str().unwrap().contains("c3 of the group oxn-up is not on this node"), "{up}");
+}
+
+#[test]
+#[ignore = "needs Linux, root, iproute2 and nftables"]
+fn cards_that_work_at_once_need_the_switch() {
+    let mut lab = Lab::new("lacp");
+    lab.serve();
+    lab.keep(lab.change(60, |i| (i["bonds"], i["networks"]) = (group("lacp", &["c1", "c2"]), lan("oxn-up"))));
+    wait("it is seen that the switch does not answer", || lab.card("oxn-up")["problems"][0].as_str().is_some_and(|p| p.contains("does not answer to LACP")));
+
+    lab.ip("switch", "link add agg type bond mode 802.3ad miimon 100 lacp_rate fast");
+    for p in ["p1", "p2"] {
+        lab.ip("switch", &format!("link set {p} down"));
+        lab.ip("switch", &format!("link set {p} master agg"));
+    }
+    lab.answer("agg");
+    lab.plug();
+    wait("both agree", || lab.card("oxn-up")["problems"] == json!([]) && lab.pings());
+    let together = |c: &str| lab.card(c)["facts"]["member"]["aggregator"].clone();
+    wait("both cards work together", || together("c1") == together("c2") && together("c1").is_number());
+    lab.ip("switch", "link set p1 down");
+    lab.reaches("one is enough");
+}
+
+/// A real one, that only sees the cards of this node.
+#[test]
+#[ignore = "needs Linux, root, iproute2, nftables and systemd-networkd"]
+fn beside_networkd() {
+    if !std::path::Path::new(NETWORKD).exists() {
+        println!("Without systemd-networkd: not tried.");
+        return;
+    }
+    let mut lab = Lab::new("networkd");
+    let dir = lab.dir.display().to_string();
+    std::fs::create_dir_all(lab.dir.join("etc")).unwrap();
+    std::fs::write(lab.dir.join("etc/10-mine.network"), "[Match]\nName=c3\n[Network]\nAddress=198.51.100.7/24\n").unwrap();
+    // Without its bus nor its devices, which are those of the whole machine.
+    let script = format!(
+        "chown systemd-network: {dir}/netif; mkdir -p /run/systemd/network; mount --bind {dir}/etc /run/systemd/network; mount -t tmpfs none /run/dbus; \
+         i=/run/systemd/resolve.hook; if [ -d $i ]; then mount -t tmpfs none $i; chown systemd-network: $i; fi; \
+         mount -t tmpfs none /run/udev; mkdir /run/udev/data; for i in /sys/class/net/*/ifindex; do echo I:1 > /run/udev/data/n$(cat $i); done; \
+         mount -t tmpfs none /etc/systemd/network; mount -o remount,ro /sys; export SYSTEMD_LOG_LEVEL=info; exec {NETWORKD}"
+    );
+    let start = |lab: &mut Lab| {
+        let c = lab.command(&script).spawn().unwrap();
+        lab.others.push(c);
+    };
+    start(&mut lab);
+    wait("networkd gives its address", || lab.ip("node", "addr show dev c3").contains("198.51.100.7"));
+    lab.serve();
+    wait("it is seen who keeps the card", || lab.card("c3")["keeper"].as_str().is_some_and(|k| k.starts_with("systemd-networkd")));
+    assert!(lab.card("c1")["keeper"].is_null());
+    let refused = lab.change(60, |i| i["bonds"] = group("backup", &["c1", "c3"])).unwrap_err();
+    assert!(refused.contains("c3") && refused.contains("198.51.100.7"), "{refused}");
+    // Without an address yet, it is still of others.
+    lab.ip("node", "addr flush dev c3");
+    let refused = lab.change(60, |i| i["bonds"] = group("backup", &["c1", "c3"])).unwrap_err();
+    assert!(refused.contains("kept by systemd-networkd"), "{refused}");
+
+    lab.keep(lab.change(60, |i| (i["bonds"], i["networks"]) = (group("backup", &["c1", "c2"]), lan("oxn-up"))));
+    let ours = lab.found();
+    let mut old = lab.others.pop().unwrap();
+    old.kill().unwrap();
+    old.wait().unwrap();
+    start(&mut lab);
+    wait("networkd gives its address again", || lab.ip("node", "addr show dev c3").contains("198.51.100.7"));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(lab.found(), ours, "networkd undid the group");
+    assert!(lab.state()["problems"] == json!([]) && lab.card("oxn-up")["problems"] == json!([]), "{}", lab.state());
+}

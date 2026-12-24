@@ -15,6 +15,8 @@ pub const BRIDGE: &str = "oxb-";
 pub const VLAN: &str = "oxv-";
 pub const VXLAN: &str = "oxx-";
 pub const TAP: &str = "oxt";
+/// Several cards of the node as one.
+pub const BOND: &str = "oxn-";
 /// Of the networks between nodes: the encrypted interface, only one for all of them; the tunnel to
 /// each node in each network; and the port of whoever gives the addresses.
 pub const MESH: &str = "oxw-nodes";
@@ -171,6 +173,71 @@ impl fmt::Display for Cidr {
     }
 }
 
+/// IPv6 block with its host bits set to zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Cidr6 {
+    base: Ipv6Addr,
+    len: u8,
+}
+as_string!(Cidr6);
+
+impl Cidr6 {
+    /// Where every card has an address without asking for it, valid only on its own cable.
+    pub const LINK: Cidr6 = Cidr6 { base: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), len: 64 };
+
+    fn mask(self) -> u128 {
+        u128::MAX.checked_shl(128 - u32::from(self.len)).unwrap_or(0)
+    }
+    pub fn base(self) -> Ipv6Addr {
+        self.base
+    }
+    pub fn contains(self, o: Cidr6) -> bool {
+        o.len >= self.len && u128::from(o.base) & self.mask() == u128::from(self.base)
+    }
+    pub fn overlaps(self, o: Cidr6) -> bool {
+        self.contains(o) || o.contains(self)
+    }
+    /// The address that a card makes for itself in a /64, from its MAC.
+    pub fn of(self, mac: Mac) -> Ipv6Addr {
+        let [a, b, c, d, e, f] = mac.0;
+        let own = u64::from_be_bytes([a ^ 2, b, c, 0xff, 0xfe, d, e, f]);
+        Ipv6Addr::from(u128::from(self.base) | u128::from(own))
+    }
+}
+
+impl From<Ipv6Addr> for Cidr6 {
+    fn from(base: Ipv6Addr) -> Self {
+        Cidr6 { base, len: 128 }
+    }
+}
+
+impl FromStr for Cidr6 {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let bad = || format!("Invalid IPv6 block: {s:?}");
+        let (ip, len) = s.split_once('/').unwrap_or((s, "128"));
+        if len.is_empty() || !len.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let c = Cidr6 { base: ip.parse().map_err(|_| bad())?, len: len.parse().map_err(|_| bad())? };
+        if c.len > 128 {
+            return Err(bad());
+        }
+        let base = Ipv6Addr::from(u128::from(c.base) & c.mask());
+        if base != c.base {
+            return Err(format!("{s} is not the start of the block; did you mean {base}/{}?", c.len));
+        }
+        Ok(c)
+    }
+}
+
+impl fmt::Display for Cidr6 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.len == 128 { self.base.fmt(f) } else { write!(f, "{}/{}", self.base, self.len) }
+    }
+}
+
 /// `tcp/443`, `udp/5000-5010` or `icmp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -269,6 +336,9 @@ pub struct Shared {
     pub vni: u32,
     #[serde(default)]
     pub dns: Vec<Ipv4Addr>,
+    /// As in `Dhcp`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub names: bool,
     /// The same on every node: machines are known by their cards, not by their numbers.
     #[serde(default)]
     pub groups: Vec<CardGroup>,
@@ -306,6 +376,8 @@ pub struct RemoteCard {
     pub ips: Vec<Ipv4Addr>,
     #[serde(default)]
     pub any_address: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl SharedPeer {
@@ -316,6 +388,7 @@ impl SharedPeer {
     /// Its cards, as if they were ports of this node.
     pub fn ports<'a>(&'a self, network: &'a str) -> impl Iterator<Item = Port> + 'a {
         self.cards.iter().map(move |c| Port {
+            name: c.name.clone(),
             vm: format!("{:.40}.{}", self.name, c.mac.to_string().replace(':', "")),
             network: network.into(),
             mac: c.mac,
@@ -323,6 +396,7 @@ impl SharedPeer {
             any_address: c.any_address,
             dhcp_server: false,
             plug: None,
+            moved: None,
         })
     }
 }
@@ -338,6 +412,45 @@ pub struct Network {
     /// The router of the network. No VM may use its address unless it is declared as its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Ipv4Addr>,
+    /// Without it, nothing of IPv6 gets in or out of its machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<Six>,
+    /// The node gives the addresses of its machines. Only for a network that does not leave it:
+    /// on the others somebody else already does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp: Option<Dhcp>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dhcp {
+    /// Machines find each other as `web.lan.internal`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub names: bool,
+    /// DNS servers. With `names` it is the node that asks them, from its own network, for whatever
+    /// is not of this one; without it, they are told to the machines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns: Vec<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Six {
+    /// A /64, as machines need to make their own addresses.
+    pub cidr: Cidr6,
+    /// As `gateway`. It is usually one of its cable, `fe80::…`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<Ipv6Addr>,
+}
+
+impl Six {
+    pub fn blocks(&self) -> Vec<Cidr6> {
+        vec![self.cidr, Cidr6::LINK]
+    }
+    /// Those of a card and of nobody else, whatever other ones it uses.
+    pub fn of(&self, mac: Mac) -> [Ipv6Addr; 2] {
+        [self.cidr.of(mac), Cidr6::LINK.of(mac)]
+    }
 }
 
 /// Where a port is plugged in now, and the only user that may open its interface.
@@ -352,6 +465,9 @@ pub struct Plug {
 #[serde(deny_unknown_fields)]
 pub struct Port {
     pub vm: String,
+    /// By which the others find it. Without one, that of the VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub network: String,
     pub mac: Mac,
     /// Empty: any address of the network, but none from outside it nor fixed for another VM.
@@ -366,6 +482,9 @@ pub struct Port {
     /// With it, this module creates the tap. Without it, the VM manager has to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plug: Option<Plug>,
+    /// It came running from another node, and until when that was seen, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<u64>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -385,6 +504,7 @@ pub enum Source {
     Group(String),
     /// Source addresses, whether they belong to VMs or not.
     Cidr(Cidr),
+    Cidr6(Cidr6),
 }
 
 /// "`from` can reach `to` over `services`".
@@ -397,10 +517,56 @@ pub struct Rule {
     pub services: Vec<Service>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BondMode {
+    /// One card works and the others wait. Any switch will do.
+    Backup,
+    /// All of them at once (802.3ad). The switch has to be set for it.
+    Lacp,
+}
+
+/// Cards of a node that work as one, so that a cable, a card or a switch may fail.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bond {
+    pub name: String,
+    pub node: String,
+    pub cards: BTreeSet<String>,
+    pub mode: BondMode,
+    /// The one that works whenever it can. Only where one works at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+}
+
+impl Bond {
+    /// Its interface. Networks use it like that of any card.
+    pub fn link(&self) -> String {
+        format!("{BOND}{}", self.name)
+    }
+    pub fn mtu(&self) -> u32 {
+        self.mtu.unwrap_or(1500)
+    }
+}
+
+/// Of networks and bonds. Linux allows 15 letters, and the prefix takes 4.
+fn is_link_name(s: &str) -> bool {
+    s.len() <= 11 && s.starts_with(|c: char| c.is_ascii_lowercase()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Could be the name of a card of the node, and is none of ours.
+fn is_card_name(s: &str) -> bool {
+    is_safe_name(s, 15) && s != "lo" && ![BRIDGE, VLAN, VXLAN, TAP, BOND, "oxw-", TUNNEL, GIVER].iter().any(|p| s.starts_with(p))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Desired {
     pub nodes: Vec<Node>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bonds: Vec<Bond>,
     #[serde(default)]
     pub networks: Vec<Network>,
     #[serde(default)]
@@ -428,10 +594,20 @@ pub(crate) fn fnv(parts: &[&str]) -> u64 {
     h
 }
 
+/// Labels of letters, digits and hyphens.
+fn is_host_name(s: &str) -> bool {
+    let label = |l: &str| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !l.starts_with('-') && !l.ends_with('-');
+    s.len() <= 200 && s.split('.').all(label)
+}
+
 impl Port {
     /// Name of the tap that connects the VM to the switch.
     pub fn tap(&self) -> String {
         format!("{TAP}{:012x}", fnv(&[&self.vm, &self.network]) >> 16)
+    }
+
+    pub fn host_name(&self) -> String {
+        self.name.as_ref().unwrap_or(&self.vm).to_ascii_lowercase()
     }
 }
 
@@ -440,12 +616,52 @@ impl Network {
         if let Kind::Shared(s) = &self.kind { Some(s) } else { None }
     }
 
-    /// Who gives the addresses of a network between nodes: the last one, with the same card on
-    /// every node, so that a machine that is moved goes on finding it.
+    /// Who gives the addresses: the last one, with a card that never changes. In a network between
+    /// nodes it is the same on all of them, so that a machine that is moved goes on finding it.
     pub fn giver(&self) -> Option<(Mac, Ipv4Addr)> {
-        let [_, a, b, c] = self.shared()?.vni.to_be_bytes();
-        let last = u32::from(self.cidrs.first()?.last());
-        Some((Mac([2, 0x6f, 0x78, a, b, c]), Ipv4Addr::from(last.saturating_sub(1))))
+        let ip = |back| Some(Ipv4Addr::from(u32::from(self.cidrs.first()?.last()).saturating_sub(back)));
+        if let Some(s) = self.shared() {
+            let [_, a, b, c] = s.vni.to_be_bytes();
+            return Some((Mac([2, 0x6f, 0x78, a, b, c]), ip(1)?));
+        }
+        self.dhcp.as_ref()?;
+        let [.., a, b, c] = fnv(&[&self.name]).to_be_bytes();
+        // Many routers are at the last one.
+        Some((Mac([2, 0x6f, 0x79, a, b, c]), ip(if self.gateway == ip(1) { 2 } else { 1 })?))
+    }
+
+    /// The first one that nobody has. From the middle on, so that the first half is left for those
+    /// that somebody chooses.
+    pub fn free(&self, taken: &BTreeSet<Ipv4Addr>) -> Option<Ipv4Addr> {
+        let block = self.cidrs.first()?;
+        let (first, last) = (u32::from(block.base), u32::from(block.last()));
+        let middle = first + (last - first) / 2 + 1;
+        let giver = self.giver().map(|g| g.1);
+        (middle..last).chain(first + 1..middle).map(Ipv4Addr::from).find(|ip| !taken.contains(ip) && self.gateway != Some(*ip) && giver != Some(*ip))
+    }
+
+    pub fn has_names(&self) -> bool {
+        self.dhcp.as_ref().is_some_and(|d| d.names) || self.shared().is_some_and(|s| s.names)
+    }
+
+    /// Also those of the machines of other nodes.
+    fn called(&self, d: &Desired) -> Vec<(String, Ipv4Addr)> {
+        let there = self.shared().into_iter().flat_map(|s| &s.peers).flat_map(|p| p.ports(&self.name)).filter(|p| p.name.is_some());
+        let all = d.ports.iter().filter(|p| p.network == self.name).cloned().chain(there);
+        // On its way from one node to another, a machine is on both.
+        all.filter_map(|p| Some((p.mac, (p.host_name(), *p.ips.first()?)))).collect::<BTreeMap<_, _>>().into_values().collect()
+    }
+
+    /// The ending of its names and who has each one. Two machines with the same one have none:
+    /// otherwise whoever called theirs like another would get its visits.
+    pub fn names(&self, d: &Desired) -> Option<(String, BTreeMap<String, Ipv4Addr>)> {
+        if !self.has_names() {
+            return None;
+        }
+        let all = self.called(d);
+        let twice: BTreeSet<_> = duplicates(all.iter().map(|(n, _)| n.clone())).into_iter().collect();
+        let names = all.into_iter().filter(|(n, _)| !twice.contains(n)).collect();
+        Some((format!("{}.{}", self.name, crate::names::ENDING), names))
     }
 
     pub fn giver_tap(&self) -> String {
@@ -533,6 +749,9 @@ fn check_shared(n: &Network, s: &Shared, e: &mut Vec<String>) {
     if n.gateway.is_some() && n.gateway == n.giver().map(|g| g.1) {
         e.push(format!("The last address of {name} is for giving the others: choose another one for the router"));
     }
+    if s.names && s.dns.iter().any(|ip| n.cidrs[0].contains((*ip).into()) || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()) {
+        e.push(format!("With names, each node asks the DNS servers of {name} by itself, so they cannot be machines of that network"));
+    }
     if s.peers.len() > 63 || s.dns.len() > 8 || s.groups.len() > 256 || s.rules.len() > 1024 {
         e.push(format!("Network {name} is too large"));
     }
@@ -555,7 +774,7 @@ fn check_shared(n: &Network, s: &Shared, e: &mut Vec<String>) {
         }
         for c in &p.cards {
             let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && n.giver().is_none_or(|g| g.1 != *ip);
-            if !unicast(&c.mac) || c.ips.len() > 16 || !c.ips.iter().all(good) || (c.ips.is_empty() && !c.any_address) {
+            if c.name.as_ref().is_some_and(|n| !is_host_name(n)) || !unicast(&c.mac) || c.ips.len() > 16 || !c.ips.iter().all(good) || (c.ips.is_empty() && !c.any_address) {
                 e.push(format!("Card {} of node {} in {name} is not valid", c.mac, p.name));
             }
         }
@@ -592,6 +811,11 @@ impl Desired {
         self.groups.iter().find(|g| g.name == name)
     }
 
+    /// The bond that an interface of a node is, if it is one.
+    pub fn bond(&self, node: &str, link: &str) -> Option<&Bond> {
+        self.bonds.iter().find(|b| b.node == node && b.link() == link)
+    }
+
     /// Highest MTU the network supports on all its nodes.
     fn max_mtu(&self, net: &Network) -> u32 {
         let nodes = net.nodes();
@@ -600,7 +824,10 @@ impl Desired {
             Kind::Local { .. } => 9216,
             // The same on every node, whatever it has below: a machine cannot change it on the move.
             Kind::Shared(_) => 9216 - TUNNEL_OVERHEAD - MESH_OVERHEAD,
-            Kind::Vlan { .. } => base.unwrap_or(1500),
+            Kind::Vlan { ref interfaces, .. } => {
+                let bonds = interfaces.iter().filter_map(|(n, i)| Some(self.bond(n, i)?.mtu())).min();
+                base.unwrap_or(1500).min(bonds.unwrap_or(u32::MAX))
+            }
             Kind::Vxlan { .. } => base.unwrap_or(1500).saturating_sub(VXLAN_OVERHEAD),
         }
     }
@@ -617,6 +844,7 @@ impl Desired {
     pub fn validate(&self) -> Result<()> {
         let mut e = Vec::new();
         self.check_nodes(&mut e);
+        self.check_bonds(&mut e);
         self.check_networks(&mut e);
         self.check_ports(&mut e);
         self.check_rules(&mut e);
@@ -644,16 +872,50 @@ impl Desired {
         }
     }
 
+    fn check_bonds(&self, e: &mut Vec<String>) {
+        let mut taken: BTreeMap<(&str, &str), String> = BTreeMap::new();
+        for n in &self.networks {
+            let Kind::Vlan { interfaces, .. } = &n.kind else { continue };
+            taken.extend(interfaces.iter().map(|(node, i)| ((node.as_str(), i.as_str()), format!("network {}", n.name))));
+        }
+        for b in &self.bonds {
+            let name = &b.name;
+            if !is_link_name(name) {
+                e.push(format!("Invalid name for a group of cards: {name:?}. Use up to 11 lowercase letters, digits or '-', starting with a letter"));
+            }
+            if !self.nodes.iter().any(|n| n.name == b.node) {
+                e.push(format!("Group of cards {name} is on a node that does not exist: {:?}", b.node));
+            }
+            if b.cards.is_empty() || b.cards.len() > 8 {
+                e.push(format!("Group of cards {name} needs between 1 and 8 cards"));
+            }
+            for c in &b.cards {
+                if !is_card_name(c) {
+                    e.push(format!("Invalid card in the group {name}: {c:?}"));
+                }
+                if let Some(other) = taken.insert((&b.node, c), format!("the group {name}")) {
+                    e.push(format!("{c} is used by {other} and cannot also be in the group {name}"));
+                }
+            }
+            if b.preferred.as_ref().is_some_and(|p| !b.cards.contains(p) || b.mode != BondMode::Backup) {
+                e.push(format!("The preferred card of {name} has to be one of its cards, and only makes sense if they work one at a time"));
+            }
+            if !(1280..=9216).contains(&b.mtu()) {
+                e.push(format!("The MTU of the group {name} must be between 1280 and 9216"));
+            }
+        }
+        for (_, n) in duplicates(self.bonds.iter().map(|b| (&b.node, &b.name))) {
+            e.push(format!("Two groups of cards are called {n}"));
+        }
+    }
+
     fn check_networks(&self, e: &mut Vec<String>) {
         let mut vnis = BTreeMap::new();
         let mut physical = BTreeMap::new();
         let mut shared = BTreeMap::new();
         for n in &self.networks {
             let name = &n.name;
-            let ok = name.len() <= 11
-                && name.starts_with(|c: char| c.is_ascii_lowercase())
-                && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-            if !ok {
+            if !is_link_name(name) {
                 e.push(format!(
                     "Invalid network name: {name:?}. Use up to 11 lowercase letters, digits or '-', starting with a letter (Linux allows 15 and the prefix takes 4)"
                 ));
@@ -684,7 +946,11 @@ impl Desired {
                         e.push(format!("The VLAN of {name} must be between 1 and 4094"));
                     }
                     for (node, i) in interfaces {
-                        if !is_safe_name(i, 15) || i == "lo" || [BRIDGE, VLAN, VXLAN, TAP, "oxw-", TUNNEL, GIVER].iter().any(|p| i.starts_with(p)) {
+                        if let Some(b) = i.strip_prefix(BOND) {
+                            if self.bond(node, i).is_none() {
+                                e.push(format!("Network {name} uses the group of cards {b}, which does not exist on {node}"));
+                            }
+                        } else if !is_card_name(i) {
                             e.push(format!("Invalid physical interface in network {name}: {i:?}"));
                         }
                         if let Some(other) = physical.insert((node, i, vlan), name) {
@@ -716,6 +982,32 @@ impl Desired {
             if n.cidrs.is_empty() {
                 e.push(format!("Network {name} needs at least one CIDR"));
             }
+            if let Some(s) = &n.ipv6 {
+                if s.cidr.len != 64 || s.cidr.base.is_multicast() || s.cidr.base.is_unspecified() || s.cidr.overlaps(Cidr6::LINK) || u128::from(s.cidr.base) >> 64 == 0 {
+                    e.push(format!("{} is not usable for the IPv6 of {name}: it has to be a /64 of its own", s.cidr));
+                }
+                if s.router.is_some_and(|r| !s.blocks().iter().any(|b| b.contains(r.into())) || s.blocks().iter().any(|b| b.base == r)) {
+                    e.push(format!("The IPv6 router of {name} has to be an address of {} or of {}", s.cidr, Cidr6::LINK));
+                }
+                if self.mtu(n) < 1280 {
+                    e.push(format!("IPv6 needs an MTU of 1280 or more on {name}"));
+                }
+            }
+            if let Some(d) = &n.dhcp {
+                if !matches!(n.kind, Kind::Local { .. }) {
+                    e.push(format!("The node only gives addresses on a network that does not leave it, and {name} does"));
+                }
+                if n.cidrs.len() != 1 || n.cidrs[0].len > 28 {
+                    e.push(format!("To give addresses, {name} needs one block of them, of /28 or larger"));
+                }
+                let usable = |ip: &Ipv4Addr| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() && (d.names || !ip.is_loopback());
+                if d.dns.len() > 4 || !d.dns.iter().all(usable) {
+                    e.push(format!("The DNS servers of {name} are not valid: write up to 4 addresses"));
+                }
+                if let Some(ip) = d.dns.iter().find(|ip| d.names && self.networks.iter().any(|n| !matches!(n.kind, Kind::Vlan { .. }) && n.cidrs.iter().any(|c| c.contains((**ip).into())))) {
+                    e.push(format!("The node asks the DNS servers of {name} by itself, and it cannot reach {ip}, which is inside a network of machines"));
+                }
+            }
             for c in &n.cidrs {
                 if !(8..=30).contains(&c.len) || c.base.is_multicast() || c.base.is_loopback() || c.base.is_unspecified() {
                     e.push(format!("CIDR {c} of {name} is not usable for a VM network"));
@@ -729,6 +1021,12 @@ impl Desired {
         }
         for n in duplicates(self.networks.iter().map(|n| &n.name)) {
             e.push(format!("Duplicate network: {n}"));
+        }
+        let six: Vec<_> = self.networks.iter().filter_map(|n| Some((n, n.ipv6.as_ref()?.cidr))).collect();
+        for (i, (n, a)) in six.iter().enumerate() {
+            for (m, _) in six[i + 1..].iter().filter(|(_, b)| a.overlaps(*b)) {
+                e.push(format!("{} and {} have the same IPv6 block, {a}", n.name, m.name));
+            }
         }
         let all: Vec<_> = self.networks.iter().flat_map(|n| n.cidrs.iter().map(move |c| (n, *c))).collect();
         for (i, (n, a)) in all.iter().enumerate() {
@@ -748,10 +1046,23 @@ impl Desired {
         }
     }
 
+    /// Gives an address to each port that needs one and has none.
+    pub fn give(&mut self) {
+        let mut taken: BTreeSet<_> = self.ports.iter().flat_map(|p| p.ips.iter().copied()).collect();
+        for p in self.ports.iter_mut().filter(|p| p.ips.is_empty() && !p.any_address) {
+            let Some(n) = self.networks.iter().find(|n| n.name == p.network && n.dhcp.is_some()) else { continue };
+            p.ips.extend(n.free(&taken));
+            taken.extend(&p.ips);
+        }
+    }
+
     /// What is wrong with a port by itself.
     pub fn port_problems(&self, p: &Port) -> Vec<String> {
         let mut e = Vec::new();
         let id = format!("{} in {}", p.vm, p.network);
+        if p.name.as_ref().is_some_and(|n| !is_host_name(n)) {
+            e.push(format!("Invalid name for {id}: {:?}", p.name.as_deref().unwrap_or_default()));
+        }
         if !is_safe_name(&p.vm, 63) || p.vm.parse::<Ipv4Addr>().is_ok() {
             e.push(format!("Invalid VM name: {:?}", p.vm));
         }
@@ -762,7 +1073,7 @@ impl Desired {
             e.push(format!("{} uses a network that does not exist: {:?}", p.vm, p.network));
             return e;
         };
-        if net.shared().is_some() {
+        if net.giver().is_some() {
             if p.dhcp_server {
                 e.push(format!("On {} the addresses are given by Oxhive: turn off serving DHCP on this card", net.name));
             }
@@ -827,6 +1138,12 @@ impl Desired {
         for (g, vm) in self.groups.iter().flat_map(|g| g.vms.iter().map(move |vm| (g, vm))) {
             if !self.ports.iter().any(|p| &p.vm == vm) {
                 out.push(format!("Group {} includes {vm:?}, which has no ports", g.name));
+            }
+        }
+        for n in &self.networks {
+            let twice: BTreeSet<_> = duplicates(n.called(self).into_iter().map(|c| c.0)).into_iter().filter(|_| n.has_names()).collect();
+            for name in twice {
+                out.push(format!("Several machines of {} are called {name}, so nobody finds them by that name", n.name));
             }
         }
         for r in &self.rules {

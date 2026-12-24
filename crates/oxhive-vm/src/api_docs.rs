@@ -36,6 +36,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /networks", "The virtual networks and what they are waiting for. Only their names for whoever sees some machines"),
     ("POST /networks/preview", "What a change of the networks would do, without doing it"),
     ("POST /networks/explain", "Whether a machine may reach another one, and why"),
+    ("GET /networks/talks", "Who talks to whom, and how much. It is counted from the first question until a minute after the last one"),
     ("GET /modules", "The modules, as the supervisor sees them"),
     ("GET /alerts", "The alerts under way, the silences and the destinations"),
     ("GET /advice", "What will run out, what is wasted and what is not known yet, from the most important to the least"),
@@ -54,7 +55,15 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /imports", "The images that were uploaded to import, and those being converted"),
     ("GET /storage", "The storage locations, with their space. Only their names for whoever sees some machines"),
     ("GET /backups", "The backups and how they are made"),
+    ("GET /backups/{backup}/files", "The file systems in the disks of a backup, and what is wrong with each one"),
+    ("GET /backups/{backup}/files/{volume}", "A folder inside a backup. Without `node`, the first one of the file system; with `find`, only the names that contain it"),
+    ("GET /backups/{backup}/files/{volume}/{node}", "A file inside a backup, as it was"),
+    ("GET /backups/{backup}/files/{volume}/zip", "A folder inside a backup as a zip file, whole or only what `only` says"),
+    ("POST /vms/{id}/backups/claim", "Say that the backups of this number made before machines had an identity are of the machine that has it now"),
+    ("GET /vms/{id}/looks", "What was found in each good backup of the machine that ransomware would leave, since when, and what was not looked at"),
     ("GET /backups/copy", "The second copies of the backups"),
+    ("POST /backups/policy/preview", "Which backups a rule would delete and which stay, and why, without changing anything"),
+    ("POST /vms/{id}/backups/policy/preview", "The same for one machine"),
     ("GET /backups/{backup}/trial/screen", "The screen of the test of a backup, as a PNG image"),
     ("GET /isos", "The ISO images"),
     ("GET /tasks", "The last tasks, from new to old"),
@@ -101,6 +110,8 @@ With the certificate that Oxhive makes for itself, give curl a copy of it that y
   now, and `400` or `422` that something in the request is wrong.
 - A request that changes something with a cookie instead of a token needs the header `x-oxhive: 1`.
 - Sizes are in bytes, unless their name ends in `_mib` or `_gib`, and times in Unix seconds.
+- Lists carry an `ETag`. Whoever asks for the same one often sends it back in `If-None-Match`, and gets a
+  `304` without a body while nothing changes. With `Accept-Encoding: gzip`, answers are compressed.
 - To ask another node that this one manages, put `/at/FINGERPRINT` before the route:
   `/api/at/FINGERPRINT/vms` ([how](NODES.md)). *Not from another node* marks what does not go through.
 
@@ -275,6 +286,9 @@ impl Code {
         }
         let (root, mut out) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), BTreeMap::new());
         walk(&root, &root, &mut out);
+        // Asked for here as it is there.
+        let rule = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxhive-backup/src/retention.rs");
+        out.insert("retention.rs".into(), std::fs::read_to_string(rule).unwrap().replace("\r\n", "\n"));
         out.remove("api_docs.rs");
         Self(out)
     }

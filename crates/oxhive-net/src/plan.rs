@@ -1,7 +1,7 @@
 //! Differences between two states of a node, in an order that never leaves a VM
 //! switch unfiltered.
 
-use crate::model::{Key, MESH};
+use crate::model::{BondMode, Key, MESH};
 use crate::rules::{RESET, Ruleset};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,19 @@ pub enum LinkKind {
     Tunnel { vni: u32, remote: Ipv6Addr, port: u16 },
     /// Port of this program in a switch.
     Giver,
+    /// Several cards as one; which ones is in `NodeState::joined`.
+    Bond { mode: BondMode },
+}
+
+impl LinkKind {
+    /// Whatever stands on another one is made after it and goes away before it.
+    pub(crate) fn floor(&self) -> u8 {
+        match self {
+            Self::Bridge => 0,
+            Self::Bond { .. } => 1,
+            _ => 2,
+        }
+    }
 }
 
 /// Who may speak through the encrypted interface. Without the private key, which is only read when
@@ -82,12 +95,26 @@ impl From<&Ruleset> for Filter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Joined {
+    pub bond: String,
+    /// It works whenever it can.
+    #[serde(default)]
+    pub preferred: bool,
+}
+
 /// The part of the node Oxhive manages; anything foreign is not shown here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeState {
     pub links: BTreeMap<String, Link>,
     /// Physical interfaces plugged whole into one of our switches.
     pub attached: BTreeMap<String, String>,
+    /// Cards that are part of one of our bonds.
+    #[serde(default)]
+    pub joined: BTreeMap<String, Joined>,
+    /// Whether a card is turned on. In what is wanted, only those that have to change.
+    #[serde(default)]
+    pub cards: BTreeMap<String, bool>,
     pub filter: Option<Filter>,
     #[serde(default)]
     pub mesh: Option<Mesh>,
@@ -111,6 +138,12 @@ pub enum Step {
     MeshPeer { key: Key, endpoint: Option<SocketAddr> },
     MeshForget { key: Key },
     Attach { iface: String, bridge: String },
+    /// Turns a card on or off. On, the node takes no address there by itself.
+    Turn { iface: String, on: bool },
+    Join { iface: String, bond: String },
+    /// Left turned on, as it was found or so that it can be used for something else.
+    Leave { iface: String },
+    Prefer { bond: String, card: Option<String> },
     RemoveFilter,
 }
 
@@ -121,6 +154,8 @@ pub enum Tool {
     Nft,
     /// Goes to the kernel without any program: the private key would be seen on the way.
     WireGuard,
+    /// Written in a file of the kernel, because no program can do it.
+    Kernel,
 }
 
 impl Step {
@@ -132,12 +167,21 @@ impl Step {
             Self::Detach { iface } => ip(format!("link set dev {iface} nomaster")),
             Self::Attach { iface, bridge } => ip(format!("link set dev {iface} master {bridge}")),
             Self::Delete { name } => ip(format!("link delete dev {name}")),
+            Self::Turn { iface, on } => ip(format!("link set dev {iface} {}", if *on { "up" } else { "down" })),
+            // The kernel only takes a card that is turned off, and turns it on.
+            Self::Join { iface, bond } => ip(format!("link set dev {iface} down\nlink set dev {iface} master {bond}")),
+            Self::Leave { iface } => ip(format!("link set dev {iface} nomaster\nlink set dev {iface} up")),
+            Self::Prefer { bond, card } => (Tool::Kernel, format!("# {bond}: preferred card {}\n", card.as_deref().unwrap_or("none"))),
             Self::Create { name, kind } => {
                 let add = match kind {
                     LinkKind::Bridge => format!("link add name {name} type bridge stp_state 0 mcast_snooping 0 vlan_filtering 0"),
                     LinkKind::Vlan { parent, id } => format!("link add link {parent} name {name} type vlan id {id}"),
                     LinkKind::Vxlan { vni, local, port } => {
                         format!("link add name {name} type vxlan id {vni} local {local} dstport {port}")
+                    }
+                    LinkKind::Bond { mode: BondMode::Backup } => format!("link add name {name} type bond mode active-backup miimon 100"),
+                    LinkKind::Bond { mode: BondMode::Lacp } => {
+                        format!("link add name {name} type bond mode 802.3ad miimon 100 lacp_rate fast xmit_hash_policy layer3+4")
                     }
                     LinkKind::Giver => format!("tuntap add dev {name} mode tap user 0"),
                     LinkKind::Mesh => format!("link add name {name} type wireguard"),
@@ -166,6 +210,7 @@ impl Step {
     pub fn subject(&self) -> Option<&str> {
         match self {
             Self::LoadFilter(_) | Self::RemoveFilter => None,
+            Self::Turn { iface: n, .. } | Self::Join { iface: n, .. } | Self::Leave { iface: n } | Self::Prefer { bond: n, .. } => Some(n),
             Self::Detach { iface: n } | Self::Attach { iface: n, .. } | Self::Delete { name: n } | Self::Create { name: n, .. } => Some(n),
             Self::SetMtu { name: n, .. } | Self::SetMaster { name: n, .. } | Self::SetUp { name: n, .. } => Some(n),
             Self::AddPeer { name: n, .. } | Self::RemovePeer { name: n, .. } | Self::Isolate { name: n, .. } => Some(n),
@@ -179,10 +224,18 @@ impl Step {
             Self::Detach { iface } => format!("Disconnect the interface {iface} from its switch"),
             Self::Attach { iface, bridge } => format!("Connect the whole interface {iface} to the switch {bridge}"),
             Self::Delete { name } => format!("Remove {name}"),
+            Self::Turn { iface, on: true } => format!("Turn on the card {iface}, without an address for the node on it"),
+            Self::Turn { iface, on: false } => format!("Turn off the card {iface}"),
+            Self::Join { iface, bond } => format!("Put the card {iface} in the group {bond}"),
+            Self::Leave { iface } => format!("Take the card {iface} out of its group"),
+            Self::Prefer { bond, card: Some(c) } => format!("Prefer {c} in the group {bond}"),
+            Self::Prefer { bond, card: None } => format!("Prefer no card in the group {bond}"),
             Self::Create { name, kind } => match kind {
                 LinkKind::Bridge => format!("Create the switch {name}"),
                 LinkKind::Vlan { parent, id } => format!("Create {name}: VLAN {id} of {parent}"),
                 LinkKind::Vxlan { vni, local, .. } => format!("Create {name}: tunnel {vni} between nodes, from {local}"),
+                LinkKind::Bond { mode: BondMode::Backup } => format!("Create {name}, a group of cards where one works and the others wait"),
+                LinkKind::Bond { mode: BondMode::Lacp } => format!("Create {name}, a group of cards that work at once (LACP)"),
                 LinkKind::Tap { .. } => format!("Create the machine port {name}"),
                 LinkKind::Giver => format!("Create {name}, where addresses are given"),
                 LinkKind::Mesh => format!("Create {name}, the encrypted interface between nodes"),
@@ -218,6 +271,9 @@ impl Step {
                     s.mesh = None;
                 }
                 s.attached.retain(|_, b| b != name);
+                s.joined.retain(|_, j| j.bond != *name);
+                // The kernel takes its VLANs with it.
+                s.links.retain(|_, l| !matches!(&l.kind, LinkKind::Vlan { parent, .. } if parent == name));
                 s.links.values_mut().filter(|l| l.master.as_ref() == Some(name)).for_each(|l| l.master = None);
             }
             Self::Create { name, kind } => {
@@ -227,6 +283,16 @@ impl Step {
                     s.mesh = Some(Mesh::default());
                 }
             }
+            Self::Turn { iface, on } => drop(s.cards.insert(iface.clone(), *on)),
+            Self::Join { iface, bond } => {
+                s.joined.insert(iface.clone(), Joined { bond: bond.clone(), preferred: false });
+                s.cards.insert(iface.clone(), true);
+            }
+            Self::Leave { iface } => {
+                s.joined.remove(iface);
+                s.cards.insert(iface.clone(), true);
+            }
+            Self::Prefer { bond, card } => s.joined.iter_mut().filter(|(_, j)| j.bond == *bond).for_each(|(n, j)| j.preferred = Some(n) == card.as_ref()),
             Self::LoadFilter(f) => s.filter = Some(f.clone()),
             Self::RemoveFilter => s.filter = None,
             Self::MeshKey { .. } | Self::MeshAddress { .. } | Self::MeshPeer { .. } | Self::MeshForget { .. } => {
@@ -279,10 +345,15 @@ pub fn plan(actual: &NodeState, desired: &NodeState) -> Plan {
             steps.push(Step::Detach { iface: iface.clone() });
         }
     }
-    let is_bridge = |l: &Link| l.kind == LinkKind::Bridge;
-    let stale = |name: &String, l: &Link| desired.links.get(name).is_none_or(|d| d.kind != l.kind);
-    for bridges in [false, true] {
-        for (name, _) in actual.links.iter().filter(|(n, l)| is_bridge(l) == bridges && stale(n, l)) {
+    let changed = |name: &String, l: &Link| desired.links.get(name).is_none_or(|d| d.kind != l.kind);
+    // What stands on a bond goes with it, and has to be made again.
+    let stale = |name: &String, l: &Link| changed(name, l) || matches!(&l.kind, LinkKind::Vlan { parent, .. } if actual.links.get(parent).is_some_and(|p| changed(parent, p)));
+    let joined = |iface: &String, j: &Joined| desired.joined.get(iface).is_some_and(|w| w.bond == j.bond) && !actual.links.get(&j.bond).is_none_or(|l| stale(&j.bond, l));
+    for (iface, _) in actual.joined.iter().filter(|(i, j)| !joined(i, j)) {
+        steps.push(Step::Leave { iface: iface.clone() });
+    }
+    for floor in [2, 1, 0] {
+        for (name, _) in actual.links.iter().filter(|(n, l)| l.kind.floor() == floor && stale(n, l)) {
             steps.push(Step::Delete { name: name.clone() });
         }
     }
@@ -291,11 +362,31 @@ pub fn plan(actual: &NodeState, desired: &NodeState) -> Plan {
     {
         steps.push(Step::LoadFilter(f.clone()));
     }
-    for bridges in [true, false] {
-        for (name, want) in desired.links.iter().filter(|(_, l)| is_bridge(l) == bridges) {
-            link_steps(name, actual.links.get(name).filter(|l| l.kind == want.kind), want, &mut steps);
+    let turn = |way: bool| {
+        let cards = desired.cards.iter().filter(move |(i, on)| **on == way && actual.cards.get(*i) != Some(*on));
+        cards.map(|(i, on)| Step::Turn { iface: i.clone(), on: *on })
+    };
+    steps.extend(turn(true));
+    for floor in [0, 1, 2] {
+        for (name, want) in desired.links.iter().filter(|(_, l)| l.kind.floor() == floor) {
+            link_steps(name, actual.links.get(name).filter(|l| !stale(name, l)), want, &mut steps);
         }
     }
+    for (iface, j) in &desired.joined {
+        if !actual.joined.get(iface).is_some_and(|a| joined(iface, a)) {
+            steps.push(Step::Join { iface: iface.clone(), bond: j.bond.clone() });
+        }
+    }
+    let preferred = |s: &NodeState, bond: &String| s.joined.iter().find(|(_, j)| j.bond == *bond && j.preferred).map(|(n, _)| n.clone());
+    for (bond, l) in desired.links.iter().filter(|(_, l)| matches!(l.kind, LinkKind::Bond { .. })) {
+        let card = preferred(desired, bond);
+        let have = preferred(actual, bond).filter(|_| actual.links.get(bond).is_some_and(|a| a.kind == l.kind));
+        if card != have {
+            steps.push(Step::Prefer { bond: bond.clone(), card });
+        }
+    }
+    // Nothing works any more on one that is turned off, and nothing can be turned on over it.
+    steps.extend(turn(false));
     if let Some(want) = &desired.mesh {
         // Made again, it starts from nothing.
         let same = actual.links.get(MESH).is_some_and(|l| l.kind == LinkKind::Mesh);

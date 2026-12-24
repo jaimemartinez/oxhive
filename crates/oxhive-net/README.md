@@ -24,13 +24,81 @@ oxhive-net serve    --node node-a --simulate                   # an imaginary no
 - A VM can only use its own MAC and IPs; if you declare no IPs, any address of the network
   except the `gateway` and those declared for others. `any_address` lifts it for routers and
   nested VMs, which still cannot use the MACs and IPs of other VMs.
-- IPv4 and ARP only. **IPv6 and VLAN-tagged frames from guests are dropped.**
+- IPv4 and ARP, and [IPv6](#ipv6) on the networks that say so. **On the others, and with VLAN tags, everything else
+  from guests is dropped.**
 - DHCP works without rules, but only VMs with `dhcp_server` get the requests and may answer.
-  Servers of a physical network may answer too. Router advertisements are IPv6: always dropped.
+  Servers of a physical network may answer too. Only a router (`any_address`) may send router advertisements.
 - Oxhive does not route between networks, and the node takes no part in its VMs' networks.
 
 Whoever declares the ports by hand must create each tap with the name and MTU returned by
 `plan` and plug it into the given switch. Anything else plugged in is isolated.
+
+## IPv6
+
+A network has it if it has a block: `"ipv6": { "cidr": "2001:db8:1::/64", "router": "fe80::1" }`. It is a /64, because
+machines make their own address in it. The router is optional, and no machine may take its address.
+
+- Each card owns two addresses, the ones that come from its MAC: that of the network and that of the cable (`fe80::`).
+  No other machine may use them, answer for them, or say that they are taken so that their owner lets go of them.
+- Neighbours are found with IPv6 messages, so those are read inside. One is only let through if it is of exactly one
+  of the known shapes and says the card that really sends it. With something added, or hidden behind another header, it
+  is dropped. So are redirections, and routers that nobody declared.
+- Rules between groups are the same for both. `icmp` is also the ping of IPv6. A block of addresses is of one or of the
+  other (`cidr`, `cidr6`): `0.0.0.0/0` lets in nobody over IPv6.
+
+**What it does not do.** Many systems also use addresses that they invent. They work, but only as addresses of the
+network: a hostile neighbour could answer for one of them, as in IPv4 for a machine without a fixed address. The node
+never says that it is a router: on a VLAN the one of that network does. `explain` only follows IPv4.
+
+**When the node gives the addresses** (`dhcp`, and always [between nodes](../../docs/NETWORKS-IPV6.md)), it also announces
+the block and gives each card, by DHCPv6, the address of its MAC. Between nodes that is the only one of the block that is
+let through. On any other network without a router, machines only have `fe80::` and what is written in them.
+
+## Who talks to whom
+
+`GET /v1/vm/talks` tells each conversation: who called, whom, which service, and the bytes both ways. Many connections
+to the same service are one line.
+
+- **It costs nothing while nobody looks.** The first question makes a table of nftables (`oxhive_look`) that counts, and
+  it is deleted a minute after the last one. Others leave accounting on for every connection of the node, or copy packets
+  to a program. A process that is killed leaves the table until it starts again.
+- The table comes after the filter and decides nothing. What the filter stops is not a conversation, and neither is what
+  is sent to everybody. Content is never read.
+- Up to 4096 at once of each kind (those who call and those who answer, with IPv4 and IPv6). If there are more, it says so.
+- Protocols are read by number, so the system does not need a list of their names (`/etc/protocols`). Nothing else of
+  this module does either: its tests run it without those files.
+- It needs nftables 1.0.9 or newer (Debian 13 and Ubuntu 24.04 have it). With 1.0.2, that of Ubuntu 22.04, the rest
+  works and this answers that it cannot be counted. Reading the port from each packet would work there too, but the
+  later fragments of a packet do not carry it, so they would be missing everywhere.
+- A machine is known by its card, not by the address it says to have. Whoever is outside only has an address.
+
+## Addresses and names
+
+A network that does not leave its node (`local`) can have the node give the addresses: `"dhcp": { "names": true, "dns": ["192.0.2.53"] }`.
+On the others somebody else already gives them, and two would disagree, so it is refused.
+
+- **An address stays with its card**, also while the machine is off, until the machine is deleted. To choose it, write it
+  in the card (`ips`). New ones come from the second half of the block, so the first half is free for those.
+- One that somebody chooses for a machine is taken from another that is off, but never from one that is running.
+- The node answers at the last address of the block, or at the one before if the router has it, and only to its own
+  machines. No machine can answer in its place. It gives addresses and names, and nothing else of the node is reached.
+- If machines were already on the network, they can only use the address that they are given from then on. The page says
+  which one before the change is made.
+
+With `names`, a machine called `web` on the network `lan` is `web.lan.internal`, the ending that is kept for private
+networks. Some systems do not add the ending by themselves: there the whole name is needed.
+
+- `dns` are the servers that **the node** asks, from its own network, for whatever is not of this one. It asks nobody that
+  is not written there, not even its own servers. **It is a way out for a closed network**: with names of the outside a
+  program can send data to it. Without any server, names of the outside are refused.
+- Without `names`, those servers are told to the machines, which ask them on their own.
+- Two machines with the same name have none, and there is a warning: otherwise, to call a machine like another would be
+  enough to get its visits. A machine called `example.com` is only `example.com.lan.internal`.
+- Each machine may have 16 names being asked outside at once, and the network 128. The rest ask again.
+
+**What it does not do.** Only over UDP: an answer that does not fit says so, and there is nobody to ask it to over TCP.
+Names are only IPv4, and not signed. While this process is stopped nobody gets an address or a name: what machines
+have goes on working. [Networks between nodes](../../docs/NETWORKS.md#addresses) have the same names.
 
 ## Ports for the VM manager
 
@@ -59,9 +127,10 @@ which has no privileges:
   be forged. It uses UDP port 14789.
 - [Networks between paired nodes](../../docs/NETWORKS.md) do go encrypted, through WireGuard on UDP
   port 14790 (`--nodes-port`). The private key is `nodes.key` in the data folder; it never leaves it.
-- Only these are touched: `oxb-`, `oxv-` and `oxx-` interfaces marked `oxhive-net`, `oxw-nodes`,
+- Only these are touched: `oxb-`, `oxv-`, `oxx-` and `oxn-` (groups of cards) interfaces marked `oxhive-net`, `oxw-nodes`,
   `oxp…` and `oxd-…` for the networks between nodes, the
-  `oxhive_net` tables, and the physical interface you declare in a `vlan` network.
+  `oxhive_net` tables, and the physical interfaces that you declare in a `vlan` network or a group,
+  [unless another program keeps them](../../docs/NETWORKS.md#cards-of-the-node).
 - The node is read again after applying. If anything fails, the previous state is restored.
 - A `vlan` network without a number attaches the whole physical interface. If that interface
   carries the default route, has an IP or supports another one that does, `--accept-risk` is
@@ -101,6 +170,7 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 - A manual edit of the filter that keeps the number of rules is not detected.
 - With `br_netfilter` active (Docker usually enables it), the host's IP firewall also filters
   traffic between VMs. You get a warning, but it is not changed.
+- `explain` answers about IPv4 addresses and machines, not about IPv6 addresses.
 - Except for the networks between paired nodes, each node has its own declaration. VXLAN networks have to be created on each one, and
   groups only cover VMs of the same node; for those of others, write rules from a CIDR.
 - Needs kernel 5.3 or later (connection tracking on bridges).
@@ -113,9 +183,9 @@ with real traffic need Linux and `sudo`:
 ```sh
 sudo apt-get install -y iproute2 nftables
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -n" \
-  cargo test -p oxhive-net --test netns --test spans_netns -- --ignored --test-threads=1
+  cargo test -p oxhive-net --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns -- --ignored --test-threads=1
 ```
 
-They work inside `oxhtest-…` and `oxtest-…` network namespaces and delete them when done. With
+They work inside `oxhtest-…`, `oxtest-…`, `oxhcard-…`, `oxhsix-…` and `oxhname-…` network namespaces and delete them when done. With
 `qemu-system-x86_64` installed, QEMU also opens a tap as an unprivileged user. If the kernel
 lacks `vxlan`, `geneve`, `wireguard` or `nf_conntrack_bridge`, install `linux-modules-extra-$(uname -r)`.

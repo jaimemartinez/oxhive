@@ -183,6 +183,13 @@ function plot(title, views, share) {
 
 // ---- The four of them ----
 
+/** The last time something was measured, other than the space, which is also known of what is off. */
+function lastOf(d) {
+  let at = -1;
+  for (const [key, s] of Object.entries(d.series)) if (key !== "space") at = Math.max(at, s?.average?.findLastIndex((v) => v !== null) ?? -1);
+  return at < 0 ? null : d.from + at * d.step;
+}
+
 /** `about()` tells how it is now: { cpu, cores, memory, total, machine, cards, agent, linux } with null for what is not known. */
 export function usagePanel(url, about) {
   let range = RANGES.some(([r]) => r === saved("range")) ? saved("range") : "hour", data = null, asked = 0, turn = 0, tabular = false;
@@ -211,10 +218,31 @@ export function usagePanel(url, about) {
     ], share),
     (about().machine || about().linux) && plot("Network", [{ name: "net", series: [["in", "In"], ["out", "Out"]], text: speed, unit: 1024, least: 1024, now: latest(["in", "out"], speed), missing: noNetwork }], share),
   ].filter(Boolean));
-  const choice = h("div", { class: "ranges", role: "group", "aria-label": "Time shown" }, RANGES.map(([r, label]) => btn(label, () => { range = r; save("range", r); share.at = null; pick(); load(); }, "plain", { "data-range": r })));
+  const choice = h("div", { class: "ranges", role: "group", "aria-label": "Time shown" }, RANGES.map(([r, label]) => btn(label, () => { save("range", r); choose(r); }, "plain", { "data-range": r })));
   const pick = () => [...choice.children].forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.range === range)));
   const swap = btn("Table", () => { tabular = !tabular; swap.setAttribute("aria-pressed", String(tabular)); draw(); }, "plain", { "aria-pressed": "false" });
   const wrong = h("p", { class: "muted", role: "status", hidden: true });
+  // Empty charts say nothing: one line does, with the shortest time that has something.
+  const nothing = h("p", { class: "muted", role: "status", hidden: true });
+  let older = null;
+  const choose = (r) => { range = r; share.at = null; pick(); load(); };
+  async function look() {
+    const of = older = { range, at: Date.now(), found: null, done: false };
+    for (const [r] of RANGES.slice(RANGES.findIndex(([r]) => r === range) + 1)) {
+      const d = await api(`${url}?range=${r}`, { signal: AbortSignal.timeout(15000) }), last = d?.series ? lastOf(d) : null;
+      if (last !== null) { of.found = { range: r, last, rough: d.step > 3600 }; break; }
+    }
+    of.done = true;
+    if (older === of) draw();
+  }
+  function tell() {
+    const f = older?.found, now = JSON.stringify([range, older?.done, f]);
+    if (nothing.dataset.is === now) return;
+    nothing.dataset.is = now;
+    const day = { day: "numeric", month: "short", year: "numeric" }, words = `Nothing was measured in the last ${range}.`;
+    nothing.replaceChildren(words, ...(f ? [` The last time was ${f.rough ? `around ${time(f.last, day)}` : time(f.last, { ...day, hour: "2-digit", minute: "2-digit" })}. `, btn(`Show the last ${f.range}`, () => { choose(f.range); choice.querySelector("[aria-pressed=true]").focus(); }, "plain offer")]
+      : older?.done && range !== "year" ? [" Nor before, in the year that is kept."] : []));
+  }
   const grid = h("div", { class: "charts" }, []), sheet = h("div", { class: "scroll sheet", tabindex: 0, role: "region", "aria-label": "Use as a table", hidden: true }), note = h("p", { class: "muted" }), source = h("details", { class: "source" }, h("summary", {}, "About these numbers"), note);
   pick();
 
@@ -249,9 +277,15 @@ export function usagePanel(url, about) {
   }
 
   function draw() {
-    grid.hidden = tabular || (!data && !wrong.hidden);
-    sheet.hidden = !tabular || !data;
-    if (data) {
+    const bare = Boolean(data) && lastOf(data) === null;
+    nothing.hidden = !bare;
+    swap.hidden = source.hidden = bare;
+    grid.hidden = tabular || bare || (!data && !wrong.hidden);
+    sheet.hidden = !tabular || !data || bare;
+    if (bare) {
+      if (older?.range !== range || Date.now() - older.at > 300000) look().catch(() => {});
+      tell();
+    } else if (data) {
       if (tabular) { const at = [sheet.scrollTop, sheet.scrollLeft]; sheet.replaceChildren(table()); [sheet.scrollTop, sheet.scrollLeft] = at; } else charts.forEach((c) => c.set(data));
       note.textContent = sources();
     }
@@ -283,7 +317,7 @@ export function usagePanel(url, about) {
   }
 
   return {
-    el: h("section", { class: "usage", "aria-label": "Use over time" }, h("div", { class: "bar" }, h("h2", { class: "grow" }, "Use"), choice, swap), wrong, grid, sheet, source),
+    el: h("section", { class: "usage", "aria-label": "Use over time" }, h("div", { class: "bar" }, h("h2", { class: "grow" }, "Use"), choice, swap), wrong, nothing, grid, sheet, source),
     /** As often as there is something new. */
     update() {
       if (!charts.length) grid.replaceChildren(...build().map((c) => c.el));

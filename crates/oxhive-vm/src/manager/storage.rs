@@ -60,9 +60,9 @@ pub(super) struct Site {
 /// A disk file, in terms that do not depend on where things are mounted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Spot {
-    location: Option<String>,
+    pub(super) location: Option<String>,
     /// For the data folder, starting there.
-    file: String,
+    pub(super) file: String,
 }
 
 #[derive(Clone, Default)]
@@ -352,6 +352,11 @@ impl Site {
 }
 
 impl Storage {
+    /// Tells this server apart from others that use the same places.
+    pub(super) fn server_id(&self) -> &str {
+        &self.server
+    }
+
     /// Does not look at any location: they may be absent, and that is not a reason not to start.
     pub(super) fn load(data: &Path) -> anyhow::Result<Self> {
         fn read<T: serde::de::DeserializeOwned + Default>(file: PathBuf) -> anyhow::Result<T> {
@@ -509,14 +514,23 @@ impl Manager {
 
     /// The disks of a machine, after checking that they are there with everything they are made from.
     pub(super) async fn drives(&self, vm: &Vm) -> Result<Vec<Drive>> {
+        self.drives_from(vm, vec![None; vm.disks.len()]).await
+    }
+
+    /// `behind` has what gives each disk the parts that have not arrived from its backup.
+    pub(super) async fn drives_from(&self, vm: &Vm, behind: Vec<Option<Value>>) -> Result<Vec<Drive>> {
         let mut out = vec![];
-        for (i, path) in self.disk_files(vm)?.into_iter().enumerate() {
-            out.push(self.drive(i, path).await?);
+        for (i, (path, behind)) in self.disk_files(vm)?.into_iter().zip(behind).enumerate() {
+            out.push(self.drive_from(i, path, behind).await?);
         }
         Ok(out)
     }
 
     pub(super) async fn drive(&self, index: usize, path: PathBuf) -> Result<Drive> {
+        self.drive_from(index, path, None).await
+    }
+
+    async fn drive_from(&self, index: usize, path: PathBuf, behind: Option<Value>) -> Result<Drive> {
         let (mut file, mut all_direct) = (path.clone(), true);
         for depth in 0..MAX_CHAIN {
             let site = self.storage.site_of(&file);
@@ -540,7 +554,12 @@ impl Manager {
                 Some(Ok((base, direct))) => {
                     all_direct &= direct;
                     match base {
-                        None => return Ok(Drive { path, direct: all_direct }),
+                        None if behind.is_some() => return Err(Error::conflict(format!("Disk {index} does not say that it is arriving from a backup"))),
+                        None => return Ok(Drive { path, direct: all_direct, behind }),
+                        Some(b) if b.ends_with(arrive::MARK) => return match behind {
+                            Some(_) => Ok(Drive { path, direct: all_direct, behind }),
+                            None => Err(Error::conflict(format!("Disk {index} is still arriving from a backup: wait until it is here"))),
+                        },
                         Some(b) => file = normal(&b),
                     }
                 }
@@ -642,13 +661,13 @@ impl Manager {
         let mut done = vec![];
         for spot in free {
             // QEMU may still have open either of the two files of a move that is not settled.
-            if self.entries().iter().any(|e| self.in_disk_move(e.vm().id, &spot)) {
+            if self.entries().iter().any(|e| self.in_disk_move(e.vm().id, &spot)) || self.is_awaited(&spot) {
                 continue;
             }
             let has = |v: Vm| Self::spots_of(&v).any(|s| s == spot);
             let taken = || self.entries().iter().any(|e| has(e.vm()));
             // If it does not end well, it has to be deleted after all.
-            let awaited = || self.arriving().into_iter().any(has);
+            let awaited = || self.arriving().into_iter().chain(self.set_aside()).any(has);
             let Some(location) = &spot.location else {
                 let parts: PathBuf = spot.file.split('/').collect();
                 // These names are used again, so nobody may take this one while it is deleted.

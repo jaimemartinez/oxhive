@@ -136,6 +136,14 @@ impl Vault {
         Ok(repo)
     }
 
+    pub(super) fn key_file(&self) -> Option<&PathBuf> {
+        self.key_file.as_ref()
+    }
+
+    pub(super) fn repos(&self) -> &[PathBuf] {
+        &self.repos
+    }
+
     /// It has a key, whether or not the repository exists already.
     pub fn encrypted(&self) -> bool {
         self.key_file.is_some()

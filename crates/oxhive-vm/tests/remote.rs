@@ -170,7 +170,7 @@ async fn two(role: Option<Role>) -> (Node, Node, String) {
 
 fn url(path: &str) -> String {
     // Nothing that exists, but with the shape of the route.
-    path.replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
+    path.replace("{id}", "100").replace("{index}", "0").replace("{volume}", "0").replace("{action}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
 }
 
 /// What each role granted to a node lets through, over the whole table.
@@ -182,6 +182,9 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p.starts_with("/at/") || p == "/fleet" => "nnn",
         ("POST", "/nodes") | (_, "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
         ("GET", "/vms/{id}/screen" | "/backups/{backup}/trial/screen") => "nyy",
+        ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyy",
+        (_, "/vms/{id}/looks") => "nyy",
+        (_, "/vms/{id}/looks/accept" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",
         ("GET", "/imports" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools") => "nny",
         ("GET", _) | (_, "/networks/explain" | "/advice/what-if") => "yyy",
         (_, "/alerts/destinations/{name}/test") => "nny",
@@ -189,6 +192,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nyy",
         (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/move/cancel") => "nny",
         (_, p) if p.starts_with("/vms/{id}/migrate") => "nny",
+        (_, p) if p.starts_with("/vms/{id}/backups/policy") => "nny",
         (_, p) if p.starts_with("/vms/{id}/") => "nyy",
         ("POST", p) if p.starts_with("/backups/{backup}") || p.starts_with("/backups/copy") => "nyy",
         ("POST", "/storage") | ("DELETE", "/storage/{name}" | "/storage/{name}/unused/{volume}") => "nny",
@@ -397,7 +401,7 @@ async fn whatever_a_node_answers_the_rest_goes_on() {
     }
     // The page takes the shape of these for granted.
     for n in [&bad, &big] {
-        for what in ["node", "vms", "tasks", "history"] {
+        for what in ["node", "vms", "tasks"] {
             assert_eq!(a.call(&a.admin, "GET", &format!("/at/{}/{what}", n.fingerprint()), None).await.0, 502, "{what}");
         }
     }

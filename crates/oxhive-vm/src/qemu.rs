@@ -5,6 +5,7 @@ use crate::model::{Boot, Bus, Firmware, Network, Vm};
 use crate::qmp::Endpoint;
 use crate::tpm;
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -169,6 +170,8 @@ pub struct Drive {
     pub path: PathBuf,
     /// Past the cache of the host, if everything it consists of allows it.
     pub direct: bool,
+    /// Where to read what it does not have yet, as an option of `-blockdev`.
+    pub behind: Option<Value>,
 }
 
 /// On Windows the ports to control QEMU are chosen before it opens them, and in between another
@@ -249,7 +252,14 @@ pub fn build_args(
         // On any error the machine is paused with the request pending, instead of telling a guest
         // that would go on with a damaged file system. The reasons are in docs/STORAGE.md.
         let (file, direct) = (esc(&drive.path), if drive.direct { "on" } else { "off" });
-        opt("drive", format!("if=none,id=disk{i},format=qcow2,discard=unmap,cache.direct={direct},cache.no-flush=off,werror=stop,rerror=stop,file={file}"));
+        let behind = match &drive.behind {
+            Some(b) => {
+                opt("blockdev", b.to_string());
+                format!(",backing={}", b["node-name"].as_str().unwrap_or_default())
+            }
+            None => String::new(),
+        };
+        opt("drive", format!("if=none,id=disk{i},format=qcow2,discard=unmap,cache.direct={direct},cache.no-flush=off,werror=stop,rerror=stop,file={file}{behind}"));
         let dev = match d.bus {
             Bus::Virtio => "virtio-blk-pci".to_string(),
             Bus::Sata => format!("ide-hd,bus=ide.{i}"),
@@ -351,7 +361,7 @@ mod tests {
         let vm = vm(r#"{"id":258,"disks":[{"size_gib":4},{"size_gib":1,"bus":"sata"}],"settings":{
             "name":"a","cores":3,"memory_mib":512,"iso":"x.iso","boot":"cdrom",
             "network":{"mode":"user","forwards":[{"host":2222,"guest":22}]}}}"#);
-        let drives = ["a,b/0", "c/1"].map(|p| Drive { path: p.into(), direct: p == "c/1" });
+        let drives = ["a,b/0", "c/1"].map(|p| Drive { path: p.into(), direct: p == "c/1", behind: None });
         let args = build_args(&vm, Path::new("x"), &drives, Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None);
         let s = args.join(" ");
         assert!(s.contains("-smp 3 -m 512M"));

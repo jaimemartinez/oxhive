@@ -22,6 +22,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
 | `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
+| `oxhive-files` | Reads the files inside a disk without mounting it: ext2 to ext4, XFS, NTFS and FAT, in a process with nothing but a pipe | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
 | `oxhive-advice` | When things run out, what is wasted, what if and what each machine costs. It only reads ([design](ADVICE.md)) | `oxhive-placement` |
 | `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
@@ -80,6 +81,9 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Protection | Backups | Always complete, deduplicated, verified by reading them back; manual or scheduled | 4 | Done |
 | Protection | Backup encryption and second copies | With the key outside the repository; a second repository with its own key, after each backup. Not tested yet with a real network drive | 4 | Done |
 | Protection | Automatic test restore | Boots the backup without network and says whether a system starts, not whether it works. If the guest has an agent, it also tells what the agent says of its services. Tested with a small Linux, without KVM; not yet with Windows | 4 | In progress |
+| Protection | Rules and dates for the backups | By day, week, month and year, for all or for one machine, with a preview; protected until a date that nobody can bring forward, except whoever can write in the folder ([how](PROTECTION.md)) | 4 | Done |
+| Protection | Files inside a backup, restoring over the machine, starting from a backup | Nothing is mounted. What the machine had is kept until somebody decides, and it waits if the repository goes away ([how](PROTECTION.md)) | 4 | Done; not yet tried with a real guest |
+| Protection | Clean room | Says since when the backups look encrypted, and what was not looked at. The chosen one starts without network until a person connects it ([how](PROTECTION.md#clean-room)) | 4 | Done; not yet tried with real ransomware |
 | Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place; a route without a declared permission is refused | 5 | Done |
 | Administration | Built-in HTTPS | Remote access without a separate proxy; own certificate, reloaded when it changes, or a self-signed one that renews itself | 5 | Done |
@@ -105,7 +109,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 1 | An ISO image that installs Oxhive on an empty server | A few questions (drive, network, password), and the page is open at the end. It shows what it will erase before erasing, can also be answered from a file, and what it installs is updated like any other node |
 | 1 | Linux containers | A machine like the others for whoever uses it: same page, networks, backups and permissions. Unprivileged always; also from OCI images |
 | 1 | Command line, and machines described in a file | One program for everything, with only the public API. The file says what must exist; it shows the difference first, and never deletes by surprise |
-| 1 | Restore single files, start a machine directly from its backup, backups in S3 or on another server, retention for each machine, backups that nobody can delete before their date | From the page, without mounting anything by hand. The machine runs in seconds while its disk arrives |
+| 1 | Backups in S3 or on another server | Encrypted before leaving, with credentials that cannot delete |
 | 1 | Replication to another site and recovery plans | The maximum loss is declared, and measured. A plan is rehearsed without touching production, and says how long it took |
 | 2 | Change a running machine: processors, memory, disks, cards, ISO image. Remove a disk and attach it again | It says what applies now and what waits for a restart, with nothing lost in between |
 | 2 | Limits, guarantees and shares of processor, memory, disk and network; memory returned by the guest | By purpose (critical, normal, background) with numbers for whoever wants them. A guarantee that cannot be kept is refused |
@@ -114,7 +118,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 2 | Snapshots with memory, and suspending to disk | One action, with the disks at the same instant |
 | 2 | Snapshots on a schedule | With the same policy as backups, and never forgotten until the drive is full |
 | 3 | Automatic balancing, machines together or apart, nodes switched off when they are not needed | It explains each move, does not go back and forth, and never lowers the protection of a machine |
-| 3 | Physical cards of the node, bonds, IPv6, names and DHCP reservations, load balancer, remote access by VPN, traffic seen by machine | A change that cuts the way to the node undoes itself |
+| 3 | Bond of the card through which the node is managed, [load balancer and remote access by VPN](NETWORKS-ACCESS.md) (designed) | A change that cuts the way to the node undoes itself |
 | 3 | Network drives, iSCSI and NVMe over TCP connected from the page; encryption of disks; images and templates shared by all nodes; an ISO image from its address | An image is checked against its published sum. The key never lies beside the disk |
 | 3 | LDAP and Active Directory, passkeys, roles of one's own, groups and tags, quotas and self-service, scheduled actions, certificates from ACME | Permissions can be asked "why can this person do this?" |
 | 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place | Node by node, stopping by itself at the first problem |

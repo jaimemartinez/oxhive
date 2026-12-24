@@ -134,6 +134,14 @@ fn steady_vars(file: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 impl Manager {
     /// Why no other node could ever start it, whatever they see.
     pub(super) async fn unshareable(&self, vm: &Vm) -> Option<String> {
+        if let Ok(e) = self.entry(vm.id) {
+            if e.arriving().is_some() {
+                return Some("Its disks are still arriving from a backup that only this node reads".into());
+            }
+            if e.restored.read().unwrap().is_some() {
+                return Some("It was restored, and somebody has to say first whether to keep it or go back".into());
+            }
+        }
         if vm.settings.tpm {
             return Some("It has a TPM, and its keys are only on this node".into());
         }

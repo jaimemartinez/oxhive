@@ -256,8 +256,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             #[cfg(target_os = "linux")]
             if !simulate {
                 oxhive_net::service::run(engine.clone());
+                oxhive_net::cards::watch();
+                let e = engine.clone();
+                std::thread::spawn(move || e.watch_looking());
             }
+            let e = engine.clone();
             serve(App { engine, token, guard, limits }, listen, &token_file, restore || simulate, owner.map(|_| vm_socket), supervised)?;
+            if !simulate {
+                e.stop_looking();
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

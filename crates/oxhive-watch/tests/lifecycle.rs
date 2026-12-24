@@ -351,7 +351,7 @@ fn backups_missing_damaged_and_unreachable() {
     l.pass(3 * 86400);
     assert!(l.firing().is_empty(), "nobody asked for automatic backups");
     let set = |l: &mut Lab, b: Option<VmBackups>| {
-        l.feed().backups = Some(Backups { every_hours: Some(24), unreadable: 0, vms: b.into_iter().map(|b| (100, b)).collect::<BTreeMap<_, _>>() });
+        l.feed().backups = Some(Backups { every_hours: Some(24), unreadable: 0, vms: b.into_iter().map(|b| (100, b)).collect::<BTreeMap<_, _>>(), ..Default::default() });
     };
     set(&mut l, None);
     l.pass(35 * 3600);
@@ -363,6 +363,13 @@ fn backups_missing_damaged_and_unreachable() {
     l.pass(120);
     assert!(l.firing().is_empty());
     set(&mut l, Some(VmBackups { good: 1, damaged: 1, last_good: Some(at), last_ok: false }));
+    l.pass(120);
+    assert_eq!(l.firing(), ["backup:100"]);
+    // It looks like an attack: told at once.
+    l.feed().backups.as_mut().unwrap().suspicious.insert(100, "Most of it looks random".into());
+    l.pass(1);
+    assert_eq!(l.firing(), ["attack:100", "backup:100"]);
+    l.feed().backups.as_mut().unwrap().suspicious.clear();
     l.pass(120);
     assert_eq!(l.firing(), ["backup:100"]);
     // The drive is unplugged: another alert, and the previous one is neither ended nor renewed.

@@ -174,6 +174,7 @@ async fn without_the_module_only_the_machines_that_need_it_stay_off() {
     }
     assert_eq!(lab.call(&lab.admin, "GET", "/networks", Value::Null).await.1["state"], "absent");
     assert_eq!(lab.call(&lab.admin, "POST", "/networks/explain", json!({ "from": "a", "to": "b", "service": "icmp" })).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(lab.call(&lab.admin, "GET", "/networks/talks", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
     lab.create(100, json!([{ "mode": "named", "network": "lan" }])).await;
     lab.create(101, json!([{ "mode": "user" }])).await;
     let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();

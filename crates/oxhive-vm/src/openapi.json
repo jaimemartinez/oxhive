@@ -107,6 +107,31 @@
         ],
         "type": "string"
       },
+      "Bundle": {
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "only": {
+            "description": "Entries of the folder, separated by commas; without them, all.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Bus": {
         "enum": [
           "virtio",
@@ -377,6 +402,25 @@
         ],
         "type": "string"
       },
+      "Folder": {
+        "properties": {
+          "find": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "description": "The one of an entry of another folder.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Forward": {
         "properties": {
           "guest": {
@@ -499,6 +543,39 @@
             "type": "object"
           }
         ]
+      },
+      "Keep": {
+        "description": "How many good backups stay: the newest ones, and the newest of each of the last days, weeks, months and years that have one. A backup stays if any of them wants it.",
+        "properties": {
+          "daily": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "monthly": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "weekly": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "yearly": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "last",
+          "daily",
+          "weekly",
+          "monthly",
+          "yearly"
+        ],
+        "type": "object"
       },
       "Maintain": {
         "properties": {
@@ -884,6 +961,10 @@
               "null"
             ]
           },
+          "ipv6": {
+            "description": "As when it is changed: a /64, or `auto`.",
+            "type": "string"
+          },
           "members": {
             "items": {
               "type": "string"
@@ -896,6 +977,9 @@
           },
           "name": {
             "type": "string"
+          },
+          "names": {
+            "type": "boolean"
           },
           "shares": {
             "maximum": 255,
@@ -1002,6 +1086,41 @@
         ],
         "type": "object"
       },
+      "OneRule": {
+        "description": "Its own rule, or none to follow the general one.",
+        "properties": {
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OwnRule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OwnRule": {
+        "description": "What one machine does differently.",
+        "properties": {
+          "keep": {
+            "$ref": "#/components/schemas/Keep"
+          },
+          "protect_days": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "keep"
+        ],
+        "type": "object"
+      },
       "Password": {
         "properties": {
           "password": {
@@ -1047,9 +1166,16 @@
             ]
           },
           "keep": {
-            "description": "Good automatic backups kept for each machine.",
+            "$ref": "#/components/schemas/Keep",
+            "description": "Good automatic backups kept for each machine. A number means that many of the newest."
+          },
+          "protect_days": {
+            "description": "Days during which nobody can delete a new backup; null for none.",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1078,10 +1204,41 @@
         },
         "type": "object"
       },
+      "Protection": {
+        "properties": {
+          "days": {
+            "description": "From now.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "days"
+        ],
+        "type": "object"
+      },
       "PutAway": {
         "properties": {
           "reason": {
             "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PutBack": {
+        "description": "Over the machine that it was made from.",
+        "properties": {
+          "disks": {
+            "description": "Numbers of the disks; if empty, the whole machine.",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "start": {
+            "description": "It starts at once from the backup, and the disks arrive meanwhile.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -1204,6 +1361,58 @@
           "group",
           "access"
         ],
+        "type": "object"
+      },
+      "RulePreview": {
+        "description": "Nothing is changed by asking.",
+        "properties": {
+          "keep": {
+            "$ref": "#/components/schemas/Keep"
+          }
+        },
+        "required": [
+          "keep"
+        ],
+        "type": "object"
+      },
+      "RunBackup": {
+        "properties": {
+          "id": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "isolated": {
+            "description": "Without network, until somebody connects it.",
+            "type": "boolean"
+          },
+          "locations": {
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "new_address": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "SaveAs": {
+        "properties": {
+          "name": {
+            "description": "Name for whoever downloads it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "Security": {
@@ -1329,12 +1538,26 @@
             },
             "type": "array"
           },
+          "ipv6": {
+            "description": "A /64, `auto` for one of its own, or empty to turn it off. Without it, as it was.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "members": {
             "description": "Fingerprints, with this node among them.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "names": {
+            "description": "Without it, as it was: whoever does not know of them must not turn them off.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "rules": {
             "items": {
@@ -2786,6 +3009,38 @@
         ]
       }
     },
+    "/backups/policy/preview": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RulePreview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Which backups a rule would delete and which stay, and why, without changing anything",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
     "/backups/previous": {
       "delete": {
         "description": "Needs: Administrator of all",
@@ -2900,6 +3155,310 @@
         ]
       }
     },
+    "/backups/{backup}/files": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The file systems in the disks of a backup, and what is wrong with each one",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/files/{volume}": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "volume",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The one of an entry of another folder.",
+            "in": "query",
+            "name": "node",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "find",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "A folder inside a backup. Without `node`, the first one of the file system; with `find`, only the names that contain it",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/files/{volume}/zip": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "volume",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "node",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Entries of the folder, separated by commas; without them, all.",
+            "in": "query",
+            "name": "only",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "A folder inside a backup as a zip file, whole or only what `only` says",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/files/{volume}/{node}": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "volume",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "node",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Name for whoever downloads it.",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "A file inside a backup, as it was",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/protection": {
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Protection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Protect backup `backup` for `days` days",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/put-back": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutBack"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Restore backup `backup` over its machine",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
     "/backups/{backup}/restore": {
       "post": {
         "description": "Needs: Operator of all",
@@ -2939,6 +3498,50 @@
           }
         },
         "summary": "Restore backup `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/run": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunBackup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Start a machine from backup `backup`",
         "tags": [
           "Backups"
         ]
@@ -4118,6 +4721,28 @@
         ]
       }
     },
+    "/networks/talks": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Who talks to whom, and how much. It is counted from the first question until a minute after the last one",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
     "/node": {
       "get": {
         "description": "Needs: Viewer, with what they see",
@@ -5020,6 +5645,119 @@
         ]
       }
     },
+    "/vms/{id}/backups/claim": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Say that the backups of this number made before machines had an identity are of the machine that has it now",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/backups/policy": {
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OneRule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change how long the backups of machine `id` stay",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/backups/policy/preview": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RulePreview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The same for one machine",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/clone": {
       "post": {
         "description": "Needs: Administrator of all",
@@ -5086,6 +5824,33 @@
           }
         },
         "summary": "Cancel the copy of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/connect": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Connect the isolated machine `id` to its networks",
         "tags": [
           "Machines"
         ]
@@ -5362,6 +6127,97 @@
         ]
       }
     },
+    "/vms/{id}/looks": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What was found in each good backup of the machine that ransomware would leave, since when, and what was not looked at",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "post": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Look for signs of an attack in the backups of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/looks/accept": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Let the rule delete backups of machine `id` again",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/metrics": {
       "get": {
         "description": "Needs: Viewer of the machine",
@@ -5589,6 +6445,74 @@
           }
         },
         "summary": "Change the power of machine `id`: `start`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/restored/back": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Take machine `id` back to before it was restored",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/restored/keep": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Keep machine `id` as it was restored, and delete what it had",
         "tags": [
           "Machines"
         ]

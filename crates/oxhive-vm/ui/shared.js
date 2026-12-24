@@ -63,18 +63,22 @@ export function sharedNetworks(S) {
   };
   const router = (d) => field("Router", "gateway", { required: false, placeholder: "Optional: address of the machine that is the way out", value: d?.gateway ?? "" });
   const dns = (d) => field("DNS servers", "dns", { required: false, placeholder: "Optional", value: d?.dns.join(", ") ?? "" });
-  const common = (f) => ({ gateway: f.get("gateway").trim() || null, dns: words(f.get("dns")), members: [V.me, ...f.getAll("member")] });
+  const naming = (d) => select("Names", "names", [["", "No"], ["1", `Machines find each other as web.${d?.name ?? "red"}.internal`]], d?.names ? "1" : "");
+  const about = () => h("p", { class: "muted" }, "With names, it is each node that asks the DNS servers for the names of the outside. Names and IPv6 need a version of Oxhive that knows about them on every node: turn them off before going back to an older one.");
+  const six = (d) => field("IPv6", "six", { required: false, placeholder: "Optional: auto, or 2001:db8:1::/64", value: d?.ipv6 ?? "" });
+  const aboutSix = () => h("p", { class: "muted" }, "With auto, the network gets a private block of its own. Each machine has one address in it, given by DHCPv6: a system that does not ask for it that way only has the one of its cable, fe80::.");
+  const common = (f) => ({ ipv6: f.get("six").trim(), names: Boolean(f.get("names")), gateway: f.get("gateway").trim() || null, dns: words(f.get("dns")), members: [V.me, ...f.getAll("member")] });
 
   function create() {
     openDialog("New network between nodes", [
       field("Name", "name", { maxlength: 11, pattern: "[a-z][a-z0-9\\-]*", title: "Lowercase letters, digits or hyphen, starting with a letter", autocomplete: "off" }),
       field("Addresses", "cidr", { placeholder: "10.20.0.0/24" }),
       select("At most", "shares", [4, 8, 16, 32].map((n) => [n, `${n} nodes`]), 8),
-      router(), dns(), nodeChoices([]),
+      router(), dns(), naming(), six(), aboutSix(), about(), nodeChoices([]),
       h("p", { class: "muted" }, "Each node gives addresses of its own part of the range, so the range and the number of nodes cannot be changed later. The others have to accept the network before anything reaches them."),
     ], "Create", (f) => send("", { method: "POST", body: { ...common(f), name: f.get("name"), cidr: f.get("cidr").trim(), shares: Number(f.get("shares")) } }), { wide: true });
   }
-  const edit = (n) => openDialog(`Network ${name(n)}`, [router(n.definition), dns(n.definition), nodeChoices(others(n))], "Save", (f) => change(n, common(f)), { wide: true });
+  const edit = (n) => openDialog(`Network ${name(n)}`, [router(n.definition), dns(n.definition), naming(n.definition), six(n.definition), aboutSix(), about(), nodeChoices(others(n))], "Save", (f) => change(n, common(f)), { wide: true });
   const accept = (n) => openDialog(`Accept ${name(n)}`, [
     h("p", {}, `Machines of this node that you put on ${name(n)} (${n.definition.cidr}) and those of ${others(n).map((m) => m.name).join(", ")} will reach each other as its rules allow. Traffic between nodes is encrypted.`),
   ], "Accept", () => send(`/${n.id}/accept`, { method: "POST" }));
@@ -87,7 +91,7 @@ export function sharedNetworks(S) {
     const who = (m) => m.fingerprint === V.me ? "this node" : n.members.find((x) => x.fingerprint === m.fingerprint)?.name ?? m.name;
     return [
       `Version ${d.version}, with ${d.members.map(who).join(", ")}`,
-      `Router: ${d.gateway ?? "none"}. DNS: ${d.dns.join(", ") || "none"}`,
+      `Router: ${d.gateway ?? "none"}. DNS: ${d.dns.join(", ") || "none"}. Names: ${d.names ? "yes" : "no"}. IPv6: ${d.ipv6 ?? "no"}`,
       ...d.groups.map((g) => `Group ${g.name}: ${g.macs.map((m) => machine(n, m)).join(", ") || "nobody"}`),
       ...d.rules.map((r) => `${source(r)} may reach ${r.to} on ${r.services.join(", ")}`),
     ];
@@ -116,7 +120,7 @@ export function sharedNetworks(S) {
     columns: [
       { id: "name", label: "Name", value: name },
       { id: "state", label: "State", value: (n) => health(n)[1], cell: (n) => state(...health(n)) },
-      { id: "cidr", label: "Addresses", hide: "narrow", value: (n) => n.definition.cidr },
+      { id: "cidr", label: "Addresses", hide: "narrow", value: (n) => [n.definition.cidr, n.definition.ipv6].filter(Boolean).join(", ") },
       { id: "router", label: "Router", hide: "medium", value: (n) => n.definition.gateway ?? "None" },
       { id: "more", label: "", value: () => 0, cell: (n) => menuButton(() => menu(find(n.id) ?? n), `Actions for ${name(n)}`) },
     ],

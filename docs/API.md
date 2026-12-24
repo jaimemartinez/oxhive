@@ -24,6 +24,8 @@ With the certificate that Oxhive makes for itself, give curl a copy of it that y
   now, and `400` or `422` that something in the request is wrong.
 - A request that changes something with a cookie instead of a token needs the header `x-oxhive: 1`.
 - Sizes are in bytes, unless their name ends in `_mib` or `_gib`, and times in Unix seconds.
+- Lists carry an `ETag`. Whoever asks for the same one often sends it back in `If-None-Match`, and gets a
+  `304` without a body while nothing changes. With `Accept-Encoding: gzip`, answers are compressed.
 - To ask another node that this one manages, put `/at/FINGERPRINT` before the route:
   `/api/at/FINGERPRINT/vms` ([how](NODES.md)). *Not from another node* marks what does not go through.
 
@@ -75,6 +77,15 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/backups` | Back up machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/backups/cancel` | Cancel the backup of machine `id` | Operator of the machine |  | `204` |
+| `PUT /vms/{id}/backups/policy` | Change how long the backups of machine `id` stay | Administrator of the machine | [OneRule](#onerule) | `202`, a task |
+| `POST /vms/{id}/backups/policy/preview` | The same for one machine | Administrator of the machine | [RulePreview](#rulepreview) | `200` |
+| `GET /vms/{id}/looks` | What was found in each good backup of the machine that ransomware would leave, since when, and what was not looked at | Operator of the machine |  | `200` |
+| `POST /vms/{id}/looks` | Look for signs of an attack in the backups of machine `id` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/looks/accept` | Let the rule delete backups of machine `id` again | Administrator of the machine |  | `204` |
+| `POST /vms/{id}/backups/claim` | Say that the backups of this number made before machines had an identity are of the machine that has it now | Administrator of all |  | `204` |
+| `POST /vms/{id}/connect` | Connect the isolated machine `id` to its networks | Administrator of the machine |  | `204` |
+| `POST /vms/{id}/restored/keep` | Keep machine `id` as it was restored, and delete what it had | Administrator of the machine |  | `202`, a task |
+| `POST /vms/{id}/restored/back` | Take machine `id` back to before it was restored | Administrator of the machine |  | `202`, a task |
 | `GET /vms/{id}/screen` | What the machine has on screen, as a PNG image | Operator of the machine |  | `200`, PNG |
 | `POST /vms/{id}/input` | Type or use the mouse in the machine | Operator of the machine | list of [Input](#input) | `204` |
 
@@ -84,7 +95,15 @@ What a read answers is described in words: it is built by hand, and has no type 
 |---|---|---|---|---|
 | `GET /backups` | The backups and how they are made | Viewer, with what they see |  | `200` |
 | `PUT /backups/policy` | Change the automatic backups | Administrator of all | [Policy](#policy) | `202`, a task |
+| `POST /backups/policy/preview` | Which backups a rule would delete and which stay, and why, without changing anything | Administrator of all | [RulePreview](#rulepreview) | `200` |
+| `PUT /backups/{backup}/protection` | Protect backup `backup` for `days` days | Administrator of the machine | [Protection](#protection) | `202`, a task |
 | `DELETE /backups/{backup}` | Delete backup `backup` | Administrator of the machine |  | `202`, a task |
+| `GET /backups/{backup}/files` | The file systems in the disks of a backup, and what is wrong with each one | Operator of the machine |  | `200` |
+| `GET /backups/{backup}/files/{volume}` | A folder inside a backup. Without `node`, the first one of the file system; with `find`, only the names that contain it | Operator of the machine | `?` [Folder](#folder) | `200` |
+| `GET /backups/{backup}/files/{volume}/{node}` | A file inside a backup, as it was | Operator of the machine | `?` [SaveAs](#saveas) | `200` |
+| `GET /backups/{backup}/files/{volume}/zip` | A folder inside a backup as a zip file, whole or only what `only` says | Operator of the machine | `?` [Bundle](#bundle) | `200` |
+| `POST /backups/{backup}/run` | Start a machine from backup `backup` | Operator of all | [RunBackup](#runbackup) | `202`, a task |
+| `POST /backups/{backup}/put-back` | Restore backup `backup` over its machine | Administrator of the machine | [PutBack](#putback) | `202`, a task |
 | `POST /backups/{backup}/verify` | Verify backup `backup` | Operator of the machine |  | `202`, a task |
 | `POST /backups/{backup}/restore` | Restore backup `backup` | Operator of all | [Restore](#restore) | `202`, a task |
 | `POST /backups/{backup}/trial` | Test backup `backup` | Operator of all |  | `202`, a task |
@@ -125,6 +144,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /networks/confirm` | Keep the network change | Administrator of all | [Confirm](#confirm) | `202`, a task |
 | `POST /networks/revert` | Undo the network change | Administrator of all |  | `202`, a task |
 | `POST /networks/explain` | Whether a machine may reach another one, and why | Viewer of all | [Question](#question) | `200` |
+| `GET /networks/talks` | Who talks to whom, and how much. It is counted from the first question until a minute after the last one | Viewer of all |  | `200` |
 | `GET /networks/shared` | The networks that span several nodes, and how this one is connected to the others | Viewer of all |  | `200` |
 | `POST /networks/shared` | Create the network between nodes `name` | Administrator of all | [NewShared](#newshared) | `202`, a task |
 | `PUT /networks/shared/{id}` | Change the network between nodes `id` | Administrator of all | [SharedChange](#sharedchange) | `202`, a task |
@@ -269,6 +289,14 @@ Start together with the node.
 - `disk`: Disk first; if it is empty, the firmware moves on to the CD.
 - `cdrom`
 
+### Bundle
+
+| Field | Type | |
+|---|---|---|
+| `node` | number or null |  |
+| `only` | text or null | Entries of the folder, separated by commas; without them, all. |
+| `name` | text or null |  |
+
 ### Bus
 
 - `virtio`
@@ -363,6 +391,13 @@ A network card.
 - `bios`
 - `uefi`
 
+### Folder
+
+| Field | Type | |
+|---|---|---|
+| `node` | number or null | The one of an entry of another folder. |
+| `find` | text or null |  |
+
 ### Forward
 
 | Field | Type | |
@@ -405,6 +440,18 @@ With `"type": "button"`
 |---|---|---|
 | `button` | [Button](#button) | Required. |
 | `down` | yes or no | Required. |
+
+### Keep
+
+How many good backups stay: the newest ones, and the newest of each of the last days, weeks, months and years that have one. A backup stays if any of them wants it.
+
+| Field | Type | |
+|---|---|---|
+| `last` | number | Required. |
+| `daily` | number | Required. |
+| `weekly` | number | Required. |
+| `monthly` | number | Required. |
+| `yearly` | number | Required. |
 
 ### Maintain
 
@@ -538,6 +585,8 @@ To create an encrypted repository where there is none. The recovery key is given
 | `members` | list of text | Required. |
 | `gateway` | IPv4 address or null |  |
 | `dns` | list of IPv4 address |  |
+| `names` | yes or no |  |
+| `ipv6` | text | As when it is changed: a /64, or `auto`. |
 | `shares` | number |  |
 | `mtu` | number |  |
 
@@ -573,6 +622,23 @@ To create an encrypted repository where there is none. The recovery key is given
 | `disks` | list of [NewDisk](#newdisk) |  |
 | `guest` | [NewGuest](#newguest) or null |  |
 
+### OneRule
+
+Its own rule, or none to follow the general one.
+
+| Field | Type | |
+|---|---|---|
+| `rule` | [OwnRule](#ownrule) or null |  |
+
+### OwnRule
+
+What one machine does differently.
+
+| Field | Type | |
+|---|---|---|
+| `keep` | [Keep](#keep) | Required. |
+| `protect_days` | number or null |  |
+
 ### Password
 
 | Field | Type | |
@@ -592,7 +658,8 @@ To create an encrypted repository where there is none. The recovery key is given
 | Field | Type | |
 |---|---|---|
 | `every_hours` | number or null | Hours between automatic backups; null turns them off. |
-| `keep` | number | Required. Good automatic backups kept for each machine. |
+| `keep` | [Keep](#keep) | Required. Good automatic backups kept for each machine. A number means that many of the newest. |
+| `protect_days` | number or null | Days during which nobody can delete a new backup; null for none. |
 
 ### Proof
 
@@ -607,11 +674,26 @@ To create an encrypted repository where there is none. The recovery key is given
 |---|---|---|
 | `order` | number | Those with lower numbers start first. |
 
+### Protection
+
+| Field | Type | |
+|---|---|---|
+| `days` | number | Required. From now. |
+
 ### PutAway
 
 | Field | Type | |
 |---|---|---|
 | `reason` | text |  |
+
+### PutBack
+
+Over the machine that it was made from.
+
+| Field | Type | |
+|---|---|---|
+| `disks` | list of number | Numbers of the disks; if empty, the whole machine. |
+| `start` | yes or no | It starts at once from the backup, and the disks arrive meanwhile. |
 
 ### Question
 
@@ -668,6 +750,29 @@ Each role includes the ones before it.
 | `group` | text | Required. |
 | `access` | [Access](#access) | Required. |
 
+### RulePreview
+
+Nothing is changed by asking.
+
+| Field | Type | |
+|---|---|---|
+| `keep` | [Keep](#keep) | Required. |
+
+### RunBackup
+
+| Field | Type | |
+|---|---|---|
+| `id` | number or null |  |
+| `new_address` | yes or no |  |
+| `locations` | list of text or null |  |
+| `isolated` | yes or no | Without network, until somebody connects it. |
+
+### SaveAs
+
+| Field | Type | |
+|---|---|---|
+| `name` | text or null | Name for whoever downloads it. |
+
 ### Security
 
 | Field | Type | |
@@ -709,6 +814,8 @@ What a person may change.
 |---|---|---|
 | `gateway` | IPv4 address or null |  |
 | `dns` | list of IPv4 address |  |
+| `names` | yes or no or null | Without it, as it was: whoever does not know of them must not turn them off. |
+| `ipv6` | text or null | A /64, `auto` for one of its own, or empty to turn it off. Without it, as it was. |
 | `members` | list of text | Required. Fingerprints, with this node among them. |
 | `groups` | list of [Group](#group) |  |
 | `rules` | list of [NetworkRule](#networkrule) |  |

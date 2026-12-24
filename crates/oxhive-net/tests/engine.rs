@@ -50,6 +50,9 @@ impl Host for FakeHost {
         }
         Ok(())
     }
+    fn facts(&self, _: &BTreeSet<String>) -> std::collections::BTreeMap<String, oxhive_net::cards::Facts> {
+        Default::default()
+    }
 }
 
 struct Dir(PathBuf);
@@ -221,6 +224,9 @@ fn a_crash_in_the_middle_is_undone_on_next_start() {
             self.0.run(&steps[..steps.len() / 2])?;
             panic!("process death (induced)")
         }
+        fn facts(&self, names: &BTreeSet<String>) -> std::collections::BTreeMap<String, oxhive_net::cards::Facts> {
+            self.0.facts(names)
+        }
     }
     let (dir, h, e) = setup();
     let dying = Engine { host: Crash(h.clone()), dir: dir.0.clone(), node: "node-a".into() };
@@ -336,7 +342,7 @@ async fn api_requires_the_token_except_for_health() {
     let body = |extra: &str| format!(r#"{{"desired":{}{extra}}}"#, include_str!("../example.json"));
     let good = || Some(format!("Bearer {token}"));
     assert_eq!(call("GET", "/healthz", None, String::new()).await.0, StatusCode::OK);
-    let vm = ["/v1/vm/preview", "/v1/vm/change", "/v1/vm/explain", "/v1/vm/confirm", "/v1/vm/revert", "/v1/vm/ports", "/v1/vm/state"];
+    let vm = ["/v1/vm/preview", "/v1/vm/change", "/v1/vm/explain", "/v1/vm/confirm", "/v1/vm/revert", "/v1/vm/ports", "/v1/vm/state", "/v1/vm/talks"];
     for uri in ["/v1/plan", "/v1/simulate", "/v1/explain", "/v1/apply", "/v1/confirm", "/v1/revert", "/nothing"].into_iter().chain(vm) {
         for bad in [None, Some("Bearer ".into()), Some(token.clone()), Some(format!("Bearer {token}x")), Some("Bearer ".to_string() + &"g".repeat(64))] {
             assert_eq!(call("POST", uri, bad, body("")).await.0, StatusCode::UNAUTHORIZED, "{uri}");
@@ -353,4 +359,170 @@ async fn api_requires_the_token_except_for_health() {
     assert!(s == StatusCode::OK && b.contains(r#""steps":[]"#), "{b}");
     let (s, b) = call("POST", "/v1/apply", good(), "{".into()).await;
     assert!(s == StatusCode::BAD_REQUEST && b.contains("Invalid JSON"), "{b}");
+}
+
+// ---- Groups of cards ----
+
+/// The network goes over both cards, of which `eno3` was turned off.
+fn grouped(mode: &str, preferred: Option<&str>) -> Desired {
+    let mut d = example();
+    d.bonds = vec![serde_json::from_value(serde_json::json!({ "name": "up", "node": "node-a", "cards": ["eno2", "eno3"], "mode": mode, "preferred": preferred })).unwrap()];
+    let Kind::Vlan { interfaces, .. } = &mut d.networks[1].kind else { panic!() };
+    interfaces.insert("node-a".into(), "oxn-up".into());
+    d
+}
+
+fn with_three() -> (Dir, FakeHost, Engine<FakeHost>) {
+    let (dir, h, e) = setup();
+    {
+        let mut f = h.0.lock().unwrap();
+        f.env.ifaces.insert("eno3".into(), Iface { mtu: 1500, ..Iface::default() });
+        f.state.cards = [("eno1", true), ("eno2", true), ("eno3", false)].map(|(n, u)| (n.to_string(), u)).into();
+    }
+    (dir, h, e)
+}
+
+#[test]
+fn a_failure_in_a_group_of_cards_leaves_every_card_as_it_was() {
+    let starts = [None, Some(example()), Some(grouped("backup", None)), Some(grouped("backup", Some("eno2")))];
+    for (from, to) in starts.iter().flat_map(|s| [grouped("lacp", None), grouped("backup", Some("eno3")), example()].map(|t| (s, t))) {
+        let mut n = 0;
+        loop {
+            n += 1;
+            let (_d, h, e) = with_three();
+            if let Some(s) = from {
+                e.apply(s, &Options::default(), &no_guard).unwrap();
+            }
+            let before = state(&h);
+            h.0.lock().unwrap().fail_at = Some(n);
+            let r = e.apply(&to, &Options::default(), &no_guard);
+            if h.0.lock().unwrap().fail_at.is_some() {
+                r.unwrap();
+                break;
+            }
+            r.unwrap_err();
+            assert_eq!(state(&h), before, "failure at step {n}, from {from:?}");
+        }
+        // Reached from anywhere, it is the same.
+        let (_d, h, e) = with_three();
+        e.apply(&to, &Options::default(), &no_guard).unwrap();
+        let want = compile(&to, "node-a").unwrap().state;
+        assert_eq!((&state(&h).links, &state(&h).joined), (&want.links, &want.joined));
+        assert!(!e.apply(&to, &Options::default(), &no_guard).unwrap().changed);
+    }
+}
+
+#[test]
+fn a_card_in_use_is_not_put_in_a_group() {
+    let reject = |change: &dyn Fn(&mut Env), want: &str| {
+        let (_d, h, e) = with_three();
+        change(&mut h.0.lock().unwrap().env);
+        let m = e.apply(&grouped("backup", None), &RISK, &no_guard).unwrap_err().to_string();
+        assert!(m.contains(want), "expected {want:?} in {m:?}");
+        assert_eq!(h.0.lock().unwrap().ran, 0);
+    };
+    reject(&|v| drop(v.protected.insert("eno3".into(), "carries the default route".into())), "the node needs it");
+    reject(&|v| drop(v.keepers.insert("eno3".into(), "netplan, in /etc/netplan".into())), "kept by netplan");
+    reject(&|v| drop(v.uppers.insert("eno3".into(), vec!["eno3.7".into()])), "used by eno3.7");
+    reject(&|v| v.ifaces.get_mut("eno3").unwrap().master = Some("bond0".into()), "already belongs to bond0");
+    reject(&|v| drop(v.ifaces.remove("eno3")), "no interface eno3");
+    let mut both = grouped("backup", None);
+    both.networks.push(Network { name: "other".into(), kind: Kind::Vlan { vlan: Some(9), interfaces: [("node-a".to_string(), "eno3".to_string())].into() }, cidrs: vec!["10.99.0.0/24".parse().unwrap()], mtu: None, gateway: None, ipv6: None, dhcp: None });
+    assert!(both.validate().unwrap_err().to_string().contains("eno3 is used by network other"));
+    let mut gone = grouped("backup", None);
+    gone.bonds.clear();
+    assert!(gone.validate().unwrap_err().to_string().contains("which does not exist"));
+}
+
+#[test]
+fn a_node_that_starts_without_a_card_makes_the_rest() {
+    let (_d, h, e) = with_three();
+    e.apply(&grouped("backup", Some("eno3")), &Options::default(), &no_guard).unwrap();
+    let cards = {
+        let mut f = h.0.lock().unwrap();
+        f.state = NodeState { cards: f.state.cards.clone(), ..NodeState::default() };
+        f.env.ifaces.remove("eno3");
+        f.state.cards.remove("eno3");
+        f.env.ifaces.clone()
+    };
+    let a = e.restore().unwrap().unwrap();
+    assert!(a.warnings.iter().any(|w| w.contains("eno3 of the group oxn-up is not on this node")), "{:?}", a.warnings);
+    assert_eq!(state(&h).joined.keys().collect::<Vec<_>>(), ["eno2"]);
+    // Other changes go on being possible, and it is still declared for when it comes back.
+    let mut more = grouped("backup", Some("eno3"));
+    more.rules.clear();
+    e.apply(&more, &Options::default(), &no_guard).unwrap();
+    h.0.lock().unwrap().env.ifaces.insert("eno3".into(), cards["eno2"].clone());
+    assert!(e.apply(&more, &Options::default(), &no_guard).unwrap().changed);
+    assert!(state(&h).joined["eno3"].preferred);
+
+    // One without groups: only its network waits.
+    let (_d, h, e) = with_three();
+    e.apply(&example(), &Options::default(), &no_guard).unwrap();
+    {
+        let mut f = h.0.lock().unwrap();
+        f.state = NodeState::default();
+        f.env.ifaces.remove("eno2");
+    }
+    e.restore().unwrap();
+    let made = state(&h).links;
+    assert!(made.contains_key("oxb-internal") && made.contains_key("oxb-public") && !made.contains_key("oxv-public"), "{made:?}");
+}
+
+#[test]
+fn a_card_that_was_off_is_turned_on_unless_another_program_keeps_it() {
+    let (_d, h, e) = with_three();
+    {
+        let mut f = h.0.lock().unwrap();
+        f.env.ifaces.get_mut("eno2").unwrap().up = false;
+        f.state.cards.insert("eno2".into(), false);
+    }
+    let p = e.preview(&example()).unwrap();
+    let at = |f: &dyn Fn(&Step) -> bool| p.steps.iter().position(f);
+    let on = at(&|s| *s == Step::Turn { iface: "eno2".into(), on: true }).expect("it is said");
+    assert!(on < at(&|s| matches!(s, Step::Create { name, .. } if name == "oxv-public")).unwrap(), "a VLAN cannot work before its card");
+    h.0.lock().unwrap().env.keepers.insert("eno2".into(), "netplan, in /etc/netplan".into());
+    let p = e.preview(&example()).unwrap();
+    assert!(!p.steps.iter().any(|s| matches!(s, Step::Turn { .. })) && p.warnings.iter().any(|w| w.contains("only netplan")), "{p:?}");
+}
+
+/// After a power cut the clock may say anything and the kernel has nothing of the change.
+#[test]
+fn a_change_does_not_outlive_the_node() {
+    let (dir, h, e) = with_three();
+    e.apply(&example(), &Options::default(), &no_guard).unwrap();
+    let long = Options { confirm_secs: 3600, ..RISK };
+    protect(&h);
+    let id = e.apply(&untagged(), &long, &|_| Ok(())).unwrap().pending.unwrap().id;
+    let file = dir.0.join("change.json");
+    let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    j["boot"] = "another".into();
+    std::fs::write(&file, serde_json::to_vec(&j).unwrap()).unwrap();
+    h.0.lock().unwrap().state = NodeState::default();
+    assert!(e.pending().unwrap().is_none() && e.confirm(&id).is_err());
+    assert_eq!(e.recover().unwrap(), None);
+    assert_eq!(state(&h), NodeState::default(), "there was nothing to undo");
+    e.restore().unwrap();
+    assert_eq!(state(&h).links, compile(&example(), "node-a").unwrap().state.links);
+}
+
+#[test]
+fn groups_are_read_from_tool_output() {
+    let raw = Raw {
+        links: r#"[{"ifname":"eno1","link_type":"ether","mtu":1500,"flags":["UP"]},
+          {"ifname":"eno2","link_type":"ether","mtu":1500,"flags":["UP"],"master":"oxn-up"},
+          {"ifname":"eno3","link_type":"ether","mtu":1500,"flags":["UP"],"master":"oxn-up"},
+          {"ifname":"eno4","link_type":"ether","mtu":1500,"flags":[]},
+          {"ifname":"oxn-up","link_type":"ether","mtu":1500,"flags":["UP","LOWER_UP"],"ifalias":"oxhive-net","linkinfo":{"info_kind":"bond","info_data":{"mode":"active-backup","primary":"eno3"}}},
+          {"ifname":"bond0","link_type":"ether","mtu":1500,"flags":["UP"],"linkinfo":{"info_kind":"bond","info_data":{"mode":"802.3ad"}}},
+          {"ifname":"oxv-public","link":"oxn-up","mtu":1500,"flags":["UP"],"ifalias":"oxhive-net","linkinfo":{"info_kind":"vlan","info_data":{"id":20}}}]"#
+            .into(),
+        ..Raw::default()
+    };
+    let (s, env) = parse(&raw, &["eno2", "eno3"].map(String::from).into()).unwrap();
+    assert_eq!(s.links["oxn-up"].kind, LinkKind::Bond { mode: BondMode::Backup });
+    assert!(!s.joined["eno2"].preferred && s.joined["eno3"].preferred && s.attached.is_empty());
+    assert_eq!((s.cards["eno4"], s.cards["eno1"]), (false, true));
+    assert!(env.linked.contains("oxn-up") && env.ifaces["bond0"].physical);
+    assert_eq!(env.uppers["oxn-up"], ["oxv-public"]);
 }

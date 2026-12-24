@@ -4,8 +4,9 @@ pub mod common;
 
 use anyhow::{Result, bail};
 use common::*;
-use oxhive_backup::{CHUNK, Source};
+use oxhive_backup::{CHUNK, Reader, Selection, Source};
 use std::fs;
+use std::sync::Arc;
 
 #[test]
 fn restores_exactly_and_stores_only_what_changes() {
@@ -167,4 +168,278 @@ fn backups_of_the_same_second_do_not_replace_each_other() {
     let (list, bad) = repos[0].list().unwrap();
     assert_eq!((list.len(), bad.len()), (made.len() + 1, 0));
     assert_eq!(fs::read_dir(d.0.join("tmp")).unwrap().count(), 0);
+}
+
+fn soon() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+const DAY: u64 = 86400;
+
+#[test]
+fn nobody_deletes_a_protected_backup() {
+    let (d, data) = (Dir::new("protected"), noise(2, 20));
+    let r = open(&d.0);
+    let b = r.create_protected(meta(), vec![source(&data)], Some(30 * DAY), &mut |_| Ok(())).unwrap();
+    // Neither here nor from another process that opens it.
+    for r in [&r, &open(&d.0)] {
+        assert!(error(r.delete(&b.id)).contains("protected for 30 days"));
+    }
+    assert_eq!(r.clean().unwrap(), Some(0));
+    assert_eq!(r.read_all(&b.disks[0]).unwrap(), data);
+    // It can be put off, not brought forward, and not for ever.
+    let until = r.guard(&b.id).unwrap().until.unwrap();
+    for wrong in [until - 1, soon() + 5000 * DAY, 0] {
+        assert!(r.protect(&b.id, wrong).is_err(), "{wrong}");
+        assert_eq!(r.guard(&b.id).unwrap().until, Some(until));
+    }
+    r.protect(&b.id, until + DAY).unwrap();
+    assert!(error(r.delete(&b.id)).contains("31 days"));
+    assert!(r.protect("nothing", until).is_err());
+    assert_eq!(r.list().unwrap().0[0].guard.until, Some(until + DAY));
+    // Not even when its record is damaged, because who knows what is in it.
+    flip(&d.0.join("backups").join(format!("{}.json", b.id)), 200);
+    assert!(r.delete(&b.id).is_err());
+    // And if what cannot be read is its protection, it counts as protected until it is set again.
+    fs::write(d.0.join("guards").join(format!("{}.json", b.id)), b"").unwrap();
+    assert!(error(r.delete(&b.id)).contains("cannot be read"));
+    r.protect(&b.id, soon() + 1).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    r.delete(&b.id).unwrap();
+    assert!(fs::read_dir(d.0.join("guards")).unwrap().next().is_none(), "nothing is left for the next one with the same name");
+}
+
+#[test]
+fn a_hold_is_beside_the_backups_and_goes_with_them() {
+    let (d, e) = (Dir::new("hold"), Dir::new("hold-copy"));
+    let r = open(&d.0);
+    assert!(!r.is_held("m1").unwrap() && r.holds().unwrap().is_empty());
+    r.hold("m1", &"files with another ending").unwrap();
+    r.hold("m1", &"later").unwrap();
+    r.hold("m2", &1).unwrap();
+    // Any other server that opens it sees the same.
+    let other = open(&d.0);
+    assert!(other.is_held("m1").unwrap() && !other.is_held("m3").unwrap());
+    assert_eq!(other.holds().unwrap()["m1"], Some("files with another ending".into()), "the first one stays");
+    assert!(r.hold("../m1", &1).is_err() && r.is_held("../m1").is_err());
+    // Cleaning leaves them, and the copies have them.
+    r.clean().unwrap();
+    let copy = open(&e.0);
+    r.sync(&copy, &Selection::default(), &mut |_| Ok(())).unwrap();
+    assert_eq!(copy.holds().unwrap(), r.holds().unwrap());
+    // One that cannot be read counts too.
+    fs::write(d.0.join("holds/m2.json"), b"").unwrap();
+    assert!(r.is_held("m2").unwrap() && r.holds().unwrap()["m2"].is_none());
+    other.release_hold("m1").unwrap();
+    other.release_hold("m1").unwrap();
+    assert!(!r.is_held("m1").unwrap() && r.is_held("m2").unwrap());
+    // Without the drive nobody knows.
+    fs::rename(&d.0, d.0.with_extension("away")).unwrap();
+    let gone = (r.is_held("m1").is_err(), r.holds().is_err());
+    fs::rename(d.0.with_extension("away"), &d.0).unwrap();
+    assert_eq!(gone, (true, true));
+}
+
+#[test]
+fn a_backup_in_use_is_not_deleted() {
+    let (d, data) = (Dir::new("in-use"), noise(1, 21));
+    let r = open(&d.0);
+    let b = save(&r, &data);
+    r.enter(&b.id, "machine 100").unwrap();
+    r.enter(&b.id, "machine 101").unwrap();
+    r.leave(&b.id, "machine 101").unwrap();
+    assert!(error(r.delete(&b.id)).contains("in use by machine 100"));
+    r.protect(&b.id, soon() + DAY).unwrap();
+    r.leave(&b.id, "machine 100").unwrap();
+    assert!(error(r.delete(&b.id)).contains("protected"), "leaving does not take the protection away");
+    let c = save(&r, &data);
+    r.enter(&c.id, "machine 100").unwrap();
+    r.leave(&c.id, "machine 100").unwrap();
+    r.leave(&c.id, "machine 100").unwrap();
+    r.delete(&c.id).unwrap();
+    assert!(r.enter(&c.id, "machine 100").is_err());
+}
+
+#[test]
+fn says_how_much_would_be_freed() {
+    let (d, one, two) = (Dir::new("would-free"), noise(4, 22), noise(3, 23));
+    let r = open(&d.0);
+    let (a, b) = (save(&r, &one), save(&r, &[&one[..2 * CHUNK], &two[..]].concat()));
+    let of = |ids: &[&str]| r.would_free(&ids.iter().map(|s| s.to_string()).collect()).unwrap();
+    let (first, both) = (of(&[&a.id]), of(&[&a.id, &b.id]));
+    assert_eq!(of(&[]), 0);
+    r.delete(&a.id).unwrap();
+    assert_eq!(r.clean().unwrap(), Some(first));
+    r.delete(&b.id).unwrap();
+    assert_eq!(r.clean().unwrap(), Some(both - first));
+}
+
+#[test]
+fn a_repository_of_an_earlier_version_can_protect() {
+    let (d, data) = (Dir::new("earlier"), noise(1, 24));
+    let r = open(&d.0);
+    let b = save(&r, &data);
+    fs::remove_dir(d.0.join("guards")).unwrap();
+    assert!(r.list().unwrap().0[0].guard.reason().is_none());
+    r.clean().unwrap();
+    r.protect(&b.id, soon() + DAY).unwrap();
+    assert!(r.delete(&b.id).is_err());
+}
+
+#[test]
+fn reads_any_part_and_checks_it() {
+    let (d, mut data) = (Dir::new("reader"), noise(6, 90));
+    data.truncate(5 * CHUNK + 777);
+    data[CHUNK..3 * CHUNK].fill(0);
+    let repo = Arc::new(open(&d.0));
+    let b = save(&repo, &data);
+    let r = Reader::open(&repo, &b, "disk-0").unwrap();
+    assert_eq!(r.zeros(), [(CHUNK as u64, 3 * CHUNK as u64)]);
+    for (at, len) in [(0, 1), (CHUNK - 5, 10), (CHUNK / 2, 3 * CHUNK), (5 * CHUNK, 777), (0, data.len()), (data.len(), 0)] {
+        let mut buf = vec![7; len];
+        r.read(at as u64, &mut buf).unwrap();
+        assert!(buf == data[at..at + len], "{at} {len}");
+    }
+    assert!(r.read(data.len() as u64, &mut [0]).is_err() && r.read(u64::MAX, &mut [0; 2]).is_err());
+    // Nobody takes away what is being read.
+    assert!(repo.clean().unwrap().is_none());
+    drop(r);
+    // What is damaged is never handed over.
+    d.chunks().iter().for_each(|f| flip(f, 40));
+    if let Ok(r) = Reader::open(&repo, &b, "disk-0") {
+        assert!(r.read(0, &mut [0; 10]).is_err());
+    }
+}
+
+/// Not a test: the process that the next one kills. It makes backups until then.
+#[test]
+#[ignore = "only run by the one that kills it"]
+fn child_that_writes() {
+    let Some(dir) = std::env::var_os("OXHIVE_TEST_KILLED") else { return };
+    let r = open(std::path::Path::new(&dir));
+    for seed in 0..u64::MAX {
+        let b = save(&r, &noise(6, 1000 + seed % 5));
+        verify(&r, &b.id);
+        if seed % 3 == 2 {
+            r.delete(&b.id).unwrap();
+            r.clean().unwrap();
+        }
+    }
+}
+
+#[test]
+fn killed_at_any_moment_it_loses_nothing_finished() {
+    let (d, data) = (Dir::new("killed"), noise(6, 1000));
+    let first = save(&open(&d.0), &data);
+    let name = concat!(module_path!(), "::child_that_writes");
+    let name = name.split_once("::").unwrap().1;
+    let (mut unfinished, mut most, mut turn, start) = (0, 0, 0u64, std::time::Instant::now());
+    let work = || d.chunks().len() + std::fs::read_dir(d.0.join("tmp")).unwrap().count();
+    // Until some died with a backup made, however slow this is.
+    while turn < 25 || most < 2 && start.elapsed().as_secs() < 300 {
+        turn += 1;
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([name, "--exact", "--ignored"]).env("OXHIVE_TEST_KILLED", &d.0).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        // It starts to count when it starts to write.
+        let before = work();
+        for _ in 0..3000 {
+            if work() != before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Each time further.
+        std::thread::sleep(std::time::Duration::from_millis(turn * 11));
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success(), "it was still writing");
+        let r = open(&d.0);
+        let (all, bad) = r.list().unwrap();
+        assert!(bad.is_empty(), "turn {turn}: {bad:?}");
+        assert_eq!(r.read_all(&first.disks[0]).unwrap(), data, "turn {turn}");
+        most = most.max(all.len());
+        for l in all {
+            unfinished += usize::from(l.verified.is_none());
+            // Everything that is listed is whole, whether or not there was time to read it back.
+            assert_eq!(verify(&r, &l.backup.id), 0, "turn {turn}");
+            if l.backup.id != first.id {
+                r.delete(&l.backup.id).unwrap();
+            }
+        }
+    }
+    println!("{turn} deaths, {most} backups at most, {unfinished} seen without verifying");
+    assert!(most > 1, "it had time to make some");
+    // What was left halfway is freed, and nothing else.
+    let r = open(&d.0);
+    r.clean().unwrap();
+    for l in r.list().unwrap().0 {
+        assert_eq!(verify(&r, &l.backup.id), 0);
+    }
+}
+
+#[test]
+fn two_writers_and_a_cleaner_do_not_hurt_each_other() {
+    let d = Dir::new("two");
+    drop(open(&d.0));
+    let made: Vec<(String, Vec<u8>)> = std::thread::scope(|s| {
+        let writer = |own: u64| {
+            let dir = &d.0;
+            move || {
+                let r = open(dir);
+                // Half of it is the same in both.
+                (0..6).map(|n| { let mut v = noise(3, 50 + n); v.extend(noise(3, own * 100 + n)); (save(&r, &v).id, v) }).collect::<Vec<_>>()
+            }
+        };
+        let (a, b) = (s.spawn(writer(1)), s.spawn(writer(2)));
+        let cleaner = s.spawn(|| {
+            let r = open(&d.0);
+            for _ in 0..40 {
+                // It is refused while somebody writes; what matters is that it never takes anything.
+                let _ = r.clean();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        cleaner.join().unwrap();
+        a.join().unwrap().into_iter().chain(b.join().unwrap()).collect()
+    });
+    let r = open(&d.0);
+    r.clean().unwrap();
+    assert_eq!((made.len(), r.list().unwrap().0.len()), (12, 12));
+    for (id, data) in &made {
+        assert_eq!(&r.read_all(&r.get(id).unwrap().disks[0]).unwrap(), data);
+    }
+}
+
+/// `OXHIVE_TEST_SMALL` is an empty folder in a file system of about 40 MiB.
+#[test]
+#[ignore = "needs a small file system"]
+fn a_full_drive_loses_nothing() {
+    let small = std::path::PathBuf::from(std::env::var_os("OXHIVE_TEST_SMALL").expect("OXHIVE_TEST_SMALL"));
+    let dir = small.join(module_path!().replace("::", "-"));
+    let (r, data) = (open(&dir), noise(10, 1));
+    let good = save(&r, &data);
+    let big = noise(60, 2);
+    for _ in 0..3 {
+        let e = error(r.create(meta(), vec![source(&big)], &mut |_| Ok(())));
+        println!("{e}");
+        let (all, bad) = r.list().unwrap();
+        assert_eq!((all.len(), bad.len(), verify(&r, &good.id)), (1, 0, 0));
+    }
+    // What the failed ones left is freed even with the drive full, and there is room again.
+    r.clean().unwrap();
+    let next = save(&r, &noise(10, 3));
+    assert_eq!((verify(&r, &good.id), verify(&r, &next.id)), (0, 0));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// To compare versions: many small backups, one after another.
+#[test]
+#[ignore = "only measures"]
+fn speed() {
+    let d = Dir::new("speed");
+    let (r, start) = (open(&d.0), std::time::Instant::now());
+    for i in 0..60 {
+        let b = save(&r, &noise(6, 3000 + i));
+        verify(&r, &b.id);
+    }
+    println!("{:.1} ms for each backup of 6 MiB, read back", start.elapsed().as_secs_f64() * 1000.0 / 60.0);
 }

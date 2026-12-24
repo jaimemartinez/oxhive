@@ -9,13 +9,19 @@ use crate::model::is_safe_name;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Versions that a node can be behind and still catch up by itself.
 const HISTORY: usize = 256;
 pub const MAX_CARDS: usize = 4096;
 /// What fits in a cable of 1500 with everything that goes around the packet.
 pub const MTU: u32 = 1350;
+
+/// As a node says that it understands it.
+pub const NAMES: &str = "names";
+pub const IPV6: &str = "ipv6";
+/// Instead of a block: the one of the network itself.
+const AUTO: &str = "auto";
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -77,6 +83,13 @@ pub struct Definition {
     pub gateway: Option<Ipv4Addr>,
     #[serde(default)]
     pub dns: Vec<Ipv4Addr>,
+    /// Machines find each other as `web.red.internal`, and it is each node that asks `dns` for the
+    /// rest. As every field from here on, it is left out while it is not used: see `hash`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub names: bool,
+    /// Its /64, if it also has IPv6. Each card has the address there that comes from its MAC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<String>,
     #[serde(default)]
     pub groups: Vec<Group>,
     #[serde(default)]
@@ -91,6 +104,12 @@ pub struct SharedEdit {
     pub gateway: Option<Ipv4Addr>,
     #[serde(default)]
     pub dns: Vec<Ipv4Addr>,
+    /// Without it, as it was: whoever does not know of them must not turn them off.
+    #[serde(default)]
+    pub names: Option<bool>,
+    /// A /64, `auto` for one of its own, or empty to turn it off. Without it, as it was.
+    #[serde(default)]
+    pub ipv6: Option<String>,
     /// Fingerprints, with this node among them.
     pub members: Vec<String>,
     #[serde(default)]
@@ -116,6 +135,14 @@ fn block(cidr: &str) -> Option<(u32, u32)> {
     let (base, len): (Ipv4Addr, u32) = (base.parse().ok()?, len.parse().ok()?);
     let exact = (1..=32).contains(&len) && u32::from(base) & (u32::MAX >> len.min(31)) == 0;
     (exact && format!("{base}/{len}") == cidr).then_some((base.into(), len))
+}
+
+/// Start of a /64 that a network may have.
+fn block6(s: &str) -> Option<Ipv6Addr> {
+    let base: Ipv6Addr = s.strip_suffix("/64")?.parse().ok()?;
+    let top = base.segments()[0];
+    let usable = u128::from(base) as u64 == 0 && base.segments()[..4] != [0; 4] && top & 0xff00 != 0xff00 && top & 0xffc0 != 0xfe80;
+    usable.then_some(base)
 }
 
 pub fn is_mac(s: &str) -> bool {
@@ -147,6 +174,44 @@ impl Definition {
     pub fn hash(&self) -> String {
         let text = serde_json::to_vec(self).unwrap_or_default();
         Sha256::digest(text).iter().take(16).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A private block that no other network has, for as long as this one exists.
+    fn own_block(&self) -> Option<String> {
+        let part = |i: usize| u8::from_str_radix(self.id.get(i * 2..i * 2 + 2)?, 16).ok();
+        let mut a = [0; 16];
+        a[0] = 0xfd;
+        for (i, b) in a[1..8].iter_mut().enumerate() {
+            *b = part(i)?;
+        }
+        Some(format!("{}/64", Ipv6Addr::from(a)))
+    }
+
+    /// As `ipv6` in a `SharedEdit`.
+    pub fn with_ipv6(&mut self, wanted: &str) -> Result<()> {
+        let new = match wanted.trim() {
+            "" => None,
+            AUTO => Some(self.own_block().ok_or("The identifier of the network is not valid")?),
+            s => Some(block6(s).map(|b| format!("{b}/64")).ok_or_else(|| format!("{s:?} is not a block of IPv6 for a network, such as 2001:db8:1::/64"))?),
+        };
+        if self.ipv6.is_some() && new.is_some() && self.ipv6 != new {
+            return Err("Its machines would lose their connections with another block. Turn IPv6 off first".into());
+        }
+        self.ipv6 = new;
+        Ok(())
+    }
+
+    /// The only address of its block that a card may use.
+    pub fn address6(&self, mac: &str) -> Option<Ipv6Addr> {
+        let base = block6(self.ipv6.as_ref()?)?;
+        let m: Vec<u8> = mac.split(':').map(|p| u8::from_str_radix(p, 16).ok()).collect::<Option<_>>()?;
+        let [a, b, c, d, e, f] = m[..] else { return None };
+        Some(Ipv6Addr::from(u128::from(base) | u128::from(u64::from_be_bytes([a ^ 2, b, c, 0xff, 0xfe, d, e, f]))))
+    }
+
+    /// What all of its nodes have to understand.
+    pub fn needs(&self) -> impl Iterator<Item = &'static str> {
+        self.names.then_some(NAMES).into_iter().chain(self.ipv6.as_ref().map(|_| IPV6))
     }
 
     pub fn member(&self, fingerprint: &str) -> Option<&Member> {
@@ -213,6 +278,18 @@ impl Definition {
         if self.dns.len() > 8 || self.groups.len() > 256 || self.rules.len() > 1024 {
             return Err("There are too many DNS servers, groups or rules".into());
         }
+        if let Some(six) = &self.ipv6 {
+            if block6(six).is_none_or(|b| format!("{b}/64") != *six) {
+                return Err(format!("{six:?} is not a block of IPv6 for a network"));
+            }
+            if self.mtu < 1280 {
+                return Err("IPv6 needs an MTU of 1280 or more, and that of a network cannot be changed".into());
+            }
+        }
+        let inside = |ip: &Ipv4Addr| u32::from(*ip) >> (32 - len) == base >> (32 - len);
+        if let Some(ip) = self.dns.iter().find(|ip| self.names && inside(ip)) {
+            return Err(format!("With names, each node asks the DNS servers by itself, and it cannot reach {ip}, which is a machine of this network"));
+        }
         for g in &self.groups {
             if !is_safe_name(&g.name, 63) || g.macs.len() > MAX_CARDS || !g.macs.iter().all(|m| is_mac(m)) {
                 return Err(format!("Group {:?} is not valid", g.name));
@@ -260,6 +337,10 @@ impl Definition {
     pub fn edited(&self, e: SharedEdit, name: impl Fn(&str) -> Option<String>) -> Result<Definition> {
         let mut new = self.clone();
         (new.gateway, new.dns, new.groups, new.rules) = (e.gateway, e.dns, e.groups, e.rules);
+        new.names = e.names.unwrap_or(new.names);
+        if let Some(six) = &e.ipv6 {
+            new.with_ipv6(six)?;
+        }
         let (stay, gone): (Vec<_>, Vec<_>) = new.members.into_iter().partition(|m| e.members.contains(&m.fingerprint));
         new.members = stay;
         new.former.extend(gone);
@@ -422,12 +503,12 @@ mod tests {
         let member = |n: usize| Member { fingerprint: print(n), name: format!("node-{n}"), share: n as u8 };
         Definition {
             id: "7".repeat(32), name: "red".into(), cidr: "10.9.0.0/24".into(), shares: 4, mtu: MTU, vni: 7, version: 1, history: vec![],
-            members: vec![member(0), member(1)], former: vec![], next_share: 2, gateway: None, dns: vec![], groups: vec![], rules: vec![],
+            members: vec![member(0), member(1)], former: vec![], next_share: 2, gateway: None, dns: vec![], names: false, ipv6: None, groups: vec![], rules: vec![],
         }
     }
 
     fn edit(d: &Definition) -> SharedEdit {
-        SharedEdit { gateway: d.gateway, dns: d.dns.clone(), members: d.members.iter().map(|m| m.fingerprint.clone()).collect(), groups: d.groups.clone(), rules: d.rules.clone() }
+        SharedEdit { gateway: d.gateway, dns: d.dns.clone(), names: None, ipv6: None, members: d.members.iter().map(|m| m.fingerprint.clone()).collect(), groups: d.groups.clone(), rules: d.rules.clone() }
     }
 
     fn change(d: &Definition, f: impl FnOnce(&mut SharedEdit)) -> Result<Definition> {
@@ -466,6 +547,33 @@ mod tests {
     #[test]
     fn the_hash_of_what_there_is_today_never_changes() {
         assert_eq!(definition().hash(), "b388e9ff9fe767fb16603cc3adb26a1d");
+        let named = change(&definition(), |e| e.names = Some(true)).unwrap();
+        assert_eq!((named.needs().collect::<Vec<_>>(), definition().needs().count()), (vec!["names"], 0));
+        let without = Definition { names: false, ..named.clone() };
+        assert_ne!(named.hash(), without.hash());
+        let with = |ip: &str| change(&named, |e| e.dns = vec![ip.parse().unwrap()]);
+        assert!(with("10.9.0.7").unwrap_err().contains("cannot reach 10.9.0.7") && with("192.0.2.53").is_ok());
+    }
+
+    #[test]
+    fn each_card_has_one_ipv6_address_and_the_block_does_not_change_under_it() {
+        let plain = definition();
+        let with = |d: &Definition, six: &str| change(d, |e| e.ipv6 = Some(six.into()));
+        let own = with(&plain, "auto").unwrap();
+        assert_eq!(own.ipv6.as_deref(), Some("fd77:7777:7777:7777::/64"));
+        assert_eq!(own.needs().collect::<Vec<_>>(), ["ipv6"]);
+        assert_eq!(own.address6("52:54:00:00:00:01").unwrap().to_string(), "fd77:7777:7777:7777:5054:ff:fe00:1");
+        assert_eq!(plain.address6("52:54:00:00:00:01"), None);
+        // Other changes leave it, and the same block again is no change.
+        assert_eq!(change(&own, |_| ()).unwrap().ipv6, own.ipv6);
+        assert!(with(&own, "auto").is_ok() && with(&own, "2001:db8:1::/64").unwrap_err().contains("Turn IPv6 off first"));
+        let off = with(&own, "").unwrap();
+        assert!(off.ipv6.is_none() && !serde_json::to_string(&off).unwrap().contains("ipv6"));
+        assert_eq!(with(&off, "2001:DB8:1:0::/64").unwrap().ipv6.as_deref(), Some("2001:db8:1::/64"));
+        for bad in ["2001:db8::/48", "2001:db8::1/64", "fe80::/64", "ff02::/64", "::/64", "10.0.0.0/64", "x"] {
+            assert!(with(&plain, bad).is_err(), "{bad}");
+        }
+        assert!(with(&Definition { mtu: 1200, ..plain }, "auto").unwrap_err().contains("1280"));
     }
 
     #[test]

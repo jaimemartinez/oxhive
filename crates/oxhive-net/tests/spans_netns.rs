@@ -12,7 +12,7 @@ use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv6Addr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -20,9 +20,16 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const PREFIX: &str = "oxtest-";
+const BLOCK: &str = "2001:db8:9::/64";
+const NETWORKD: &str = "/usr/lib/systemd/systemd-networkd";
 const NODES: [&str; 3] = ["a", "b", "c"];
 /// Said by the machines: it must never be seen between the nodes.
 const SECRET: &[u8] = b"nobody-may-read-this";
+
+/// The module runs as in a small system, where nobody gives names to protocols, services nor routes.
+/// It only changes what it sees: `ip netns exec` has mounts of its own.
+const BARE: &str = "for f in /etc/protocols /etc/services; do [ ! -e $f ] || mount --bind /dev/null $f; done; \
+    for d in /etc /usr/share /usr/lib; do [ ! -d $d/iproute2 ] || mount -t tmpfs none $d/iproute2; done; exec \"$0\" \"$@\"";
 
 fn run(cmd: &[&str]) -> Output {
     Command::new(cmd[0]).args(&cmd[1..]).stdin(Stdio::null()).output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"))
@@ -126,6 +133,26 @@ fn helper() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
+        // Answers once, and not until the file appears.
+        "late" => {
+            let (mut s, _) = TcpListener::bind(get("ADDR")).unwrap().accept().unwrap();
+            let mut b = [0; 5];
+            s.read_exact(&mut b).unwrap();
+            while !Path::new(&get("UNTIL")).exists() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            s.write_all(b"ready").unwrap();
+            let _ = s.read(&mut b);
+        }
+        // Asks, and only waits.
+        "ask" => {
+            let mut s = TcpStream::connect_timeout(&get("ADDR").parse().unwrap(), Duration::from_secs(2)).unwrap();
+            s.set_read_timeout(seconds(20)).unwrap();
+            s.write_all(b"when?").unwrap();
+            let mut b = [0; 5];
+            s.read_exact(&mut b).unwrap();
+            assert_eq!(&b, b"ready");
+        }
         "dhcp" => {
             let s = UdpSocket::bind("0.0.0.0:68").unwrap();
             s.set_broadcast(true).unwrap();
@@ -140,6 +167,37 @@ fn helper() {
                 s.set_read_timeout(seconds(1)).unwrap();
             }
             println!("\nanswers {got}");
+        }
+        // Asks for an address over IPv6, and then renews it with whoever gave it.
+        "dhcp6" => {
+            let s = UdpSocket::bind("[::]:546").unwrap();
+            let index = std::fs::read_to_string("/sys/class/net/eth0/ifindex").unwrap().trim().parse().unwrap();
+            let to = SocketAddrV6::new("ff02::1:2".parse().unwrap(), 547, 0, index);
+            s.set_read_timeout(seconds(2)).unwrap();
+            let m: Vec<u8> = get("MAC").split(':').map(|x| u8::from_str_radix(x, 16).unwrap()).collect();
+            let who = [&[0, 1, 0, 10, 0, 3, 0, 1][..], &m, &[0, 3, 0, 12, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]].concat();
+            let mut server = vec![];
+            for (what, ask) in [("lease", &[1, 7, 7, 7][..]), ("renewed", &[5, 8, 8, 8])] {
+                let quick: &[u8] = if what == "lease" { &[0, 14, 0, 0] } else { &[] };
+                s.send_to(&[ask, &who, quick, &server].concat(), to).unwrap();
+                let mut b = [0; 1500];
+                let (n, from) = match s.recv_from(&mut b) {
+                    Ok(r) => r,
+                    Err(e) => return println!("\nnobody answered message {}: {e}", ask[0]),
+                };
+                assert!(b[0] == 7 && b[1..4] == ask[1..], "{:?}", &b[..n]);
+                let mut o = &b[4..n];
+                while !o.is_empty() {
+                    let len = usize::from(o[3]);
+                    match o[1] {
+                        2 => server = o[..4 + len].to_vec(),
+                        // The first thing in the group is the address.
+                        3 => println!("\n{what} {} from {}", Ipv6Addr::from(<[u8; 16]>::try_from(&o[20..36]).unwrap()), from.ip()),
+                        _ => {}
+                    }
+                    o = &o[4 + len..];
+                }
+            }
         }
         "shout" => {
             let s = UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -171,6 +229,8 @@ struct Lab {
     /// Node on which each machine is; the first one is not used.
     place: Vec<usize>,
     keys: Vec<Value>,
+    /// The network also has IPv6.
+    six: bool,
 }
 
 impl Drop for Lab {
@@ -190,7 +250,7 @@ impl Lab {
         let id = std::process::id();
         let dir = std::env::temp_dir().join(format!("{PREFIX}{id}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut lab = Lab { dir, id, modules: vec![], machines: vec![], others: vec![], place: vec![0], keys: vec![] };
+        let mut lab = Lab { dir, id, modules: vec![], machines: vec![], others: vec![], place: vec![0], keys: vec![], six: false };
         lab.add("wire");
         lab.ip("wire", "link add br0 type bridge");
         lab.ip("wire", "link set br0 up");
@@ -241,7 +301,7 @@ impl Lab {
     fn serve(&mut self, i: usize, again: bool) {
         let (data, socket) = (self.dir.join(NODES[i]), self.socket(i));
         let mut c = Command::new("ip");
-        c.args(["netns", "exec", &self.ns(NODES[i]), env!("CARGO_BIN_EXE_oxhive-net"), "--data", data.to_str().unwrap()]);
+        c.args(["netns", "exec", &self.ns(NODES[i]), "sh", "-ec", BARE, env!("CARGO_BIN_EXE_oxhive-net"), "--data", data.to_str().unwrap()]);
         c.args(["serve", "--node", NODES[i], "--restore", "--vm-user", "65534", "--vm-socket", socket.to_str().unwrap()]);
         let c = c.stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
         if again {
@@ -274,6 +334,10 @@ impl Lab {
             let all: Vec<_> = (1..self.place.len()).map(mac).collect();
             let red = json!({ "id": "7".repeat(32), "name": "red", "vni": 7, "cidr": "10.9.0.0/24", "mtu": 1350, "gateway": "10.9.0.1", "peers": peers,
                 "groups": [{ "name": "all", "macs": all }], "rules": [{ "name": "some", "from": { "group": "all" }, "to": "all", "services": ["icmp", "tcp/5432"] }] });
+            let mut red = red;
+            if self.six {
+                red["ipv6"] = json!(BLOCK);
+            }
             let (status, r) = self.call(i, "PUT", "/v1/vm/shared", json!({ "networks": [red] }));
             assert!(status == 200 && r["networks"][0]["problems"] == json!([]), "{r}");
         }
@@ -329,6 +393,42 @@ impl Lab {
         self.ip(&ns, "route del default");
         self.ip(&ns, &format!("addr add 10.9.0.{vm}/24 dev eth0"));
         String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    fn lease6(&self, vm: usize) -> String {
+        let o = self.helper(&format!("vm{vm}"), "dhcp6", &[("MAC", &mac(vm))]).stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+    }
+
+    fn pings6(&self, from: usize, to: &str, extra: &[&str]) -> bool {
+        self.inside(&format!("vm{from}"), &[&["ping", "-6", "-nq", "-c", "1", "-W", "1"][..], extra, &[to]].concat()).status.success()
+    }
+
+    /// One of the helpers above, with what it says of its end written down.
+    fn speaker(&self, vm: &str, role: &str, vars: &[(&str, &str)]) -> (Child, PathBuf) {
+        let file = self.dir.join(format!("{vm}-{role}.said"));
+        (self.helper(vm, role, vars).stderr(File::create(&file).unwrap()).spawn().unwrap(), file)
+    }
+
+    /// It ended, and well.
+    fn ended(&self, what: &str, (mut child, said): (Child, PathBuf)) {
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{what}: {}", self.autopsy(&said));
+    }
+
+    /// How a connection ended, and what the first two nodes know of it.
+    fn autopsy(&self, said: &Path) -> String {
+        let mut out = std::fs::read_to_string(said).unwrap_or_default();
+        for n in ["a", "b"] {
+            for cmd in [&["sh", "-c", "conntrack -L 2>&1 || cat /proc/net/nf_conntrack"][..], &["bridge", "fdb", "show"], &["nft", "list", "table", "bridge", "oxhive_net"]] {
+                let o = self.inside(n, cmd);
+                out += &format!("\n== {n}: {cmd:?}\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            }
+        }
+        for vm in 1..self.place.len() {
+            out += &format!("\n== vm{vm}\n{}", String::from_utf8_lossy(&self.inside(&format!("vm{vm}"), &["ss", "-tnoi"]).stdout));
+        }
+        out
     }
 
     /// What is seen at an interface while something happens.
@@ -445,7 +545,15 @@ fn a_network_between_three_nodes() {
 
     // Machine 1 goes from node a to node b while it talks to machine 3.
     let until = lab.dir.join("until");
-    let mut talk = lab.helper("vm1", "talk", &[("ADDR", "10.9.0.3:5432"), ("UNTIL", until.to_str().unwrap())]).spawn().unwrap();
+    let mut talk = lab.speaker("vm1", "talk", &[("ADDR", "10.9.0.3:5432"), ("UNTIL", until.to_str().unwrap())]);
+    // And while it waits, without anything more to say, for an answer of machine 4.
+    let ready = lab.dir.join("ready");
+    let slow = lab.helper("vm4", "late", &[("ADDR", "10.9.0.4:5432"), ("UNTIL", ready.to_str().unwrap())]).spawn().unwrap();
+    lab.others.push(slow);
+    let closed = lab.helper("vm1", "listen", &[("ADDR", "10.9.0.1:80")]).spawn().unwrap();
+    lab.others.push(closed);
+    wait("the slow one listens", || String::from_utf8_lossy(&lab.inside("vm4", &["ss", "-tln"]).stdout).contains(":5432"));
+    let mut asks = lab.speaker("vm1", "ask", &[("ADDR", "10.9.0.4:5432")]);
     std::thread::sleep(Duration::from_secs(1));
     lab.agree(&[0, 1, 2], Some((1, 1)));
     let b = lab.plug(1, &[2, 1]);
@@ -459,9 +567,13 @@ fn a_network_between_three_nodes() {
     lab.agree(&[0, 1, 2], None);
     lab.plug(0, &[4]);
     std::thread::sleep(Duration::from_secs(1));
-    assert!(talk.try_wait().unwrap().is_none(), "its connection was cut");
+    assert!(talk.0.try_wait().unwrap().is_none(), "its connection was cut: {}", lab.autopsy(&talk.1));
     std::fs::write(&until, "").unwrap();
-    assert!(talk.wait().unwrap().success(), "its connection was cut");
+    lab.ended("its connection was cut", talk);
+    assert!(asks.0.try_wait().unwrap().is_none(), "it did not wait: {}", lab.autopsy(&asks.1));
+    std::fs::write(&ready, "").unwrap();
+    lab.ended("the answer that it waited for did not arrive", asks);
+    assert!(!says(&lab, "vm4", "10.9.0.1:80"), "nobody may begin a connection because of that");
     assert!(lab.lease(1).contains("lease 10.9.0.1 from 10.9.0.254"));
     assert!(lab.pings(1, 2, &[]) && lab.pings(1, 4, &[]));
 
@@ -474,4 +586,132 @@ fn a_network_between_three_nodes() {
     assert!(lab.ip("a", "route show default").contains("192.0.2.254"));
     let tables = lab.inside("a", &["nft", "list", "tables"]);
     assert!(!String::from_utf8_lossy(&tables.stdout).contains("oxhive"));
+}
+
+fn six(vm: usize) -> String {
+    format!("2001:db8:9:0:5054:ff:fe00:{vm:x}")
+}
+
+#[test]
+#[ignore = "needs Linux, root, iproute2, nftables, tcpdump, ping and /dev/net/tun"]
+fn ipv6_between_three_nodes() {
+    // Machines 1 and 3 on node a, 2 on b and 4 on c.
+    let mut lab = Lab::new(&[0, 1, 0, 2]);
+    lab.agree(&[0, 1, 2], None);
+    let a = lab.plug(0, &[1, 3]);
+    let (b, c) = (lab.plug(1, &[2]), lab.plug(2, &[4]));
+    for (vm, tap) in [(1, &a[0]), (3, &a[1]), (2, &b[0]), (4, &c[0])] {
+        lab.boot(vm, tap);
+    }
+    wait("a machine reaches another", || lab.pings(1, 2, &[]) && lab.pings(1, 4, &[]));
+    assert!(!lab.lease6(1).contains("lease"), "there is no IPv6 yet");
+
+    // It is turned on with the machines running, and they hear of it without asking.
+    lab.six = true;
+    lab.agree(&[0, 1, 2], None);
+    for vm in 1..=4 {
+        let ns = format!("vm{vm}");
+        wait("it knows the block", || lab.ip(&ns, "-6 route show dev eth0").contains(BLOCK));
+        let mut l = String::new();
+        wait("its node gives it an address", || {
+            l = lab.lease6(vm);
+            l.contains("renewed")
+        });
+        let giver = "from fe80::6f:78ff:fe00:7";
+        assert!(l.contains(&format!("lease {} {giver}", six(vm))) && l.contains(&format!("renewed {} {giver}", six(vm))), "{l}");
+        let has = lab.ip(&ns, "-6 addr show dev eth0 scope global");
+        assert!(!has.contains("2001:"), "it made one by itself: {has}");
+        assert!(!lab.ip(&ns, "-6 route").contains("default"), "the node said that it is a router");
+        lab.ip(&ns, &format!("addr add {}/128 dev eth0", six(vm)));
+    }
+    for (i, j) in [(1, 2), (2, 1), (1, 3), (4, 1), (2, 4)] {
+        wait("a machine reaches another by IPv6", || lab.pings6(i, &six(j), &[]));
+    }
+    assert!(lab.pings6(1, &six(2), &["-s", "1302", "-M", "do"]), "a packet as large as its card allows");
+    let server = lab.helper("vm4", "listen", &[("ADDR", "[::]:5432")]).spawn().unwrap();
+    lab.others.push(server);
+    let other = lab.helper("vm4", "listen", &[("ADDR", "[::]:80")]).spawn().unwrap();
+    lab.others.push(other);
+    let says = |lab: &Lab, port: u16| lab.helper("vm1", "talk", &[("ADDR", &format!("[{}]:{port}", six(4)))]).status().unwrap().success();
+    wait("the server answers", || says(&lab, 5432));
+    assert!(!says(&lab, 80), "there is no rule for it");
+
+    // One of the block that nobody gave it does not leave, though nobody has it.
+    lab.ip("vm2", "addr add 2001:db8:9::bad/128 dev eth0 nodad");
+    let out = lab.seen("vm4", "eth0", "ip6 src 2001:db8:9::bad", || assert!(!lab.pings6(2, &six(4), &["-I", "2001:db8:9::bad"])));
+    assert_eq!(out.len(), 24, "an invented address got out");
+    lab.ip("vm2", "addr del 2001:db8:9::bad/128 dev eth0");
+
+    // Node b loses its filter, and its machine says that it is machine 1. It does not get in.
+    let open = |lab: &Lab, n: &str| assert!(lab.inside(n, &["nft", "delete table bridge oxhive_net; delete table inet oxhive_net"]).status.success());
+    open(&lab, "b");
+    lab.ip("vm2", &format!("addr add {}/128 dev eth0 nodad", six(1)));
+    let lies = |lab: &Lab| {
+        lab.seen("vm4", "eth0", "ether src 52:54:00:00:00:02 and ip6", || {
+            // It answers whoever asks who has it, and speaks with it.
+            lab.ip("vm4", "-6 neigh flush dev eth0");
+            lab.pings6(4, &six(1), &[]);
+            lab.pings6(2, &six(4), &["-I", &six(1)]);
+        })
+    };
+    let got = lies(&lab);
+    assert_eq!(got.len(), 24, "the address of machine 1 got in from node b: {got:02x?}");
+    assert!(lab.pings6(4, &six(1), &[]) && lab.ip("vm4", &format!("-6 neigh show {}", six(1))).contains(&mac(1)));
+    // Without the filter of node c it does: it was the filter that stopped it.
+    open(&lab, "c");
+    assert!(lies(&lab).len() > 24, "the lie does not work even without a filter, so it proves nothing");
+    lab.ip("vm2", &format!("addr del {}/128 dev eth0", six(1)));
+    lab.plug(1, &[2]);
+    lab.plug(2, &[4]);
+    lab.ip("vm4", "-6 neigh flush dev eth0");
+    wait("the filters are back", || lab.pings6(2, &six(4), &[]) && !lab.pings6(2, "fe80::6f:78ff:fe00:7%eth0", &[]));
+
+    // Machine 1 goes from node a to node b while it talks to machine 4.
+    let until = lab.dir.join("until");
+    let to = format!("[{}]:5432", six(4));
+    let mut talk = lab.speaker("vm1", "talk", &[("ADDR", &to), ("UNTIL", until.to_str().unwrap())]);
+    std::thread::sleep(Duration::from_secs(1));
+    lab.agree(&[0, 1, 2], Some((1, 1)));
+    let b = lab.plug(1, &[2, 1]);
+    lab.halt(1);
+    lab.place[1] = 1;
+    lab.boot(1, &b[1]);
+    let gap = wait("machine 4 reaches it at its new node", || lab.pings6(4, &six(1), &[]));
+    assert!(gap < Duration::from_secs(4), "{gap:?}");
+    // It asks once, and its new node already knows it.
+    let renews = |lab: &Lab, when: &str| {
+        let l = lab.lease6(1);
+        assert!(l.contains(&format!("renewed {} from fe80::6f:78ff:fe00:7", six(1))), "{when}: {l}{}", lab.autopsy(Path::new("")));
+    };
+    renews(&lab, "just arrived");
+    lab.agree(&[0, 1, 2], None);
+    lab.plug(0, &[3]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(talk.0.try_wait().unwrap().is_none(), "its connection was cut: {}", lab.autopsy(&talk.1));
+    std::fs::write(&until, "").unwrap();
+    lab.ended("its connection was cut", talk);
+    renews(&lab, "settled");
+
+    // A client of others, that knows nothing of this.
+    if Path::new(NETWORKD).exists() {
+        lab.ip("vm3", "-6 addr flush dev eth0 scope global");
+        let dir = lab.dir.join("networkd");
+        std::fs::create_dir_all(dir.join("etc")).unwrap();
+        std::fs::create_dir_all(dir.join("netif")).unwrap();
+        std::fs::write(dir.join("etc/10-eth0.network"), "[Match]\nName=eth0\n[Network]\nIPv6AcceptRA=yes\nLinkLocalAddressing=ipv6\nKeepConfiguration=yes\n").unwrap();
+        let dir = dir.display();
+        let script = format!(
+            "mkdir -p /run/systemd/netif /run/systemd/network; mount --bind {dir}/netif /run/systemd/netif; chown systemd-network: {dir}/netif; \
+             mount --bind {dir}/etc /run/systemd/network; mount -t tmpfs none /run/dbus; \
+             i=/run/systemd/resolve.hook; if [ -d $i ]; then mount -t tmpfs none $i; chown systemd-network: $i; fi; \
+             mount -t tmpfs none /run/udev; mkdir /run/udev/data; for i in /sys/class/net/*/ifindex; do echo I:1 > /run/udev/data/n$(cat $i); done; \
+             mount -t tmpfs none /etc/systemd/network; mount -o remount,ro /sys; exec {NETWORKD}"
+        );
+        let client = Command::new("ip").args(["netns", "exec", &lab.ns("vm3"), "sh", "-ec", &script]).stdin(Stdio::null()).spawn().unwrap();
+        lab.others.push(client);
+        wait("systemd-networkd gets its address", || lab.ip("vm3", "-6 addr show dev eth0 scope global").contains(&six(3)));
+        wait("and it works", || lab.pings6(4, &six(3), &[]));
+    } else {
+        println!("Without systemd-networkd: not tried with it.");
+    }
 }

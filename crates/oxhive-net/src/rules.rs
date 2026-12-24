@@ -1,7 +1,7 @@
 //! Filter representation. Both the text for `nft` and the explanations come from it,
 //! so they cannot tell different stories.
 
-use crate::model::{Cidr, MESH, Mac, Service, fnv};
+use crate::model::{Cidr, Cidr6, MESH, Mac, Service, fnv};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Write};
 use std::net::Ipv6Addr;
@@ -22,6 +22,30 @@ pub enum Cond {
     ToOurBridge,
     /// Neither IPv4 nor ARP nor an announcement; includes IPv6 and VLAN-tagged frames.
     OtherProtocol,
+    /// The same, where some network has IPv6.
+    OtherThanIp,
+    Ip6,
+    Ip6In(Vec<Cidr6>),
+    Ip6NotIn(Vec<Cidr6>),
+    /// A whole message between neighbours of exactly this shape, to let it through.
+    Neighbour(Talk, Told),
+    /// Any of that kind, whatever comes before it or after it, to stop it.
+    AnyOf(Talk),
+    /// Whom the message is about.
+    AboutIn(Vec<Ipv6Addr>),
+    AboutNotIn(Vec<Cidr6>),
+    /// Any message with which neighbours or routers change where packets go.
+    AnyNeighbour,
+    /// Those that a machine has to hear.
+    HeardNeighbour,
+    AsksRouter,
+    /// Of a router, or of whoever says which block this is.
+    Announces,
+    /// Of a connection that began where this node could not see it. One that begins is not like this.
+    Midway,
+    Echo6,
+    /// Of a DNS server.
+    Names,
     /// To all or to many.
     Broadcast,
     MacNot(Mac),
@@ -39,6 +63,34 @@ pub enum Cond {
     FromMesh,
     ToMesh(Ipv6Addr),
     OutMesh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Talk {
+    AsksRouters,
+    Asks,
+    Answers,
+}
+
+impl Talk {
+    fn name(self) -> &'static str {
+        match self {
+            Self::AsksRouters => "nd-router-solicit",
+            Self::Asks => "nd-neighbor-solicit",
+            Self::Answers => "nd-neighbor-advert",
+        }
+    }
+}
+
+/// What a message between neighbours carries at its end. Only one thing fits, so nothing can be
+/// hidden before nor after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Told {
+    Nothing,
+    /// That the card of the sender is this one.
+    Card(Mac),
+    /// A number to recognise its own question.
+    Number,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +148,34 @@ impl Cond {
             Self::FromOurBridge => "meta ibrname \"oxb-*\"".into(),
             Self::ToOurBridge => "meta obrname \"oxb-*\"".into(),
             Self::OtherProtocol => "ether type != { arp, ip, 0x8035 }".into(),
+            Self::OtherThanIp => "ether type != { arp, ip, 0x8035, ip6 }".into(),
+            Self::Ip6 => "ether type ip6".into(),
+            Self::Ip6In(c) => format!("ip6 saddr {}", set(c)),
+            Self::Ip6NotIn(c) => format!("ip6 saddr != {}", set(c)),
+            Self::Neighbour(talk, told) => {
+                let (size, answers) = match talk {
+                    Talk::AsksRouters => (8, 0),
+                    Talk::Asks => (24, 0),
+                    Talk::Answers => (24, 1),
+                };
+                let (more, end) = match told {
+                    Told::Nothing => (0, String::new()),
+                    Told::Card(m) => (8, format!(" @th,{},64 0x{:02x}01{}", size * 8, 1 + answers, m.to_string().replace(':', ""))),
+                    Told::Number => (8, format!(" @th,{},16 0x0e01", size * 8)),
+                };
+                // Its name is only known where there is a list of protocols, which a small system does not have.
+                format!("ip6 nexthdr 58 ip6 length {} icmpv6 type {}{end}", size + more, talk.name())
+            }
+            Self::AnyOf(talk) => format!("icmpv6 type {}", talk.name()),
+            Self::AboutIn(a) => format!("@th,64,128 {}", set(&a.iter().map(|a| format!("0x{:032x}", u128::from(*a))).collect::<Vec<_>>())),
+            Self::AboutNotIn(c) => format!("@th,64,64 != {}", set(&c.iter().map(|c| format!("0x{:016x}", u128::from(c.base()) >> 64)).collect::<Vec<_>>())),
+            Self::AnyNeighbour => "icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect }".into(),
+            Self::HeardNeighbour => "icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }".into(),
+            Self::AsksRouter => "icmpv6 type nd-router-solicit".into(),
+            Self::Announces => "icmpv6 type nd-router-advert".into(),
+            Self::Midway => "ct state new tcp flags & (syn | rst | ack) == ack".into(),
+            Self::Echo6 => "icmpv6 type echo-request".into(),
+            Self::Names => "udp sport 53".into(),
             Self::MacNot(m) => format!("ether saddr != {m}"),
             Self::MacIn(m) => format!("ether saddr {}", set(m)),
             Self::Arp => "ether type arp".into(),
@@ -228,6 +308,9 @@ impl Cond {
         let yes = match self {
             Self::FromOurBridge | Self::ToOurBridge => true,
             Self::ForeignBridge | Self::OtherProtocol | Self::Arp | Self::ArpMacNot(_) | Self::ArpIpNotIn(_) | Self::DhcpRequest => false,
+            // What is followed is always IPv4.
+            Self::OtherThanIp | Self::Ip6 | Self::Ip6In(_) | Self::Ip6NotIn(_) | Self::Neighbour(..) | Self::AnyOf(_) | Self::AboutIn(_) | Self::AboutNotIn(_) => false,
+            Self::AnyNeighbour | Self::HeardNeighbour | Self::AsksRouter | Self::Announces | Self::Midway | Self::Echo6 | Self::Names => false,
             Self::ArpMacIn(_) | Self::ArpIpIn(_) | Self::Broadcast | Self::FromMesh | Self::ToMesh(_) | Self::OutMesh => false,
             Self::MacNot(m) => p.mac != Some(*m),
             Self::MacIn(v) => p.mac.is_some_and(|m| v.contains(&m)),

@@ -45,8 +45,10 @@ impl Node {
 
     fn tool(&self, name: &str, text: &str) {
         let path = self.0.join("tools").join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another process writes it: a file that this one had open could still be so in a child that another
+        // test starts at that moment, and then it cannot be run ("Text file busy").
+        let write = "printf '%s' \"$1\" > \"$0\" && chmod 755 \"$0\"";
+        assert!(std::process::Command::new("sh").args(["-c", write]).arg(path).arg(format!("#!/bin/sh\n{text}\n")).status().unwrap().success());
     }
 
     fn socket(&self) -> PathBuf {

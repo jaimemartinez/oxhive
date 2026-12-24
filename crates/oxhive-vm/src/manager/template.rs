@@ -36,6 +36,13 @@ pub struct NewClone {
 /// A machine being built. Unless it is adopted, nothing is left of it.
 pub(super) struct Building(pub(super) PathBuf);
 
+impl Building {
+    /// Somebody else takes care of it.
+    pub(super) fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for Building {
     fn drop(&mut self) {
         if gone(&self.0) {
@@ -211,6 +218,7 @@ impl Manager {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
         e.require_stopped()?;
+        e.require_arrived()?;
         let vm = e.vm();
         if template && vm.disks.is_empty() {
             return Err(Error::bad("A machine without disks cannot be a template"));

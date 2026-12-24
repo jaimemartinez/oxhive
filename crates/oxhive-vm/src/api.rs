@@ -6,7 +6,8 @@ use crate::audit_api;
 use crate::auth::{Auth, Login, SESSION_SECS};
 use crate::error::{Error, Result};
 use crate::ha_api;
-use crate::manager::{Input, Manager, NewClone, NewImport, Place, Policy, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
+use crate::light::lighten;
+use crate::manager::{Download, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
@@ -28,6 +29,8 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use futures_util::StreamExt;
+use oxhive_backup::retention::Keep;
+use oxhive_files::wire::What;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -80,6 +83,7 @@ pub fn router(app: App) -> Router {
         .route("/networks/confirm", post(networks::confirm))
         .route("/networks/revert", post(networks::revert))
         .route("/networks/explain", post(networks::explain))
+        .route("/networks/talks", get(networks::talks))
         .route("/networks/shared", get(networks::shared).post(networks::create_shared))
         .route("/networks/shared/{id}", put(networks::edit_shared).delete(networks::leave_shared))
         .route("/networks/shared/{id}/accept", post(networks::accept_shared))
@@ -117,9 +121,25 @@ pub fn router(app: App) -> Router {
         .route("/fleet", get(remote::fleet))
         .route("/at/{node}/{*path}", get(remote::proxy).post(remote::proxy).put(remote::proxy).delete(remote::proxy))
         .route("/moves/{id}/decide", post(decide_move))
+        .route("/vms/{id}/backups/policy", put(own_rule))
+        .route("/vms/{id}/backups/policy/preview", post(preview_own_rule))
         .route("/backups", get(users_api::backups))
         .route("/backups/policy", put(backup_policy))
+        .route("/backups/policy/preview", post(preview_rule))
+        .route("/backups/{backup}/protection", put(protect_backup))
         .route("/backups/{backup}", delete(delete_backup))
+        .route("/backups/{backup}/files", get(async |State(a): State<App>, Path(id): Path<String>| a.manager.backup_volumes(id).await.map(Json)))
+        .route("/backups/{backup}/files/{volume}", get(backup_folder))
+        .route("/backups/{backup}/files/{volume}/{node}", get(backup_file))
+        .route("/backups/{backup}/files/{volume}/zip", get(backup_zip))
+        .route("/backups/{backup}/run", post(run_backup))
+        .route("/backups/{backup}/put-back", post(put_back))
+        .route("/vms/{id}/looks", get(async |State(a): State<App>, Path(id): Path<u32>| a.manager.looks(id).await.map(Json)).post(look_at_backups))
+        .route("/vms/{id}/looks/accept", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.accept_looks(id).await.map(|_| StatusCode::NO_CONTENT)))
+        .route("/vms/{id}/backups/claim", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.claim_backups(id).await.map(|_| StatusCode::NO_CONTENT)))
+        .route("/vms/{id}/connect", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.connect_isolated(id).await.map(|_| StatusCode::NO_CONTENT)))
+        .route("/vms/{id}/restored/keep", post(keep_restored))
+        .route("/vms/{id}/restored/back", post(go_back))
         .route("/backups/{backup}/verify", post(verify_backup))
         .route("/backups/{backup}/restore", post(restore_backup))
         .route("/backups/{backup}/trial", post(try_backup))
@@ -167,7 +187,8 @@ pub fn router(app: App) -> Router {
         .merge(oidc_api::open())
         .merge(private)
         .fallback(async || Error::not_found("Unknown route"))
-        .layer(middleware::from_fn(require_csrf_header));
+        .layer(middleware::from_fn(require_csrf_header))
+        .layer(middleware::from_fn(lighten));
 
     Router::new()
         .nest("/api", api)
@@ -192,6 +213,8 @@ pub fn router(app: App) -> Router {
         .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
         .route("/networks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/networks.js"))))
+        .route("/talks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/talks.js"))))
+        .route("/cards.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cards.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
         .route("/oidc.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/oidc.js"))))
         .route("/shared.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/shared.js"))))
@@ -201,6 +224,10 @@ pub fn router(app: App) -> Router {
         .route("/advice.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/advice.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
+        .route("/files.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/files.js"))))
+        .route("/putback.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/putback.js"))))
+        .route("/looks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/looks.js"))))
+        .route("/retain.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/retain.js"))))
         .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
@@ -316,6 +343,111 @@ async fn restore_backup(State(app): State<App>, Path(backup): Path<String>, Json
     app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address, r.locations).await.map(|id| note("new", id)) })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunBackup {
+    id: Option<u32>,
+    #[serde(default)]
+    new_address: bool,
+    #[serde(default)]
+    locations: Vec<Option<String>>,
+    /// Without network, until somebody connects it.
+    #[serde(default)]
+    isolated: bool,
+}
+
+async fn run_backup(State(app): State<App>, Path(backup): Path<String>, Json(p): Json<RunBackup>) -> Accepted {
+    app.run(&format!("start a machine from backup {backup}"), None, |m| async move { m.run_backup(backup, p.id, p.new_address, p.locations, true, p.isolated).await.map(|id| note("new", id)) })
+}
+
+/// Over the machine that it was made from.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutBack {
+    /// Numbers of the disks; if empty, the whole machine.
+    #[serde(default)]
+    disks: Vec<usize>,
+    /// It starts at once from the backup, and the disks arrive meanwhile.
+    #[serde(default)]
+    start: bool,
+}
+
+async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): Json<PutBack>) -> Accepted {
+    app.run(&format!("restore backup {backup} over its machine"), None, |m| async move { m.put_back(backup, p.disks, p.start).await })
+}
+
+async fn look_at_backups(State(app): State<App>, Path(id): Path<u32>) -> Accepted {
+    app.run("look for signs of an attack in the backups", Some(id), |m| async move { m.look_at_backups(id).await })
+}
+
+async fn keep_restored(State(app): State<App>, Path(id): Path<u32>) -> Accepted {
+    app.run("keep the restored machine", Some(id), |m| async move { m.keep_restored(id).await })
+}
+
+async fn go_back(State(app): State<App>, Path(id): Path<u32>) -> Accepted {
+    app.run("go back to before the restore", Some(id), |m| async move { m.go_back(id).await })
+}
+
+// ---- Files inside a backup ----
+
+#[derive(Deserialize)]
+struct Folder {
+    /// The one of an entry of another folder.
+    #[serde(default)]
+    node: Option<u64>,
+    #[serde(default)]
+    find: Option<String>,
+}
+
+async fn backup_folder(State(app): State<App>, Path((backup, volume)): Path<(String, usize)>, Query(q): Query<Folder>) -> Result<Json<Value>> {
+    Ok(Json(app.manager.backup_folder(backup, volume, q.node, q.find).await?))
+}
+
+#[derive(Deserialize)]
+struct SaveAs {
+    /// Name for whoever downloads it.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Bundle {
+    #[serde(default)]
+    node: Option<u64>,
+    /// Entries of the folder, separated by commas; without them, all.
+    #[serde(default)]
+    only: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Always to be saved, never to be shown: what is inside was written by a guest.
+fn attachment(name: Option<String>, d: Download) -> Response {
+    let name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| "file".into());
+    let plain: String = name.chars().take(150).map(|c| if c.is_ascii_alphanumeric() || " .-_()+".contains(c) { c } else { '_' }).collect();
+    let coded: String = name.chars().take(150).collect::<String>().bytes().map(|b| if b.is_ascii_alphanumeric() || b".-_".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+    let mut res = Response::new(Body::empty());
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{coded}")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Some(size) = d.size {
+        h.insert(header::CONTENT_LENGTH, size.into());
+    }
+    *res.body_mut() = Body::from_stream(d.stream());
+    res
+}
+
+async fn backup_file(State(app): State<App>, Path((backup, volume, node)): Path<(String, usize, u64)>, Query(q): Query<SaveAs>) -> Result<Response> {
+    Ok(attachment(q.name, app.manager.backup_download(backup, What::File { volume, node }).await?))
+}
+
+async fn backup_zip(State(app): State<App>, Path((backup, volume)): Path<(String, usize)>, Query(q): Query<Bundle>) -> Result<Response> {
+    let only = q.only.iter().flat_map(|o| o.split(',')).filter(|n| !n.is_empty()).map(str::parse).collect::<std::result::Result<Vec<u64>, _>>().map_err(|_| Error::bad("That is not a list of files"))?;
+    Ok(attachment(q.name, app.manager.backup_download(backup, What::Zip { volume, node: q.node, only }).await?))
+}
+
 async fn try_backup(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
     app.run(&format!("test restore of backup {backup}"), None, |m| async move { m.try_backup(backup).await })
 }
@@ -381,6 +513,48 @@ async fn create_repository(State(app): State<App>, Path(place): Path<Place>, Jso
 
 async fn backup_policy(State(app): State<App>, Json(p): Json<Policy>) -> Accepted {
     app.run("change automatic backups", None, |m| async move { m.set_backup_policy(p) })
+}
+
+/// Its own rule, or none to follow the general one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OneRule {
+    rule: Option<OwnRule>,
+}
+
+async fn own_rule(State(app): State<App>, Path(id): Path<u32>, Json(b): Json<OneRule>) -> Accepted {
+    app.run("change how long the backups stay", Some(id), |m| async move { m.set_own_rule(id, b.rule) })
+}
+
+/// Nothing is changed by asking.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RulePreview {
+    keep: Keep,
+}
+
+async fn preview_rule(State(app): State<App>, Json(b): Json<RulePreview>) -> Result<Json<Value>> {
+    Ok(Json(app.manager.preview_rule(None, b.keep).await?))
+}
+
+async fn preview_own_rule(State(app): State<App>, Path(id): Path<u32>, Json(b): Json<RulePreview>) -> Result<Json<Value>> {
+    let mut v = app.manager.preview_rule(Some(id), b.keep).await?;
+    if !me().access.everywhere() {
+        // How much is shared with the backups of others is not theirs to know.
+        v["freed"] = Value::Null;
+    }
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Protection {
+    /// From now.
+    days: u32,
+}
+
+async fn protect_backup(State(app): State<App>, Path(backup): Path<String>, Json(b): Json<Protection>) -> Accepted {
+    app.run(&format!("protect backup {backup}"), None, |m| async move { m.protect_backup(Place::First, backup, b.days).await })
 }
 
 // ---- Other nodes ----

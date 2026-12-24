@@ -3,7 +3,9 @@
 
 import { duration, h, openDialog, pct, plural, run, select, state, usedOf } from "./lib.js";
 import { problems, signsOf } from "./signs.js";
+import { everywhere, limitTo } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
+import { emptying, loadHa, maintenanceAction } from "./ha.js";
 
 const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
 const LOST = { lost: "Not reachable", version: "Another version", bad: "Not understood", waiting: "Connecting" };
@@ -46,7 +48,7 @@ export const fleet = {
       far.set(n.fingerprint, N);
       Object.assign(N, { name: n.name, link: `#/node/${n.name}`, home: `#/node/${n.name}`, state: n.state, message: n.message, limit: n.role ?? "viewer", at: n.age === null ? null : Date.now() - n.age * 1000 });
       // Its own page may have read something newer.
-      if (N.at > N.read) for (const k of ["node", "vms", "tasks", "history"]) N[k] = n[k] ?? N[k];
+      if (N.at > N.read) for (const k of ["node", "vms", "tasks"]) N[k] = n[k] ?? N[k];
       if (!N.nodes.fingerprint && n.nodes?.nodes && n.nodes.moves) N.nodes = n.nodes;
       if (!N.storage.length && n.storage) N.storage = n.storage;
       N.health = { storage: n.storage ?? [], alerts: n.alerts, modules: n.modules, backups: n.backups, nodes: n.nodes };
@@ -78,13 +80,13 @@ export function nodesTable(nodes, menu) {
   const load = (x) => (x.N && reached(x.N) ? x.N.node : null), use = (percent, text) => h("span", { class: "use fixed" }, h("span", {}, text), meter(percent));
   const share = (n) => (n.memory_used / Math.max(1, n.memory_total)) * 100, quiet = (text, title) => h("span", { class: "muted", title }, text);
   const rows = () => [{ id: "this", name: fleet.own().name, N: fleet.own(), here: true }, ...paired.map((p) => ({ id: p.fingerprint, name: p.name, p, a: fleet.about(p.fingerprint), N: fleet.find(p.fingerprint) }))];
-  const acts = (x) => [x.N && { label: "Open", icon: "open", run: () => { location.hash = x.here ? "#/local" : x.N.home; } }, null, ...(x.p ? menu(x.p) : [])].filter((i, k) => i || x.p);
+  const acts = (x) => [x.N && { label: "Open", icon: "open", run: () => { location.hash = x.here ? "#/local" : x.N.home; } }, x.N && reached(x.N) && limitTo(x.N.limit, () => everywhere("administrator")) && maintenanceAction(x.N), null, ...(x.p ? menu(x.p) : [])].filter((i, k) => i || (x.p && i === null));
   const list = table({
     label: "Nodes", id: (x) => x.id, menu: acts,
     columns: [
       { id: "name", label: "Node", value: (x) => x.name, sig: (x) => `${x.name} ${Boolean(x.N)} ${x.p?.address}`, cell: (x) => [x.N ? h("a", { class: "name", href: x.here ? "#/local" : x.N.home }, x.name) : x.name, h("small", {}, x.here ? "This node" : x.p.address ?? "Only sends machines here")] },
-      { id: "state", label: "State", value: (x) => (x.N ? LOST[x.N.state] ?? "Reachable" : "Paired"), sig: (x) => `${x.N?.state} ${x.N?.message} ${x.a?.state} ${x.a?.message} ${x.N?.at && !reached(x.N) ? ago(x.N) : ""}`,
-        cell: (x) => (x.N ? [nodeState(x.N), !reached(x.N) && x.N.at && h("small", { title: x.N.message }, `seen ${ago(x.N)}`)] : !x.p.address ? quiet("No address") : x.a?.state === "denied" ? [state("stopped", "Paired"), h("small", {}, "Does not let itself be managed from here")] : x.a ? nodeState(x.a) : quiet("Not known")) },
+      { id: "state", label: "State", value: (x) => (x.N ? LOST[x.N.state] ?? "Reachable" : "Paired"), sig: (x) => `${x.N && emptying(x.N)} ${x.N?.state} ${x.N?.message} ${x.a?.state} ${x.a?.message} ${x.N?.at && !reached(x.N) ? ago(x.N) : ""}`,
+        cell: (x) => (x.N ? [reached(x.N) && emptying(x.N) ? state("paused", emptying(x.N)) : nodeState(x.N), !reached(x.N) && x.N.at && h("small", { title: x.N.message }, `seen ${ago(x.N)}`)] : !x.p.address ? quiet("No address") : x.a?.state === "denied" ? [state("stopped", "Paired"), h("small", {}, "Does not let itself be managed from here")] : x.a ? nodeState(x.a) : quiet("Not known")) },
       { id: "vms", label: "Machines", hide: "narrow", value: (x) => x.N?.vms.length ?? -1, sig: (x) => (x.N ? `${x.N.state} ${running(x.N)} ${x.N.vms.length}` : ""), cell: (x) => (!x.N ? "" : reached(x.N) ? `${running(x.N)} of ${x.N.vms.length} running` : x.N.at ? quiet(plural(x.N.vms.length, "machine")) : "") },
       { id: "cpu", label: "Processor", hide: "medium", value: (x) => load(x)?.cpu_percent ?? -1, sig: (x) => (load(x) ? `${Math.round(load(x).cpu_percent)} ${load(x).cores}` : ""), cell: (x) => (load(x) ? use(load(x).cpu_percent, `${pct(load(x).cpu_percent)} of ${plural(load(x).cores, "core")}`) : "") },
       { id: "memory", label: "Memory", hide: "medium", value: (x) => (load(x) ? share(load(x)) : -1), sig: (x) => (load(x) ? Math.round(share(load(x))) : ""), cell: (x) => (load(x) ? use(share(load(x)), usedOf(load(x).memory_used, load(x).memory_total)) : "") },
@@ -94,7 +96,12 @@ export function nodesTable(nodes, menu) {
     ],
     empty: () => h("p", {}, "No nodes"),
   });
-  return { el: list.el, update(now) { paired = now.nodes; list.set(rows()); } };
+  return { el: list.el, update(now) {
+    paired = now.nodes;
+    // The page of a node reads its own; here they are all.
+    for (const N of fleet.list()) if (reached(N) && Date.now() - (N.loaded?.["/availability"] ?? 0) > 20000 && limitTo(N.limit, () => everywhere())) { (N.loaded ??= {})["/availability"] = Date.now(); loadHa(N); }
+    list.set(rows());
+  } };
 }
 
 /** Above a page about one node, when there are several: which one, with the choice of another, and
@@ -129,7 +136,7 @@ export function waitingPage(name, retry) {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, name), text))],
     update() {
       const N = fleet.byName(name);
-      if (N?.node && N.history) retry();
+      if (N?.node) retry();
       else if (N) text.textContent = N.message ?? "Connecting";
       else if (Date.now() - since > 3000) text.textContent = "No node with this name is managed from here. Nodes shows which ones can be.";
     },

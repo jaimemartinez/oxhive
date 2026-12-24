@@ -362,6 +362,49 @@ fn the_networks_agreed_on_appear_and_disappear_without_touching_the_rest() {
     assert!(!lab.links().contains(&"oxb-red".to_string()) && lab.links().contains(&"oxb-lan".to_string()));
 }
 
+/// Whoever waits for an answer while it is moved has nothing to say again: it is the other end that
+/// insists, and the filter of the new node did not see the connection begin.
+#[test]
+fn the_answers_of_a_machine_that_arrives_are_let_in_for_a_while() {
+    let lab = Lab::new();
+    let there = |vms: &[u8]| {
+        let cards: Vec<_> = vms.iter().map(|vm| json!({ "mac": mac(*vm), "ips": [format!("10.9.0.{vm}")] })).collect();
+        lab.share(json!([agreed("red", 7, "10.9.0.0/24", json!([{ "name": "b", "key": key(1), "cards": cards }]))])).unwrap();
+    };
+    let sync = |vms: &[u8]| {
+        let cards: Vec<_> = vms.iter().map(|vm| json!({ "vm": vm, "network": "red", "mac": mac(*vm), "ips": [format!("10.9.0.{vm}")], "running": true })).collect();
+        assert!(lab.sync(json!(cards)).iter().all(|p| p.error.is_none()));
+    };
+    let current = || lab.engine.current().unwrap().unwrap().desired;
+    let lets = |vm: u8| {
+        let d = current();
+        let port = d.ports.iter().find(|p| p.vm == format!("vm-{vm}")).unwrap();
+        let rules = compile(&d, "a").unwrap().rules;
+        let chain = rules.0.iter().find(|c| c.name == format!("in_{}", port.tap())).unwrap();
+        chain.lines.iter().any(|l| l.note == "of a connection that came with it")
+    };
+    // Machine 2 begins here, and machine 1 arrives from node b.
+    there(&[1]);
+    sync(&[2, 1]);
+    assert!(lets(1) && !lets(2));
+    there(&[]);
+    sync(&[2, 1]);
+    assert!(lets(1), "it has just arrived");
+    // Machine 2 is being sent there: here nothing changes for it.
+    there(&[2]);
+    sync(&[2, 1]);
+    assert!(!lets(2));
+    there(&[]);
+
+    let file = lab.dir.join("applied.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let port = saved["desired"]["ports"].as_array_mut().unwrap().iter_mut().find(|p| p["vm"] == "vm-1").unwrap();
+    port["moved"] = json!(port["moved"].as_u64().unwrap() - 121);
+    std::fs::write(&file, saved.to_string()).unwrap();
+    sync(&[2, 1]);
+    assert!(!lets(1) && current().ports.iter().all(|p| p.moved.is_none()), "two minutes later it is like the others");
+}
+
 #[test]
 fn the_private_key_is_only_for_its_owner() {
     let lab = Lab::new();

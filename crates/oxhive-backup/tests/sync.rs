@@ -277,3 +277,27 @@ fn repositories_of_the_first_version_still_work() {
     let s = sync(&a, &b);
     assert_eq!(b.read_all(&s.copied[0].disks[0]).unwrap(), data);
 }
+
+#[test]
+fn a_copy_is_protected_like_the_original() {
+    pairs("sync-protected", |_, a, _, b| {
+        let day = 86400;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let first = a.create_protected(meta(), vec![source(&noise(1, 60))], Some(9 * day), &mut |_| Ok(())).unwrap();
+        let copy = sync(&a, &b).copied.remove(0);
+        assert_eq!(b.guard(&copy.id).unwrap().until, a.guard(&first.id).unwrap().until);
+        assert!(error(b.delete(&copy.id)).contains("protected"));
+        // Also if it is put off later, and never the other way round.
+        a.protect(&first.id, now + 20 * day).unwrap();
+        sync(&a, &b);
+        assert_eq!(b.guard(&copy.id).unwrap().until, Some(now + 20 * day));
+        b.protect(&copy.id, now + 90 * day).unwrap();
+        sync(&a, &b);
+        assert_eq!(b.guard(&copy.id).unwrap().until, Some(now + 90 * day));
+        // That somebody uses the original says nothing about the copy.
+        let used = save(&a, &noise(1, 61));
+        a.enter(&used.id, "machine 100").unwrap();
+        let copy = sync(&a, &b).copied.remove(0);
+        b.delete(&copy.id).unwrap();
+    });
+}

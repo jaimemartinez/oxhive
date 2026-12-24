@@ -1,4 +1,4 @@
-//! Minimal NBD client, the protocol QEMU uses to share disks. Only what a backup needs.
+//! Minimal NBD client, the protocol QEMU uses to share disks. Only what a backup needs. The server is in serve.rs.
 
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Write};
@@ -14,6 +14,20 @@ pub enum Address {
     /// Port on 127.0.0.1.
     Tcp(u16),
     Unix(PathBuf),
+}
+
+impl Address {
+    /// Somebody listens there.
+    pub fn reach(&self) -> Result<()> {
+        match self {
+            Address::Tcp(port) => drop(std::net::TcpStream::connect(("127.0.0.1", *port))?),
+            #[cfg(unix)]
+            Address::Unix(path) => drop(std::os::unix::net::UnixStream::connect(path)?),
+            #[cfg(not(unix))]
+            Address::Unix(_) => bail!("Unix sockets are not available on this system"),
+        }
+        Ok(())
+    }
 }
 
 trait Stream: Read + Write + Send {}
@@ -106,6 +120,11 @@ impl Client {
 
     pub fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
         self.request(1, offset, data.len() as u32, data)
+    }
+
+    /// Leaves an area empty, without sending what it is filled with.
+    pub fn zero(&mut self, offset: u64, len: u32) -> Result<()> {
+        self.request(6, offset, len, &[])
     }
 
     pub fn flush(&mut self) -> Result<()> {

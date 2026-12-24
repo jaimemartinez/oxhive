@@ -198,6 +198,11 @@ pub async fn explain(State(app): State<App>, Json(q): Json<Question>) -> Result<
     net(&app)?.call("POST", "/v1/vm/explain", &body, 15).await.map(Json)
 }
 
+/// Asking starts the count, and it stops by itself when nobody asks.
+pub async fn talks(State(app): State<App>) -> Result<Json<Value>> {
+    net(&app)?.call("GET", "/v1/vm/talks", &Value::Null, 30).await.map(Json)
+}
+
 // ---- Networks between nodes ----
 
 pub async fn shared(State(app): State<App>) -> Json<Value> {

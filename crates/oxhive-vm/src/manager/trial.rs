@@ -314,7 +314,10 @@ impl Manager {
     async fn try_with(self: &Arc<Self>, backup: String, wait: Patience) -> Result<()> {
         let _one = self.trials.turn.lock().await;
         let b = { let id = backup.clone(); self.repo(move |r| r.get(&id)).await? };
-        let owner: u32 = b.meta.owner.parse().context("the backup does not belong to a machine")?;
+        let (owner, of) = self.owners().of(&b);
+        let owner = owner.context("the backup does not belong to a machine")?;
+        // A test of another machine that had the number says nothing about this one.
+        let own = of == identity::Of::Own;
         let busy = Busy::new(Job::Backup);
         busy.total.store(b.read, Ordering::Relaxed);
         *self.trials.running.lock().unwrap() = Some((backup.clone(), busy.clone()));
@@ -327,7 +330,9 @@ impl Manager {
         if busy.cancelled() {
             // The schedule leaves it alone until tomorrow.
             let mut r = self.trials.results.lock().unwrap();
-            r.machines.insert(owner, (now(), Outcome::Unfinished));
+            if own {
+                r.machines.insert(owner, (now(), Outcome::Unfinished));
+            }
             self.trials.save(&r)?;
             return Err(Error::conflict("Test cancelled"));
         }
@@ -344,7 +349,9 @@ impl Manager {
             let screen = picture.is_some_and(|p| write_atomic(&file, &p).is_ok());
             let at = now();
             r.backups.insert(backup, Trial { outcome, detail: detail.clone(), at, vm: owner, screen });
-            r.machines.insert(owner, (at, outcome));
+            if own {
+                r.machines.insert(owner, (at, outcome));
+            }
             self.trials.save(&r)?;
         }
         drop(turn);
@@ -389,7 +396,7 @@ impl Manager {
         let repo = { let first = self.first.clone(); blocking(move || first.get()).await? };
         // Always in the data folder, wherever the original has them: that is where there was room.
         let mut files = vec![];
-        self.fill(&dir.0, repo, b, &mut vm, &[None], &mut files, busy.clone()).await?;
+        self.fill(&dir.0, repo, b, &mut vm, &[None], &[], &mut files, busy.clone()).await?;
         let mut drives = vec![];
         for (i, f) in files.iter().enumerate() {
             drives.push(self.drive(i, f.path.clone()).await.map_err(|e| anyhow::anyhow!(e.message))?);
@@ -436,13 +443,15 @@ impl Manager {
     /// The newest good backup of the machine that has gone longest without a test, if it is due.
     async fn next_trial(self: &Arc<Self>) -> anyhow::Result<Option<(u32, String)>> {
         let Some(days) = self.trial_policy().every_days else { return Ok(None) };
-        let mut newest: BTreeMap<String, String> = BTreeMap::new();
+        let (mut newest, owners): (BTreeMap<u32, String>, _) = (BTreeMap::new(), self.owners());
         for l in self.repo(oxhive_backup::Repo::list).await?.0.into_iter().filter(|l| is_good(&l.verified)) {
-            newest.entry(l.backup.meta.owner).or_insert(l.backup.id);
+            if let (Some(id), identity::Of::Own) = owners.of(&l.backup) {
+                newest.entry(id).or_insert(l.backup.id);
+            }
         }
         let r = self.trials.results.lock().unwrap();
         let due = self.entries().into_iter().map(|e| e.vm().id).filter_map(|id| {
-            let backup = newest.remove(&id.to_string())?;
+            let backup = newest.remove(&id)?;
             let (at, outcome) = r.machines.get(&id).copied().unwrap_or((0, Outcome::Started));
             // What could not be done is tried again the next day.
             let days = if outcome == Outcome::Unfinished { 1 } else { days.into() };

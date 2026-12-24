@@ -3,10 +3,11 @@
 //! It never runs with privileges and is the program most exposed to the outside, so nothing
 //! here lets it name an interface to create, choose who may open one or touch what is foreign.
 
+use crate::cards::Facts;
 use crate::compile::compile;
-use crate::engine::{Applied, Engine, Guard, Options, Pending, Saved, check};
+use crate::engine::{now, Applied, Engine, Guard, Options, Pending, Saved, check};
 use crate::error::{Error, Result};
-use crate::host::{Env, Host};
+use crate::host::{Env, Host, Iface};
 use crate::model::*;
 use crate::plan::{LinkKind, NodeState, plan};
 use crate::service::{Contact, contact, peers};
@@ -16,6 +17,9 @@ use std::net::Ipv4Addr;
 
 /// Ports that belong to the VM manager; those declared by hand are left alone.
 const OURS: &str = "vm-";
+/// How long the answers of connections that came with a machine are let in without having seen them
+/// begin. Whoever sends one again waits longer each time, but not this long after a short stop.
+const SETTLING: u64 = 120;
 
 /// Set by whoever starts this module, never by the VM manager.
 #[derive(Clone, Debug)]
@@ -48,6 +52,10 @@ pub struct Agreed {
     pub gateway: Option<Ipv4Addr>,
     #[serde(default)]
     pub dns: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub names: bool,
+    #[serde(default)]
+    pub ipv6: Option<Cidr6>,
     #[serde(default)]
     pub groups: Vec<CardGroup>,
     #[serde(default)]
@@ -93,6 +101,8 @@ pub struct Spans {
 #[serde(deny_unknown_fields)]
 pub struct Intent {
     pub nodes: Vec<Node>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bonds: Vec<Bond>,
     pub networks: Vec<Network>,
     pub groups: Vec<Group>,
     pub rules: Vec<Rule>,
@@ -102,11 +112,11 @@ impl Intent {
     /// Without the networks between nodes, which are not changed from here.
     fn of(d: &Desired) -> Self {
         let networks = d.networks.iter().filter(|n| n.shared().is_none()).cloned().collect();
-        Self { nodes: d.nodes.clone(), networks, groups: d.groups.clone(), rules: d.rules.clone() }
+        Self { nodes: d.nodes.clone(), bonds: d.bonds.clone(), networks, groups: d.groups.clone(), rules: d.rules.clone() }
     }
 
     fn with(self, ports: Vec<Port>) -> Desired {
-        Desired { nodes: self.nodes, networks: self.networks, ports, groups: self.groups, rules: self.rules }
+        Desired { nodes: self.nodes, bonds: self.bonds, networks: self.networks, ports, groups: self.groups, rules: self.rules }
     }
 
     /// Changes whenever the intent does, so that nobody overwrites what they have not seen.
@@ -127,6 +137,9 @@ pub struct Change {
 #[serde(deny_unknown_fields)]
 pub struct Card {
     pub vm: u32,
+    /// By which the other machines find it.
+    #[serde(default)]
+    pub name: Option<String>,
     pub network: String,
     pub mac: Mac,
     #[serde(default)]
@@ -188,11 +201,21 @@ pub struct Interface {
     /// Whether networks may use a VLAN of it, or all of it.
     pub tagged: bool,
     pub whole: bool,
+    /// Which program keeps it as its own configuration says.
+    pub keeper: Option<String>,
+    /// Networks and the like that are on it. For a card of a group, the group.
+    pub users: Vec<String>,
+    /// Its name in the declaration, if it is a group of cards made here.
+    pub group: Option<String>,
+    pub problems: Vec<String>,
+    pub facts: Facts,
 }
 
 #[derive(Debug, Serialize)]
 pub struct PortState {
     pub vm: String,
+    /// By which the other machines find it, if the network has names.
+    pub name: Option<String>,
     pub network: String,
     pub mac: Mac,
     pub ips: Vec<Ipv4Addr>,
@@ -229,6 +252,8 @@ fn parent<'a>(n: &'a Network, node: &str) -> Option<&'a String> {
 
 fn permitted(limits: &Limits, env: &Env, name: &str, whole: bool) -> bool {
     match &limits.uplinks {
+        // Its cards were allowed one by one.
+        _ if name.starts_with(BOND) => true,
         Some(list) => list.contains(name),
         None => !whole || !env.protected.contains_key(name),
     }
@@ -257,9 +282,19 @@ impl<H: Host> Engine<H> {
             }
         }
         let mut next = c.intent.clone().with(now.ports);
+        next.give();
         next.networks.extend(now.networks.iter().filter(|n| n.shared().is_some()).cloned());
         let cfg = compile(&next, &self.node)?;
         let env = self.read_for(&cfg)?.1;
+        for b in next.bonds.iter().filter(|b| b.node == self.node && !before.bonds.contains(b)) {
+            for c in &b.cards {
+                let physical = env.ifaces.get(c).is_none_or(|i| i.physical);
+                if !permitted(limits, &env, c, true) || (limits.uplinks.is_none() && !physical) {
+                    let why = env.protected.get(c).map(|w| format!(" ({c} {w})")).unwrap_or_default();
+                    return Err(Error::conflict(format!("{c} cannot be part of a group of cards: it is not free on this node{why}")));
+                }
+            }
+        }
         for n in next.networks.iter().filter(|n| !before.networks.contains(n)) {
             let Some(i) = parent(n, &self.node) else { continue };
             let whole = matches!(n.kind, Kind::Vlan { vlan: None, .. });
@@ -277,8 +312,15 @@ impl<H: Host> Engine<H> {
         if self.pending()?.is_some() {
             return Err(Error::conflict("There is an unconfirmed change: keep it or undo it first"));
         }
-        let next = self.change_from(self.current()?.map(|s| s.desired), c, limits)?;
-        let p = self.preview(&next)?;
+        let now = self.current()?.map(|s| s.desired);
+        let next = self.change_from(now.clone(), c, limits)?;
+        let mut p = self.preview(&next)?;
+        // It may have been using another one, written inside of it.
+        let had = |p: &Port| now.iter().flat_map(|d| &d.ports).any(|o| o.tap() == p.tap() && o.ips.is_empty());
+        for x in next.ports.iter().filter(|p| p.plug.is_some() && !p.ips.is_empty() && had(p)) {
+            let ip = x.ips[0];
+            p.warnings.push(format!("{} may only use {ip} in {} from now on. If it already has another address there, write it first in its card as a fixed one", x.vm, x.network));
+        }
         let confirm = !p.risks.is_empty() || p.steps.iter().any(|s| s.subject().is_some());
         Ok(Impact { confirm, steps: p.steps.iter().map(|s| s.describe()).collect(), warnings: p.warnings, risks: p.risks })
     }
@@ -298,7 +340,7 @@ impl<H: Host> Engine<H> {
         let saved = self.current()?;
         let fresh = saved.is_none();
         let saved = saved.unwrap_or_else(|| Saved { desired: self.blank(), accept_risk: false });
-        let physical = self.attached_before()?.0;
+        let physical = self.taken_before()?;
         let (actual, env) = self.host.read(&physical)?;
 
         let mut next = saved.desired.clone();
@@ -315,19 +357,58 @@ impl<H: Host> Engine<H> {
         next.ports.extend(gone.into_iter().filter(|p| env.in_use.contains(&p.tap())));
         next.ports.iter().for_each(|p| drop(taken.add(p)));
 
+        // The addresses that the node gives stay with their card, also while it is off.
+        fn gives<'a>(d: &'a Desired, c: &Card) -> Option<&'a Network> {
+            d.network(&c.network).filter(|n| n.dhcp.is_some() && c.ips.is_empty() && !c.any_address)
+        }
+        let fixed: BTreeSet<_> = m.cards.iter().flat_map(|c| c.ips.iter().copied()).collect();
+        let mut held = BTreeMap::new();
+        for c in &m.cards {
+            let Some(n) = gives(&next, c) else { continue };
+            let known = old.iter().find(|p| p.mac == c.mac && p.network == c.network).and_then(|p| p.ips.first()).copied();
+            // One that somebody chose for another machine is left to it, but never while in use.
+            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && n.gateway != Some(*ip) && n.giver().is_none_or(|g| g.1 != *ip);
+            if let Some(ip) = known.filter(good).filter(|ip| c.running || !fixed.contains(ip)) {
+                held.entry(ip).or_insert(c.mac);
+            }
+        }
+        let mut busy: BTreeSet<_> = fixed.iter().copied().chain(held.keys().copied()).chain(next.ports.iter().flat_map(|p| p.ips.iter().copied())).collect();
+
         let mut out = Vec::new();
         let mut running = BTreeSet::new();
         for c in &m.cards {
+            let mut ips = c.ips.clone();
+            let mut errors = vec![];
+            if let Some(n) = gives(&next, c) {
+                let known = held.iter().find(|(ip, m)| **m == c.mac && n.cidrs[0].is_host(**ip)).map(|(ip, _)| *ip);
+                match known.or_else(|| n.free(&busy)) {
+                    Some(ip) => ips.push(ip),
+                    None => errors.push(format!("Network {} has no free addresses left", n.name)),
+                }
+                busy.extend(&ips);
+            } else if let Some(ip) = ips.iter().find(|ip| held.get(ip).is_some_and(|m| *m != c.mac)) {
+                errors.push(format!("Another machine that is running was given {ip}: choose another one, or stop it first"));
+            }
+            // While the other node also has it, it is still arriving.
+            let before = old.iter().find(|p| p.mac == c.mac && p.network == c.network);
+            let there = next.network(&c.network).and_then(Network::shared).is_some_and(|s| s.peers.iter().flat_map(|p| &p.cards).any(|r| r.mac == c.mac));
+            let new = before.is_none_or(|p| p.plug.is_none() || p.moved.is_some());
+            let moved = if there && new { Some(now()) } else { before.and_then(|p| p.moved).filter(|t| now().checked_sub(*t).is_some_and(|s| s < SETTLING)) };
             let mut p = Port {
                 vm: format!("{OURS}{}", c.vm),
+                // Only where it is of use: a version from before would not understand it.
+                name: c.name.clone().filter(|_| next.network(&c.network).is_some_and(Network::has_names)),
                 network: c.network.clone(),
                 mac: c.mac,
-                ips: c.ips.clone(),
+                ips,
                 any_address: c.any_address,
                 dhcp_server: c.dhcp_server,
                 plug: None,
+                moved: moved.filter(|_| c.running),
             };
-            let mut errors = next.port_problems(&p);
+            if errors.is_empty() {
+                errors = next.port_problems(&p);
+            }
             let net = next.network(&c.network);
             if let Some(n) = net {
                 if !n.nodes().contains(&self.node.as_str()) {
@@ -363,6 +444,7 @@ impl<H: Host> Engine<H> {
 
         let cfg = compile(&next, &self.node)?;
         let mut want = actual.clone();
+        want.cards.clear();
         want.filter = cfg.state.filter;
         let known = |name: &String| actual.links.contains_key(name);
         want.links.retain(|_, l| !is_tap(&l.kind));
@@ -395,7 +477,7 @@ impl<H: Host> Engine<H> {
         let saved = self.current()?;
         let fresh = saved.is_none();
         let saved = saved.unwrap_or_else(|| Saved { desired: self.blank(), accept_risk: false });
-        let physical = self.attached_before()?.0;
+        let physical = self.taken_before()?;
         let (actual, env) = self.host.read(&physical)?;
 
         let mut next = saved.desired.clone();
@@ -414,6 +496,7 @@ impl<H: Host> Engine<H> {
                     id: a.id.clone(),
                     vni: a.vni,
                     dns: a.dns.clone(),
+                    names: a.names,
                     groups: a.groups.clone(),
                     rules: a.rules.clone(),
                     peers: a.peers.clone(),
@@ -421,6 +504,8 @@ impl<H: Host> Engine<H> {
                 cidrs: vec![a.cidr],
                 mtu: Some(a.mtu),
                 gateway: a.gateway,
+                ipv6: a.ipv6.map(|cidr| Six { cidr, router: None }),
+                dhcp: None,
             };
             next.networks.push(n);
             let problems = match next.validate() {
@@ -464,6 +549,7 @@ impl<H: Host> Engine<H> {
         let (before, after) = (bridges(&saved.desired), bridges(&next));
         let cfg = compile(&next, &self.node)?;
         let mut want = actual.clone();
+        want.cards.clear();
         want.links.retain(|n, l| !ours(&l.kind) && (!before.contains(n) || after.contains(n)));
         // Interfaces of machines that no longer have where to be, unless they are open.
         want.links.retain(|n, l| !is_tap(&l.kind) || env.in_use.contains(n) || cfg.state.links.contains_key(n));
@@ -517,10 +603,87 @@ impl<H: Host> Engine<H> {
         Plug { node: self.node.clone(), owner }
     }
 
+    /// The cards of the node and the groups made of them, with what each one is for.
+    fn interfaces(&self, d: &Desired, actual: &NodeState, env: &Env, limits: &Limits, missing: &[(String, String)]) -> Vec<Interface> {
+        let bonds: Vec<_> = d.bonds.iter().filter(|b| b.node == self.node).collect();
+        let listed = |n: &String, i: &Iface| i.physical || limits.uplinks.as_ref().is_some_and(|l| l.contains(n)) || bonds.iter().any(|b| b.cards.contains(n));
+        let cards: Vec<_> = env.ifaces.iter().filter(|(n, i)| listed(n, i)).collect();
+        let facts = self.host.facts(&cards.iter().map(|(n, _)| (*n).clone()).chain(bonds.iter().map(|b| b.link())).collect());
+        let users = |name: &String| {
+            let networks = d.networks.iter().filter(|n| parent(n, &self.node) == Some(name)).map(|n| n.name.clone());
+            // Of others: its VLANs, and the switch or the group where it is.
+            let foreign = env.uppers.get(name).into_iter().flatten().chain(env.ifaces.get(name).and_then(|i| i.master.as_ref()));
+            networks.chain(foreign.filter(|u| !actual.links.contains_key(*u)).cloned()).collect::<Vec<_>>()
+        };
+        let mut out = Vec::new();
+        for (name, i) in cards {
+            let facts = facts.get(name).cloned().unwrap_or_default();
+            let bond = bonds.iter().find(|b| b.cards.contains(name));
+            let mut problems = Vec::new();
+            if let Some(b) = bond {
+                if actual.joined.get(name).is_none_or(|j| j.bond != b.link()) {
+                    problems.push(format!("It is not in the group {}, where it should be", b.name));
+                } else if !i.carrier {
+                    problems.push(format!("It has no link, so the group {} has one card less: look at its cable", b.name));
+                }
+            }
+            if let Some(r) = facts.recent.filter(|r| r.errors > 0) {
+                problems.push(format!("{} errors in the last {}: a bad cable, connector or port", r.errors, if r.seconds >= 3000 { "hour".into() } else { format!("{} minutes", r.seconds.div_ceil(60)) }));
+            }
+            if facts.full_duplex == Some(false) && i.carrier {
+                problems.push("It works in one direction at a time (half duplex): look at the switch and the cable".into());
+            }
+            out.push(Interface {
+                name: name.clone(),
+                up: i.up,
+                carrier: i.carrier,
+                mtu: i.mtu,
+                needed: env.protected.get(name).cloned(),
+                tagged: bond.is_none() && permitted(limits, env, name, false),
+                whole: bond.is_none() && permitted(limits, env, name, true),
+                keeper: env.keepers.get(name).cloned(),
+                users: bond.map_or_else(|| users(name), |b| vec![b.link()]),
+                group: None,
+                problems,
+                facts,
+            });
+        }
+        for b in bonds {
+            let name = b.link();
+            let link = actual.links.get(&name);
+            let facts = facts.get(&name).cloned().unwrap_or_default();
+            let mut problems: Vec<_> = missing.iter().filter(|(x, _)| *x == name).map(|(_, why)| why.clone()).collect();
+            let linked = env.linked.contains(&name);
+            if link.is_none_or(|l| !l.up) {
+                problems.push("It is declared but not working on this node".into());
+            } else if !linked {
+                problems.push("None of its cards has a link: look at the cables".into());
+            } else if b.mode == BondMode::Lacp && facts.group.as_ref().is_some_and(|g| g.partner == Some(false)) {
+                problems.push("The switch does not answer to LACP, so only one card works: set those ports as one group on the switch".into());
+            }
+            out.push(Interface {
+                up: link.is_some_and(|l| l.up),
+                carrier: linked,
+                mtu: b.mtu(),
+                needed: env.protected.get(&name).cloned(),
+                tagged: true,
+                whole: true,
+                keeper: None,
+                users: users(&name),
+                group: Some(b.name.clone()),
+                problems,
+                facts,
+                name,
+            });
+        }
+        out
+    }
+
     pub fn overview(&self, limits: &Limits) -> Result<Overview> {
         let d = self.in_effect()?.map_or_else(|| self.blank(), |s| s.desired);
-        let cfg = compile(&d, &self.node)?;
+        let mut cfg = compile(&d, &self.node)?;
         let (actual, env) = self.read_for(&cfg)?;
+        let missing = self.settle(&mut cfg.state, &env, false)?;
         let p = plan(&actual, &cfg.state);
         let (mut problems, mut warnings) = (Vec::new(), p.warnings);
         warnings.extend(d.warnings());
@@ -533,9 +696,8 @@ impl<H: Host> Engine<H> {
         for n in &d.networks {
             names.insert(n.bridge(), &n.name);
             names.extend(n.uplink(&self.node).map(|u| (u, n.name.as_str())));
-            if let Some(s) = n.shared() {
-                names.extend(s.peers.iter().map(|p| p.tunnel(&n.name)).chain([n.giver_tap()]).map(|x| (x, n.name.as_str())));
-            }
+            names.extend(n.giver().map(|_| (n.giver_tap(), n.name.as_str())));
+            names.extend(n.shared().into_iter().flat_map(|s| &s.peers).map(|p| (p.tunnel(&n.name), n.name.as_str())));
         }
         names.extend(d.ports.iter().map(|p| (p.tap(), p.network.as_str())));
         let mut by_network: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -549,8 +711,17 @@ impl<H: Host> Engine<H> {
             let mut problems = Vec::new();
             if let Some(i) = parent(n, &self.node) {
                 match env.ifaces.get(i) {
+                    None if d.bond(&self.node, i).is_some() => {
+                        problems.extend(missing.iter().filter(|(x, _)| x == i).map(|(_, why)| why.clone()));
+                        if actual.links.contains_key(i) && !env.linked.contains(i) {
+                            problems.push(format!("No card of the group {i} has a link: look at the cables"));
+                        }
+                    }
                     None => problems.push(format!("There is no interface {i} on this node")),
-                    Some(x) if !x.up => problems.push(format!("{i} is turned off")),
+                    Some(x) if !x.up => problems.push(match env.keepers.get(i) {
+                        Some(k) => format!("{i} is turned off, and only {k} may turn it on"),
+                        None => format!("{i} is turned off"),
+                    }),
                     Some(x) if !x.carrier => problems.push(format!("{i} has no link: look at its cable")),
                     Some(_) => {}
                 }
@@ -559,18 +730,10 @@ impl<H: Host> Engine<H> {
             Health { name: n.name.clone(), here: n.nodes().contains(&self.node.as_str()), mtu: d.mtu(n), problems }
         });
         let networks = networks.collect();
-        let interfaces = env.ifaces.iter().filter(|(_, i)| i.physical).map(|(name, i)| Interface {
-            name: name.clone(),
-            up: i.up,
-            carrier: i.carrier,
-            mtu: i.mtu,
-            needed: env.protected.get(name).cloned(),
-            tagged: permitted(limits, &env, name, false),
-            whole: permitted(limits, &env, name, true),
-        });
-        let interfaces = interfaces.collect();
+        let interfaces = self.interfaces(&d, &actual, &env, limits, &missing);
         let ports = d.ports.iter().map(|p| PortState {
             vm: p.vm.clone(),
+            name: d.network(&p.network).and_then(|n| n.names(&d)).and_then(|(zone, all)| all.contains_key(&p.host_name()).then(|| format!("{}.{zone}", p.host_name()))),
             network: p.network.clone(),
             mac: p.mac,
             ips: p.ips.clone(),

@@ -22,6 +22,9 @@ impl Host for Shared {
     fn run(&self, steps: &[Step]) -> Result<()> {
         self.0.run(steps)
     }
+    fn facts(&self, names: &BTreeSet<String>) -> std::collections::BTreeMap<String, oxhive_net::cards::Facts> {
+        self.0.facts(names)
+    }
 }
 
 struct Lab {
@@ -243,4 +246,140 @@ fn without_networks_there_is_nothing_to_prepare() {
     assert!(out[0].error.as_ref().unwrap().contains("does not exist"));
     assert!(lab.engine().current().unwrap().is_none());
     assert_eq!(lab.state(|s, _| s.clone()), NodeState::default());
+}
+
+#[test]
+fn groups_of_cards_from_the_page() {
+    let lab = Lab::with_networks();
+    let group = |cards: &[&str]| -> Bond { serde_json::from_value(json!({ "name": "up", "node": "a", "cards": cards, "mode": "backup" })).unwrap() };
+    let refused = |c: &Change| lab.apply(c, true).unwrap_err().to_string();
+    assert!(refused(&lab.edit(|i| i.bonds.push(group(&["eno1", "eno3"])))).contains("eno1 carries the default route"));
+    assert!(refused(&lab.edit(|i| i.bonds.push(group(&["eno2", "eno3"])))).contains("used by network dmz"));
+
+    let c = lab.edit(|i| {
+        i.bonds.push(group(&["eno2", "eno3"]));
+        let Kind::Vlan { interfaces, .. } = &mut i.networks[1].kind else { panic!() };
+        interfaces.insert("a".into(), "oxn-up".into());
+    });
+    let p = lab.engine().preview_change(&c, &lab.limits).unwrap();
+    assert!(p.confirm && p.risks.is_empty() && p.steps.iter().any(|s| s == "Put the card eno3 in the group oxn-up"), "{p:?}");
+    lab.done(&c);
+    let seen = |name: &str| lab.engine().overview(&lab.limits).unwrap().interfaces.into_iter().find(|i| i.name == name).unwrap();
+    let (up, card) = (seen("oxn-up"), seen("eno2"));
+    assert!(up.group.as_deref() == Some("up") && up.users == ["dmz"] && up.problems.is_empty() && up.carrier, "{up:?}");
+    assert!(card.users == ["oxn-up"] && !card.whole && !card.tagged && card.problems.is_empty(), "{card:?}");
+
+    // One cable less is told of the card, and the network goes on without problems.
+    let problems = || lab.engine().overview(&lab.limits).unwrap().networks.iter().flat_map(|n| n.problems.clone()).collect::<Vec<_>>();
+    lab.state(|_, env| env.ifaces.get_mut("eno2").unwrap().carrier = false);
+    assert!(seen("eno2").problems[0].contains("one card less") && seen("oxn-up").problems.is_empty() && problems().is_empty());
+    lab.state(|_, env| env.ifaces.get_mut("eno3").unwrap().carrier = false);
+    assert!(seen("oxn-up").problems[0].contains("None of its cards") && problems()[0].contains("oxn-up has a link"), "{:?}", problems());
+    // A card that is no longer there.
+    lab.state(|s, env| {
+        env.ifaces.remove("eno3");
+        s.joined.remove("eno3");
+    });
+    assert!(seen("oxn-up").problems.iter().any(|p| p.contains("eno3 of the group oxn-up is not on this node")));
+    lab.done(&lab.edit(|i| i.bonds[0].cards = ["eno2".to_string()].into()));
+
+    assert!(refused(&lab.edit(|i| i.bonds.clear())).contains("which does not exist on a"));
+    lab.done(&lab.edit(|i| {
+        i.bonds.clear();
+        i.networks.pop();
+    }));
+    assert!(lab.state(|s, _| s.joined.is_empty() && !s.links.contains_key("oxn-up")));
+    // Without groups, what is declared is the same as before there were any.
+    assert!(!serde_json::to_string(&lab.edit(|_| {}).intent).unwrap().contains("bonds"));
+}
+
+#[test]
+fn addresses_that_the_node_gives_stay_with_their_card() {
+    let lab = Lab::with_networks();
+    let on = |vm: u32, running| {
+        let mut c = card(vm, "lan", running);
+        c["name"] = json!(format!("m{vm}"));
+        c
+    };
+    let fixed = |vm: u32, ip: &str, running| {
+        let mut c = on(vm, running);
+        c["ips"] = json!([ip]);
+        c
+    };
+    let sync = |cards: &[Value]| lab.sync(&[1, 2, 3], json!(cards)).unwrap();
+    let ip = |vm: u32| {
+        let o = lab.engine().overview(&lab.limits).unwrap();
+        o.ports.iter().find(|p| p.vm == format!("vm-{vm}")).map(|p| p.ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(" "))
+    };
+    // Before, a machine has whatever it wrote inside. Turning it on says what will change.
+    sync(&[on(1, true)]);
+    assert_eq!(ip(1).unwrap(), "");
+    let c = lab.edit(|i| i.networks[0].dhcp = Some(Dhcp { names: true, dns: vec![] }));
+    let p = lab.engine().preview_change(&c, &lab.limits).unwrap();
+    assert!(p.warnings.iter().any(|w| w.contains("vm-1 may only use 10.1.0.128 in lan")), "{p:?}");
+    assert!(p.steps.iter().any(|s| s.contains("oxd-lan, where addresses are given")), "{p:?}");
+    lab.done(&c);
+    assert_eq!(ip(1).unwrap(), "10.1.0.128");
+    let o = lab.engine().overview(&lab.limits).unwrap();
+    assert!(o.problems.is_empty() && o.networks.iter().all(|n| n.problems.is_empty()), "{o:?}");
+
+    sync(&[on(1, false), on(2, true)]);
+    assert_eq!((ip(1).unwrap(), ip(2).unwrap()), ("10.1.0.128".into(), "10.1.0.129".into()));
+    let o = lab.engine().overview(&lab.limits).unwrap();
+    assert_eq!(o.ports[0].name.as_deref(), Some("m1.lan.internal"));
+    // In another order and after a restart, the same.
+    sync(&[on(3, true), on(2, true), on(1, true)]);
+    assert_eq!((ip(1).unwrap(), ip(2).unwrap(), ip(3).unwrap()), ("10.1.0.128".into(), "10.1.0.129".into(), "10.1.0.130".into()));
+
+    // Somebody chooses the one that another has: not while it runs, and otherwise that one moves.
+    let out = sync(&[fixed(3, "10.1.0.129", true), on(2, true), on(1, true)]);
+    assert!(out[0].error.as_ref().unwrap().contains("Another machine that is running was given 10.1.0.129") && out[1].error.is_none(), "{out:?}");
+    let out = sync(&[fixed(3, "10.1.0.129", true), on(2, false), on(1, true)]);
+    assert!(out.iter().all(|p| p.error.is_none()), "{out:?}");
+    assert_eq!((ip(3).unwrap(), ip(1).unwrap()), ("10.1.0.129".into(), "10.1.0.128".into()));
+    assert!(!["10.1.0.128", "10.1.0.129"].contains(&ip(2).unwrap().as_str()));
+    // The address of whoever gives them, and a machine that serves its own.
+    let out = sync(&[fixed(3, "10.1.0.254", true)]);
+    assert!(out[0].error.as_ref().unwrap().contains("where machines ask for their addresses"));
+    let mut server = on(1, true);
+    server["dhcp_server"] = json!(true);
+    assert!(sync(&[server])[0].error.as_ref().unwrap().contains("turn off serving DHCP"));
+
+    // Two with the same name have none.
+    let mut twin = on(2, true);
+    twin["name"] = json!("M1");
+    sync(&[on(1, true), twin]);
+    let o = lab.engine().overview(&lab.limits).unwrap();
+    assert!(o.ports.iter().all(|p| p.name.is_none()) && o.warnings.iter().any(|w| w.contains("are called m1")), "{o:?}");
+
+    let refused = |f: &dyn Fn(&mut Intent)| lab.apply(&lab.edit(f), true).unwrap_err().to_string();
+    assert!(refused(&|i| i.networks[1].dhcp = Some(Dhcp::default())).contains("does not leave it, and dmz does"));
+    assert!(refused(&|i| i.networks[0].dhcp = Some(Dhcp { names: true, dns: vec!["10.1.0.5".parse().unwrap()] })).contains("inside a network of machines"));
+    assert!(refused(&|i| i.networks[0].dhcp = Some(Dhcp { names: false, dns: vec!["127.0.0.53".parse().unwrap()] })).contains("not valid"));
+
+    // And back: what is saved can be read again by a version from before.
+    lab.done(&lab.edit(|i| i.networks[0].dhcp = None));
+    sync(&[on(1, true)]);
+    assert_eq!(ip(1).unwrap(), "");
+    assert!(!lab.state(|s, _| s.links.contains_key("oxd-lan")));
+    let d = lab.engine().current().unwrap().unwrap().desired;
+    let kept = serde_json::to_string(&d).unwrap();
+    assert!(!kept.contains("\"dhcp\"") && !kept.contains("m1"), "{kept}");
+}
+
+#[test]
+fn a_small_network_runs_out_and_says_so() {
+    let lab = Lab::new();
+    lab.done(&lab.edit(|i| {
+        let mut n = network("lan", json!({ "local": { "node": "a" } }), "10.1.0.0/28");
+        (n.dhcp, n.gateway) = (Some(Dhcp::default()), Some("10.1.0.14".parse().unwrap()));
+        i.networks.push(n);
+    }));
+    let all: Vec<u32> = (1..=13).collect();
+    let out = lab.sync(&all, all.iter().map(|vm| card(*vm, "lan", true)).collect()).unwrap();
+    // 14 addresses, without that of the router and that of whoever gives them.
+    let good = out.iter().filter(|p| p.error.is_none()).count();
+    assert!(good == 12 && out[12].error.as_ref().unwrap().contains("no free addresses"), "{out:?}");
+    let ips: BTreeSet<_> = lab.engine().overview(&lab.limits).unwrap().ports.iter().flat_map(|p| p.ips.clone()).map(|ip| ip.octets()[3]).collect();
+    assert_eq!(ips, (1..=12).collect());
 }

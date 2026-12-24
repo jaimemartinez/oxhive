@@ -5,6 +5,8 @@ import { api, attempt, btn, field, h, icon, openDialog, plural, run, select, sta
 import { menuButton, table } from "./widgets.js";
 import { everywhere } from "./users.js";
 import { sharedNetworks } from "./shared.js";
+import { physicalCards } from "./cards.js";
+import { conversations } from "./talks.js";
 
 const words = (text) => text.split(/[\s,]+/).filter(Boolean);
 
@@ -42,7 +44,8 @@ export function readNamed(f, i) {
 }
 
 /** What is out of the ordinary in a card. */
-export const cardLines = (c) => (c.mode !== "named" ? [] : [
+export const cardLines = (c, six) => (c.mode !== "named" ? [] : [
+  ...(six ? [["IPv6 address", [h("span", { class: "num" }, six), h("small", {}, "Given by DHCPv6: a system that does not ask for it that way only has fe80::")]]] : []),
   ...(c.addresses.length ? [["Fixed addresses", c.addresses.join(", ")]] : []),
   ...(c.any_address ? [["Spoofing protection", "Off"]] : []),
   ...(c.dhcp_server ? [["Serving DHCP", "Allowed"]] : []),
@@ -53,7 +56,7 @@ export const cardLines = (c) => (c.mode !== "named" ? [] : [
 const NAME = { maxlength: 11, pattern: "[a-z][a-z0-9\\-]*", title: "Lowercase letters, digits or hyphen, starting with a letter", autocomplete: "off" };
 const LABEL = { maxlength: 32, pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore", autocomplete: "off" };
 const copy = (x) => JSON.parse(JSON.stringify(x));
-const source = (r) => r.from.group ?? r.from.cidr;
+const source = (r) => r.from.group ?? r.from.cidr ?? r.from.cidr6;
 
 /** Shows only the fields of the chosen kind; the others are disabled so that they do not block the form. */
 function choose(control, groups) {
@@ -137,7 +140,7 @@ export function networksPage(S) {
     if (k.local) return "This node only";
     if (k.vxlan) return `Between ${plural(k.vxlan.nodes.length, "node")}, VXLAN ${k.vxlan.vni}`;
     const i = k.vlan.interfaces[N.node];
-    return `${k.vlan.vlan === null ? "Untagged" : `VLAN ${k.vlan.vlan}`}${i ? ` on ${i}` : ""}`;
+    return `${k.vlan.vlan === null ? "Untagged" : `VLAN ${k.vlan.vlan}`}${i ? ` on ${i.startsWith("oxn-") ? `the group ${i.slice(4)}` : i}` : ""}`;
   };
   const usersOfAny = (id) => N.ports.some((p) => p.vm === `vm-${id}`);
   const usersOf = (name) => [...new Set(N.ports.filter((p) => p.network === name).map((p) => p.vm))];
@@ -148,12 +151,17 @@ export function networksPage(S) {
     const k = old?.kind ?? {}, vlan = k.vlan, tunnel = k.vxlan;
     const mine = vlan?.interfaces[N.node];
     const about = (i) => [i.needed && "used by the node", !i.whole && i.tagged && "only with a VLAN", !i.carrier && "no link"].filter(Boolean).join(", ");
-    const usable = N.interfaces.filter((i) => i.tagged || i.whole || i.name === mine).map((i) => [i.name, about(i) ? `${i.name} (${about(i)})` : i.name]);
+    const usable = N.interfaces.filter((i) => i.tagged || i.whole || i.name === mine).map((i) => [i.name, i.group ? `Group ${i.group}` : about(i) ? `${i.name} (${about(i)})` : i.name]);
     if (mine && !usable.some(([n]) => n === mine)) usable.unshift([mine, `${mine} (missing)`]);
     const me = N.intent.nodes.find((n) => n.name === N.node);
     const others = N.intent.nodes.filter((n) => n.name !== N.node && tunnel?.nodes.includes(n.name));
     const kind = select("Reaches", "kind", [["local", "Only this node"], ["vlan", "A physical network"], ["vxlan", "Other nodes, by a tunnel"]], vlan ? "vlan" : tunnel ? "vxlan" : "local");
     const groups = {
+      local: [
+        select("Its machines get their address", "dhcp", [["", "By themselves, or from one of them"], ["1", "From this node"], ["names", "From this node, and also names"]], old?.dhcp ? (old.dhcp.names ? "names" : "1") : ""),
+        field("DNS servers", "servers", { required: false, placeholder: "Optional: 192.0.2.53", value: (old?.dhcp?.dns ?? []).join(", ") }),
+        h("p", { class: "muted" }, `With names, a machine called web is web.${old?.name ?? "lan"}.internal for the others${old ? "" : ", if the network is called lan"}, and it is this node that asks those servers for the rest. To choose the address of a machine, write it in its card.`),
+      ],
       vlan: [
         select("Interface", "interface", usable, mine ?? usable[0]?.[0] ?? ""),
         field("VLAN", "vlan", { type: "number", min: 1, max: 4094, required: false, value: vlan?.vlan ?? "" }, "empty for the whole interface"),
@@ -167,13 +175,23 @@ export function networksPage(S) {
     };
     choose(kind, groups);
     openDialog(old ? `Network ${old.name}` : "New network", [
-      field("Name", "name", { ...NAME, value: old?.name ?? "", readonly: Boolean(old) }), kind, groups.vlan, groups.vxlan,
+      field("Name", "name", { ...NAME, value: old?.name ?? "", readonly: Boolean(old) }), kind, groups.local, groups.vlan, groups.vxlan,
       field("Addresses", "cidrs", { placeholder: "10.10.0.0/24", value: old?.cidrs.join(", ") ?? "" }),
       field("Router", "gateway", { required: false, placeholder: "Optional: no machine may take its address", value: old?.gateway ?? "" }),
+      field("IPv6", "six", { required: false, placeholder: "Optional: 2001:db8:1::/64", value: old?.ipv6?.cidr ?? "" }),
+      field("IPv6 router", "router6", { required: false, placeholder: "Optional: fe80::1", value: old?.ipv6?.router ?? "" }),
     ], "Continue", async (f) => {
       const next = { ...(old ?? { mtu: null }), name: f.get("name"), cidrs: words(f.get("cidrs")) };
       delete next.gateway;
       if (f.get("gateway").trim()) next.gateway = f.get("gateway").trim();
+      delete next.ipv6;
+      const [six, router6] = ["six", "router6"].map((k) => f.get(k).trim());
+      if (router6 && !six) throw new Error("Write also the IPv6 block of the network");
+      if (six) next.ipv6 = { cidr: six, ...(router6 && { router: router6 }) };
+      delete next.dhcp;
+      const dns = words(f.get("servers") ?? "");
+      if (f.get("dhcp")) next.dhcp = { ...(f.get("dhcp") === "names" && { names: true }), ...(dns.length && { dns }) };
+      else if (dns.length) throw new Error("Those DNS servers are only of use if this node gives the addresses");
       const nodes = f.get("kind") !== "vxlan" ? [] : f.get("others").split("\n").map(words).filter((x) => x.length).map((x) => {
         if (x.length !== 2) throw new Error("Write one node per line: its name and its address");
         return { name: x[0], ip: x[1] };
@@ -201,7 +219,12 @@ export function networksPage(S) {
   }
 
   const removeNetwork = (n) => attempt(propose(`Delete ${n.name}`, (i) => { i.networks = i.networks.filter((x) => x.name !== n.name); }, true));
+  const addresses = (n) => openDialog(`Addresses of ${n.name}`, [
+    h("ul", { class: "steps" }, N.ports.filter((p) => p.network === n.name).map((p) => h("li", {}, `${vmName(p.vm)}: ${p.ips.join(", ") || "any"}${p.name ? `, ${p.name}` : ""}`))),
+    n.dhcp && h("p", { class: "muted" }, "Each machine keeps its address while it exists, also when it is off."),
+  ], "Close", () => {}, { only: true });
   const networkMenu = (n) => [
+    { label: "Addresses…", icon: "network", enabled: usersOf(n.name).length > 0, run: () => addresses(n) },
     { label: "Edit…", icon: "edit", enabled: admin, run: () => networkDialog(n) },
     { label: "Delete…", icon: "trash", danger: true, enabled: admin && !usersOf(n.name).length, run: () => removeNetwork(n) },
   ];
@@ -211,7 +234,7 @@ export function networksPage(S) {
       { id: "name", label: "Name", value: (n) => n.name },
       { id: "state", label: "State", value: (n) => healthOf(n)[1], cell: (n) => state(...healthOf(n)) },
       { id: "kind", label: "Reaches", value: kindName },
-      { id: "cidrs", label: "Addresses", hide: "narrow", value: (n) => n.cidrs.join(", ") },
+      { id: "cidrs", label: "Addresses", hide: "narrow", value: (n) => [...n.cidrs, ...(n.ipv6 ? [n.ipv6.cidr] : [])].join(", ") },
       { id: "vms", label: "Machines", hide: "medium", value: (n) => usersOf(n.name).map(vmName).join(", "), cell: (n) => links(usersOf(n.name)) },
       { id: "more", label: "", value: () => 0, cell: (n) => menuButton(() => networkMenu(N.intent.networks.find((x) => x.name === n.name) ?? n), `Actions for ${n.name}`) },
     ],
@@ -248,7 +271,7 @@ export function networksPage(S) {
   function ruleDialog(old) {
     const names = N.intent.groups.map((g) => [g.name, g.name]);
     const from = select("Who", "from", [...names, ["", "Some addresses"]], old?.from.group ?? (old || !names.length ? "" : names[0][0]));
-    const cidr = field("Addresses", "cidr", { placeholder: "192.0.2.0/24", value: old?.from.cidr ?? "" });
+    const cidr = field("Addresses", "cidr", { placeholder: "192.0.2.0/24", value: old?.from.cidr ?? old?.from.cidr6 ?? "" });
     choose(from, { "": [cidr] });
     openDialog(old ? `Rule ${old.name}` : "New rule", [
       from, cidr, select("May reach", "to", names, old?.to ?? names[0][0]),
@@ -256,7 +279,7 @@ export function networksPage(S) {
       field("Name", "name", { ...LABEL, required: false, placeholder: "Optional", value: old?.name ?? "" }),
     ], "Continue", (f) => {
       const services = words(f.get("services").toLowerCase());
-      const who = f.get("from") ? { group: f.get("from") } : { cidr: f.get("cidr").trim() };
+      const who = f.get("from") ? { group: f.get("from") } : { [f.get("cidr").includes(":") ? "cidr6" : "cidr"]: f.get("cidr").trim() };
       const taken = new Set(N.intent.rules.filter((r) => r.name !== old?.name).map((r) => r.name));
       let name = f.get("name");
       if (!name) {
@@ -311,11 +334,15 @@ export function networksPage(S) {
   const add = (label, action) => { const b = btn(label, action); b.hidden = !admin; return b; };
   const newNetwork = btn([icon("plus"), "New network"], () => networkDialog(), "primary");
   const newRule = add("New rule", () => (N.intent.groups.length ? ruleDialog() : groupDialog()));
+  const physical = physicalCards({ now: () => N, propose, admin });
+  const talks = conversations(S);
   const section = (title, ...tools) => h("div", { class: "bar" }, h("h2", {}, title), h("span", { class: "grow" }), tools);
   const content = [pending, notes, nets.el,
     section("Who may reach whom", newRule), ruleList.el,
     section("Groups", add("New group", () => groupDialog())), groupList.el,
-    section("Check a connection"), question, answer, between.el];
+    section("Check a connection"), question, answer,
+    section("Conversations", talks.tool), talks.el,
+    section("Physical cards", physical.tool), physical.el, between.el];
   // Without the service, what is still true: how each machine reaches the outside.
   const cards = table({
     label: "Network cards", id: (c) => c.key, sort: "name",
@@ -364,6 +391,7 @@ export function networksPage(S) {
     nets.set(N.intent.networks);
     ruleList.set(N.intent.rules);
     groupList.set(N.intent.groups);
+    physical.update();
     ends.replaceChildren(...S.vms.filter((x) => usersOfAny(x.id)).map((x) => h("option", { value: x.settings.name })));
   }
 

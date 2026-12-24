@@ -1,8 +1,9 @@
 //! Reads the node and runs the steps with iproute2 and nftables.
 
 use crate::error::{Error, Result};
-use crate::model::{BRIDGE, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
-use crate::plan::{ALIAS, Filter, Link, LinkKind, Mesh, NodeState, Step};
+use crate::cards::Facts;
+use crate::model::{BOND, BRIDGE, BondMode, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
+use crate::plan::{ALIAS, Filter, Joined, Link, LinkKind, Mesh, NodeState, Step};
 use crate::rules::{MARK, RESET, TABLE};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,8 +30,14 @@ pub struct Env {
     pub addresses: BTreeMap<Ipv4Addr, String>,
     /// Foreign interfaces (mostly VM taps) plugged into each of our switches.
     pub members: BTreeMap<String, Vec<String>>,
+    /// Interface → whatever stands on it, such as its VLANs, ours too.
+    pub uppers: BTreeMap<String, Vec<String>>,
+    /// Interface → the program that keeps it as its configuration says.
+    pub keepers: BTreeMap<String, String>,
     /// Our taps that a program has open: a VM is using them.
     pub in_use: BTreeSet<String>,
+    /// Our bonds with some card that has a link.
+    pub linked: BTreeSet<String>,
     /// There is a table with our name that we did not create.
     pub foreign_table: bool,
     pub warnings: Vec<String>,
@@ -42,6 +49,16 @@ pub trait Host: Send + Sync {
     fn read(&self, mine: &BTreeSet<String>) -> Result<(NodeState, Env)>;
     /// Runs in order and stops at the first failure.
     fn run(&self, steps: &[Step]) -> Result<()>;
+    /// What the cards of the node say of themselves. Those that are not there are left out.
+    fn facts(&self, names: &BTreeSet<String>) -> BTreeMap<String, Facts>;
+    /// Starts or stops counting who talks to whom.
+    fn look(&self, _on: bool) -> Result<()> {
+        Err(Error::Unsupported("Conversations can only be counted on Linux".into()))
+    }
+    /// What was counted, as nft writes it.
+    fn looked(&self) -> Result<String> {
+        self.look(false).map(|()| String::new())
+    }
 }
 
 /// Raw JSON output of the programs.
@@ -83,17 +100,24 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
             carrier: flag(l, "LOWER_UP"),
             physical: l["link_type"] == "ether" && matches!(l["linkinfo"]["info_kind"].as_str(), None | Some("bond" | "team")),
         };
-        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER].iter().any(|p| name.starts_with(p));
+        if let Some(below) = text(l, "link").filter(|_| l["linkinfo"]["info_kind"] != "veth") {
+            env.uppers.entry(below).or_default().push(name.clone());
+        }
+        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND].iter().any(|p| name.starts_with(p));
         let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
         match owned.then(|| link_kind(l, raw.owners.get(&name))).flatten() {
             Some(kind) => {
                 if matches!(kind, LinkKind::Tap { .. }) && iface.carrier {
                     env.in_use.insert(name.clone());
                 }
+                if matches!(kind, LinkKind::Bond { .. }) && iface.carrier {
+                    env.linked.insert(name.clone());
+                }
                 let peers = BTreeSet::new();
                 state.links.insert(name, Link { kind, mtu: iface.mtu, master: iface.master, up: iface.up, isolated: l["linkinfo"]["info_slave_data"]["isolated"] == true, peers });
             }
             None => {
+                state.cards.insert(name.clone(), iface.up);
                 env.ifaces.insert(name, iface);
             }
         }
@@ -109,7 +133,10 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
     // Anything plugged in by others (VM taps or the like) is never detached.
     for (name, i) in &env.ifaces {
         let Some(b) = i.master.as_ref().filter(|m| state.links.contains_key(*m)) else { continue };
-        if mine.contains(name) {
+        if mine.contains(name) && matches!(state.links[b].kind, LinkKind::Bond { .. }) {
+            let preferred = links.iter().any(|l| l["ifname"] == **b && l["linkinfo"]["info_data"]["primary"] == **name);
+            state.joined.insert(name.clone(), Joined { bond: b.clone(), preferred });
+        } else if mine.contains(name) {
             state.attached.insert(name.clone(), b.clone());
         } else {
             env.members.entry(b.clone()).or_default().push(name.clone());
@@ -148,6 +175,11 @@ fn link_kind(l: &Value, owner: Option<&u32>) -> Option<LinkKind> {
             local: data["local"].as_str().and_then(|s| s.parse().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED),
             port: data["port"].as_u64()?.try_into().ok()?,
         }),
+        "bond" => match data["mode"].as_str()? {
+            "active-backup" => Some(LinkKind::Bond { mode: BondMode::Backup }),
+            "802.3ad" => Some(LinkKind::Bond { mode: BondMode::Lacp }),
+            _ => None,
+        },
         "wireguard" => Some(LinkKind::Mesh),
         "geneve" => Some(LinkKind::Tunnel {
             vni: data["id"].as_u64()?.try_into().ok()?,
@@ -238,16 +270,25 @@ impl Host for Box<dyn Host> {
     fn run(&self, steps: &[Step]) -> Result<()> {
         (**self).run(steps)
     }
+    fn facts(&self, names: &BTreeSet<String>) -> BTreeMap<String, Facts> {
+        (**self).facts(names)
+    }
+    fn look(&self, on: bool) -> Result<()> {
+        (**self).look(on)
+    }
+    fn looked(&self) -> Result<String> {
+        (**self).looked()
+    }
 }
 
-/// A node that only exists in memory, with two network cards, to try everything without
+/// A node that only exists in memory, with three network cards, to try everything without
 /// touching a network. The first card is the one the node is managed through.
 pub struct Simulated(pub std::sync::Mutex<(NodeState, Env)>);
 
 impl Default for Simulated {
     fn default() -> Self {
         let mut env = Env::default();
-        for name in ["eno1", "eno2"] {
+        for name in ["eno1", "eno2", "eno3"] {
             env.ifaces.insert(name.into(), Iface { mtu: 1500, master: None, up: true, carrier: true, physical: true });
         }
         env.addresses.insert(Ipv4Addr::new(192, 0, 2, 11), "eno1".into());
@@ -259,12 +300,28 @@ impl Default for Simulated {
 
 impl Host for Simulated {
     fn read(&self, _: &BTreeSet<String>) -> Result<(NodeState, Env)> {
-        Ok(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        let (state, mut env) = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (card, j) in &state.joined {
+            if let Some(i) = env.ifaces.get_mut(card) {
+                i.master = Some(j.bond.clone());
+                env.linked.extend(i.carrier.then(|| j.bond.clone()));
+            }
+        }
+        Ok((state, env))
     }
     fn run(&self, steps: &[Step]) -> Result<()> {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         steps.iter().for_each(|x| x.apply_to(&mut s.0));
         Ok(())
+    }
+    fn facts(&self, names: &BTreeSet<String>) -> BTreeMap<String, Facts> {
+        names.iter().map(|n| (n.clone(), Facts { speed: Some(1000), full_duplex: Some(true), ..Facts::default() })).collect()
+    }
+    fn look(&self, _: bool) -> Result<()> {
+        Ok(())
+    }
+    fn looked(&self) -> Result<String> {
+        Ok(r#"{"nftables":[]}"#.into())
     }
 }
 
@@ -281,6 +338,9 @@ impl Host for SystemHost {
     }
     fn run(&self, _: &[Step]) -> Result<()> {
         Err(unsupported())
+    }
+    fn facts(&self, _: &BTreeSet<String>) -> BTreeMap<String, Facts> {
+        BTreeMap::new()
     }
 }
 
@@ -343,6 +403,16 @@ mod linux {
         if status.success() { Ok(out) } else { Err(fail(err.trim().to_string())) }
     }
 
+    /// Without it, the node does not take an address, nor a way out, from whoever offers them on a
+    /// cable that is only for the machines.
+    fn ipv6(iface: &str, on: bool) -> Result<()> {
+        match std::fs::write(format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6"), if on { "0\n" } else { "1\n" }) {
+            // This kernel has none.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r.map_err(|e| Error::internal(format!("{iface}: could not keep the node without addresses there: {e}"))),
+        }
+    }
+
     impl Host for SystemHost {
         fn read(&self, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
             let mut raw = Raw {
@@ -377,6 +447,8 @@ mod linux {
                 raw.mesh = Some(wg::read(MESH)?);
             }
             let (state, mut env) = parse(&raw, mine)?;
+            let numbers = array(&raw.links)?.iter().filter_map(|l| Some((text(l, "ifname")?, l["ifindex"].as_u64()?))).collect();
+            env.keepers = crate::cards::keepers(std::path::Path::new("/"), &numbers);
             if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables").is_ok_and(|s| s.trim() == "1") {
                 env.warnings.push(
                     "br_netfilter is active (Docker usually enables it): the host's IP firewall also filters traffic between VMs and may block it."
@@ -394,13 +466,30 @@ mod linux {
                         Tool::Ip => exec("ip", &["-batch", "-"], &input)?,
                         Tool::Bridge => exec("bridge", &["-batch", "-"], &input)?,
                         Tool::Nft => exec("nft", &["-f", "-"], &input)?,
-                        Tool::WireGuard => String::new(),
+                        Tool::WireGuard | Tool::Kernel => String::new(),
                     };
                 }
                 Ok(())
             };
             for step in steps {
                 let (tool, input) = step.command();
+                match step {
+                    Step::Turn { iface, on } => {
+                        flush(&mut batches)?;
+                        ipv6(iface, !on)?;
+                    }
+                    Step::Leave { iface } => {
+                        flush(&mut batches)?;
+                        ipv6(iface, false)?;
+                    }
+                    Step::Prefer { bond, card } => {
+                        flush(&mut batches)?;
+                        std::fs::write(format!("/sys/class/net/{bond}/bonding/primary"), format!("{}\n", card.as_deref().unwrap_or("")))
+                            .map_err(|e| Error::internal(format!("{bond}: could not choose the preferred card: {e}")))?;
+                        continue;
+                    }
+                    _ => {}
+                }
                 if tool == Tool::WireGuard {
                     flush(&mut batches)?;
                     match step {
@@ -422,8 +511,24 @@ mod linux {
                     Some((t, text)) if *t == tool && tool != Tool::Nft => text.push_str(&input),
                     _ => batches.push((tool, input)),
                 }
+                if let Step::Create { name, kind: LinkKind::Bond { .. } } = step {
+                    flush(&mut batches)?;
+                    ipv6(name, false)?;
+                }
             }
             flush(&mut batches)
+        }
+
+        fn facts(&self, names: &BTreeSet<String>) -> BTreeMap<String, Facts> {
+            crate::cards::read(std::path::Path::new("/sys/class/net"), names)
+        }
+
+        fn look(&self, on: bool) -> Result<()> {
+            exec("nft", &["-f", "-"], &crate::talks::table(on)).map(drop)
+        }
+
+        fn looked(&self) -> Result<String> {
+            exec("nft", &["-j", "-p", "list", "table", "bridge", crate::talks::TABLE], "")
         }
     }
 }

@@ -126,7 +126,23 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/snapshots/{name}/rollback", Strict, "snapshot.restore", "return machine {vm} to snapshot {name}", "returned machine {vm} to snapshot {name}", &[]),
     a("POST", "/vms/{id}/backups", Normal, "backup.create", "back up machine {vm}", "backed up machine {vm}", &[]),
     a("POST", "/vms/{id}/backups/cancel", Normal, "backup.cancel", "cancel the backup of machine {vm}", "cancelled the backup of machine {vm}", &[]),
-    a("PUT", "/backups/policy", Strict, "backup.policy", "change the automatic backups", "changed the automatic backups", &["every_hours", "keep"]),
+    a("PUT", "/backups/policy", Strict, "backup.policy", "change the automatic backups", "changed the automatic backups", &["every_hours", "keep", "protect_days"]),
+    quiet("POST", "/backups/policy/preview"),
+    a("PUT", "/vms/{id}/backups/policy", Strict, "backup.own_rule", "change how long the backups of machine {vm} stay", "changed how long the backups of machine {vm} stay", &["rule"]),
+    quiet("POST", "/vms/{id}/backups/policy/preview"),
+    a("PUT", "/backups/{backup}/protection", Strict, "backup.protect", "protect backup {backup} for {days} days", "protected backup {backup} for {days} days", &["days"]),
+    a("GET", "/backups/{backup}/files", Watched, "backup.look", "", "looked inside backup {backup}", &[]),
+    a("GET", "/backups/{backup}/files/{volume}", Watched, "backup.folder", "", "looked at the files of backup {backup}", &[]),
+    a("GET", "/backups/{backup}/files/{volume}/{node}", Watched, "backup.file", "", "downloaded files of backup {backup}", &[]),
+    a("GET", "/backups/{backup}/files/{volume}/zip", Watched, "backup.folder_zip", "", "downloaded folders of backup {backup}", &[]),
+    a("POST", "/backups/{backup}/run", Normal, "backup.run", "start a machine from backup {backup}", "started machine {new} from backup {backup}", &["id", "new_address", "locations", "isolated"]),
+    a("POST", "/vms/{id}/looks", Normal, "backup.compare", "look for signs of an attack in the backups of machine {vm}", "looked for signs of an attack in the backups of machine {vm}", &[]),
+    a("POST", "/vms/{id}/looks/accept", Strict, "backup.accept", "let the rule delete backups of machine {vm} again", "let the rule delete backups of machine {vm} again", &[]),
+    a("POST", "/vms/{id}/backups/claim", Strict, "backup.claim", "say that the backups of unknown origin are of machine {vm}", "said that the backups of unknown origin are of machine {vm}", &[]),
+    a("POST", "/vms/{id}/connect", Strict, "vm.connect", "connect the isolated machine {vm} to its networks", "connected the isolated machine {vm} to its networks", &[]),
+    a("POST", "/backups/{backup}/put-back", Strict, "backup.put_back", "restore backup {backup} over its machine", "restored backup {backup} over its machine", &["disks", "start"]),
+    a("POST", "/vms/{id}/restored/keep", Strict, "vm.restored_keep", "keep machine {vm} as it was restored, and delete what it had", "kept machine {vm} as it was restored, and deleted what it had", &[]),
+    a("POST", "/vms/{id}/restored/back", Strict, "vm.restored_back", "take machine {vm} back to before it was restored", "took machine {vm} back to before it was restored", &[]),
     a("DELETE", "/backups/{backup}", Strict, "backup.delete", "delete backup {backup}", "deleted backup {backup}", &[]),
     a("POST", "/backups/{backup}/verify", Normal, "backup.verify", "verify backup {backup}", "verified backup {backup}", &[]),
     a("POST", "/backups/{backup}/restore", Normal, "backup.restore", "restore backup {backup}", "restored backup {backup} as machine {new}", &["id", "new_address", "locations"]),
@@ -152,8 +168,8 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/modules", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
-    "/vms/{id}/links", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
+    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
+    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
 ];
 
 /// Whatever is asked of another node. It is told by the line above of what is asked, and that node

@@ -61,8 +61,9 @@ export function menuButton(items, label = "More actions") {
  * Rows are kept by id and each cell is redrawn only when its value changes, so focus,
  * selection and scrolling survive the refreshes.
  * Column: { id, label, value(row), cell(row), sig(row), num, hide }
+ * `inside(row)` gives the rows that a row gathers, none while it is folded, and nothing for a common one.
  */
-export function table({ columns, id, label, empty, menu, open, selected, onselect, sort, name = id }) {
+export function table({ columns, id, label, empty, menu, open, selected, onselect, sort, name = id, inside = () => null }) {
   const rows = new Map();
   let data = [], by = sort ?? null, up = true;
   const all = selected && h("input", { type: "checkbox", "aria-label": "Select all", onchange: () => {
@@ -86,17 +87,18 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
       onselect();
     } });
     row.tr = h("tr", {}, row.check && h("td", { class: "pick" }, row.check), row.cells.map((c) => c.td));
-    if (menu) row.tr.addEventListener("contextmenu", (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, menu(row.data), row.tr.querySelector("a")); });
+    if (menu) row.tr.addEventListener("contextmenu", (e) => { if (inside(row.data)) return; e.preventDefault(); showMenu(e.clientX, e.clientY, menu(row.data), row.tr.querySelector("a")); });
     if (open) row.tr.addEventListener("dblclick", (e) => { if (!e.target.closest("a, button, input")) open(row.data); });
     return row;
   }
 
   function paint() {
     const col = columns.find((c) => c.id === by);
-    const list = col ? [...data].sort((a, b) => {
+    const within = new Set(), sorted = (rows) => (col ? [...rows].sort((a, b) => {
       const [x, y] = [col.value(a), col.value(b)];
       return (typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), "en", { numeric: true })) * (up ? 1 : -1);
-    }) : data;
+    }) : rows);
+    const list = sorted(data).flatMap((r) => [r, ...sorted(inside(r) ?? []).map((x) => { within.add(id(x)); return x; })]);
     const seen = new Set();
     list.forEach((r, i) => {
       const key = id(r);
@@ -104,6 +106,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
       let row = rows.get(key);
       if (!row) rows.set(key, row = create(key));
       row.data = r;
+      row.tr.classList.toggle("within", within.has(key));
       columns.forEach((c, n) => {
         const sig = String(c.sig ? c.sig(r) : c.value(r));
         if (sig === row.cells[n].sig) return;

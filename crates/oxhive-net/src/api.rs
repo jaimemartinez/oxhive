@@ -78,6 +78,7 @@ pub fn vm_routes() -> Router<App> {
         .route("/v1/vm/preview", post(vm_preview))
         .route("/v1/vm/change", post(vm_change))
         .route("/v1/vm/explain", post(vm_explain))
+        .route("/v1/vm/talks", get(vm_talks))
         .route("/v1/vm/confirm", post(confirm))
         .route("/v1/vm/revert", post(revert))
 }
@@ -241,6 +242,10 @@ struct ChangeBody {
 async fn vm_change(State(app): State<App>, s: String) -> Result<Json<Applied>> {
     let b: ChangeBody = body(&s)?;
     blocking(move || app.engine.change(&b.change, &app.limits, b.accept_risk, b.confirm_secs, &*app.guard)).await
+}
+
+async fn vm_talks(State(app): State<App>) -> Result<Json<crate::talks::Talks>> {
+    blocking(move || app.engine.talks()).await
 }
 
 async fn vm_explain(State(app): State<App>, s: String) -> Result<Json<Explanation>> {

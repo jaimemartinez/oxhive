@@ -25,7 +25,7 @@ const REST: Duration = Duration::from_secs(60);
 const MAX_NETWORKS: usize = 64;
 /// What this version can do that others may not. Nothing that another node does not understand may
 /// be turned on in a network that it is in.
-const UNDERSTANDS: [&str; 1] = ["newer-networks"];
+const UNDERSTANDS: [&str; 3] = [crate::shared::IPV6, crate::shared::NAMES, "newer-networks"];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct State {
@@ -151,6 +151,11 @@ pub struct NewShared {
     gateway: Option<Ipv4Addr>,
     #[serde(default)]
     dns: Vec<Ipv4Addr>,
+    #[serde(default)]
+    names: bool,
+    /// As when it is changed: a /64, or `auto`.
+    #[serde(default)]
+    ipv6: String,
     #[serde(default = "default_shares")]
     shares: u8,
     #[serde(default = "default_mtu")]
@@ -162,6 +167,17 @@ fn default_shares() -> u8 {
 }
 fn default_mtu() -> u32 {
     MTU
+}
+
+/// Nodes that do not understand something of it would stop hearing whoever says it.
+fn require_understood(s: &State, d: &Definition, me: &str) -> Result<()> {
+    for need in d.needs() {
+        let deaf = d.members.iter().find(|m| m.fingerprint != me && !s.heard.get(&m.fingerprint).is_some_and(|h| h.understands.contains(need)));
+        if let Some(m) = deaf {
+            return Err(Error::conflict(format!("Every node has to understand {need} before it is used, and {} has not said that it does. Update Oxhive on it, or wait until it is heard", m.name)));
+        }
+    }
+    Ok(())
 }
 
 fn found<'a>(s: &'a mut State, id: &str) -> Result<&'a mut Joined> {
@@ -280,10 +296,16 @@ impl Shared {
                 }
                 let peers: Vec<_> = peers.iter().map(|(p, (key, port), at, _)| json!({
                     "name": p.name, "key": key, "endpoint": at.map(|ip| SocketAddr::new(ip, *port)),
-                    "cards": good.get(&p.fingerprint).into_iter().flatten().map(|c| json!({ "mac": c.mac, "ips": c.ips, "any_address": c.any_address })).collect::<Vec<_>>(),
+                    "cards": good.get(&p.fingerprint).into_iter().flatten().map(|c| {
+                        let mut card = json!({ "mac": c.mac, "ips": c.ips, "any_address": c.any_address });
+                        if d.names {
+                            card["name"] = crate::seed::hostname_from(&c.name).into();
+                        }
+                        card
+                    }).collect::<Vec<_>>(),
                 })).collect();
                 agreed.push(json!({
-                    "id": id, "name": d.name, "vni": d.vni, "cidr": d.cidr, "mtu": d.mtu, "gateway": d.gateway, "dns": d.dns,
+                    "id": id, "name": d.name, "vni": d.vni, "cidr": d.cidr, "mtu": d.mtu, "gateway": d.gateway, "dns": d.dns, "names": d.names, "ipv6": d.ipv6,
                     "groups": d.groups, "rules": d.rules, "peers": peers,
                 }));
                 mine.insert(id.clone(), cards);
@@ -466,6 +488,14 @@ impl Manager {
             *vm = new;
         }
         Ok(())
+    }
+
+    /// The IPv6 address of each card, for those of a network between nodes that has it.
+    pub(super) fn addresses6(&self, vm: &Vm) -> Vec<Option<std::net::Ipv6Addr>> {
+        let s = self.shared.state.lock().unwrap();
+        let on = |name: &str| s.networks.values().find(|e| e.accepted && e.definition.name == name);
+        let of = |c: &Socket| if let Network::Named { network, .. } = &c.network { on(network)?.definition.address6(&vm.mac(c)) } else { None };
+        vm.settings.networks.iter().map(of).collect()
     }
 
     /// The network between nodes with that name, the same number for all of them.
@@ -669,15 +699,17 @@ impl Manager {
         for f in n.members.iter().filter(|f| **f != me) {
             members.push(Member { fingerprint: f.clone(), name: self.nodes.peer(f)?.name, share: members.len().try_into().unwrap_or(u8::MAX) });
         }
-        let d = Definition {
+        let mut d = Definition {
             id: crate::auth::random_hex(16)?, name: n.name, cidr: n.cidr, shares: n.shares, mtu: n.mtu,
             vni: u32::from_be_bytes([0, number[0], number[1], number[2]]).max(1), version: 1, history: vec![],
-            next_share: members.len().try_into().unwrap_or(u8::MAX), members, former: vec![], gateway: n.gateway, dns: n.dns, groups: vec![], rules: vec![],
+            next_share: members.len().try_into().unwrap_or(u8::MAX), members, former: vec![], gateway: n.gateway, dns: n.dns, names: n.names, ipv6: None, groups: vec![], rules: vec![],
         };
+        d.with_ipv6(&n.ipv6).map_err(Error::bad)?;
         if d.members.len() > d.shares.into() {
             return Err(Error::bad("Divide the range into at least as many parts as nodes"));
         }
         d.check().map_err(Error::bad)?;
+        require_understood(&self.shared.state(), &d, &me)?;
         self.require_free_name(&d.id, &d.name).await?;
         let (id, name) = (d.id.clone(), d.name.clone());
         let new = Joined { definition: d, accepted: true, from: None, addresses: Default::default(), resting: Default::default(), conflicts: Default::default() };
@@ -721,7 +753,9 @@ impl Manager {
             if !e.members.contains(me) {
                 return Err(Error::bad("To take this node out of the network, leave it instead"));
             }
-            j.definition = j.definition.edited(e, |f| self.nodes.peer(f).ok().map(|p| p.name)).map_err(Error::bad)?;
+            let next = j.definition.edited(e, |f| self.nodes.peer(f).ok().map(|p| p.name)).map_err(Error::bad)?;
+            require_understood(s, &next, me)?;
+            found(s, id)?.definition = next;
             Ok(())
         })?;
         self.spread();
@@ -768,7 +802,7 @@ mod tests {
         let member = |f: &str, share| Member { fingerprint: f.into(), name: format!("node-{share}"), share };
         Definition {
             id: format!("{n:032x}"), name: format!("net{n}"), cidr: format!("10.{n}.0.0/24"), shares: 4, mtu: MTU, vni: n.into(), version: 1, history: vec![],
-            members: vec![member(ME, 0), member(OTHER, 1)], former: vec![], next_share: 2, gateway: None, dns: vec![], groups: vec![], rules: vec![],
+            members: vec![member(ME, 0), member(OTHER, 1)], former: vec![], next_share: 2, gateway: None, dns: vec![], names: false, ipv6: None, groups: vec![], rules: vec![],
         }
     }
 
@@ -831,6 +865,15 @@ mod tests {
         hear(&s, &[new, said(2, 72)]);
         assert!(cards(&s, 1).is_empty());
 
+        // It does not say that it understands names, so they cannot be used with it.
+        let named = Definition { names: true, ..definition(2) };
+        let e = require_understood(&s.state(), &named, ME).unwrap_err();
+        assert!(e.message.contains("node-1 has not said that it does"), "{}", e.message);
+        assert!(require_understood(&s.state(), &definition(2), ME).is_ok());
+        let hello: Hello = serde_json::from_value(json!({ "key": null, "networks": [said(1, 71), said(2, 72)], "understands": ["names", "flying"] })).unwrap();
+        s.hear(ME, OTHER, None, hello).unwrap();
+        assert!(require_understood(&s.state(), &named, ME).is_ok());
+
         // Something that is not even a network, and one that nobody here knows.
         hear(&s, &[json!(7), json!({ "definition": { "id": "x" } }), json!({ "definition": { "id": "9".repeat(32), "new": true } }), said(1, 73), said(2, 73)]);
         assert_eq!((cards(&s, 1), cards(&s, 2)), (vec!["10.1.0.73".into()], vec!["10.2.0.73".into()]));
@@ -850,7 +893,7 @@ mod tests {
 
         // An older node reads what this one says: a field more in the greeting, and none in the rest.
         let ours = json!(s.hello(ME, OTHER));
-        assert_eq!(ours["understands"], json!(["newer-networks"]));
+        assert_eq!(ours["understands"], json!(["ipv6", "names", "newer-networks"]));
         let known: Vec<_> = ours["networks"][0]["definition"].as_object().unwrap().keys().cloned().collect();
         let today: Vec<_> = json!(definition(1)).as_object().unwrap().keys().cloned().collect();
         assert_eq!(known, today);

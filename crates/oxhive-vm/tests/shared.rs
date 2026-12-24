@@ -217,6 +217,30 @@ async fn nothing_is_shared_until_both_accept_and_no_address_is_given_twice() {
 }
 
 #[tokio::test]
+async fn names_are_the_same_on_every_node_and_other_changes_leave_them() {
+    let (a, b, _) = two().await;
+    a.machine(100, json!({})).await;
+    b.machine(101, json!({})).await;
+    assert!(a.edit(|c| (c["names"], c["dns"]) = (json!(true), json!(["10.9.0.9"]))).await.unwrap_err().contains("cannot reach 10.9.0.9"));
+    a.edit(|c| c["names"] = json!(true)).await.unwrap();
+    b.until("names arrive", |n| n["definition"]["names"] == true).await;
+    // Of this node, as its module understood them.
+    for (n, name) in [(&a, "m100.red.internal"), (&b, "m101.red.internal")] {
+        for i in 0.. {
+            let ports = n.call("GET", "/networks", Value::Null).await.1["data"]["ports"].clone();
+            if ports[0]["name"] == name {
+                break;
+            }
+            assert!(i < 200, "{ports}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    b.edit(|c| c["dns"] = json!(["192.0.2.53"])).await.unwrap();
+    let n = a.until("the change arrives", |n| n["definition"]["dns"][0] == "192.0.2.53").await;
+    assert_eq!((&n["definition"]["names"], &n["problems"]), (&json!(true), &json!([])));
+}
+
+#[tokio::test]
 async fn whoever_was_away_catches_up_and_a_conflict_waits_for_a_person() {
     let (mut a, mut b, id) = two().await;
     a.machine(100, json!({})).await;

@@ -258,6 +258,9 @@ pub struct Vm {
     pub template: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest: Option<Guest>,
+    /// The network cards that were taken away from it until somebody says that it can have them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<Vec<Card>>,
 }
 
 impl Vm {
@@ -508,7 +511,7 @@ mod tests {
         let mut s = with(r#""networks":[{"mode":"user"},{"mode":"user"},{"mode":"user"}]"#).unwrap();
         s.number_cards(&[]);
         s.validate().unwrap();
-        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], address_of: None, template: false, guest: None, next: None };
+        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], address_of: None, template: false, guest: None, next: None, isolated: None };
         let macs = |vm: &Vm| vm.settings.networks.iter().map(|c| vm.mac(c)).collect::<Vec<_>>();
         let before = macs(&vm);
         assert_eq!(before, ["52:54:00:0f:42:3f", "52:54:00:1f:42:3f", "52:54:00:2f:42:3f"]);

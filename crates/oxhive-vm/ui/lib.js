@@ -101,18 +101,27 @@ function checked(path) {
   return `/api${path}`;
 }
 
+/** The last answers, as text: one that did not change is not sent again. In memory only. */
+const last = new Map(), LAST = 60;
+
 export async function api(path, { method = "GET", body, signal } = {}) {
   const headers = { "x-oxhive": "1" };
   if (body !== undefined) headers["content-type"] = "application/json";
+  // Whoever comes next begins from nothing.
+  if (/^\/log(in|out)/.test(path)) last.clear();
+  const had = method === "GET" && last.get(path);
+  if (had) headers["if-none-match"] = had.tag;
   let res;
   try { res = await fetch(checked(path), { method, headers, body: JSON.stringify(body), signal }); } catch (e) {
     if (e.name === "AbortError") throw e;
     throw Object.assign(new Error(e.name === "TimeoutError" ? "The server did not answer in time" : "There is no connection to the server"), { offline: true });
   }
   if (res.status === 401 && !path.startsWith("/login")) {
+    last.clear();
     onExpired();
     throw new Error("Session expired");
   }
+  if (res.status === 304 && had) return JSON.parse(had.text);
   if (!res.ok) {
     const text = await res.text();
     let data = {};
@@ -120,7 +129,12 @@ export async function api(path, { method = "GET", body, signal } = {}) {
     throw Object.assign(new Error(data.error || text || `Error ${res.status}`), { data, status: res.status });
   }
   if (res.status === 204 || res.status === 201) return null;
-  return res.headers.get("content-type")?.includes("json") ? res.json() : res.blob();
+  if (!res.headers.get("content-type")?.includes("json")) return res.blob();
+  const text = await res.text(), tag = method === "GET" && res.headers.get("etag");
+  last.delete(path);
+  if (tag) last.set(path, { tag, text });
+  if (last.size > LAST) last.delete(last.keys().next().value);
+  return JSON.parse(text);
 }
 
 /** Starts an operation and waits for its task to finish. Throws if it fails. */

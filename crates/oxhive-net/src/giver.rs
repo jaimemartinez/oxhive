@@ -1,9 +1,10 @@
 //! Who gives the addresses of a network between nodes. Every node has its own, with the same
 //! address and card, and it only answers the machines of its node: none depends on another.
 //!
-//! A pure function: a frame goes in and, if it was for us, another one comes out.
+//! A network that does not leave its node may have one too. Pure functions: a frame goes in and, if
+//! it was for us, another one comes out.
 
-use crate::model::{Desired, Mac, Network};
+use crate::model::{Cidr6, Desired, Mac, Network};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
@@ -20,25 +21,64 @@ pub struct Table {
     pub dns: Vec<Ipv4Addr>,
     pub mtu: u16,
     pub cards: BTreeMap<Mac, Ipv4Addr>,
+    /// Block of its IPv6, which is given in `giver6`.
+    pub six: Option<Cidr6>,
+    /// Ending of the names of its machines, if it has them.
+    pub zone: Option<String>,
+    pub names: BTreeMap<String, Ipv4Addr>,
+    /// Who knows the other names. It is the node that asks them.
+    pub ask: Vec<Ipv4Addr>,
+}
+
+/// A question about a name, and to whom its answer goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub card: Mac,
+    ip: Ipv4Addr,
+    port: u16,
+    pub message: Vec<u8>,
+}
+
+impl Asked {
+    pub fn of(frame: &[u8], t: &Table) -> Option<Asked> {
+        t.zone.as_ref()?;
+        let card = Mac(frame.get(6..12)?.try_into().ok()?);
+        t.cards.get(&card).filter(|_| frame[..6] == t.mac.0 && frame.get(12..14) == Some(&[8, 0]))?;
+        let p = udp(&frame[14..])?;
+        let good = p.ports.1 == 53 && p.ports.0 != 0 && p.to == t.ip && p.from != t.ip && p.body.len() <= 1232;
+        good.then(|| Asked { card, ip: p.from, port: p.ports.0, message: p.body.to_vec() })
+    }
+
+    pub fn frame(&self, message: &[u8], t: &Table) -> Vec<u8> {
+        [&self.card.0, &t.mac.0, &[8, 0][..], &packet((t.ip, 53), (self.ip, self.port), message)].concat()
+    }
 }
 
 impl Table {
     pub fn of(d: &Desired, n: &Network) -> Option<Table> {
-        let ((mac, ip), s) = (n.giver()?, n.shared()?);
+        let (mac, ip) = n.giver()?;
+        let dns = n.shared().map(|s| &s.dns).or(n.dhcp.as_ref().map(|d| &d.dns)).cloned().unwrap_or_default();
+        let (zone, names) = n.names(d).unzip();
+        // Whoever knows the names of the network is asked for all of them.
+        let (dns, ask) = if zone.is_some() { (vec![ip], dns) } else { (dns, vec![]) };
         let cards = d.ports.iter().filter(|p| p.network == n.name).filter_map(|p| Some((p.mac, *p.ips.first()?)));
         Some(Table {
             mac,
             ip,
             mask: Ipv4Addr::from(n.cidrs.first()?.mask()),
             router: n.gateway,
-            dns: s.dns.clone(),
+            dns,
             mtu: d.mtu(n) as u16,
             cards: cards.collect(),
+            six: n.ipv6.as_ref().map(|s| s.cidr),
+            zone,
+            names: names.unwrap_or_default(),
+            ask,
         })
     }
 }
 
-fn sum(parts: &[&[u8]]) -> u16 {
+pub(crate) fn sum(parts: &[&[u8]]) -> u16 {
     let all = parts.concat();
     let mut s: u32 = all.chunks(2).map(|c| u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]))).sum();
     while s > 0xffff {
@@ -65,15 +105,42 @@ fn arp(b: &[u8], from: Mac, t: &Table) -> Option<Vec<u8>> {
     asks.then(|| [&[0, 1, 8, 0, 6, 4, 0, 2], t.mac.0.as_slice(), &t.ip.octets(), &from.0, &b[14..18]].concat())
 }
 
-fn dhcp(b: &[u8], from: Mac, own: Ipv4Addr, t: &Table) -> Option<Vec<u8>> {
+struct Udp<'a> {
+    from: Ipv4Addr,
+    to: Ipv4Addr,
+    ports: (u16, u16),
+    body: &'a [u8],
+}
+
+fn udp(b: &[u8]) -> Option<Udp<'_>> {
     let header = usize::from(b.first()? & 15) * 4;
-    // Whole, UDP and from the port of a client to that of a server.
+    // Whole and UDP.
     if b[0] >> 4 != 4 || header < 20 || *b.get(9)? != 17 || b.get(6)? & 0x3f != 0 || *b.get(7)? != 0 {
         return None;
     }
     let udp = b.get(header..)?;
-    let m = udp.get(8..usize::from(u16::from_be_bytes([*udp.get(4)?, *udp.get(5)?])))?;
-    if udp[..4] != [0, 68, 0, 67] || m.get(..3)? != [1, 1, 6] || m.get(28..34)? != from.0 || m.get(236..240)? != COOKIE {
+    let number = |at: usize| Some(u16::from_be_bytes([*udp.get(at)?, *udp.get(at + 1)?]));
+    let address = |at: usize| Some(Ipv4Addr::from(<[u8; 4]>::try_from(b.get(at..at + 4)?).ok()?));
+    Some(Udp { from: address(12)?, to: address(16)?, ports: (number(0)?, number(2)?), body: udp.get(8..usize::from(number(4)?))? })
+}
+
+fn packet((from, port): (Ipv4Addr, u16), (to, to_port): (Ipv4Addr, u16), body: &[u8]) -> Vec<u8> {
+    let len = (body.len() + 8) as u16;
+    let mut udp = [&port.to_be_bytes()[..], &to_port.to_be_bytes(), &len.to_be_bytes(), &[0, 0], body].concat();
+    let check = sum(&[&from.octets(), &to.octets(), &[0, 17], &len.to_be_bytes(), &udp]);
+    udp[6..8].copy_from_slice(&(if check == 0 { 0xffff } else { check }).to_be_bytes());
+    let mut ip = [&[0x45, 0], (len + 20).to_be_bytes().as_slice(), &[0, 0, 0, 0, 64, 17, 0, 0], &from.octets(), &to.octets()].concat();
+    let check = sum(&[&ip]);
+    ip[10..12].copy_from_slice(&check.to_be_bytes());
+    ip.extend(udp);
+    ip
+}
+
+fn dhcp(b: &[u8], from: Mac, own: Ipv4Addr, t: &Table) -> Option<Vec<u8>> {
+    let p = udp(b)?;
+    let m = p.body;
+    // From the port of a client to that of a server.
+    if p.ports != (68, 67) || m.get(..3)? != [1, 1, 6] || m.get(28..34)? != from.0 || m.get(236..240)? != COOKIE {
         return None;
     }
     let mut options = BTreeMap::new();
@@ -130,19 +197,14 @@ fn dhcp(b: &[u8], from: Mac, own: Ipv4Addr, t: &Table) -> Option<Vec<u8>> {
         if !t.dns.is_empty() {
             add(6, &t.dns.iter().flat_map(|d| d.octets()).collect::<Vec<_>>());
         }
+        if let Some(z) = &t.zone {
+            add(15, z.as_bytes());
+        }
         add(26, &t.mtu.to_be_bytes());
     }
     r.push(255);
     r.resize(r.len().max(300), 0);
 
     let to = if current.is_unspecified() || kind == 6 { Ipv4Addr::BROADCAST } else { current };
-    let len = (r.len() + 8) as u16;
-    let mut udp = [&[0, 67, 0, 68], len.to_be_bytes().as_slice(), &[0, 0], &r].concat();
-    let check = sum(&[&t.ip.octets(), &to.octets(), &[0, 17], &len.to_be_bytes(), &udp]);
-    udp[6..8].copy_from_slice(&(if check == 0 { 0xffff } else { check }).to_be_bytes());
-    let mut ip = [&[0x45, 0], (len + 20).to_be_bytes().as_slice(), &[0, 0, 0, 0, 64, 17, 0, 0], &t.ip.octets(), &to.octets()].concat();
-    let check = sum(&[&ip]);
-    ip[10..12].copy_from_slice(&check.to_be_bytes());
-    ip.extend(udp);
-    Some(ip)
+    Some(packet((t.ip, 67), (to, 68), &r))
 }

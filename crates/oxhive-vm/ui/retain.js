@@ -1,0 +1,87 @@
+// How long the backups stay, what a rule would delete, and those that nobody may delete yet.
+
+import { api, bytes, date, field, h, openDialog, plural, run, select } from "./lib.js";
+
+const KINDS = [["last", "newest"], ["daily", "day"], ["weekly", "week"], ["monthly", "month"], ["yearly", "year"]];
+const WHY = {
+  last: "one of the newest", day: "last of its day", week: "last of its week", month: "last of its month", year: "last of its year",
+  manual: "made by hand", guarded: "protected or in use", future: "dated in the future", unsure: "not verified, and may be needed",
+};
+
+/** The server gives only a number while there is nothing but the newest ones. */
+const whole = (keep) => (typeof keep === "number" ? { last: keep } : keep);
+/** "the 7 newest, 1 a day for 14 days". */
+export function keepText(of) {
+  const keep = whole(of);
+  const parts = KINDS.filter(([k]) => keep[k]).map(([k, unit]) => (k === "last" ? `the ${keep[k] === 1 ? "newest" : `${keep[k]} newest`}` : `1 a ${unit} for ${plural(keep[k], unit)}`));
+  return parts.join(", ");
+}
+export const protectText = (days) => (days ? `, protected for ${plural(days, "day")}` : "");
+
+const readKeep = (f) => Object.fromEntries(KINDS.map(([k]) => [k, Number(f.get(k) || 0)]));
+const readProtect = (f) => (f.get("protect") ? Number(f.get("protect")) : null);
+
+/** The numbers, and below them what they would do to the backups that there are now. */
+function ruleFields(of, protect, previewUrl, nameOf) {
+  const keep = whole(of);
+  const count = (k, label, unit) => field(label, k, { type: "number", min: 0, max: 1000, required: false, value: keep[k] || "", placeholder: "0" }, unit);
+  const result = h("div", { class: "preview", role: "status" });
+  let turn = 0, timer;
+  const look = async () => {
+    const mine = ++turn;
+    const body = { keep: readKeep(new FormData(box.closest("form"))) };
+    try {
+      const p = await api(previewUrl, { method: "POST", body });
+      if (mine === turn) show(p);
+    } catch (e) {
+      if (mine === turn) result.replaceChildren(h("p", { class: "muted" }, e.message));
+    }
+  };
+  const row = (i) => h("li", {}, `${date(i.created)}${nameOf ? `, ${nameOf(i.vm) ?? i.vm}` : ""}`, h("small", {}, i.fate === "goes" ? "" : WHY[i.fate] ?? i.fate));
+  const list = (title, items, open) => items.length > 0 && h("details", { open }, h("summary", {}, title), h("ul", {}, items.slice(0, 200).map(row), items.length > 200 && h("li", {}, `and ${items.length - 200} more`)));
+  const show = (p) => {
+    const go = p.items.filter((i) => i.fate === "goes"), stay = p.items.filter((i) => i.fate !== "goes");
+    const freed = p.freed === null ? "" : `, which frees ${bytes(p.freed)}`;
+    result.replaceChildren(...[
+      h("p", {}, !p.items.length ? "There are no backups yet." : go.length ? h("b", {}, `${plural(go.length, "backup")} of ${p.items.length} would go${freed}.`) : `Nothing would go: the ${p.items.length} there are now stay.`),
+      go.length > 0 && h("p", { class: "muted" }, "Not when you save, but after the next automatic backup of each machine."),
+      list("What would go", go, go.length < 8), list("What stays, and why", stay, false),
+    ].filter(Boolean));
+  };
+  const box = h("fieldset", { oninput: () => { clearTimeout(timer); timer = setTimeout(look, 250); } },
+    count("last", "Keep the newest"), count("daily", "One a day for", "days"), count("weekly", "One a week for", "weeks"), count("monthly", "One a month for", "months"), count("yearly", "One a year for", "years"));
+  setTimeout(look);
+  return [box,
+    h("p", { class: "muted" }, "A backup stays if any line wants it. Only verified ones count, only automatic ones go, and days begin at 00:00 UTC."), result,
+    h("fieldset", {}, field("Protect new ones", "protect", { type: "number", min: 1, max: 3650, required: false, value: protect ?? "", placeholder: "Off" }, "days"),
+      h("p", { class: "muted" }, PROTECTION))];
+}
+
+const PROTECTION = "Until then nobody can delete them from Oxhive, not even an administrator, and no one can shorten it. It does not stop somebody with access to the drive or to the system of the node.";
+
+export function editPolicy(S, nameOf) {
+  const p = S.backups.policy, hours = p.every_hours;
+  const every = (n) => (n % 24 === 0 ? `Every ${n / 24} days` : `Every ${plural(n, "hour")}`);
+  const usual = [["", "Never"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Every day"], [168, "Every week"]];
+  openDialog("Automatic backups", [
+    // Whoever opens this while they are off wants them on.
+    select("Back up", "every", usual.concat([null, 6, 12, 24, 168].includes(hours) ? [] : [[hours, every(hours)]]), hours ?? 24),
+    ...ruleFields(p.keep, p.protect_days, `${S.base}/backups/policy/preview`, nameOf),
+    h("p", { class: "muted" }, "For every machine without a rule of its own."),
+  ], "Save", (f) => run(`${S.base}/backups/policy`, { method: "PUT", body: { every_hours: f.get("every") ? Number(f.get("every")) : null, keep: readKeep(f), protect_days: readProtect(f) } }), { wide: true });
+}
+
+/** The rule of one machine; the general one while it does not have its own. */
+export function editOwnRule(S, vm, name) {
+  const own = S.backups.own_rules?.[vm], now = own ?? S.backups.policy, url = `${S.base}/vms/${vm}/backups/policy`;
+  const rule = h("div", { class: "fields inner", hidden: !own }, ruleFields(now.keep, now.protect_days, `${url}/preview`));
+  const which = select("Rule", "which", [["", `The general one: ${keepText(S.backups.policy.keep)}`], ["own", "One of its own"]], own ? "own" : "");
+  which.addEventListener("change", (e) => { rule.hidden = !e.target.value; });
+  openDialog(`Backups of ${name}`, [which, rule], "Save", (f) => run(url, { method: "PUT", body: { rule: f.get("which") ? { keep: readKeep(f), protect_days: readProtect(f) } : null } }), { wide: true });
+}
+
+export const protect = (b) => openDialog(`Protect the backup of ${b.name}`, [
+  h("p", {}, `Made on ${date(b.created)}.${b.protected_until ? ` It is protected until ${date(b.protected_until)}, which can be put off but not brought forward.` : ""}`),
+  field("Protect it for", "days", { type: "number", min: 1, max: 3650, value: 30 }, "days from now"),
+  h("p", {}, PROTECTION),
+], "Protect", (f) => run(`${b.url}/protection`, { method: "PUT", body: { days: Number(f.get("days")) } }));

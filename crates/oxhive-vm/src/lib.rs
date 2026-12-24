@@ -9,6 +9,7 @@ pub mod auth;
 pub mod error;
 pub mod guard;
 mod ha_api;
+mod light;
 pub mod manager;
 pub mod metrics;
 pub mod model;

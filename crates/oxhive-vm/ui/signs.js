@@ -3,7 +3,7 @@
 
 import { date, plural } from "./lib.js";
 import { everywhere, limitTo } from "./users.js";
-import { alertSigns } from "./alerts.js";
+import { alertSigns, placeOf } from "./alerts.js";
 import { backupSigns } from "./backups.js";
 import { cure, storageSigns } from "./storage.js";
 import { reached } from "./nodes.js";
@@ -50,16 +50,18 @@ export function signsOf(N) {
     const own = [...from(() => machineSigns(N)), ...(everywhere() ? [() => nodeSigns(known), () => storageSigns(known), () => alertSigns(known)].flatMap(from) : []), ...from(() => backupSigns(known)),
       ...PAGES.flatMap((p) => (p.sign && p.needs(N) ? from(() => [p.sign(N)].flat().filter(Boolean).map((s) => ({ key: p.path, path: p.path, act: { label: "Open", href: `${N.link}${p.path}` }, ...s }))) : []))];
     // The alerts tell again what is already here, with less to do about it.
-    const has = (key) => own.some((s) => s.key === key);
-    const again = (s) => s.alert && ((s.alert.startsWith("audit:") && has("audit")) || (s.alert.startsWith("module:") && has("services")) || (s.alert.startsWith("backup_store:") && has("backups")));
-    return own.filter((s) => !again(s)).map((s) => Object.assign(s, { home: N, id: `${N.base}${s.key}` })).sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level));
+    const SAME = { audit: "audit", module: "services", backup_store: "backups" };
+    const twin = (s) => s.alert && own.find((x) => !x.alert && (x.place !== undefined ? x.place === placeOf(s.alert) : x.key === SAME[s.alert.split(":")[0]]));
+    // What stays counts for both pages, and is as bad as either says.
+    for (const s of own) { const t = twin(s); if (t) { t.told = true; if (s.level === "bad") t.level = "bad"; } }
+    return own.filter((s) => !twin(s)).map((s) => Object.assign(s, { home: N, id: `${N.base}${s.key}` })).sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level));
   });
 }
 
 const problems = (list) => list.filter((s) => s.level !== "note");
 /** For the entry of a page: how many, and in words for who does not see the mark. */
 export function markOf(list, paths) {
-  const mine = problems(list).filter((s) => paths.includes(s.path));
+  const mine = problems(list).filter((s) => paths.includes(s.path) || (s.told && paths.includes("/alerts")));
   return mine.length ? { count: mine.length, bad: mine.some((s) => s.level === "bad"), text: `${plural(mine.length, "problem")}: ${mine.map((s) => s.title).join(". ")}` } : null;
 }
 export { problems };

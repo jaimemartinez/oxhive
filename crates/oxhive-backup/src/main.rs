@@ -6,6 +6,7 @@ use oxhive_backup::{Confirmed, Cost, RecoveryKey, Repo, Secret, Selection};
 use std::fs::File;
 use std::io::{IsTerminal, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(version, about = "Inspects, verifies, copies and recovers Oxhive backups")]
@@ -65,6 +66,16 @@ enum Command {
     Verify { id: String },
     /// Write a disk to a new raw image
     Extract { id: String, disk: String, output: PathBuf },
+    /// Forbid deleting a backup for some days from now. It can be extended, never shortened
+    Protect {
+        id: String,
+        #[arg(value_parser = clap::value_parser!(u32).range(1..=3653))]
+        days: u32,
+    },
+    /// Delete a backup, unless it is protected or in use
+    Delete { id: String },
+    /// Note that a machine no longer needs a backup, for when its server is gone for good
+    Release { id: String, user: String },
     /// Delete the data no backup uses
     Clean,
 }
@@ -141,7 +152,8 @@ fn main() -> Result<()> {
                     Some(v) => format!("DAMAGED ({} places)", v.damaged),
                 };
                 let disks: Vec<_> = b.disks.iter().map(|d| format!("{} {} bytes", d.name, d.size)).collect();
-                println!("{}  {}  {}  {state}  [{}]", b.id, b.meta.owner, b.meta.label, disks.join(", "));
+                let guard = l.guard.reason().map(|r| format!("  ({r})")).unwrap_or_default();
+                println!("{}  {}  {}  {state}  [{}]{guard}", b.id, b.meta.owner, b.meta.label, disks.join(", "));
             }
             for id in bad {
                 println!("{id}  UNREADABLE RECORD");
@@ -169,6 +181,16 @@ fn main() -> Result<()> {
             })?;
             f.sync_all()?;
         }
+        Command::Protect { id, days } => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            repo.protect(&id, now + u64::from(days) * 86400)?;
+            println!("Oxhive will not delete it for {days} days, whoever asks");
+        }
+        Command::Delete { id } => {
+            repo.delete(&id)?;
+            println!("Deleted. Its space is freed with clean");
+        }
+        Command::Release { id, user } => repo.leave(&id, &user)?,
         Command::Clean => match repo.clean()? {
             Some(n) => println!("{n} bytes freed"),
             None => bail!("the repository is in use; try again later"),

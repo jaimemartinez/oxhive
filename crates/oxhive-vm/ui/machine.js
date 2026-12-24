@@ -4,7 +4,7 @@ import { api, ask, attempt, btn, bytes, date, field, h, icon, mib, missing, open
 import { menuButton, meter } from "./widgets.js";
 import { usagePanel } from "./usage.js";
 import { createConsole } from "./console.js";
-import { beyond, can } from "./users.js";
+import { beyond, can, everywhere } from "./users.js";
 import { movePanel } from "./migrate.js";
 import { adopt, reached, whereItWent } from "./nodes.js";
 import { cardLines } from "./networks.js";
@@ -12,7 +12,9 @@ import { systemLines } from "./guest.js";
 import { guestLines } from "./templates.js";
 import { canMove, cure, diskMoveProgress, diskPlace, moveDisk, readyStorage } from "./storage.js";
 import { securityLines, snapshotNote } from "./security.js";
-import { backupMenu, checked, progress } from "./backups.js";
+import { backupMenu, checked, claim, earlierBackups, ownBackups, progress, unknownBackups } from "./backups.js";
+import { isolatedNotes } from "./looks.js";
+import { restoredKey, restoredNotes } from "./putback.js";
 import { NAME, changes, diskFields, dropNext, editVm, post, readDisk } from "./settings.js";
 import { actions, go, leaving, mainAction, nameOf, network, networks, returning, startRule, vmLabel, vmMenu, waiting } from "./machines.js";
 
@@ -36,16 +38,16 @@ function restPanel(S, url) {
   }
   return { el, update(vm) {
     const t = S.tasks.find((x) => x.vm === vm.id && x.ended && ["start", "restart", "resume", "shut down", "force stop"].includes(x.action));
-    const last = S.backups.items.filter((b) => b.vm === vm.id).sort((a, b) => b.created - a.created)[0];
+    const last = ownBackups(vm)[0], doubt = unknownBackups(vm).length;
     // When it was last measured says when it was on, also if nobody remembers why it stopped.
     const run = `${vm.id} ${t?.id}`;
     if (asked !== run) { asked = run; (async () => { for (const r of ["day", "year"]) { const d = await api(`${url}/metrics?range=${r}`), i = d.series?.cpu?.average.findLastIndex((v) => v !== null) ?? -1; if (i >= 0) { seen = { at: d.from + i * d.step, rough: d.step > 3600 }; key = ""; return; } } seen = false; key = ""; })().catch(() => {}); }
-    const [title, detail] = why(vm, t), now = JSON.stringify([title, detail, last?.id, last?.verified, seen, vm.disks.length]);
+    const [title, detail] = why(vm, t), now = JSON.stringify([title, detail, last?.id, last?.verified, doubt, seen, vm.disks.length]);
     if (now === key) return;
     key = now;
     el.replaceChildren(h("h2", {}, title), h("p", {}, detail), h("dl", {},
       seen && !vm.template && h("div", {}, h("dt", {}, "Last seen on"), h("dd", {}, seen.rough ? new Date(seen.at * 1000).toLocaleDateString("en", { dateStyle: "medium" }) : date(seen.at))),
-      vm.disks.length > 0 && h("div", {}, h("dt", {}, "Last backup"), h("dd", {}, S.backups.error ? "Not known" : last ? [date(last.created), ", ", checked(last)[0]] : "None"))));
+      vm.disks.length > 0 && h("div", {}, h("dt", {}, "Last backup"), h("dd", {}, S.backups.error ? "Not known" : last ? [date(last.created), ", ", checked(last)[0]] : doubt ? "None that is surely its own" : "None"))));
   } };
 }
 
@@ -91,7 +93,7 @@ export function vmPage(S, id, show) {
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm, false)));
     const fix = vm.problem && cure(vm), next = changes(vm), whys = [...(vm.problem ? [h("li", { class: "bad" }, vm.problem, fix && h("div", { class: "line" }, btn(fix.label, fix.run)))] : []), ...(next.length ? [h("li", { class: "plain" }, h("p", {}, `${off ? "It will start with" : "From its next start"}: ${next.join(", ")}.`),
       h("div", { class: "line" }, !off && btn("Restart now", () => ask(`Restart ${s.name}`, "Its system is asked to shut down, and it starts again with the new settings.", "Restart", a.reboot.run), "plain", { why: a.reboot?.why ?? (!a.reboot && "Resume it first") }), btn("Forget the change", () => attempt(dropNext(vm)), "plain", { why: a.edit.why })))] : [])];
-    why.replaceChildren(...whys);
+    why.replaceChildren(...whys, ...isolatedNotes(vm), ...restoredNotes(vm));
     note.hidden = !s.note;
     note.replaceChildren(panel("Note"), h("p", { class: "note" }, s.note ?? ""));
     about.textContent = [`Machine ${id}${S.base ? ` on ${S.name}` : ""}`, ...(s.tags ?? [])].join(", ");
@@ -101,7 +103,7 @@ export function vmPage(S, id, show) {
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
       ...s.networks.flatMap((c, i) => [
         [s.networks.length > 1 ? `Network card ${i + 1}` : "Network", [network(c), h("small", { class: "num" }, vm.macs[i])]],
-        ...cardLines(c), ...(c.forwards ?? []).map((f) => [`Port ${f.host}`, `to ${f.guest} in the machine`])]),
+        ...cardLines(c, vm.ipv6?.[i]), ...(c.forwards ?? []).map((f) => [`Port ${f.host}`, `to ${f.guest} in the machine`])]),
       ...guestLines(vm, links, (x) => nameOf(x, S)),
     ]));
     const add = () => attempt((async () => { await readyStorage(S); openDialog("Add disk", diskFields(S, 16), "Add", (f) => post(`${url}/disks`, readDisk(f))); })());
@@ -129,17 +131,19 @@ export function vmPage(S, id, show) {
   }
 
   function drawCopies(vm) {
-    const mine = S.backups.items.filter((b) => b.vm === id), b = vm.backup;
-    const key = JSON.stringify([b, mine.map((x) => [x.id, x.verified, x.trial?.outcome, x.copy]), vm.disks.length]);
+    const mine = ownBackups(vm), doubt = unknownBackups(vm).length, before = earlierBackups(vm).length, b = vm.backup;
+    const key = JSON.stringify([b, mine.map((x) => [x.id, x.verified, x.trial?.outcome, x.copy, x.protected_until, x.kept_because]), doubt, before, vm.disks.length]);
     if (key === copiesKey) return;
     const focused = copies.contains(document.activeElement);
     copiesKey = key;
     const x = actions(vm).backup;
     copies.replaceChildren(panel("Backups", btn(b ? "Cancel" : "Back up now", x.run, "plain", { why: x.why })),
       ...(b ? [h("p", { class: "use" }, ...usage(progress(b), b.total ? `${bytes(b.done)} of ${bytes(b.total)}` : "Preparing"))] : []),
-      mine.length ? h("ul", {}, mine.slice(0, 6).map((c) => h("li", {}, h("span", { class: "grow" }, date(c.created), h("small", {}, checked(c))), menuButton(() => backupMenu(c), `Actions for ${c.id}`))))
-        : b ? "" : h("p", { class: "muted" }, "None yet"),
-      mine.length > 6 ? h("p", {}, h("a", { href: `${S.link}/backups` }, `All ${mine.length}`)) : "");
+      mine.length ? h("ul", {}, mine.slice(0, 6).map((c) => h("li", {}, h("span", { class: "grow" }, date(c.created), h("small", {}, checked(c))), menuButton(() => backupMenu(c, S), `Actions for ${c.id}`))))
+        : b || doubt ? "" : h("p", { class: "muted" }, "None yet"),
+      mine.length > 6 ? h("p", {}, h("a", { href: `${S.link}/backups` }, `All ${mine.length}`)) : "",
+      doubt ? h("p", { class: "muted" }, `${doubt}${mine.length ? " more" : ""} may be of an earlier machine ${id}. `, everywhere("administrator") && reached(S) && btn("Say whose they are…", () => claim(vm), "plain")) : "",
+      before ? h("p", { class: "muted" }, h("a", { href: `${S.link}/backups` }, `${before} of another machine ${id}`)) : "");
     if (focused) copies.querySelector("button")?.focus();
   }
 
@@ -197,7 +201,7 @@ export function vmPage(S, id, show) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`${url}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([S.state, S.limit, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawSystem(vm);
       drawCopies(vm);

@@ -25,7 +25,7 @@ use axum::{
 use futures_util::{StreamExt, stream};
 use hyper::{body::Incoming, client::conn::http1 as client, server::conn::http1 as server, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
@@ -573,6 +573,7 @@ async fn pass_on(app: &App, mut req: Request) -> Result<Response> {
 async fn relay(node: &str, path: &str, changes: bool, res: hyper::Response<Incoming>) -> std::result::Result<Response, (Error, bool)> {
     let (status, not_ours) = (res.status(), || (Error { status: StatusCode::BAD_GATEWAY, message: format!("{node} sent an answer that is not understood") }, true));
     let kind = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let (name, size) = (res.headers().get(header::CONTENT_DISPOSITION).cloned(), res.headers().get(header::CONTENT_LENGTH).cloned());
     let body = Body::new(res.into_body());
     if status.is_success() {
         // Only what the interface uses: a page of another node must never run as one of this.
@@ -583,6 +584,15 @@ async fn relay(node: &str, path: &str, changes: bool, res: hyper::Response<Incom
                 let (kind, end) = if k == "text/csv" { ("text/csv; charset=utf-8", "csv") } else { ("application/x-ndjson", "jsonl") };
                 let name = format!("attachment; filename=\"oxhive-audit-{node}.{end}\"");
                 return Ok(([(header::CONTENT_TYPE, kind.to_string()), (header::CONTENT_DISPOSITION, name)], patient(body, MAX_EXPORT, IDLE, None)).into_response());
+            }
+            // Files of the machines, with whatever name and contents their guests gave them.
+            Some("application/octet-stream") if path.starts_with("/backups/") && path.contains("/files/") => {
+                let name = name.filter(|n| n.as_bytes().starts_with(b"attachment;")).unwrap_or(HeaderValue::from_static("attachment"));
+                let mut out = ([(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")), (header::CONTENT_DISPOSITION, name)], patient(body, u64::MAX, IDLE, None)).into_response();
+                if let Some(size) = size {
+                    out.headers_mut().insert(header::CONTENT_LENGTH, size);
+                }
+                return Ok(out);
             }
             Some("text/csv") if path == "/advice/report" => {
                 let name = format!("attachment; filename=\"oxhive-report-{node}.csv\"");
@@ -620,11 +630,10 @@ type Clean = fn(Value) -> Option<Value>;
 
 /// What is asked of each node, how often, and what makes sense of it. The second one tells whether
 /// the node is there.
-const KINDS: [(&str, Duration, Clean); 9] = [
+const KINDS: [(&str, Duration, Clean); 8] = [
     ("node", Duration::from_secs(2), clean_node),
     ("vms", Duration::from_secs(2), clean_vms),
     ("tasks", Duration::from_secs(2), clean_tasks),
-    ("history", Duration::from_secs(4), clean_history),
     ("alerts", Duration::from_secs(15), Some),
     ("modules", Duration::from_secs(15), Some),
     ("nodes", Duration::from_secs(15), Some),
@@ -633,7 +642,7 @@ const KINDS: [(&str, Duration, Clean); 9] = [
 ];
 const VMS: usize = 1;
 /// The ones that are only good while they are recent.
-const HEALTH: usize = 4;
+const HEALTH: usize = 3;
 
 /// What is known now of every paired node. It never waits for them: whatever is old is asked again
 /// for the next time, once at a time.
@@ -841,27 +850,6 @@ fn clean_tasks(v: Value) -> Option<Value> {
     serde_json::to_value(all).ok()
 }
 
-#[derive(Serialize, Deserialize)]
-struct History {
-    interval: u32,
-    node: Usage,
-    vms: BTreeMap<u32, Usage>,
-}
-#[derive(Serialize, Deserialize)]
-struct Usage {
-    cpu: Vec<f32>,
-    memory: Vec<f32>,
-}
-
-fn clean_history(v: Value) -> Option<Value> {
-    let h = History::deserialize(&v).ok()?;
-    // Whole numbers are enough for a chart of this size, and travel to the browser every time.
-    let line = |l: &[f32]| l[l.len().saturating_sub(120)..].iter().map(|x| x.clamp(0.0, 100.0).round() as u32).collect::<Vec<_>>();
-    let usage = |u: &Usage| json!({ "cpu": line(&u.cpu), "memory": line(&u.memory) });
-    let vms: BTreeMap<u32, Value> = h.vms.iter().map(|(id, u)| (*id, usage(u))).collect();
-    Some(json!({ "interval": h.interval.max(1), "node": usage(&h.node), "vms": vms }))
-}
-
 #[derive(Deserialize)]
 #[allow(dead_code)]
 struct LocationShape {
@@ -965,9 +953,6 @@ mod tests {
             assert!(without(path, with).is_none(), "{path}");
         }
         assert!(clean_vms(json!([vm, vm])).is_none() && clean_vms(json!({})).is_none());
-        let long = json!({ "interval": 0, "node": { "cpu": vec![500.0; 1000], "memory": [] }, "vms": {} });
-        let h = clean_history(long).unwrap();
-        assert_eq!((h["node"]["cpu"].as_array().unwrap().len(), &h["node"]["cpu"][0], &h["interval"]), (120, &json!(100), &json!(1)));
         assert_eq!(tidy("a\r\nb\u{202e}c"), "a  b c");
         assert!(clean_backups(json!([])).is_none() && clean_backups(json!({ "items": 1, "unreadable": [] })).is_none());
     }
