@@ -1,0 +1,443 @@
+//! What each route demands, checked in a single place, and the routes about users.
+
+use crate::api::App;
+use crate::auth::{Auth, Identity};
+use crate::error::{Error, Result};
+use crate::tasks::Task;
+use crate::users::{Access, Role::{self, *}};
+use axum::{
+    Json,
+    extract::{ConnectInfo, MatchedPath, Path, RawPathParams, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+pub enum Need {
+    /// Anyone who proved who they are.
+    Known,
+    /// Only from the browser: a token must not make others, or it would outlive its revocation.
+    Session,
+    /// Administrators of everything, and only from the browser.
+    Users,
+    /// The role is enough: the handler shows only the machines the user sees.
+    Some(Role),
+    /// The role, over every machine and the node itself.
+    Node(Role),
+    /// The role, over the machine `{id}`.
+    Vm(Role),
+    /// The role, over the machine that `{backup}` belongs to.
+    Backup(Role),
+}
+use Need::{Backup, Known, Node, Session, Vm};
+
+/// Deny by default: whatever is not here is refused.
+pub const RULES: &[(&str, &str, Need)] = &[
+    ("GET", "/me", Known),
+    ("POST", "/logout", Known),
+    ("PUT", "/account/password", Session),
+    ("POST", "/account/totp", Session),
+    ("PUT", "/account/totp", Session),
+    ("DELETE", "/account/totp", Session),
+    ("GET", "/account/tokens", Session),
+    ("POST", "/account/tokens", Session),
+    ("DELETE", "/account/tokens/{token}", Session),
+    ("GET", "/users", Need::Users),
+    ("POST", "/users", Need::Users),
+    ("PUT", "/users/{name}", Need::Users),
+    ("DELETE", "/users/{name}", Need::Users),
+    ("DELETE", "/users/{name}/totp", Need::Users),
+    ("GET", "/node", Need::Some(Viewer)),
+    ("GET", "/history", Need::Some(Viewer)),
+    // It lists machines of every node.
+    ("GET", "/cluster", Node(Viewer)),
+    ("PUT", "/cluster/nodes/{id}/maintenance", Node(Administrator)),
+    ("GET", "/modules", Node(Viewer)),
+    ("GET", "/vms", Need::Some(Viewer)),
+    ("POST", "/vms", Node(Administrator)),
+    ("GET", "/vms/{id}", Vm(Viewer)),
+    ("PUT", "/vms/{id}", Vm(Administrator)),
+    ("DELETE", "/vms/{id}", Vm(Administrator)),
+    ("POST", "/vms/{id}/power/{action}", Vm(Operator)),
+    ("POST", "/vms/{id}/disks", Vm(Administrator)),
+    ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
+    ("GET", "/vms/{id}/snapshots", Vm(Viewer)),
+    ("POST", "/vms/{id}/snapshots", Vm(Operator)),
+    ("DELETE", "/vms/{id}/snapshots/{name}", Vm(Operator)),
+    ("POST", "/vms/{id}/snapshots/{name}/rollback", Vm(Operator)),
+    ("POST", "/vms/{id}/backups", Vm(Operator)),
+    ("POST", "/vms/{id}/backups/cancel", Vm(Operator)),
+    ("GET", "/backups", Need::Some(Viewer)),
+    ("PUT", "/backups/policy", Node(Administrator)),
+    // The last line of defence of a machine: an operator can make them, not destroy them.
+    ("DELETE", "/backups/{backup}", Backup(Administrator)),
+    ("POST", "/backups/{backup}/verify", Backup(Operator)),
+    // It creates a machine, and the ids in use would tell which others exist.
+    ("POST", "/backups/{backup}/restore", Node(Operator)),
+    // Whatever the guest has on screen may be private.
+    ("GET", "/vms/{id}/screen", Vm(Operator)),
+    ("POST", "/vms/{id}/input", Vm(Operator)),
+    ("GET", "/isos", Need::Some(Viewer)),
+    ("PUT", "/isos/{name}", Node(Administrator)),
+    ("DELETE", "/isos/{name}", Node(Administrator)),
+    ("GET", "/tasks", Need::Some(Viewer)),
+    ("GET", "/tasks/{id}", Need::Some(Viewer)),
+];
+
+tokio::task_local! {
+    static ME: Arc<Identity>;
+}
+
+/// Who makes the current request. Only inside the routes behind `authorize`.
+pub fn me() -> Arc<Identity> {
+    ME.with(Arc::clone)
+}
+
+pub fn session_token(h: &HeaderMap) -> Option<&str> {
+    h.get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(crate::api::COOKIE)?.strip_prefix('='))
+}
+
+pub fn bearer(h: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = h.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+}
+
+/// With a token the cookie is not even looked at: it skipped the check against other sites.
+fn identify(auth: &Auth, h: &HeaderMap) -> Option<Identity> {
+    match bearer(h) {
+        Some(t) => auth.by_token(t),
+        None => auth.by_session(session_token(h)?),
+    }
+}
+
+pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPathParams, req: Request, next: Next) -> Response {
+    let Some(who) = identify(&app.auth, req.headers()) else {
+        return Error { status: StatusCode::UNAUTHORIZED, message: "Log in first".into() }.into_response();
+    };
+    let param = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
+    let method = if req.method() == "HEAD" { "GET" } else { req.method().as_str() };
+    let path = path.as_str().strip_prefix("/api").unwrap_or_default();
+    let need = RULES.iter().find(|(m, p, _)| *m == method && *p == path).map(|(_, _, n)| n);
+    if let Err(e) = check(&app, &who, need, param).await {
+        return e.into_response();
+    }
+    ME.scope(Arc::new(who), next.run(req)).await
+}
+
+/// What a user does not see answers exactly like what does not exist.
+async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, param: impl Fn(&str) -> Option<&'a str>) -> Result<()> {
+    let refuse = |m: &str| Err(Error { status: StatusCode::FORBIDDEN, message: m.into() });
+    let access = &who.access;
+    let role = match need {
+        None => return refuse("This route is not open to anyone"),
+        Some(Known) => return Ok(()),
+        Some(Session | Need::Users) if who.session.is_none() => return refuse("This cannot be done with a token"),
+        Some(Session) => return Ok(()),
+        Some(Need::Some(role)) => role,
+        Some(Need::Users) if access.everywhere() => &Administrator,
+        Some(Node(role)) if access.everywhere() => role,
+        Some(Need::Users | Node(_)) => return refuse("You only have access to some machines"),
+        Some(Vm(role)) => {
+            let id = param("id").unwrap_or_default();
+            if !id.parse().is_ok_and(|id| access.sees(id)) {
+                return Err(Error::not_found(format!("Machine {id} does not exist")));
+            }
+            role
+        }
+        Some(Backup(role)) => {
+            let id = param("backup").unwrap_or_default();
+            if !access.everywhere() && !backup_owner(app, id).await.is_some_and(|vm| access.sees(vm)) {
+                return Err(Error::not_found("That backup does not exist"));
+            }
+            role
+        }
+    };
+    if access.role < *role {
+        return refuse("Your role does not allow this");
+    }
+    Ok(())
+}
+
+async fn backup_owner(app: &App, id: &str) -> Option<u32> {
+    let all = app.manager.backups().await.ok()?;
+    owner_of(all["items"].as_array()?.iter().find(|b| b["id"] == id)?, "vm")
+}
+
+fn owner_of(v: &Value, key: &str) -> Option<u32> {
+    v[key].as_u64()?.try_into().ok()
+}
+
+// ---- Lists, reduced to what the user sees ----
+
+/// The load of the whole node would give away that there are other machines.
+pub async fn node(State(app): State<App>) -> Json<Value> {
+    let mut v = app.manager.node();
+    if !me().access.everywhere() {
+        (v["cpu_percent"], v["memory_used"]) = (Value::Null, Value::Null);
+    }
+    Json(v)
+}
+
+pub async fn history(State(app): State<App>) -> Json<Value> {
+    let (mut v, access) = (app.manager.history(), &me().access);
+    if !access.everywhere() {
+        v["node"] = json!({ "cpu": [], "memory": [] });
+        if let Some(vms) = v["vms"].as_object_mut() {
+            vms.retain(|id, _| id.parse().is_ok_and(|id| access.sees(id)));
+        }
+    }
+    Json(v)
+}
+
+fn show_vm(mut v: Value, access: &Access) -> Value {
+    if !owner_of(&v, "address_of").is_none_or(|id| access.sees(id)) {
+        v["address_of"] = Value::Null;
+    }
+    v
+}
+
+pub async fn vms(State(app): State<App>) -> Result<Json<Vec<Value>>> {
+    let access = &me().access;
+    let all = app.manager.list().iter().map(serde_json::to_value).collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(Json(all.into_iter().filter(|v| owner_of(v, "id").is_some_and(|id| access.sees(id))).map(|v| show_vm(v, access)).collect()))
+}
+
+pub async fn vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Value>> {
+    Ok(Json(show_vm(serde_json::to_value(app.manager.view(id)?)?, &me().access)))
+}
+
+pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
+    let (mut v, access) = (app.manager.backups().await?, &me().access);
+    if !access.everywhere() {
+        (v["location"], v["beside_machines"], v["unreadable"]) = (Value::Null, json!(false), json!([]));
+        if let Some(items) = v["items"].as_array_mut() {
+            items.retain(|b| owner_of(b, "vm").is_some_and(|id| access.sees(id)));
+            // What was not added is already in the backup of someone else.
+            items.iter_mut().for_each(|b| b["added"] = Value::Null);
+        }
+    }
+    Ok(Json(v))
+}
+
+pub async fn tasks(State(app): State<App>) -> Json<Vec<Task>> {
+    let me = me();
+    let seen = |t: &Task| me.access.everywhere() || t.vm.map_or(t.user == me.user, |id| me.access.sees(id));
+    Json(app.tasks.list().into_iter().filter(seen).collect())
+}
+
+/// Also whatever the user started: after deleting a machine it is no longer on their list.
+pub async fn task(State(app): State<App>, Path(id): Path<u64>) -> Result<Json<Task>> {
+    let me = me();
+    let seen = |t: &Task| me.access.everywhere() || t.user == me.user || t.vm.is_some_and(|id| me.access.sees(id));
+    app.tasks.get(id).filter(seen).map(Json).ok_or_else(|| Error::not_found("That task does not exist"))
+}
+
+// ---- Users and my account ----
+
+/// Runs it where it may block and, if it goes well, leaves it in the log.
+async fn change<T: Send + 'static>(app: &App, f: impl FnOnce(&Auth, &Identity) -> Result<(String, T)> + Send + 'static) -> Result<T> {
+    let (auth, me) = (app.auth.clone(), me());
+    let user = me.user.clone();
+    let (action, out) = tokio::task::spawn_blocking(move || f(&auth, &me)).await??;
+    app.tasks.spawn(&action, None, &user, async { Ok(()) });
+    Ok(out)
+}
+
+type Address = ConnectInfo<SocketAddr>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewPassword {
+    current: String,
+    new: String,
+}
+
+pub async fn change_password(State(app): State<App>, ConnectInfo(addr): Address, Json(b): Json<NewPassword>) -> Result<StatusCode> {
+    change(&app, move |auth, me| Ok(("change own password".into(), auth.change_password(addr.ip(), me, &b.current, &b.new)?))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proof {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: String,
+}
+
+pub async fn begin_enrol(State(app): State<App>, ConnectInfo(addr): Address, Json(b): Json<Proof>) -> Result<Json<Value>> {
+    let (auth, me) = (app.auth.clone(), me());
+    Ok(Json(tokio::task::spawn_blocking(move || auth.begin_enrol(addr.ip(), &me, &b.password)).await??))
+}
+
+pub async fn enrol(State(app): State<App>, Json(b): Json<Proof>) -> Result<Json<Value>> {
+    let codes = change(&app, move |auth, me| Ok(("turn on own second factor".into(), auth.enrol(me, &b.code)?))).await?;
+    Ok(Json(json!({ "recovery": codes })))
+}
+
+pub async fn end_second_factor(State(app): State<App>, ConnectInfo(addr): Address, Json(b): Json<Proof>) -> Result<StatusCode> {
+    change(&app, move |auth, me| Ok(("turn off own second factor".into(), auth.end_second_factor(addr.ip(), me, &b.password, &b.code)?))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn tokens(State(app): State<App>) -> Json<Vec<Value>> {
+    Json(app.auth.tokens(&me().user))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewToken {
+    password: String,
+    name: String,
+    /// Null for one that does not expire.
+    #[serde(deserialize_with = "Option::deserialize")]
+    days: Option<u32>,
+    access: Access,
+}
+
+/// An id that is free today would silently give access to whatever machine takes it later.
+fn check_vms(app: &App, who: &Access, access: &Access) -> Result<()> {
+    for id in access.vms.iter().flatten() {
+        if !who.sees(*id) || app.manager.view(*id).is_err() {
+            return Err(Error::bad(format!("Machine {id} does not exist")));
+        }
+    }
+    Ok(())
+}
+
+pub async fn create_token(State(app): State<App>, ConnectInfo(addr): Address, Json(b): Json<NewToken>) -> Result<(StatusCode, Json<Value>)> {
+    check_vms(&app, &me().access, &b.access)?;
+    let token = change(&app, move |auth, me| {
+        let token = auth.create_token(addr.ip(), me, &b.password, &b.name, b.days, b.access)?;
+        Ok((format!("create API token {}", b.name), token))
+    })
+    .await?;
+    Ok((StatusCode::OK, Json(json!({ "token": token }))))
+}
+
+pub async fn revoke_token(State(app): State<App>, Path(id): Path<String>) -> Result<StatusCode> {
+    change(&app, move |auth, me| Ok((format!("revoke API token {}", auth.revoke_token(&me.user, &id)?), ()))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn users(State(app): State<App>) -> Json<Vec<Value>> {
+    Json(app.auth.users())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewUser {
+    name: String,
+    password: String,
+    access: Access,
+}
+
+pub async fn create_user(State(app): State<App>, Json(b): Json<NewUser>) -> Result<StatusCode> {
+    check_vms(&app, &me().access, &b.access)?;
+    change(&app, move |auth, _| Ok((format!("create user {}", b.name), auth.create_user(&b.name, &b.password, b.access)?))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserChange {
+    access: Access,
+    disabled: bool,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// Your own secrets are changed in your account, which asks for the current password.
+fn not_mine(name: &str) -> Result<()> {
+    if me().user == name {
+        return Err(Error::bad("Change your own password and second factor in your account"));
+    }
+    Ok(())
+}
+
+pub async fn update_user(State(app): State<App>, Path(name): Path<String>, Json(b): Json<UserChange>) -> Result<StatusCode> {
+    check_vms(&app, &me().access, &b.access)?;
+    if b.password.is_some() {
+        not_mine(&name)?;
+    }
+    change(&app, move |auth, _| Ok((format!("change user {name}"), auth.update_user(&name, b.access, b.disabled, b.password.as_deref())?))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete_user(State(app): State<App>, Path(name): Path<String>) -> Result<StatusCode> {
+    change(&app, move |auth, _| Ok((format!("delete user {name}"), auth.delete_user(&name)?))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn reset_second_factor(State(app): State<App>, Path(name): Path<String>) -> Result<StatusCode> {
+    not_mine(&name)?;
+    change(&app, move |auth, _| Ok((format!("turn off the second factor of {name}"), auth.reset_second_factor(&name)?))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `.route(...)` behind `authorize`, as `METHOD /path`, read from the source because
+    /// a router cannot be asked for its routes.
+    fn routes(source: &str) -> Vec<String> {
+        let start = source.find("let private = Router::new()").unwrap();
+        let end = start + source[start..].find(".route_layer(").unwrap();
+        let mut out = vec![];
+        for r in source[start..end].split(".route(").skip(1) {
+            let path = r.split('"').nth(1).unwrap();
+            let handlers = &r[r.find("\",").unwrap() + 2..];
+            // Only the calls that are not inside another one: get(...).post(...)
+            let (mut depth, mut word, before) = (0, String::new(), out.len());
+            for c in handlers.chars() {
+                match c {
+                    '(' => {
+                        if depth == 0 && !["layer", "disable"].contains(&word.as_str()) {
+                            assert!(["get", "post", "put", "delete", "patch"].contains(&word.as_str()), "{path}: unknown method {word}");
+                            out.push(format!("{} {path}", word.to_uppercase()));
+                        }
+                        depth += 1;
+                    }
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                if depth < 0 {
+                    break;
+                }
+                if c.is_alphanumeric() || c == '_' { word.push(c) } else { word.clear() }
+            }
+            assert!(out.len() > before, "{path} has no methods");
+        }
+        out
+    }
+
+    #[test]
+    fn every_route_declares_what_it_needs() {
+        let mut routes = routes(include_str!("api.rs"));
+        let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
+        routes.sort();
+        rules.sort();
+        assert_eq!(routes, rules, "api.rs on the left, RULES on the right");
+        rules.dedup();
+        assert_eq!(rules.len(), RULES.len(), "a rule is repeated");
+        for (_, path, need) in RULES {
+            match need {
+                Vm(_) => assert!(path.starts_with("/vms/{id}"), "{path}"),
+                Backup(_) => assert!(path.contains("{backup}"), "{path}"),
+                // Without looking at the id it would be open to those who do not see it.
+                Known | Session | Need::Some(_) => assert!(!path.contains("/vms/{") && !path.contains("{backup}"), "{path}"),
+                Node(_) | Need::Users => {}
+            }
+        }
+    }
+}

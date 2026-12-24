@@ -7,3 +7,6 @@ pub mod modules;
 pub mod qemu;
 pub mod qmp;
 pub mod tasks;
+pub mod users;
+pub mod users_api;
+pub mod users_totp;

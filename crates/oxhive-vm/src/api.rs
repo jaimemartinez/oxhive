@@ -1,11 +1,12 @@
 //! REST API and interface files.
 
-use crate::auth::{Auth, Login, SESSION_SECS, USER};
+use crate::auth::{Auth, Login, SESSION_SECS};
 use crate::error::{Error, Result};
-use crate::manager::{Input, Manager, Policy, Snapshot, VmView};
+use crate::manager::{Input, Manager, Policy, Snapshot};
 use crate::model::{Disk, Settings, check_iso_name};
 use crate::modules::Modules;
-use crate::tasks::{Task, Tasks};
+use crate::tasks::Tasks;
+use crate::users_api::{self, authorize, bearer, me, session_token};
 use axum::{
     Json, Router,
     body::Body,
@@ -22,7 +23,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
-const COOKIE: &str = "oxhive_session";
+pub const COOKIE: &str = "oxhive_session";
 /// Header required for changes: another site cannot send it without CORS permission.
 pub const CSRF_HEADER: &str = "x-oxhive";
 
@@ -34,7 +35,7 @@ pub struct App {
     pub modules: Arc<Modules>,
 }
 
-type Accepted = (StatusCode, Json<Value>);
+pub type Accepted = (StatusCode, Json<Value>);
 
 impl App {
     /// Runs an operation as a task and answers with its id.
@@ -42,22 +43,23 @@ impl App {
     where
         F: Future<Output = Result<()>> + Send + 'static,
     {
-        let id = self.tasks.spawn(action, vm, USER, work(self.manager.clone()));
+        let id = self.tasks.spawn(action, vm, &me().user, work(self.manager.clone()));
         (StatusCode::ACCEPTED, Json(json!({ "task": id })))
     }
 }
 
 pub fn router(app: App) -> Router {
+    // Each one needs its line in `users_api::RULES`, or it is refused.
     let private = Router::new()
-        .route("/me", get(async || Json(json!({ "user": USER }))))
+        .route("/me", get(async |State(a): State<App>| Json(a.auth.me(&me()))))
         .route("/logout", post(logout))
-        .route("/node", get(async |State(a): State<App>| Json(a.manager.node())))
-        .route("/history", get(async |State(a): State<App>| Json(a.manager.history())))
+        .route("/node", get(users_api::node))
+        .route("/history", get(users_api::history))
         .route("/cluster", get(async |State(a): State<App>| Json(a.modules.cluster().await)))
         .route("/cluster/nodes/{id}/maintenance", put(maintenance))
         .route("/modules", get(async |State(a): State<App>| Json(a.modules.supervisor().await)))
-        .route("/vms", get(async |State(a): State<App>| Json(a.manager.list())).post(create_vm))
-        .route("/vms/{id}", get(get_vm).put(update_vm).delete(delete_vm))
+        .route("/vms", get(users_api::vms).post(create_vm))
+        .route("/vms/{id}", get(users_api::vm).put(update_vm).delete(delete_vm))
         .route("/vms/{id}/power/{action}", post(power))
         .route("/vms/{id}/disks", post(add_disk))
         .route("/vms/{id}/disks/{index}/resize", post(resize_disk))
@@ -66,7 +68,7 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/snapshots/{name}/rollback", post(rollback_snapshot))
         .route("/vms/{id}/backups", post(backup_vm))
         .route("/vms/{id}/backups/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_backup(id).map(|_| StatusCode::NO_CONTENT)))
-        .route("/backups", get(async |State(a): State<App>| a.manager.backups().await.map(Json)))
+        .route("/backups", get(users_api::backups))
         .route("/backups/policy", put(backup_policy))
         .route("/backups/{backup}", delete(delete_backup))
         .route("/backups/{backup}/verify", post(verify_backup))
@@ -75,9 +77,16 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/input", post(input))
         .route("/isos", get(list_isos))
         .route("/isos/{name}", put(upload_iso).layer(DefaultBodyLimit::disable()).delete(delete_iso))
-        .route("/tasks", get(async |State(a): State<App>| Json(a.tasks.list())))
-        .route("/tasks/{id}", get(get_task))
-        .route_layer(middleware::from_fn_with_state(app.clone(), require_session));
+        .route("/tasks", get(users_api::tasks))
+        .route("/tasks/{id}", get(users_api::task))
+        .route("/account/password", put(users_api::change_password))
+        .route("/account/totp", post(users_api::begin_enrol).put(users_api::enrol).delete(users_api::end_second_factor))
+        .route("/account/tokens", get(users_api::tokens).post(users_api::create_token))
+        .route("/account/tokens/{token}", delete(users_api::revoke_token))
+        .route("/users", get(users_api::users).post(users_api::create_user))
+        .route("/users/{name}", put(users_api::update_user).delete(users_api::delete_user))
+        .route("/users/{name}/totp", delete(users_api::reset_second_factor))
+        .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
 
     let api = Router::new()
         .route("/login", post(login))
@@ -92,6 +101,7 @@ pub fn router(app: App) -> Router {
         .route("/app.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/app.js"))))
         .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
+        .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
         .layer(middleware::from_fn(security_headers))
@@ -119,32 +129,21 @@ async fn security_headers(req: Request, next: Next) -> Response {
 
 async fn require_csrf_header(req: Request, next: Next) -> Response {
     let read_only = matches!(*req.method(), Method::GET | Method::HEAD);
-    if !read_only && !req.headers().contains_key(CSRF_HEADER) {
+    // A browser only adds the cookie by itself, never a token.
+    if !read_only && bearer(req.headers()).is_none() && !req.headers().contains_key(CSRF_HEADER) {
         let message = format!("Missing header {CSRF_HEADER}");
         return Error { status: StatusCode::FORBIDDEN, message }.into_response();
     }
     next.run(req).await
 }
 
-fn session_token(h: &HeaderMap) -> Option<&str> {
-    h.get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
-}
-
-async fn require_session(State(app): State<App>, req: Request, next: Next) -> Response {
-    if session_token(req.headers()).is_some_and(|t| app.auth.valid(t)) {
-        return next.run(req).await;
-    }
-    Error { status: StatusCode::UNAUTHORIZED, message: "Log in first".into() }.into_response()
-}
-
 #[derive(Deserialize)]
 struct Credentials {
     user: String,
     password: String,
+    /// From the authenticator or a recovery one, for those who use a second factor.
+    #[serde(default)]
+    code: String,
 }
 
 async fn login(
@@ -153,20 +152,18 @@ async fn login(
     Json(c): Json<Credentials>,
 ) -> Result<Response> {
     let auth = app.auth.clone();
-    let result = tokio::task::spawn_blocking(move || auth.login(addr.ip(), &c.user, &c.password)).await??;
-    match result {
+    let user = c.user.clone();
+    let result = tokio::task::spawn_blocking(move || auth.login(addr.ip(), &c.user, &c.password, &c.code)).await??;
+    Ok(match result {
         Login::Ok(token) => {
             let cookie = format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECS}");
-            Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "user": USER }))).into_response())
+            ([(header::SET_COOKIE, cookie)], Json(json!({ "user": user }))).into_response()
         }
-        Login::Denied => {
-            Err(Error { status: StatusCode::UNAUTHORIZED, message: "Wrong user or password".into() })
+        Login::NeedsCode => {
+            let body = json!({ "error": "Enter the code from your authenticator", "second_factor": true });
+            (StatusCode::UNAUTHORIZED, Json(body)).into_response()
         }
-        Login::TooMany => Err(Error {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            message: "Too many attempts; wait a few minutes".into(),
-        }),
-    }
+    })
 }
 
 async fn logout(State(app): State<App>, headers: HeaderMap) -> impl IntoResponse {
@@ -237,10 +234,6 @@ async fn create_vm(State(app): State<App>, Json(b): Json<NewVm>) -> Result<Accep
     Ok(app.run("create", b.id, |m| async move { m.create(b.id, b.settings, b.disks).await.map(drop) }))
 }
 
-async fn get_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<VmView>> {
-    Ok(Json(app.manager.view(id)?))
-}
-
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Accepted> {
     app.manager.view(id)?;
     s.validate()?;
@@ -249,7 +242,11 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Se
 
 async fn delete_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("delete", Some(id), |m| async move { m.delete(id).await }))
+    let auth = app.auth.clone();
+    Ok(app.run("delete", Some(id), |m| async move {
+        m.delete(id).await?;
+        tokio::task::spawn_blocking(move || auth.forget_vm(id)).await?
+    }))
 }
 
 async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) -> Result<Accepted> {
@@ -387,8 +384,4 @@ async fn delete_iso(State(app): State<App>, Path(name): Path<String>) -> Result<
     }
     tokio::fs::remove_file(path).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_task(State(app): State<App>, Path(id): Path<u64>) -> Result<Json<Task>> {
-    app.tasks.get(id).map(Json).ok_or_else(|| Error::not_found("That task does not exist"))
 }

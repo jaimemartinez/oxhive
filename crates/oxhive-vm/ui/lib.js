@@ -41,6 +41,7 @@ const ICONS = {
   edit: "M3 13l.6-2.6L10.8 3.2l2 2-7.2 7.2z",
   save: "M2.5 9.5v4h11v-4M8 2v7.5M5 6.5l3 3 3-3",
   trash: "M3 4.5h10M6 4.5v-2h4v2M4.5 4.5l.5 9h6l.5-9",
+  user: "M8 2.5a2.7 2.7 0 100 5.4 2.7 2.7 0 000-5.4zM2.8 13.5c.4-2.6 2.5-4 5.2-4s4.8 1.4 5.2 4",
   more: "M3.1 8a.4.4 0 10.8 0 .4.4 0 10-.8 0zM7.6 8a.4.4 0 10.8 0 .4.4 0 10-.8 0zM12.1 8a.4.4 0 10.8 0 .4.4 0 10-.8 0z",
   plus: "M8 3v10M3 8h10",
   search: "M7 2.5a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM10.3 10.3L14 14",
@@ -69,9 +70,9 @@ export async function api(path, { method = "GET", body } = {}) {
   }
   if (!res.ok) {
     const text = await res.text();
-    let message = text;
-    try { message = JSON.parse(text).error; } catch { /* not JSON */ }
-    throw new Error(message || `Error ${res.status}`);
+    let data = {};
+    try { data = JSON.parse(text); } catch { /* not JSON */ }
+    throw Object.assign(new Error(data.error || text || `Error ${res.status}`), { data });
   }
   if (res.status === 204 || res.status === 201) return null;
   return res.headers.get("content-type")?.includes("json") ? res.json() : res.blob();

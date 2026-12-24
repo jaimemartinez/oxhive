@@ -26,11 +26,18 @@ To use only the VM manager: `cargo run --release -p oxhive-vm -- serve`.
 
 Open http://127.0.0.1:8080. On first start, the `admin` password is printed to
 `.oxhive/logs/vm.log` (or to the terminal, if you run `oxhive-vm` directly).
+Add other users in "Users"; the second factor and the API tokens (`Authorization: Bearer`) are in
+"My account". If you lose access, stop Oxhive and run
+`oxhive-vm passwd --user NAME --drop-second-factor`.
 Data is stored in `.oxhive` in your home folder (change it with `--data`).
 
 ## Limitations
 
-- One user, no roles. No built-in HTTPS: use a proxy to reach it from other machines.
+- Each user has a role (viewer, operator or administrator) over everything or over a list of VMs.
+  There is no single sign-on (OIDC), and groups do not exist yet. The key of the second factor is
+  shown as text, without a QR code.
+- Login attempts are limited by address: behind a proxy, everyone shares the same limit.
+- No built-in HTTPS: use a proxy to reach it from other machines.
 - On Windows, QEMU is controlled through a 127.0.0.1 port without a password, so other
   programs on the same machine could control the VMs. Linux uses a private socket.
 - On Windows, VMs with legacy BIOS run without acceleration, because WHPX stops with it.
