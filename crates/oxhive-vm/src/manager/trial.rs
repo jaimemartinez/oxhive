@@ -415,7 +415,7 @@ impl Manager {
         };
         // With its own TPM: without it, an encrypted system would not start. It ends with the test.
         let _tpm = match &self.tools.swtpm {
-            Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, &dir.0).await?),
+            Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, &dir.0, self.tools.confine).await?),
             _ => None,
         };
         let args = |qmp: &Endpoint| {
@@ -425,14 +425,14 @@ impl Manager {
             a.extend(["-action", "reboot=shutdown,shutdown=pause,panic=pause", "-device", "pvpanic-pci"].map(String::from));
             a
         };
-        let mut q = self.launch_helper(&dir.0, args).await?;
+        let mut q = self.launch_helper(&dir.0, &reach::machine(&vm, &dir.0, &drives, &self.iso_dir(), code, &self.accel)?, args).await?;
         let mut witness = Witness { expected: b.meta.config[AT_REST] == true, ..Default::default() };
         #[cfg(test)]
         {
             witness.fake = self.trials.fake.lock().unwrap().clone();
         }
         let seen = watch(&mut q, &busy, wait, &mut witness).await;
-        let file = dir.0.join("screen.png");
+        let file = reach::screen(&dir.0);
         let shot = q.exec("screendump", Some(json!({ "filename": file.to_string_lossy(), "format": "png" }))).await;
         let picture = shot.ok().and_then(|_| std::fs::read(&file).ok());
         // Nothing of it has to be kept.
@@ -562,9 +562,11 @@ mod tests {
     }
 
     async fn backup_with(lab: &Lab, sector: &[u8]) -> String {
-        std::fs::write(lab.1.join("sector"), sector).unwrap();
         lab.0.start(100).await.unwrap();
-        let path = lab.1.join("sector").to_string_lossy().replace('\\', "/");
+        // In the only folder where its QEMU can read something new.
+        let file = reach::aside(&lab.0.vm_dir(100)).join("sector");
+        std::fs::write(&file, sector).unwrap();
+        let path = file.to_string_lossy().replace('\\', "/");
         lab.guest(0, &format!("write -s {path} 0 512")).await;
         lab.0.stop(100).await.unwrap();
         lab.0.backup(100, false).await.unwrap();
@@ -699,13 +701,24 @@ mod tests {
         // What a server that died would leave: a hidden folder with its machine running.
         let dir = lab.1.join("vms/.restore-dead");
         std::fs::create_dir(&dir).unwrap();
-        let q = lab.0.launch_helper(&dir, |qmp| ["-display", "none", "-nic", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await.unwrap();
+        let q = lab.0.launch_helper(&dir, &Default::default(), |qmp| ["-display", "none", "-nic", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await.unwrap();
         let left = q.child.id().unwrap();
         assert!(lab.0.probe(left).is_some());
         let second = Lab::open(&lab.1);
         assert!(second.probe(left).is_none(), "closed by the next server");
         // Another program that has the same number now is left alone: here, this one.
         assert!(super::super::backup::end_stray(Pid::from_u32(std::process::id()), "qemu-system", |_| true));
+        // One caught before it becomes QEMU, still waiting for its order, is recognised too.
+        #[cfg(target_os = "linux")]
+        {
+            let name = super::super::backup::helper_name(&dir);
+            let mut early = crate::confine::launcher_command().args(["-name", &name]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+            let pid = Pid::from_u32(early.id().unwrap());
+            assert!(super::super::backup::end_stray(pid, "qemu-system", |a| a == "somebody else"));
+            assert!(early.try_wait().unwrap().is_none(), "it was not ours");
+            assert!(super::super::backup::end_stray(pid, "qemu-system", |a| a == name));
+            let _ = early.wait().await;
+        }
         only_the_machine(&lab).await;
     }
 

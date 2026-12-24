@@ -4,6 +4,7 @@ import { api, attempt, btn, bytes, field, h, mib, openDialog, plural, run, selec
 import { fleet } from "./nodes.js";
 import { namedFields, networkNames, readNamed } from "./networks.js";
 import { locationField, readLocation } from "./storage.js";
+import { readSeen, seenFields } from "./guest-tools.js";
 import { followFirmware, readSecurity, securityFields, securityMark } from "./security.js";
 
 export const post = (path, body) => run(path, { method: "POST", body });
@@ -123,7 +124,7 @@ export function readSettings(f, old) {
   return {
     name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Math.round(Number(f.get("memory")) * 1024),
     iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"), tags: readTags(f), ...(f.get("note")?.trim() && { note: f.get("note").replaceAll("\r\n", "\n").trim() }),
-    networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old),
+    networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old), screen: readSeen(f),
   };
 }
 
@@ -142,7 +143,7 @@ export function changes(vm) {
   const same = (x, y) => JSON.stringify(x) === JSON.stringify(y), firmware = (s) => (s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"), disc = (s) => s.iso ?? "no disc";
   return [a.cores !== b.cores && `${plural(b.cores, "core")} instead of ${a.cores}`, a.memory_mib !== b.memory_mib && `${mib(b.memory_mib)} of memory instead of ${mib(a.memory_mib)}`,
     a.iso !== b.iso && `${disc(b)} in the drive instead of ${disc(a)}`, a.boot !== b.boot && `boots first from ${b.boot === "disk" ? "the disk" : "the disc"}`, a.firmware !== b.firmware && `${firmware(b)} instead of ${firmware(a)}`,
-    !same(a.networks, b.networks) && "other network cards"].filter(Boolean);
+    !same(a.networks, b.networks) && "other network cards", !same(a.screen, b.screen) && "another screen or pointer"].filter(Boolean);
 }
 /** Also while it runs: what cannot change then waits for its next start. */
 export const editVm = (vm) => attempt((async () => {
@@ -156,6 +157,7 @@ export const editVm = (vm) => attempt((async () => {
     live && h("p", { class: "next" }, h("b", {}, "From its next start."), ` It is running with ${plural(now.cores, "core")} and ${mib(now.memory_mib)}. What you change below is kept, and used when it is shut down and started from here. Restarting from inside its system is not enough.`),
     group("Size", sizeFields(s, node)),
     group("Startup", startupFields(live ? vm : { ...vm, next: null }, node, isos)),
+    group("Screen", seenFields(s)),
     networkGroup(s.networks, vm.macs, node.bridge_supported, names),
   ], "Save", (f) => saveVm(vm, readSettings(f, s), live), { wide: true });
 })());

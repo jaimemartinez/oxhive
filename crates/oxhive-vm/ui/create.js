@@ -2,6 +2,7 @@
 // said before accepting. The disc can be uploaded on the way.
 
 import { api, attempt, btn, bytes, fail, field, h, openDialog, plural, select } from "./lib.js";
+import { seenFields } from "./guest-tools.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { networkNames } from "./networks.js";
 import { readyStorage } from "./storage.js";
@@ -14,14 +15,16 @@ import { NAME, autostartGroup, diskFields, group, networkGroup, post, readDisk, 
 export const makers = () => fleet.list().filter((N) => reached(N) && limitTo(N.limit, () => everywhere("administrator")));
 
 const SYSTEMS = {
-  linux: { label: "Linux or BSD", cores: 2, memory: 2, size: 32, bus: "virtio" },
+  linux: { label: "Linux or BSD", cores: 2, memory: 2, size: 32, bus: "virtio", card: "virtio", tools: true },
   // Its installer has no VirtIO drivers and refuses less than this.
-  win11: { label: "Windows 11", cores: 4, memory: 8, size: 80, bus: "sata", secure: true, tpm: true },
-  server: { label: "Windows Server", cores: 4, memory: 8, size: 80, bus: "sata", secure: true },
-  win10: { label: "Windows 10", cores: 2, memory: 4, size: 64, bus: "sata" },
+  win11: { label: "Windows 11", cores: 4, memory: 8, size: 80, bus: "sata", secure: true, tpm: true, tools: true, sound: true },
+  server: { label: "Windows Server", cores: 4, memory: 8, size: 80, bus: "sata", secure: true, tools: true },
+  win10: { label: "Windows 10", cores: 2, memory: 4, size: 64, bus: "sata", tools: true, sound: true },
   old: { label: "Another, or an old one", cores: 1, memory: 1, size: 16, bus: "sata", firmware: "bios" },
+  // They do not know USB, nor a video card newer than themselves.
+  ancient: { label: "From before 2000", cores: 1, memory: 0.125, size: 2, bus: "sata", firmware: "bios", card: "cirrus", pointer: "mouse" },
 };
-const windows = (s) => !["linux", "old"].includes(s);
+const windows = (s) => !["linux", "old", "ancient"].includes(s);
 /** What a disc carries, by its name: a guess that can be corrected. */
 function guess(disc) {
   const n = disc.toLowerCase();
@@ -103,7 +106,7 @@ export const newVm = (at) => attempt((async () => {
     const system = select("System", "system", Object.entries(SYSTEMS).map(([k, s]) => [k, s.label]), "linux");
     const warn = h("div", { class: "hints", role: "status" }), whole = h("p", { class: "muted", hidden: true }), summary = h("span", { class: "muted" });
     const more = h("details", { class: "more" }, h("summary", {}, "More settings ", summary), h("div", { class: "fields inner" },
-      group("Disk", diskFields(N)), group("Startup", startupFields(null, node)), networkGroup([{ mode: "user" }], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
+      group("Disk", diskFields(N)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup([{ mode: "user" }], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
     const start = h("label", { class: "check" }, h("input", { type: "checkbox", name: "start", value: "1", checked: true }), h("span", {}, "Start it when it is created"));
     const own = [system, sizeFields(null, node, 32), warn, more, start].flat();
     const name = field("Name", "name", { maxlength: 63, ...NAME, value: old, autocomplete: "off", oninput: (e) => { typed = Boolean(e.target.value); } });
@@ -116,6 +119,10 @@ export const newVm = (at) => attempt((async () => {
       put("memory", Math.min(s.memory, Math.max(1, Math.floor(node.memory_total / 2 ** 31))));
       put("size", s.size);
       put("bus", s.bus);
+      put("card", s.card ?? "standard");
+      put("pointer", s.pointer ?? "tablet");
+      put("tools", s.tools ? "on" : "");
+      put("sound", s.sound ? "on" : "");
       put("firmware", node.uefi_supported ? s.firmware ?? "uefi" : "bios");
       put("secure_boot", s.secure ? "on" : "");
       put("tpm", s.tpm ? "on" : "");

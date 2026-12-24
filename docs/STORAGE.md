@@ -191,7 +191,8 @@ with its volume, so the permission cannot end up on another one. Making a second
 own would have that danger, because the numbers of the devices are used again.
 
 The unit of `oxhive-vm` lets it use the devices of LVM and ZFS, because systemd cannot say which ones.
-What decides is still the owner of each one.
+What decides is still the owner of each one, and for the QEMU of each machine, its
+[confinement](CONFINEMENT.md): it only reaches its own volumes, and those of its template to read them.
 
 ### What was written before
 

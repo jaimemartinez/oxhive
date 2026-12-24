@@ -315,7 +315,7 @@
                 "description": "Address of its own, when it cannot come from the number of the machine. Never taken from a request."
               },
               "slot": {
-                "description": "Its address comes from here and not from its position, so that it does not change when another card is removed. A new card has none until it is saved.",
+                "description": "Its address comes from here and not from its position, so that it does not change when another card is removed. A new card has none until it is saved. If as many cards are saved as there were, those that come without it keep that of the card in their position.",
                 "maximum": 255,
                 "minimum": 0,
                 "type": [
@@ -1405,6 +1405,13 @@
         ],
         "type": "object"
       },
+      "Pointer": {
+        "enum": [
+          "tablet",
+          "mouse"
+        ],
+        "type": "string"
+      },
       "Policy": {
         "properties": {
           "every_hours": {
@@ -1499,6 +1506,18 @@
           "udp"
         ],
         "type": "string"
+      },
+      "Published": {
+        "properties": {
+          "sha256": {
+            "description": "The SHA-256 that its author published: what arrives with another one is not kept.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "PutAway": {
         "properties": {
@@ -1713,6 +1732,32 @@
         ],
         "type": "object"
       },
+      "Seen": {
+        "description": "What a machine is seen and used with. Without it, what machines had before it could be chosen.",
+        "properties": {
+          "card": {
+            "$ref": "#/components/schemas/VideoCard"
+          },
+          "pointer": {
+            "$ref": "#/components/schemas/Pointer"
+          },
+          "sound": {
+            "description": "A sound card, heard in the page by whoever asks.",
+            "type": "boolean"
+          },
+          "tools": {
+            "description": "A port for the tools that systems have for the clipboard and the size of the screen.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "card",
+          "pointer",
+          "tools",
+          "sound"
+        ],
+        "type": "object"
+      },
       "Settings": {
         "description": "The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).",
         "properties": {
@@ -1758,6 +1803,9 @@
           "note": {
             "description": "What whoever looks after it should know.",
             "type": "string"
+          },
+          "screen": {
+            "$ref": "#/components/schemas/Seen"
           },
           "secure_boot": {
             "description": "Firmware that only starts signed systems, with the keys of Microsoft.",
@@ -2075,6 +2123,14 @@
           "disabled"
         ],
         "type": "object"
+      },
+      "VideoCard": {
+        "enum": [
+          "standard",
+          "virtio",
+          "cirrus"
+        ],
+        "type": "string"
       }
     },
     "securitySchemes": {
@@ -4680,6 +4736,7 @@
             "schema": {
               "enum": [
                 "start",
+                "start-menu",
                 "stop",
                 "shutdown",
                 "reset",
@@ -5496,6 +5553,15 @@
             "in": "path",
             "name": "name",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The SHA-256 that its author published: what arrives with another one is not kept.",
+            "in": "query",
+            "name": "sha256",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -7167,6 +7233,38 @@
         ]
       }
     },
+    "/vms/{id}/console": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The live screen and keyboard of the machine, over a WebSocket ([how](SCREEN.md))",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/disks": {
       "post": {
         "description": "Needs: Administrator of the machine",
@@ -7729,6 +7827,7 @@
             "schema": {
               "enum": [
                 "start",
+                "start-menu",
                 "stop",
                 "shutdown",
                 "reset",
@@ -7755,7 +7854,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Change the power of machine `id`: `start`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot`",
+        "summary": "Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot`",
         "tags": [
           "Machines"
         ]
@@ -7900,6 +7999,38 @@
           }
         },
         "summary": "Change Secure Boot and TPM of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/serial": {
+      "get": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The serial port of the machine as text, over a WebSocket ([how](SCREEN.md))",
         "tags": [
           "Machines"
         ]

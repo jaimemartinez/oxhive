@@ -10,15 +10,18 @@ publish.workspace = true
 anyhow = "1"
 argon2 = "0.5"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 fs4 = { version = "1", default-features = false, features = ["sync"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std", "simd"] }
+miniz_oxide = "0.9"
 oxhive-backup = { path = "../oxhive-backup" }
 oxhive-box = { path = "../oxhive-box" }
 oxhive-files = { path = "../oxhive-files" }
+oxhive-store = { path = "../oxhive-store" }
 oxhive-volumes = { path = "../oxhive-volumes" }
 getrandom = "0.3"
 hmac = "0.13"
@@ -43,18 +46,22 @@ url = "2"
 x509-parser = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+oxhive-store = { path = "../oxhive-store" }
+landlock = "0.4"
 libc = "0.2"
+rustix = { version = "1", features = ["net", "process", "stdio", "thread"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
 oxhive-advice = { path = "../oxhive-advice" }
 oxhive-net = { path = "../oxhive-net" }
 oxhive-watch = { path = "../oxhive-watch" }
+tokio = { version = "1", features = ["test-util"] }
 reqwest = { version = "0.12", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 

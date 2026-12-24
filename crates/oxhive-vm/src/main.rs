@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use oxhive_vm::{api, audit::{self, Audit, Limits}, audit_api, auth, manager::{self, Manager, Places}, modules::Modules, networks::Net, qemu::{self, Tools}, tasks::Tasks, tls};
+use oxhive_vm::{api, audit::{self, Audit, Limits}, audit_api, auth, confine, manager::{self, Manager, Places}, modules::Modules, networks::Net, qemu::{self, Tools}, tasks::Tasks, tls};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,6 +51,9 @@ enum Cmd {
         /// Data folder of oxhive-cluster (default: `cluster` in the data folder)
         #[arg(long, env = "OXHIVE_CLUSTER_DATA")]
         cluster_dir: Option<PathBuf>,
+        /// Whether each QEMU and its helpers may only touch the files of their own machine (Linux)
+        #[arg(long, env = "OXHIVE_CONFINEMENT", value_enum, default_value_t)]
+        confinement: confine::Mode,
         /// Folder for the backups, better on another drive (default: `backups` in the data folder)
         #[arg(long, env = "OXHIVE_BACKUP_DIR")]
         backup_dir: Option<PathBuf>,
@@ -150,6 +153,29 @@ async fn stdin_closed() {
     let _ = rx.await;
 }
 
+fn main() -> Result<()> {
+    // Before there are other threads: what it gives up, it gives up for one.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == confine::LAUNCHER) {
+        confine::launcher::run();
+    }
+    manager::this_is_the_program();
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == oxhive_vm::guard::GUARD) {
+        oxhive_vm::guard::process::run();
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == confine::RELAY) {
+        confine::relay::run();
+    }
+    let cli = Cli::parse();
+    match &cli.command {
+        Cmd::Feed { request } => oxhive_vm::manager::feed::main(request),
+        Cmd::ReadFiles { request } => oxhive_files::main(request),
+        _ => serve(cli),
+    }
+}
+
 /// Two on the same data would damage it. The PID is for whoever has to close a server that hangs.
 fn lock(data: &Path) -> std::io::Result<std::fs::File> {
     use std::io::Write;
@@ -215,21 +241,6 @@ async fn node_is_leaving() -> bool {
     }
 }
 
-fn main() -> Result<()> {
-    manager::this_is_the_program();
-    // Before there are other threads, and without any of what the server needs.
-    #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).is_some_and(|a| a == oxhive_vm::guard::GUARD) {
-        oxhive_vm::guard::process::run();
-    }
-    let cli = Cli::parse();
-    match &cli.command {
-        Cmd::Feed { request } => oxhive_vm::manager::feed::main(request),
-        Cmd::ReadFiles { request } => oxhive_files::main(request),
-        _ => serve(cli),
-    }
-}
-
 #[tokio::main]
 async fn serve(cli: Cli) -> Result<()> {
     if let Cmd::ReleaseDisks { qmp } = &cli.command {
@@ -255,7 +266,7 @@ async fn serve(cli: Cli) -> Result<()> {
             }
             let _lock = lock_after_server(&data).await?;
             // It creates nothing, so it needs neither QEMU nor the drive of the backups.
-            let tools = Tools { system: PathBuf::new(), img: PathBuf::new(), uefi: None, secure: None, swtpm: None };
+            let tools = Tools { system: PathBuf::new(), img: PathBuf::new(), uefi: None, secure: None, swtpm: None, confine: Default::default(), templates: Default::default() };
             let manager = Manager::new(data.clone(), data.join("backups"), tools, vec![])?;
             // Nor the module of the volumes: the machines already have theirs open.
             manager.use_volumes(PathBuf::new());
@@ -281,13 +292,13 @@ async fn serve(cli: Cli) -> Result<()> {
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, boxes, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, boxes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
             let lock = lock_soon(&data).await.context("another Oxhive is already using this data folder")?;
 
-            let tools = Tools::find(qemu_dir.as_deref())?;
+            let tools = Tools { confine: confinement, ..Tools::find(qemu_dir.as_deref())? };
             let (auth, generated) = auth::Auth::load(&data)?;
             let full = |p: Option<PathBuf>| p.map(std::path::absolute).transpose();
             let backups = Places {

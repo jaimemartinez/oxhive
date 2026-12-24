@@ -21,3 +21,8 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.serde_json]
 opt-level = 2
+# The pictures of the screens of the machines.
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3

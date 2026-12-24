@@ -1,0 +1,209 @@
+//! The calls to the kernel that no library covers. Everything `unsafe` of the launcher is here.
+
+use anyhow::{Context, Result, ensure};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::Path;
+
+/// Whatever was inherited, other than the standard three, is closed when the program starts.
+pub(super) fn close_on_exec() -> Result<()> {
+    // SAFETY: only sets a flag of our own descriptors.
+    let r = unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) };
+    if r == 0 {
+        return Ok(());
+    }
+    // Before Linux 5.11.
+    for f in std::fs::read_dir("/proc/self/fd").context("cannot see the open files")? {
+        let Some(fd) = f?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()).filter(|fd| *fd > 2) else { continue };
+        // SAFETY: the same.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(())
+}
+
+/// Opens an interface that already exists and belongs to us, as QEMU would.
+pub(super) fn tap(name: &str) -> Result<OwnedFd> {
+    ensure!(!name.is_empty() && name.len() < libc::IFNAMSIZ && !name.contains('%'), "invalid interface name");
+    let f = File::options().read(true).write(true).open("/dev/net/tun").context("/dev/net/tun")?;
+    // SAFETY: a plain structure for which zeros are valid.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (to, from) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *to = from as libc::c_char;
+    }
+    request.ifr_ifru.ifru_flags = (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
+    // SAFETY: the kernel reads and writes that structure, which outlives the call.
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), libc::TUNSETIFF as _, &mut request) };
+    ensure!(r == 0, io::Error::last_os_error());
+    Ok(f.into())
+}
+
+/// What a device of ZFS says it is.
+fn zfs_name(device: &File) -> io::Result<String> {
+    // _IOR(0x12, 125, char[256])
+    const BLKZNAME: u32 = 0x8100_127d;
+    let mut name = [0u8; 256];
+    // SAFETY: the kernel writes at most that many bytes, in an array that outlives the call.
+    match unsafe { libc::ioctl(device.as_raw_fd(), BLKZNAME as _, name.as_mut_ptr()) } {
+        0 => Ok(String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or_default()).into_owned()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Opens the device of a volume and makes sure that it is that one. The system may take away the
+/// name of a new device for an instant, when it is late in handling the one that had its number.
+pub(crate) fn open_volume(link: &Path, options: &std::fs::OpenOptions) -> Result<File> {
+    let since = std::time::Instant::now();
+    let device = loop {
+        match options.open(link) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && link.is_symlink() && since.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(20)),
+            f => break f.with_context(|| format!("cannot open {}", link.display()))?,
+        }
+    };
+    check_volume(link, &device)?;
+    Ok(device)
+}
+
+/// Whether an open device is the volume that `link` leads to. The numbers of the devices are used
+/// again, so the link alone does not say it; while it is open, its number is its own.
+pub(crate) fn check_volume(link: &Path, device: &File) -> Result<()> {
+    let meta = device.metadata()?;
+    ensure!(meta.file_type().is_block_device(), "{} is not a device", link.display());
+    let to = std::fs::read_link(link).with_context(|| format!("{} is not a link", link.display()))?;
+    let part = |p: Option<&OsStr>| p.and_then(OsStr::to_str).unwrap_or_default().replace('-', "--");
+    let is_it = if let Ok(name) = to.strip_prefix("/dev/zvol") {
+        zfs_name(device).with_context(|| format!("cannot ask {}", link.display()))? == name.to_string_lossy()
+    } else {
+        // /dev/GROUP/VOLUME, and the kernel calls it GROUP-VOLUME, doubling the hyphens of each one.
+        let number = meta.rdev();
+        let name = std::fs::read_to_string(format!("/sys/dev/block/{}:{}/dm/name", libc::major(number), libc::minor(number))).unwrap_or_default();
+        name.trim() == format!("{}-{}", part(to.parent().and_then(Path::file_name)), part(to.file_name()))
+    };
+    ensure!(is_it, "{} leads to another volume", link.display());
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+const ARCH: u32 = 0xc000_003e;
+#[cfg(target_arch = "aarch64")]
+const ARCH: u32 = 0xc000_00b7;
+
+const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+const DENY: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+/// As if the kernel did not have it, so that whoever asks has another way.
+const ABSENT: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+
+const NAMESPACES: u32 = (libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET) as u32;
+
+/// Same number on every architecture; some are newer than the library.
+const NEW_CALLS: [i64; 13] = [
+    424, // pidfd_send_signal
+    428, 429, 430, 431, 432, 433, // open_tree, move_mount, fsopen, fsconfig, fsmount, fspick
+    434, 438, // pidfd_open, pidfd_getfd
+    442, // mount_setattr
+    452, // fchmodat2
+    463, 466, // setxattrat, removexattrat
+];
+
+/// Never needed by a program that is already running, or able to reach other processes and
+/// files in ways that Landlock does not cover.
+#[rustfmt::skip]
+const DENIED: &[i64] = &[
+    libc::SYS_tkill, libc::SYS_rt_sigqueueinfo, libc::SYS_rt_tgsigqueueinfo,
+    libc::SYS_ptrace, libc::SYS_process_vm_readv, libc::SYS_process_vm_writev, libc::SYS_kcmp, libc::SYS_migrate_pages, libc::SYS_move_pages,
+    libc::SYS_execveat, libc::SYS_unshare, libc::SYS_setns, libc::SYS_mount, libc::SYS_umount2, libc::SYS_pivot_root, libc::SYS_chroot,
+    libc::SYS_truncate, libc::SYS_fchmodat, libc::SYS_fchownat, libc::SYS_setxattr, libc::SYS_lsetxattr, libc::SYS_removexattr, libc::SYS_lremovexattr,
+    libc::SYS_bpf, libc::SYS_perf_event_open, libc::SYS_userfaultfd, libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key,
+    libc::SYS_init_module, libc::SYS_finit_module, libc::SYS_delete_module, libc::SYS_kexec_load, libc::SYS_reboot, libc::SYS_swapon, libc::SYS_swapoff,
+    libc::SYS_name_to_handle_at, libc::SYS_open_by_handle_at, libc::SYS_quotactl, libc::SYS_acct, libc::SYS_syslog,
+    #[cfg(target_arch = "x86_64")] libc::SYS_chmod, #[cfg(target_arch = "x86_64")] libc::SYS_chown, #[cfg(target_arch = "x86_64")] libc::SYS_lchown,
+];
+
+const HIDDEN: [i64; 4] = [libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register, libc::SYS_clone3];
+
+fn step(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter { code: code as u16, jt, jf, k }
+}
+
+fn load(at: u32) -> libc::sock_filter {
+    step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, at, 0, 0)
+}
+
+fn end(with: u32) -> libc::sock_filter {
+    step(libc::BPF_RET | libc::BPF_K, with, 0, 0)
+}
+
+/// Skips `jf` steps unless the loaded value is `k`.
+fn equal(k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, k, jt, jf)
+}
+
+/// Lower half of an argument, on machines with the small end first.
+const fn arg(n: u32) -> u32 {
+    16 + 8 * n
+}
+
+/// For call `nr`, `yes` if an argument is one of `values` and `no` otherwise.
+fn by_argument(f: &mut Vec<libc::sock_filter>, nr: i64, n: u32, values: &[u32], yes: u32, no: u32) {
+    let count = values.len() as u8;
+    f.push(equal(nr as u32, 0, count + 3));
+    f.push(load(arg(n)));
+    f.extend(values.iter().enumerate().map(|(i, v)| equal(*v, count - i as u8, 0)));
+    f.extend([end(no), end(yes)]);
+}
+
+/// What `pid` may ask of the kernel for the rest of its life. `inet`: whether it may open
+/// connections of its own to the network.
+fn filter(pid: u32, inet: bool) -> Vec<libc::sock_filter> {
+    let mut f = vec![load(4), equal(ARCH, 1, 0), end(libc::SECCOMP_RET_KILL_PROCESS), load(0)];
+    if cfg!(target_arch = "x86_64") {
+        // The same calls with other numbers (x32).
+        f.extend([step(libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 0x4000_0000, 0, 1), end(ABSENT)]);
+    }
+    // First the ones that a running machine repeats all the time. Of these, only those that send
+    // signals to others: FIOSETOWN and SIOCSPGRP. And typing in a terminal, TIOCSTI.
+    by_argument(&mut f, libc::SYS_ioctl, 1, &[0x8901, 0x8902, 0x5412], DENY, ALLOW);
+    // F_SETOWN, F_SETSIG and F_SETOWN_EX.
+    by_argument(&mut f, libc::SYS_fcntl, 1, &[8, 10, 15], DENY, ALLOW);
+    let domains: &[u32] = if inet { &[libc::AF_INET as u32, libc::AF_INET6 as u32] } else { &[] };
+    // Without AF_UNIX: Landlock does not stop anyone from connecting to the control socket of
+    // another machine before version 9. Those it needs are handed over already open.
+    by_argument(&mut f, libc::SYS_socket, 0, domains, ALLOW, DENY);
+    by_argument(&mut f, libc::SYS_kill, 0, &[pid], ALLOW, DENY);
+    by_argument(&mut f, libc::SYS_tgkill, 0, &[pid], ALLOW, DENY);
+    by_argument(&mut f, libc::SYS_prlimit64, 0, &[0, pid], ALLOW, DENY);
+    // Pairs of streams only: one of datagrams can be connected again somewhere else.
+    f.extend([
+        equal(libc::SYS_socketpair as u32, 0, 5),
+        load(arg(1)),
+        step(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, 0xf, 0, 0),
+        equal(libc::SOCK_STREAM as u32, 0, 1),
+        end(ALLOW),
+        end(DENY),
+    ]);
+    f.extend([
+        equal(libc::SYS_clone as u32, 0, 4),
+        load(arg(0)),
+        step(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, NAMESPACES, 0, 1),
+        end(DENY),
+        end(ALLOW),
+    ]);
+    for (calls, with) in [(DENIED, DENY), (&NEW_CALLS, DENY), (&HIDDEN, ABSENT)] {
+        f.extend(calls.iter().flat_map(|nr| [equal(*nr as u32, 0, 1), end(with)]));
+    }
+    f.push(end(ALLOW));
+    f
+}
+
+/// For this process and what it becomes. It needs `no_new_privs`.
+pub(super) fn filter_calls(inet: bool) -> io::Result<()> {
+    let mut f = filter(std::process::id(), inet);
+    let program = libc::sock_fprog { len: f.len() as u16, filter: f.as_mut_ptr() };
+    // SAFETY: the kernel copies the program, which outlives the call.
+    match unsafe { libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, 0, &program) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}

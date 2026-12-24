@@ -29,6 +29,10 @@ On Linux, also virtual switches, VLANs and tunnels between nodes, with a firewal
 may reach db on tcp/5432" and protection against false addresses and DHCP servers. Tried on
 Ubuntu 24.04 with two machines, whose traffic goes on even if both processes of Oxhive are killed.
 
+On Linux, each QEMU and its helpers can only touch the files of their own machine, without root or
+changes to the system. The page of each machine says how confined it is
+([what that protects and what it does not](docs/CONFINEMENT.md)). Tried on Ubuntu 24.04.
+
 [High availability](docs/HA.md) (Linux, three nodes or more) starts a protected machine on another node when its own is lost,
 if all its disks are in a storage location that both see, and empties a node for maintenance. The web interface says first what is not protected and why.
 It has only been tried with three nodes on one computer: do not rely on it yet. The web interface also shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
@@ -134,6 +138,8 @@ machines on NAT or on a bridge work all the same.
   open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. The
   TPM has no manufacturer certificate, so remote attestation does not work. If AppArmor confines
   `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`.
+- On Windows machines are not confined: whoever broke out of QEMU would have the permissions of the
+  user that runs Oxhive.
 - Windows has no driver for the network card: install it from the ISO of the VirtIO drivers.
 - On Windows, QEMU is controlled through a 127.0.0.1 port without a password, so other
   programs on the same machine could control the VMs. Linux uses a private socket.
@@ -170,7 +176,7 @@ machines on NAT or on a bridge work all the same.
   and 4 GiB. "Started" means that an operating system took control and went on using its disks, not
   that its services work. It is off by default and always uses the first repository.
 - While a VM is being backed up, a write may wait for up to 10 seconds for the old contents to
-  be set aside; beyond that, the backup fails and the VM goes on. That needs free space in the
+  be set aside; beyond that, the backup fails, saying so, and the VM goes on without losing anything. That needs free space in the
   data folder, at most what the guest overwrites meanwhile.
 - Only a stopped VM can be copied, without its snapshots or published ports. A linked VM needs its
   template, which cannot change meanwhile; its backups are complete and restore without it.
@@ -188,7 +194,8 @@ machines on NAT or on a bridge work all the same.
   rest are of each node, with their groups and rules.
 - A user who only manages some VMs can connect them to any network, but not fix their addresses or
   turn off their protection.
-- The console sends periodic screenshots: good for installing and administering, not for video.
+- The screen of a machine shows one monitor. A film in a window is fluid; full screen video is not
+  what it is made for. See [docs/SCREEN.md](docs/SCREEN.md).
 
 ## Development
 

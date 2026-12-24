@@ -270,6 +270,92 @@ async fn goes_with_the_node_without_the_module() {
     }
 }
 
+/// All the devices belong to the same user, so only the confinement keeps them apart.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confined_machine_reaches_its_volume_and_no_other() {
+    use crate::confine::{Mode, sys::check_volume, tests::escape};
+    for (lab, pool) in labs().await {
+        let m = &lab.0;
+        m.add_disk(100, new_disk()).await.unwrap();
+        let settings = json!({ "name": "other", "cores": 1, "memory_mib": 64, "networks": [] });
+        let other = m.create(None, serde_json::from_value(settings).unwrap(), vec![new_disk()]).await.unwrap();
+        let (vm, vm2) = (m.entry(100).unwrap().vm(), m.entry(other).unwrap().vm());
+        let (mine, other_disk) = (m.disk_file(&vm, 2).unwrap(), m.disk_file(&vm2, 0).unwrap());
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+        assert!(check_volume(&mine, &File::open(&mine).unwrap()).is_ok());
+        let e = check_volume(&mine, &File::open(&other_disk).unwrap()).unwrap_err();
+        assert!(e.to_string().contains("another volume"), "{e}");
+
+        let program = escape();
+        let ask = async |mode: Mode, reach: crate::confine::Reach, attempts: Vec<(&str, PathBuf)>| {
+            let mut p = Program::new(&program, mode, reach);
+            for (what, with) in &attempts {
+                p.arg(what).arg(with);
+            }
+            let out = p.output().await.unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let every = |p: &Path| ["read", "write", "size"].into_iter().flat_map(|a| [(a, p.to_path_buf()), (a, real(p))]).collect::<Vec<_>>();
+        let reach = async || reach::images(&m.tools.templates, vec![mine.clone()], true).await.unwrap();
+        let text = ask(Mode::Required, reach().await, every(&mine)).await;
+        assert!(text.lines().count() == 6 && text.lines().all(|l| l.ends_with(" done")), "{pool:?}: {text}");
+        let link = std::fs::read_link(&other_disk).unwrap();
+        let mut foreign = every(&other_disk);
+        foreign.extend([("read", link), ("list", "/dev".into()), ("list", mine.parent().unwrap().into()), ("read", "/dev/mapper/control".into())]);
+        let text = ask(Mode::Required, reach().await, foreign).await;
+        assert!(text.lines().count() == 10 && text.lines().all(|l| !l.ends_with(" done")), "{pool:?}: {text}");
+        let text = ask(Mode::Off, reach().await, every(&other_disk)).await;
+        assert!(text.lines().all(|l| l.ends_with(" done")), "nothing else stops it: {text}");
+        // Only to read, as the disk of a template.
+        let read = reach::images(&m.tools.templates, vec![mine.clone()], false).await.unwrap();
+        let text = ask(Mode::Required, read, vec![("read", mine.clone()), ("size", mine.clone()), ("write", mine.clone())]).await;
+        assert_eq!(text.lines().map(|l| l.ends_with(" done")).collect::<Vec<_>>(), [true, true, false], "{text}");
+        // Its own disk says that it was made from the other one.
+        qemu::img(&m.tools, ["rebase".as_ref(), "-u".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), "-b".as_ref(), other_disk.as_os_str(), mine.as_os_str()]).await.unwrap();
+        assert!(!format!("{:?}", reach().await).contains(other_disk.to_str().unwrap()));
+
+        // One that goes away, and a new one that gets its number while the first is still allowed.
+        let make = async |n: &str| m.allot(&m.vm_dir(100), 5, n, 1, Some("p")).await.unwrap();
+        let old = make("old").await;
+        let (tools, dir) = (&m.tools, lab.1.join("apart"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let qmp = crate::qmp::Endpoint::Unix(dir.join("q").to_str().unwrap().into());
+        let mut p = Program::qemu(&Tools { confine: Mode::Required, ..tools.clone() }, reach::images(&tools.templates, vec![old.path.clone()], true).await.unwrap());
+        p.args(["-machine", "none", "-nodefaults", "-display", "none", "-qmp", &qemu::qmp_option(&qmp)]).kill_on_drop(true);
+        let (mut child, _) = p.spawn().await.unwrap();
+        let mut c = crate::qmp::Connection::default();
+        let open = |p: &Path| json!({ "driver": "host_device", "node-name": "x", "filename": p });
+        let was = real(&old.path);
+        c.execute(&qmp, "blockdev-add", Some(open(&was))).await.unwrap();
+        c.execute(&qmp, "blockdev-del", Some(json!({ "node-name": "x" }))).await.unwrap();
+        drop(old);
+        m.clean_leftovers().await;
+        let mut new = vec![];
+        for i in 0..8 {
+            new.push(make(&format!("new{i}")).await);
+            if real(&new[i].path) == was { break }
+        }
+        let same = new.iter().find(|n| real(&n.path) == was);
+        assert!(same.is_some() || pool.kind == Kind::Zfs, "LVM gives the first free number");
+        println!("{pool:?}: number used again: {}", same.is_some());
+        for n in &new {
+            let e = c.execute(&qmp, "blockdev-add", Some(open(&real(&n.path)))).await.unwrap_err();
+            assert!(e.to_string().contains("Permission denied"), "{e}");
+        }
+        // Handed over, as when a disk is moved: QEMU gets that one and still not its name.
+        let there = c.execute(&qmp, "add-fd", Some(json!({ "opaque": "x", "file": new[0].path, "direct": true }))).await.unwrap();
+        c.execute(&qmp, "blockdev-add", Some(open(Path::new(there["filename"].as_str().unwrap())))).await.unwrap();
+        let _ = c.execute(&qmp, "quit", None).await;
+        child.wait().await.unwrap();
+        drop(new);
+        m.delete(other).await.unwrap();
+        m.delete(100).await.unwrap();
+        assert_eq!(volumes(m).await, []);
+    }
+}
+
 // A guest that does nothing but write, 127 sectors at a time, each piece with its number.
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(

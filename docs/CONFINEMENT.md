@@ -1,0 +1,127 @@
+# Confinement of the machines
+
+A guest that finds a flaw in QEMU ends up controlling a process of the user that runs Oxhive, who
+owns the disks of every machine, the users, the keys and the backups. On Linux, each QEMU, `qemu-img`
+and `swtpm` starts without the means to reach any of that. No root, no AppArmor or SELinux profile
+and no change to the system is needed.
+
+## What each one may touch
+
+A single place works it out from the definition of the machine: `crates/oxhive-vm/src/reach.rs`.
+
+| Program | Reads and writes | Only reads |
+|---|---|---|
+| QEMU of a machine | Its disks, its UEFI variables, `screen.png` and what is in its folder `aside` | Its ISO, its initial configuration, the firmware, and the disks of the templates its own were made from |
+| QEMU that reads or writes disks for a backup, a restore or a migration | Those disks, if it has to write them | Those disks otherwise |
+| QEMU of a test restore | The temporary copy, like any other machine but without network or ISO | The same |
+| `qemu-img` | The disk it changes or creates | The images it reads |
+| `swtpm` | The folder `tpm` of its machine, where it can also create and delete | |
+
+Disks are named one by one, also those in a [storage location](STORAGE.md): the folder they are in, with
+those of other machines, stays out of reach.
+
+The same goes for [volumes of LVM and ZFS](STORAGE.md#lvm-and-zfs-volumes), although all their devices
+belong to the same user. The numbers of the devices are used again, so the launcher opens each one, asks the kernel which volume
+it is, and refuses it if it is another. The permission is for that node of `/dev`, which the kernel
+removes with its volume: a later volume with the same number has another node, and is out of reach.
+
+All of them can also read `/usr`, the libraries and a few files of the system that anyone can read.
+None can list the folder of its machine, nor read its `config.json`.
+
+The name of the disk that another one was made from is written inside the disk, where a machine that
+controls its QEMU can write anything. It only counts if it is the disk of a template.
+
+## How
+
+Programs start through a launcher, which is `oxhive-vm` itself (`crates/oxhive-vm/src/confine`). It
+gives up what follows and then becomes the program, with the same process number:
+
+- **Landlock**: only the files above. Nothing else can be opened, created, deleted or run. With NAT,
+  it can only listen for TCP on the ports that the machine publishes.
+- **System calls**: no sockets, except IPv4 and IPv6 when the machine has a card with NAT; no signals,
+  limits or debugging for other processes, which matters because all the machines run as the same user;
+  no namespaces, mounts, `io_uring`, changes of permissions or other calls that Landlock does not cover.
+- **QEMU's own filter**, with everything it can deny: `-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`.
+- `no_new_privs`, an empty environment, no inherited files, no core dumps (they hold the memory of the
+  guest) and a limit of open files.
+
+What a program would need sockets for is opened by somebody else and handed over: at the start, by the
+launcher (control, TPM, network interfaces, the backup that a machine runs from); later, by the server, through the control socket
+(sharing disks for a backup, copying disks and memory to another node, and the new file when a disk is
+moved to another location). So a running QEMU never needs permission to connect to anything, and it cannot take the interface or the control socket of another
+machine. Files that appear while it runs go in `aside`, which the server fills and empties.
+
+A machine that runs from its backup while its disks arrive cannot connect a second time to what reads
+that backup. So at the other end of its connection there is a small process of ours (`oxhive-vm relay`),
+outside the confinement, which connects again and asks again for whatever had no answer. It only knows
+the socket of that machine, and it ends with its QEMU.
+
+## Which level a machine has
+
+It is on the page of each running machine and in the API, as `confinement`, with what is missing.
+It is what was applied when it started, so it does not change until it is switched off and on again.
+
+| Level | Meaning |
+|---|---|
+| `full` | Everything above, with Landlock version 3 (Linux 6.2) or later |
+| `partial` | Something is missing, and it says what: an older kernel, Landlock turned off, or a QEMU built without its filter |
+| `none` | Turned off, not Linux, or started by a version of Oxhive without confinement |
+
+`oxhive-vm serve --confinement` (or `OXHIVE_CONFINEMENT`) decides what to do:
+
+- `available`, the default: whatever the system offers.
+- `required`: machines and their helpers do not start unless it is full. The ones already running go on.
+- `off`: nothing is confined, for example with a QEMU installed in a way that this does not expect.
+
+Before version 4 of Landlock (Linux 6.7), a machine with NAT can listen on any port of the node; that
+does not lower the level.
+
+## Containers
+
+[Containers](CONTAINERS.md) do not go through this launcher: `oxhive-box` starts them with `runc`, and
+they have walls of their own. Each has users that are nobody on the node, its own namespaces, a list of
+the system calls it may make, few capabilities, no devices, and limits of memory, processor and processes.
+Images are downloaded and unpacked by other processes without privileges.
+
+`oxhive-box` itself runs as root and is not confined. It answers the user that runs Oxhive, who is also
+the user of every QEMU: a confined one cannot reach it, because it cannot open local sockets, but one
+that is not confined could.
+
+## What it does not protect
+
+- **The kernel and KVM.** A flaw there gives control of the node, whatever this says. Keep the kernel
+  up to date.
+- **The processor.** Leaks between machines that share it (Spectre and similar) are up to the kernel.
+- **The same user for all the machines.** Permissions of files do not separate them; Landlock and the
+  filter of system calls do. Names, sizes and dates of files can still be asked for by whoever guesses
+  their path. If those two layers had a flaw, nothing would be behind them.
+- **What it was already given.** It can damage its own disks, and read those of the templates of the
+  node by writing their name in its own disk and waiting for the next start.
+- **The network, with NAT.** QEMU makes the connections of the guest, so it reaches whatever the node
+  reaches, including services that listen only on 127.0.0.1. That is also so without any flaw in
+  QEMU: the guest finds them at 10.0.2.2. QEMU 8.2 can only forbid it together with the internet. Machines on Oxhive networks have no connections of their own, only their card.
+- **The server that listens to it.** The control protocol and the disks it shares are read by
+  Oxhive, which is not confined.
+- **Using up the node.** There are no limits of memory, processor or disk for each machine: the unit
+  does not delegate its control group, and all of them share it.
+- **Cards connected to a bridge** need a helper that runs as root. The launcher runs it before giving
+  anything up, which is not possible under `oxhive.service`.
+
+With NAT, the names that the guest asks for go to the DNS servers of `/etc/resolv.conf`. If that file
+is not a link and is replaced while a machine runs, its guest cannot resolve names until it is
+switched off and on again.
+
+On other systems nothing is confined, and it says so.
+
+## Tested
+
+With QEMU 8.2 on Ubuntu 24.04 (Linux 6.8, Landlock 4) and KVM: a program that tries to get out
+(`crates/oxhive-vm/examples/escape.rs`), and a real Ubuntu under `--confinement required` that starts
+from a template in another location, goes on the network, is backed up through its guest agent and with
+a snapshot present, passes a test restore, has its disk moved between two drives while it writes,
+outlives its server, moves to another node and back, and is shut down by `leave-with-node`.
+
+Volumes, with real pools over files: a program that tries to open the volume of another machine by its
+link, its device and its name, and a QEMU whose volume is deleted and its number given to a new one.
+Since Landlock 5 (Linux 6.10) what a program asks of a device is controlled too. What volumes need is
+allowed, but that has not been run on such a kernel.

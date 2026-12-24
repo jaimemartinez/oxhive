@@ -265,11 +265,6 @@ td .name { display: inline-block; max-width: 260px; overflow: hidden; text-overf
 .detail { display: grid; grid-template-columns: minmax(0, 1fr) 316px; gap: 20px; align-items: start; }
 .detail > aside { display: grid; gap: 16px; }
 .detail .usage { margin-top: 20px; }
-.screen { display: grid; place-items: center; width: 100%; aspect-ratio: 16 / 10; max-height: calc(100dvh - 230px); min-height: 240px; background: #000; color: #9a9aa0; border-radius: 4px; overflow: hidden; }
-.screen:fullscreen { max-height: none; border-radius: 0; }
-.screen img { width: 100%; height: 100%; min-height: 0; object-fit: contain; display: block; cursor: crosshair; outline: 0; }
-.screen:focus-within { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
-.console footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 8px; }
 .panel { border-top: 1px solid var(--line); padding-top: 8px; }
 .panel > header { display: flex; align-items: center; justify-content: space-between; min-height: 24px; margin-bottom: 3px; }
 .panel header .btn { margin-right: -7px; }
@@ -417,6 +412,7 @@ tr.within .origin { display: none; }
   .btn.square, .btn.square.user, td .btn.square, .panel .btn.square { width: 44px; }
   input[type=checkbox] { width: 22px; height: 22px; }
 }
+@container (max-width: 345px) { .usage .bar .btn.plain { padding: 0 5px; } }
 @media (max-width: 760px) {
   :root, h2 { font-size: 15px; }
   .shell { grid: 52px minmax(0, 1fr) / minmax(0, 1fr); }

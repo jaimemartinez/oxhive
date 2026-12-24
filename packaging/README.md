@@ -96,6 +96,10 @@ even if that one is missing.
 **Cards connected to a bridge do not work with this unit**: QEMU needs for that a helper
 that runs as root, and the unit forbids it. NAT and published ports do work.
 
+Machines are also confined from each other, with nothing to set up: see
+[CONFINEMENT.md](https://github.com/jaimemartinez/oxhive/blob/main/docs/CONFINEMENT.md). To refuse to
+start them without full confinement, add `"--confinement", "required"` to the arguments of `vm`.
+
 `oxhive-machines.service` runs as the same user, without capabilities, network or devices.
 
 `oxhive-net` does need to change the network of the node, so it has its own unit,

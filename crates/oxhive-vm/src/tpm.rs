@@ -5,14 +5,12 @@
 //! can open what the guest encrypted with it.
 
 use crate::manager::write_atomic;
-use crate::qemu::detach;
+use crate::confine::{Mode, Program};
 use anyhow::{Context, Result, bail};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
-use tokio::process::Command;
 
 pub const MISSING: &str = if cfg!(target_os = "linux") {
     "This node cannot provide a TPM: install the package swtpm and restart Oxhive"
@@ -110,7 +108,7 @@ impl Drop for Started {
     }
 }
 
-pub async fn start(swtpm: &Path, vm_dir: &Path) -> Result<Started> {
+pub async fn start(swtpm: &Path, vm_dir: &Path, confine: Mode) -> Result<Started> {
     // Two on the same state would damage it.
     settle(vm_dir).await;
     if alive(vm_dir) {
@@ -122,16 +120,14 @@ pub async fn start(swtpm: &Path, vm_dir: &Path) -> Result<Started> {
     }
     private_folder(&vm_dir.join("tpm"))?;
     let out = std::fs::File::create(&log)?;
-    let mut cmd = Command::new(swtpm);
+    let mut cmd = Program::new(swtpm, confine, crate::reach::tpm(vm_dir));
     // Relative paths: its options have no way to escape a comma, and sockets have short names.
     cmd.current_dir(vm_dir)
         .args(["socket", "--tpm2", "--terminate", "--tpmstate", "dir=tpm,mode=0600"])
         .args(["--ctrl", "type=unixio,path=tpm.sock,mode=0600", "--pid", "file=tpm.pid"])
-        .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
-    detach(&mut cmd);
-    let mut child = cmd.spawn().context("could not run swtpm")?;
+    let (mut child, _) = cmd.spawn().await.context("could not run swtpm")?;
     let started = tokio::time::timeout(START, async {
         // It writes its PID once it is already listening. Connecting to find out would end it.
         while !std::fs::read_to_string(&pid).is_ok_and(|t| t.trim().parse::<u32>().is_ok()) {

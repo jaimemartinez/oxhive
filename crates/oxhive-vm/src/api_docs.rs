@@ -80,6 +80,8 @@ const ABOUT: &[(&str, &str)] = &[
     ("DELETE /containers/{id}/terminal/{term}", "Close a terminal"),
     ("GET /tasks", "The last tasks, from new to old"),
     ("GET /tasks/{id}", "A task: `state` is `running`, `ok` or `error`, and then `message` says why"),
+    ("GET /vms/{id}/console", "The live screen and keyboard of the machine, over a WebSocket ([how](SCREEN.md))"),
+    ("GET /vms/{id}/serial", "The serial port of the machine as text, over a WebSocket ([how](SCREEN.md))"),
     ("POST /vms/{id}/input", "Type or use the mouse in the machine"),
 ];
 
@@ -349,7 +351,7 @@ impl Code {
             return (Handler { status: 200, ..Default::default() }, file.into());
         }
         let (module, name) = call.trim().rsplit_once("::").unwrap_or(("", call.trim()));
-        let file = if module.is_empty() { file.to_string() } else { format!("{module}.rs") };
+        let file = if module.is_empty() { file.to_string() } else { format!("{}.rs", module.trim_start_matches("crate::").replace("::", "/")) };
         let text = &self.0[&file];
         let at = text.find(&format!("async fn {name}(")).unwrap_or_else(|| panic!("{call} is not in {file}"));
         let text = arrows(&text[at..text[at..].find("\n}").unwrap() + at]);

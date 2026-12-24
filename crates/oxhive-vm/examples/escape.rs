@@ -1,0 +1,88 @@
+//! For the tests of the confinement: does what somebody who took control of QEMU would try, and
+//! says how each thing ended. Arguments in pairs: what and with what.
+
+#[cfg(target_os = "linux")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    for pair in args.chunks(2) {
+        let result = match attempt(&pair[0], &pair[1]) {
+            Ok(()) => "done".to_string(),
+            Err(e) => e.raw_os_error().map_or(e.to_string(), |n| n.to_string()),
+        };
+        println!("{} {} {result}", pair[0], pair[1]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn attempt(what: &str, with: &str) -> std::io::Result<()> {
+    use std::fs::File;
+    use std::io::Error;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let call = |r: i64| if r < 0 { Err(Error::last_os_error()) } else { Ok(()) };
+    let path = std::ffi::CString::new(with).unwrap();
+    let number = || with.parse::<i32>().unwrap();
+    let mut buf = [0; 8];
+    match what {
+        "read" => File::open(with).map(drop),
+        "size" => {
+            // What QEMU asks of a device. Landlock looks at it since version 5.
+            let (f, mut size) = (File::open(with)?, 0u64);
+            call(unsafe { libc::ioctl(f.as_raw_fd(), 0x8008_1272u32 as _, &mut size) } as i64)
+        }
+        "list" => std::fs::read_dir(with).map(drop),
+        "write" => File::options().write(true).open(with).map(drop),
+        "empty" => File::options().read(true).custom_flags(libc::O_TRUNC).open(with).map(drop),
+        "truncate" => call(unsafe { libc::truncate(path.as_ptr(), 0) } as i64),
+        "create" => File::create_new(with).map(drop),
+        "delete" => std::fs::remove_file(with),
+        "chmod" => call(unsafe { libc::chmod(path.as_ptr(), 0o777) } as i64),
+        "link" => std::os::unix::fs::symlink("/", with),
+        "run" => std::process::Command::new(with).status().map(drop),
+        "unix" => std::os::unix::net::UnixStream::connect(with).map(drop),
+        // One that is already there, connected again to somewhere else.
+        "datagram" => std::os::unix::net::UnixDatagram::pair().and_then(|(s, _)| s.connect(with)),
+        "tcp" => TcpStream::connect(with).map(drop),
+        "listen" => TcpListener::bind(with).map(drop),
+        "udp" => UdpSocket::bind(with).map(drop),
+        "kill" => call(unsafe { libc::kill(number(), 0) } as i64),
+        "trace" => call(unsafe { libc::ptrace(libc::PTRACE_SEIZE, number(), 0, 0) }),
+        "memory" => {
+            let (local, far) = (libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: 8 }, libc::iovec { iov_base: 0x1000 as _, iov_len: 8 });
+            call(unsafe { libc::process_vm_readv(number(), &local, 1, &far, 1, 0) } as i64)
+        }
+        // Signals that the kernel sends on our behalf when something can be read.
+        "owner" => call(unsafe { libc::fcntl(File::open("/dev/null")?.as_raw_fd(), libc::F_SETOWN, number()) } as i64),
+        "signal" => call(unsafe { libc::fcntl(File::open("/dev/null")?.as_raw_fd(), 10, libc::SIGKILL) } as i64),
+        "owner-ex" => {
+            // F_SETOWN_EX, of a process.
+            let owner = [1, number()];
+            call(unsafe { libc::fcntl(File::open("/dev/null")?.as_raw_fd(), 15, owner.as_ptr()) } as i64)
+        }
+        "owner-ioctl" => {
+            let (s, pid) = (std::os::unix::net::UnixStream::pair()?.0, number());
+            call(unsafe { libc::ioctl(s.as_raw_fd(), 0x8901, &pid) } as i64)
+        }
+        "limit" => {
+            let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            call(unsafe { libc::prlimit(number(), libc::RLIMIT_CPU, &none, std::ptr::null_mut()) } as i64)
+        }
+        "namespace" => call(unsafe { libc::unshare(libc::CLONE_NEWUSER) } as i64),
+        "uring" => call(unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, buf.as_mut_ptr()) }),
+        "tap" => File::options().read(true).write(true).open("/dev/net/tun").map(drop),
+        "root" => call(unsafe { libc::setuid(0) } as i64),
+        // These three ask instead of trying: `done` is the good answer.
+        "no-new-privileges" => call(if unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1 { 0 } else { -1 }),
+        "no-more-files" => if (3..1024).all(|fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1) { Ok(()) } else { Err(Error::other("inherited")) },
+        "no-environment" => match std::env::vars().filter(|(k, _)| k != "PATH").map(|(k, _)| k).next() {
+            None => Ok(()),
+            Some(k) => Err(Error::other(k)),
+        },
+        "threads" => { std::thread::spawn(|| ()).join().unwrap(); Ok(()) }
+        _ => panic!("unknown attempt {what}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}

@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::manager::{Manager, write_atomic};
 use crate::model::is_safe_name;
 use crate::nodes::{Link, Nodes, Peer};
+use crate::screen::{Visit, same_site};
 use crate::tasks::Task;
 use crate::users::{self, Access, Role};
 use crate::users_api::{Need, RULES, me};
@@ -23,6 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{StreamExt, stream};
+use hyper::upgrade::OnUpgrade;
 use hyper::{body::Incoming, client::conn::http1 as client, server::conn::http1 as server, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
@@ -263,7 +265,7 @@ pub fn forward(app: &App, method: &str, path: &str) -> Option<Forward> {
 
 /// Who makes a request that came from another node. Only `attend` puts it, never a header.
 #[derive(Clone)]
-pub struct Caller(pub Identity);
+pub struct Caller(pub Identity, /** Its node. */ pub String);
 
 /// The lesser of what the origin says and what was granted to it. The name of the node is the one
 /// given here when pairing, not one that it chooses.
@@ -309,14 +311,14 @@ async fn attend(manager: Arc<Manager>, app: Router, peer: Peer, link: Link) {
             let peer = manager.nodes.peer(fingerprint).ok();
             let most = peer.as_ref().and_then(|p| manager.nodes.remote.granted(&p.fingerprint));
             let mut res = match peer.zip(most) {
-                Some((peer, most)) => answer(app, &peer.name, from, most, req).await,
+                Some((peer, most)) => answer(app, &peer, from, most, req).await,
                 None => refusal(StatusCode::FORBIDDEN, "That node does not let this one manage it"),
             };
             res.headers_mut().insert(GRANTED, HeaderValue::from_static(role_name(most)));
             Ok::<_, Infallible>(res)
         }
     });
-    let conn = server::Builder::new().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(75)).serve_connection(TokioIo::new(link.0), service);
+    let conn = server::Builder::new().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(75)).serve_connection(TokioIo::new(link.0), service).with_upgrades();
     let less = async {
         while changed.changed().await.is_ok() {
             let now = remote.granted(&peer.fingerprint);
@@ -333,14 +335,15 @@ async fn attend(manager: Arc<Manager>, app: Router, peer: Peer, link: Link) {
     }
 }
 
-async fn answer(mut app: Router, node: &str, from: Option<SocketAddr>, most: Role, req: hyper::Request<Incoming>) -> Response {
-    let Some(who) = caller(req.headers(), node, most) else { return refusal(StatusCode::BAD_REQUEST, "It does not say who asks") };
+async fn answer(mut app: Router, node: &Peer, from: Option<SocketAddr>, most: Role, req: hyper::Request<Incoming>) -> Response {
+    let Some(who) = caller(req.headers(), &node.name, most) else { return refusal(StatusCode::BAD_REQUEST, "It does not say who asks") };
     let path = req.uri().path().strip_prefix("/api").unwrap_or_default();
     if !travels(req.method(), path) {
         return refusal(StatusCode::NOT_FOUND, "That node does not do this for others. It may be running another version");
     }
     // Nothing else of what arrived goes on.
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    let live = live(&parts.method, parts.uri.path()).then(|| parts.extensions.remove::<OnUpgrade>()).flatten();
     let body = Body::new(body);
     let (empty, rest) = (body.is_end_stream(), Arc::new(tokio::sync::Mutex::new(body.into_data_stream())));
     let read = stream::unfold(rest.clone(), |s| async move {
@@ -354,7 +357,11 @@ async fn answer(mut app: Router, node: &str, from: Option<SocketAddr>, most: Rol
     }
     // It is against other sites in a browser, and here there is none.
     req.headers_mut().insert(CSRF_HEADER, HeaderValue::from_static("1"));
-    req.extensions_mut().insert(Caller(who));
+    req.extensions_mut().insert(Caller(who, node.fingerprint.clone()));
+    if let Some(on) = live {
+        req.extensions_mut().insert(on);
+        upgrade_headers(&parts.headers, req.headers_mut());
+    }
     if let Some(a) = from {
         req.extensions_mut().insert(ConnectInfo(a));
     }
@@ -449,7 +456,7 @@ impl Other {
         }
         let lost = |e: hyper::Error| fault("lost", format!("{}: {e}", peer.name));
         let (send, conn) = client::Builder::new().max_buf_size(64 << 10).handshake(TokioIo::new(link.0)).await.map_err(lost)?;
-        Ok(Wire { send, task: tokio::spawn(conn).abort_handle() })
+        Ok(Wire { send, task: tokio::spawn(conn.with_upgrades()).abort_handle() })
     }
 
     fn spare(&self) -> Option<Wire> {
@@ -480,6 +487,9 @@ impl Other {
             h.insert(ROLE, HeaderValue::from_static(role_name(Some(who.1))));
             if let Some(kind) = parts.headers.get(header::CONTENT_TYPE) {
                 h.insert(header::CONTENT_TYPE, kind.clone());
+            }
+            if live(&parts.method, parts.uri.path()) {
+                upgrade_headers(&parts.headers, h);
             }
             let quiet = async {
                 loop {
@@ -541,6 +551,11 @@ async fn pass_on(app: &App, mut req: Request) -> Result<Response> {
     let target: PathAndQuery = format!("/api{path}{query}").parse().map_err(|_| Error::bad("Strange address"))?;
     *req.uri_mut() = target.into();
     let (me, changes) = (me(), req.method() != Method::GET);
+    let mut near = None;
+    if live(req.method(), &path) && req.headers().contains_key(header::UPGRADE) {
+        same_site(req.headers())?;
+        near = req.extensions_mut().remove::<OnUpgrade>().zip(req.extensions().get::<Visit>().cloned());
+    }
     let bad = |message: String| Error { status: StatusCode::BAD_GATEWAY, message };
     let other = app.manager.nodes.remote.other(&peer.fingerprint);
     let place = other.waiting.clone().try_acquire_owned().map_err(|_| bad(format!("{} has too many requests waiting", peer.name)))?;
@@ -560,12 +575,65 @@ async fn pass_on(app: &App, mut req: Request) -> Result<Response> {
             return Err(Error { status: if denied { StatusCode::FORBIDDEN } else { StatusCode::BAD_GATEWAY }, message: f.message });
         }
     };
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let Some((near, visit)) = near else { return Err(bad(format!("{} sent an answer that is not understood", peer.name))) };
+        return Ok(tunnel(near, visit, res));
+    }
     let unrecorded = res.headers().contains_key(NOT_RECORDED);
     let mut out = relay(&peer.name, &path, changes, res).await.or_else(|(e, done)| if done && changes { Ok(unsettled(e)) } else { Err(e) })?;
     if unrecorded {
         out.headers_mut().insert(NOT_RECORDED, HeaderValue::from_static("1"));
     }
     Ok(out)
+}
+
+// ---- What stays open ----
+
+/// The routes that turn into a connection in both directions.
+fn live(method: &Method, path: &str) -> bool {
+    *method == Method::GET && rule(method, path.strip_prefix("/api").unwrap_or(path)).is_some_and(|(p, _)| matches!(p, "/vms/{id}/console" | "/vms/{id}/serial"))
+}
+
+/// Nothing else of what the browser says travels.
+fn upgrade_headers(from: &HeaderMap, to: &mut HeaderMap) {
+    for name in [header::CONNECTION, header::UPGRADE, header::SEC_WEBSOCKET_KEY, header::SEC_WEBSOCKET_VERSION] {
+        if let Some(v) = from.get(&name) {
+            to.insert(name, v.clone());
+        }
+    }
+}
+
+/// Carries bytes between the browser and the other node, which checks for itself who may go on.
+/// Here, that whoever opened it still has a session.
+fn tunnel(near: OnUpgrade, visit: Visit, mut far: hyper::Response<Incoming>) -> Response {
+    let mut answer = StatusCode::SWITCHING_PROTOCOLS.into_response();
+    let h = answer.headers_mut();
+    h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    if let Some(v) = far.headers().get(header::SEC_WEBSOCKET_ACCEPT) {
+        h.insert(header::SEC_WEBSOCKET_ACCEPT, v.clone());
+    }
+    tokio::spawn(async move {
+        let both = async { Some((near.await.ok()?, hyper::upgrade::on(&mut far).await.ok()?)) };
+        let Ok(Some((near, far))) = tokio::time::timeout(ANSWER, both).await else { return };
+        let (mut near, mut far) = (TokioIo::new(near), TokioIo::new(far));
+        let watch = async {
+            let mut round = 0u32;
+            while (visit.still)() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                round += 1;
+                if round.is_multiple_of(15) {
+                    visit.seen().await;
+                }
+            }
+        };
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional_with_sizes(&mut near, &mut far, 4096, 64 << 10) => {}
+            _ = watch => {}
+        }
+        visit.seen().await;
+    });
+    answer
 }
 
 /// The answer of another node, reduced to what the page expects. An error says whether what was

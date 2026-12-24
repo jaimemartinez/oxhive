@@ -58,7 +58,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /vms/{id}` | A machine: settings, state and use | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}` | Configure machine `id` | Administrator of the machine | `?` [UpdateWhen](#updatewhen), [Settings](#settings) | `202`, a task |
 | `DELETE /vms/{id}` | Delete machine `id` | Administrator of the machine |  | `202`, a task |
-| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/trim` | Release the unused space of machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/clone` | Copy machine `id` to `name` | Administrator of all | [NewClone](#newclone) | `202`, a task |
 | `POST /vms/{id}/clone/cancel` | Cancel the copy of machine `id` | Administrator of the machine |  | `204` |
@@ -89,6 +89,8 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/restored/keep` | Keep machine `id` as it was restored, and delete what it had | Administrator of the machine |  | `202`, a task |
 | `POST /vms/{id}/restored/back` | Take machine `id` back to before it was restored | Administrator of the machine |  | `202`, a task |
 | `GET /vms/{id}/screen` | What the machine has on screen, as a PNG image | Operator of the machine |  | `200`, PNG |
+| `GET /vms/{id}/console` | The live screen and keyboard of the machine, over a WebSocket ([how](SCREEN.md)) | Operator of the machine |  | `200` |
+| `GET /vms/{id}/serial` | The serial port of the machine as text, over a WebSocket ([how](SCREEN.md)) | Operator of the machine |  | `200` |
 | `POST /vms/{id}/input` | Type or use the mouse in the machine | Operator of the machine | list of [Input](#input) | `204` |
 
 ## Containers
@@ -166,7 +168,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /imports/{name}` | Delete the image `name` | Administrator of all |  | `204` |
 | `POST /imports/{name}/cancel` | Cancel the import of `name` | Administrator of all |  | `204` |
 | `GET /isos` | The ISO images | Viewer, with what they see |  | `200` |
-| `PUT /isos/{name}` | Upload the ISO `name` | Administrator of all | the file | `201` |
+| `PUT /isos/{name}` | Upload the ISO `name` | Administrator of all | `?` [Published](#published), the file | `201` |
 | `DELETE /isos/{name}` | Delete the ISO `name` | Administrator of all |  | `204` |
 
 ## Storage and networks
@@ -396,7 +398,7 @@ A network card.
 
 | Field | Type | |
 |---|---|---|
-| `slot` | number or null | Its address comes from here and not from its position, so that it does not change when another card is removed. A new card has none until it is saved. |
+| `slot` | number or null | Its address comes from here and not from its position, so that it does not change when another card is removed. A new card has none until it is saved. If as many cards are saved as there were, those that come without it keep that of the card in their position. |
 | `mac` | [CardMac](#cardmac) or null | Address of its own, when it cannot come from the number of the machine. Never taken from a request. |
 | | | The fields of [Network](#network) |
 
@@ -777,6 +779,11 @@ What one machine does differently.
 | `fingerprint` | text | Required. SHA-256 of its certificate, in hexadecimal: this is its identity. |
 | `address` | text or null | Where it listens. Without one it can send machines to this node but not receive them. |
 
+### Pointer
+
+- `tablet`: Knows where it is, over USB.
+- `mouse`: Only knows how much it moves. For systems without USB.
+
 ### Policy
 
 | Field | Type | |
@@ -817,6 +824,12 @@ What one machine does differently.
 
 - `tcp`
 - `udp`
+
+### Published
+
+| Field | Type | |
+|---|---|---|
+| `sha256` | text or null | The SHA-256 that its author published: what arrives with another one is not kept. |
 
 ### PutAway
 
@@ -918,6 +931,17 @@ Nothing is changed by asking.
 | `secure_boot` | yes or no | Required. |
 | `tpm` | yes or no | Required. |
 
+### Seen
+
+What a machine is seen and used with. Without it, what machines had before it could be chosen.
+
+| Field | Type | |
+|---|---|---|
+| `card` | [VideoCard](#videocard) | Required. |
+| `pointer` | [Pointer](#pointer) | Required. |
+| `tools` | yes or no | Required. A port for the tools that systems have for the clipboard and the size of the screen. |
+| `sound` | yes or no | Required. A sound card, heard in the page by whoever asks. |
+
 ### Settings
 
 The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).
@@ -934,6 +958,7 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `tpm` | yes or no | TPM 2.0, with its own identity and state. |
 | `networks` | list of [Card](#card) |  |
 | `autostart` | [Autostart](#autostart) or null |  |
+| `screen` | [Seen](#seen) |  |
 | `tags` | list of text | Words to find it and to group it with others. They give no permission. |
 | `note` | text | What whoever looks after it should know. |
 
@@ -1047,3 +1072,9 @@ What a person may change.
 | `access` | [Access](#access) | Required. |
 | `disabled` | yes or no | Required. |
 | `password` | text or null |  |
+
+### VideoCard
+
+- `standard`: Any system shows something with it.
+- `virtio`: Takes the size of the window. Linux has its driver; Windows, in the VirtIO disc.
+- `cirrus`: For systems older than 2000.

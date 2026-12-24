@@ -53,6 +53,12 @@ export const editSecurity = (vm, node) => {
   }, { danger: true });
 };
 
+const levels = { full: "Full", partial: "Partial", none: "None" };
+/** How the QEMU of a running machine is confined, and why not more. */
+export const confinementLines = (vm) => (vm.confinement ? [["Confinement", [
+  h("span", { class: vm.confinement.level === "full" ? "" : "error" }, levels[vm.confinement.level]),
+  vm.confinement.missing.map((m) => h("small", {}, m))]]] : []);
+
 /** Rows for the hardware panel. */
 export const securityLines = (vm) => (vm.settings.firmware !== "uefi" ? [] : [
   ["Secure Boot", vm.settings.secure_boot ? "On" : "Off"],

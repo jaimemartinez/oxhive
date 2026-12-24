@@ -8,6 +8,7 @@ use super::guest::Rest;
 use super::identity::{Of, Owners};
 use super::*;
 use super::boxes::is_of_box;
+use crate::confine::Reach;
 use crate::tasks::{Tasks, now};
 use anyhow::{bail, ensure};
 use futures_util::future::try_join_all;
@@ -110,6 +111,14 @@ pub(super) fn helper_name(dir: &Path) -> String {
     format!("oxhive-helper-{}", dir.file_name().unwrap_or_default().to_string_lossy())
 }
 
+/// Whether it is `program`, or the launcher that is about to become it with the same arguments.
+/// In between, for an instant, it has none.
+fn is_program(p: &sysinfo::Process, program: &str) -> bool {
+    let name = p.name().to_string_lossy();
+    let launcher = cfg!(target_os = "linux") && ["exe", "oxhive-vm"].contains(&&*name) && p.cmd().get(1).is_none_or(|a| a == crate::confine::LAUNCHER);
+    name.starts_with(program) || launcher
+}
+
 /// Ends a process left behind by a server that died, if it is still the one we started: `program`
 /// is its name and `ours` recognises one of its arguments. False if it may still be there.
 pub(super) fn end_stray(pid: Pid, program: &str, ours: impl Fn(&str) -> bool) -> bool {
@@ -120,7 +129,7 @@ pub(super) fn end_stray(pid: Pid, program: &str, ours: impl Fn(&str) -> bool) ->
             std::thread::sleep(Duration::from_millis(100));
         }
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-        let Some(p) = sys.process(pid).filter(|p| p.status() != sysinfo::ProcessStatus::Zombie && p.name().to_string_lossy().starts_with(program)) else {
+        let Some(p) = sys.process(pid).filter(|p| p.status() != sysinfo::ProcessStatus::Zombie && is_program(p, program)) else {
             return true;
         };
         // A process that is starting or ending may not tell its arguments: it is asked again.
@@ -350,7 +359,8 @@ impl Manager {
     }
 
     async fn open_helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
-        let mut h = self.launch_helper(dir, |qmp| ["-machine", "none", "-nodefaults", "-display", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await?;
+        let within = reach::images(&self.tools.templates, images.to_vec(), writable).await?;
+        let mut h = self.launch_helper(dir, &within, |qmp| ["-machine", "none", "-nodefaults", "-display", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await?;
         let mut nodes = vec![];
         for (i, image) in images.iter().enumerate() {
             let node = format!("image{i}");
@@ -366,30 +376,28 @@ impl Manager {
     }
 
     /// A QEMU of our own in `dir`, which does not outlive us: if we die, the next server closes it.
-    pub(super) async fn launch_helper(&self, dir: &Path, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
+    pub(super) async fn launch_helper(&self, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
         for _ in 0..4 {
-            match self.launch_helper_once(dir, &args).await {
+            match self.launch_helper_once(dir, reach, &args).await {
                 Err(e) if port_taken(&format!("{e:#}")) => {}
                 done => return done,
             }
         }
-        self.launch_helper_once(dir, &args).await
+        self.launch_helper_once(dir, reach, &args).await
     }
 
-    async fn launch_helper_once(&self, dir: &Path, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
+    async fn launch_helper_once(&self, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
         ensure!(kill_stray_helper(dir), "an auxiliary QEMU of an earlier server is still open");
         let endpoint = Self::endpoint_in(dir, "helper.sock")?;
         let log = std::fs::File::create(dir.join("helper.log"))?;
-        let mut cmd = Command::new(&self.tools.system);
+        let mut cmd = Program::qemu(&self.tools, reach.clone());
         let name = helper_name(dir);
         cmd.args(["-name", &name])
             .args(args(&endpoint))
-            .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
             .kill_on_drop(true);
-        qemu::detach(&mut cmd);
-        let child = cmd.spawn().context("could not run QEMU")?;
+        let (child, _) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
         let mut h = Helper { child, endpoint, qmp: Default::default(), dir: dir.into() };
         std::fs::write(dir.join("helper.pid"), pid.to_string())?;
@@ -404,7 +412,7 @@ impl Manager {
     }
 
     fn fleece(&self, id: u32, disk: usize) -> PathBuf {
-        self.vm_dir(id).join(format!("backup-{disk}.tmp"))
+        reach::aside(&self.vm_dir(id)).join(format!("backup-{disk}.tmp"))
     }
 
     fn save_taps(&self, id: u32, taps: &Tapped) -> anyhow::Result<()> {
@@ -417,6 +425,8 @@ impl Manager {
         self.release(e).await?;
         let vm = e.vm();
         let mut taps = Tapped { disks: vec![], resume: false };
+        // One started by an older version does not have it.
+        std::fs::create_dir_all(reach::aside(&self.vm_dir(vm.id)))?;
         for d in e.block_devices(vm.disks.len()).await? {
             let size = d.size.to_string();
             let file = self.fleece(vm.id, taps.disks.len());
@@ -532,6 +542,27 @@ impl Manager {
         Ok(zeros)
     }
 
+    /// Whether QEMU gave up the frozen contents so as not to hold the guest back. It does not say
+    /// so: from then on it refuses to read any of them, with this error.
+    async fn lost_its_place(&self, address: &nbd::Address, disks: usize) -> bool {
+        for i in 0..disks {
+            let answer = tokio::time::timeout(Duration::from_secs(20), self.zeros(address, i)).await;
+            if matches!(answer, Ok(Err(e)) if format!("{e:#}").contains("Invalid argument")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn set_aside_failed(&self, dir: &Path, err: &anyhow::Error) -> Error {
+        eprintln!("Warning: {} stopped setting aside what its guest overwrites, and its backup ended: {err:#}", dir.display());
+        let why = match storage::free_space(dir) {
+            Ok(free) if free < 64 << 20 => "there is no space left in the data folder. Free some and try again".to_string(),
+            _ => format!("copying it to the data folder took more than {GUEST_WAIT_SECS} seconds. Try again when the drives of its disks and of the data folder are less busy"),
+        };
+        Error::conflict(format!("The guest wrote as usual and lost nothing, but what it overwrote could not be kept for the backup: {why}"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, extra: Vec<(&'static str, Vec<u8>)>, rest: Option<&Rest>, automatic: bool, protect: Option<u64>, busy: Arc<Busy>) -> anyhow::Result<Backup> {
         let zeros = try_join_all((0..vm.disks.len()).map(|i| self.zeros(&address, i))).await?;
@@ -623,7 +654,11 @@ impl Manager {
         // From here on the machine can be shut down or stopped as usual.
         drop(op);
         let saved = match tapped {
-            Ok((address, rest)) => self.save_disks(&vm, address, extra, Some(&rest), automatic, protect, busy.clone()).await.map(|b| (b, Some(rest))).map_err(Error::from),
+            Ok((address, rest)) => match self.save_disks(&vm, address.clone(), extra, Some(&rest), automatic, protect, busy.clone()).await {
+                Ok(b) => Ok((b, Some(rest))),
+                Err(err) if !busy.cancelled() && self.lost_its_place(&address, vm.disks.len()).await => Err(self.set_aside_failed(&dir, &err)),
+                Err(err) => Err(err.into()),
+            },
             Err(err) => Err(err),
         };
         let _op = e.op.lock().await;
@@ -968,6 +1003,41 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn says_when_the_drive_could_not_keep_up() {
+        let lab = Lab::new().await;
+        lab.0.start(100).await.unwrap();
+        let e = lab.0.entry(100).unwrap();
+        // What is overwritten goes to a drive that takes 100 kB per second.
+        let room = lab.0.fleece(100, 9);
+        std::fs::create_dir_all(room.parent().unwrap()).unwrap();
+        qemu::img(&lab.0.tools, ["create".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), room.as_os_str(), "1M".as_ref()]).await.unwrap();
+        e.qmp("object-add", Some(json!({ "qom-type": "throttle-group", "id": "slow", "limits": { "bps-write": 100_000 } }))).await.unwrap();
+        for node in [
+            json!({ "driver": "null-co", "node-name": "disk", "size": 1 << 20, "read-zeroes": true }),
+            json!({ "driver": "throttle", "node-name": "room", "throttle-group": "slow", "file": { "driver": "qcow2", "file": { "driver": "file", "filename": room.to_string_lossy() } } }),
+            json!({ "driver": "copy-before-write", "node-name": "filter", "file": "disk", "target": "room", "on-cbw-error": "break-snapshot", "cbw-timeout": 1 }),
+            json!({ "driver": "snapshot-access", "node-name": "frozen", "file": "filter" }),
+        ] {
+            e.qmp("blockdev-add", Some(node)).await.unwrap();
+        }
+        let address = share_address(&lab.0.vm_dir(100)).unwrap();
+        for (cmd, args) in share_commands(&address, &["frozen".into()], false) {
+            e.qmp(cmd, Some(args)).await.unwrap();
+        }
+        assert!(!lab.0.lost_its_place(&address, 1).await);
+        // The first one is let through, and the next one waits for it.
+        for io in ["write 0 512k", "write 512k 64k"] {
+            e.qmp("human-monitor-command", Some(json!({ "command-line": format!("qemu-io filter \"{io}\"") }))).await.unwrap();
+        }
+        assert!(lab.0.lost_its_place(&address, 1).await, "{:?}", lab.0.zeros(&address, 0).await);
+        assert_eq!(e.qmp("query-status", None).await.unwrap()["status"], "running");
+        e.qmp("nbd-server-stop", None).await.unwrap();
+        let said = lab.0.set_aside_failed(&lab.0.vm_dir(100), &anyhow::anyhow!("x")).message;
+        assert!(said.contains("lost nothing") && said.contains("10 seconds"), "{said}");
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_new_server_undoes_what_a_dead_one_left() {
         let lab = Lab::new().await;
         lab.0.start(100).await.unwrap();
@@ -1022,7 +1092,7 @@ pub(super) mod tests {
         copy.settings.networks[1].network = Network::Bridge { bridge: "br0".into() };
         e.vm.write().unwrap().settings.networks = copy.settings.networks.clone();
         let qmp = Endpoint::Tcp(1);
-        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0 });
+        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None });
         assert_eq!(lab.0.address_clash(&copy), Some((100, macs(&copy)[1].clone())), "both cannot run on a bridge");
         let mut alone = copy.clone();
         alone.settings.networks.swap_remove(1);

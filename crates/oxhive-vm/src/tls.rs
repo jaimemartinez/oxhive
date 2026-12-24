@@ -442,7 +442,7 @@ impl Server {
                 Ok::<_, Infallible>(res)
             }
         });
-        let conn = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(self.limits.idle).serve_connection(TokioIo::new(stream), service);
+        let conn = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(self.limits.idle).serve_connection(TokioIo::new(stream), service).with_upgrades();
         let mut conn = std::pin::pin!(conn);
         tokio::select! {
             _ = conn.as_mut() => return,

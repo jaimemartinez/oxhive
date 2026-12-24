@@ -37,7 +37,7 @@ const fn quiet(method: &'static str, path: &'static str) -> Action {
     a(method, path, Quiet, "", "", "", &[])
 }
 
-const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?"];
+const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?", "screen.card", "screen.pointer", "screen.tools", "screen.sound"];
 
 /// Each route that changes something needs its line, or it is refused. `{vm}` is the machine;
 /// the rest, parameters of the route and fields. A value in the place of `{action}` goes first.
@@ -94,6 +94,7 @@ pub const ACTIONS: &[Action] = &[
     a("PUT", "/vms/{id}", Normal, "vm.update", "configure machine {vm}", "configured machine {vm}", SETTINGS),
     a("DELETE", "/vms/{id}", Strict, "vm.delete", "delete machine {vm}", "deleted machine {vm}", &[]),
     a("POST", "/vms/{id}/power/start", Normal, "vm.start", "start machine {vm}", "started machine {vm}", &[]),
+    a("POST", "/vms/{id}/power/start-menu", Normal, "vm.start_menu", "start machine {vm} in its boot menu", "started machine {vm} in its boot menu", &[]),
     a("POST", "/vms/{id}/power/stop", Normal, "vm.stop", "force machine {vm} to stop", "forced machine {vm} to stop", &[]),
     a("POST", "/vms/{id}/power/shutdown", Normal, "vm.shutdown", "shut down machine {vm}", "shut down machine {vm}", &[]),
     a("POST", "/vms/{id}/power/reset", Normal, "vm.reset", "reset machine {vm}", "reset machine {vm}", &[]),
@@ -160,6 +161,8 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/backups/key/{place}", Strict, "key.offer", "see a new recovery key for the backups ({place})", "saw a new recovery key for the backups ({place})", &["again"]),
     a("PUT", "/backups/key/{place}", Strict, "key.create", "create an encrypted repository ({place})", "created an encrypted repository ({place})", &["again"]),
     a("GET", "/vms/{id}/screen", Watched, "console.view", "", "looked at the console of machine {vm}", &[]),
+    a("GET", "/vms/{id}/console", Watched, "console.open", "", "opened the console of machine {vm}", &[]),
+    a("GET", "/vms/{id}/serial", Watched, "console.text", "", "opened the text console of machine {vm}", &[]),
     a("POST", "/vms/{id}/input", Watched, "console.input", "", "used the keyboard or mouse of machine {vm}", &[]),
     a("POST", "/containers", Normal, "container.create", "create container {settings.name}", "created container {new} {settings.name}", &["settings.name", "settings.cpu", "settings.memory_mib", "settings.disk_gib", "image"]),
     // Never the variables: some are secret.
@@ -217,6 +220,9 @@ pub const FORGET: &str = "vm.forget_access";
 /// What does not come from a route.
 const OTHERS: &[(&str, &str, &str)] = &[
     (LOGIN, "log in {by}", "logged in {by}"),
+    ("console.clipboard", "", "copied {bytes} bytes of text through the console of machine {vm} to {to}"),
+    ("console.file", "", "sent the file {name}, {bytes} bytes, to machine {vm} through its console"),
+    ("console.give", "", "gave the keyboard of machine {vm} to whoever asked for it"),
     ("session.code", "", "gave the right password and was asked for the code"),
     (COMPANY_CODE, "", "was recognised by the company account and was asked for the code"),
     (COMPANY_LINK, "link their user to a company account", "linked their user to a company account"),

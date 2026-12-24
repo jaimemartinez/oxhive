@@ -248,8 +248,9 @@ impl Manager {
         if !disk.snapshots.is_empty() {
             return Err(Error::conflict("This disk has snapshots, which can only be moved with the machine stopped: shut it down or delete them"));
         }
-        let base = storage::made_from(source).await?.map(|b| self.base_name(&b, &new.path));
-        self.create_image(&new.path, Some(disk.size), base.as_deref()).await?;
+        let base = storage::made_from(source).await?;
+        let name = base.as_ref().map(|b| self.base_name(b, &new.path));
+        self.create_image(&new.path, Some(disk.size), name.as_deref()).await?;
         let direct = self.drive(index, new.path.clone()).await?.direct;
         let m = Moving {
             disk: index,
@@ -259,10 +260,21 @@ impl Manager {
             new_node: format!("disk{index}-{}", crate::auth::random_hex(4)?),
         };
         write_atomic(&self.journal(id), &serde_json::to_vec(&m)?)?;
-        e.qmp("blockdev-add", Some(json!({
+        // A confined QEMU cannot open what was not there when it started.
+        let file = if cfg!(target_os = "linux") {
+            e.qmp("add-fd", Some(json!({ "opaque": m.new_node, "file": new.path, "direct": direct }))).await?["filename"].take()
+        } else {
+            json!(new.path)
+        };
+        let mut disk = json!({
             "driver": "qcow2", "node-name": m.new_node, "discard": "unmap", "cache": { "direct": direct, "no-flush": false },
-            "file": { "driver": storage::driver_of(&new.path), "filename": new.path.to_string_lossy() },
-        }))).await?;
+            "file": { "driver": storage::driver_of(&new.path), "filename": file },
+        });
+        if let Some(b) = &base {
+            // The name it has inside starts from its folder, which QEMU is not told.
+            disk["backing"] = json!({ "driver": "qcow2", "file": { "driver": storage::driver_of(b), "filename": b } });
+        }
+        e.qmp("blockdev-add", Some(disk)).await?;
         e.qmp("blockdev-mirror", Some(json!({
             "job-id": m.job(), "device": format!("disk{index}"), "target": m.new_node, "sync": if base.is_some() { "top" } else { "full" },
             // If the new drive fails, what ends is the move.
@@ -385,6 +397,11 @@ impl Manager {
         let open = e.qmp("query-named-block-nodes", Some(json!({ "flat": true }))).await?;
         if open.as_array().is_some_and(|l| l.iter().any(|n| n["node-name"] == *unused)) {
             return Err(anyhow::anyhow!("QEMU still has open the disk it no longer uses").into());
+        }
+        // The same with what it was handed to open it, or its drive could not be unmounted.
+        let sets = if cfg!(target_os = "linux") { e.qmp("query-fdsets", None).await? } else { Value::Null };
+        for set in sets.as_array().into_iter().flatten().filter(|s| s["fds"].as_array().is_some_and(|l| l.iter().any(|f| f["opaque"] == *unused))) {
+            e.qmp("remove-fd", Some(json!({ "fdset-id": set["fdset-id"] }))).await?;
         }
         Ok(())
     }
@@ -566,6 +583,9 @@ mod tests {
         m.move_disk(100, 0, None).await.unwrap();
         d.one_file(0, false).await;
         m.move_disk(100, 1, to(A)).await.unwrap();
+        // It only keeps open the files it uses: one for each disk.
+        #[cfg(target_os = "linux")]
+        assert_eq!(m.entry(100).unwrap().qmp("query-fdsets", None).await.unwrap().as_array().unwrap().len(), 2);
         d.lab.guest(0, "write -P 6 301M 1M").await;
         m.stop(100).await.unwrap();
         d.holds(0, &[(0, 1), (128, 1), (255, 1), (256, 0), (299, 0), (300, 5), (301, 6), (302, 0)]).await;

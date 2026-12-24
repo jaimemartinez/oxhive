@@ -263,6 +263,8 @@ impl Lab {
         std::fs::File::options().write(true).open(&raw).unwrap().set_len(1 << 30).unwrap();
         a.run(convert(a.m(), &raw, "raw", &disk_path(&a.dir(), 0), "qcow2"));
         std::fs::remove_file(raw).unwrap();
+        // Its history of use, which stays behind.
+        std::fs::write(a.dir().join("metrics.bin"), b"").unwrap();
         Self { a, b, wire, net, _room }
     }
 

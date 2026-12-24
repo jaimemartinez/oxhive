@@ -73,7 +73,7 @@ pub(super) fn kill_stray_copy(dir: &Path) -> bool {
 }
 
 /// The disk that `disk` was made from, if its header names one.
-pub(super) fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
+pub(crate) fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut f = std::fs::File::open(disk)?;
     let mut head = vec![];
     f.by_ref().take(20).read_to_end(&mut head)?;
@@ -381,16 +381,15 @@ impl Manager {
     async fn copy_image(&self, copy: &Copy, dir: &Path, before: u64, busy: &Busy) -> Result<()> {
         let Copy { to, source, size } = copy;
         let (log, pid) = (dir.join("copy.log"), dir.join("copy.pid"));
-        let mut cmd = Command::new(&self.tools.img);
         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
-        cmd.args(["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source])
-            .arg(to)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+        let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
+        let args: Vec<_> = args.into_iter().chain([to.as_os_str()]).collect();
+        let mut cmd = Program::new(&self.tools.img, self.tools.confine, reach::image_tool(&self.tools.templates, &args).await?.0);
+        cmd.args(args)
+            .stdout(std::process::Stdio::piped())
             .stderr(std::fs::File::create(&log)?)
             .kill_on_drop(true);
-        qemu::detach(&mut cmd);
-        let mut child = cmd.spawn().context("could not run qemu-img")?;
+        let (mut child, _) = cmd.spawn().await.context("could not run qemu-img")?;
         std::fs::write(&pid, format!("{}\n{}", child.id().unwrap_or(0), to.display()))?;
         let mut out = child.stdout.take().context("no output")?;
         let (mut text, mut buf, mut open, mut silent) = (String::new(), [0; 256], true, None);
@@ -543,7 +542,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let from = format!("driver=qcow2,file.driver=file,file.filename={}", qemu::esc(&disk_path(&lab.0.vm_dir(100), 0)));
         let to = dir.join("disk-0.qcow2");
-        let mut child = Command::new(&lab.0.tools.img).args(["convert", "-r", "1M", "-O", "raw", "--image-opts", &from]).arg(&to).spawn().unwrap();
+        let mut child = tokio::process::Command::new(&lab.0.tools.img).args(["convert", "-r", "1M", "-O", "raw", "--image-opts", &from]).arg(&to).spawn().unwrap();
         std::fs::write(dir.join("copy.pid"), child.id().unwrap().to_string()).unwrap();
         while !to.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;

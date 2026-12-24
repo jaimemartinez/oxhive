@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf};
 
+#[cfg(target_os = "linux")]
+mod sockets;
+mod screen;
+
 /// For what somebody is waiting to see, or has another way out.
 const QUICK: Duration = Duration::from_secs(5);
 const QUICK_COMMANDS: [&str; 7] = ["query-status", "query-name", "query-blockstats", "query-chardev", "screendump", "input-send-event", "quit"];
@@ -28,6 +32,8 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 struct Client {
     lines: Lines<BufReader<ReadHalf<Box<dyn Stream>>>>,
     tx: WriteHalf<Box<dyn Stream>>,
+    #[cfg(target_os = "linux")]
+    sockets: Option<sockets::Sockets>,
     /// It said that its guest or a person switched it off.
     off: bool,
 }
@@ -35,7 +41,7 @@ struct Client {
 impl Client {
     async fn new(stream: Box<dyn Stream>) -> Result<Self> {
         let (rx, tx) = tokio::io::split(stream);
-        let mut c = Self { lines: BufReader::new(rx).lines(), tx, off: false };
+        let mut c = Self { lines: BufReader::new(rx).lines(), tx, #[cfg(target_os = "linux")] sockets: None, off: false };
         if c.read().await?.get("QMP").is_none() {
             bail!("unexpected QMP greeting");
         }
@@ -64,6 +70,10 @@ impl Client {
             req["arguments"] = a;
         }
         self.tx.write_all(format!("{req}\n").as_bytes()).await?;
+        self.reply().await
+    }
+
+    async fn reply(&mut self) -> Result<Result<Value, String>> {
         loop {
             let mut msg = self.read().await?;
             if let Some(e) = msg.get("error") {
@@ -80,7 +90,13 @@ impl Client {
 async fn connect(ep: &Endpoint) -> Result<Client> {
     let stream: Box<dyn Stream> = match ep {
         Endpoint::Tcp(port) => Box::new(tokio::net::TcpStream::connect(("127.0.0.1", *port)).await?),
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        Endpoint::Unix(path) => {
+            let s = tokio::net::UnixStream::connect(path).await?;
+            let sockets = Some(sockets::Sockets::new(&s)?);
+            return Ok(Client { sockets, ..Client::new(Box::new(s)).await? });
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         Endpoint::Unix(path) => Box::new(tokio::net::UnixStream::connect(path).await?),
         #[cfg(not(unix))]
         Endpoint::Unix(_) => bail!("Unix sockets are not available on this system"),
@@ -103,7 +119,16 @@ impl Connection {
                 Some(c) => c,
                 None => client.insert(connect(ep).await?),
             };
-            c.execute(cmd, args).await
+            #[cfg(target_os = "linux")]
+            if cmd == "add-fd" {
+                return c.hand_file(args.unwrap_or_default()).await;
+            }
+            #[cfg(target_os = "linux")]
+            let args = c.hand_over(cmd, args).await?;
+            let r = c.execute(cmd, args).await;
+            #[cfg(target_os = "linux")]
+            c.tidy(cmd);
+            r
         })
         .await;
         if matches!(reply, Ok(Err(_))) && let Some(c) = &mut client {

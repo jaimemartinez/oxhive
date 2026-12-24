@@ -493,7 +493,9 @@ mod tests {
         }
 
         async fn img(&self, args: &[&str]) {
-            qemu::img(&self.0.0.tools, args).await.unwrap();
+            // Free to make images that name any other file.
+            let tools = Tools { confine: crate::confine::Mode::Off, ..self.0.0.tools.clone() };
+            qemu::img(&tools, args).await.unwrap();
         }
 
         async fn convert(&self, options: &[&str], name: &str) -> PathBuf {

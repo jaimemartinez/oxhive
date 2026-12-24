@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
+mod common;
+use common::{Frame, Socket, served};
+
 struct Server {
     app: Router,
     manager: Arc<Manager>,
@@ -225,6 +228,8 @@ async fn runs_a_real_machine() {
     let (status, body) = s.call("POST", "/api/vms/100/input", Some(events)).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&body));
 
+    live_screen(&s).await;
+
     s.task("POST", "/api/vms/100/power/pause", None).await.unwrap();
     assert_eq!(s.json("/api/vms/100").await["status"], "paused");
     s.task("POST", "/api/vms/100/power/resume", None).await.unwrap();
@@ -249,6 +254,48 @@ async fn runs_a_real_machine() {
     s.task("POST", "/api/vms/100/power/stop", None).await.unwrap();
     assert_eq!(s.json("/api/vms/100").await["status"], "stopped");
     s.manager.delete(100).await.unwrap();
+}
+
+/// With the real QEMU: two people, one keyboard and a picture for each of them.
+async fn live_screen(s: &Server) {
+    let at = served(&s.app).await;
+    let mut both = vec![];
+    for _ in 0..2 {
+        both.push(Socket::open(at, "/api/vms/100/console", &s.cookie, "").await.unwrap_or_else(|e| panic!("{e}")));
+    }
+    for (i, w) in both.iter_mut().enumerate() {
+        let (mut state, mut size) = (Value::Null, 0);
+        while state.is_null() || size == 0 {
+            match w.next().await {
+                Frame::Text(m) => { assert_eq!(m["t"], "state", "{m}"); state = m }
+                Frame::Binary(b) if b[0] == 1 => {
+                    size = u16::from_le_bytes([b[5], b[6]]);
+                    w.send(2, &[4, b[1], b[2], b[3], b[4]]).await;
+                }
+                Frame::Binary(_) => {}
+                Frame::Closed => panic!("it closed"),
+            }
+        }
+        assert!(size >= 320);
+        assert_eq!(state["you"] == state["control"], i == 0, "{state}");
+        w.send(2, &[1, 30, 1]).await;
+        w.send(2, &[1, 30, 0]).await;
+        w.send(2, &[2, 0, 255, 127, 255, 127]).await;
+    }
+    // What no page of ours says ends it, and gives the keyboard to the other one.
+    both[0].send(2, &[99]).await;
+    loop {
+        match both[0].next().await {
+            Frame::Text(m) if m["t"] == "end" => break,
+            Frame::Closed => panic!("with no reason"),
+            _ => {}
+        }
+    }
+    loop {
+        if let Frame::Text(m) = both[1].next().await && m["you"] == m["control"] {
+            break;
+        }
+    }
 }
 
 #[tokio::test]
@@ -358,7 +405,7 @@ async fn templates_and_initial_configuration() {
         let text = s.json(path).await.to_string();
         assert!(!text.contains(&secret) && !text.contains("$6$"), "{path}: {text}");
     }
-    for f in std::fs::read_dir(s.data.join("vms/101")).unwrap().flatten().filter(|f| !f.file_name().to_string_lossy().starts_with("disk")) {
+    for f in std::fs::read_dir(s.data.join("vms/101")).unwrap().flatten().filter(|f| f.path().is_file() && !f.file_name().to_string_lossy().starts_with("disk")) {
         let bytes = std::fs::read(f.path()).unwrap();
         assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{:?}", f.file_name());
     }

@@ -1,4 +1,65 @@
+/* The screen of a machine */
+.view { display: grid; }
+.screen { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 16 / 10; max-height: calc(100dvh - 230px); min-height: 240px; background: #000; color: #a8a8ae; border-radius: 4px; overflow: hidden; }
+.screen img { width: 100%; height: 100%; min-height: 0; object-fit: contain; display: block; cursor: crosshair; outline: 0; }
+.screen:has(:is(canvas, img):focus) { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
+.screen.live { display: block; }
+.pan { position: absolute; inset: 0; overflow: hidden; }
+.pan canvas { position: absolute; left: 0; top: 0; display: block; outline: 0; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; transform-origin: 0 0;
+  /* Small, for a machine that has not said the shape of its own: that one may already be in the picture. */
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='7'%3E%3Crect x='.5' y='.5' width='6' height='6' fill='%23fff' stroke='%23000'/%3E%3C/svg%3E") 3 3, crosshair; }
+.pan canvas.sharp { image-rendering: pixelated; }
+.pan canvas.only { cursor: default !important; }
+.screen.dim canvas { opacity: .35; }
+.screen.over::after { content: "Drop it to send it to the machine"; position: absolute; inset: 0; display: grid; place-content: center; background: #000b; color: #fff; }
+.veil { position: absolute; inset: 0; display: grid; place-content: center; padding: 16px; text-align: center; }
+.screen.dim .veil { color: #fff; text-shadow: 0 0 4px #000; }
+.console footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 8px; }
+.console footer .plain { margin: -3px 0; }
+.console .btn.touch { display: none; }
+.lacks { margin: 6px 0 0; }
+.script { max-height: 40vh; margin: 8px 0 0; padding: 8px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; font-size: 12px; }
+.strip { display: flex; gap: 4px; padding-top: 6px; overflow-x: auto; scrollbar-width: none; }
+.only-touch { display: none; }
+.strip .btn { flex: none; min-width: 44px; height: 40px; justify-content: center; }
+.strip [aria-pressed=true], .console .touch[aria-pressed=true] { background: var(--select); border-color: var(--select); color: #fff; }
+textarea.hide { -webkit-text-security: disc; }
+.view:fullscreen, .bare .view, .bare .console { height: 100%; }
+.view:fullscreen, .bare .view { grid-template-rows: minmax(0, 1fr) auto auto auto; background: var(--bg); }
+:is(.view:fullscreen, .bare) .screen { height: 100%; max-height: none; min-height: 0; aspect-ratio: auto; border-radius: 0; }
+:is(.view:fullscreen, .bare) .screen:has(canvas:focus) { box-shadow: none; }
+/* In full screen the bar only comes when the pointer looks for it. */
+.view:fullscreen footer { position: fixed; z-index: 5; left: 50%; bottom: 0; transform: translate(-50%, calc(100% - 5px)); max-width: 96vw; padding: 8px 12px; border: 1px solid var(--line); border-bottom: 0; border-radius: 8px 8px 0 0; background: var(--raised); transition: transform .12s; }
+.view:fullscreen footer:is(:hover, :focus-within), .view:fullscreen footer:has(.plain) { transform: translate(-50%, 0); }
+/* Also on a phone, whose shell keeps a row for a bar that is not here. */
+.shell.bare { grid: minmax(0, 1fr) / minmax(0, 1fr); }
+.bare footer { padding: 6px 10px; }
+.bare .lacks { margin: 0; padding: 0 10px 8px; }
+@media (max-width: 760px), (pointer: coarse) {
+  .screen { max-height: 62dvh; min-height: 200px; }
+  .screen.live { aspect-ratio: var(--ratio, 16 / 10); }
+  .only-touch { display: flex; }
+  .console .btn.touch { display: inline-flex; }
+  .console footer { gap: 8px 4px; }
+  .console footer .btn { min-height: 44px; min-width: 44px; padding: 0 7px; }
+  /* One row of buttons, and what is told below them: the keyboard of the phone takes half of it all. */
+  .console footer > .grow { flex: 1 0 60%; order: 1; }
+  .console footer > .larger { order: 2; }
+  /* Every row counts then. */
+  .typing footer > .grow:empty, .typing .lacks, .typing footer > .full { display: none; }
+  .typing footer > .larger { order: 0; }
+  .console footer .btn.slim { font-size: 0; gap: 0; }
+  /* All that the keyboard of the phone leaves. */
+  .bare .view { height: var(--seen, 100dvh); }
+  .bare .screen.live { height: 100%; aspect-ratio: auto; max-height: none; }
+  .view:fullscreen footer { position: static; transform: none; max-width: none; border: 0; border-radius: 0; }
+  .view:fullscreen footer > .grow { display: none; }
+}
+@media (max-width: 380px) { .console footer .btn:not(.slim, .square) svg { display: none; } }
+@media (prefers-reduced-motion: reduce) { .view:fullscreen footer { transition: none; } }
+
 /* Text terminals */
+.view.text .screen { display: grid; place-items: stretch; background: none; }
 .terminal { position: relative; min-height: 0; display: grid; }
 .term { --tf: #d6d6d8; --tb: #101012;
   --t0: #1d1d20; --t1: #e06c75; --t2: #8fbf6f; --t3: #d9b25f; --t4: #6aa5e8; --t5: #c583dc; --t6: #56b6c2; --t7: #c8c8cc;
@@ -13,11 +74,3 @@
 .seek { position: absolute; z-index: 2; top: 6px; right: 16px; display: flex; align-items: center; gap: 6px; padding: 6px; background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 6px; }
 .seek > * { flex: none; white-space: nowrap; }
 .seek[hidden] { display: none; }
-
-/* The keys that a phone does not have */
-.strip { display: flex; gap: 4px; padding-top: 6px; overflow-x: auto; scrollbar-width: none; }
-.only-touch { display: none; }
-.strip .btn { flex: none; min-width: 44px; height: 40px; justify-content: center; }
-.strip [aria-pressed=true] { background: var(--select); border-color: var(--select); color: #fff; }
-.strip[hidden] { display: none !important; }
-@media (max-width: 760px), (pointer: coarse) { .only-touch { display: flex; } }

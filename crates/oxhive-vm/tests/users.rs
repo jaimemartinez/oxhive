@@ -183,7 +183,7 @@ async fn each_role_reaches_only_its_routes() {
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/connect" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nnyy",
         ("GET", "/imports" | "/storage/pools") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
-        ("GET", "/vms/{id}/screen") | ("POST", "/vms/{id}/trim") => "nyyy",
+        ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial") | ("POST", "/vms/{id}/trim") => "nyyy",
         ("GET", _) => "yyyy",
         ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/move/cancel") => "nnyy",
         (_, p) if p.starts_with("/vms/{id}/backups/policy") => "nnyy",

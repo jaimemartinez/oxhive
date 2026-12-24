@@ -55,14 +55,19 @@ pub fn socket_path(vm_dir: &Path) -> PathBuf {
 /// From the reply to `query-chardev`. The address is asked to QEMU and not written down: that way
 /// it is right for a machine that came from another node or was started by another version.
 pub fn line(chardevs: &Value, vm_dir: &Path) -> Line {
-    let Some(c) = chardevs.as_array().into_iter().flatten().find(|c| c["label"] == CHARDEV) else { return Line::Missing };
+    line_of(chardevs, CHARDEV, &socket_path(vm_dir))
+}
+
+/// The same for another port, with its name in QEMU and its socket.
+pub fn line_of(chardevs: &Value, name: &str, socket: &Path) -> Line {
+    let Some(c) = chardevs.as_array().into_iter().flatten().find(|c| c["label"] == name) else { return Line::Missing };
     if c["frontend-open"] != true {
         return Line::Closed;
     }
     let port = || c["filename"].as_str()?.split_once("tcp:127.0.0.1:")?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
     match port() {
         Some(p) => Line::Open(Endpoint::Tcp(p)),
-        None => Line::Open(Endpoint::Unix(socket_path(vm_dir).to_string_lossy().into_owned())),
+        None => Line::Open(Endpoint::Unix(socket.to_string_lossy().into_owned())),
     }
 }
 

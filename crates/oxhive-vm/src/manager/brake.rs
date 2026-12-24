@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::qmp::Connection;
+use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Never slower than this, in bytes per second.
@@ -130,7 +131,7 @@ async fn guard(e: &Entry) -> Result<Option<tokio::process::Child>> {
     }
     // This one exists even if the file was replaced by an upgrade.
     let me = PathBuf::from("/proc/self/exe");
-    let mut cmd = Command::new(if me.exists() { me } else { std::env::current_exe()? });
+    let mut cmd = tokio::process::Command::new(if me.exists() { me } else { std::env::current_exe()? });
     cmd.arg("release-disks").arg(serde_json::to_string(&rt.qmp)?).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     crate::guard::as_helper(&mut cmd)?;
     qemu::detach(&mut cmd);

@@ -11,7 +11,7 @@ use axum::body::Bytes;
 use oxhive_backup::Reader;
 use oxhive_files::wire::{MOST, Request, What};
 use std::io::{BufReader, Read, Write};
-use std::process::Child;
+use std::process::{Child, Stdio};
 use std::sync::atomic::AtomicU64;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 

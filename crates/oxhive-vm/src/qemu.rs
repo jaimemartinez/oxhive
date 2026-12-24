@@ -1,14 +1,18 @@
 //! Builds the QEMU command line and runs qemu-img.
 
 use crate::agent;
-use crate::model::{Boot, Bus, Firmware, Network, Vm};
+use crate::confine::{Mode, Program};
+use crate::manager::apart;
+use crate::model::{Boot, Bus, Firmware, Network, Pointer, VideoCard, Vm};
 use crate::qmp::Endpoint;
-use crate::tpm;
+use crate::screen::TOOLS;
+use crate::serial::CHARDEV as TEXT;
+use crate::{reach, tpm};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 
 #[derive(Clone, Debug)]
@@ -20,6 +24,9 @@ pub struct Tools {
     /// The same with Secure Boot, its variables already with the keys of Microsoft.
     pub secure: Option<(PathBuf, PathBuf)>,
     pub swtpm: Option<PathBuf>,
+    pub confine: Mode,
+    /// Which disks others may be made from.
+    pub templates: reach::Templates,
 }
 
 pub const NO_SECURE_BOOT: &str = if cfg!(target_os = "linux") {
@@ -39,7 +46,7 @@ impl Tools {
                 .collect(),
         };
         dirs.iter()
-            .map(|d| Tools { system: d.join(exe("qemu-system-x86_64")), img: d.join(exe("qemu-img")), uefi: find_uefi(d), secure: find_secure(Path::new("/usr/share")), swtpm: tpm::find() })
+            .map(|d| Tools { system: d.join(exe("qemu-system-x86_64")), img: d.join(exe("qemu-img")), uefi: find_uefi(d), secure: find_secure(Path::new("/usr/share")), swtpm: tpm::find(), confine: Mode::default(), templates: Default::default() })
             .find(|t| t.system.is_file() && t.img.is_file())
             .context("Cannot find qemu-system-x86_64 and qemu-img; pass their folder with --qemu-dir")
     }
@@ -170,6 +177,8 @@ pub struct Drive {
     pub path: PathBuf,
     /// Past the cache of the host, if everything it consists of allows it.
     pub direct: bool,
+    /// The disks of templates that it was made from.
+    pub bases: Vec<PathBuf>,
     /// Where to read what it does not have yet, as an option of `-blockdev`.
     pub behind: Option<Value>,
 }
@@ -203,6 +212,8 @@ pub fn build_args(
     let s = &vm.settings;
     let mut a: Vec<String> = Vec::new();
     let mut opt = |k: &str, v: String| a.extend([format!("-{k}"), v]);
+    // On Windows QEMU chooses the port, and says which when asked.
+    let at = |path: PathBuf| if cfg!(unix) { format!("path={}", esc(&path)) } else { "host=127.0.0.1,port=0".into() };
 
     opt("name", process_name(vm.id));
     if s.secure_boot {
@@ -239,10 +250,29 @@ pub fn build_args(
     opt("smp", s.cores.to_string());
     opt("m", format!("{}M", s.memory_mib));
     opt("display", "none".into());
-    opt("vga", "std".into());
+    // The live screen. Without a door: the connection is handed to it (`qmp.rs`).
+    let sound = if s.screen.sound {
+        // It sounds nowhere here: only the screen takes it.
+        opt("audiodev", "none,id=sound".into());
+        opt("device", "ich9-intel-hda,addr=0xd".into());
+        opt("device", "hda-output,audiodev=sound".into());
+        ",audiodev=sound"
+    } else {
+        ""
+    };
+    opt("vnc", format!("none,key-delay-ms=0,lock-key-sync=off{sound}"));
+    // With this option all of them take the same place, so the rest of the devices do not move.
+    opt("vga", match s.screen.card { VideoCard::Standard => "std", VideoCard::Virtio => "virtio", VideoCard::Cirrus => "cirrus" }.into());
     opt("device", "qemu-xhci".into());
-    opt("device", "usb-tablet".into());
+    if s.screen.pointer == Pointer::Tablet {
+        opt("device", "usb-tablet".into());
+    }
     opt("qmp", qmp_option(qmp));
+    // Without these QEMU puts consoles of its own behind the screen, where Ctrl+Alt+2 leads.
+    opt("chardev", format!("socket,id={TEXT},{},server=on,wait=off", at(text_path(vm_dir))));
+    opt("serial", format!("chardev:{TEXT}"));
+    opt("parallel", "null".into());
+    opt("monitor", "none".into());
 
     let (disk_base, cd_index) = match s.boot {
         Boot::Disk => (1, 100),
@@ -308,11 +338,24 @@ pub fn build_args(
     }
     // For the agent of the guest, whether it has one or not. It has a slot of its own for the same
     // reason. On Windows QEMU chooses the port, and says which when asked.
-    let at = if cfg!(unix) { format!("path={}", esc(&agent::socket_path(vm_dir))) } else { "host=127.0.0.1,port=0".into() };
-    opt("chardev", format!("socket,id={},{at},server=on,wait=off", agent::CHARDEV));
-    opt("device", "virtio-serial-pci,id=serial,max_ports=2,addr=0xe".into());
+    opt("chardev", format!("socket,id={},{},server=on,wait=off", agent::CHARDEV, at(agent::socket_path(vm_dir))));
+    opt("device", format!("virtio-serial-pci,id=serial,max_ports={},addr=0xe", 2 + s.screen.tools as u8));
     opt("device", format!("virtserialport,bus=serial.0,chardev={},name=org.qemu.guest_agent.0", agent::CHARDEV));
+    if s.screen.tools {
+        opt("chardev", format!("socket,id={TOOLS},{},server=on,wait=off", at(tools_path(vm_dir))));
+        opt("device", format!("virtserialport,bus=serial.0,chardev={TOOLS},name=com.redhat.spice.0"));
+    }
     a
+}
+
+/// Of the serial port.
+pub fn text_path(vm_dir: &Path) -> PathBuf {
+    vm_dir.join("serial.sock")
+}
+
+/// Of the port for the tools of the guest.
+pub fn tools_path(vm_dir: &Path) -> PathBuf {
+    vm_dir.join("tools.sock")
 }
 
 /// Prevents a console window from opening and Ctrl+C on the server from reaching the VMs.
@@ -338,10 +381,16 @@ pub fn keep_stdio_private() {
 }
 
 pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = S>) -> Result<String> {
-    let mut cmd = Command::new(&tools.img);
-    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-    detach(&mut cmd);
-    let out = cmd.output().await.context("could not run qemu-img")?;
+    let args: Vec<S> = args.into_iter().collect();
+    // The launcher creates it, because qemu-img cannot; if it fails, nothing must be left of it.
+    let (reach, new) = reach::image_tool(&tools.templates, &args).await?;
+    let mut cmd = Program::new(&tools.img, tools.confine, reach);
+    cmd.args(args).kill_on_drop(true);
+    let out = cmd.output().await.context("could not run qemu-img");
+    if !out.as_ref().is_ok_and(|o| o.status.success()) {
+        apart(Duration::from_secs(5), move || new.iter().for_each(|p| drop(std::fs::remove_file(p)))).await;
+    }
+    let out = out?;
     if !out.status.success() {
         bail!("qemu-img: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -361,7 +410,7 @@ mod tests {
         let vm = vm(r#"{"id":258,"disks":[{"size_gib":4},{"size_gib":1,"bus":"sata"}],"settings":{
             "name":"a","cores":3,"memory_mib":512,"iso":"x.iso","boot":"cdrom",
             "network":{"mode":"user","forwards":[{"host":2222,"guest":22}]}}}"#);
-        let drives = ["a,b/0", "c/1"].map(|p| Drive { path: p.into(), direct: p == "c/1", behind: None });
+        let drives = ["a,b/0", "c/1"].map(|p| Drive { path: p.into(), direct: p == "c/1", bases: vec![], behind: None });
         let args = build_args(&vm, Path::new("x"), &drives, Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None);
         let s = args.join(" ");
         assert!(s.contains("-smp 3 -m 512M"));
@@ -374,6 +423,27 @@ mod tests {
         assert!(s.contains("mac=52:54:00:00:01:02"));
         assert!(s.contains("tcp:127.0.0.1:9,server=on"));
         assert!(s.contains("-device virtio-serial-pci,id=serial,max_ports=2,addr=0xe -device virtserialport,bus=serial.0,chardev=agent,name=org.qemu.guest_agent.0"), "{s}");
+    }
+
+    #[test]
+    fn the_screen_is_the_one_chosen() {
+        let args = |screen: &str| {
+            let vm = vm(&format!(r#"{{"id":100,"disks":[],"settings":{{"name":"a","cores":1,"memory_mib":64{screen}}}}}"#));
+            // What is not said stays as it was, also for nodes that do not know of it.
+            assert_eq!(serde_json::to_string(&vm).unwrap().contains("screen"), screen.contains("card"));
+            build_args(&vm, Path::new("d"), &[], Path::new("i"), &Endpoint::Tcp(9), &["tcg".into()], None).join(" ")
+        };
+        let plain = args("");
+        assert!(plain.contains("-vga std") && plain.contains("usb-tablet") && !plain.contains("spice"));
+        assert_eq!(plain, args(r#","screen":{}"#));
+        let new = args(r#","screen":{"card":"virtio","tools":true}"#);
+        assert!(new.contains("-vga virtio") && new.contains("usb-tablet"));
+        assert!(new.contains("max_ports=3,addr=0xe") && new.contains("virtserialport,bus=serial.0,chardev=tools,name=com.redhat.spice.0"), "{new}");
+        assert!(!new.contains("audiodev"));
+        let loud = args(r#","screen":{"card":"virtio","sound":true}"#);
+        assert!(loud.contains("-audiodev none,id=sound") && loud.contains("lock-key-sync=off,audiodev=sound"), "{loud}");
+        let old = args(r#","screen":{"card":"cirrus","pointer":"mouse"}"#);
+        assert!(old.contains("-vga cirrus") && !old.contains("usb-tablet") && old.contains("max_ports=2"));
     }
 
     #[test]

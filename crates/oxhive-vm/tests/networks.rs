@@ -144,9 +144,9 @@ async fn the_module_knows_every_card_and_only_start_plugs_them() {
     lab.keep().await;
     lab.until("the card is known", |v| v["ports"][0]["vm"] == "vm-100" && v["ports"][0]["plugged"] == false).await;
 
-    // Here QEMU cannot open the interface, and nothing is left behind.
+    // Here the interface does not exist, and nothing is left behind.
     let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();
-    assert!(e.contains("QEMU exited"), "{e}");
+    assert!(e.contains("QEMU exited") || e.contains("cannot open the network interface"), "{e}");
     lab.until("the port is released", |v| v["ports"][0]["plugged"] == false).await;
 
     lab.create(101, json!([{ "mode": "named", "network": "gone" }, { "mode": "named", "network": "lan", "addresses": ["10.1.0.5"] }])).await;

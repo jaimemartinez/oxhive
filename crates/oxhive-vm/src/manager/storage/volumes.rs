@@ -224,9 +224,9 @@ impl Manager {
             let file = file.to_path_buf();
             return Ok(aside(PATIENCE, move || std::fs::metadata(file)).await.context("the storage location does not answer")??.len());
         }
-        let mut cmd = Command::new(&self.tools.img);
-        cmd.args(["check", "--output=json", "-f", "qcow2"]).arg(file).stdin(Stdio::null()).kill_on_drop(true);
-        qemu::detach(&mut cmd);
+        let args = ["check", "--output=json", "-f", "qcow2"].map(std::ffi::OsStr::new).into_iter().chain([file.as_os_str()]).collect::<Vec<_>>();
+        let mut cmd = Program::new(&self.tools.img, self.tools.confine, reach::image_tool(&self.tools.templates, &args).await?.0);
+        cmd.args(args).kill_on_drop(true);
         let out = tokio::time::timeout(Duration::from_secs(600), cmd.output()).await.context("the disk takes too long to check")??;
         // 3 is space that nobody uses, as a machine that was cut short leaves.
         let end = serde_json::from_slice::<Value>(&out.stdout).ok().filter(|_| matches!(out.status.code(), Some(0 | 3))).and_then(|v| v["image-end-offset"].as_u64());

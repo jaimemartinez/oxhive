@@ -11,7 +11,7 @@ is measured) and `ui/usage.js`.
 | Processor | By the host: the QEMU process, over all its cores | All cores |
 | Memory | By the host: what QEMU takes, **not** what the programs of the guest use | In use |
 | Disk speed and latency | By QEMU, outside the guest | The physical drives (Linux) |
-| Space | What the files of its disks take, **not** how full they are inside. In a linked machine, only its differences | Used on the drive of the data folder |
+| Space | What the files of its disks take, **not** how full they are inside. In a linked machine, only its differences. Not known if one of them is on an LVM or ZFS volume | Used on the drive of the data folder |
 | Network | By the host if all its cards are on a bridge or a virtual network (Linux). Behind NAT the host cannot tell, so it is what the **guest agent** says, which may be anything; without an agent, nothing | The physical cards (Linux) |
 
 The page says it too. Partitions, LVM, RAID, bridges and tunnels of the node are not added, because

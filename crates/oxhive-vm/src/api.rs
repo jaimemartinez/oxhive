@@ -33,6 +33,7 @@ use oxhive_backup::retention::Keep;
 use oxhive_files::wire::What;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -155,6 +156,8 @@ pub fn router(app: App) -> Router {
         .route("/backups/key/{place}", post(offer_key).put(create_repository))
         .route("/vms/{id}/screen", get(screen))
         .route("/vms/{id}/input", post(input))
+        .route("/vms/{id}/console", get(crate::screen::session::console))
+        .route("/vms/{id}/serial", get(crate::serial::text))
         .route("/isos", get(list_isos))
         .route("/isos/{name}", put(upload_iso).layer(DefaultBodyLimit::disable()).delete(delete_iso))
         .route("/imports", get(async |State(a): State<App>| a.manager.images().map(Json)))
@@ -233,8 +236,14 @@ pub fn router(app: App) -> Router {
         .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/containers.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/containers.js"))))
+        .route("/screen.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/screen.js"))))
+        .route("/screen-worker.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/screen-worker.js"))))
+        .route("/screen-keys.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/screen-keys.js"))))
+        .route("/text-console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/text-console.js"))))
         .route("/terminal.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/terminal.js"))))
         .route("/terminal-core.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/terminal-core.js"))))
+        .route("/guest-tools.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/guest-tools.js"))))
+        .route("/screen-text.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/screen-text.js"))))
         .route("/screen.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/screen.css"))))
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
@@ -736,6 +745,7 @@ async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) 
     Ok(match action.as_str() {
         "start" if app.manager.is_protected(id) => ha_api::start(&app, id),
         "start" => app.run("start", vm, |m| async move { m.start(id).await }),
+        "start-menu" => app.run("start", vm, |m| async move { m.start_with_menu(id).await }),
         "stop" => app.run("force stop", vm, |m| async move { m.stop(id).await }),
         "shutdown" => app.run("shut down", vm, |m| async move { m.shutdown(id).await }),
         "reboot" => app.run("restart", vm, |m| async move { m.reboot(id).await }),
@@ -858,7 +868,7 @@ async fn input(State(app): State<App>, Path(id): Path<u32>, Json(ev): Json<Vec<I
 
 async fn upload_image(State(app): State<App>, Path(name): Path<String>, body: Body) -> Result<StatusCode> {
     check_image_name(&name)?;
-    receive(app.manager.import_dir(), &name, body).await
+    receive(app.manager.import_dir(), &name, body, None).await
 }
 
 async fn import_image(State(app): State<App>, Path(name): Path<String>, Json(b): Json<NewImport>) -> Result<Accepted> {
@@ -893,15 +903,25 @@ async fn list_isos(State(app): State<App>) -> Result<Json<Vec<Iso>>> {
     Ok(Json(out))
 }
 
-async fn upload_iso(State(app): State<App>, Path(name): Path<String>, body: Body) -> Result<StatusCode> {
+#[derive(Deserialize)]
+struct Published {
+    /// The SHA-256 that its author published: what arrives with another one is not kept.
+    sha256: Option<String>,
+}
+
+async fn upload_iso(State(app): State<App>, Path(name): Path<String>, Query(q): Query<Published>, body: Body) -> Result<StatusCode> {
     check_iso_name(&name)?;
-    receive(app.manager.iso_dir(), &name, body).await
+    let sum = q.sha256.map(|s| s.trim().to_lowercase());
+    if sum.as_ref().is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(Error::bad("A SHA-256 has 64 digits, from 0 to 9 and from a to f"));
+    }
+    receive(app.manager.iso_dir(), &name, body, sum).await
 }
 
 /// Never fills the disk completely: the running machines need it.
 const KEEP_FREE: u64 = 1 << 30;
 
-async fn receive(dir: std::path::PathBuf, name: &str, body: Body) -> Result<StatusCode> {
+async fn receive(dir: std::path::PathBuf, name: &str, body: Body, sum: Option<String>) -> Result<StatusCode> {
     let dest = dir.join(name);
     if dest.exists() {
         return Err(Error::conflict("A file with that name already exists"));
@@ -917,6 +937,7 @@ async fn receive(dir: std::path::PathBuf, name: &str, body: Body) -> Result<Stat
     let _cleanup = RemoveOnDrop(part.clone());
     let mut stream = body.into_data_stream();
     let mut unchecked = u64::MAX;
+    let mut seen = sum.is_some().then(Sha256::new);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         unchecked = unchecked.saturating_add(chunk.len() as u64);
@@ -926,7 +947,14 @@ async fn receive(dir: std::path::PathBuf, name: &str, body: Body) -> Result<Stat
                 return Err(Error::conflict("Not enough free space on this node"));
             }
         }
+        if let Some(s) = &mut seen {
+            s.update(&chunk);
+        }
         file.write_all(&chunk).await?;
+    }
+    let seen = seen.map(|s| s.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>());
+    if seen != sum {
+        return Err(Error::bad("It was not kept: its SHA-256 is not the one given, so the file is damaged or is another one"));
     }
     file.sync_all().await?;
     drop(file);

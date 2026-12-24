@@ -15,7 +15,9 @@ use super::*;
 use crate::tasks::now;
 use anyhow::ensure;
 use oxhive_backup::{Backup, Reader, Repo, nbd};
+use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
+use tokio::process::Command;
 
 pub(super) const MARK: &str = "arriving-from-backup";
 pub(super) const JOURNAL: &str = "arriving.json";
@@ -26,6 +28,11 @@ const PID: &str = "arrive.pid";
 const AWAY: u32 = 30;
 /// Whoever starts a machine is not kept waiting longer than this.
 const READY: Duration = Duration::from_secs(10);
+/// Something that is there but says nothing for this long is not there. Shorter than `AWAY`, so that
+/// the machine does not notice.
+const SILENT: Duration = Duration::from_secs(10);
+/// From so many times in a row that it has to be started again, somebody has to know.
+const TOO_MANY: u64 = 3;
 const EACH: Duration = Duration::from_secs(2);
 const PIECE: u64 = 1 << 30;
 
@@ -54,6 +61,8 @@ struct Live {
     owed: AtomicBool,
     /// Errors that our process has given, as of the last time.
     failures: AtomicU64,
+    /// Looks in a row in which it had to be started again.
+    ends: AtomicU64,
     /// Copies the disks while the machine is off.
     helper: tokio::sync::Mutex<Option<Helper>>,
 }
@@ -266,8 +275,10 @@ impl Manager {
 
     /// Whether it is there and answers. Its trouble is another matter.
     async fn attended(&self, dir: &Path, note: &Note) -> bool {
-        let at = note.address(dir);
-        tokio::time::timeout(Duration::from_secs(3), blocking(move || at.reach())).await.is_ok_and(|r| r.is_ok())
+        let (at, export) = (note.address(dir), note.left.first().map(|i| note.export(*i)));
+        // The system accepts connections for a process that hangs: only an answer counts.
+        let ask = blocking(move || export.map_or_else(|| at.reach(), |e| nbd::Client::connect(&at, &e).map(drop)));
+        tokio::time::timeout(SILENT, ask).await.is_ok_and(|r| r.is_ok())
     }
 
     fn feed_state(dir: &Path) -> Option<State> {
@@ -451,7 +462,10 @@ impl Manager {
             *live.helper.lock().await = Some(helper);
         } else if !self.attended(&dir, &a.note).await {
             live.owed.store(true, Ordering::Relaxed);
+            live.ends.fetch_add(1, Ordering::Relaxed);
             self.attend_arrival(e).await?;
+        } else {
+            live.ends.store(0, Ordering::Relaxed);
         }
         let Some(a) = e.arriving() else { return Ok(()) };
         let state = Self::feed_state(&dir).context("what reads the backup does not say how it is")?;
@@ -459,14 +473,17 @@ impl Manager {
             live.owed.store(true, Ordering::Relaxed);
         }
         let well = state.trouble.is_none();
-        *live.trouble.lock().unwrap() = state.trouble;
+        let ends = live.ends.load(Ordering::Relaxed);
+        *live.trouble.lock().unwrap() = state.trouble.or_else(|| (ends >= TOO_MANY).then(|| format!("what reads it has stopped or hung {ends} times in a row, and is started again each time")));
         let mut helper = live.helper.lock().await;
         let mut q = Asked { e, helper: if running { None } else { helper.as_mut() } };
         if running && well && live.owed.load(Ordering::Relaxed) {
+            // It may ask again before the new one is within its reach, and pause again.
             if q.ask("query-status", None).await?["status"] == "io-error" {
                 q.ask("cont", None).await?;
+            } else {
+                live.owed.store(false, Ordering::Relaxed);
             }
-            live.owed.store(false, Ordering::Relaxed);
         }
         let jobs = q.ask("query-block-jobs", None).await?;
         let mut note = a.note.clone();
@@ -513,7 +530,9 @@ impl Manager {
 
     /// Without a machine: a QEMU that only copies.
     async fn open_arriving(&self, dir: &Path, vm: &Vm, note: &Note, behind: &[Option<Value>]) -> anyhow::Result<Helper> {
-        let mut h = self.launch_helper(dir, |qmp| ["-machine", "none", "-nodefaults", "-display", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await?;
+        let disks = note.left.iter().map(|i| self.disk_file(vm, *i)).collect::<Result<Vec<_>>>().map_err(|e| anyhow::anyhow!(e.message))?;
+        let within = reach::images(&self.tools.templates, disks, true).await?;
+        let mut h = self.launch_helper(dir, &within, |qmp| ["-machine", "none", "-nodefaults", "-display", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await?;
         for i in &note.left {
             let path = self.disk_file(vm, *i).map_err(|e| anyhow::anyhow!(e.message))?;
             h.exec("blockdev-add", behind[*i].clone()).await?;
@@ -718,6 +737,118 @@ mod tests {
         std::fs::rename(&away, &chunks).unwrap();
         arrived(&m, id).await;
         assert!(!marked(0) && !marked(1));
+        m.stop(id).await.unwrap();
+        lab.same_disks(100, id).await;
+        lab.end().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confined_machine_outlives_what_reads_its_backup() {
+        async fn again(lab: &mut Lab) -> Arc<Manager> {
+            lab.0.disconnect().await;
+            lab.0 = Lab::open_with(&lab.1, |t| t.confine = crate::confine::Mode::Required);
+            lab.0.adopt().await;
+            lab.0.clone()
+        }
+        let (mut lab, b) = made(200).await;
+        let mut m = again(&mut lab).await;
+        let id = m.run_backup(b, None, false, vec![], true, false).await.unwrap();
+        let rt = m.entry(id).unwrap().runtime().unwrap();
+        assert_eq!(rt.confinement.unwrap().level, crate::confine::Level::Full);
+        assert!(reads(&m, id, 0, 212, 30).await);
+
+        // It ends, and there cannot be another.
+        let (repo, away) = (lab.1.join("backups"), lab.1.join("away"));
+        std::fs::rename(&repo, &away).unwrap();
+        kill(feed_pid(&m, id).unwrap());
+        // The firmware looks for a system in the first disk, and that is the guest reading.
+        m.entry(id).unwrap().qmp("system_reset", None).await.unwrap();
+        let following = tokio::spawn(m.clone().follow_arrivals());
+        let start = Instant::now();
+        while status(&m, id).await != "io-error" {
+            assert!(start.elapsed() < Duration::from_secs(90), "it does not pause");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!("paused after {:?}", start.elapsed());
+        assert!(start.elapsed() > Duration::from_secs(15), "it waits before it gives up");
+        let e = m.entry(id).unwrap();
+        m.refresh(&e).await;
+        let said = e.problem.lock().unwrap().clone().unwrap();
+        println!("{said}");
+        assert!(said.contains("still running from its backup, which cannot be read now") && said.contains("goes on by itself"), "{said}");
+
+        std::fs::rename(&away, &repo).unwrap();
+        while status(&m, id).await != "running" {
+            assert!(start.elapsed() < Duration::from_secs(150), "it does not go on");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        following.abort();
+        let _ = following.await;
+        assert!(reads(&m, id, 0, (190 * 7 + 1) % 250 + 1, 190).await);
+
+        // The next server, and once more.
+        m = again(&mut lab).await;
+        if let Some(pid) = feed_pid(&m, id) {
+            kill(pid);
+        }
+        arrived(&m, id).await;
+        assert_eq!((m.entry(id).unwrap().runtime().unwrap().pid, status(&m, id).await.as_str()), (rt.pid, "running"));
+        m.stop(id).await.unwrap();
+        lab.same_disks(100, id).await;
+        lab.end().await;
+    }
+
+    /// Off, what copies the disks is confined too.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_copy_of_one_that_is_off_goes_on_too() {
+        let (mut lab, b) = made(200).await;
+        lab.0.disconnect().await;
+        lab.0 = Lab::open_with(&lab.1, |t| t.confine = crate::confine::Mode::Required);
+        let m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], false, false).await.unwrap();
+        tend(&m, id).await;
+        kill(feed_pid(&m, id).unwrap());
+        arrived(&m, id).await;
+        lab.same_disks(100, id).await;
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_says_that_what_reads_the_backup_does_not_last() {
+        let (lab, b) = made(200).await;
+        let m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], false, false).await.unwrap();
+        let e = m.entry(id).unwrap();
+        tend(&m, id).await;
+        for n in 1..=TOO_MANY {
+            assert_eq!(e.arriving_view().unwrap()["trouble"], Value::Null);
+            kill(feed_pid(&m, id).unwrap());
+            tend(&m, id).await;
+            assert_eq!(e.arriving().unwrap().live.ends.load(Ordering::Relaxed), n);
+        }
+        let said = e.arriving_view().unwrap()["trouble"].clone();
+        assert!(said.as_str().unwrap().contains("3 times in a row"), "{said}");
+        arrived(&m, id).await;
+        lab.same_disks(100, id).await;
+        lab.end().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_that_hangs_is_replaced() {
+        let (lab, b) = made(40).await;
+        let m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], true, false).await.unwrap();
+        let hung = feed_pid(&m, id).unwrap();
+        assert!(std::process::Command::new("kill").args(["-STOP", &hung.to_string()]).status().unwrap().success());
+        let start = Instant::now();
+        tend(&m, id).await;
+        println!("replaced after {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(AWAY.into()) && feed_pid(&m, id) != Some(hung));
+        arrived(&m, id).await;
+        assert_eq!(status(&m, id).await, "running");
         m.stop(id).await.unwrap();
         lab.same_disks(100, id).await;
         lab.end().await;

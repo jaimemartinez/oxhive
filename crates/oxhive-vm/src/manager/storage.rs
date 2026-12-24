@@ -16,7 +16,8 @@ use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod volumes;
-pub(super) use volumes::{driver_of, is_volume, note_widest};
+pub(crate) use volumes::is_volume;
+pub(super) use volumes::{driver_of, note_widest};
 #[cfg(all(test, unix))]
 pub(super) use volumes::tests::labs;
 
@@ -114,7 +115,7 @@ pub(super) struct NewFile {
 
 /// Runs something that may never end, without waiting for it more than `limit`. In a thread of
 /// its own: the server waits for those of tokio before closing.
-pub(super) async fn aside<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) async fn aside<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || drop(tx.send(f())));
     tokio::time::timeout(limit, rx).await.ok()?.ok()
@@ -178,7 +179,7 @@ fn direct(file: &Path) -> bool {
 }
 
 /// Resolves `..` without looking at the disk.
-pub(super) fn normal(path: &Path) -> PathBuf {
+pub(crate) fn normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -482,6 +483,13 @@ impl Manager {
         self.entries().iter().map(|e| e.vm()).find(has).map(|v| v.id)
     }
 
+    /// Whether a file is a disk of a template.
+    pub(super) fn is_of_template(&self, file: &Path) -> bool {
+        let file = normal(file);
+        let vm = self.owner_of(&file).and_then(|id| self.entry(id).ok()).map(|e| e.vm());
+        vm.is_some_and(|v| v.template && self.disk_files(&v).is_ok_and(|all| all.contains(&file)))
+    }
+
     /// Whether a file is in a location that may be absent, by its path alone.
     pub(super) fn is_elsewhere(&self, file: &Path) -> bool {
         self.storage.site_of(file).name().is_some()
@@ -540,7 +548,7 @@ impl Manager {
     }
 
     async fn drive_from(&self, index: usize, path: PathBuf, behind: Option<Value>) -> Result<Drive> {
-        let (mut file, mut all_direct) = (path.clone(), true);
+        let (mut file, mut all_direct, mut bases) = (path.clone(), true, vec![]);
         for depth in 0..MAX_CHAIN {
             let site = self.storage.site_of(&file);
             self.free_in(&site).await?;
@@ -564,12 +572,16 @@ impl Manager {
                     all_direct &= direct;
                     match base {
                         None if behind.is_some() => return Err(Error::conflict(format!("Disk {index} does not say that it is arriving from a backup"))),
-                        None => return Ok(Drive { path, direct: all_direct, behind }),
+                        None => return Ok(Drive { path, direct: all_direct, bases, behind }),
                         Some(b) if b.ends_with(arrive::MARK) => return match behind {
-                            Some(_) => Ok(Drive { path, direct: all_direct, behind }),
+                            Some(_) => Ok(Drive { path, direct: all_direct, bases, behind }),
                             None => Err(Error::conflict(format!("Disk {index} is still arriving from a backup: wait until it is here"))),
                         },
-                        Some(b) => file = normal(&b),
+                        Some(b) => {
+                            file = normal(&b);
+                            // Any other is out of reach: whoever controls a QEMU can write any name in its disk.
+                            bases.extend(Some(file.clone()).filter(|f| self.is_of_template(f)));
+                        }
                     }
                 }
             }

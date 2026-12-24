@@ -437,10 +437,13 @@ fn remove_arrival(dir: &Path, id: &str) -> anyhow::Result<()> {
 fn is_alive(rt: &Runtime, kill: bool) -> bool {
     let pid = Pid::from_u32(rt.pid);
     let mut sys = System::new();
-    let kind = ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
+    let kind = ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always).with_cwd(sysinfo::UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
     let option = qemu::qmp_option(&rt.qmp);
-    let Some(p) = sys.process(pid).filter(|p| p.cmd().iter().any(|a| a.to_string_lossy() == option)) else {
+    // A confined one does not have it, but it runs in the folder of its machine.
+    let folder = match &rt.qmp { Endpoint::Unix(path) => Path::new(path).parent().and_then(|d| std::fs::canonicalize(d).ok()), Endpoint::Tcp(_) => None };
+    let ours = |p: &sysinfo::Process| p.cmd().iter().any(|a| a.to_string_lossy() == option) || folder.is_some() && p.cwd() == folder.as_deref() && p.name().to_string_lossy().starts_with("qemu-system");
+    let Some(p) = sys.process(pid).filter(|p| ours(p)) else {
         return false;
     };
     if kill {
@@ -455,7 +458,7 @@ fn is_known(name: &str) -> bool {
     let numbered = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)).is_some_and(|n| n.parse::<usize>().is_ok())
     };
-    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "seed.iso", "efi-vars.old.fd", "moving.json", "metrics.bin", MARK].contains(&name)
+    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "seed.iso", "efi-vars.old.fd", "moving.json", "aside", "metrics.bin", "metrics.part", MARK].contains(&name)
         || name.ends_with(".sock")
         || name.ends_with(".tmp")
         || numbered("disk-", ".qcow2")
@@ -919,9 +922,8 @@ impl Manager {
 
     async fn versions(&self) -> anyhow::Result<((u64, u64), Vec<String>)> {
         let run = async |args: &[&str]| {
-            let mut cmd = Command::new(&self.tools.system);
-            cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-            qemu::detach(&mut cmd);
+            let mut cmd = Program::qemu(&self.tools, Default::default());
+            cmd.args(args).kill_on_drop(true);
             let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.context("QEMU does not answer")??;
             anyhow::Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         };
@@ -2112,7 +2114,8 @@ impl Manager {
         // From here on it counts among the machines that are arriving, which keep their ports.
         let mut plugged = vm.clone();
         let _ports = self.plug(&mut plugged).await.map_err(plain)?;
-        let mut args = build_args(&plugged, dir, &self.drives(vm).await.map_err(plain)?, &self.iso_dir(), &endpoint, std::slice::from_ref(&live.accel), code);
+        let drives = self.drives(vm).await.map_err(plain)?;
+        let mut args = build_args(&plugged, dir, &drives, &self.iso_dir(), &endpoint, std::slice::from_ref(&live.accel), code);
         for (option, value) in [("-machine", &live.machine), ("-cpu", &live.cpu)] {
             // Values from another node: they must not carry more options with them.
             ensure!(crate::model::is_safe_name(value, 64), "invalid {option} from the source");
@@ -2123,12 +2126,12 @@ impl Manager {
         }
         args.extend(["-S", "-incoming", "defer"].map(String::from));
         let log = std::fs::File::create(dir.join("qemu.log"))?;
-        let mut cmd = Command::new(&self.tools.system);
-        cmd.args(args).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-        qemu::detach(&mut cmd);
-        let mut child = cmd.spawn().context("could not run QEMU")?;
+        let reach = reach::machine(&plugged, dir, &drives, &self.iso_dir(), code, std::slice::from_ref(&live.accel))?;
+        let mut cmd = Program::qemu(&self.tools, reach);
+        cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log);
+        let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0 };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement) };
         if let Err(e) = self.mark(m, |r| r.runtime = Some(rt.clone())) {
             let _ = child.kill().await;
             return Err(e);

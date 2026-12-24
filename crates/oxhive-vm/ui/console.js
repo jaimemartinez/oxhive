@@ -1,6 +1,34 @@
-// Console: periodic screenshots plus keyboard and mouse events.
+// The console of a machine: its live screen or, where there is none, pictures of it now and then.
 
 import { api, btn, h, sleep } from "./lib.js";
+import { liveScreen, supported } from "./screen.js";
+import { textConsole } from "./text-console.js";
+
+/** `vm()` gives the machine as it is known now, or nothing. */
+export function createConsole(at, vm = () => null) {
+  const el = h("section", { class: "console", "aria-label": "Console" });
+  const home = () => vm()?.home?.link ?? "", id = at.split("/").at(-1);
+  const own = location.hash.includes("/screen/") ? undefined : () => window.open(`${location.pathname}${home()}/screen/${id}`, "", "popup,width=1040,height=720");
+  let now, last = [false, ""];
+  const show = (c) => { now?.stop(); now = c; el.replaceChildren(c.el); c.setRunning(...last); };
+  const pictures = (why) => show(pictureConsole(at, why, text));
+  const text = () => { show(textConsole(at, { vm, screen: live })); now.focus(); };
+  const live = () => (supported ? show(liveScreen(at, { fallback: pictures, vm, own, text })) : pictures("This browser is too old for the live screen"));
+  live();
+  return {
+    el,
+    get now() { return now; },
+    setRunning(r, why = "Powered off") {
+      // After it is started again it may have a live screen.
+      const again = r && !last[0] && now.pictures && supported;
+      last = [r, why];
+      if (again) live(); else now.setRunning(r, why);
+    },
+    stop() { now.stop(); },
+  };
+}
+
+// ---- With pictures ----
 
 const KEYS = {
   Enter: "ret", NumpadEnter: "kp_enter", Escape: "esc", Backspace: "backspace", Tab: "tab", Space: "spc", CapsLock: "caps_lock",
@@ -20,7 +48,7 @@ function qcode(code) {
   return null;
 }
 
-export function createConsole(at) {
+function pictureConsole(at, reason, text) {
   const img = h("img", { tabindex: 0, alt: "Machine screen. Click to use the keyboard.", draggable: "false" });
   const box = h("div", { class: "screen" }, "Powered off");
   let running = false, why = "Powered off", alive = true, queue = [], sending = false;
@@ -101,8 +129,9 @@ export function createConsole(at) {
   })();
 
   return {
-    el: h("section", { class: "console", "aria-label": "Console" }, box, h("footer", {},
-      h("span", { class: "muted grow" }, "Click the screen to type in the machine"), cad, full)),
+    pictures: true,
+    el: h("div", { class: "view" }, box, h("footer", {},
+      h("span", { class: "muted grow", title: reason }, `Pictures, about 4 a second. ${reason}`), cad, btn("Text console", text), full)),
     setRunning(r, off = "Powered off") {
       const now = r ? "" : off;
       if (r === running && now === why) return;

@@ -147,7 +147,8 @@ impl Default for Network {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     /// Its address comes from here and not from its position, so that it does not change when
-    /// another card is removed. A new card has none until it is saved.
+    /// another card is removed. A new card has none until it is saved. If as many cards are saved
+    /// as there were, those that come without it keep that of the card in their position.
     #[serde(default)]
     pub slot: Option<u8>,
     /// Address of its own, when it cannot come from the number of the machine. Never taken from
@@ -203,6 +204,46 @@ pub struct Autostart {
     pub delay_secs: u32,
 }
 
+/// What a machine is seen and used with. Without it, what machines had before it could be chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Seen {
+    pub card: VideoCard,
+    pub pointer: Pointer,
+    /// A port for the tools that systems have for the clipboard and the size of the screen.
+    pub tools: bool,
+    /// A sound card, heard in the page by whoever asks.
+    pub sound: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCard {
+    /// Any system shows something with it.
+    #[default]
+    Standard,
+    /// Takes the size of the window. Linux has its driver; Windows, in the VirtIO disc.
+    Virtio,
+    /// For systems older than 2000.
+    Cirrus,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pointer {
+    /// Knows where it is, over USB.
+    #[default]
+    Tablet,
+    /// Only knows how much it moves. For systems without USB.
+    Mouse,
+}
+
+impl Seen {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 const MAX_TAGS: usize = 16;
 const MAX_NOTE: usize = 2000;
 
@@ -229,6 +270,8 @@ pub struct Settings {
     pub networks: Vec<Card>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autostart: Option<Autostart>,
+    #[serde(default, skip_serializing_if = "Seen::is_plain")]
+    pub screen: Seen,
     /// Words to find it and to group it with others. They give no permission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -307,8 +350,16 @@ impl Settings {
     }
 
     /// Gives a slot to the new cards, avoiding those of the cards there were `before`: the guest
-    /// would take the new card for the removed one.
+    /// would take the new card for the removed one. With as many cards as before, those without a
+    /// slot are the ones there were, sent by somebody who does not know about slots.
     pub fn number_cards(&mut self, before: &[Card]) {
+        if before.len() == self.networks.len() {
+            for (i, old) in before.iter().enumerate() {
+                if self.networks[i].slot.is_none() && self.networks.iter().all(|c| c.slot != old.slot) {
+                    self.networks[i].slot = old.slot;
+                }
+            }
+        }
         let taken: HashSet<u8> = before.iter().chain(&self.networks).filter_map(|c| c.slot).collect();
         let mut free = (0..SLOTS).filter(|s| !taken.contains(s));
         for c in self.networks.iter_mut().filter(|c| c.slot.is_none()) {
@@ -532,8 +583,11 @@ mod tests {
         let old = std::mem::replace(&mut s.networks, vec![new.clone(); MAX_CARDS]);
         s.number_cards(&old);
         s.validate().unwrap();
+        assert_eq!(s.networks, old, "the same cards, sent without their slots");
+        s.networks = vec![new.clone(); MAX_CARDS - 1];
+        s.number_cards(&old);
         assert!(s.networks.iter().all(|c| c.slot.is_some() && old.iter().all(|o| o.slot != c.slot)));
-        s.networks.push(new);
+        s.networks.resize(MAX_CARDS + 1, new);
         assert!(s.validate().is_err(), "too many");
         assert!(with(r#""networks":[{"mode":"user","slot":1},{"mode":"user","slot":1}]"#).unwrap().validate().is_err());
         assert!(with(r#""networks":[{"mode":"user","slot":16}]"#).unwrap().validate().is_err());

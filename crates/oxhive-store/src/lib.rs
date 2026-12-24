@@ -1,9 +1,14 @@
 //! Replicated blocks with checksums. Design and invariants are in the README.
 
+pub mod client;
 pub mod disk;
 pub mod engine;
+pub mod export;
+pub mod nbd;
 pub mod proto;
 mod record;
+#[cfg(unix)]
+pub mod relay;
 pub mod replica;
 #[doc(hidden)]
 pub mod sim;

@@ -330,7 +330,7 @@ mod tests {
         lab.0.stop(100).await.unwrap();
 
         // Nobody connects to this one.
-        let alone = tpm::start(lab.0.tools.swtpm.as_ref().unwrap(), &dir).await.unwrap();
+        let alone = tpm::start(lab.0.tools.swtpm.as_ref().unwrap(), &dir, lab.0.tools.confine).await.unwrap();
         assert!(tpm::alive(&dir));
         drop(alone);
         tpm::settle(&dir).await;

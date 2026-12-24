@@ -337,6 +337,10 @@ impl Manager {
         for e in entries {
             let (Some(rt), Ok(files)) = (e.runtime(), self.disk_files(&e.vm())) else { continue };
             let Some(turn) = Turn::take(e, |e| &e.meter.sizing).filter(|_| !files.is_empty()) else { continue };
+            // A device does not say it, and asking its pool runs a program: unknown is not zero.
+            if files.iter().any(|f| is_volume(f)) {
+                continue;
+            }
             tokio::task::spawn_blocking(move || {
                 if let Ok(all) = files.iter().map(|f| taken(f)).sum::<std::io::Result<u64>>() {
                     turn.0.meter.now.lock().unwrap().of(rt.pid).space = Some((Instant::now(), all));

@@ -11,7 +11,7 @@ import { cardLines } from "./networks.js";
 import { systemLines } from "./guest.js";
 import { guestLines } from "./templates.js";
 import { canMove, cure, diskMoveProgress, diskPlace, moveDisk, readyStorage } from "./storage.js";
-import { securityLines, snapshotNote } from "./security.js";
+import { confinementLines, securityLines, snapshotNote } from "./security.js";
 import { backupMenu, checked, claim, earlierBackups, ownBackups, progress, unknownBackups } from "./backups.js";
 import { isolatedNotes } from "./looks.js";
 import { restoredKey, restoredNotes } from "./putback.js";
@@ -54,10 +54,14 @@ function restPanel(S, url) {
 /** Only its screen, for a window of its own. */
 export function screenPage(S, id) {
   const find = () => S.vms.find((v) => v.id === Number(id)), con = createConsole(`${S.base}/vms/${id}`, find);
+  let was = null;
   return { el: [h("h1", { class: "sr" }, "Screen"), con.el], bare: true, stop: con.stop, update() {
-    const vm = find();
-    document.title = vm?.settings.name ?? `Machine ${id}`;
-    con.setRunning(Boolean(vm) && vm.status !== "stopped" && reached(S), !vm ? "This machine is no longer here" : reached(S) ? "Powered off" : "Not reachable");
+    const vm = find(), to = !vm && was && whereItWent(S, Number(id), was), there = to?.node?.vms.find((v) => v.id === Number(id));
+    was = vm ?? was;
+    // If it was moved, its window goes with it.
+    if (there) { location.replace(there.href.replace("/vm/", "/screen/")); return; }
+    document.title = was?.settings.name ?? `Machine ${id}`;
+    con.setRunning(Boolean(vm) && vm.status !== "stopped" && reached(S), to ? `It is now on ${to.name}` : !vm ? "This machine is no longer here" : reached(S) ? "Powered off" : "Not reachable");
   } };
 }
 
@@ -98,7 +102,7 @@ export function vmPage(S, id, show) {
     note.replaceChildren(panel("Note"), h("p", { class: "note" }, s.note ?? ""));
     about.textContent = [`Machine ${id}${S.base ? ` on ${S.name}` : ""}`, ...(s.tags ?? [])].join(", ");
     hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(find() ?? vm), "plain", { why: a.edit.why })), lines([
-      ["Processor", plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"], ...securityLines(vm),
+      ["Processor", plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"], ...securityLines(vm), ...confinementLines(vm),
       ["Disc in the drive", s.iso ?? "None"], ["Boots from", s.boot === "disk" ? "Disk" : "Installation disc"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
       ...s.networks.flatMap((c, i) => [
@@ -201,7 +205,7 @@ export function vmPage(S, id, show) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`${url}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawSystem(vm);
       drawCopies(vm);

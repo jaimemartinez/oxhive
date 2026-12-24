@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
+mod common;
+use common::{Frame, Socket, served};
+
 const PASSWORD: &str = "only for these tests";
 
 struct Node {
@@ -181,7 +184,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
         // Never, whatever is granted: users, tokens, the company sign-in, pairing, the keys of the backups and third nodes.
         (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p.starts_with("/at/") || p == "/fleet" => "nnn",
         ("POST", "/nodes") | (_, "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
-        ("GET", "/vms/{id}/screen" | "/backups/{backup}/trial/screen") => "nyy",
+        ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial" | "/backups/{backup}/trial/screen") => "nyy",
         ("GET", "/containers/systems") | (_, "/containers/{id}/copy") => "nny",
         (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyy",
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyy",
@@ -203,7 +206,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
     for (method, path, need) in RULES.iter().filter(|(m, p, _)| *p != "/logout" && (*m, *p) != ("DELETE", "/vms/{id}")) {
         let mut got = String::new();
         for role in [Role::Viewer, Role::Operator, Role::Administrator] {
-            let who = Caller(Identity { user: "ana@a".into(), access: Access { role, vms: None }, session: None, token: None });
+            let who = Caller(Identity { user: "ana@a".into(), access: Access { role, vms: None }, session: None, token: None }, "a".into());
             let body = if *method == "GET" { Body::empty() } else { Body::from("\"not what it expects\"") };
             let mut r = Request::builder().method(*method).uri(format!("/api{}", url(path))).header(api::CSRF_HEADER, "1").header("content-type", "application/json").body(body).unwrap();
             r.extensions_mut().insert(who);
@@ -753,10 +756,41 @@ async fn the_use_of_another_node_comes_through() {
     let v = a.get(&format!("{at}/vms/100/metrics?range=week")).await;
     assert_eq!((&v["step"], &v["count"]), (&json!(600), &json!(1008)));
     assert_eq!(a.get(&format!("{at}/node/metrics?range=hour")).await["count"], 360);
+    // How confined each machine is there, which is unknown while it is off.
+    assert_eq!(a.get(&format!("{at}/vms/100")).await.get("confinement"), Some(&Value::Null));
+    assert_eq!(a.get(&format!("{at}/node")).await["confinement"], "available");
     let r = Request::get(format!("/api{at}/metrics")).header("cookie", &a.admin).body(Body::empty()).unwrap();
     let r = a.app.clone().oneshot(r).await.unwrap();
     assert_eq!((r.status().as_u16(), r.headers()["content-type"].to_str().unwrap()), (200, "text/plain; version=0.0.4; charset=utf-8"));
     let text = to_bytes(r.into_body(), usize::MAX).await.unwrap();
     assert!(String::from_utf8_lossy(&text).contains("oxhive_vm_info{vm=\"100\""));
     drop(b);
+}
+
+/// The live screen of a machine of another node, through this one.
+#[tokio::test]
+async fn a_live_screen_goes_through() {
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    let front = served(&a.app).await;
+    let path = format!("/api{at}/vms/100/console");
+    let mut s = Socket::open(front, &path, &a.admin, "").await.unwrap_or_else(|e| panic!("{e}"));
+    // The machine is off, and it is its node who says so.
+    let Frame::Text(m) = s.next().await else { panic!() };
+    assert_eq!((m["t"].as_str(), m["why"].as_str(), m["pictures"].as_bool()), (Some("none"), Some("The machine is not running"), Some(false)));
+    assert!(matches!(s.next().await, Frame::Closed));
+
+    // Another page, with the cookies that the browser would send.
+    assert_eq!(Socket::open(front, &path, &a.admin, "https://evil").await.err(), Some(403));
+    assert_eq!(Socket::open(front, "/api/vms/100/console", &a.admin, "https://evil").await.err(), Some(403));
+    let ana = a.user("ana", "viewer", json!(null)).await;
+    assert_eq!(Socket::open(front, &path, &ana, "").await.err(), Some(403));
+    assert_eq!(Socket::open(front, &path, "", "").await.err(), Some(401));
+    // Nothing else of the other node can be turned into something that is not HTTP.
+    assert_eq!(Socket::open(front, &format!("/api{at}/vms/100"), &a.admin, "").await.err(), Some(200));
+
+    // It lasts as long as somebody looks: its record is still open.
+    let entries = b.get("/audit?action=console.open").await["items"].take();
+    assert!(entries.as_array().unwrap().iter().any(|e| e.to_string().contains("admin@")), "{entries:?}");
+    b.manager.nodes.remote.grant(a.fingerprint(), None).unwrap();
+    assert_eq!(Socket::open(front, &path, &a.admin, "").await.err(), Some(403));
 }

@@ -5,6 +5,7 @@ import { api, ask, attempt, date, duration, field, h, openDialog, plural, run, s
 import { allow, can, everywhere, limitTo } from "./users.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { migrateAction, moveLabel } from "./migrate.js";
+import { menuWaits } from "./guest-tools.js";
 import { trimAction } from "./guest.js";
 import { templateActions } from "./templates.js";
 import { editSecurity } from "./security.js";
@@ -75,7 +76,8 @@ function actionsHere(vm) {
   const still = vm.template ? "It is a template" : live && "Shut it down first";
   return allow({
     ...(paused ? { start: { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) } }
-      : !live && { start: { label: "Start", icon: "play", why: vm.template && "Templates do not start: make a machine from it", run: () => attempt(power(vm, "start")) } }),
+      : !live && { start: { label: "Start", icon: "play", why: vm.template && "Templates do not start: make a machine from it", run: () => attempt(power(vm, "start")) },
+        menu: { label: "Start in its boot menu", icon: "list", why: vm.template && "Templates do not start: make a machine from it", run: () => attempt((async () => { await power(vm, "start-menu"); menuWaits(vm); go(vm.href); })()) } }),
     ...(live && {
       ...(!paused && {
         shutdown: { label: "Shut down", icon: "power", why: going && "It is already on its way", run: () => attempt(power(vm, "shutdown")) },
@@ -97,7 +99,7 @@ function actionsHere(vm) {
 /** What needs the machine stopped goes together, so that the reason is said once. */
 export function vmMenu(vm, open = true) {
   const a = actions(vm);
-  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.shutdown, a.reboot, a.pause, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim], [a.linked, a.clone, a.template, a.guest, a.security, a.remove]]
+  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.menu, a.shutdown, a.reboot, a.pause, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim], [a.linked, a.clone, a.template, a.guest, a.security, a.remove]]
     .map((g) => (g || []).filter(Boolean)).filter((g) => g.length).flatMap((g, i) => [...(i ? [null] : []), ...g]);
 }
 /** The one that makes most sense now. */

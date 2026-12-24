@@ -107,6 +107,11 @@ impl Asked<'_> {
         if action.is_none() { d.field("route", format!("{} {}", self.method, self.path)) } else { d }
     }
 
+    /// For something that goes on after its answer.
+    pub fn watched(&self) -> Option<Draft> {
+        self.action().filter(|a| a.class == Class::Watched).map(|a| self.draft(Some(a)))
+    }
+
     /// Another node may say as many names of users as it likes, but it is still one.
     fn origin(&self) -> &str {
         self.who.user.find('@').map_or(&self.who.user, |i| &self.who.user[i..])
@@ -151,7 +156,7 @@ impl Asked<'_> {
             Class::Watched => {
                 let draft = self.draft(Some(action));
                 let res = run(req).await;
-                if res.status().is_success() {
+                if res.status().is_success() || res.status() == StatusCode::SWITCHING_PROTOCOLS {
                     audit.watched(draft).await;
                 }
                 return res;

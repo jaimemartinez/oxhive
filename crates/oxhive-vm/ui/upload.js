@@ -5,10 +5,10 @@ export const fileName = (file) => file.name.replace(/[^A-Za-z0-9._-]+/g, "_").re
 
 /** `path` is the folder in the API. `progress(sent, total)`. Gives { name, done, cancel }: `done` says
  * whether it ended, false if it was cancelled, and fails if it could not. */
-export function sendFile(path, file, progress) {
+export function sendFile(path, file, progress, sum) {
   const name = fileName(file), x = new XMLHttpRequest();
   const done = new Promise((ok, no) => {
-    x.open("PUT", `/api${path}/${encodeURIComponent(name)}`);
+    x.open("PUT", `/api${path}/${encodeURIComponent(name)}${sum ? `?sha256=${encodeURIComponent(sum)}` : ""}`);
     x.setRequestHeader("x-oxhive", "1");
     x.upload.onprogress = (e) => progress(e.loaded, e.total);
     x.onabort = () => ok(false);

@@ -6,6 +6,7 @@ use crate::audit_api::{Asked, address};
 use crate::auth::{Auth, Identity};
 use crate::error::{Error, Result};
 use crate::remote::{self, Caller};
+use crate::screen::Visit;
 use crate::tasks::Task;
 use crate::tls::Secured;
 use crate::users::{Access, Role::{self, *}};
@@ -221,6 +222,8 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("PUT", "/backups/key/{place}", Need::Users),
     // Whatever the guest has on screen may be private.
     ("GET", "/vms/{id}/screen", Vm(Operator)),
+    ("GET", "/vms/{id}/console", Vm(Operator)),
+    ("GET", "/vms/{id}/serial", Vm(Operator)),
     ("POST", "/vms/{id}/input", Vm(Operator)),
     // Containers have numbers of their own, so the lists of machines of the users have them too.
     ("GET", "/containers", Need::Some(Viewer)),
@@ -292,7 +295,7 @@ fn identify(auth: &Auth, h: &HeaderMap, secure: Secured) -> Option<Identity> {
     }
 }
 
-pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPathParams, req: Request, next: Next) -> Response {
+pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPathParams, mut req: Request, next: Next) -> Response {
     let caller = req.extensions().get::<Caller>().map(|c| c.0.clone());
     let who = caller.or_else(|| identify(&app.auth, req.headers(), Secured::of(req.extensions(), req.headers())));
     let who = who.or_else(|| crate::advice::reader(&app, req.headers(), req.method().as_str(), path.as_str().strip_prefix("/api")?));
@@ -310,8 +313,25 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
         asked.refused(&e).await;
         return e.into_response();
     }
+    if method == "GET" && req.headers().contains_key(header::UPGRADE)
+        && let Some(draft) = asked.watched()
+    {
+        let still = still(app.clone(), &req, param("id").and_then(|id| id.parse().ok()));
+        req.extensions_mut().insert(Visit { audit: app.tasks.audit.clone(), draft, still });
+    }
     let me = Arc::new(who.clone());
     asked.recorded(matches!(need, Some(Known | Session)), req, |req| ME.scope(me, next.run(req))).await
+}
+
+/// Whether the one who opened something that lasts could still open it: the session goes on, and the
+/// permission too. At another node, whatever that node says; here, only that they are still in.
+fn still(app: App, req: &Request, id: Option<u32>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let may = move |a: &Access| id.is_none_or(|id| a.role >= Operator && a.sees(id));
+    if let Some(c) = req.extensions().get::<Caller>().cloned() {
+        return Arc::new(move || app.manager.nodes.peer(&c.1).is_ok() && app.manager.nodes.remote.granted(&c.1).is_some_and(|role| may(&Access { role, vms: None })));
+    }
+    let (headers, secure) = (req.headers().clone(), Secured::of(req.extensions(), req.headers()));
+    Arc::new(move || identify(&app.auth, &headers, secure).is_some_and(|w| may(&w.access)))
 }
 
 /// What a user does not see answers exactly like what does not exist.

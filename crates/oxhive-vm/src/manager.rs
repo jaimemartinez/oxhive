@@ -4,23 +4,22 @@
 //! While it exists, its disks are not touched even if QMP does not answer.
 
 use crate::error::{Error, Result};
+use crate::confine::{Program, Report};
 use crate::model::{Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Vm, is_safe_name};
 use crate::nodes::Nodes;
 use crate::qemu::{self, Tools, build_args, disk_path, port_taken, process_name};
 use crate::qmp::{self, Endpoint};
-use crate::tpm;
+use crate::{reach, tpm};
 use anyhow::Context;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-use tokio::process::Command;
 
 mod autostart;
 mod backup;
@@ -58,7 +57,9 @@ pub use migrate::Trip;
 pub use files::{Download, this_is_the_program};
 pub use retain::{OwnRule, Policy};
 pub use storage::free_space;
+pub(crate) use storage::{aside as apart, is_volume, normal};
 pub use template::NewClone;
+pub(crate) use template::backing;
 pub use trial::TrialPolicy;
 pub use vault::{Place, Places};
 use guest::{Resting, describe_rest};
@@ -98,6 +99,9 @@ struct Runtime {
     memory: u64,
     #[serde(skip)]
     started: u64,
+    /// Absent if an older version started it.
+    #[serde(default)]
+    confinement: Option<Report>,
 }
 
 fn unknown() -> String {
@@ -127,6 +131,10 @@ struct Entry {
     /// What high availability knows of it.
     ha: ha::Mine,
     meter: measure::Meter,
+    screen: crate::screen::Screen,
+    text: crate::serial::Serial,
+    /// The next start waits in the boot menu.
+    menu: AtomicBool,
 }
 
 /// A disk as the running QEMU sees it.
@@ -175,6 +183,8 @@ pub struct VmView {
     /// It has started before: Secure Boot and the TPM only change through their own route.
     security_fixed: bool,
     tpm_lost: bool,
+    /// How its QEMU is confined; null while stopped.
+    confinement: Option<Report>,
     /// The move to or from another node, until it is settled.
     migration: Option<Value>,
     /// By high availability, which is the only one that starts it.
@@ -184,6 +194,10 @@ pub struct VmView {
 impl VmView {
     pub fn settings(&self) -> &Settings {
         &self.vm.settings
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status != "stopped"
     }
 
     pub fn identity(&self) -> Option<&str> {
@@ -279,7 +293,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), ha: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -371,8 +385,9 @@ impl Manager {
         let ha = ha::Ha::load(&data)?;
         ha.attach(&vms);
         let shared = shared::Shared::load(&data)?;
-        Ok(Arc::new(Self {
-            nodes: Nodes::load(&data)?,
+        let nodes = Nodes::load(&data)?;
+        Ok(Arc::new_cyclic(|me: &std::sync::Weak<Self>| Self {
+            nodes,
             moves: Mutex::new(moves),
             copies: second_copy::Copies::load(&data, second.as_deref()),
             trials: trial::Trials::load(&data),
@@ -384,7 +399,13 @@ impl Manager {
             copy_turn: Default::default(),
             readers: files::readers(),
             imports: Default::default(),
-            tools,
+            tools: Tools {
+                templates: reach::Templates::new({
+                    let me = me.clone();
+                    move |file| me.upgrade().is_some_and(|m| m.is_of_template(file))
+                }),
+                ..tools
+            },
             accel,
             vms: RwLock::new(vms),
             create: Default::default(),
@@ -467,6 +488,7 @@ impl Manager {
             agent: entry.guest_view(),
             security_fixed: self.security_fixed(vm.id),
             tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
+            confinement: rt.map(|r| r.confinement.unwrap_or_else(|| Report::none("Started by a version of Oxhive without confinement: shut the machine down and start it"))),
             migration: entry.migration(self),
             protected: entry.ha.is_marked(),
             vm,
@@ -495,6 +517,7 @@ impl Manager {
             "uefi_supported": self.tools.uefi.is_some(),
             "bridge_supported": cfg!(target_os = "linux"),
             "security": self.security_support(),
+            "confinement": self.tools.confine,
         })
     }
 
@@ -536,9 +559,17 @@ impl Manager {
         if rt.as_ref().is_some_and(|r| r.pid == pid) {
             let dir = self.vm_dir(entry.vm().id);
             let _ = std::fs::remove_file(dir.join("runtime.json"));
+            // A confined QEMU cannot delete its sockets.
+            if let Some(Endpoint::Unix(path)) = rt.as_ref().map(|r| &r.qmp) {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(crate::agent::socket_path(&dir));
+                let _ = std::fs::remove_file(qemu::tools_path(&dir));
+                let _ = std::fs::remove_file(qemu::text_path(&dir));
+            }
             *rt = None;
             self.has_ended(entry);
             entry.forget_guest();
+            entry.text.close();
             self.check_ports();
             entry.tpm_lost.store(false, Ordering::Relaxed);
             if entry.vm().settings.tpm {
@@ -577,6 +608,10 @@ impl Manager {
                 if paused_itself { "paused".into() } else { status }
             }
         };
+        if status != unknown() {
+            // If QEMU is busy, the next time.
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.follow_text(entry)).await;
+        }
         // If QEMU still answers, it did not end with it. It cannot connect to another one, so all
         // that can be done is to say it.
         if no_tpm && status != unknown() && !entry.tpm_lost.swap(true, Ordering::Relaxed) {
@@ -869,6 +904,15 @@ impl Manager {
         self.power_on(id, false).await
     }
 
+    /// Its firmware waits a while for whoever wants to choose from what it boots.
+    pub async fn start_with_menu(self: &Arc<Self>, id: u32) -> Result<()> {
+        let e = self.entry(id)?;
+        e.menu.store(true, Ordering::SeqCst);
+        let r = self.start(id).await;
+        e.menu.store(false, Ordering::SeqCst);
+        r
+    }
+
     async fn power_on(self: &Arc<Self>, id: u32, automatic: bool) -> Result<()> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
@@ -942,25 +986,27 @@ impl Manager {
         let endpoint = Self::endpoint_in(dir, "qmp.sock")?;
         let log_path = dir.join("qemu.log");
         let log = std::fs::File::create(&log_path)?;
-        let mut cmd = Command::new(&self.tools.system);
         let code = self.firmware(&vm.settings).ok().map(|(code, _)| code.as_path());
+        let mut cmd = Program::qemu(&self.tools, reach::machine(vm, dir, drives, &self.iso_dir(), code, &self.accel)?);
+        cmd.current_dir(dir);
         cmd.args(build_args(vm, dir, drives, &self.iso_dir(), &endpoint, &self.accel, code))
-            .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
+        if e.menu.load(Ordering::SeqCst) {
+            cmd.args(["-boot", "menu=on,splash-time=20000"]);
+        }
         if until.is_some() {
             // Its guest does not run until it has a guard.
             cmd.arg("-S");
         }
         e.ha.expect(None);
-        qemu::detach(&mut cmd);
         let tpm = match &self.tools.swtpm {
-            Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, dir).await?),
+            Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, dir, self.tools.confine).await?),
             _ => None,
         };
-        let mut child = cmd.spawn().context("could not run QEMU")?;
+        let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0 };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement) };
         if let Err(err) = write_atomic(&dir.join("runtime.json"), &serde_json::to_vec(&rt)?) {
             let _ = child.kill().await;
             return Err(err.into());
@@ -980,6 +1026,7 @@ impl Manager {
                     let _ = child.kill().await;
                     break err.message;
                 }
+                self.follow_text(e).await;
                 if let Some(t) = tpm {
                     t.keep();
                 }
@@ -1220,12 +1267,42 @@ impl Manager {
     pub async fn screen(&self, id: u32) -> Result<Vec<u8>> {
         let e = self.entry(id)?;
         let rt = e.runtime().ok_or_else(|| Error::conflict("The machine is not running"))?;
-        let path = self.vm_dir(id).join("screen.png");
+        let path = reach::screen(&self.vm_dir(id));
         // The lock also covers the read so that simultaneous screenshots do not mix.
         let mut qmp = e.qmp.lock().await;
         let args = json!({ "filename": path.to_string_lossy(), "format": "png" });
         qmp.execute(&rt.qmp, "screendump", Some(args)).await?;
         Ok(tokio::fs::read(&path).await?)
+    }
+
+    /// The live screen, for somebody to look at it and use it.
+    pub async fn sit(&self, id: u32, user: &str) -> Result<crate::screen::Place> {
+        let e = self.entry(id)?;
+        let rt = e.runtime().ok_or_else(|| Error::conflict("The machine is not running"))?;
+        let tools = qemu::tools_path(&self.vm_dir(id));
+        let connect = || async { e.qmp.lock().await.wires(&rt.qmp, rt.pid, &tools).await };
+        e.screen.enter(user, connect).await.map_err(|err| Error::conflict(format!("{err:#}")))
+    }
+
+    /// The serial port, from the first thing that it says.
+    async fn follow_text(&self, e: &Entry) {
+        let file = qemu::text_path(&self.vm_dir(e.vm().id));
+        e.text.follow(async {
+            let all = e.qmp("query-chardev", None).await.ok()?;
+            match crate::agent::line_of(&all, crate::serial::CHARDEV, &file) {
+                crate::agent::Line::Open(ep) => Some(ep),
+                _ => None,
+            }
+        }).await;
+    }
+
+    pub async fn text(&self, id: u32) -> Result<Arc<crate::serial::Line>> {
+        let e = self.entry(id)?;
+        if e.runtime().is_none() {
+            return Err(Error::conflict("The machine is not running"));
+        }
+        self.follow_text(&e).await;
+        e.text.line().ok_or_else(|| Error::conflict("This machine was started without a text console: shut it down and start it to have one"))
     }
 
     pub async fn input(&self, id: u32, events: Vec<Input>) -> Result<()> {
