@@ -6,6 +6,8 @@ pub mod model;
 pub mod modules;
 pub mod networks;
 pub mod nodes;
+pub mod oidc;
+pub mod oidc_api;
 pub mod qemu;
 pub mod qmp;
 pub mod seed;

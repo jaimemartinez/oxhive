@@ -4,6 +4,7 @@ import { api, ask, attempt, btn, bytes, clock, date, duration, fail, field, h, i
 import { chart, menuButton, meter, palette, showMenu, spark, table } from "./widgets.js";
 import { createConsole } from "./console.js";
 import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./users.js";
+import { companyLogin, companyPage, sayEnding } from "./oidc.js";
 import { alarming, alertsPage } from "./alerts.js";
 import { migrateAction, moveLabel, movePanel, moveProgress, nodesPage } from "./migrate.js";
 import { cardLines, namedFields, networkNames, networksPage, readNamed } from "./networks.js";
@@ -626,7 +627,7 @@ function route() {
   page?.stop?.();
   const hash = location.hash || "#/";
   const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage(S, nameOf) : hash === "#/backups/copy" && everywhere() ? copiesPage() : hash === "#/networks" && everywhere() ? networksPage(S) : hash === "#/storage" && everywhere() ? storagePage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
+  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage(S, nameOf) : hash === "#/backups/copy" && everywhere() ? copiesPage() : hash === "#/networks" && everywhere() ? networksPage(S) : hash === "#/storage" && everywhere() ? storagePage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/users/company" && everywhere("administrator") ? companyPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");
@@ -649,6 +650,7 @@ function start() {
   main.addEventListener("pointerdown", () => el.classList.remove("open"));
   shell = { el, side, dock: tasks, main, lost };
   root.replaceChildren(el);
+  sayEnding();
   route();
 }
 
@@ -680,6 +682,7 @@ function showLogin() {
   error, h("div", { class: "actions" }, h("button", { class: "btn primary" }, "Log in")));
   root.replaceChildren(h("div", { class: "login" }, form));
   form.querySelector("[type=password]").focus();
+  companyLogin(form, error, async () => { await loadMe(); start(); });
 }
 
 whenExpired(() => { if (shell || !root.hasChildNodes()) showLogin(); });

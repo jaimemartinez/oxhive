@@ -1698,7 +1698,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
  "clap",
  "fs4",
  "futures-util",
@@ -1713,6 +1715,7 @@ dependencies = [
  "roxmltree",
  "rustix",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha-crypt",
@@ -1724,6 +1727,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
+ "url",
  "windows-sys 0.61.2",
  "x509-parser",
 ]

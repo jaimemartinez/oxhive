@@ -55,6 +55,29 @@ Data is stored in `.oxhive` in your home folder (change it with `--data`).
 On Debian and Ubuntu there is also a [package](packaging/README.md) that installs it as a
 service. It has been tried on Ubuntu 24.04.
 
+### Company accounts
+
+People can sign in with the account they have at the company, through any provider of OpenID Connect,
+in *Users*, *Company account*:
+
+1. Register a web application at the provider, with the redirect address that *Settings* shows. It
+   gives you a client ID and a secret, and it has to include the groups in the ID token.
+2. Enter them and press *Check*: it says what is wrong with the address, the certificate, the clock,
+   the client or the redirect address.
+3. Add rules: the first one that matches a group of the person decides their role and machines.
+   Without a rule there is no access, and nothing is created.
+
+Accounts created this way have no password here, and their access is looked at again each time they
+sign in. Someone who already has a user links it in "My account", with their password; an equal
+e-mail address never joins two accounts. A linked user keeps the access given here. To keep somebody
+out, disable the user: that wins over any group.
+
+The provider asks for its own second factor. Whoever turned on that of Oxhive is asked for it too,
+because the company account replaces the password and nothing else. At least one administrator always
+keeps a password, so a failure of the provider never locks everybody out.
+
+It has only been tried with a fake provider, not yet with a real one.
+
 ### Several nodes
 
 To receive machines, a node needs an address for the others: `oxhive-vm serve --node-listen 0.0.0.0:8445`
@@ -85,8 +108,13 @@ machines on NAT or on a bridge work all the same.
 ## Limitations
 
 - Each user has a role (viewer, operator or administrator) over everything or over a list of VMs.
-  There is no single sign-on (OIDC), and groups do not exist yet. The key of the second factor is
-  shown as text, without a QR code.
+  Groups only exist at the company provider. The key of the second factor is shown as text, without
+  a QR code.
+- Leaving a group at the provider is noticed the next time the person signs in: until then the open
+  session goes on, for as many hours as you set (12 at most). Signing out at the provider does not
+  end it either. Users created by the provider cannot make API tokens, which take a password.
+- Groups are read from the ID token only. Providers that leave them out when there are many (such as
+  Entra ID) need to be told to send only those of the application.
 - Login attempts are limited by address: behind a proxy, everyone shares the same limit.
 - The self-signed certificate lasts a bit over two years and is replaced a month before it ends:
   the browser then warns again, and the new fingerprint is in the log.

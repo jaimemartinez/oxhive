@@ -34,6 +34,10 @@ pub struct Access {
 }
 
 impl Access {
+    pub fn nothing() -> Self {
+        Self { role: Role::Viewer, vms: Some(BTreeSet::new()) }
+    }
+
     pub fn sees(&self, vm: u32) -> bool {
         self.vms.as_ref().is_none_or(|l| l.contains(&vm))
     }
@@ -51,7 +55,7 @@ impl Access {
         Access { role: self.role.min(other.role), vms }
     }
 
-    fn forget(&mut self, vm: u32) {
+    pub fn forget(&mut self, vm: u32) {
         self.vms.as_mut().map(|l| l.remove(&vm));
     }
 }
@@ -77,9 +81,21 @@ pub struct Token {
     pub access: Access,
 }
 
+/// Who somebody is for the company provider. The address and the name may be given to another
+/// person one day; the issuer and the subject never.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Company {
+    pub issuer: String,
+    pub subject: String,
+    /// Only to show it.
+    pub label: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct User {
+    /// Empty for those who only come from the company provider.
     pub hash: String,
     pub access: Access,
     #[serde(default)]
@@ -91,15 +107,31 @@ pub struct User {
     pub recovery: Vec<String>,
     #[serde(default)]
     pub tokens: Vec<Token>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<Company>,
 }
 
 impl User {
     pub fn new(hash: String, access: Access) -> Self {
-        Self { hash, access, disabled: false, totp: None, recovery: vec![], tokens: vec![] }
+        Self { hash, access, disabled: false, totp: None, recovery: vec![], tokens: vec![], company: None }
     }
 
+    /// Without a password here: the provider says who they are and what they may do.
+    pub fn managed(&self) -> bool {
+        self.hash.is_empty()
+    }
+
+    /// Whoever knew the password could have left these behind to come back.
+    pub fn revoke(&mut self) {
+        self.tokens.clear();
+        if !self.managed() {
+            self.company = None;
+        }
+    }
+
+    /// One that depends on the provider does not count: the day it fails, nobody could get in.
     fn rules(&self) -> bool {
-        !self.disabled && self.access.role == Role::Administrator && self.access.everywhere()
+        !self.disabled && !self.managed() && self.access.role == Role::Administrator && self.access.everywhere()
     }
 }
 
@@ -124,7 +156,7 @@ pub fn file(data: &Path) -> PathBuf {
 /// Every change goes through here, so nobody can lock everyone out.
 pub fn save(file: &Path, users: &Users) -> Result<()> {
     if !users.values().any(User::rules) {
-        return Err(Error::conflict("At least one enabled administrator of everything must remain"));
+        return Err(Error::conflict("At least one enabled administrator of everything, with a password here, must remain"));
     }
     Ok(crate::manager::write_atomic(file, &serde_json::to_vec_pretty(users)?)?)
 }
@@ -148,9 +180,12 @@ pub fn load(data: &Path) -> anyhow::Result<Option<Users>> {
         Err(e) => return Err(e).context("could not read users.json"),
     };
     for (name, u) in &users {
+        if u.managed() && u.company.is_some() {
+            continue;
+        }
         PasswordHash::new(&u.hash).map_err(|e| anyhow!("users.json is damaged: password of {name}: {e}"))?;
     }
-    ensure!(users.values().any(User::rules), "users.json has no enabled administrator");
+    ensure!(users.values().any(User::rules), "users.json has no enabled administrator with a password");
     // A forgotten old password must not come back if users.json is ever lost.
     let _ = std::fs::remove_file(old);
     Ok(Some(users))

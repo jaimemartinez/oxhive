@@ -243,6 +243,8 @@ label > span:first-child { color: var(--muted); }
 .login h1 .icon { width: 20px; height: 20px; }
 .login label { grid-template-columns: 80px minmax(0, 1fr); }
 .login .error { padding: 0 18px 12px; }
+.company { display: grid; padding: 0 18px 12px; background: var(--chrome); }
+.company .btn { white-space: normal; height: auto; min-height: 28px; }
 
 @media (max-width: 1240px) { .wide:is(th, td) { display: none; } }
 @media (max-width: 1080px) { .medium { display: none; } .detail { grid-template-columns: minmax(0, 1fr); } .console { position: static; } }

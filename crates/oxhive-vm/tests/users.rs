@@ -163,7 +163,7 @@ async fn each_role_reaches_only_its_routes() {
     // viewer, operator, administrator of one machine, administrator
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
-        (_, p) if p.starts_with("/users") => "nnny",
+        (_, p) if p.starts_with("/users") || p.starts_with("/oidc") => "nnny",
         ("GET", "/cluster" | "/modules" | "/alerts" | "/nodes" | "/backups/copy") | (_, "/networks/explain") => "yynn+",
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, p) if p.starts_with("/alerts/") => "nynn+",

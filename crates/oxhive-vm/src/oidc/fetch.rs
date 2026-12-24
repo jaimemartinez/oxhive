@@ -1,0 +1,307 @@
+//! Requests to the provider: never further than it may lead us, never for long, and without
+//! following redirects.
+//!
+//! Only an administrator sets its address, but the others come from what it answers. An address
+//! of this machine or of the inner network is good only if the provider itself is there.
+
+use anyhow::{Context, Result, anyhow, ensure};
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use hyper_util::rt::TokioIo;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use rustls::{CertificateError, ClientConfig, RootCertStore};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsConnector;
+use url::{Host, Url};
+
+const CONNECT: Duration = Duration::from_secs(4);
+const TOTAL: Duration = Duration::from_secs(10);
+const MAX_REPLY: usize = 512 << 10;
+/// At the same time, whoever asks.
+const PARALLEL: usize = 8;
+
+/// How far inside an address is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    Public,
+    Private,
+    Loopback,
+}
+
+/// `None` for the ones nobody serves a provider from: link-local (where clouds keep their
+/// credentials), multicast and reserved.
+fn reach(ip: IpAddr) -> Option<Reach> {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => v6(ip),
+    }
+}
+
+fn v4(ip: Ipv4Addr) -> Option<Reach> {
+    let [a, b, c, _] = ip.octets();
+    match (a, b, c) {
+        (127, ..) => Some(Reach::Loopback),
+        (0, ..) | (169, 254, _) | (224.., ..) | (192, 0, 2) | (198, 51, 100) | (203, 0, 113) => None,
+        (10, ..) | (172, 16..=31, _) | (192, 168, _) | (100, 64..=127, _) | (192, 0, 0) | (198, 18 | 19, _) => Some(Reach::Private),
+        _ => Some(Reach::Public),
+    }
+}
+
+fn v6(ip: Ipv6Addr) -> Option<Reach> {
+    // Translated IPv4: what counts is where it ends up.
+    let inner = |a: u16, b: u16| v4(Ipv4Addr::from((u32::from(a) << 16) | u32::from(b)));
+    match ip.segments() {
+        _ if ip.is_loopback() => Some(Reach::Loopback),
+        [0xfc00..=0xfdff, ..] => Some(Reach::Private),
+        [0x64, 0xff9b, 0, 0, 0, 0, a, b] | [0x2002, a, b, ..] => inner(a, b),
+        [0x2001, 0 | 0xdb8, ..] => None,
+        [0x2000..=0x3fff, ..] => Some(Reach::Public),
+        _ => None,
+    }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(d)) => d == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Encrypted, or inside this machine.
+pub fn check_url(text: &str) -> Result<Url> {
+    ensure!(text.len() <= 1000, "the address is too long");
+    let url = Url::parse(text).map_err(|e| anyhow!("it is not a valid address: {e}"))?;
+    let host = url.host_str().unwrap_or_default();
+    ensure!(!host.is_empty() && matches!(url.scheme(), "https" | "http"), "it must start with https://");
+    ensure!(url.scheme() == "https" || is_loopback(&url), "it must start with https://: without encryption anybody on the way could sign in as anybody");
+    ensure!(url.username().is_empty() && url.password().is_none(), "it must not include a user or a password");
+    ensure!(url.fragment().is_none(), "it must not have a # part");
+    Ok(url)
+}
+
+/// One that the provider gave.
+pub fn check_endpoint(text: &str, issuer: &Url) -> Result<Url> {
+    let url = check_url(text)?;
+    ensure!(url.scheme() == "https" || issuer.scheme() == "http", "{url} is not encrypted");
+    Ok(url)
+}
+
+/// To send with POST, and who we are if it goes in a header.
+pub struct Form {
+    pub body: String,
+    pub authorization: Option<String>,
+}
+
+pub struct Reply {
+    pub status: StatusCode,
+    pub body: Vec<u8>,
+    /// Where it redirects to, which is never followed.
+    pub location: Option<String>,
+    /// Its clock.
+    pub date: Option<i64>,
+    pub reach: Reach,
+}
+
+impl Reply {
+    pub fn json(&self, what: &str) -> Result<serde_json::Value> {
+        ensure!(!self.status.is_redirection(), "{what} answers with a redirect, which is not followed: use the final address");
+        ensure!(self.status == StatusCode::OK, "{what} answers with error {}", self.status.as_u16());
+        serde_json::from_slice(&self.body).ok().filter(serde_json::Value::is_object).with_context(|| format!("{what} does not answer with valid JSON"))
+    }
+}
+
+#[derive(Debug)]
+pub struct Fetcher {
+    tls: TlsHandle,
+    room: Semaphore,
+}
+
+struct TlsHandle(TlsConnector);
+
+impl std::fmt::Debug for TlsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TLS")
+    }
+}
+
+/// The certificates of a private authority, in PEM.
+pub fn check_ca(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let list = CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<std::result::Result<Vec<_>, _>>().ok().filter(|l| !l.is_empty());
+    list.context("the certificate of the authority is not valid PEM")
+}
+
+impl Fetcher {
+    /// It reads the store of the system: call it where it may block.
+    pub fn new(ca: &str) -> Result<Self> {
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        if !ca.is_empty() {
+            for c in check_ca(ca)? {
+                roots.add(c).context("the certificate of the authority cannot be used")?;
+            }
+        }
+        let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Self { tls: TlsHandle(Arc::new(config).into()), room: Semaphore::new(PARALLEL) })
+    }
+
+    pub async fn send(&self, url: &Url, limit: Reach, form: Option<Form>) -> Result<Reply> {
+        let host = url.host_str().unwrap_or_default();
+        let work = async {
+            let _place = self.room.acquire().await?;
+            self.exchange(url, limit, form).await
+        };
+        tokio::time::timeout(TOTAL, work).await.unwrap_or_else(|_| Err(anyhow!("{host} takes too long to answer")))
+    }
+
+    async fn exchange(&self, url: &Url, limit: Reach, form: Option<Form>) -> Result<Reply> {
+        let (host, port) = (url.host_str().unwrap_or_default(), url.port_or_known_default().context("no port")?);
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let found: Vec<SocketAddr> = tokio::net::lookup_host((bare, port)).await.map_err(|_| anyhow!("the name {host} does not exist or cannot be looked up from this server"))?.collect();
+        // The connection is made to the very address that was checked.
+        let good: Vec<_> = found.into_iter().filter_map(|a| Some((a, reach(a.ip()).filter(|r| *r <= limit)?))).collect();
+        ensure!(!good.is_empty(), "{host} leads to an address that is not allowed for the provider");
+        // `http` was accepted because of its name.
+        ensure!(url.scheme() == "https" || good.iter().all(|(_, r)| *r == Reach::Loopback), "{host} is not this machine, and it needs https://");
+        let mut open = Err(anyhow!("no address"));
+        for (address, reach) in good {
+            open = match tokio::time::timeout(CONNECT, TcpStream::connect(address)).await {
+                Ok(Ok(tcp)) => Ok((tcp, reach)),
+                Ok(Err(e)) => Err(anyhow!("cannot connect to {host} on port {port}: {e}")),
+                Err(_) => Err(anyhow!("{host} does not answer on port {port}")),
+            };
+            if open.is_ok() {
+                break;
+            }
+        }
+        let (tcp, reach) = open?;
+        if url.scheme() == "http" {
+            return converse(tcp, url, reach, form).await;
+        }
+        let name = ServerName::try_from(bare.to_string()).context("that name cannot have a certificate")?;
+        let tls = self.tls.0.connect(name, tcp).await.map_err(|e| anyhow!(certificate(host, &e)))?;
+        converse(tls, url, reach, form).await
+    }
+}
+
+async fn converse<T>(stream: T, url: &Url, reach: Reach, form: Option<Form>) -> Result<Reply>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let host = url.host_str().unwrap_or_default();
+    let mut target = url.path().to_string();
+    if let Some(q) = url.query() {
+        target += &format!("?{q}");
+    }
+    let authority = url.port().map_or_else(|| host.to_string(), |p| format!("{host}:{p}"));
+    let mut r = Request::builder().uri(target).header(header::HOST, authority).header(header::USER_AGENT, "oxhive").header(header::ACCEPT, "application/json");
+    let mut body = Body::empty();
+    if let Some(f) = form {
+        r = r.method("POST").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(a) = f.authorization {
+            r = r.header(header::AUTHORIZATION, a);
+        }
+        body = Body::from(f.body);
+    }
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    // It ends with this function, even if the other side does not.
+    let _connection = AbortOnDrop(tokio::spawn(connection));
+    let res = sender.send_request(r.body(body)?).await.map_err(|_| anyhow!("{host} does not answer like a web server"))?;
+    let text = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let (status, location) = (res.status(), text(header::LOCATION));
+    let date = text(header::DATE).and_then(|d| http_date(&d));
+    let body = to_bytes(Body::new(res.into_body()), MAX_REPLY).await.map_err(|_| anyhow!("the answer of {host} is cut off or too long"))?;
+    Ok(Reply { status, body: body.into(), location, date, reach })
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn certificate(host: &str, e: &std::io::Error) -> String {
+    use CertificateError::*;
+    let Some(rustls::Error::InvalidCertificate(why)) = e.get_ref().and_then(|e| e.downcast_ref()) else {
+        return format!("{host} does not agree on the encryption: {e}");
+    };
+    let why = match why {
+        Expired | ExpiredContext { .. } => "has expired, or the clock of this server is ahead".into(),
+        NotValidYet | NotValidYetContext { .. } => "is not valid yet, or the clock of this server is behind".into(),
+        NotValidForName | NotValidForNameContext { .. } => "is for another name: check the address".into(),
+        UnknownIssuer => "comes from an authority this server does not know. If it is that of your company, add its certificate".into(),
+        other => format!("cannot be used: {other}"),
+    };
+    format!("the certificate of {host} {why}")
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT`, the only format still allowed to be sent.
+fn http_date(text: &str) -> Option<i64> {
+    let p: Vec<&str> = text.split([' ', ':']).collect();
+    let [_, day, month, year, h, m, s, "GMT"] = p[..] else { return None };
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|x| *x == month)? as u8 + 1;
+    let date = time::Date::from_calendar_date(year.parse().ok()?, time::Month::try_from(month).ok()?, day.parse().ok()?).ok()?;
+    Some(date.with_hms(h.parse().ok()?, m.parse().ok()?, s.parse().ok()?).ok()?.assume_utc().unix_timestamp())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_by_how_far_inside_they_are() {
+        for (want, list) in [
+            (Some(Reach::Public), &["1.1.1.1", "172.32.0.1", "2606:4700::1", "64:ff9b::101:101"][..]),
+            (Some(Reach::Private), &["10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "fd00::1", "::ffff:10.0.0.1", "2002:a00:1::"]),
+            (Some(Reach::Loopback), &["127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1"]),
+            (None, &["0.0.0.0", "169.254.169.254", "224.0.0.1", "255.255.255.255", "::", "fe80::1", "ff02::1", "::ffff:169.254.169.254", "2001:db8::1", "2002:a9fe:a9fe::"]),
+        ] {
+            for a in list {
+                assert_eq!(reach(a.parse().unwrap()), want, "{a}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_encrypted_addresses_except_on_this_machine() {
+        for good in ["https://login.example.com/realms/x", "http://127.0.0.1:9000", "http://localhost/x", "http://[::1]:1"] {
+            check_url(good).unwrap();
+        }
+        for bad in ["", "login.example.com", "http://login.example.com", "http://localhost.example.com", "http://127.0.0.1.example.com", "https://user@example.com", "https://a:b@example.com", "https://example.com/#x", "javascript:alert(1)", "file:///etc/passwd", "ftp://127.0.0.1"] {
+            assert!(check_url(bad).is_err(), "{bad}");
+        }
+        let outside = check_url("https://login.example.com").unwrap();
+        assert!(check_endpoint("http://127.0.0.1:8080/x", &outside).is_err());
+        assert!(check_endpoint("https://keys.example.com/x", &outside).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_provider_outside_cannot_lead_inside() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("https://127.0.0.1:{}/", l.local_addr().unwrap().port())).unwrap();
+        for limit in [Reach::Public, Reach::Private] {
+            let e = Fetcher::new("").unwrap().send(&url, limit, None).await.err().unwrap();
+            assert!(e.to_string().contains("not allowed"), "{e}");
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(50), l.accept()).await.is_err(), "it was not even called");
+    }
+
+    #[test]
+    fn reads_the_clock_of_the_other_side() {
+        assert_eq!(http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784111777));
+        for bad in ["", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun, 32 Nov 1994 08:49:37 GMT"] {
+            assert_eq!(http_date(bad), None);
+        }
+    }
+}

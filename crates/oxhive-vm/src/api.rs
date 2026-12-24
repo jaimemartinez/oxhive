@@ -7,6 +7,7 @@ use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
 use crate::nodes::Peer;
+use crate::oidc_api;
 use crate::seed::NewGuest;
 use crate::tasks::{Summary, Tasks};
 use crate::tls::Secured;
@@ -126,11 +127,16 @@ pub fn router(app: App) -> Router {
         .route("/users", get(users_api::users).post(users_api::create_user))
         .route("/users/{name}", put(users_api::update_user).delete(users_api::delete_user))
         .route("/users/{name}/totp", delete(users_api::reset_second_factor))
+        .route("/users/{name}/company", delete(oidc_api::unlink_user))
+        .route("/account/company", post(oidc_api::link).delete(oidc_api::unlink))
+        .route("/oidc", get(oidc_api::view).put(oidc_api::save).delete(oidc_api::remove))
+        .route("/oidc/check", post(oidc_api::check))
         .merge(watch::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
 
     let api = Router::new()
         .route("/login", post(login))
+        .merge(oidc_api::open())
         .merge(private)
         .fallback(async || Error::not_found("Unknown route"))
         .layer(middleware::from_fn(require_csrf_header));
@@ -145,6 +151,7 @@ pub fn router(app: App) -> Router {
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
         .route("/networks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/networks.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
+        .route("/oidc.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/oidc.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
         .route("/storage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/storage.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))

@@ -48,6 +48,7 @@ const ICONS = {
   plus: "M8 3v10M3 8h10",
   search: "M7 2.5a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM10.3 10.3L14 14",
   down: "M4 6l4 4 4-4",
+  up: "M4 10l4-4 4 4",
   menu: "M2.5 4h11M2.5 8h11M2.5 12h11",
   open: "M6 3l5 5-5 5",
   camera: "M2 5h3l1-1.5h4L11 5h3v8H2zM8 7a2 2 0 100 4 2 2 0 000-4z",
@@ -66,7 +67,7 @@ export async function api(path, { method = "GET", body } = {}) {
   const headers = { "x-oxhive": "1" };
   if (body !== undefined) headers["content-type"] = "application/json";
   const res = await fetch(`/api${path}`, { method, headers, body: JSON.stringify(body) });
-  if (res.status === 401 && path !== "/login") {
+  if (res.status === 401 && !path.startsWith("/login")) {
     onExpired();
     throw new Error("Session expired");
   }

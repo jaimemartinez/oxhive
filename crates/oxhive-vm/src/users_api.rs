@@ -49,11 +49,19 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/account/tokens", Session),
     ("POST", "/account/tokens", Session),
     ("DELETE", "/account/tokens/{token}", Session),
+    ("POST", "/account/company", Session),
+    ("DELETE", "/account/company", Session),
     ("GET", "/users", Need::Users),
     ("POST", "/users", Need::Users),
     ("PUT", "/users/{name}", Need::Users),
     ("DELETE", "/users/{name}", Need::Users),
     ("DELETE", "/users/{name}/totp", Need::Users),
+    ("DELETE", "/users/{name}/company", Need::Users),
+    // Whoever chooses the provider and its rules decides who gets in.
+    ("GET", "/oidc", Need::Users),
+    ("PUT", "/oidc", Need::Users),
+    ("DELETE", "/oidc", Need::Users),
+    ("POST", "/oidc/check", Need::Users),
     ("GET", "/node", Need::Some(Viewer)),
     ("GET", "/history", Need::Some(Viewer)),
     // It lists machines of every node.
@@ -333,7 +341,7 @@ pub async fn task(State(app): State<App>, Path(id): Path<u64>) -> Result<Json<Ta
 // ---- Users and my account ----
 
 /// Runs it where it may block and, if it goes well, leaves it in the log.
-async fn change<T: Send + 'static>(app: &App, f: impl FnOnce(&Auth, &Identity) -> Result<(String, T)> + Send + 'static) -> Result<T> {
+pub(crate) async fn change<T: Send + 'static>(app: &App, f: impl FnOnce(&Auth, &Identity) -> Result<(String, T)> + Send + 'static) -> Result<T> {
     let (auth, me) = (app.auth.clone(), me());
     let user = me.user.clone();
     let (action, out) = tokio::task::spawn_blocking(move || f(&auth, &me)).await??;
@@ -341,7 +349,7 @@ async fn change<T: Send + 'static>(app: &App, f: impl FnOnce(&Auth, &Identity) -
     Ok(out)
 }
 
-type Address = ConnectInfo<SocketAddr>;
+pub(crate) type Address = ConnectInfo<SocketAddr>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -395,7 +403,7 @@ pub struct NewToken {
 }
 
 /// An id that is free today would silently give access to whatever machine takes it later.
-fn check_vms(app: &App, who: &Access, access: &Access) -> Result<()> {
+pub(crate) fn check_vms(app: &App, who: &Access, access: &Access) -> Result<()> {
     for id in access.vms.iter().flatten() {
         if !who.sees(*id) || app.manager.view(*id).is_err() {
             return Err(Error::bad(format!("Machine {id} does not exist")));

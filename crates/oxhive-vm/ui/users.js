@@ -2,9 +2,10 @@
 // Hiding things here is a courtesy: the server decides.
 
 import { api, ask, attempt, btn, date, field, h, icon, openDialog, plural, select, state } from "./lib.js";
+import { companyPanel } from "./oidc.js";
 import { menuButton, table } from "./widgets.js";
 
-const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
+export const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
 const RANK = Object.keys(ROLES);
 let current = { user: "", access: { role: "viewer", vms: [] } };
 
@@ -24,10 +25,10 @@ export function allow(actions) {
 
 // ---- Shared by users and tokens ----
 
-const scope = (a) => (a.vms === null ? "Everything" : plural(a.vms.length, "machine"));
+export const scope = (a) => (a.vms === null ? "Everything" : plural(a.vms.length, "machine"));
 
 /** Role and machines, never beyond `limit`. */
-function accessFields(vms, access, limit) {
+export function accessFields(vms, access, limit) {
   const roles = RANK.slice(0, RANK.indexOf(limit.role) + 1).map((r) => [r, ROLES[r]]);
   const where = select("Applies to", "where", [...(limit.vms === null ? [["all", "Everything"]] : []), ["some", "Only these machines"]], access.vms === null ? "all" : "some");
   const list = h("div", { class: "choices" }, vms.length ? vms.map((v) => h("label", {}, h("input", { type: "checkbox", name: "vm", value: v.id, checked: access.vms?.includes(v.id) }), `${v.settings.name} (${v.id})`))
@@ -41,7 +42,7 @@ function accessFields(vms, access, limit) {
     h("p", { class: "muted" }, "Viewers look. Operators also use the power, console, snapshots and backups. Administrators change and delete."),
     where, list];
 }
-const readAccess = (f) => ({ role: f.get("role"), vms: f.get("where") === "all" ? null : f.getAll("vm").map(Number) });
+export const readAccess = (f) => ({ role: f.get("role"), vms: f.get("where") === "all" ? null : f.getAll("vm").map(Number) });
 const secret = (label, name, props = {}) => field(label, name, { type: "password", autocomplete: name === "password" ? "current-password" : "new-password", ...props });
 const fresh = (label, name, props) => secret(label, name, { minlength: 10, ...props });
 
@@ -76,13 +77,14 @@ export function usersPage(S) {
   const menu = (u) => {
     const mine = u.name === current.user;
     return [
-      { label: "Access…", icon: "edit", run: () => access(u) },
-      { label: "New password…", icon: "reset", enabled: !mine, run: () => password(u) },
+      { label: "Access…", icon: "edit", enabled: !u.managed, run: () => access(u) },
+      { label: "New password…", icon: "reset", enabled: !mine && !u.managed, run: () => password(u) },
+      ...(u.company && !u.managed ? [{ label: "Unlink company account…", icon: "exit", run: () => ask(`Unlink the company account of ${u.name}`, `They will sign in only with their password, and their sessions end. The account is ${u.company}.`, "Unlink", () => send(`${url(u)}/company`, "DELETE")) }] : []),
       { label: "Turn off second factor…", icon: "stop", enabled: !mine && u.second_factor, run: () => ask(`Turn off the second factor of ${u.name}`, "Do it only if you are sure who is asking. The password alone will be enough until it is set up again.", "Turn off", () => send(`${url(u)}/totp`, "DELETE")) },
       null,
       u.disabled ? { label: "Enable", icon: "play", run: () => attempt(enable(u, false)) }
-        : { label: "Disable…", icon: "pause", enabled: !mine, run: () => ask(`Disable ${u.name}`, "Their sessions end and their API tokens are revoked. You can enable the user again.", "Disable", () => enable(u, true)) },
-      { label: "Delete…", icon: "trash", danger: true, enabled: !mine, run: () => ask(`Delete ${u.name}`, "The user, their sessions and their API tokens are deleted. Machines are not affected.", "Delete", () => send(url(u), "DELETE")) },
+        : { label: "Disable…", icon: "pause", enabled: !mine, run: () => ask(`Disable ${u.name}`, "They cannot get in, not even with the company account. Their sessions end and their API tokens are revoked. You can enable the user again.", "Disable", () => enable(u, true)) },
+      { label: "Delete…", icon: "trash", danger: true, enabled: !mine, run: () => ask(`Delete ${u.name}`, `The user, their sessions and their API tokens are deleted. Machines are not affected.${u.managed ? " If a rule still gives them access, they are created again when they sign in: to keep them out, disable them instead." : ""}`, "Delete", () => send(url(u), "DELETE")) },
     ];
   };
   const list = table({
@@ -92,7 +94,8 @@ export function usersPage(S) {
       { id: "state", label: "State", value: (u) => (u.disabled ? "Disabled" : "Enabled"), cell: (u) => (u.disabled ? state("stopped", "Disabled") : state("running", "Enabled")) },
       { id: "role", label: "Role", value: (u) => ROLES[u.access.role] },
       { id: "scope", label: "Applies to", hide: "narrow", value: (u) => scope(u.access) },
-      { id: "factor", label: "Second factor", hide: "medium", value: (u) => (u.second_factor ? "On" : "Off") },
+      { id: "from", label: "Access from", hide: "medium", value: (u) => (u.managed ? "Company groups" : "Here"), sig: (u) => `${u.managed} ${u.company}`, cell: (u) => [u.managed ? "Company groups" : "Here", u.company && h("small", {}, u.company)] },
+      { id: "factor", label: "Second factor", hide: "medium", value: (u) => (u.managed ? "At the company" : u.second_factor ? "On" : "Off") },
       { id: "tokens", label: "API tokens", num: true, hide: "medium", value: (u) => u.tokens },
       { id: "more", label: "", value: () => 0, cell: (u) => menuButton(() => menu(users.find((x) => x.name === u.name) ?? u), `Actions for ${u.name}`) },
     ],
@@ -101,7 +104,7 @@ export function usersPage(S) {
   let first = true;
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Users"), h("p", { class: "muted" }, "What each person may do on this node")),
-      h("div", { class: "tools" }, btn([icon("plus"), "New user"], create, "primary"))), list.el],
+      h("div", { class: "tools" }, h("a", { class: "btn", href: "#/users/company" }, "Company account"), btn([icon("plus"), "New user"], create, "primary"))), list.el],
     async update() { if (first) { first = false; await load(); } },
   };
 }
@@ -109,9 +112,10 @@ export function usersPage(S) {
 // ---- My account ----
 
 export function accountPage(S) {
+  const change = btn("Change password", () => password()), create = btn("New token", () => newToken()), company = companyPanel(() => reload());
   const detail = h("p", { class: "muted" }), factor = h("section", { class: "panel" }), notes = h("ul", { class: "notes" });
   let tokens = [];
-  const reload = async () => { await loadMe(); tokens = await api("/account/tokens"); draw(); };
+  const reload = async () => { await loadMe(); tokens = await api("/account/tokens"); draw(); await company.update(); };
 
   const password = () => openDialog("Change password", [
     secret("Current password", "password"), fresh("New password", "new"), fresh("Repeat it", "again"),
@@ -143,7 +147,7 @@ export function accountPage(S) {
     await reload();
   }, { danger: true });
 
-  const create = () => openDialog("New API token", [
+  const newToken = () => openDialog("New API token", [
     field("Name", "name", { maxlength: 40, pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore", autocomplete: "off" }),
     select("Expires", "days", [[30, "In 30 days"], [90, "In 90 days"], [365, "In a year"], ["", "Never"]], 90),
     ...accessFields(S.vms, { role: "viewer", vms: current.access.vms === null ? null : [] }, current.access),
@@ -166,12 +170,13 @@ export function accountPage(S) {
       { id: "expires", label: "Expires", value: (t) => t.expires ?? Infinity, sig: (t) => `${t.expires} ${expired(t)}`, cell: (t) => (t.expires === null ? "Never" : expired(t) ? state("failed", "Expired") : date(t.expires)) },
       { id: "act", label: "", value: () => 0, cell: (t) => btn("Revoke", () => revoke(t), "plain") },
     ],
-    empty: () => h("p", {}, "For scripts and other programs. They never have more access than you."),
+    empty: () => h("p", {}, current.managed ? "Making one takes a password here, which users of the company account do not have." : "For scripts and other programs. They never have more access than you."),
   });
 
   function draw() {
     const on = current.second_factor;
     detail.textContent = `${ROLES[current.access.role]}, ${scope(current.access).toLowerCase()}`;
+    change.hidden = create.hidden = factor.hidden = current.managed;
     factor.replaceChildren(h("header", {}, h("h2", {}, "Second factor"), btn(on ? "Turn off" : "Turn on", on ? turnOff : turnOn, "plain")),
       h("p", { class: "muted" }, on ? `On. ${plural(current.recovery_left, "recovery code")} left` : "Off. Your password alone is enough to log in"));
     notes.replaceChildren(...(on && current.recovery_left < 3 ? [h("li", {}, "You are running out of recovery codes: turn the second factor off and on again to get new ones.")] : []));
@@ -179,8 +184,8 @@ export function accountPage(S) {
   }
   let first = true;
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, current.user), detail), h("div", { class: "tools" }, btn("Change password", password))), notes, factor,
-      h("div", { class: "bar" }, h("h2", {}, "API tokens"), h("span", { class: "grow" }), btn("New token", create)), list.el],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, current.user), detail), h("div", { class: "tools" }, change)), notes, company.el, factor,
+      h("div", { class: "bar" }, h("h2", {}, "API tokens"), h("span", { class: "grow" }), create), list.el],
     async update() { if (first) { first = false; await reload(); } },
   };
 }
