@@ -25,6 +25,7 @@ pub enum Proposal {
     Acquire { vm: String, duration_ms: u64 },
     Renew { vm: String, epoch: u64 },
     Release { vm: String, epoch: u64, renewed: u64 },
+    Record { key: String, value: Option<String>, expect: u64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

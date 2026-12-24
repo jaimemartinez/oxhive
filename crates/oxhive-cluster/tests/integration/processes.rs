@@ -160,6 +160,17 @@ fn three_processes() {
     assert_eq!(code, 200, "{v}");
     assert!(v["epoch"].as_u64().unwrap() > epoch);
 
+    // Shared records: seen elsewhere with the leases, and never overwritten blindly.
+    let (code, v) = a.api("PUT", "/v1/records/note", Some(json!({"value": "{\"a\":1}", "expect": 0})));
+    assert_eq!(code, 200, "{v}");
+    let version = v["version"].as_u64().unwrap();
+    assert_eq!(b.api("PUT", "/v1/records/note", Some(json!({"value": "x", "expect": 0}))).0, 409);
+    wait_until("c sees the record", || {
+        let (_, s) = c.api("GET", "/v1/state", None);
+        s["records"]["note"]["version"] == version && s["leases"][0]["vm"] == "web" && s["applied"].as_u64() >= Some(version)
+    });
+    assert_eq!(b.api("PUT", "/v1/records/note", Some(json!({"value": null, "expect": version}))).0, 200);
+
     // One dies abruptly: writes go on.
     a.kill();
     wait_until("b keeps writing", || b.api("PUT", "/v1/nodes/1/maintenance", Some(json!({"active": true}))).0 == 204);

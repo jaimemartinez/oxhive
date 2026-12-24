@@ -13,6 +13,11 @@ openraft::declare_raft_types!(
 pub const MAX_NODES: usize = 64;
 /// Bounds the size of the state, which travels in a single message.
 pub const MAX_LEASES: usize = 4096;
+/// Small documents other modules share through the cluster.
+pub const MAX_RECORD: usize = 64 * 1024;
+pub const MAX_RECORDS: usize = 8192;
+/// All of them together: the state is rewritten and may be sent whole.
+pub const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_DURATION: Duration = Duration::from_secs(1);
 pub const MAX_DURATION: Duration = Duration::from_secs(600);
 
@@ -136,6 +141,13 @@ impl Lease {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub value: String,
+    /// Index of the log entry that wrote it, so it always grows.
+    pub version: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     Register { data: NodeSpec, key: PublicKey },
@@ -145,6 +157,9 @@ pub enum Command {
     Renew { vm: String, node: u64, epoch: u64 },
     /// `renewed` stops a delayed release from undoing a later renewal.
     Release { vm: String, node: u64, epoch: u64, renewed: u64 },
+    /// Writes, or deletes without a `value`, if nobody has changed it since version `expect`.
+    /// To create it, `expect` is the last entry read, or 0 if an old copy of the request does no harm.
+    Record { key: String, value: Option<String>, expect: u64 },
 }
 
 impl fmt::Display for Command {
@@ -171,6 +186,8 @@ pub enum Outcome {
     Done,
     Node(u64),
     Lease(Lease),
+    /// Version of a record; 0 if it no longer exists.
+    Record(u64),
     Rejection(Rejection),
 }
 
@@ -208,6 +225,11 @@ impl NodeSpec {
 pub struct Data {
     pub nodes: BTreeMap<u64, NodeInfo>,
     pub leases: BTreeMap<String, Lease>,
+    #[serde(default)]
+    pub records: BTreeMap<String, Record>,
+    /// Last entry that deleted a record.
+    #[serde(default)]
+    pub last_deletion: u64,
 }
 
 impl Data {
@@ -240,6 +262,7 @@ impl Data {
                 }
                 Some(_) => reject(Code::Conflict, format!("the lease on {vm} has changed; check the status")),
             },
+            Command::Record { key, value, expect } => self.record(index, key, value.as_deref(), *expect),
         }
     }
 
@@ -260,6 +283,38 @@ impl Data {
         let id = if self.nodes.is_empty() { 1 } else { index };
         self.nodes.insert(id, NodeInfo { id, data: data.clone(), key, maintenance: false });
         Outcome::Node(id)
+    }
+
+    fn record(&mut self, index: u64, key: &str, value: Option<&str>, expect: u64) -> Outcome {
+        // Without control characters, its size in JSON is at most double.
+        if !valid_name(key) || value.is_some_and(|v| v.len() > MAX_RECORD || v.chars().any(char::is_control)) {
+            return reject(Code::Invalid, format!("invalid record: a valid name and up to {MAX_RECORD} bytes without control characters"));
+        }
+        let current = self.records.get(key);
+        // What was asked for already holds: it is the repetition of an unconfirmed write.
+        if current.map(|r| r.value.as_str()) == value {
+            return Outcome::Record(current.map_or(0, |r| r.version));
+        }
+        // Creating it with the last entry read proves that it is not an old request that arrives
+        // after the record was created and deleted.
+        let good = match current {
+            Some(r) => r.version == expect,
+            None => expect == 0 || expect >= self.last_deletion,
+        };
+        if !good {
+            return reject(Code::Conflict, format!("the record {key} has changed; read it again"));
+        }
+        let Some(value) = value else {
+            self.records.remove(key);
+            self.last_deletion = index;
+            return Outcome::Record(0);
+        };
+        let others: usize = self.records.iter().filter(|(k, _)| *k != key).map(|(_, r)| r.value.len()).sum();
+        if others + value.len() > MAX_RECORD_BYTES || current.is_none() && self.records.len() >= MAX_RECORDS {
+            return reject(Code::Conflict, "there is no room for more records in the cluster");
+        }
+        self.records.insert(key.into(), Record { value: value.into(), version: index });
+        Outcome::Record(index)
     }
 
     fn grant(&mut self, index: u64, vm: &str, node: u64, ms: u64, expired: Option<u64>) -> Outcome {
@@ -362,6 +417,30 @@ mod tests {
         e.apply(12, &Command::Maintenance { node: 3, active: true }, &BTreeSet::new());
         assert!(matches!(grant(&mut e, 13, 3, 1000, Some(11)), Outcome::Rejection(_)));
         assert!(matches!(grant(&mut e, 14, 1, 10, None), Outcome::Rejection(_)));
+    }
+
+    #[test]
+    fn records_only_change_from_the_version_seen() {
+        let mut e = Data::default();
+        let mut put = |i, value: Option<&str>, expect| {
+            e.apply(i, &Command::Record { key: "k".into(), value: value.map(Into::into), expect }, &BTreeSet::new())
+        };
+        assert_eq!(put(5, Some("a"), 0), Outcome::Record(5));
+        // Repeating it says so without writing; another value needs the version.
+        assert_eq!(put(6, Some("a"), 0), Outcome::Record(5));
+        assert!(matches!(put(7, Some("b"), 0), Outcome::Rejection(_)));
+        assert_eq!(put(8, Some("b"), 5), Outcome::Record(8));
+        assert!(matches!(put(9, None, 5), Outcome::Rejection(_)));
+        assert!(matches!(put(10, Some("a\n"), 8), Outcome::Rejection(_)));
+        assert!(matches!(put(11, Some(&"a".repeat(MAX_RECORD + 1)), 8), Outcome::Rejection(_)));
+        assert_eq!(put(12, None, 8), Outcome::Record(0));
+        assert_eq!(put(13, None, 8), Outcome::Record(0));
+        // An old request to create it does not bring it back; a new one does.
+        assert!(matches!(put(14, Some("a"), 11), Outcome::Rejection(_)));
+        assert_eq!(put(15, Some("a"), 14), Outcome::Record(15));
+        // A cluster from before there were records.
+        let old: Data = serde_json::from_str(r#"{"nodes":{},"leases":{}}"#).unwrap();
+        assert!(old.records.is_empty());
     }
 
     #[test]

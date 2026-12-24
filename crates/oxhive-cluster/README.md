@@ -41,6 +41,8 @@ Loopback only, `127.0.0.1:8701` by default, with `Authorization: Bearer <api.tok
 | `POST /v1/leases/{vm}` | `{"duration_ms":30000}` | Acquires the lease for this node |
 | `PUT /v1/leases/{vm}` | `{"epoch":12}` | Renews it |
 | `DELETE /v1/leases/{vm}?epoch=12` | | Releases it |
+| `GET /v1/state` | | Everything other modules decide from: status, last entry applied, leases and records |
+| `PUT /v1/records/{key}` | `{"value":"text","expect":12}` | Writes a small shared record, only if it is still at that version or, to create it, if no record has been deleted since that entry (`applied`; with `0` this is not checked). With `null`, deletes it. Returns `{"version"}` |
 | `POST /v1/invites` | `{"minutes":10}` | Creates an invite |
 
 Errors: `503 no_quorum`, `504 uncertain` (may or may not be applied), `409 conflict`, `404`, `400`, `401`.
@@ -63,3 +65,5 @@ zero.
 - Nodes cannot be removed, change address or rotate keys.
 - Invites and joining need quorum.
 - At most 64 nodes and 4096 leases. The whole state is rewritten on every change.
+- Records: up to 8192, 64 KiB each and 2 MiB in total, without control characters.
+- All nodes need the same version: one that does not know a type of entry in the log cannot apply it.

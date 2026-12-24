@@ -1,0 +1,211 @@
+//! What is asked of the VM manager of this node, and its HTTP client. The contract is in
+//! docs/HA.md: the safety of the whole depends on the manager keeping it.
+
+use crate::clock::{self, Ms};
+use crate::model::Answer;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Off {
+    /// It has not run since the manager can remember.
+    Idle,
+    /// Its guest or a person switched it off.
+    Asked,
+    Crashed,
+    /// Stopped by its deadline or by `stop`.
+    Ended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum State {
+    /// Without `until` it has no deadline: nobody would stop it if this module died.
+    Running { until: Option<Ms> },
+    Off { why: Off },
+    /// Leaving for another node; until it says otherwise, nobody knows where it is.
+    Moving,
+    /// It belongs to another node. Told until `free`.
+    Moved { to: u64 },
+}
+
+/// A machine of this node, as its manager sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Local {
+    pub id: u32,
+    pub identity: String,
+    pub name: String,
+    pub cpu: u64,
+    pub memory_mib: u64,
+    /// Protected: the manager never starts it by itself.
+    pub marked: bool,
+    /// Highest epoch it has been given; lower ones are refused.
+    pub epoch: u64,
+    /// Why the last start or move failed.
+    #[serde(default)]
+    pub note: String,
+    #[serde(flatten)]
+    pub state: State,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRef {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ask {
+    List,
+    CanStart { id: u32, identity: String },
+    CanMove { id: u32, to: NodeRef },
+    /// Starts it with a deadline that holds even if the manager and this module die.
+    Start { id: u32, identity: String, epoch: u64, until: Ms },
+    /// Moves the deadline, or gives one to a machine that had none, and marks it as protected.
+    Extend { id: u32, epoch: u64, until: Ms },
+    /// Asks the guest to shut down. Returns at once.
+    Shutdown { id: u32 },
+    /// Ends it. Once it answers, it is off and nothing asked with that epoch or a lower one can start it.
+    Stop { id: u32, epoch: u64 },
+    /// Removes the deadline and the mark, unless it has been given a higher epoch. Of a machine
+    /// that was moved, erases its trace, but only with an epoch above the one it had.
+    Free { id: u32, epoch: u64 },
+    /// Moves it, running, to another node. Returns at once; refused while it has a deadline.
+    Migrate { id: u32, to: NodeRef },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Got {
+    Done,
+    Machines(Vec<Local>),
+    Answer(Answer),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// It was not done and will not be.
+    Refused(String),
+    /// It may have been done, or may still be.
+    Unknown(String),
+}
+
+pub trait Driver: Send + Sync + 'static {
+    fn call<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Got, Failure>>;
+}
+
+/// Minimal HTTP on loopback. `Err` means that it is not known what happened.
+pub(crate) async fn http(addr: SocketAddr, method: &str, path: &str, token: &str, body: Option<Value>, limit: Duration) -> Result<(u16, Vec<u8>), String> {
+    if !addr.ip().is_loopback() {
+        return Err(format!("{addr} is not on this machine"));
+    }
+    let work = async {
+        let mut s = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let head = format!(
+            "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all((head + &body).as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut r = Vec::new();
+        s.take(16 << 20).read_to_end(&mut r).await.map_err(|e| e.to_string())?;
+        let end = r.windows(4).position(|w| w == b"\r\n\r\n").ok_or("incomplete answer")?;
+        let status = String::from_utf8_lossy(&r[..end]).split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or("it does not speak HTTP")?;
+        Ok((status, r.split_off(end + 4)))
+    };
+    tokio::time::timeout(limit, work).await.map_err(|_| "no answer in time".to_string())?
+}
+
+pub(crate) fn message(body: &[u8]) -> String {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    v["message"].as_str().unwrap_or("refused without a reason").chars().filter(|c| !c.is_control()).take(300).collect()
+}
+
+/// The VM manager over HTTP. It proves who it is with the token of this module, which the
+/// manager reads from the data folder, as with `oxhive-watch`.
+pub struct HttpDriver {
+    pub addr: SocketAddr,
+    pub token: String,
+    pub limit: Duration,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Machines {
+    /// Clock of the manager: the deadlines only mean something if it is the same as ours.
+    pub now: Ms,
+    pub machines: Vec<Local>,
+}
+
+/// Clocks of the same kind only differ in how they round.
+const CLOCK_TOLERANCE: Ms = 100;
+
+impl HttpDriver {
+    async fn ask(&self, ask: &Ask) -> Result<Got, Failure> {
+        let (id, what, body) = match ask {
+            Ask::List => {
+                let before = clock::now();
+                let m: Machines = self.send("GET", "/ha/machines", None).await?;
+                // It read its clock at some point between these two.
+                return if m.now + CLOCK_TOLERANCE < before || m.now > clock::now() + CLOCK_TOLERANCE {
+                    Err(Failure::Refused("the VM manager uses another clock, so its deadlines cannot be trusted".into()))
+                } else {
+                    Ok(Got::Machines(m.machines))
+                };
+            }
+            Ask::CanStart { id, identity } => (id, "can-start", json!({ "identity": identity })),
+            Ask::CanMove { id, to } => (id, "can-move", json!({ "to": to })),
+            Ask::Start { id, identity, epoch, until } => (id, "start", json!({ "identity": identity, "epoch": epoch, "until": until })),
+            Ask::Extend { id, epoch, until } => (id, "extend", json!({ "epoch": epoch, "until": until })),
+            Ask::Shutdown { id } => (id, "shutdown", json!({})),
+            Ask::Stop { id, epoch } => (id, "stop", json!({ "epoch": epoch })),
+            Ask::Free { id, epoch } => (id, "free", json!({ "epoch": epoch })),
+            Ask::Migrate { id, to } => (id, "migrate", json!({ "to": to })),
+        };
+        let path = format!("/ha/machines/{id}/{what}");
+        match ask {
+            Ask::CanStart { .. } | Ask::CanMove { .. } => self.send("POST", &path, Some(body)).await.map(Got::Answer),
+            _ => self.send::<Value>("POST", &path, Some(body)).await.map(|_| Got::Done),
+        }
+    }
+
+    async fn send<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<Value>) -> Result<T, Failure> {
+        let (status, body) = http(self.addr, method, path, &self.token, body, self.limit).await.map_err(Failure::Unknown)?;
+        match status {
+            200 => serde_json::from_slice(&body).map_err(|e| Failure::Unknown(format!("unexpected answer: {e}"))),
+            400..500 => Err(Failure::Refused(message(&body))),
+            _ => Err(Failure::Unknown(format!("the VM manager answered with code {status}: {}", message(&body)))),
+        }
+    }
+}
+
+impl Driver for HttpDriver {
+    fn call<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Got, Failure>> {
+        Box::pin(self.ask(ask))
+    }
+}
+
+/// Reads the token of another module each time, in case it starts later or changes it.
+pub(crate) struct Access {
+    pub dir: PathBuf,
+}
+
+impl Access {
+    pub fn read(&self) -> Result<(SocketAddr, String), String> {
+        let read = |f: &str| std::fs::read_to_string(self.dir.join(f)).map_err(|_| "this node is not in a cluster or its module is not running".to_string());
+        let addr = read("api.addr")?.trim().parse().map_err(|_| "the address of the cluster module is damaged")?;
+        let token = read("api.token")?.trim().to_string();
+        if !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("the token of the cluster module is damaged".into());
+        }
+        Ok((addr, token))
+    }
+}

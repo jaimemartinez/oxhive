@@ -1,0 +1,278 @@
+//! A VM manager that only pretends: the reference of the contract in docs/HA.md. The tests use
+//! it with virtual time, and over HTTP with real processes.
+
+use crate::clock::Ms;
+use crate::driver::{Ask, BoxFut, Driver, Failure, Got, Local, Machines, NodeRef, Off, State};
+use crate::model::Answer;
+use axum::extract::{Path, State as With};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// The machines of one host. Times are those of its clock.
+#[derive(Clone, Debug, Default)]
+pub struct Host {
+    pub machines: BTreeMap<u32, Local>,
+    /// Machines it could start although they are not here yet: their disks are reachable.
+    pub reachable: BTreeMap<u32, Local>,
+    /// Why it cannot start or receive a machine.
+    pub cannot: BTreeMap<u32, String>,
+    /// The next starts fail.
+    pub broken: bool,
+    /// Without deadlines there is nothing to hold on to when the other modules die.
+    pub no_deadlines: bool,
+}
+
+pub fn machine(id: u32, memory_mib: u64) -> Local {
+    let (identity, name) = (format!("uuid-{id}"), format!("m{id}"));
+    Local { id, identity, name, cpu: 1, memory_mib, marked: false, epoch: 0, note: String::new(), state: State::Off { why: Off::Idle } }
+}
+
+impl Host {
+    pub fn call(&mut self, now: Ms, ask: &Ask) -> Result<Got, Failure> {
+        self.expire(now);
+        let no = |m: &str| Err(Failure::Refused(m.into()));
+        match ask {
+            Ask::List => Ok(Got::Machines(self.machines.values().cloned().collect())),
+            Ask::CanStart { id, identity } => Ok(Got::Answer(self.can_start(*id, identity))),
+            Ask::CanMove { id, .. } => Ok(Got::Answer(match self.machines.get(id) {
+                Some(l) if matches!(l.state, State::Running { .. }) => Answer::yes(),
+                _ => Answer::no("it is not running here"),
+            })),
+            Ask::Start { id, identity, epoch, until } => {
+                let a = self.can_start(*id, identity);
+                if !a.yes {
+                    return no(&a.why);
+                }
+                if self.no_deadlines {
+                    return no("this VM manager cannot give deadlines to machines");
+                }
+                if !self.machines.contains_key(id) {
+                    let l = self.reachable[id].clone();
+                    self.machines.insert(*id, Local { epoch: 0, ..l });
+                }
+                let l = self.machines.get_mut(id).unwrap();
+                if !matches!(l.state, State::Off { .. }) {
+                    return no("it is already running or being moved");
+                }
+                if *epoch <= l.epoch {
+                    return no("that epoch is closed");
+                }
+                // The last thing looked at before launching it: the order may have waited in a queue.
+                if now >= *until {
+                    return no("its deadline has already passed");
+                }
+                (l.epoch, l.marked) = (*epoch, true);
+                if self.broken {
+                    l.note = "QEMU did not start".into();
+                    l.state = State::Off { why: Off::Crashed };
+                    return no("QEMU did not start");
+                }
+                l.note.clear();
+                l.state = State::Running { until: Some(*until) };
+                Ok(Got::Done)
+            }
+            Ask::Extend { id, epoch, until } => {
+                if self.no_deadlines {
+                    return no("this VM manager cannot give deadlines to machines");
+                }
+                let Some(l) = self.machines.get_mut(id) else { return no("it is not here") };
+                if *epoch < l.epoch || *epoch == l.epoch && !l.marked {
+                    return no("that epoch is closed");
+                }
+                if matches!(l.state, State::Moving | State::Moved { .. }) {
+                    return no("it is being moved");
+                }
+                (l.epoch, l.marked) = (*epoch, true);
+                if let State::Running { until: u } = &mut l.state {
+                    *u = Some(u.map_or(*until, |u| u.max(*until)));
+                }
+                self.expire(now);
+                Ok(Got::Done)
+            }
+            Ask::Shutdown { .. } => Ok(Got::Done),
+            Ask::Stop { id, epoch } => {
+                // Also of machines it does not know: the order to start them may be on its way.
+                let Some(l) = self.known(*id) else { return Ok(Got::Done) };
+                if l.epoch > *epoch {
+                    return no("it has a higher epoch");
+                }
+                if matches!(l.state, State::Moving) {
+                    return no("it is being moved");
+                }
+                l.epoch = *epoch;
+                if matches!(l.state, State::Running { .. }) {
+                    l.state = State::Off { why: Off::Ended };
+                }
+                Ok(Got::Done)
+            }
+            Ask::Free { id, epoch } => {
+                let Some(l) = self.known(*id) else { return Ok(Got::Done) };
+                if l.epoch > *epoch {
+                    return no("it has a higher epoch");
+                }
+                if matches!(l.state, State::Moved { .. }) {
+                    // Only on purpose: an order from before the move must not erase its trace.
+                    if *epoch > l.epoch {
+                        self.machines.remove(id);
+                    }
+                    return Ok(Got::Done);
+                }
+                (l.epoch, l.marked) = (*epoch, false);
+                if let State::Running { until } = &mut l.state {
+                    *until = None;
+                }
+                Ok(Got::Done)
+            }
+            Ask::Migrate { id, .. } => {
+                let Some(l) = self.machines.get_mut(id) else { return no("it is not here") };
+                match l.state {
+                    State::Running { until: None } => {
+                        l.note.clear();
+                        l.state = State::Moving;
+                        Ok(Got::Done)
+                    }
+                    State::Running { .. } => no("it has a deadline: remove it first"),
+                    _ => no("it is not running"),
+                }
+            }
+        }
+    }
+
+    fn known(&mut self, id: u32) -> Option<&mut Local> {
+        if !self.machines.contains_key(&id) && let Some(l) = self.reachable.get(&id) {
+            self.machines.insert(id, Local { epoch: 0, marked: false, ..l.clone() });
+        }
+        self.machines.get_mut(&id)
+    }
+
+    fn can_start(&self, id: u32, identity: &str) -> Answer {
+        if let Some(why) = self.cannot.get(&id) {
+            return Answer::no(why.clone());
+        }
+        match self.machines.get(&id).or_else(|| self.reachable.get(&id)) {
+            None => Answer::no("its disks are not reachable from here"),
+            Some(l) if l.identity != identity => Answer::no("another machine has that number here"),
+            Some(_) => Answer::yes(),
+        }
+    }
+
+    /// Ends what has reached its deadline. In a real host nobody has to call it.
+    pub fn expire(&mut self, now: Ms) {
+        for l in self.machines.values_mut() {
+            if matches!(l.state, State::Running { until: Some(u) } if now >= u) {
+                l.state = State::Off { why: Off::Ended };
+            }
+        }
+    }
+
+    pub fn runs(&self, id: u32) -> bool {
+        self.machines.get(&id).is_some_and(|l| matches!(l.state, State::Running { .. } | State::Moving))
+    }
+}
+
+/// Several hosts in one process, with real time.
+#[derive(Default)]
+pub struct Cloud {
+    hosts: Mutex<BTreeMap<u64, Host>>,
+}
+
+impl Cloud {
+    pub fn hosts(&self) -> MutexGuard<'_, BTreeMap<u64, Host>> {
+        let mut h = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::clock::now();
+        h.values_mut().for_each(|h| h.expire(now));
+        h
+    }
+
+    fn call(&self, node: u64, ask: &Ask) -> Result<Got, Failure> {
+        let mut hosts = self.hosts();
+        let host = hosts.get_mut(&node).ok_or(Failure::Unknown("no such host".into()))?;
+        let r = host.call(crate::clock::now(), ask)?;
+        match ask {
+            // Its guests obey at once.
+            Ask::Shutdown { id } => {
+                if let Some(l) = host.machines.get_mut(id).filter(|l| matches!(l.state, State::Running { .. })) {
+                    l.state = State::Off { why: Off::Asked };
+                }
+            }
+            Ask::Migrate { id, to } => hand_over(&mut hosts, *id, node, to.id),
+            _ => {}
+        }
+        Ok(r)
+    }
+}
+
+/// The instant in which a machine changes hands.
+pub fn hand_over(hosts: &mut BTreeMap<u64, Host>, id: u32, from: u64, to: u64) {
+    if !hosts.contains_key(&to) {
+        return;
+    }
+    let Some(l) = hosts.get_mut(&from).and_then(|h| h.machines.get_mut(&id)).filter(|l| l.state == State::Moving) else { return };
+    let arriving = Local { state: State::Running { until: None }, marked: false, epoch: 0, note: String::new(), ..l.clone() };
+    l.state = State::Moved { to };
+    let there = hosts.get_mut(&to).unwrap();
+    let epoch = there.machines.get(&id).map_or(0, |l| l.epoch);
+    there.machines.insert(id, Local { epoch, ..arriving });
+}
+
+/// One of the hosts, as its own node sees it.
+pub struct Simulated {
+    pub cloud: Arc<Cloud>,
+    pub node: u64,
+}
+
+impl Driver for Simulated {
+    fn call<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Got, Failure>> {
+        Box::pin(async { self.cloud.call(self.node, ask) })
+    }
+}
+
+/// The same over HTTP: what a real VM manager has to serve.
+pub fn router(host: Arc<Simulated>, token: String) -> Router {
+    let list = async |With((h, token)): With<(Arc<Simulated>, String)>, headers: HeaderMap| -> Response {
+        if !allowed(&headers, &token) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        reply(h.cloud.call(h.node, &Ask::List))
+    };
+    let order = async |With((h, token)): With<(Arc<Simulated>, String)>, Path((id, what)): Path<(u32, String)>, headers: HeaderMap, Json(b): Json<Value>| -> Response {
+        if !allowed(&headers, &token) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let n = |k: &str| b[k].as_u64().unwrap_or_default();
+        let identity = b["identity"].as_str().unwrap_or_default().to_string();
+        let to = NodeRef { id: b["to"]["id"].as_u64().unwrap_or_default(), name: b["to"]["name"].as_str().unwrap_or_default().into() };
+        let ask = match what.as_str() {
+            "can-start" => Ask::CanStart { id, identity },
+            "can-move" => Ask::CanMove { id, to },
+            "start" => Ask::Start { id, identity, epoch: n("epoch"), until: n("until") },
+            "extend" => Ask::Extend { id, epoch: n("epoch"), until: n("until") },
+            "shutdown" => Ask::Shutdown { id },
+            "stop" => Ask::Stop { id, epoch: n("epoch") },
+            "free" => Ask::Free { id, epoch: n("epoch") },
+            "migrate" => Ask::Migrate { id, to },
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        reply(h.cloud.call(h.node, &ask))
+    };
+    Router::new().route("/ha/machines", get(list)).route("/ha/machines/{id}/{what}", post(order)).with_state((host, token))
+}
+
+fn allowed(headers: &HeaderMap, token: &str) -> bool {
+    headers.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {token}"))
+}
+
+fn reply(r: Result<Got, Failure>) -> Response {
+    match r {
+        Ok(Got::Machines(machines)) => Json(Machines { now: crate::clock::now(), machines }).into_response(),
+        Ok(Got::Answer(a)) => Json(a).into_response(),
+        Ok(Got::Done) => Json(json!({})).into_response(),
+        Err(Failure::Refused(m)) => (StatusCode::CONFLICT, Json(json!({ "message": m }))).into_response(),
+        Err(Failure::Unknown(m)) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "message": m }))).into_response(),
+    }
+}

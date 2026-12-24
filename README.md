@@ -23,8 +23,8 @@ On Linux, also virtual switches, VLANs and tunnels between nodes, with a firewal
 may reach db on tcp/5432" and protection against false addresses and DHCP servers. Tried on
 Ubuntu 24.04 with two machines, whose traffic goes on even if both processes of Oxhive are killed.
 
-The cluster, placement and storage modules exist and are tested on their own, but
-machines do not use them yet. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
+The cluster, placement, storage and [high availability](docs/HA.md) modules exist and are tested on their
+own, but machines do not use them yet: nothing is started on another node by itself. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
 
 ## Usage
 

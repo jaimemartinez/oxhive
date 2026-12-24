@@ -206,6 +206,12 @@ impl View {
         self.0.lock().unwrap().disk.data.clone()
     }
 
+    /// The state and the index of the last log entry in it.
+    pub fn at(&self) -> (u64, Data) {
+        let i = self.0.lock().unwrap();
+        (i.disk.applied.map_or(0, |l| l.index), i.disk.data.clone())
+    }
+
     pub fn with<T>(&self, f: impl FnOnce(&Data) -> T) -> T {
         f(&self.0.lock().unwrap().disk.data)
     }
@@ -387,6 +393,7 @@ mod tests {
             Data {
                 nodes: [(1, NodeInfo { maintenance: true, ..node() })].into(),
                 leases: [("v".into(), lease(3))].into(),
+                ..Default::default()
             }
         }
 

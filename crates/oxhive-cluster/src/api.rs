@@ -1,7 +1,7 @@
 //! Local HTTP API: loopback only, using the token in the `api.token` file.
 
-use crate::model::{Code, Rejection};
-use crate::node::{Status, Failure, Node, OwnLease};
+use crate::model::{Code, MAX_RECORD, Rejection};
+use crate::node::{Status, Failure, Node, OwnLease, Shared};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
@@ -34,6 +34,9 @@ impl IntoResponse for Failure {
 pub fn routes(node: Arc<Node>, token: String) -> Router {
     let protected = Router::new()
         .route("/v1/cluster", get(status))
+        .route("/v1/state", get(async |State(n): App| -> Json<Shared> { Json(n.shared()) }))
+        // In JSON, quotes take twice as much.
+        .route("/v1/records/{key}", put(put_record).layer(DefaultBodyLimit::max(2 * MAX_RECORD + 1024)))
         .route("/v1/nodes/{id}/maintenance", put(maintenance))
         .route("/v1/leases/{vm}", post(acquire).put(renew).delete(release))
         .route("/v1/invites", post(create_invite))
@@ -63,6 +66,18 @@ struct Maintenance {
 
 async fn maintenance(State(n): App, Path(id): Path<u64>, Json(m): Json<Maintenance>) -> Result<StatusCode, Failure> {
     n.set_maintenance(id, m.active).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct PutRecord {
+    /// Without a value, it is deleted.
+    value: Option<String>,
+    expect: u64,
+}
+
+async fn put_record(State(n): App, Path(key): Path<String>, Json(r): Json<PutRecord>) -> Result<Json<Value>, Failure> {
+    let version = n.put_record(&key, r.value, r.expect).await?;
+    Ok(Json(json!({ "version": version })))
 }
 
 #[derive(Deserialize)]

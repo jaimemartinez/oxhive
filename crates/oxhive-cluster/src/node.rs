@@ -103,6 +103,16 @@ pub struct Status {
     pub leases: Vec<LeaseStatus>,
 }
 
+/// The status with everything shared, all from the same log entry.
+#[derive(Debug, Serialize)]
+pub struct Shared {
+    #[serde(flatten)]
+    pub status: Status,
+    /// Index of that entry.
+    pub applied: u64,
+    pub records: BTreeMap<String, Record>,
+}
+
 struct Quorum {
     ok: bool,
     last: Moment,
@@ -293,7 +303,17 @@ impl Node {
     // ---- Local reads: no quorum needed ----
 
     pub fn status(&self) -> Status {
-        let (m, data, quorum) = (self.metrics(), self.view.data(), self.has_quorum());
+        self.describe(self.view.data())
+    }
+
+    pub fn shared(&self) -> Shared {
+        let (applied, mut data) = self.view.at();
+        let records = std::mem::take(&mut data.records);
+        Shared { status: self.describe(data), applied, records }
+    }
+
+    fn describe(&self, data: Data) -> Status {
+        let (m, quorum) = (self.metrics(), self.has_quorum());
         let voting: Vec<u64> = m.membership_config.voter_ids().collect();
         let voters = voting.len();
         let mut warnings = vec![];
@@ -345,6 +365,14 @@ impl Node {
 
     pub async fn set_maintenance(&self, node: u64, active: bool) -> Result<(), Failure> {
         self.submit(Proposal::Maintenance { node, active }).await.map(|_| ())
+    }
+
+    /// Returns the new version. The other modules agree on small documents through these.
+    pub async fn put_record(&self, key: &str, value: Option<String>, expect: u64) -> Result<u64, Failure> {
+        match self.submit(Proposal::Record { key: key.into(), value, expect }).await? {
+            Outcome::Record(version) => Ok(version),
+            _ => Err(Failure::Uncertain),
+        }
     }
 
     /// Requests a VM's lease for this node. Repeating it yields a new epoch.
@@ -456,6 +484,7 @@ impl Node {
             Proposal::Maintenance { node, active } => Command::Maintenance { node, active },
             Proposal::Renew { vm, epoch } => Command::Renew { vm, node: origin, epoch },
             Proposal::Release { vm, epoch, renewed } => Command::Release { vm, node: origin, epoch, renewed },
+            Proposal::Record { key, value, expect } => Command::Record { key, value, expect },
             Proposal::Acquire { vm, duration_ms } => {
                 let owner = self.view.with(|d| d.leases.get(&vm).map(|c| c.node));
                 let expiry = self.view.expiry(&vm).filter(|_| owner.is_some_and(|d| d != origin));

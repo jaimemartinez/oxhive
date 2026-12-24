@@ -1,0 +1,41 @@
+# oxhive-ha
+
+Keeps the protected machines running, on another node if theirs is lost, **never in two places at
+once**, and empties a node before its maintenance. The design, what is really protected and the limits
+are in [docs/HA.md](../../docs/HA.md).
+
+> `oxhive-vm` does not have the API this module needs yet, so for now it protects nothing: it says
+> that the VM manager does not answer as expected.
+
+```sh
+oxhive-ha serve [--data DIR] [--listen 127.0.0.1:8095] [--vm 127.0.0.1:8080] [--supervised]
+```
+
+It needs `oxhive-cluster` running on the same node; it finds it through its data folder
+(`DIR/cluster`, or `--cluster-dir`). `--lease-secs` and `--kill-secs` have to be the same on every node.
+
+## Local API
+
+Loopback only, with `Authorization: Bearer` and the token in `DIR/ha/api.token`. The address is in
+`DIR/ha/api.addr`.
+
+| Request | Body | Effect |
+|---|---|---|
+| `GET /healthz` | | `200` without a token: the process is alive |
+| `GET /readyz` | | `200`, or `503` with the reasons why it cannot protect anything now |
+| `GET /v1/ha` | | Nodes, machines and maintenance, with the reason for each decision in plain sentences |
+| `PUT /v1/machines/{id}` | `{"order":0}` | Protects a running machine of this node, or changes its order. Lower numbers start first |
+| `DELETE /v1/machines/{id}` | | Stops protecting it; it goes on running |
+| `PUT /v1/machines/{id}/wanted` | `{"running":true}` | Starts it or shuts it down. It also clears its failures |
+| `POST /v1/maintenance/plan` | | What emptying this node would take. Touches nothing |
+| `POST /v1/maintenance` | `{"plan":"id","accept_risk":false}` | Carries out the plan that was seen |
+| `DELETE /v1/maintenance/{node}` | | Ends or cancels the maintenance of any node |
+
+A change is accepted when the cluster has saved it; `GET /v1/ha` tells how it goes. Errors: `409` with
+the reason, `504` if it is not known whether it was saved, `401`.
+
+## Tests
+
+`cargo test -p oxhive-ha` simulates thousands of clusters with failures, checks that breaking any of the
+rules is noticed, and starts three real nodes. See
+[how it is tested](../../docs/HA.md#how-it-is-tested).

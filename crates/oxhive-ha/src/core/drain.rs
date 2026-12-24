@@ -1,0 +1,220 @@
+//! Maintenance: the plan to empty this node, and carrying it out one machine at a time. Before
+//! each step the plan is made again, so what happens meanwhile is taken into account.
+
+use super::*;
+use crate::plan::{self, How, Mover, Plan};
+
+const MOVE_ANSWER: Ms = 60_000;
+const CAN_MOVE_AT_ONCE: usize = 4;
+/// How long the next step waits for a machine to start on its new node.
+const STEP_PATIENCE: Ms = 120_000;
+
+impl Core {
+    /// What emptying this node would take. `None` while the VM manager has not answered everything.
+    pub fn plan(&self, now: Ms) -> Option<Plan> {
+        let me = self.me();
+        if !self.healthy(now) || self.snap_at.is_none() {
+            return None;
+        }
+        let w = self.world(now);
+        let others: Vec<u64> = w.nodes.iter().filter(|(n, s)| **n != me && s.closed.is_none()).map(|(n, _)| *n).collect();
+        let mut movers = vec![];
+        for l in self.running_here() {
+            let mut live = BTreeMap::new();
+            for n in &others {
+                let (a, _) = self.can_move.get(&(l.id, *n)).filter(|(_, t)| now < t + MOVE_ANSWER)?;
+                let failed = self.failed_move.get(&(l.id, *n)).filter(|(t, _)| now < t + MOVE_RETRY);
+                live.insert(*n, failed.map_or_else(|| a.clone(), |(_, e)| Answer::no(e.clone())));
+            }
+            let record = self.machines.get(&l.id).map(|(m, _)| m).filter(|m| m.identity == l.identity);
+            // Starting it elsewhere needs its protection to be complete.
+            let start = others.iter().map(|n| match record {
+                Some(m) if m.armed => (*n, self.says_yes(l.id, *n).map_or_else(Answer::no, |()| Answer::yes())),
+                _ => (*n, Answer::no("it is not protected at the moment")),
+            });
+            let key = if record.is_some() { Key::Protected(l.id) } else { Key::Other(me, l.id) };
+            movers.push(Mover { key, id: l.id, name: l.name.clone(), live, start: start.collect() });
+        }
+        let mut plan = plan::drain(w.clone(), me, movers, &self.s);
+        let here = self.name(me);
+        let voters = self.snap.nodes.iter().filter(|n| n.voter);
+        let (total, left) = (voters.clone().count(), voters.filter(|n| n.id != me && self.alive(n.id, now)).count());
+        let protected: Vec<u32> =
+            self.machines.iter().filter(|(_, (m, _))| m.wanted == Wanted::Running && !m.gave_up).map(|(id, _)| *id).collect();
+        if left * 2 <= total {
+            let e = format!("without {here} only {left} of the {total} nodes that vote would be left, which is not a majority");
+            if protected.is_empty() {
+                plan.warnings.push(format!("{e}: nothing shared could be changed meanwhile"));
+            } else {
+                plan.risks.push(format!("{e}: if it is switched off, every protected machine stops until it is back"));
+            }
+        }
+        let mut after = w;
+        if let Some(n) = after.nodes.get_mut(&me) {
+            n.closed = Some("it is in maintenance".into());
+        }
+        for s in &plan.steps {
+            after.put(if s.protected { Key::Protected(s.id) } else { Key::Other(me, s.id) }, s.to);
+        }
+        for (id, node) in plan::exposed(&after, &protected, &self.s, &|id, n| self.says_yes(id, n)) {
+            let (name, node) = (&self.machines[&id].0.name, self.name(node));
+            plan.warnings.push(format!("while {here} is out, {name} ({id}) would have nowhere to start if {node} failed"));
+        }
+        plan.accepted = plan.blockers.is_empty() && plan.risks.is_empty();
+        plan.id = plan::fingerprint(&(&plan.steps, &plan.blockers, &plan.risks));
+        plan.summary = if !plan.blockers.is_empty() {
+            format!("{here} cannot be emptied: {}", plan.blockers.join(". "))
+        } else if !plan.risks.is_empty() {
+            format!("Emptying {here} is not safe: {}", plan.risks.join(". "))
+        } else if plan.steps.is_empty() {
+            format!("Nothing runs on {here}: it can enter maintenance now")
+        } else {
+            format!("{here} can enter maintenance after moving {} machine(s)", plan.steps.len())
+        };
+        Some(plan)
+    }
+
+    fn running_here(&self) -> impl Iterator<Item = &Local> {
+        self.local.values().filter(|l| matches!(l.state, State::Running { .. } | State::Moving))
+    }
+
+    /// Asks the VM manager what the plan needs to know.
+    fn ask_moves(&mut self, now: Ms) {
+        let (w, me) = (self.world(now), self.me());
+        let mut asking = self.busy.iter().filter(|l| matches!(l, Lane::CanMove(..))).count();
+        for id in self.running_here().map(|l| l.id).collect::<Vec<_>>() {
+            for (n, site) in w.nodes.iter().filter(|(n, s)| **n != me && s.closed.is_none()) {
+                // Asked again a little before it stops counting.
+                let known = self.can_move.get(&(id, *n)).is_some_and(|(_, t)| now < t + MOVE_ANSWER * 3 / 4);
+                if !known && asking < CAN_MOVE_AT_ONCE && self.order(Ask::CanMove { id, to: NodeRef { id: *n, name: site.name.clone() } }) {
+                    asking += 1;
+                }
+            }
+        }
+    }
+
+    /// Somebody wants to see a plan: its questions begin to be asked.
+    pub fn want_plan(&mut self, now: Ms) {
+        self.plan_asked = Some(now);
+    }
+
+    pub(super) fn maintain(&mut self, now: Ms) {
+        let me = self.me();
+        let active = self.maintenance.get(&me).is_some_and(|(m, _)| m.phase == Phase::Draining);
+        if active || self.plan_asked.is_some_and(|t| now < t + 30_000) {
+            self.ask_moves(now);
+        }
+        // A node that is gone cannot end its own maintenance.
+        if self.holds(COORDINATOR, now).is_some() {
+            let ending = self.maintenance.iter().filter(|(_, (m, _))| m.phase == Phase::Ending).map(|(n, _)| *n);
+            for n in ending.collect::<Vec<_>>() {
+                if n != me && !self.alive(n, now) {
+                    self.end_maintenance(n, now);
+                }
+            }
+        }
+        let Some((m, version)) = self.maintenance.get(&me).cloned() else { return };
+        if !self.read_since_written(&maintenance_key(me)) || !self.healthy(now) {
+            return;
+        }
+        let moving = !self.asked_move.is_empty()
+            || self.machines.values().any(|(m, _)| m.target == Some(me) && m.moving.is_some())
+            || self.local.values().any(|l| l.state == State::Moving);
+        if m.phase == Phase::Ending {
+            // What was on its way is not cut in half.
+            if !moving {
+                self.end_maintenance(me, now);
+            }
+            return;
+        }
+        if !self.flagged(me) {
+            // First, so that nothing new arrives.
+            self.try_shared(Say::Flag { node: me, active: true }, "flag", now);
+            return;
+        }
+        let note = |this: &mut Self, phase: Phase, note: String| {
+            let new = Maintenance { phase, note: clean(&note), ..m.clone() };
+            if new != m {
+                this.put(maintenance_key(me), Some(&new), version, now);
+            }
+        };
+        let left = self.running_here().count();
+        if left == 0 && !moving {
+            return note(self, Phase::Ready, "nothing runs on it: it can be switched off".into());
+        }
+        if m.phase == Phase::Ready {
+            return note(self, Phase::Draining, "something runs on it again".into());
+        }
+        let parting = self.machines.iter().any(|(id, (m, _))| {
+            m.target != Some(me) && self.local.get(id).is_some_and(|l| matches!(l.state, State::Running { until: Some(_) }))
+        });
+        if moving || parting {
+            return;
+        }
+        if let Some((id, since)) = self.stepping {
+            let waiting = self.machines.get(&id).is_some_and(|(m, _)| m.wanted == Wanted::Running && !m.gave_up && m.running.is_none());
+            if waiting && now < since + STEP_PATIENCE {
+                return;
+            }
+            self.stepping = None;
+        }
+        let Some(plan) = self.plan(now) else { return };
+        if !plan.blockers.is_empty() || !plan.risks.is_empty() && !m.accept_risk {
+            return note(self, Phase::Draining, format!("waiting, and trying again whenever something changes. {}", plan.summary));
+        }
+        let Some(step) = plan.steps.first() else { return };
+        let text = clean(&format!("{left} left. Now: {}", step.text));
+        if m.note != text {
+            return note(self, Phase::Draining, text);
+        }
+        self.take(step, now);
+    }
+
+    fn end_maintenance(&mut self, node: u64, now: Ms) {
+        if self.flagged(node) {
+            self.try_shared(Say::Flag { node, active: false }, "flag", now);
+        } else if let Some(version) = self.maintenance.get(&node).map(|(_, v)| *v) {
+            self.put::<Maintenance>(maintenance_key(node), None, version, now);
+        }
+    }
+
+    fn take(&mut self, step: &plan::Step, now: Ms) {
+        let (id, to) = (step.id, step.to);
+        // Only with fresh news of it: the plan may be from before the last order.
+        let Some(Some(l)) = self.see(id, now) else { return };
+        if !step.protected {
+            if self.order(Ask::Migrate { id, to: NodeRef { id: to, name: self.name(to) } }) {
+                self.asked_move.insert(id, to);
+            }
+            return;
+        }
+        if !self.read_since_written(&machine_key(id)) {
+            return;
+        }
+        let own = self.holds(&machine_key(id), now).map(|o| o.epoch);
+        let (here, there) = (self.name(self.me()), self.name(to));
+        let still_armed = weak!(self, MoveWhileArmed);
+        match step.how {
+            How::Live => {
+                let armed = self.machines[&id].0.armed;
+                // RULE: from here on nobody else may start it, so it can lose its deadline.
+                let Some(epoch) = own.or((!armed).then_some(0)) else { return };
+                self.change(id, now, |m| {
+                    m.moving = Some(to);
+                    m.armed = still_armed;
+                    m.floor = m.floor.max(epoch).max(l.epoch);
+                    m.note = format!("being moved from {here} to {there}: not protected meanwhile");
+                });
+            }
+            How::Restart => {
+                let sent = self.change(id, now, |m| {
+                    (m.target, m.claim, m.running) = (Some(to), None, None);
+                    m.note = format!("restarted on {there} because {here} enters maintenance");
+                });
+                if sent {
+                    self.stepping = Some((id, now));
+                }
+            }
+        }
+    }
+}

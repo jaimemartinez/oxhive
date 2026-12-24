@@ -18,6 +18,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-supervisor` | Starts the modules, watches them and restarts them | — |
 | `oxhive-cluster` | Membership, consensus and HA leases | — |
 | `oxhive-placement` | Decides and explains which node each VM goes to | — |
+| `oxhive-ha` | Decides where protected machines run, never in two places, and empties a node for maintenance. **Not connected to `oxhive-vm` yet** ([design](HA.md)) | `oxhive-cluster` |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
@@ -71,9 +72,9 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Network | Group-based firewall | Explains why something is allowed or blocked. Against false MACs, IPs and DHCP servers by default. Groups do not span nodes yet | 2 and 3 | In progress |
 | Cluster | Membership and consensus | Losing quorum does not reboot machines | 2 | In progress |
 | Cluster | Placement and load balancing | Decides and explains; no flapping | 2 and 3 | In progress |
-| Cluster | Maintenance mode | Simulated first; refused if unsafe | 3 | Pending |
+| Cluster | Maintenance mode | A plan first, refused if unsafe; one machine at a time, and it can be cancelled ([how](HA.md#maintenance)) | 3 | Decisions done and tested in a simulator and with three real processes; not connected to the VM manager |
 | Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)) | 4 | Tested between two real servers with KVM. The pause was 2.9 s with slow hard drives and a busy guest, which is too long: being shortened |
-| Cluster | High availability | Leases with epochs, no double start | 4 | Pending |
+| Cluster | High availability | Leases with epochs and a deadline on each host, no double start ([how](HA.md)) | 4 | Decisions done and tested in a simulator and with three real processes; not connected to the VM manager, so it protects nothing yet |
 | Protection | Backups | Always complete, deduplicated, verified by reading them back; manual or scheduled | 4 | Done |
 | Protection | Backup encryption and second copies | With the key outside the repository; a second repository with its own key, after each backup. Not tested yet with a real network drive | 4 | Done |
 | Protection | Automatic test restore | Boots the backup without network and says whether a system starts, not whether it works. If the guest has an agent, it also tells what the agent says of its services. Tested with a small Linux, without KVM; not yet with Windows | 4 | In progress |
