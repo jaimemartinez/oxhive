@@ -212,6 +212,9 @@ legend + * { clear: both; }
 fieldset > legend { display: contents; }
 label { display: grid; grid-template-columns: 140px minmax(0, 1fr); align-items: center; gap: 12px; }
 label > span:first-child { color: var(--muted); }
+.cards, .card { display: grid; gap: 8px; }
+.cards { gap: 14px; }
+.card .btn { margin-right: -7px; }
 .control { display: flex; align-items: center; gap: 9px; }
 .control:has(.unit) input { width: 92px; }
 .unit { color: var(--muted); }

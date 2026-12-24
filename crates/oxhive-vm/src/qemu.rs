@@ -125,21 +125,23 @@ pub fn build_args(
         opt("device", format!("ide-cd,bus=ide.5,drive=cd,bootindex={cd_index}"));
     }
 
-    let nic = format!("virtio-net-pci,netdev=net0,mac={}", vm.mac());
-    match &s.network {
-        Network::None => opt("nic", "none".into()),
-        Network::User { forwards } => {
-            let mut n = "user,id=net0".to_string();
-            for f in forwards {
-                n += &format!(",hostfwd=tcp:127.0.0.1:{}-:{}", f.host, f.guest);
+    if s.networks.is_empty() {
+        opt("nic", "none".into());
+    }
+    for c in &s.networks {
+        let slot = c.slot.unwrap_or(0);
+        let net = match &c.network {
+            Network::User { forwards } => {
+                let ports = forwards.iter().map(|f| format!(",hostfwd=tcp:127.0.0.1:{}-:{}", f.host, f.guest));
+                format!("user,id=net{slot}{}", ports.collect::<String>())
             }
-            opt("netdev", n);
-            opt("device", nic);
-        }
-        Network::Bridge { bridge } => {
-            opt("netdev", format!("bridge,id=net0,br={bridge}"));
-            opt("device", nic);
-        }
+            Network::Bridge { bridge } => format!("bridge,id=net{slot},br={bridge}"),
+        };
+        opt("netdev", net);
+        // Linux names its interfaces after the PCI position, so it must not depend on the other
+        // cards either. The first one stays where QEMU has always put it.
+        let place = if slot == 0 { String::new() } else { format!(",addr={:#x}", 0xf + slot) };
+        opt("device", format!("virtio-net-pci,netdev=net{slot},mac={}{place}", vm.mac(c)));
     }
     a
 }
@@ -223,5 +225,15 @@ mod tests {
         let vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"network":{"mode":"none"}}}"#);
         let s = build_args(&vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
         assert!(s.contains("-nic none") && !s.contains("netdev"));
+    }
+
+    #[test]
+    fn each_card_has_its_own_network_and_place() {
+        let vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"networks":[
+            {"slot":1,"mode":"bridge","bridge":"br0"},{"slot":15,"mode":"user","forwards":[{"host":8000,"guest":80}]}]}}"#);
+        let s = build_args(&vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
+        assert!(s.contains("bridge,id=net1,br=br0 -device virtio-net-pci,netdev=net1,mac=52:54:00:10:00:64,addr=0x10"), "{s}");
+        assert!(s.contains("user,id=net15,hostfwd=tcp:127.0.0.1:8000-:80 -device virtio-net-pci,netdev=net15,mac=52:54:00:f0:00:64,addr=0x1e"), "{s}");
+        assert!(!s.contains("-nic"));
     }
 }

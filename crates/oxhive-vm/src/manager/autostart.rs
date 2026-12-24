@@ -1,0 +1,386 @@
+//! Starts machines together with the node.
+//!
+//! Machines outlive the server, so a new server does not mean that the node has booted: the
+//! sequence runs once per boot. The machines still to be started are on disk, so that a server
+//! that dies halfway leaves the rest to the next one and not the whole sequence.
+
+use super::*;
+use crate::tasks::{Tasks, now};
+use tokio::sync::oneshot;
+
+/// Waits between attempts: what is missing right after booting (a drive, a bridge) takes a while.
+const RETRIES: [Duration; 3] = [Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
+/// Without an identity from the system, two boots further apart than this are different.
+const TOLERANCE_SECS: u64 = 60;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Boot {
+    /// Given by Linux.
+    id: Option<String>,
+    /// Unix seconds, calculated from the uptime: it moves if the clock is corrected.
+    at: u64,
+    uptime: u64,
+}
+
+impl Boot {
+    fn current() -> Self {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|s| s.trim().to_string());
+        let uptime = System::uptime();
+        Self { id, at: now().saturating_sub(uptime), uptime }
+    }
+
+    fn is_same(&self, later: &Self) -> bool {
+        match (&self.id, &later.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => later.uptime >= self.uptime && self.at.abs_diff(later.at) <= TOLERANCE_SECS,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Queue {
+    boot: Boot,
+    /// Not started yet, in order.
+    waiting: Vec<u32>,
+}
+
+impl Manager {
+    fn save_queue(&self, q: &Queue) {
+        let written = serde_json::to_vec(q).map_err(Into::into).and_then(|b| write_atomic(&self.data.join("autostart.json"), &b));
+        if let Err(e) = written {
+            eprintln!("Warning: could not record the automatic start: {e:#}");
+        }
+    }
+
+    pub(super) fn is_waiting(&self, id: u32) -> bool {
+        self.autostart.lock().unwrap().waiting.contains(&id)
+    }
+
+    /// Whether it was waiting. If a start is under way, it still finishes.
+    pub(super) fn cancel_autostart(&self, id: u32) -> bool {
+        let mut q = self.autostart.lock().unwrap();
+        let Some(i) = q.waiting.iter().position(|w| *w == id) else { return false };
+        q.waiting.remove(i);
+        self.save_queue(&q);
+        true
+    }
+
+    fn plan_autostart(&self, boot: Boot) {
+        let saved = match std::fs::read(self.data.join("autostart.json")) {
+            Ok(b) => serde_json::from_slice::<Queue>(&b).map(Some).map_err(anyhow::Error::from),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+        let waiting = match saved {
+            Ok(Some(q)) if q.boot.is_same(&boot) => q.waiting,
+            Ok(_) => {
+                let mut list: Vec<_> =
+                    self.entries().iter().map(|e| e.vm()).filter_map(|v| Some((v.settings.autostart?.order, v.id))).collect();
+                list.sort_unstable();
+                list.into_iter().map(|(_, id)| id).collect()
+            }
+            // Better not to start anything than to start what somebody switched off.
+            Err(e) => {
+                eprintln!("Warning: automatic start skipped, its record cannot be read: {e:#}");
+                vec![]
+            }
+        };
+        let mut q = self.autostart.lock().unwrap();
+        *q = Queue { boot, waiting };
+        self.save_queue(&q);
+    }
+
+    /// The machines count as waiting as soon as this is called, before the first request arrives.
+    pub fn autostart(self: Arc<Self>, tasks: Arc<Tasks>) -> impl Future<Output = ()> {
+        self.plan_autostart(Boot::current());
+        async move {
+            // What the previous server or boot left must be known before starting anything.
+            self.adopt().await;
+            self.start_waiting(&tasks, &RETRIES).await;
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                self.follow_clock(Boot::current());
+            }
+        }
+    }
+
+    /// While we are alive the boot is the same: if its time moves, the clock was corrected, and
+    /// the next server must not take it for another boot.
+    fn follow_clock(&self, seen: Boot) {
+        let mut q = self.autostart.lock().unwrap();
+        if seen.id.is_none() && seen.at.abs_diff(q.boot.at) > 5 {
+            q.boot = seen;
+            self.save_queue(&q);
+        }
+    }
+
+    async fn start_waiting(self: &Arc<Self>, tasks: &Arc<Tasks>, retries: &'static [Duration]) {
+        let list = self.autostart.lock().unwrap().waiting.clone();
+        for id in list {
+            // Cancelled, or gone, while the previous ones started.
+            if !self.is_waiting(id) {
+                continue;
+            }
+            let Some(rule) = self.entry(id).ok().and_then(|e| e.vm().settings.autostart) else {
+                self.cancel_autostart(id);
+                continue;
+            };
+            let (tx, first) = oneshot::channel();
+            let this = self.clone();
+            tasks.spawn("automatic start", Some(id), "oxhive", async move { this.start_with_retries(id, retries, tx).await });
+            // One that fails goes on trying by itself, without holding up the rest.
+            if first.await.unwrap_or(false) {
+                tokio::time::sleep(Duration::from_secs(rule.delay_secs.into())).await;
+            }
+        }
+    }
+
+    /// Tells `first` whether the first attempt worked.
+    async fn start_with_retries(self: Arc<Self>, id: u32, retries: &[Duration], first: oneshot::Sender<bool>) -> Result<()> {
+        let mut result = self.power_on(id, true).await;
+        let _ = first.send(result.is_ok());
+        for wait in retries {
+            let since = Instant::now();
+            while result.is_err() && self.is_waiting(id) && since.elapsed() < *wait {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if result.is_ok() || !self.is_waiting(id) {
+                break;
+            }
+            result = self.power_on(id, true).await;
+        }
+        if self.cancel_autostart(id) {
+            return result.map_err(|e| Error { message: format!("Gave up after {} attempts. {}", retries.len() + 1, e.message), ..e });
+        }
+        // Somebody decided for it in the meantime.
+        match self.entry(id) {
+            Ok(e) if e.runtime().is_some() => Ok(()),
+            _ => Err(Error::conflict("Automatic start cancelled")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Autostart;
+    use crate::tasks::State;
+
+    const QUICK: [Duration; 2] = [Duration::from_millis(300); 2];
+    const PATIENT: [Duration; 1] = [Duration::from_secs(60)];
+
+    fn boot(id: Option<&str>, at: u64, uptime: u64) -> Boot {
+        Boot { id: id.map(Into::into), at, uptime }
+    }
+
+    struct Lab(Arc<Manager>, Arc<Tasks>, PathBuf);
+
+    impl Lab {
+        /// One machine per rule, from 100 on, without disks.
+        async fn new(rules: &[Option<(u32, u32)>]) -> Self {
+            let data = std::env::temp_dir().join(format!("oxhive-start-{}", crate::auth::random_hex(6).unwrap()));
+            std::fs::create_dir_all(&data).unwrap();
+            let lab = Self(Self::open(&data), Arc::new(Tasks::load(data.join("tasks.jsonl"))), data);
+            for (i, rule) in rules.iter().enumerate() {
+                let mut s: Settings = serde_json::from_value(json!({ "name": format!("m{i}"), "cores": 1, "memory_mib": 64, "networks": [] })).unwrap();
+                s.autostart = rule.map(|(order, delay_secs)| Autostart { order, delay_secs });
+                lab.0.create(None, s, vec![]).await.unwrap();
+            }
+            lab
+        }
+
+        fn open(data: &Path) -> Arc<Manager> {
+            let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
+            Manager::new(data.into(), data.join("backups"), Tools::find(None).unwrap(), vec![accel]).unwrap()
+        }
+
+        /// What a new server plans to start.
+        fn plan(&self, b: Boot) -> Vec<u32> {
+            let m = Self::open(&self.2);
+            m.plan_autostart(b);
+            m.autostart.lock().unwrap().waiting.clone()
+        }
+
+        fn launch(&self, retries: &'static [Duration]) -> tokio::task::JoinHandle<()> {
+            self.0.plan_autostart(boot(Some("a"), 0, 0));
+            let (m, tasks) = (self.0.clone(), self.1.clone());
+            tokio::spawn(async move { m.start_waiting(&tasks, retries).await })
+        }
+
+        fn runs(&self, id: u32) -> bool {
+            self.0.entry(id).unwrap().runtime().is_some()
+        }
+
+        /// Results in the task log, once nothing is pending.
+        async fn log(&self) -> Vec<(u32, State, String)> {
+            until(|| self.1.list().iter().all(|t| t.ended.is_some())).await;
+            self.1.list().into_iter().rev().map(|t| (t.vm.unwrap(), t.state, t.message.unwrap_or_default())).collect()
+        }
+
+        async fn block(&self, id: u32) -> std::net::TcpListener {
+            let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut s = self.0.entry(id).unwrap().vm().settings;
+            let host = port.local_addr().unwrap().port();
+            s.networks = serde_json::from_value(json!([{ "mode": "user", "forwards": [{ "host": host, "guest": 22 }] }])).unwrap();
+            self.0.update(id, s).await.unwrap();
+            port
+        }
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            for e in self.0.entries() {
+                if let Some(rt) = e.runtime()
+                    && self.0.probe(rt.pid).is_some()
+                    && let Some(p) = self.0.sys.lock().unwrap().process(Pid::from_u32(rt.pid))
+                {
+                    p.kill();
+                    p.wait();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.2);
+        }
+    }
+
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("it never happens");
+    }
+
+    #[test]
+    fn tells_boots_apart() {
+        let linux = boot(Some("a"), 1000, 50);
+        assert!(linux.is_same(&boot(Some("a"), 9000, 60)), "the clock does not matter");
+        assert!(!linux.is_same(&boot(Some("b"), 1000, 60)));
+        let other = boot(None, 1000, 50);
+        assert!(other.is_same(&boot(None, 1030, 400)), "small corrections of the clock");
+        assert!(!other.is_same(&boot(None, 1500, 400)));
+        assert!(!other.is_same(&boot(None, 1040, 20)), "a quick reboot");
+        let here = Boot::current();
+        assert!(here.is_same(&Boot::current()));
+        assert_eq!(here.id.is_some(), cfg!(target_os = "linux"));
+    }
+
+    #[tokio::test]
+    async fn plans_once_per_boot() {
+        let lab = Lab::new(&[Some((2, 0)), None, Some((1, 0)), Some((1, 0))]).await;
+        let first = boot(None, 1000, 10);
+        assert_eq!(lab.plan(first.clone()), [102, 103, 100]);
+        // The first server died after starting 102; the user then switched 103 off.
+        let second = Lab::open(&lab.2);
+        second.plan_autostart(boot(None, 1001, 20));
+        second.cancel_autostart(102);
+        second.stop(103).await.unwrap();
+        assert!(second.stop(103).await.is_err(), "it is no longer waiting");
+        assert_eq!(lab.plan(boot(None, 1001, 30)), [100], "only what was left");
+        second.cancel_autostart(100);
+        assert_eq!(lab.plan(boot(None, 1001, 40)), [0; 0]);
+        assert_eq!(lab.plan(boot(None, 5000, 10)), [102, 103, 100], "the node booted again");
+
+        // The clock is corrected by an hour while a server is running.
+        lab.0.plan_autostart(boot(None, 5000, 20));
+        for id in [100, 102, 103] {
+            lab.0.cancel_autostart(id);
+        }
+        lab.0.follow_clock(boot(None, 8600, 100));
+        assert_eq!(lab.plan(boot(None, 8600, 200)), [0; 0]);
+
+        std::fs::write(lab.2.join("autostart.json"), b"{").unwrap();
+        assert_eq!(lab.plan(boot(None, 99_999, 1)), [0; 0], "in doubt, nothing is started");
+        assert_eq!(lab.plan(boot(None, 199_999, 1)).len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_does_not_hold_up_the_rest() {
+        let lab = Lab::new(&[Some((0, 30)), Some((1, 0)), Some((2, 0)), None]).await;
+        let (_forever, late) = (lab.block(100).await, lab.block(101).await);
+        let begun = Instant::now();
+        let run = lab.launch(&QUICK);
+        until(|| lab.1.list().iter().any(|t| t.vm == Some(101))).await;
+        drop(late);
+        run.await.unwrap();
+        let log = lab.log().await;
+        assert!(begun.elapsed() < Duration::from_secs(25), "nothing waits for a machine that did not start");
+        assert_eq!(log.iter().map(|l| (l.0, l.1)).collect::<Vec<_>>(), [(100, State::Error), (101, State::Ok), (102, State::Ok)]);
+        assert!(log[0].2.contains("3 attempts") && log[0].2.contains("in use"), "{}", log[0].2);
+        assert_eq!([100, 101, 102, 103].map(|id| lab.runs(id)), [false, true, true, false]);
+        assert!(lab.0.autostart.lock().unwrap().waiting.is_empty());
+
+        // The server restarts: what the user switched off stays off.
+        lab.0.stop(102).await.unwrap();
+        lab.0.disconnect().await;
+        let second = Lab::open(&lab.2);
+        second.plan_autostart(boot(Some("a"), 0, 0));
+        second.adopt().await;
+        second.start_waiting(&lab.1, &QUICK).await;
+        assert!(second.entry(101).unwrap().runtime().is_some() && second.entry(102).unwrap().runtime().is_none());
+        assert_eq!(lab.1.list().len(), 3);
+        second.disconnect().await;
+
+        // Automatic start is the only thing that can be changed on a running machine.
+        let mut s = lab.0.entry(101).unwrap().vm().settings;
+        s.autostart = None;
+        lab.0.update(101, s.clone()).await.unwrap();
+        assert_eq!(lab.0.entry(101).unwrap().vm().settings.autostart, None);
+        s.cores = 2;
+        assert!(lab.0.update(101, s).await.is_err());
+        lab.0.stop(101).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_has_the_last_word() {
+        let lab = Lab::new(&[Some((0, 0)), Some((1, 3)), Some((2, 0)), Some((3, 0)), Some((4, 0)), Some((5, 0))]).await;
+        let _busy = lab.block(100).await;
+        let run = lab.launch(&PATIENT);
+        until(|| lab.runs(101)).await;
+        assert!(lab.0.view(102).unwrap().waiting && lab.0.view(100).unwrap().waiting);
+        // Between attempts, before its turn, started and stopped by hand, disabled and deleted.
+        lab.0.stop(100).await.unwrap();
+        lab.0.shutdown(102).await.unwrap();
+        lab.0.start(103).await.unwrap();
+        lab.0.stop(103).await.unwrap();
+        let mut s = lab.0.entry(104).unwrap().vm().settings;
+        s.autostart = None;
+        lab.0.update(104, s).await.unwrap();
+        lab.0.delete(105).await.unwrap();
+        run.await.unwrap();
+        let log = lab.log().await;
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!((log[0].0, log[0].1, log[0].2.as_str()), (100, State::Error, "Automatic start cancelled"));
+        assert_eq!((log[1].0, log[1].1), (101, State::Ok));
+        assert_eq!([100, 101, 102, 103, 104].map(|id| lab.runs(id)), [false, true, false, false, false]);
+        lab.0.stop(101).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_during_the_start_itself_leaves_it_off() {
+        let lab = Lab::new(&[Some((0, 0))]).await;
+        // The start is held back at its very beginning, and the user stops the machine meanwhile.
+        let e = lab.0.entry(100).unwrap();
+        let op = e.op.lock().await;
+        let run = lab.launch(&QUICK);
+        until(|| !lab.1.list().is_empty()).await;
+        let m = lab.0.clone();
+        let stop = tokio::spawn(async move { m.stop(100).await });
+        until(|| !lab.0.is_waiting(100)).await;
+        drop(op);
+        stop.await.unwrap().unwrap();
+        run.await.unwrap();
+        assert_eq!(lab.log().await[0].1, State::Error);
+        assert!(!lab.runs(100));
+
+        // And once QEMU is already coming up.
+        std::fs::remove_file(lab.2.join("autostart.json")).unwrap();
+        let run = lab.launch(&QUICK);
+        until(|| lab.runs(100)).await;
+        lab.0.stop(100).await.unwrap();
+        run.await.unwrap();
+        lab.log().await;
+        assert!(!lab.runs(100));
+    }
+}
