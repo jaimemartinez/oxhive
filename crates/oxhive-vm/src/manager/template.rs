@@ -209,9 +209,8 @@ impl Manager {
 
     pub async fn set_template(&self, id: u32, template: bool) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         e.require_stopped()?;
-        self.entry(id)?;
         let vm = e.vm();
         if template && vm.disks.is_empty() {
             return Err(Error::bad("A machine without disks cannot be a template"));
@@ -230,9 +229,8 @@ impl Manager {
     /// Applied by the guest the next time it starts; `None` removes it.
     pub async fn set_guest(&self, id: u32, new: Option<NewGuest>) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         e.require_stopped()?;
-        self.entry(id)?;
         self.require_free(&e)?;
         let vm = e.vm();
         let guest = match new {
@@ -283,9 +281,8 @@ impl Manager {
         // One full copy at a time, so as not to saturate the disks of the node.
         let _turn = if new.linked { None } else { Some(self.copy_turn.lock().await) };
         let e = self.entry(id)?;
-        let op = e.op.lock().await;
+        let op = self.turn_of(&e).await?;
         e.require_stopped()?;
-        self.entry(id)?;
         let old = e.vm();
         if new.linked && !old.template {
             return Err(Error::conflict("Only templates can have linked machines: turn it into one, or make a full copy"));

@@ -111,6 +111,9 @@ enum Cmd {
         #[arg(long)]
         drop_second_factor: bool,
     },
+    /// Takes the limits off the disks of a machine when standard input closes
+    #[command(hide = true)]
+    ReleaseDisks { qmp: String },
     /// Look at the audit log, also while the server runs
     Audit {
         #[command(subcommand)]
@@ -146,6 +149,17 @@ fn lock(data: &Path) -> std::io::Result<std::fs::File> {
     f.set_len(0)?;
     write!(f, "{}", std::process::id())?;
     Ok(f)
+}
+
+/// The one before may still be ending, after an update or a crash: a few seconds, and no more.
+async fn lock_soon(data: &Path) -> std::io::Result<std::fs::File> {
+    let begun = Instant::now();
+    loop {
+        match lock(data) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && begun.elapsed() < Duration::from_secs(5) => tokio::time::sleep(Duration::from_millis(100)).await,
+            r => return r,
+        }
+    }
 }
 
 /// Waits for the server to close and, if it hangs, ends it: the machines are not its children.
@@ -192,9 +206,21 @@ async fn node_is_leaving() -> bool {
     }
 }
 
+fn main() -> Result<()> {
+    // Before there are other threads, and without any of what the server needs.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == oxhive_vm::guard::GUARD) {
+        oxhive_vm::guard::process::run();
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn serve() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::ReleaseDisks { qmp } = &cli.command {
+        return manager::stand_guard(qmp).await;
+    }
     let data = match cli.data {
         Some(d) => d,
         None => std::env::home_dir().context("cannot find your home folder; use --data")?.join(".oxhive"),
@@ -208,6 +234,7 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
+        Cmd::ReleaseDisks { .. } => unreachable!("done before"),
         Cmd::LeaveWithNode { each, all, now } => {
             if !now && !node_is_leaving().await {
                 return Ok(());
@@ -244,7 +271,7 @@ async fn main() -> Result<()> {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
-            let lock = lock(&data).context("another Oxhive is already using this data folder")?;
+            let lock = lock_soon(&data).await.context("another Oxhive is already using this data folder")?;
 
             let tools = Tools::find(qemu_dir.as_deref())?;
             let (auth, generated) = auth::Auth::load(&data)?;
@@ -264,6 +291,7 @@ async fn main() -> Result<()> {
             let audit = tasks.audit.clone();
             audit.limit(Limits { total: audit_mib << 20, days: audit_days });
             audit_api::know_names(&audit, &manager);
+            manager.use_audit(audit.clone());
             let started = audit::Draft::new("server.start", audit::Actor::System).field("version", env!("CARGO_PKG_VERSION"));
             audit.event(started, audit::Outcome::Ok).await;
             tokio::spawn(audit.clone().tend());
@@ -271,6 +299,7 @@ async fn main() -> Result<()> {
             tokio::spawn(manager.clone().watch_ports());
             tokio::spawn(manager.clone().watch_shared());
             tokio::spawn(manager.clone().follow_guests());
+            tokio::spawn(manager.clone().follow_shared());
             tokio::spawn(manager.clone().follow_usage());
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             let watch = tokio::spawn(manager.clone().watch_storage());

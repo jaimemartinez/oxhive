@@ -44,6 +44,8 @@ pub enum Actor {
     Node { user: String, node: String },
     /// What Oxhive does on its own.
     System,
+    /// What `oxhive-ha` orders about the machines it protects.
+    Ha,
     /// Somebody at the command line of this machine.
     Command { user: String },
     /// Did not prove who they are. The name is only kept if that user exists: people type their
@@ -55,7 +57,7 @@ impl Actor {
     pub fn user(&self) -> Option<&str> {
         match self {
             Self::User { user } | Self::Token { user, .. } | Self::Node { user, .. } | Self::Command { user } => Some(user),
-            Self::System => Some("oxhive"),
+            Self::System | Self::Ha => Some("oxhive"),
             Self::Nobody { claims } => claims.as_deref(),
         }
     }
@@ -66,6 +68,7 @@ impl Actor {
             Self::Token { user, token } => format!("{user} (token {token})"),
             Self::Node { user, node } => format!("{user}@{node}"),
             Self::System => "Oxhive".into(),
+            Self::Ha => "High availability".into(),
             Self::Command { user } => format!("{user} (command line)"),
             Self::Nobody { claims: Some(user) } => format!("Somebody as {user}"),
             Self::Nobody { claims: None } => "Somebody".into(),

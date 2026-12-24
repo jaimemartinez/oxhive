@@ -584,6 +584,10 @@ async fn relay(node: &str, path: &str, changes: bool, res: hyper::Response<Incom
                 let name = format!("attachment; filename=\"oxhive-audit-{node}.{end}\"");
                 return Ok(([(header::CONTENT_TYPE, kind.to_string()), (header::CONTENT_DISPOSITION, name)], patient(body, MAX_EXPORT, IDLE, None)).into_response());
             }
+            Some("text/csv") if path == "/advice/report" => {
+                let name = format!("attachment; filename=\"oxhive-report-{node}.csv\"");
+                return Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, name)], patient(body, MAX_ANSWER, IDLE, None)).into_response());
+            }
             // The browser never takes it for a page.
             Some("text/plain") if path == "/metrics" => "text/plain; version=0.0.4; charset=utf-8",
             None => return Ok(status.into_response()),

@@ -42,6 +42,7 @@ pub fn router(ha: Arc<Ha>, token: &str) -> Router {
         .route("/v1/maintenance/plan", post(plan))
         .route("/v1/maintenance", post(start))
         .route("/v1/maintenance/{node}", delete(end))
+        .route("/v1/maintenance/{node}/restart", post(restart))
         .fallback(async || StatusCode::NOT_FOUND)
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(from_fn_with_state(Arc::<str>::from(token), require_token));
@@ -133,6 +134,16 @@ struct Start {
 
 async fn start(State(h): App, Json(s): Json<Start>) -> Result<StatusCode, Error> {
     send(&h, |c| c.start_maintenance(&s.plan, s.accept_risk, clock::now())).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Restart {
+    machine: u32,
+}
+
+async fn restart(State(h): App, Path(node): Path<u64>, Json(r): Json<Restart>) -> Result<StatusCode, Error> {
+    send(&h, |c| c.accept_restart(node, r.machine)).await
 }
 
 async fn end(State(h): App, Path(node): Path<u64>) -> Result<StatusCode, Error> {

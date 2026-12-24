@@ -124,6 +124,9 @@ pub struct Step {
     pub to: u64,
     pub how: How,
     pub text: String,
+    /// Why it has to be stopped.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub why: String,
 }
 
 /// What would happen, or why it is refused. Nothing has been touched yet.
@@ -174,17 +177,17 @@ pub fn drain(mut world: World, node: u64, mut movers: Vec<Mover>, s: &Settings) 
             (Some(a), Some(b)) => Err(format!("it cannot be moved running ({a}) nor started there ({b})")),
         };
         let protected = matches!(m.key, Key::Protected(_));
-        let first = world.place(m.key, s, &live).map(|n| (n, How::Live));
-        let choice = if protected { first.or_else(|_| world.place(m.key, s, &any).map(|n| (n, How::Restart))) } else { first };
+        let first = world.place(m.key, s, &live).map(|n| (n, How::Live, String::new()));
+        let choice = if protected { first.or_else(|e| world.place(m.key, s, &any).map(|n| (n, How::Restart, e))) } else { first };
         match choice {
-            Ok((to, how)) => {
+            Ok((to, how, why)) => {
                 world.put(m.key, to);
                 let there = world.name(to);
                 let text = match how {
                     How::Live => format!("move {} ({}) to {there} without stopping it", m.name, m.id),
                     How::Restart => format!("shut down {} ({}) and start it on {there}", m.name, m.id),
                 };
-                plan.steps.push(Step { id: m.id, protected, to, how, text });
+                plan.steps.push(Step { id: m.id, protected, to, how, text, why });
             }
             Err(why) => plan.blockers.push(format!("{} ({}) cannot leave {here}: {why}", m.name, m.id)),
         }

@@ -5,6 +5,7 @@ use oxhive_cluster::identity::{self, Identity};
 use oxhive_cluster::model::{Capacity, NodeSpec};
 use oxhive_cluster::node::{Node, Settings};
 use oxhive_cluster::noise::{self, NoiseTransport};
+use oxhive_ha::clock::{self, Ms};
 use oxhive_ha::driver::{Local, Off, State};
 use oxhive_ha::simulated::{Cloud, Host, Simulated, machine, router};
 use serde_json::{Value, json};
@@ -12,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -23,6 +24,32 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     while !f() {
         assert!(t.elapsed() < Duration::from_secs(90), "not met in time: {what}");
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+const LEASE: Ms = 10_000;
+const KILL: Ms = 1_000;
+
+/// What became of the deadline of a machine, seen from outside.
+#[derive(Default)]
+struct Kept {
+    /// When it was seen to change, on which node, and the new one.
+    moved: Vec<(Ms, u64, Ms)>,
+    ended: Vec<(Ms, u64)>,
+}
+
+impl Kept {
+    fn look(&mut self, cloud: &Cloud, id: u32) {
+        let hosts = cloud.hosts();
+        let now = clock::now();
+        for (n, h) in hosts.iter() {
+            let last = self.moved.iter().rfind(|x| x.1 == *n).copied();
+            match h.machines.get(&id).map(|l| &l.state) {
+                Some(State::Running { until: Some(u) }) if last.is_none_or(|x| x.2 != *u) => self.moved.push((now, *n, *u)),
+                Some(State::Off { .. }) if last.is_some_and(|x| self.ended.iter().all(|e| e.1 != *n || e.0 < x.0)) => self.ended.push((now, *n)),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -101,7 +128,7 @@ impl Machine {
         let _ = std::fs::remove_file(self.dir.join("ha/api.addr"));
         let mut c = Command::new(env!("CARGO_BIN_EXE_oxhive-ha"));
         c.arg("serve").arg("--data").arg(&self.dir).args(["--supervised", "--listen", "127.0.0.1:0", "--vm", &self.vm]);
-        c.args(["--lease-secs", "10", "--kill-secs", "1", "--stable-secs", "1", "--shutdown-secs", "2"]);
+        c.args(["--lease-secs", &(LEASE / 1000).to_string(), "--kill-secs", &(KILL / 1000).to_string(), "--stable-secs", "1", "--shutdown-secs", "2"]);
         c.env_remove("OXHIVE_DATA").env_remove("OXHIVE_CLUSTER_DATA");
         self.ha = Some(c.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap());
         wait_until("the API answers", || self.http("GET", "/healthz", None, false).is_some_and(|r| r.0 == 200));
@@ -176,22 +203,24 @@ fn three_nodes() {
         h
     };
 
-    // All the time, from outside: never two.
+    // All the time, from outside: never two. And when each deadline was moved.
     let (watched, stop) = (cloud.clone(), Arc::new(AtomicBool::new(false)));
-    let stopped = stop.clone();
+    let (stopped, kept) = (stop.clone(), Arc::new(Mutex::new(Kept::default())));
+    let seen = kept.clone();
     let watch = std::thread::spawn(move || {
         while !stopped.load(Ordering::Relaxed) {
             for m in 1..=3 {
                 let on: Vec<u64> = watched.hosts().iter().filter(|(_, h)| h.runs(m)).map(|(n, _)| *n).collect();
                 assert!(on.len() <= 1, "machine {m} runs on {on:?}");
             }
+            seen.lock().unwrap().look(&watched, 2);
             std::thread::sleep(Duration::from_millis(5));
         }
     });
     let where_is = |m: u32| cloud.hosts().iter().find(|(_, h)| h.runs(m)).map(|(n, _)| *n);
 
     let mut a = Machine::new(root.path(), 1, None, &managers, &cloud, Host { no_deadlines: true, ..host(&[1, 3]) });
-    let mut b = Machine::new(root.path(), 2, Some(&a), &managers, &cloud, host(&[2]));
+    let b = Machine::new(root.path(), 2, Some(&a), &managers, &cloud, host(&[2]));
     let c = Machine::new(root.path(), 3, Some(&a), &managers, &cloud, host(&[]));
     let all_ready = |all: &[&Machine]| all.iter().all(|m| m.api("GET", "/readyz", None).0 == 200);
     wait_until("the three are ready", || all_ready(&[&a, &b, &c]));
@@ -211,13 +240,40 @@ fn three_nodes() {
         t.contains("could not start anywhere else")
     });
 
-    // The module dies and comes back before the deadline: nobody notices.
-    let epoch = b.machine(2)["running"].clone();
-    b.kill_ha();
-    b.start_ha();
-    wait_until("it is ready again", || all_ready(&[&b]));
-    std::thread::sleep(Duration::from_secs(12));
-    assert_eq!((where_is(2), b.machine(2)["running"].clone()), (Some(b.id), epoch));
+    // The module dies and comes back before the deadline: nobody notices. If this computer is so
+    // busy that it comes back later, the machine has to have ended, and it is tried again.
+    let (mut b, mut c) = (b, c);
+    let noticed = |m: &mut Machine| {
+        let epoch = m.machine(2)["running"].clone();
+        m.kill_ha();
+        let died = clock::now();
+        m.start_ha();
+        let answers = clock::now();
+        wait_until("it is ready again", || all_ready(&[m]));
+        std::thread::sleep(Duration::from_secs(12));
+        let k = kept.lock().unwrap();
+        // The deadline that the first process left, and what became of it.
+        let left = k.moved.iter().rfind(|(at, n, _)| *at <= died && *n == m.id).expect("it was protected").2;
+        let next = k.moved.iter().find(|(at, n, _)| *at > died && *n == m.id).map(|x| x.0);
+        let ended = k.ended.iter().find(|(at, n)| *at > died && *n == m.id).map(|x| x.0);
+        println!(
+            "killed {} ms after its last renewal, with {} ms left; it answers after {} ms and moves the deadline after {:?} ms",
+            died + LEASE - KILL - left, left - died, answers - died, next.map(|t| t - died)
+        );
+        if let Some(t) = ended {
+            let last = k.moved.iter().rfind(|(at, n, _)| *at <= t && *n == m.id).unwrap().2;
+            assert!(t >= last, "it ended {} ms before its deadline", last - t);
+            return true;
+        }
+        assert_eq!((where_is(2), m.machine(2)["running"].clone()), (Some(m.id), epoch));
+        false
+    };
+    let mut tries = 1;
+    while noticed(if where_is(2) == Some(b.id) { &mut b } else if where_is(2) == Some(c.id) { &mut c } else { &mut a }) {
+        assert!(tries < 5, "the rules held, but this computer is too slow to restart the module in time even once in {tries} tries");
+        tries += 1;
+        wait_until("it runs again", || where_is(2).is_some() && c.machine(2)["armed"] == true && c.machine(2)["running"].is_u64());
+    }
 
     // A node is left alone with its machines on: they end by themselves, and only then does the
     // one with its disk within reach start elsewhere.

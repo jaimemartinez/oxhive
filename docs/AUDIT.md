@@ -13,7 +13,9 @@ the whole node; each person sees their own recent logins in "My account".
   provider and the number it gives that person; the users that a rule creates, their access when
   their groups change it, and the accounts linked and unlinked.
 - What somebody known asked for and was not allowed to do.
-- What Oxhive does on its own (automatic start, backups, test restores, taking away the access to a
+- What [high availability](HA.md) starts, stops and moves, a machine that reached its deadline and one that
+  another node took over, as done by *High availability*.
+- What else Oxhive does on its own (automatic start, backups, test restores, taking away the access to a
   machine whose number becomes free) and `oxhive-vm passwd`.
 - What is asked of another node from the page of this one: see below.
 - Consoles: one record when somebody starts looking or typing and one when they stop for two minutes.

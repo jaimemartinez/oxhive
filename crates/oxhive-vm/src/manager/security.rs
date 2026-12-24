@@ -7,6 +7,19 @@ use crate::tpm;
 /// State of the TPM and UEFI variables, where there are any.
 type Kept = (Option<Vec<u8>>, Option<Vec<u8>>);
 
+/// Where the variables of before go: `efi-vars.old.fd`, then `efi-vars.old-2.fd` and so on, so the
+/// oldest are always the ones without a number.
+fn free_name(vars: &Path) -> PathBuf {
+    let mut to = vars.with_extension("old.fd");
+    for n in 2.. {
+        if !to.exists() {
+            break;
+        }
+        to = vars.with_extension(format!("old-{n}.fd"));
+    }
+    to
+}
+
 impl Manager {
     /// UEFI code and variables template that a machine needs.
     pub(super) fn firmware(&self, s: &Settings) -> Result<&(PathBuf, PathBuf)> {
@@ -14,6 +27,24 @@ impl Manager {
             return self.tools.secure.as_ref().ok_or_else(|| Error::bad(qemu::NO_SECURE_BOOT));
         }
         self.tools.uefi.as_ref().ok_or_else(|| Error::bad("Cannot find the QEMU UEFI firmware on this machine"))
+    }
+
+    /// Leaves the firmware ready for a machine that is about to start.
+    pub(super) fn prepare_firmware(&self, s: &Settings, dir: &Path) -> Result<()> {
+        if s.firmware != Firmware::Uefi {
+            return Ok(());
+        }
+        let (code, template) = self.firmware(s)?;
+        let vars = qemu::vars_path(dir);
+        let old = match std::fs::read(&vars) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            b => Some(b?),
+        };
+        let new = qemu::flash(old.clone(), &std::fs::read(code)?, &qemu::template(template)?, cfg!(target_os = "linux"));
+        if old.as_ref() != Some(&new) {
+            write_atomic(&vars, &new)?;
+        }
+        Ok(())
     }
 
     /// Says what is missing before there is a machine that cannot start.
@@ -45,9 +76,8 @@ impl Manager {
     /// state for when it is turned on again, and the previous variables are set aside.
     pub async fn set_security(&self, id: u32, secure_boot: bool, tpm: bool) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         e.require_stopped()?;
-        self.entry(id)?;
         self.require_free(&e)?;
         let vm = e.vm();
         let settings = Settings { secure_boot, tpm, ..vm.settings.clone() };
@@ -56,7 +86,7 @@ impl Manager {
         let vars = qemu::vars_path(&self.vm_dir(id));
         if secure_boot != vm.settings.secure_boot && vars.exists() {
             // Before saving: with Secure Boot on and variables without keys it would not protect.
-            std::fs::rename(&vars, vars.with_extension("old.fd"))?;
+            std::fs::rename(&vars, free_name(&vars))?;
         }
         self.save(&e, Vm { settings, next: vm.next.map(|n| Settings { secure_boot, tpm, ..n }), ..vm })
     }
@@ -200,6 +230,13 @@ mod tests {
         assert_eq!(files(&lab, 100), (Some(b"identity".to_vec()), None));
         assert_eq!(std::fs::read(lab.0.vm_dir(100).join("efi-vars.old.fd")).unwrap(), b"keys");
         assert_eq!((e.vm().settings.secure_boot, e.vm().settings.tpm), (false, true));
+        // Each change sets its own aside, and those of before stay as they were.
+        for (on, now) in [(true, b"plain"), (false, b"later")] {
+            std::fs::write(qemu::vars_path(&lab.0.vm_dir(100)), now).unwrap();
+            lab.0.set_security(100, on, true).await.unwrap();
+        }
+        let aside = ["old", "old-2", "old-3"].map(|n| std::fs::read_to_string(lab.0.vm_dir(100).join(format!("efi-vars.{n}.fd"))).unwrap());
+        assert_eq!(aside, ["keys", "plain", "later"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

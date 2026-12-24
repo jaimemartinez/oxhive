@@ -17,6 +17,13 @@ command = "oxhive-watch"
 args = ["serve", "--config", "/etc/oxhive/watch.toml"]
 health_url = "http://127.0.0.1:8094/healthz"
 
+# When things will run out, what is wasted and what each machine costs. It only reads.
+[[modules]]
+name = "advice"
+command = "oxhive-advice"
+args = ["serve"]
+health_url = "http://127.0.0.1:8097/healthz"
+
 # Once this node belongs to a cluster (`oxhive-cluster init` or `join`, as the user oxhive
 # and with --data /var/lib/oxhive/cluster):
 # [[modules]]
@@ -24,5 +31,13 @@ health_url = "http://127.0.0.1:8094/healthz"
 # command = "oxhive-cluster"
 # args = ["--data", "/var/lib/oxhive/cluster", "serve"]
 # health_url = "http://127.0.0.1:8701/healthz"
+
+# High availability, on every node of a cluster of three or more (docs/HA.md says what it needs
+# and what it does not protect). Closing it ends the protected machines within 20 seconds:
+# [[modules]]
+# name = "ha"
+# command = "oxhive-ha"
+# args = ["serve", "--cluster-dir", "/var/lib/oxhive/cluster"]
+# health_url = "http://127.0.0.1:8095/healthz"
 
 # oxhive-net is not here: it needs privileges and has its own unit, `oxhive-net.service`.

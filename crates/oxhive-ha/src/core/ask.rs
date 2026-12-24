@@ -2,6 +2,7 @@
 //! asked sends it and learns whether it was accepted.
 
 use super::*;
+use crate::plan::How;
 
 impl Core {
     fn writable(&self) -> Result<(), String> {
@@ -85,7 +86,22 @@ impl Core {
         if !p.blockers.is_empty() || !p.risks.is_empty() && !accept_risk {
             return Err(p.summary);
         }
-        Ok(write(maintenance_key(self.me()), &Maintenance { phase: Phase::Draining, accept_risk, note: "starting".into() }, self.version(&maintenance_key(self.me()))))
+        // What was shown is what was accepted: nothing else is shut down.
+        let restart = p.steps.iter().filter(|s| s.how == How::Restart).map(|s| s.id).collect();
+        let m = Maintenance { phase: Phase::Draining, accept_risk, restart, waits: None, note: "starting".into() };
+        Ok(write(maintenance_key(self.me()), &m, self.version(&maintenance_key(self.me()))))
+    }
+
+    /// A machine that waits because it cannot leave without stopping may be shut down.
+    pub fn accept_restart(&self, node: u64, id: u32) -> Result<Say, String> {
+        self.writable()?;
+        let key = maintenance_key(node);
+        let Some((m, version)) = self.maintenance.get(&node).filter(|(m, _)| m.phase == Phase::Draining && m.waits == Some(id)) else {
+            return Err("that machine is not waiting for this".into());
+        };
+        let mut m = Maintenance { waits: None, note: "a person accepted to shut down the machine that waited".into(), ..m.clone() };
+        m.restart.insert(id);
+        Ok(write(key, &m, *version))
     }
 
     /// Cancels it halfway or ends it. What was moved stays where it is.
@@ -97,7 +113,8 @@ impl Core {
             return Err("that node is not in maintenance".into());
         }
         let version = self.version(&key);
-        Ok(write(key, &Maintenance { phase: Phase::Ending, accept_risk: false, note: "ending".into() }, version))
+        let restart = self.maintenance.get(&node).map(|(m, _)| m.restart.clone()).unwrap_or_default();
+        Ok(write(key, &Maintenance { phase: Phase::Ending, accept_risk: false, restart, waits: None, note: "ending".into() }, version))
     }
 
     // ---- Explaining ----
@@ -117,6 +134,49 @@ impl Core {
         v
     }
 
+    /// What does not stop this module, but takes away part of what it promises.
+    fn warnings(&self, now: Ms) -> Vec<String> {
+        let mut v: Vec<_> = self.abstainers().map(|n| format!("{n} is in the cluster but does not vote yet: start it, or wait for it to catch up")).collect();
+        v.extend(self.no_node_to_spare(now));
+        v
+    }
+
+    /// Said once for all the machines, with what a person can do about it.
+    fn no_node_to_spare(&self, now: Ms) -> Option<String> {
+        let voters: Vec<_> = self.snap.nodes.iter().filter(|n| n.voter).collect();
+        let missing: Vec<_> = voters.iter().filter(|n| !self.alive(n.id, now)).map(|n| n.name.as_str()).collect();
+        let (total, left) = (voters.len(), voters.len() - missing.len());
+        if !self.snap.quorum || left * 2 <= total || (left - 1) * 2 > total {
+            return None;
+        }
+        let (now, then) = if missing.is_empty() {
+            let todo = if self.snap.nodes.len() > 2 { "It takes three nodes that vote" } else { "Add nodes until there are three" };
+            (format!("only {total} of the nodes vote"), todo.to_string())
+        } else {
+            // Another node would raise the majority as well, so it is no way out.
+            (format!("{} of the {total} nodes that vote {} not answer: {}", missing.len(), if missing.len() == 1 { "does" } else { "do" }, missing.join(", ")), format!("Bring {} back", missing.join(" or ")))
+        };
+        Some(format!("{now}. If one more of them failed, no machine would start elsewhere and the protected ones would stop. {then}"))
+    }
+
+    fn abstainers(&self) -> impl Iterator<Item = &str> {
+        self.snap.nodes.iter().filter(|n| !n.voter).map(|n| n.name.as_str())
+    }
+
+    /// Why nothing could be decided if that node were lost now.
+    pub(super) fn no_majority_without(&self, node: u64, now: Ms) -> Option<String> {
+        let voters = self.snap.nodes.iter().filter(|n| n.voter);
+        let (total, left) = (voters.clone().count(), voters.filter(|n| n.id != node && self.alive(n.id, now)).count());
+        let quiet: Vec<_> = self.abstainers().collect();
+        (left * 2 <= total).then(|| {
+            let mut e = format!("without {} only {left} of the {total} nodes that vote would be left, which is not a majority", self.name(node));
+            if !quiet.is_empty() {
+                e += &format!(" ({} does not vote yet)", quiet.join(", "));
+            }
+            e
+        })
+    }
+
     pub fn status(&self, now: Ms) -> Status {
         let node = |n: &crate::shared::NodeView| NodeStatus {
             id: n.id,
@@ -131,17 +191,21 @@ impl Core {
         };
         let machine = |(id, (m, _)): (&u32, &(Machine, u64))| {
             let (mut could_start_on, mut cannot) = (vec![], BTreeMap::new());
+            let undecided = m.target.and_then(|t| self.no_majority_without(t, now));
             for n in self.snap.nodes.iter().filter(|n| m.target != Some(n.id)) {
-                match self.says_yes(*id, n.id) {
+                let yes = if let Some(e) = &undecided { Err(e.clone()) } else if n.maintenance { Err("it is in maintenance".into()) } else { self.says_yes(*id, n.id) };
+                match yes {
                     Ok(()) => could_start_on.push(n.name.clone()),
                     Err(e) => drop(cannot.insert(n.name.clone(), e)),
                 }
             }
-            MachineStatus { id: *id, record: m.clone(), text: self.explain(*id, m, &could_start_on, now), could_start_on, cannot }
+            let undecided = undecided.is_some();
+            MachineStatus { id: *id, record: m.clone(), text: self.explain(*id, m, could_start_on.is_empty() && !undecided, now), could_start_on, cannot, undecided }
         };
         Status {
             node: self.me(),
             problems: self.problems(now),
+            warnings: self.warnings(now),
             coordinator: self.holder(COORDINATOR).map(|(n, _)| self.name(n)),
             nodes: self.snap.nodes.iter().map(node).collect(),
             machines: self.machines.iter().map(machine).collect(),
@@ -149,7 +213,7 @@ impl Core {
         }
     }
 
-    fn explain(&self, id: u32, m: &Machine, could: &[String], now: Ms) -> String {
+    fn explain(&self, id: u32, m: &Machine, alone: bool, now: Ms) -> String {
         let place = m.target.map_or_else(|| "no node".into(), |t| self.name(t));
         let homeless = m.armed && m.wanted == Wanted::Running && !m.target.is_some_and(|t| self.alive(t, now));
         let mut text = if m.leaving {
@@ -165,16 +229,18 @@ impl Core {
                 Ok(_) => format!("waiting to be assigned to a node: {}", m.note),
                 Err(e) => format!("no node can start it: {e}"),
             }
-        } else if m.running.is_some() {
+        } else if m.running.is_some() && (m.armed || m.moving.is_some()) {
             format!("it runs on {place}")
         } else if m.armed {
             format!("it is about to start on {place}: {}", m.note)
         } else if m.moving.is_some() {
             m.note.clone()
-        } else {
+        } else if m.note.is_empty() {
             format!("it is not protected yet: {place} is preparing it")
+        } else {
+            format!("it is not protected yet: {}", m.note)
         };
-        if m.running.is_some() && m.armed && could.is_empty() {
+        if m.running.is_some() && m.armed && alone {
             text += ". If that node failed, it could not start anywhere else";
         }
         text
@@ -189,6 +255,7 @@ fn write(key: String, m: &impl Serialize, expect: u64) -> Say {
 pub struct Status {
     pub node: u64,
     pub problems: Vec<String>,
+    pub warnings: Vec<String>,
     /// Who decides where machines go.
     pub coordinator: Option<String>,
     pub nodes: Vec<NodeStatus>,
@@ -212,5 +279,7 @@ pub struct MachineStatus {
     pub record: Machine,
     pub text: String,
     pub could_start_on: Vec<String>,
+    /// If its node failed, too few would be left to decide anything: `warnings` says it once for all.
+    pub undecided: bool,
     pub cannot: BTreeMap<String, String>,
 }

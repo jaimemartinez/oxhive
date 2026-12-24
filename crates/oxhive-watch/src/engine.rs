@@ -376,6 +376,23 @@ impl Engine {
         Ok(())
     }
 
+    /// Something to tell that is not an alert: it goes to every destination, and it does not end.
+    pub fn notice(&mut self, title: &str, text: &str, now: u64) -> Result<(), String> {
+        let fits = |s: &str, most: usize| !s.trim().is_empty() && s.chars().count() <= most && !s.chars().any(|c| c.is_control() && c != '\n');
+        if !fits(title, 200) || title.contains('\n') || !fits(text, 4000) {
+            return Err("A notice needs a title of a line and a text, of at most 200 and 4000 letters".into());
+        }
+        let all = self.destinations();
+        if all.is_empty() {
+            return Err("There is nobody to tell: no destination is configured".into());
+        }
+        let id = crate::random_hex(12).map_err(|e| e.to_string())?;
+        let e = Event { key: "notice".into(), status: "notice".into(), severity: "note".into(), title: title.into(), detail: text.into(), started: now, ended: None };
+        let message = Message { id, at: now, node: self.state.memory.hostname.clone(), test: false, alerts: vec![e] };
+        all.iter().for_each(|d| self.state.enqueue(d, message.clone()));
+        Ok(())
+    }
+
     // ---- What is shown ----
 
     /// Alerts under way, without mere suspicions.

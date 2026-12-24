@@ -1,0 +1,67 @@
+use super::backup::tests::Lab;
+use super::*;
+use futures_util::future::{BoxFuture, join_all};
+use futures_util::FutureExt;
+
+/// Everything that changes a machine waits for its turn, and meanwhile the machine is deleted and
+/// its number given to another one: what was asked was not for that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waited_for_an_old_entry_does_not_touch_the_machine_that_has_its_number() {
+    let lab = Lab::new().await;
+    let m = &lab.0;
+    let drive = lab.1.with_extension("drive");
+    std::fs::create_dir(&drive).unwrap();
+    m.add_location("fast", drive.to_str().unwrap()).await.unwrap();
+    let old = m.entry(100).unwrap();
+    let settings = |name: &str| serde_json::from_value::<Settings>(json!({ "name": name, "cores": 1, "memory_mib": 64, "networks": [] })).unwrap();
+    let disk = NewDisk { size_gib: 1, ..Default::default() };
+    let turn = old.op.lock().await;
+    let mut all: Vec<(&str, BoxFuture<Result<()>>)> = vec![
+        ("delete", m.delete(100).boxed()),
+        ("update", m.update(100, settings("changed"), false).boxed()),
+        ("update later", m.update(100, settings("changed"), true).boxed()),
+        ("add_disk", m.add_disk(100, disk.clone()).boxed()),
+        ("resize_disk", m.resize_disk(100, 0, 2).boxed()),
+        ("start", m.start(100).boxed()),
+        ("stop", m.stop(100).boxed()),
+        ("shutdown", m.shutdown(100).boxed()),
+        ("reboot", m.reboot(100).boxed()),
+        ("command", m.command(100, "cont").boxed()),
+        ("snapshots", m.snapshots(100).map(|r| r.map(drop)).boxed()),
+        ("snapshot_create", m.snapshot_create(100, "x").map(|r| r.map(drop)).boxed()),
+        ("snapshot_rollback", m.snapshot_rollback(100, "x").boxed()),
+        ("snapshot_delete", m.snapshot_delete(100, "x").boxed()),
+        ("set_template", m.set_template(100, true).boxed()),
+        ("set_guest", m.set_guest(100, None).boxed()),
+        ("clone_vm", m.clone_vm(100, serde_json::from_value(json!({ "name": "copy", "linked": true })).unwrap()).map(|r| r.map(drop)).boxed()),
+        ("set_security", m.set_security(100, false, false).boxed()),
+        ("move_disk", m.move_disk(100, 0, Some("fast".into())).boxed()),
+        ("trim", m.trim(100).map(|r| r.map(drop)).boxed()),
+    ];
+    for (what, f) in &mut all {
+        assert!(f.now_or_never().is_none(), "{what} did not wait");
+    }
+    // As the first deletion leaves it.
+    m.vms.write().unwrap().remove(&100);
+    std::fs::remove_dir_all(m.vm_dir(100)).unwrap();
+    let new = m.create(Some(100), settings("new"), vec![disk.clone(), disk]).await.unwrap();
+    assert_eq!(new, 100);
+    let look = || {
+        let mut files: Vec<_> = std::fs::read_dir(m.vm_dir(100)).unwrap().map(|f| f.unwrap().file_name()).collect();
+        files.sort();
+        (std::fs::read(m.vm_dir(100).join("config.json")).unwrap(), files)
+    };
+    let before = look();
+    drop(turn);
+    let (names, work): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+    for (what, r) in names.iter().zip(join_all(work).await) {
+        let e = r.expect_err(what);
+        assert_eq!(e.message, "Machine 100 does not exist", "{what}");
+        assert!(m.entry(100).is_ok(), "{what}");
+    }
+    assert!(before == look(), "the new machine changed");
+    let e = m.entry(100).unwrap();
+    assert!(e.runtime().is_none() && !Arc::ptr_eq(&e, &old) && e.vm().settings.name == "new");
+    assert_eq!(m.entries().len(), 1);
+    let _ = std::fs::remove_dir_all(drive);
+}

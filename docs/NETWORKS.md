@@ -53,7 +53,8 @@ own node were not filtering.
 
 A card has one holder. A node cannot take the traffic of a machine by saying that it has it: the one
 that had it keeps it until it lets go of it, says that it is moving it there, or has not been heard for
-35 seconds. The last case lets a machine be started elsewhere when its node dies.
+35 seconds. The last case lets a machine be started elsewhere when its node dies. A machine with [high
+availability](HA.md#the-copy-of-the-configuration) that starts on another node does not wait for it.
 
 Paired nodes trust each other with these networks, but no more than with these networks: a node that
 is taken over can speak as its own machines, and not as those of others.
@@ -74,6 +75,13 @@ taken as a conflict.
 
 A node only leaves by itself or by being taken out of the list by another one. In the second case its
 machines go on among themselves and the page says so.
+
+**Nodes with different versions of Oxhive.** A node may say of a network something that an older one does not
+understand. The older one goes on with the definition that it had, follows the cards of the other if it can,
+and otherwise keeps the last ones it knew: to forget them could start a machine twice. It says so in the
+page, and does not let anybody change that network until it is updated. Versions from before this one do not
+do it: they stop hearing the whole node. So each node says in its greeting what it understands, and nothing new may
+be turned on in a network until all of its nodes do.
 
 ## Addresses
 

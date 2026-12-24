@@ -119,7 +119,32 @@ fn find_secure(share: &Path) -> Option<(PathBuf, PathBuf)> {
     .find_map(|(d, names)| both(&share.join(d), names))
 }
 
-/// UEFI variables of each VM (boot order, keys...).
+/// Multiples of this are what QEMU looks at quickly when it searches for changed memory.
+const WHOLE: usize = 256 << 10;
+
+/// What a machine that is about to start needs in its file of variables: with `join`, followed by
+/// the firmware of this node, as in the flash memory of a real computer.
+///
+/// Each file on its own has an odd size, and then QEMU before 8.2.8 stops the machine for up to a
+/// second when it migrates (see docs/MIGRATION.md). `old`: what it had. One of another size is left alone.
+pub fn flash(old: Option<Vec<u8>>, code: &[u8], template: &[u8], join: bool) -> Vec<u8> {
+    let (vars, both) = (template.len(), template.len() + code.len());
+    let mut new = old.unwrap_or_else(|| template.to_vec());
+    let joined = new.len() == both;
+    if joined || new.len() == vars && join && both.is_multiple_of(WHOLE) {
+        new.truncate(vars);
+        new.extend(code);
+    }
+    new
+}
+
+/// The variables are always smaller than the firmware.
+fn is_joined(vars: &Path, code: &Path) -> bool {
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    size(code) > 0 && size(vars) > size(code)
+}
+
+/// UEFI variables of each VM (boot order, keys...), and the firmware too if there is only one file.
 pub fn vars_path(vm_dir: &Path) -> PathBuf {
     vm_dir.join("efi-vars.fd")
 }
@@ -193,8 +218,12 @@ pub fn build_args(
         opt("accel", x.clone());
     }
     if let (Firmware::Uefi, Some(code)) = (s.firmware, uefi_code) {
-        opt("drive", format!("if=pflash,unit=0,format=raw,readonly=on,file={}", esc(code)));
-        opt("drive", format!("if=pflash,unit=1,format=raw,file={}", esc(&vars_path(vm_dir))));
+        let vars = vars_path(vm_dir);
+        let joined = is_joined(&vars, code);
+        if !joined {
+            opt("drive", format!("if=pflash,unit=0,format=raw,readonly=on,file={}", esc(code)));
+        }
+        opt("drive", format!("if=pflash,unit={},format=raw,file={}", !joined as u8, esc(&vars)));
     }
     if s.tpm {
         opt("chardev", format!("socket,id=tpm,path={}", esc(&tpm::socket_path(vm_dir))));
@@ -351,6 +380,38 @@ mod tests {
         let uefi = args(&vm, &["whpx", "tcg"]);
         assert!(uefi.contains("-accel whpx -accel tcg"));
         assert!(uefi.contains("readonly=on,file=code.fd") && uefi.contains("efi-vars.fd"));
+    }
+
+    #[test]
+    fn firmware_and_variables_in_one_file() {
+        let (code, new_code, template) = (vec![1; WHOLE * 14 - 9], vec![2; WHOLE * 14 - 9], vec![0; WHOLE * 2 + 9]);
+        let first = flash(None, &code, &template, true);
+        assert!(first.len() == WHOLE * 16 && first.starts_with(&template) && first.ends_with(&code));
+        // What the machine wrote stays, and the firmware is the one of the node.
+        let mut used = first.clone();
+        used[7] = 9;
+        for join in [true, false] {
+            let next = flash(Some(used.clone()), &new_code, &template, join);
+            assert!(next[..template.len()] == used[..template.len()] && next.ends_with(&new_code) && next.len() == used.len());
+        }
+        // From before, on its own; and it stays so where nobody asks for the other.
+        let alone = used[..template.len()].to_vec();
+        assert_eq!(flash(Some(alone.clone()), &code, &template, true).len(), used.len());
+        assert!(flash(Some(alone.clone()), &code, &template, false) == alone && flash(None, &code, &template, false) == template);
+        // Of another firmware, or with sizes that gain nothing.
+        assert_eq!(flash(Some(vec![3; 77]), &code, &template, true), vec![3; 77]);
+        assert_eq!(flash(None, &code[1..], &template, true), template);
+
+        let dir = std::env::temp_dir().join(format!("oxhive-flash-{}", crate::auth::random_hex(6).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("code.fd"), &code).unwrap();
+        let vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"firmware":"uefi"}}"#);
+        let args = || build_args(&vm, &dir, &[], Path::new("i"), &Endpoint::Tcp(9), &["kvm".into()], Some(&dir.join("code.fd"))).join(" ");
+        std::fs::write(vars_path(&dir), &alone).unwrap();
+        assert!(args().contains("unit=0,format=raw,readonly=on") && args().contains("unit=1"));
+        std::fs::write(vars_path(&dir), &first).unwrap();
+        assert!(args().contains("unit=0,format=raw,file=") && !args().contains("unit=1") && !args().contains("code.fd"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

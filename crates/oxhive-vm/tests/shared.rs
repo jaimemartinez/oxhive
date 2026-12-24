@@ -297,3 +297,92 @@ async fn a_name_that_is_taken_or_a_node_without_the_module_change_nothing() {
     assert_eq!((v["networks"].as_array().unwrap().len(), v["networks"][0]["id"].as_str()), (1, Some(id.as_str())));
     assert!(v["fault"].is_string());
 }
+
+/// Its interface does not exist on a simulated machine, so QEMU does not get to run: what counts is
+/// who has its card from the moment before.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_protected_machine_takes_its_card_along_without_waiting() {
+    let (mut a, b, _) = two().await;
+    let c = Node::new().await;
+    pair(&[&a, &b, &c]);
+    a.edit(|e| e["members"].as_array_mut().unwrap().push(json!(c.id()))).await.unwrap();
+    let n = c.until("the invitation arrives", |n| n["accepted"] == false).await;
+    c.task("POST", &format!("/networks/shared/{}/accept", n["id"].as_str().unwrap()), Value::Null).await.unwrap();
+    for n in [&a, &b, &c] {
+        n.until("all accepted", |n| accepted(n, 3)).await;
+    }
+    let folder = a.data.with_extension("shared");
+    std::fs::create_dir(&folder).unwrap();
+    for n in [&a, &b] {
+        n.manager.add_location("nas", folder.to_str().unwrap()).await.unwrap();
+    }
+    let settings = json!({ "name": "web", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "named", "network": "red" }] });
+    a.task("POST", "/vms", json!({ "id": 100, "settings": settings, "disks": [{ "size_gib": 1, "location": "nas" }] })).await.unwrap();
+    let id = a.manager.ha_list()["machines"][0]["identity"].as_str().unwrap().to_string();
+    let soon = || oxhive_vm::guard::now() + 60_000;
+    // What `a` said of its card, as the other two heard it.
+    let epoch = async |n: &Node| {
+        let v = n.net().await;
+        let of = v["members"].as_array().unwrap().iter().find(|m| m["fingerprint"] == *a.id()).unwrap().clone();
+        (of["cards"][0]["mac"].is_string(), of["cards"][0]["epoch"].as_u64())
+    };
+    for n in [&b, &c] {
+        n.until("it knows the card", |v| v["members"].as_array().unwrap().iter().any(|m| m["cards"][0]["mac"].is_string())).await;
+        assert_eq!(epoch(n).await, (true, None));
+    }
+    // Whoever fails right after being told that it is protected does not leave the others in doubt.
+    a.manager.ha_extend(100, 5, soon()).await.unwrap();
+    for n in [&b, &c] {
+        assert_eq!(epoch(n).await, (true, Some(5)));
+    }
+    // What the module of `c` was told: whose card it is.
+    let name = |n: &Node| c.manager.nodes.peer(n.id()).unwrap().name;
+    let (first, second) = (name(&a), name(&b));
+    let applied = c.data.join("net/applied.json");
+    let owner = || {
+        let v: Value = serde_json::from_slice(&std::fs::read(&applied).unwrap()).unwrap();
+        let of = |n: &str| find(&v, &|o| o["name"] == *n && o["cards"].as_array().is_some_and(|l| !l.is_empty()));
+        (of(&first), of(&second), v.to_string())
+    };
+    let wait = async |what: &str, f: &dyn Fn() -> bool| {
+        let since = std::time::Instant::now();
+        while !f() {
+            assert!(since.elapsed() < Duration::from_secs(20), "did not happen: {what}: {}", owner().2);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        since.elapsed()
+    };
+    wait("it is of a", &|| owner().0 && !owner().1).await;
+    let can = async || b.manager.ha_can_start(100, &id).await;
+    for _ in 0..100 {
+        if can().await["yes"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(can().await["yes"], true, "{}", can().await);
+
+    a.cut();
+    let e = b.manager.ha_start(100, &id, 6, soon()).await.unwrap_err().message;
+    assert!(!e.contains("same card") && e.contains("QEMU"), "{e}");
+    let took = wait("it is of b", &|| owner().1 && !owner().0).await;
+    println!("the card changed node in {took:?}");
+    let before = c.cards(&a).await;
+    assert_eq!(c.cards(&b).await, before, "with the same address");
+    // The first one wakes up, and says that it is still its own.
+    a.back().await;
+    a.until("it hears the others", |n| n["members"][1]["cards"][0]["ips"][0].is_string()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(owner().1 && !owner().0);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[cfg(target_os = "linux")]
+fn find(v: &Value, f: &dyn Fn(&Value) -> bool) -> bool {
+    match v {
+        Value::Object(o) => f(v) || o.values().any(|v| find(v, f)),
+        Value::Array(l) => l.iter().any(|v| find(v, f)),
+        _ => false,
+    }
+}

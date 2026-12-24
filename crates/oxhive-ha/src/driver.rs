@@ -72,6 +72,8 @@ pub enum Ask {
     Start { id: u32, identity: String, epoch: u64, until: Ms },
     /// Moves the deadline, or gives one to a machine that had none, and marks it as protected.
     Extend { id: u32, epoch: u64, until: Ms },
+    /// Only marks it as protected and closes the epoch, if it is off. Refused if it runs.
+    Mark { id: u32, epoch: u64 },
     /// Asks the guest to shut down. Returns at once.
     Shutdown { id: u32 },
     /// Ends it. Once it answers, it is off and nothing asked with that epoch or a lower one can start it.
@@ -165,6 +167,7 @@ impl HttpDriver {
             Ask::CanMove { id, to } => (id, "can-move", json!({ "to": to })),
             Ask::Start { id, identity, epoch, until } => (id, "start", json!({ "identity": identity, "epoch": epoch, "until": until })),
             Ask::Extend { id, epoch, until } => (id, "extend", json!({ "epoch": epoch, "until": until })),
+            Ask::Mark { id, epoch } => (id, "mark", json!({ "epoch": epoch })),
             Ask::Shutdown { id } => (id, "shutdown", json!({})),
             Ask::Stop { id, epoch } => (id, "stop", json!({ "epoch": epoch })),
             Ask::Free { id, epoch } => (id, "free", json!({ "epoch": epoch })),
@@ -178,7 +181,9 @@ impl HttpDriver {
     }
 
     async fn send<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<Value>) -> Result<T, Failure> {
-        let (status, body) = http(self.addr, method, path, &self.token, body, self.limit).await.map_err(Failure::Unknown)?;
+        // Its disks may be on a network drive, and nothing else about it can be asked meanwhile.
+        let limit = if path.ends_with("/start") { self.limit * 3 } else { self.limit };
+        let (status, body) = http(self.addr, method, path, &self.token, body, limit).await.map_err(Failure::Unknown)?;
         match status {
             200 => serde_json::from_slice(&body).map_err(|e| Failure::Unknown(format!("unexpected answer: {e}"))),
             400..500 => Err(Failure::Refused(message(&body))),

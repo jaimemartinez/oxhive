@@ -16,16 +16,52 @@ unknown, neither side starts it by itself: a person decides.
 2. **Prepare.** The target creates the disks and, for a running machine, a QEMU that waits for its
    memory with the same machine type and processor. It is started with `-S`: it never runs by itself.
 3. **Disks.** The QEMU of the source mirrors them over NBD while the guest goes on writing.
-4. **Memory.** `migrate` with `pause-before-switchover`. If the guest changes it faster than the
-   network copies it, QEMU slows it down (`auto-converge`).
-5. **Stop.** The guest stops. The last writes are copied, the target puts its disks on disk and
-   closes them, and the last of the memory arrives.
-6. **Receive.** The target confirms that it has everything, and records it.
-7. **Hand over.** The source records it, and only then tells the target to start.
-8. **Finish.** The target records that the machine is its own, writes its configuration, starts it and
-   records that it did. Then the source ends its QEMU and deletes its copy.
+4. **Memory.** QEMU copies it while the guest changes it. If the guest is faster than the network,
+   QEMU slows it down (`auto-converge`).
+5. **Arm.** With the guest still running, the target records `armed`, next to a *seal*. The mirrors go on as
+   they were, without `write-blocking`: see *The copy mode that is not used*.
+6. **Wait for a good moment.** The disks of both sides are flushed again and again until little is left
+   and the guest is not writing. With the first of those flushes the source records `promised`, next to a
+   seal of its own. See *The pause*.
+7. **Stop.** The guest stops. The target closes the disks, already flushed, and the last of the memory arrives.
+8. **Hand over.** The target confirms that it has everything. Only then the source breaks its seal and tells
+   it to start. The target breaks its own, starts the machine, and answers. The disks get both seals
+   meanwhile, and nobody waits for them.
+9. **Finish.** With the machine running, the target writes its configuration and records that it started.
+   Then the source ends its QEMU and deletes its copy.
 
-A stopped machine goes through the same steps with an auxiliary QEMU on each side and without 4.
+A stopped machine goes through the same steps with an auxiliary QEMU on each side and without 4, 5 and 6.
+Nobody waits for it, or for a paused one, so there each side writes its record when it changes state: the
+target `received`, the source `handed-over`, the target `owned`.
+
+## Without copying the disks
+
+High availability moves a machine this way when all its disks are in a [location](STORAGE.md) that both
+nodes see. No disk is copied or flushed at the target, and:
+
+- The target finds the disks by the identity of the location, whatever each node calls it, and checks
+  that it could write in them. If it cannot, the machine does not move.
+- Both QEMU have the disks open and only one uses them. The one that waits does not touch them until it is
+  told to run (`late-block-activate`), after the hand-over. The source writes everything and lets go of them
+  before it sends the end of the memory, so whoever has all of the memory also has complete disks.
+- If the target does not start it, the source takes the disks back and goes on.
+- The locks of QEMU are the second barrier, as in [high availability](HA.md#two-nodes-with-the-same-disk).
+- There is only one copy, so **neither side deletes the disks**, however it ends.
+- The disks do not tell whose the machine is. Only the records and the seals do, as below, with these differences:
+  - **The memory that the source still has is worth nothing once the machine may have run at the target**, because the
+    disks went on without it: a guest that woke up with it would destroy them. If the machine comes back after that, because
+    the target says so (`stale`) or a person does, its QEMU is ended and the machine stays off, to be started from its disks.
+  - If both nodes lose their power and neither knows, no person is needed: it runs nowhere, and what it did is in the
+    disks. It stays at the source, off.
+  - If the machine goes off at the target, or the target restarts, before the source confirms that it knows, the target neither
+    starts it again nor lets anybody delete it until then, because a person may have kept it at the source meanwhile. If it was so, the target lets go of it by itself, unless it runs. Without an
+    answer, a person decides.
+- With high availability the machine has no deadline nor protection while it moves, and the epoch of its last start is closed.
+  So nobody else can start it, and these records are all there is. A node to which it is on its way does not say that it
+  is off. The target cannot give back a machine that is already protected there.
+
+Its snapshots go too, because they are in the disks. The machine has to be running. A migration that a
+person asks for still copies the disks.
 
 ## States
 
@@ -35,29 +71,56 @@ disk **before** acting on it.
 | Side | State | Who may run it | What a restarted server does |
 |---|---|---|---|
 | Source | `copying` | Source | Undoes the copy and resumes the guest if we had stopped it |
+| Source | `promised`, seal whole | Source | Undoes the copy, as in `copying` |
+| Source | `promised`, seal broken | Target | It is `handed-over` |
+| Source | `promised`, not known | Source, unless the target says that it was told | Asks for it **back**, and waits as long as it takes |
 | Source | **`handed-over`** | Target | Asks the target, and waits as long as it takes |
 | Source | `kept` | Source | Tells the target to forget its copy |
 | Source | `moved` | Target | Ends its QEMU and deletes its copy |
 | Source | `gone` | Target | Tells the target that it can forget the record |
 | Target | `arriving` | Source | Deletes what arrived |
+| Target | `armed`, seal whole | Source | Waits for the source. If the QEMU with the memory died: `refused` |
+| Target | `armed`, seal broken | Target | It is `owned` |
+| Target | `armed`, not known | Whoever the source says | Waits for the source |
 | Target | `received` | Source | Waits for the source. If the QEMU with the memory died: `refused` |
 | Target | `owned` | Target | Starts it if its QEMU is still there |
 | Target | `started` | Target | Nothing |
 | Target | `refused` | Source | Nothing: it is there to answer the source |
 
 ```
-source   copying ──► handed-over ──► moved ──► gone ──► (no record)
-            │             │ target: "refused"
-            └──► kept ◄───┘ ──► (no record)
+source   copying ──► promised ──► moved ──► gone ──► (no record)
+            │            │ target: "refused"
+            └──► kept ◄──┘ ──► (no record)
 
-target   arriving ──► received ──► owned ──► started ──► (no record)
-            │             └──────────┴──► refused ──► (no record)
+target   arriving ──► armed ──► owned ───► started ──► (no record)
+            │           └─────────┴──► refused ──► (no record)
             └──► (no record)
 ```
 
-**The point of no return is the write of `handed-over` to the disk of the source.** Before it, the
-target has never been told to start. After it, the source repeats its question until it gets one of
-these answers:
+(Of a stopped machine: `copying ──► handed-over ──► moved` and `arriving ──► received ──► owned ──► started`.)
+
+**The point of no return is the seal of the source**: 512 bytes that are already on its disk, written over just
+before it tells the target. The target does the same just before it starts the machine. Neither waits until
+the disk has it, because a disk can take 0.2 s and the machine is stopped. This is why that is safe:
+
+- If a server dies, or is killed, nothing is lost: its system still has what was written, and will put it on disk.
+- If a whole node goes down in that moment, its seal may look whole although it was broken. So each side records which
+  boot of its node it is, and **a whole seal from another boot means "I do not know"**, never "no". The other side
+  does know: a source that broke its seal says that the machine is the target's, and a target that never started it
+  refuses it.
+- If both nodes lose their power in that moment, before either disk has the seal, neither knows. Nobody
+  starts it: a person decides. That moment goes from the last flush before the pause until one disk has the seal.
+
+A target that goes down between being told and starting the machine cannot tell either, so it has the machine, switched off, as if it had
+gone down a moment later. It can be given back, and then the source goes on with its memory; what it did at the
+target, if it did run, is lost.
+
+These rules are functions without anything else in `migrate/pact.rs`. A test goes through every order of messages (lost,
+repeated and late), dead servers, dead QEMUs, power cuts and restarts, and checks in each state that the machine
+never runs twice, that the source never goes on after it ran at the target, that no copy is deleted while it is the only one, and that
+there is always a way to the end, except in the case for a person.
+
+`handed-over` can be repeated until it gets one of these answers:
 
 - `started`: it runs there (or it was stopped, and is safely there) and its configuration is on
   disk. Only now does the source delete its disks.
@@ -66,6 +129,92 @@ these answers:
 - `off`: it belongs to the target, but its QEMU ended before anybody could confirm that it ran.
   A person decides. Starting it at the target also settles it.
 - No answer, or a target that knows nothing about the move: a person decides.
+
+## The pause
+
+What a guest notices is the time between its last instruction at the source and the next at the target.
+A slow disk needs 0.2 s or more to record anything in a new file, and all that is done outside. Inside there is only:
+
+- What the guest was writing at that moment, flushed at both sides. That is why the moment is chosen: the
+  source measures how long the flushes take and how much the guest writes, and stops it when it
+  expects less than 250 ms. If there is no such moment, it accepts more little by little, up to
+  800 ms, for half of the patience (3 minutes by default). If there is not one either, the migration is
+  given up and the machine stays.
+- The state of the devices and the memory that changed since QEMU last looked.
+
+Nothing is recorded inside: the seals reach the disk afterwards.
+
+The limit is on what is expected. If a disk hangs just then the pause is longer, and after 15 seconds the
+machine goes on at the source.
+
+Both servers write how long each step took. The time in the result goes from the order to stop until the source
+knows that the machine runs. **The clock of the guest does not show the pause**, because it stops too: it
+has to be measured from outside, for example with packets that the guest sends all the time. With a guest agent,
+the clock is put right after arriving if it is more than one second behind.
+
+### How long it is
+
+The goal is a median under 100 ms and never over 200 ms, seen from outside. **It is not met yet.** Measured with a machine of 1 GiB with UEFI
+and a disk of 4 GiB without shared storage, half of the moves idle and half writing. The nodes were virtual machines on a computer
+busy with other things, and its load, which changes the result, was not the same in each row:
+
+| | Moves | Load | Median, ms | Worst, ms | From outside: median / worst |
+|---|---|---|---|---|---|
+| QEMU 8.2.2, recording in the pause, two files of firmware | 6 | 10–42 | 845 | 1762 | 880 / 1558 |
+| QEMU 8.2.2, now | 8 | 13–35 | 298 | 622 | 332 / 591 |
+| QEMU 11.1.4, now | 8 | 7–22 | 189 | 424 | 240 / 449 |
+
+The best were the two of an idle machine with the last QEMU and a load of 7: 66 and 72 ms, 104 and 89 from outside. The guest can also
+stop for a moment while it is copied: up to 0.4 s in the last row, and once 1.2 s in the second one.
+
+### The firmware in one file
+
+QEMU has to look once more for changed memory with the guest stopped. It does it 64 pages at a time, but not in a block of
+memory with an odd size: there it goes page by page, and with KVM, before QEMU 9.2 (8.2.8 in its branch), it walks through all the
+possible memory slots for each one. The two files of the UEFI firmware, code and variables, are such blocks,
+and they are exactly 4 MiB together. So on Linux **a machine starts with both in one file**, its `efi-vars.fd`: its variables, and
+behind them the firmware of the node, put there again at each start. How long QEMU stopped a machine of 1 GiB in a move to
+nowhere, 8 times each, median and range in ms, on a busy host:
+
+| | Two files | One file | Without UEFI |
+|---|---|---|---|
+| QEMU 8.2.2 | 734 (474–858) | **87 (46–167)** | 17 (9–40) |
+| QEMU 11.1.4 | 33 (11–59) | 20 (12–103) | |
+
+- A machine that was already running gets it the next time it is started, not when it restarts from inside.
+- Without Secure Boot, a guest can now write over its firmware as it could over its variables, until it is started again. With
+  Secure Boot neither can be written from outside the firmware, as before.
+- A node with an older version of Oxhive refuses these machines, because the firmware does not look like its own.
+
+## A machine that never stops writing
+
+The copy of a disk goes on in the background, so a guest that writes as fast as the copy never lets both be
+equal. After 5 s without getting there its disks get a limit: half of what it was writing, and half again
+every 5 s, never below 4 MiB/s. Reads have no limit, and the progress says why the machine is slow. It is the
+same when a disk changes location (`manager/brake.rs`).
+
+The limit always comes off: when the copy ends or is given up, and when a server finds a running machine. If the
+server dies and nobody starts it again, a small process that it left waiting (`oxhive-vm release-disks`) takes
+it off as soon as the server is gone. Without that process there is no limit.
+
+## The copy mode that is not used
+
+QEMU has a copy mode for this, `write-blocking`, in which each write of the guest waits for both disks. It is
+not used, because **a copy in that mode that is cancelled by force can corrupt the memory of QEMU, and the machine
+ends**. The newest stable version still does it. `crates/oxhive-vm/tests/tools/interrupt-mirror.py` shows
+it: a guest that never stops writing, two disks, and copies interrupted in several ways, 3 minutes each.
+Crashes / copies:
+
+| How the copy is interrupted | 8.2.2, `write-blocking` | 11.1.4, `write-blocking` | 8.2.2, background | 11.1.4, background |
+|---|---|---|---|---|
+| By force | **33 / 148** | **28 / 238** | 0 / 207 | 0 / 209 |
+| The target dies, and then by force | 0 / 212 | **2 / 236** | | |
+| The guest is stopped, and then by force | 0 / 197 | 0 / 239 | | |
+| It ends by itself, both disks equal | 0 / 209 | 0 / 212 | 0 / 256 | 0 / 241 |
+
+(8.2.2 is the package of Ubuntu 24.04, 1:8.2.2+ds-0ubuntu1.20. 11.1.4 was built from the source at
+download.qemu.org, with the signature of its release manager checked. Other versions, and the empty cells, were not
+tried.)
 
 ## When a person decides
 
@@ -94,8 +243,10 @@ what was decided; if the machine was started on both, it says so and touches nei
   in the folder of the machine, and running machines on WHPX, which QEMU cannot move; stopped, they can.
 - With KVM both nodes need the same processor and the same version of QEMU, because machines use `-cpu max`.
 - If the copy gets no closer to its end for 3 minutes, it is given up and the machine stays. The stop at the end is
-  also limited: after 60 seconds the machine goes on at the source.
-- If the server of the source dies during that stop, the guest stays stopped until the server starts again.
+  also limited: after 15 seconds the machine goes on at the source.
+- If the server of the source dies once it has promised the machine (the last seconds of the copy), the guest goes on
+  or stays stopped as it was, and the next server needs an answer from the target before touching it. Without one, a person decides.
+- Both nodes need the same version of Oxhive.
 - Connections through NAT are cut, because the address of the node changes. Backups stay at the source.
 - The disks arrive in the data folder of the target, wherever they were, or in one of its
   [storage locations](STORAGE.md) if its name is given. An older target ignores that name. A machine is not migrated while one of its disks is being moved.

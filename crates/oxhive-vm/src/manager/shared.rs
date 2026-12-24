@@ -23,6 +23,9 @@ const SILENCE: Duration = Duration::from_secs(35);
 /// An address that nobody has, according to everybody and for this long, can be given again.
 const REST: Duration = Duration::from_secs(60);
 const MAX_NETWORKS: usize = 64;
+/// What this version can do that others may not. Nothing that another node does not understand may
+/// be turned on in a network that it is in.
+const UNDERSTANDS: [&str; 1] = ["newer-networks"];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct State {
@@ -56,6 +59,11 @@ struct Heard {
     key: Option<(String, u16)>,
     at: Option<IpAddr>,
     networks: BTreeMap<String, Told>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    understands: BTreeSet<String>,
+    /// Networks of which it said something that this version does not understand.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    newer: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,14 +76,34 @@ struct Told {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
+    /// Which run of the node says it, and its order in it. Older versions do not say it.
+    #[serde(default)]
+    order: Option<(u64, u64)>,
     key: Option<(String, u16)>,
-    networks: Vec<Said>,
+    /// Each a `Said`. One that is not understood does not keep the others from being heard.
+    networks: Vec<Value>,
+    #[serde(default)]
+    understands: BTreeSet<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Said {
     definition: Definition,
     cards: Vec<Card>,
+}
+
+/// Of a network that is not understood: what was known of that node is kept, because letting go of
+/// its machines could start them twice. Its cards are followed if they are still understood.
+fn half_heard(said: &Value, ours: &Definition, before: Option<&Told>, me: &str) -> Option<Told> {
+    let cards = serde_json::from_value::<Vec<Card>>(said["cards"].clone()).ok();
+    let cards = cards.filter(|l| l.len() <= MAX_CARDS && l.iter().all(|c| c.check(ours)));
+    let with_us = said["definition"]["members"].as_array().map(|l| l.iter().any(|m| m["fingerprint"] == *me));
+    let version = said["definition"]["version"].as_u64();
+    Some(Told {
+        accepted: with_us.or(before.map(|t| t.accepted))?,
+        version: version.or(before.map(|t| t.version))?,
+        cards: cards.or(before.map(|t| t.cards.clone()))?,
+    })
 }
 
 #[derive(Default)]
@@ -90,6 +118,10 @@ pub(super) struct Shared {
     holders: Mutex<BTreeMap<String, Holders>>,
     /// Since when nobody says that they have an address that is resting.
     unclaimed: Mutex<BTreeMap<(String, Ipv4Addr), Instant>>,
+    /// Of this run, and how much it has said.
+    said: Mutex<(u64, u64)>,
+    /// The last thing heard from each node, which two connections can bring the other way round.
+    newest: Mutex<BTreeMap<String, (u64, u64)>>,
     changed: Notify,
 }
 
@@ -105,6 +137,8 @@ pub(super) struct Plug {
     pub arriving: bool,
     pub coming_from: Option<String>,
     pub moving_to: Option<String>,
+    /// Of its last start, if it is protected.
+    pub epoch: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,7 +176,9 @@ impl Shared {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { file, state: Mutex::new(state), ..Self::default() })
+        let mut run = [0; 8];
+        getrandom::fill(&mut run).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
+        Ok(Self { file, state: Mutex::new(state), said: Mutex::new((u64::from_le_bytes(run), 0)), ..Self::default() })
     }
 
     /// First on disk. Nothing is written if nothing changes.
@@ -217,7 +253,7 @@ impl Shared {
                     if let Ok(ips) = &given {
                         e.resting.retain(|ip| !ips.contains(ip));
                         e.addresses.insert(p.mac.clone(), ips.clone());
-                        cards.push(Card { mac: p.mac.clone(), ips: ips.clone(), any_address: p.any_address, name: p.name.clone(), moving_to: p.moving_to.clone() });
+                        cards.push(Card { mac: p.mac.clone(), ips: ips.clone(), any_address: p.any_address, name: p.name.clone(), moving_to: p.moving_to.clone(), epoch: p.epoch });
                     }
                     out.insert((p.vm, p.network.clone()), given);
                 }
@@ -263,32 +299,57 @@ impl Shared {
     }
 
     fn hello(&self, me: &str, to: &str) -> Hello {
+        // Held until the end: a higher number never says something older.
+        let mut order = self.said.lock().unwrap();
+        order.1 += 1;
         let (s, mine) = (self.state(), self.mine.lock().unwrap().clone());
         let told = |id: &String| s.heard.get(to).and_then(|h| h.networks.get(id));
         // Also to whoever is no longer in it: that is how it knows.
         let networks = s.networks.iter().filter(|(id, e)| e.accepted && (e.definition.member(to).is_some() || told(id).is_some())).map(|(id, e)| {
             let both = e.definition.member(to).is_some() && e.definition.member(me).is_some() && told(id).is_some_and(|t| t.accepted);
-            Said { definition: e.definition.clone(), cards: if both { mine.get(id).cloned().unwrap_or_default() } else { vec![] } }
+            json!(Said { definition: e.definition.clone(), cards: if both { mine.get(id).cloned().unwrap_or_default() } else { vec![] } })
         });
         let module = self.module.lock().unwrap();
         let key = module["key"].as_str().map(String::from).zip(module["port"].as_u64().and_then(|p| p.try_into().ok()));
-        Hello { key, networks: networks.collect() }
+        Hello { order: Some(*order), key, networks: networks.collect(), understands: UNDERSTANDS.map(String::from).into() }
     }
 
     /// Returns whether anything is no longer as it was.
     fn hear(&self, me: &str, from: &str, at: Option<IpAddr>, h: Hello) -> Result<bool> {
         self.last.lock().unwrap().insert(from.into(), Instant::now());
+        let mut newest = self.newest.lock().unwrap();
+        if let Some(new) = h.order {
+            if newest.get(from).is_some_and(|old| old.0 == new.0 && old.1 > new.1) {
+                return Ok(false);
+            }
+            newest.insert(from.into(), new);
+        }
         let ((), changed) = self.change(|s| {
             let known = s.heard.entry(from.into()).or_default();
             known.key = h.key.filter(|(k, port)| is_hex(k, 64) && *port > 0);
             known.at = at.map(|a| a.to_canonical()).or(known.at);
-            known.networks.clear();
+            known.understands = h.understands.into_iter().filter(|u| u.len() <= 32).take(32).collect();
+            known.newer.clear();
+            let before = std::mem::take(&mut known.networks);
             let mut said = BTreeSet::new();
-            for n in h.networks.into_iter().take(MAX_NETWORKS) {
+            for raw in h.networks.into_iter().take(MAX_NETWORKS) {
+                let n = serde_json::from_value::<Said>(raw.clone()).ok();
+                let good = |n: &Said| n.definition.check().is_ok() && n.cards.len() <= MAX_CARDS && n.cards.iter().all(|c| c.check(&n.definition));
+                let Some(n) = n.filter(good) else {
+                    let Some(id) = raw["definition"]["id"].as_str().filter(|id| is_hex(id, 32)) else { continue };
+                    if !said.insert(id.into()) {
+                        continue;
+                    }
+                    let ours = s.networks.get(id).filter(|e| e.accepted && e.definition.member(from).is_some());
+                    let told = ours.and_then(|e| half_heard(&raw, &e.definition, before.get(id), me));
+                    let known = s.heard.entry(from.into()).or_default();
+                    known.newer.insert(id.into());
+                    known.networks.extend(told.map(|t| (id.into(), t)));
+                    continue;
+                };
                 let d = n.definition;
                 let id = d.id.clone();
-                let good = d.check().is_ok() && n.cards.len() <= MAX_CARDS && n.cards.iter().all(|c| c.check(&d));
-                if !good || !said.insert(id.clone()) {
+                if !said.insert(id.clone()) {
                     continue;
                 }
                 let accepted = d.member(me).is_some() && d.member(from).is_some();
@@ -407,6 +468,26 @@ impl Manager {
         Ok(())
     }
 
+    /// The network between nodes with that name, the same number for all of them.
+    pub(super) fn shared_id(&self, name: &str) -> Option<String> {
+        Shared::named(&self.shared.state(), name).map(|e| e.definition.id)
+    }
+
+    /// Without waiting for the next round, nor for the nodes that do not answer.
+    pub(super) fn tell_cards(self: &Arc<Self>) {
+        if self.shared.state().networks.values().all(|e| !e.accepted) {
+            return;
+        }
+        for p in self.nodes.peers().into_iter().filter(|p| p.address.is_some()) {
+            let this = self.clone();
+            tokio::spawn(async move {
+                if this.greet(&p).await.unwrap_or(false) {
+                    this.spread();
+                }
+            });
+        }
+    }
+
     /// Why a machine would be cut off on another node. For the source of a migration.
     pub(super) fn cut_off_at(&self, node: &str, vm: &Vm) -> Vec<String> {
         let s = self.shared.state();
@@ -430,6 +511,15 @@ impl Manager {
         let e = Shared::named(&s, name)?;
         let mac = vm.mac(card);
         Some(s.heard.values().filter_map(|h| h.networks.get(&e.definition.id)).any(|t| t.cards.iter().any(|c| c.mac == mac)))
+    }
+
+    /// Returns once they have all heard it, or could not be reached.
+    pub(super) async fn tell_all(&self) {
+        let peers = self.nodes.peers();
+        let heard = join_all(peers.iter().filter(|p| p.address.is_some()).map(|p| self.greet(p))).await;
+        if heard.into_iter().any(|r| r.unwrap_or(false)) {
+            self.spread();
+        }
     }
 
     // ---- With the other nodes ----
@@ -475,11 +565,7 @@ impl Manager {
             Box::pin(async move { m.greeted(peer, link).await })
         }));
         loop {
-            let peers = self.nodes.peers();
-            let heard = join_all(peers.iter().filter(|p| p.address.is_some()).map(|p| self.greet(p))).await;
-            if heard.into_iter().any(|r| r.unwrap_or(false)) {
-                self.spread();
-            }
+            self.tell_all().await;
             if let Err(e) = self.shared.rest(&self.nodes.fingerprint) {
                 eprintln!("Warning: cannot write down the networks between nodes. {}", e.message);
             }
@@ -516,7 +602,7 @@ impl Manager {
                 json!({
                     "fingerprint": m.fingerprint, "name": self.nodes.peer(&m.fingerprint).map_or(m.name.clone(), |p| p.name), "me": own,
                     "paired": own || self.nodes.peer(&m.fingerprint).is_ok(), "accepted": accepted, "heard": own || self.shared.is_heard(&m.fingerprint),
-                    "contact": contact.filter(|_| accepted), "version": told.map(|t| t.version),
+                    "newer": h.is_some_and(|h| h.newer.contains(id)), "contact": contact.filter(|_| accepted), "version": told.map(|t| t.version),
                     "cards": if own { mine.get(id).cloned().unwrap_or_default() } else { told.map(|t| t.cards.clone()).unwrap_or_default() },
                 })
             });
@@ -529,7 +615,9 @@ impl Manager {
             })
         });
         json!({
-            "me": me, "fault": fault, "port": module["port"], "networks": networks.collect::<Vec<_>>(),
+            "me": me, "fault": fault, "port": module["port"],
+            "newer": s.heard.iter().filter(|(n, h)| !h.newer.is_empty() && self.nodes.peer(n).is_ok()).map(|(n, _)| self.nodes.name(n)).collect::<Vec<_>>(),
+            "networks": networks.collect::<Vec<_>>(),
             "nodes": self.nodes.peers().into_iter().map(|p| json!({ "name": p.name, "fingerprint": p.fingerprint })).collect::<Vec<_>>(),
         })
     }
@@ -615,6 +703,7 @@ impl Manager {
     pub fn edit_shared(&self, id: &str, revision: &str, e: SharedEdit) -> Result<()> {
         let me = &self.nodes.fingerprint;
         self.shared.change(|s| {
+            let newer: Vec<_> = s.heard.iter().filter(|(_, h)| h.newer.contains(id)).map(|(n, _)| n.clone()).collect();
             let j = found(s, id)?;
             if j.definition.hash() != revision {
                 return Err(Error::conflict("Somebody changed the network in the meantime. Look at it again before going on."));
@@ -624,6 +713,10 @@ impl Manager {
             }
             if !j.conflicts.is_empty() {
                 return Err(Error::conflict("There are two versions of this network: choose one before changing it"));
+            }
+            // It would not come from theirs, and there would be two versions.
+            if let Some(n) = newer.iter().find(|n| j.definition.member(n).is_some()) {
+                return Err(Error::conflict(format!("{} has this network in a way that this version of Oxhive does not understand. Update this node before changing it", self.nodes.name(n))));
             }
             if !e.members.contains(me) {
                 return Err(Error::bad("To take this node out of the network, leave it instead"));
@@ -661,5 +754,106 @@ impl Manager {
         self.shared.change(|s| Ok(s.networks.remove(id)))?;
         self.spread();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: &str = "00000000000000000000000000000000000000000000000000000000000000aa";
+    const OTHER: &str = "00000000000000000000000000000000000000000000000000000000000000bb";
+
+    fn definition(n: u8) -> Definition {
+        let member = |f: &str, share| Member { fingerprint: f.into(), name: format!("node-{share}"), share };
+        Definition {
+            id: format!("{n:032x}"), name: format!("net{n}"), cidr: format!("10.{n}.0.0/24"), shares: 4, mtu: MTU, vni: n.into(), version: 1, history: vec![],
+            members: vec![member(ME, 0), member(OTHER, 1)], former: vec![], next_share: 2, gateway: None, dns: vec![], groups: vec![], rules: vec![],
+        }
+    }
+
+    /// What the other node says of a network, with a machine on it.
+    fn said(n: u8, host: u8) -> Value {
+        json!({ "definition": definition(n), "cards": [{ "mac": "52:54:00:00:00:01", "ips": [format!("10.{n}.0.{host}")], "name": "web", "moving_to": null, "any_address": false }] })
+    }
+
+    /// As it arrives from a node of today, which does not say what it understands.
+    fn hear(s: &Shared, networks: &[Value]) -> bool {
+        let text = json!({ "key": ["ab".repeat(32), 14790], "networks": networks }).to_string();
+        s.hear(ME, OTHER, None, serde_json::from_str(&text).unwrap()).unwrap()
+    }
+
+    fn cards(s: &Shared, n: u8) -> Vec<String> {
+        let state = s.state();
+        let told = state.heard[OTHER].networks.get(&definition(n).id);
+        told.filter(|t| t.accepted).into_iter().flat_map(|t| &t.cards).flat_map(|c| &c.ips).map(|ip| ip.to_string()).collect()
+    }
+
+    #[test]
+    fn a_newer_node_goes_on_being_heard() {
+        let dir = std::env::temp_dir().join(format!("oxhive-greeting-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Shared::load(&dir).unwrap();
+        s.change(|s| {
+            for n in [1, 2] {
+                let new = Joined { definition: definition(n), accepted: true, from: None, addresses: Default::default(), resting: Default::default(), conflicts: Default::default() };
+                s.networks.insert(definition(n).id, new);
+            }
+            Ok(())
+        })
+        .unwrap();
+        hear(&s, &[said(1, 70), said(2, 70)]);
+        assert_eq!((cards(&s, 1), cards(&s, 2)), (vec!["10.1.0.70".into()], vec!["10.2.0.70".into()]));
+        assert!(s.state().heard[OTHER].newer.is_empty() && s.state().heard[OTHER].understands.is_empty());
+
+        // The definition says more than what is known here. Its cards are followed, and the other
+        // network does not notice.
+        let mut new = said(1, 71);
+        new["definition"]["ipv6"] = json!({ "cidr": "2001:db8:1::/64" });
+        new["definition"]["version"] = 2.into();
+        assert!(hear(&s, &[new.clone(), said(2, 71)]));
+        assert_eq!((cards(&s, 1), cards(&s, 2)), (vec!["10.1.0.71".into()], vec!["10.2.0.71".into()]));
+        let state = s.state();
+        assert_eq!(state.heard[OTHER].newer, [definition(1).id].into());
+        assert_eq!(state.networks[&definition(1).id].definition, definition(1), "ours stays as it was");
+        assert!(state.networks[&definition(1).id].conflicts.is_empty());
+
+        // Its cards neither: the last that was known counts, so nobody takes its machines for free.
+        new["cards"][0]["ips6"] = json!(["2001:db8:1::1"]);
+        new["cards"][0]["ips"] = json!(["10.1.0.72"]);
+        hear(&s, &[new.clone(), said(2, 72)]);
+        assert_eq!((cards(&s, 1), cards(&s, 2)), (vec!["10.1.0.71".into()], vec!["10.2.0.72".into()]));
+        // It is on disk, for a node that starts again.
+        assert_eq!(Shared::load(&dir).unwrap().state(), s.state());
+
+        // It took this node out.
+        new["definition"]["members"].as_array_mut().unwrap().remove(0);
+        hear(&s, &[new, said(2, 72)]);
+        assert!(cards(&s, 1).is_empty());
+
+        // Something that is not even a network, and one that nobody here knows.
+        hear(&s, &[json!(7), json!({ "definition": { "id": "x" } }), json!({ "definition": { "id": "9".repeat(32), "new": true } }), said(1, 73), said(2, 73)]);
+        assert_eq!((cards(&s, 1), cards(&s, 2)), (vec!["10.1.0.73".into()], vec!["10.2.0.73".into()]));
+        assert_eq!(s.state().networks.len(), 2);
+        hear(&s, &[said(1, 73), said(2, 73)]);
+        assert!(s.state().heard[OTHER].newer.is_empty());
+
+        // What is understood replaces everything that was known, so nothing old is in the way of a
+        // protected machine that starts elsewhere: neither its epoch nor a card that is gone.
+        let mut protected = said(1, 73);
+        protected["cards"][0]["epoch"] = json!(6);
+        hear(&s, &[protected.clone(), said(2, 73)]);
+        assert_eq!(s.state().heard[OTHER].networks[&definition(1).id].cards[0].epoch, Some(6));
+        protected["cards"] = json!([]);
+        hear(&s, &[protected, said(2, 73)]);
+        assert!(cards(&s, 1).is_empty() && s.state().heard[OTHER].newer.is_empty());
+
+        // An older node reads what this one says: a field more in the greeting, and none in the rest.
+        let ours = json!(s.hello(ME, OTHER));
+        assert_eq!(ours["understands"], json!(["newer-networks"]));
+        let known: Vec<_> = ours["networks"][0]["definition"].as_object().unwrap().keys().cloned().collect();
+        let today: Vec<_> = json!(definition(1)).as_object().unwrap().keys().cloned().collect();
+        assert_eq!(known, today);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

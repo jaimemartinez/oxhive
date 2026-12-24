@@ -373,7 +373,7 @@ impl Manager {
 
     /// `range` is one of `metrics::RANGES`.
     pub async fn usage(&self, id: Option<u32>, range: &str) -> Result<Value> {
-        let r = RANGES.iter().position(|(name, ..)| *name == range).ok_or_else(|| Error::bad("The range must be hour, day, week, month or year"))?;
+        let r = RANGES.iter().position(|(name, ..)| *name == range).ok_or_else(|| Error::bad("The range must be hour, day, week, month, year or detail"))?;
         let entry = id.map(|id| self.entry(id)).transpose()?;
         let meter = entry.as_ref().map_or(&self.meter, |e| &e.meter);
         let p = meter.history.points(&self.history_file(id), r, unix()).await.map_err(|e| Error { status: StatusCode::SERVICE_UNAVAILABLE, message: format!("The history cannot be read: {e}") })?;

@@ -90,6 +90,7 @@ async fn main() -> Result<()> {
     lock.try_lock().context("another oxhive-watch is already using this data folder")?;
 
     let (own, metrics) = (token(&dir.join("api.token"))?, token(&dir.join("metrics.token"))?);
+    let notices = token(&dir.join("notice.token"))?;
     let mut engine = Engine::new(config, supervised);
     engine.config_file = file.display().to_string();
     let watch = api::Watch::open(engine, dir.join("state.json"));
@@ -120,7 +121,7 @@ async fn main() -> Result<()> {
         }
     };
     let (asked, wait) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(listener, api::router(watch.clone(), &own, &metrics)).with_graceful_shutdown(async move {
+    let server = axum::serve(listener, api::router(watch.clone(), &own, &metrics).merge(api::notices_router(watch.clone(), &notices))).with_graceful_shutdown(async move {
         stop.await;
         let _ = asked.send(());
     });

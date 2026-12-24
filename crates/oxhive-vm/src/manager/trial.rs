@@ -398,12 +398,8 @@ impl Manager {
             return Ok((Outcome::Unfinished, e.message, None));
         }
         let code = if vm.settings.firmware == Firmware::Uefi {
-            let (code, template) = self.firmware(&vm.settings).map_err(|e| anyhow::anyhow!(e.message))?;
-            let vars = qemu::vars_path(&dir.0);
-            if !vars.exists() {
-                write_atomic(&vars, &qemu::template(template)?)?;
-            }
-            Some(code.as_path())
+            self.prepare_firmware(&vm.settings, &dir.0).map_err(|e| anyhow::anyhow!(e.message))?;
+            Some(self.firmware(&vm.settings).map_err(|e| anyhow::anyhow!(e.message))?.0.as_path())
         } else {
             None
         };

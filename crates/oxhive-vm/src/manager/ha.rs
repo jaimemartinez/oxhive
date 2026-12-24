@@ -1,0 +1,685 @@
+//! What `oxhive-ha` asks of this node: which machines there are, and orders about the protected
+//! ones. The contract is in docs/HA.md, and the safety of the whole depends on keeping it.
+//!
+//! A protected machine is *marked*: only `ha_start` starts it, and it never runs without a guard
+//! (`guard.rs`). The highest *epoch* it was given is kept with the mark, before acting on it, so
+//! an order that arrives late is refused even by another server on the same data folder.
+
+use super::shared_copy::Found;
+use super::*;
+use crate::audit::{Actor, Audit, Draft, Outcome, actions};
+use crate::guard;
+use crate::tasks::Tasks;
+
+/// For who has to wait for something else about the same machine.
+const TURN: Duration = Duration::from_secs(4);
+/// Less than `oxhive-ha` waits for an answer.
+const LOOK: Duration = Duration::from_secs(4);
+/// For the other nodes to hear of a machine that is going to be protected.
+const TELL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Off {
+    /// It has not run since anybody can remember.
+    #[default]
+    Idle,
+    /// Its guest or a person switched it off.
+    Asked,
+    Crashed,
+    /// By its deadline, or because `oxhive-ha` asked.
+    Ended,
+}
+
+/// Where it went, for `oxhive-ha`: the machine is no longer here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Trace {
+    to: u64,
+    name: String,
+    cpu: u32,
+    memory_mib: u64,
+}
+
+/// Kept apart from the machine, in `protected/ID.json`: it has to outlive it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Record {
+    pub(super) identity: String,
+    pub(super) marked: bool,
+    pub(super) epoch: u64,
+    pub(super) note: String,
+    pub(super) why: Off,
+    /// Being moved to this node of the cluster, known here by that fingerprint.
+    pub(super) leaving: Option<(u64, String)>,
+    pub(super) moved: Option<Trace>,
+    /// Location with its shared copy, if it ever had one (`shared_copy.rs`).
+    pub(super) shared: Option<String>,
+}
+
+pub(super) struct Ha {
+    folder: PathBuf,
+    records: Mutex<BTreeMap<u32, Record>>,
+    /// The machines that a previous server left have been looked at.
+    pub(super) ready: AtomicBool,
+    /// Orders about each machine, one at a time.
+    turns: Mutex<BTreeMap<u32, Arc<tokio::sync::Mutex<()>>>>,
+    /// Epochs of machines that are about to be protected: the other nodes hear of them before.
+    announced: Mutex<BTreeMap<u32, u64>>,
+    audit: std::sync::OnceLock<Arc<Audit>>,
+}
+
+/// The part of a machine that concerns this.
+#[derive(Default)]
+pub(super) struct Mine {
+    pub(super) marked: AtomicBool,
+    /// Deadline that its guard has.
+    until: Mutex<Option<u64>>,
+    /// Why nobody may touch it here while it is off.
+    held: Mutex<Option<String>>,
+    /// Why it is going to be off, if somebody knows.
+    hint: Mutex<Option<Off>>,
+    /// From the order to move it until the migration ends.
+    departing: AtomicBool,
+    /// What its shared copy was made from the last time.
+    pub(super) copied: tokio::sync::Mutex<Option<String>>,
+}
+
+const PROTECTED: &str = "This machine is protected by high availability, and another node may start it at any moment while it is off here. Remove its protection first";
+const UNKNOWN: &str = "This machine was protected, and it is not known yet whether it still belongs to this node";
+
+impl Ha {
+    pub(super) fn load(data: &Path) -> anyhow::Result<Self> {
+        let folder = data.join("protected");
+        std::fs::create_dir_all(&folder)?;
+        let mut records = BTreeMap::new();
+        for f in std::fs::read_dir(&folder)? {
+            let path = f?.path();
+            let id = path.file_stem().and_then(|n| n.to_str()).and_then(|n| n.parse::<u32>().ok());
+            let Some(id) = id.filter(|_| path.extension().is_some_and(|x| x == "json")) else { continue };
+            // Without it, a machine that may run elsewhere would start here.
+            let r = serde_json::from_slice(&std::fs::read(&path)?).with_context(|| format!("damaged record of a protected machine: {}", path.display()))?;
+            records.insert(id, r);
+        }
+        Ok(Self { folder, records: Mutex::new(records), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default() })
+    }
+
+    pub(super) fn attach(&self, vms: &BTreeMap<u32, Arc<Entry>>) {
+        for (id, e) in vms {
+            e.ha.follow(&self.of(*id, e.vm().identity.as_deref()));
+        }
+    }
+
+    /// What is known of a machine. Another one with the same number only inherits the epoch.
+    pub(super) fn of(&self, id: u32, identity: Option<&str>) -> Record {
+        let r = self.records.lock().unwrap().get(&id).cloned().unwrap_or_default();
+        if identity.is_some_and(|i| i == r.identity) { r } else { Record { epoch: r.epoch, identity: identity.unwrap_or_default().into(), ..Default::default() } }
+    }
+
+    /// Of the last start of a protected machine.
+    pub(super) fn epoch_of(&self, vm: &Vm) -> Option<u64> {
+        let last = Some(self.of(vm.id, vm.identity.as_deref())).filter(|r| r.marked).map(|r| r.epoch);
+        last.max(self.announced.lock().unwrap().get(&vm.id).copied())
+    }
+
+    /// On disk before anything is done about it.
+    pub(super) fn save(&self, id: u32, r: Record) -> Result<()> {
+        let mut all = self.records.lock().unwrap();
+        write_atomic(&self.folder.join(format!("{id}.json")), &serde_json::to_vec_pretty(&r)?)?;
+        all.insert(id, r);
+        Ok(())
+    }
+
+    async fn turn(&self, id: u32) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let turn = self.turns.lock().unwrap().entry(id).or_default().clone();
+        // Nothing has been done yet, and nothing will.
+        tokio::time::timeout(TURN, turn.lock_owned()).await.map_err(|_| Error::conflict("Something else asked about this machine is still being done"))
+    }
+}
+
+/// While it exists, the card of the machine says the epoch that it is going to have.
+struct Announced<'a>(&'a Manager, u32);
+
+impl Drop for Announced<'_> {
+    fn drop(&mut self) {
+        self.0.ha.announced.lock().unwrap().remove(&self.1);
+        self.0.check_ports();
+    }
+}
+
+impl Mine {
+    pub(super) fn follow(&self, r: &Record) {
+        self.marked.store(r.marked, Ordering::SeqCst);
+        *self.held.lock().unwrap() = if r.marked { Some(PROTECTED.into()) } else { r.shared.as_ref().map(|_| UNKNOWN.into()) };
+    }
+
+    pub(super) fn is_marked(&self) -> bool {
+        self.marked.load(Ordering::SeqCst)
+    }
+
+    /// `None` once it is certain that it belongs here and nobody else can start it.
+    pub(super) fn hold(&self, why: Option<String>) {
+        if !self.is_marked() {
+            *self.held.lock().unwrap() = why.map(|w| format!("{UNKNOWN}: {w}"));
+        }
+    }
+
+    pub(super) fn expect(&self, why: Option<Off>) {
+        let mut hint = self.hint.lock().unwrap();
+        // A guest that is asked to leave with its node, or by `oxhive-ha`, also says that it switched itself off.
+        if why.is_none() || *hint != Some(Off::Ended) {
+            *hint = why;
+        }
+    }
+
+    pub(super) fn is_unsure(&self) -> bool {
+        !self.is_marked() && self.held.lock().unwrap().is_some()
+    }
+
+    pub(super) fn has_deadline(&self) -> bool {
+        self.until.lock().unwrap().is_some()
+    }
+}
+
+impl Entry {
+    /// Nobody else could be using its disks. Of one that runs here, its deadline sees to that.
+    pub(super) fn require_ours(&self) -> Result<()> {
+        match &*self.ha.held.lock().unwrap() {
+            Some(why) if self.runtime().is_none() => Err(Error::conflict(why.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    fn is_leaving(&self) -> bool {
+        self.ha.departing.load(Ordering::SeqCst) || self.require_here().is_err()
+    }
+}
+
+fn last_line(text: &[u8]) -> String {
+    String::from_utf8_lossy(text).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().chars().take(200).collect()
+}
+
+impl Manager {
+    pub fn ha_ready(&self) -> bool {
+        self.ha.ready.load(Ordering::SeqCst)
+    }
+
+    /// Only once, before anything happens.
+    pub fn use_audit(&self, audit: Arc<Audit>) {
+        let _ = self.ha.audit.set(audit);
+    }
+
+    /// What nobody ordered now, because the order was given with the deadline.
+    pub(super) fn tell(&self, action: &str, id: u32, by: Option<&str>) {
+        let Some(audit) = self.ha.audit.get().cloned() else { return };
+        let mut d = Draft { vm: Some(audit.machine(id)), ..Draft::new(action, Actor::Ha) };
+        if let Some(by) = by {
+            d = d.field("by", by);
+        }
+        tokio::spawn(async move { audit.event(d, Outcome::Ok).await });
+    }
+
+    pub fn is_protected(&self, id: u32) -> bool {
+        self.entry(id).is_ok_and(|e| e.ha.is_marked())
+    }
+
+    pub(super) fn record_of(&self, e: &Entry) -> Record {
+        let vm = e.vm();
+        self.ha.of(vm.id, vm.identity.as_deref())
+    }
+
+    fn change_record(&self, e: &Entry, f: impl FnOnce(&mut Record)) -> Result<Record> {
+        let mut r = self.record_of(e);
+        f(&mut r);
+        let before = self.ha.epoch_of(&e.vm());
+        self.ha.save(e.vm().id, r.clone())?;
+        e.ha.follow(&r);
+        if self.ha.epoch_of(&e.vm()) != before {
+            // The other nodes have to know which start is the last one.
+            self.check_ports();
+        }
+        Ok(r)
+    }
+
+    /// Two nodes may each have a machine 100. Those from before this existed get theirs here.
+    fn identify(&self, e: &Entry) -> Option<String> {
+        if e.vm().identity.is_none() {
+            let _op = e.op.try_lock().ok()?;
+            self.give_identity(e).ok()?;
+        }
+        e.vm().identity
+    }
+
+    // ---- What is asked ----
+
+    pub fn ha_list(&self) -> Value {
+        let mut out = vec![];
+        for e in self.entries() {
+            let Some(identity) = self.identify(&e) else { continue };
+            let (vm, r) = (e.vm(), self.record_of(&e));
+            let mut v = if let Some(t) = r.moved.as_ref().filter(|_| e.is_leaving()) {
+                json!({ "state": "moved", "to": t.to })
+            } else if e.is_leaving() {
+                json!({ "state": "moving" })
+            } else if e.runtime().is_some() {
+                json!({ "state": "running", "until": *e.ha.until.lock().unwrap() })
+            } else {
+                json!({ "state": "off", "why": r.why })
+            };
+            (v["id"], v["identity"], v["name"]) = (json!(vm.id), json!(identity), json!(vm.settings.name));
+            (v["cpu"], v["memory_mib"]) = (json!(vm.settings.cores), json!(vm.settings.memory_mib));
+            (v["marked"], v["epoch"], v["note"]) = (json!(r.marked), json!(r.epoch), json!(r.note));
+            out.push(v);
+        }
+        for (id, r) in self.ha.records.lock().unwrap().iter() {
+            if let Some(t) = r.moved.as_ref().filter(|_| self.entry(*id).is_err()) {
+                out.push(json!({ "id": id, "identity": r.identity, "name": t.name, "cpu": t.cpu, "memory_mib": t.memory_mib,
+                    "marked": false, "epoch": r.epoch, "note": "", "state": "moved", "to": t.to }));
+            }
+        }
+        // Read last: a deadline that has passed by now is not told as if it had not.
+        json!({ "now": guard::now(), "machines": out })
+    }
+
+    pub async fn ha_can_start(self: &Arc<Self>, id: u32, identity: &str) -> Value {
+        let look = async { self.startable(id, identity).await.map_err(|e| e.message) };
+        let r = tokio::time::timeout(LOOK, look).await.unwrap_or_else(|_| Err("Its storage location does not answer in time".into()));
+        json!({ "yes": r.is_ok(), "why": r.err().unwrap_or_default() })
+    }
+
+    /// The nodes of the cluster and those paired for migrations are two lists: they are matched by name.
+    fn paired(&self, name: &str) -> Result<crate::nodes::Peer> {
+        let found = self.nodes.peers().into_iter().find(|p| p.name.eq_ignore_ascii_case(name));
+        found.ok_or_else(|| Error::conflict(format!("This node is not paired with one called {name}: pair them, with the same name as in the cluster")))
+    }
+
+    pub async fn ha_can_move(self: &Arc<Self>, id: u32, to: &str) -> Value {
+        let look = async {
+            let v = self.check_migration(id, &self.paired(to)?.fingerprint, None, true).await?;
+            let reasons: Vec<&str> = v["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            match (reasons.is_empty(), v["live"] == true) {
+                (true, true) => Ok(()),
+                (true, false) => Err(Error::conflict("It is not running")),
+                _ => Err(Error::conflict(reasons.join(". "))),
+            }
+        };
+        let r: Result<()> = tokio::time::timeout(LOOK, look).await.unwrap_or_else(|_| Err(Error::conflict("The other node does not answer in time")));
+        json!({ "yes": r.is_ok(), "why": r.err().map(|e| e.message).unwrap_or_default() })
+    }
+
+    // ---- Orders ----
+
+    fn open_epoch(r: &Record, epoch: u64) -> Result<()> {
+        if epoch < r.epoch || epoch == r.epoch && !r.marked { Err(Error::conflict("That epoch is closed")) } else { Ok(()) }
+    }
+
+    /// Time has passed since it was looked at: that number still has the same machine or, if it had
+    /// none, nobody has taken it.
+    fn require_number(&self, id: u32, identity: &str, was: Option<&Arc<Entry>>) -> Result<()> {
+        match (self.entry(id).ok(), was) {
+            (None, None) => self.pick_id(Some(id)).map(drop),
+            (None, Some(_)) => Err(Error::conflict("It is not here any more")),
+            (Some(e), Some(w)) if Arc::ptr_eq(&e, w) && e.vm().identity.as_deref() == Some(identity) => Ok(()),
+            _ => Err(Error::conflict("Another machine of this node has the same number")),
+        }
+    }
+
+    /// A refusal means that it does not run and will not. Anything else, that it is not known.
+    pub async fn ha_start(self: &Arc<Self>, id: u32, identity: &str, epoch: u64, until: u64) -> Result<()> {
+        if !guard::available() {
+            return Err(Error::conflict(guard::MISSING));
+        }
+        let _turn = self.ha.turn(id).await?;
+        if epoch <= self.ha.of(id, None).epoch {
+            return Err(Error::conflict("That epoch is closed"));
+        }
+        let found = self.startable(id, identity).await.map_err(|e| Error::conflict(e.message))?;
+        #[cfg(all(test, target_os = "linux"))]
+        tests::meanwhile(&self.data).await;
+        let e = match &found {
+            Found::Here(e) => Some(e.clone()),
+            Found::Shared(_) => self.entry(id).ok(),
+        };
+        let _op = match &e {
+            Some(e) => Some(tokio::time::timeout(TURN, e.op.lock()).await.map_err(|_| Error::conflict("Something is being done with this machine"))?),
+            None => None,
+        };
+        if e.as_ref().is_some_and(|e| e.runtime().is_some() || e.is_leaving()) {
+            return Err(Error::conflict("It is already running or being moved"));
+        }
+        // Until it is in its place, nobody else gets its number.
+        let one = match &found {
+            Found::Here(_) => None,
+            Found::Shared(_) => Some(tokio::time::timeout(TURN, self.create.lock()).await.map_err(|_| Error::conflict("Another machine is being made on this node"))?),
+        };
+        self.require_number(id, identity, e.as_ref())?;
+        // First that it is protected, and only then anything that could make it run.
+        let old = self.ha.of(id, Some(identity));
+        self.ha.save(id, Record { marked: true, epoch, note: String::new(), leaving: None, moved: None, ..old })?;
+        let e = match found {
+            Found::Here(e) => e,
+            Found::Shared(copy) => self.claim(copy, epoch).await.map_err(|e| Error::conflict(e.message))?,
+        };
+        drop(one);
+        let _late = if _op.is_none() { Some(e.op.lock().await) } else { None };
+        e.ha.follow(&self.record_of(&e));
+        if guard::now() >= until {
+            return Err(Error::conflict("Its deadline has already passed"));
+        }
+        if let Err(err) = self.bring_up(&e, Some(until)).await {
+            if let Some(rt) = e.runtime() {
+                e.ha.expect(Some(Off::Crashed));
+                self.end_now(&e, rt.pid).await?;
+            }
+            self.change_record(&e, |r| (r.note, r.why) = (err.message.clone(), Off::Crashed))?;
+            return Err(Error::conflict(err.message));
+        }
+        self.share_soon(&e);
+        self.tell_cards();
+        Ok(())
+    }
+
+    /// The last step of a start: QEMU is there, but its guest has not run a single instruction.
+    pub(super) async fn let_go(&self, e: &Entry, dir: &Path, pid: u32, until: u64) -> Result<()> {
+        self.guard(e, dir, pid, until).await?;
+        e.qmp("cont", None).await?;
+        Ok(())
+    }
+
+    async fn guard(&self, e: &Entry, dir: &Path, pid: u32, until: u64) -> Result<()> {
+        // QEMU serves one at a time.
+        let mut qmp = tokio::time::timeout(TURN, e.qmp.lock()).await.map_err(|_| Error::conflict("QEMU is busy"))?;
+        qmp.close();
+        if guard::now() + 500 >= until {
+            return Err(Error::conflict("Its deadline has already passed"));
+        }
+        guard::attach(dir, &process_name(e.vm().id), pid, until).await.map_err(|e| Error::conflict(format!("{e:#}")))?;
+        *e.ha.until.lock().unwrap() = Some(until);
+        Ok(())
+    }
+
+    pub async fn ha_extend(self: &Arc<Self>, id: u32, epoch: u64, until: u64) -> Result<()> {
+        self.protect(id, epoch, Some(until)).await
+    }
+
+    /// Only the mark, if it is off: whatever runs goes on as it was.
+    pub async fn ha_mark(self: &Arc<Self>, id: u32, epoch: u64) -> Result<()> {
+        self.protect(id, epoch, None).await
+    }
+
+    async fn protect(self: &Arc<Self>, id: u32, epoch: u64, until: Option<u64>) -> Result<()> {
+        if !guard::available() {
+            return Err(Error::conflict(guard::MISSING));
+        }
+        let _turn = self.ha.turn(id).await?;
+        let e = self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
+        let r = self.record_of(&e);
+        Self::open_epoch(&r, epoch)?;
+        if e.is_leaving() {
+            return Err(Error::conflict("It is being moved"));
+        }
+        if until.is_some_and(|u| guard::now() >= u) {
+            return Err(Error::conflict("That deadline has already passed"));
+        }
+        if let Some((rt, until)) = e.runtime().filter(|_| r.marked).zip(until) {
+            // Without waiting for whatever is being done with the machine: that may take longer.
+            let Some(told) = guard::ask(&self.vm_dir(id), guard::Ask::Extend { until }).await?.filter(|t| t.pid == rt.pid) else {
+                return Err(Error::conflict("It has no guard, so it is ending"));
+            };
+            *e.ha.until.lock().unwrap() = Some(told.until);
+            if r.epoch != epoch {
+                self.change_record(&e, |r| r.epoch = epoch)?;
+            }
+            self.share_soon(&e);
+            return Ok(());
+        }
+        // From here on it may not be started by anybody else, so nobody may be doing it now.
+        let _op = tokio::time::timeout(TURN, e.op.lock()).await.map_err(|_| Error::conflict("Something is being done with this machine: it is protected as soon as it ends"))?;
+        self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
+        if e.is_leaving() {
+            return Err(Error::conflict("It is being moved"));
+        }
+        if until.is_none() && e.runtime().is_some() {
+            return Err(Error::conflict("It is running"));
+        }
+        // The other nodes would be told of the place that it is about to leave.
+        if e.busy.lock().unwrap().as_ref().is_some_and(|b| b.job == backup::Job::Move) {
+            return Err(Error::conflict("A disk of this machine is being moved: it is protected as soon as it ends"));
+        }
+        let _told = self.announce(&e, epoch).await;
+        // What other nodes read has to be right before any of them may use it.
+        self.publish(&e, epoch).await.map_err(|e| Error::conflict(e.message))?;
+        if let Some((rt, until)) = e.runtime().zip(until) {
+            self.guard(&e, &self.vm_dir(id), rt.pid, until).await?;
+        }
+        self.change_record(&e, |r| (r.marked, r.epoch, r.leaving, r.moved) = (true, epoch, None, None))?;
+        self.cancel_autostart(id);
+        Ok(())
+    }
+
+    /// Tells the other nodes whose cards those of this machine are before it counts as protected.
+    /// If this node failed in between, they would keep its cards for it until its silence is long
+    /// enough. Whoever does not answer in time is told later, like any other change.
+    async fn announce(self: &Arc<Self>, e: &Entry, epoch: u64) -> Option<Announced<'_>> {
+        let vm = e.vm();
+        let shared = vm.settings.networks.iter().any(|c| matches!(&c.network, Network::Named { network, .. } if self.shared_id(network).is_some()));
+        if !shared || self.ha.epoch_of(&vm) == Some(epoch) {
+            return None;
+        }
+        self.ha.announced.lock().unwrap().insert(vm.id, epoch);
+        let told = Announced(self, vm.id);
+        let this = self.clone();
+        // Apart, because an order to the network module is not left half done.
+        let all = tokio::spawn(async move {
+            if let Err(e) = this.sync_ports().await {
+                eprintln!("Warning: cannot check the ports of the machines. {}", e.message);
+            }
+            this.tell_all().await;
+        });
+        let _ = tokio::time::timeout(TELL, all).await;
+        Some(told)
+    }
+
+    pub async fn ha_shutdown(&self, id: u32) -> Result<()> {
+        let e = self.entry(id)?;
+        if e.runtime().is_none() {
+            return Err(Error::conflict("It is not running"));
+        }
+        self.ask_to_leave(&e).await.map(|_| ())
+    }
+
+    /// Once it answers, it is off, and no order of that epoch or a lower one will start it.
+    pub async fn ha_stop(&self, id: u32, epoch: u64) -> Result<bool> {
+        let _turn = self.ha.turn(id).await?;
+        let Ok(e) = self.entry(id) else {
+            // It may run here in a moment, without any order.
+            if self.arriving().iter().any(|v| v.id == id) {
+                return Err(Error::conflict("It is being moved here"));
+            }
+            let r = self.ha.of(id, None);
+            if r.epoch > epoch {
+                return Err(Error::conflict("It has a higher epoch"));
+            }
+            if r.epoch < epoch {
+                let old = self.ha.records.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                self.ha.save(id, Record { epoch, ..old })?;
+            }
+            return Ok(false);
+        };
+        let r = self.record_of(&e);
+        if r.epoch > epoch {
+            return Err(Error::conflict("It has a higher epoch"));
+        }
+        if e.is_leaving() {
+            return Err(Error::conflict("It is being moved"));
+        }
+        if r.epoch < epoch {
+            self.change_record(&e, |r| r.epoch = epoch)?;
+        }
+        let mut ended = false;
+        // A person may be starting it, if it was not marked. That ends sooner or later.
+        for _ in 0..3 {
+            if let Some(rt) = e.runtime() {
+                e.ha.expect(Some(Off::Ended));
+                self.end_now(&e, rt.pid).await?;
+                ended = true;
+            }
+            if let Ok(_op) = tokio::time::timeout(TURN, e.op.lock()).await
+                && e.runtime().is_none()
+            {
+                return Ok(ended);
+            }
+        }
+        Err(anyhow::anyhow!("It is not known yet whether it is off").into())
+    }
+
+    /// Without asking the guest or QEMU.
+    async fn end_now(&self, e: &Entry, pid: u32) -> Result<()> {
+        for i in 0..100 {
+            if self.probe(pid).is_none() {
+                self.clear_runtime(e, pid);
+                return Ok(());
+            }
+            if i % 20 == 0
+                && let Some(p) = self.sys.lock().unwrap().process(Pid::from_u32(pid))
+            {
+                p.kill();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(anyhow::anyhow!("QEMU process {pid} does not exit").into())
+    }
+
+    pub async fn ha_free(self: &Arc<Self>, id: u32, epoch: u64) -> Result<bool> {
+        let _turn = self.ha.turn(id).await?;
+        let r = match self.entry(id) {
+            Ok(e) => self.record_of(&e),
+            Err(_) => self.ha.records.lock().unwrap().get(&id).cloned().unwrap_or_default(),
+        };
+        if r.epoch > epoch {
+            return Err(Error::conflict("It has a higher epoch"));
+        }
+        let Ok(e) = self.entry(id) else {
+            // An order from before the move must not erase its trace.
+            if r.moved.is_none() || epoch > r.epoch {
+                self.ha.save(id, Record { epoch, moved: None, marked: false, ..r })?;
+            }
+            return Ok(false);
+        };
+        // If this ends halfway, it is off sooner than expected, and not the other way round.
+        self.change_record(&e, |r| (r.marked, r.epoch) = (false, epoch))?;
+        let dir = self.vm_dir(id);
+        if let Some(rt) = e.runtime()
+            && guard::ask(&dir, guard::Ask::Release).await?.is_none_or(|t| t.pid == rt.pid)
+        {
+            *e.ha.until.lock().unwrap() = None;
+        }
+        let this = self.clone();
+        tokio::spawn(async move { this.check_owner(&e).await });
+        Ok(r.marked)
+    }
+
+    /// Returns once it has begun: the list says how it goes.
+    pub async fn ha_migrate(self: &Arc<Self>, tasks: &Arc<Tasks>, id: u32, to: u64, name: &str) -> Result<()> {
+        let _turn = self.ha.turn(id).await?;
+        let e = self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
+        let r = self.record_of(&e);
+        if r.marked || e.ha.has_deadline() {
+            return Err(Error::conflict("It has a deadline: remove it first"));
+        }
+        if e.runtime().is_none() || e.is_leaving() {
+            return Err(Error::conflict("It is not running, or it is already being moved"));
+        }
+        let node = self.paired(name)?.fingerprint;
+        self.change_record(&e, |r| (r.leaving, r.note, r.moved) = (Some((to, node.clone())), String::new(), None))?;
+        e.ha.departing.store(true, Ordering::SeqCst);
+        let this = self.clone();
+        tasks.spawn("move for maintenance", Some(id), "oxhive", async move {
+            let done = this.migrate(id, Trip { node, limit_mib: None, patience_secs: None, location: None, stay: true }).await;
+            if let Err(err) = &done {
+                let _ = this.change_record(&e, |r| r.note = err.message.clone());
+            }
+            e.ha.departing.store(false, Ordering::SeqCst);
+            done
+        });
+        Ok(())
+    }
+
+    // ---- What others tell ----
+
+    /// While other nodes may start it, they have to find its disks where they were told.
+    pub(super) fn require_unshared(&self, e: &Entry) -> Result<()> {
+        if e.ha.is_marked() && self.record_of(e).shared.is_some() {
+            return Err(Error::conflict("Other nodes may start this machine from where its disks are: remove its protection before moving them"));
+        }
+        Ok(())
+    }
+
+    /// Before a machine goes to another node, whoever asked for it.
+    pub(super) async fn may_leave(&self, e: &Entry) -> Result<()> {
+        if e.ha.is_marked() {
+            return Err(Error::conflict("This machine is protected by high availability: move it by putting this node in maintenance, or remove its protection first"));
+        }
+        self.withdraw(e).await
+    }
+
+    /// It is already another node's, and everything about it here is about to go.
+    pub(super) fn has_left(&self, id: u32, node: &str) {
+        let Ok(e) = self.entry(id) else { return };
+        let (vm, r) = (e.vm(), self.record_of(&e));
+        let trace = |(to, _): (u64, String)| Trace { to, name: vm.settings.name.clone(), cpu: vm.settings.cores, memory_mib: vm.settings.memory_mib };
+        let moved = r.leaving.clone().filter(|(_, n)| n == node).map(trace);
+        if (moved.is_some() || r.shared.is_some())
+            && let Err(e) = self.ha.save(id, Record { moved, leaving: None, shared: None, marked: false, ..r })
+        {
+            eprintln!("Warning: machine {id}: {}", e.message);
+        }
+    }
+
+    /// Its QEMU is gone: why, as far as it can be known.
+    pub(super) fn has_ended(&self, e: &Entry) {
+        let until = e.ha.until.lock().unwrap().take();
+        let hint = e.ha.hint.lock().unwrap().take();
+        let late = until.is_some_and(|u| guard::now() + 200 >= u);
+        let back = e.guest.returning.load(Ordering::SeqCst);
+        let why = if back || late { Off::Ended } else { hint.unwrap_or(Off::Crashed) };
+        if !e.ha.is_marked() {
+            return;
+        }
+        if late {
+            self.tell(actions::DEADLINE, e.vm().id, None);
+        }
+        let log = || last_line(&std::fs::read(self.vm_dir(e.vm().id).join("qemu.log")).unwrap_or_default());
+        let note = if why == Off::Crashed { log() } else { String::new() };
+        if let Err(err) = self.change_record(e, |r| (r.why, r.note) = (why, note)) {
+            eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
+        }
+    }
+
+    /// Of a machine that a previous server left running.
+    pub(super) async fn adopt_guard(&self, e: &Entry) {
+        let (Some(rt), dir) = (e.runtime(), self.vm_dir(e.vm().id)) else { return };
+        for _ in 0..3 {
+            match guard::ask(&dir, guard::Ask::Status).await {
+                Ok(Some(t)) if t.pid == rt.pid => {
+                    *e.ha.until.lock().unwrap() = Some(t.until);
+                    return;
+                }
+                // The previous server ended between starting it and giving it a guard: its guest
+                // has not run yet, and must not.
+                Ok(_) if e.ha.is_marked() => {
+                    eprintln!("Machine {} is protected but has no guard: ending it", e.vm().id);
+                    e.ha.expect(Some(Off::Ended));
+                    if let Err(err) = self.end_now(e, rt.pid).await {
+                        eprintln!("Warning: {}", err.message);
+                    }
+                    return;
+                }
+                Ok(_) => return,
+                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

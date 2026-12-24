@@ -4,8 +4,8 @@ Keeps the protected machines running, on another node if theirs is lost, **never
 once**, and empties a node before its maintenance. The design, what is really protected and the limits
 are in [docs/HA.md](../../docs/HA.md).
 
-> `oxhive-vm` does not have the API this module needs yet, so for now it protects nothing: it says
-> that the VM manager does not answer as expected.
+> Only on Linux, and only machines whose disks are in a storage location that other nodes also have can
+> start on another one. The page *Availability* of the web interface says which ones could now.
 
 ```sh
 oxhive-ha serve [--data DIR] [--listen 127.0.0.1:8095] [--vm 127.0.0.1:8080] [--supervised]
@@ -29,6 +29,7 @@ Loopback only, with `Authorization: Bearer` and the token in `DIR/ha/api.token`.
 | `PUT /v1/machines/{id}/wanted` | `{"running":true}` | Starts it or shuts it down. It also clears its failures |
 | `POST /v1/maintenance/plan` | | What emptying this node would take. Touches nothing |
 | `POST /v1/maintenance` | `{"plan":"id","accept_risk":false}` | Carries out the plan that was seen |
+| `POST /v1/maintenance/{node}/restart` | `{"machine":100}` | Lets the machine that waits be shut down and started elsewhere |
 | `DELETE /v1/maintenance/{node}` | | Ends or cancels the maintenance of any node |
 
 A change is accepted when the cluster has saved it; `GET /v1/ha` tells how it goes. Errors: `409` with
@@ -37,5 +38,6 @@ the reason, `504` if it is not known whether it was saved, `401`.
 ## Tests
 
 `cargo test -p oxhive-ha` simulates thousands of clusters with failures, checks that breaking any of the
-rules is noticed, and starts three real nodes. See
+rules is noticed, and starts three real nodes. With QEMU, KVM and
+binutils, `python3 tests/real/run.py DIR_OF_THE_EXECUTABLES` does it with real machines. See
 [how it is tested](../../docs/HA.md#how-it-is-tested).

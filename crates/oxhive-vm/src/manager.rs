@@ -24,7 +24,9 @@ use tokio::process::Command;
 
 mod autostart;
 mod backup;
+mod brake;
 mod guest;
+mod ha;
 mod host;
 mod import;
 mod measure;
@@ -33,12 +35,16 @@ mod move_disk;
 mod ports;
 mod second_copy;
 mod security;
+mod shared_copy;
 pub mod shared;
 mod storage;
 mod template;
+#[cfg(test)]
+mod tests;
 mod trial;
 mod vault;
 pub use backup::Policy;
+pub use brake::stand_guard;
 pub use host::Limits;
 pub use import::{NewImport, check_image_name};
 pub use migrate::Trip;
@@ -105,6 +111,8 @@ struct Entry {
     /// Set while it is being moved to or from another node.
     moving: Mutex<Option<Arc<migrate::Move>>>,
     guest: guest::Guest,
+    /// What high availability knows of it.
+    ha: ha::Mine,
     meter: measure::Meter,
 }
 
@@ -147,6 +155,8 @@ pub struct VmView {
     tpm_lost: bool,
     /// The move to or from another node, until it is settled.
     migration: Option<Value>,
+    /// By high availability, which is the only one that starts it.
+    protected: bool,
 }
 
 impl VmView {
@@ -204,6 +214,7 @@ pub struct Manager {
     pub nodes: Nodes,
     moves: Mutex<BTreeMap<String, Arc<migrate::Move>>>,
     ports: ports::Ports,
+    ha: ha::Ha,
     shared: shared::Shared,
     on_release: std::sync::OnceLock<Release>,
     meter: measure::Meter,
@@ -232,7 +243,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), guest: Default::default(), meter: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), guest: Default::default(), meter: Default::default(), ha: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -317,6 +328,8 @@ impl Manager {
             vms.insert(id, Entry::new(vm, rt));
         }
         migrate::attach(&moves, &vms);
+        let ha = ha::Ha::load(&data)?;
+        ha.attach(&vms);
         let shared = shared::Shared::load(&data)?;
         Ok(Arc::new(Self {
             nodes: Nodes::load(&data)?,
@@ -338,6 +351,7 @@ impl Manager {
             autostart: Default::default(),
             storage,
             ports: Default::default(),
+            ha,
             shared,
             on_release: Default::default(),
             meter: Default::default(),
@@ -356,6 +370,18 @@ impl Manager {
     fn entry(&self, id: u32) -> Result<Arc<Entry>> {
         let vms = self.vms.read().unwrap();
         vms.get(&id).cloned().ok_or_else(|| Error::not_found(format!("Machine {id} does not exist")))
+    }
+
+    /// Whether it is still the one that has its number.
+    fn is_current(&self, e: &Entry) -> bool {
+        self.entry(e.vm().id).is_ok_and(|x| std::ptr::eq(&*x, e))
+    }
+
+    /// Its turn to be changed. While this waited it may have been deleted, and its number may be of
+    /// another machine by now.
+    async fn turn_of<'a>(&self, e: &'a Entry) -> Result<tokio::sync::MutexGuard<'a, ()>> {
+        let op = e.op.lock().await;
+        if self.is_current(e) { Ok(op) } else { Err(Error::not_found(format!("Machine {} does not exist", e.vm().id))) }
     }
 
     fn entries(&self) -> Vec<Arc<Entry>> {
@@ -391,6 +417,7 @@ impl Manager {
             security_fixed: self.security_fixed(vm.id),
             tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
             migration: entry.migration(self),
+            protected: entry.ha.is_marked(),
             vm,
         }
     }
@@ -459,6 +486,7 @@ impl Manager {
             let dir = self.vm_dir(entry.vm().id);
             let _ = std::fs::remove_file(dir.join("runtime.json"));
             *rt = None;
+            self.has_ended(entry);
             entry.forget_guest();
             self.check_ports();
             entry.tpm_lost.store(false, Ordering::Relaxed);
@@ -472,6 +500,11 @@ impl Manager {
     async fn refresh(&self, entry: &Entry) {
         let Some(rt) = entry.runtime() else { return };
         let Some((cpu, memory, started)) = self.probe(rt.pid) else {
+            // The last thing it said, if nobody has read it.
+            // Whoever is using the connection will soon find that nobody answers.
+            if entry.ha.is_marked() && let Ok(mut c) = tokio::time::timeout(Duration::from_secs(5), entry.qmp.lock()).await && c.switched_off().await {
+                entry.ha.expect(Some(ha::Off::Asked));
+            }
             return self.clear_runtime(entry, rt.pid);
         };
         let vm = entry.vm();
@@ -514,13 +547,18 @@ impl Manager {
     async fn adopt_one(&self, e: &Entry) {
         if let Some(rt) = e.runtime() {
             if self.probe(rt.pid).is_none() {
+                // It ended while nobody was looking.
+                e.ha.expect(Some(ha::Off::Idle));
                 self.clear_runtime(e, rt.pid);
             } else if let Ok(v) = e.qmp("query-name", None).await
                 && v["name"] != process_name(e.vm().id)
             {
                 self.clear_runtime(e, rt.pid);
+            } else if let Err(err) = e.unbrake().await {
+                eprintln!("Warning: machine {}: {err:#}", e.vm().id);
             }
         }
+        self.adopt_guard(e).await;
         // A backup or a move that the previous server left halfway.
         let _op = e.op.lock().await;
         if e.require_idle().is_ok()
@@ -649,7 +687,7 @@ impl Manager {
     pub async fn update(&self, id: u32, mut settings: Settings, wait: bool) -> Result<()> {
         settings.validate()?;
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         e.require_not_handed()?;
         self.require_free(&e)?;
         let vm = e.vm();
@@ -685,11 +723,7 @@ impl Manager {
 
     pub async fn delete(self: &Arc<Self>, id: u32) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
-        // Another deletion may have gone first, and its number may be of another machine by now.
-        if !Arc::ptr_eq(&self.entry(id)?, &e) {
-            return Err(Error::conflict(format!("Machine {id} was deleted, and another one has its number now")));
-        }
+        let _op = self.turn_of(&e).await?;
         e.require_stopped()?;
         self.require_unlinked(id)?;
         e.require_settled()?;
@@ -718,7 +752,7 @@ impl Manager {
     pub async fn add_disk(self: &Arc<Self>, id: u32, disk: NewDisk) -> Result<()> {
         disk.at(None).validate()?;
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         e.require_stopped()?;
         self.require_free(&e)?;
         let mut vm = e.vm();
@@ -732,7 +766,7 @@ impl Manager {
 
     pub async fn resize_disk(&self, id: u32, index: usize, size_gib: u64) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         e.require_stopped()?;
         self.require_free(&e)?;
         let mut vm = e.vm();
@@ -780,7 +814,7 @@ impl Manager {
 
     async fn power_on(self: &Arc<Self>, id: u32, automatic: bool) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         if e.runtime().is_some() {
             return if automatic { Ok(()) } else { Err(Error::conflict("The machine is already running")) };
         }
@@ -788,19 +822,35 @@ impl Manager {
         if automatic && !self.is_waiting(id) {
             return Err(Error::conflict("Automatic start cancelled"));
         }
-        e.require_idle()?;
-        self.release(&e).await?;
+        e.require_ours()?;
+        e.require_sole()?;
+        self.bring_up(&e, None).await
+    }
+
+    /// With `op` held. A protected machine comes with its deadline, and nobody else starts it.
+    async fn bring_up(self: &Arc<Self>, e: &Arc<Entry>, until: Option<u64>) -> Result<()> {
+        let id = e.vm().id;
+        e.require_idle_disks()?;
+        self.release(e).await?;
         // It may have been deleted while we waited for our turn.
         self.entry(id)?;
-        self.require_free(&e)?;
+        self.require_free(e)?;
         let mut vm = e.vm();
-        if let Some(next) = vm.next.take() {
-            let ready = next.validate().and_then(|_| self.check_iso(&next)).and_then(|_| self.check_security(&next));
-            ready.map_err(|e| Error { message: format!("The settings that were waiting for this start cannot be used: {}. Change them in its settings", e.message), ..e })?;
-            vm.settings = next;
-            self.save(&e, vm.clone())?;
+        if let Some(next) = vm.next.clone() {
+            match next.validate().and_then(|_| self.check_iso(&next)).and_then(|_| self.check_security(&next)) {
+                Ok(_) => {
+                    (vm.settings, vm.next) = (next, None);
+                    self.save(e, vm.clone())?;
+                }
+                // Its node failed: better as it was than not at all. The change goes on waiting.
+                Err(x) if until.is_some() => eprintln!("Warning: machine {id} starts without the change that was waiting: {}", x.message),
+                Err(x) => return Err(Error { message: format!("The settings that were waiting for this start cannot be used: {}. Change them in its settings", x.message), ..x }),
+            }
         }
-        self.settle_macs(&e, &mut vm)?;
+        // A protected one is known to be the only one: the card that others remember is its own.
+        if until.is_none() {
+            self.settle_macs(e, &mut vm)?;
+        }
         self.check_iso(&vm.settings)?;
         self.check_security(&vm.settings)?;
         for f in vm.settings.forwards() {
@@ -816,28 +866,21 @@ impl Manager {
 
         let drives = self.drives(&vm).await?;
         let dir = self.vm_dir(id);
-        if vm.settings.firmware == Firmware::Uefi {
-            let (_, template) = self.firmware(&vm.settings)?;
-            let vars = qemu::vars_path(&dir);
-            if !vars.exists() {
-                // By content rather than copy(): the template may be read-only.
-                write_atomic(&vars, &qemu::template(template)?)?;
-            }
-        }
+        self.prepare_firmware(&vm.settings, &dir)?;
         if let Some(g) = &vm.guest {
             write_atomic(&qemu::seed_path(&dir), &g.disc(&vm))?;
         }
         let _ports = self.plug(&mut vm).await?;
         for _ in 0..4 {
-            match self.launch(&e, &vm, &dir, &drives).await {
+            match self.launch(e, &vm, &dir, &drives, until).await {
                 Err(err) if port_taken(&err.message) => {}
                 done => return done,
             }
         }
-        self.launch(&e, &vm, &dir, &drives).await
+        self.launch(e, &vm, &dir, &drives, until).await
     }
 
-    async fn launch(self: &Arc<Self>, e: &Arc<Entry>, vm: &Vm, dir: &Path, drives: &[qemu::Drive]) -> Result<()> {
+    async fn launch(self: &Arc<Self>, e: &Arc<Entry>, vm: &Vm, dir: &Path, drives: &[qemu::Drive], until: Option<u64>) -> Result<()> {
         let endpoint = Self::endpoint_in(dir, "qmp.sock")?;
         let log_path = dir.join("qemu.log");
         let log = std::fs::File::create(&log_path)?;
@@ -847,6 +890,11 @@ impl Manager {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
+        if until.is_some() {
+            // Its guest does not run until it has a guard.
+            cmd.arg("-S");
+        }
+        e.ha.expect(None);
         qemu::detach(&mut cmd);
         let tpm = match &self.tools.swtpm {
             Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, dir).await?),
@@ -870,12 +918,18 @@ impl Manager {
             }
             // By name: if its port was taken, whoever answers there may be another machine.
             if e.qmp("query-name", None).await.is_ok_and(|v| v["name"] == process_name(vm.id)) {
+                if let Some(until) = until && let Err(err) = self.let_go(e, dir, pid, until).await {
+                    let _ = child.kill().await;
+                    break err.message;
+                }
                 if let Some(t) = tpm {
                     t.keep();
                 }
                 let (this, e2) = (self.clone(), e.clone());
                 tokio::spawn(async move {
-                    let _ = child.wait().await;
+                    if child.wait().await.is_ok_and(|s| s.success()) {
+                        e2.ha.expect(Some(ha::Off::Asked));
+                    }
                     this.clear_runtime(&e2, pid);
                 });
                 self.refresh(e).await;
@@ -896,13 +950,15 @@ impl Manager {
         let e = self.entry(id)?;
         let was_waiting = self.cancel_autostart(id);
         e.guest.returning.store(false, Ordering::SeqCst);
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         e.require_not_handed()?;
         let rt = match e.runtime() {
             Some(rt) => rt,
             None if was_waiting => return Ok(()),
             None => return Err(Error::conflict("The machine is already stopped")),
         };
+        e.ha.expect(None);
+        e.ha.expect(Some(ha::Off::Asked));
         self.power_off(&e, &rt).await
     }
 
@@ -931,7 +987,7 @@ impl Manager {
         let was_waiting = self.cancel_autostart(id);
         e.guest.returning.store(false, Ordering::SeqCst);
         // An automatic start under way has to finish before we know whether it runs.
-        let runtime = { let _op = e.op.lock().await; e.runtime() };
+        let runtime = { let _op = self.turn_of(&e).await?; e.runtime() };
         let pid = match runtime {
             Some(rt) => rt.pid,
             None if was_waiting => return Ok(()),
@@ -946,9 +1002,12 @@ impl Manager {
     /// Simple QMP commands: `stop`, `cont`, `system_reset`.
     pub async fn command(self: &Arc<Self>, id: u32, cmd: &str) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         // Pausing or resuming would confuse who has to do it when the machine is handed over.
         if matches!(cmd, "stop" | "cont") { e.require_here() } else { e.require_not_handed() }?;
+        if cmd == "cont" && e.ha.is_marked() && !e.ha.has_deadline() {
+            return Err(Error::conflict("This protected machine has no guard, so it cannot go on"));
+        }
         e.qmp(cmd, None).await?;
         self.refresh(&e).await;
         if cmd == "cont" {
@@ -971,7 +1030,7 @@ impl Manager {
 
     pub async fn snapshots(&self, id: u32) -> Result<Vec<Snapshot>> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         if e.vm().disks.is_empty() {
             return Ok(vec![]);
         }
@@ -1015,7 +1074,7 @@ impl Manager {
     /// For a running machine it says how its disks were caught.
     pub async fn snapshot_create(&self, id: u32, name: &str) -> Result<Option<String>> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         let disks = self.snapshot_presence(&e, name).await?;
         if disks.iter().any(|(_, has)| *has) {
             return Err(Error::conflict(format!("Snapshot {name} already exists")));
@@ -1056,7 +1115,7 @@ impl Manager {
 
     pub async fn snapshot_rollback(&self, id: u32, name: &str) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         e.require_stopped()?;
         let disks = self.snapshot_presence(&e, name).await?;
         if !disks.iter().all(|(_, has)| *has) {
@@ -1081,7 +1140,7 @@ impl Manager {
 
     pub async fn snapshot_delete(&self, id: u32, name: &str) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = e.op.lock().await;
+        let _op = self.turn_of(&e).await?;
         let disks = self.snapshot_presence(&e, name).await?;
         if !disks.iter().any(|(_, has)| *has) {
             return Err(Error::not_found(format!("Snapshot {name} does not exist")));

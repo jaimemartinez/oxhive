@@ -183,9 +183,10 @@ async fn a_node_reaches_only_what_its_role_allows() {
         ("POST", "/nodes") | (_, "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
         ("GET", "/vms/{id}/screen" | "/backups/{backup}/trial/screen") => "nyy",
         ("GET", "/imports" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools") => "nny",
-        ("GET", _) | (_, "/networks/explain") => "yyy",
+        ("GET", _) | (_, "/networks/explain" | "/advice/what-if") => "yyy",
         (_, "/alerts/destinations/{name}/test") => "nny",
-        (_, p) if p.starts_with("/alerts/") => "nyy",
+        (_, "/advice/settings") => "nny",
+        (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nyy",
         (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/move/cancel") => "nny",
         (_, p) if p.starts_with("/vms/{id}/migrate") => "nny",
         (_, p) if p.starts_with("/vms/{id}/") => "nyy",
@@ -236,7 +237,7 @@ async fn an_origin_that_lies_gets_no_further() {
     assert!(ask("DELETE /api/vms/100", admin).await.starts_with("HTTP/1.1 403"));
     // Neither the password form, nor the pages, nor a third node, nor a way around the table.
     let through = format!("GET /api/at/{}/vms", c.fingerprint());
-    for line in ["POST /api/login", "GET /api/login/company", "POST /api/login/company", "GET /api/login/company/callback", "GET /api/oidc", "PUT /api/oidc", "POST /api/oidc/check", "DELETE /api/users/ana/company", "GET /", "GET /app.js", "GET /watch/state", "GET /api/users", "POST /api/nodes", "GET /api/fleet", &through, "GET /api//users", "GET /api/vms/../users", "GET /api/vms/%2e%2e/users", "PATCH /api/vms/100"] {
+    for line in ["POST /api/login", "GET /api/login/company", "POST /api/login/company", "GET /api/login/company/callback", "GET /api/oidc", "PUT /api/oidc", "POST /api/oidc/check", "DELETE /api/users/ana/company", "GET /", "GET /app.js", "GET /watch/state", "GET /ha/machines", "POST /ha/machines/100/start", "GET /api/users", "POST /api/nodes", "GET /api/fleet", &through, "GET /api//users", "GET /api/vms/../users", "GET /api/vms/%2e%2e/users", "PATCH /api/vms/100"] {
         let r = ask(line, admin).await;
         assert!(r.starts_with("HTTP/1.1 404") && r.contains("does not do this for others"), "{line}: {r}");
     }

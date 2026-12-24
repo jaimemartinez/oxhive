@@ -375,6 +375,27 @@ impl Repo {
         self.write(&self.manifest_path(&b.id)?, &bytes)
     }
 
+    /// A name for a new record. Until what is returned goes away nobody else takes it, not even
+    /// another server that shares the folder and has a machine with the same number.
+    fn take_name(&self, first: &str) -> Result<(String, Taken)> {
+        for n in 1..=1000 {
+            let id = if n == 1 { first.to_string() } else { format!("{first}-{n}") };
+            let taken = self.dir.join("tmp").join(format!("{id}.name"));
+            match OpenOptions::new().write(true).create_new(true).open(&taken) {
+                Ok(_) => {}
+                // On Windows, one that is being deleted is denied.
+                Err(e) if n < 1000 && [ErrorKind::AlreadyExists, ErrorKind::PermissionDenied].contains(&e.kind()) => continue,
+                Err(e) => return Err(e).context("cannot write in the repository"),
+            }
+            let taken = Taken(taken);
+            // Whoever had it before has already written its record.
+            if !self.manifest_path(&id)?.try_exists()? {
+                return Ok((id, taken));
+            }
+        }
+        bail!("no name is free for the backup")
+    }
+
     fn verified(&self, id: &str) -> Option<Verified> {
         let mut b = fs::read(self.dir.join("verified").join(format!("{id}.json"))).ok()?;
         if let Some(k) = &self.keys {
@@ -456,16 +477,11 @@ impl Repo {
         w.sync()?;
         let created = now();
         // The name of a file cannot be encrypted, so it must not tell whose backup it is.
-        let mut id = match &self.keys {
+        let first = match &self.keys {
             Some(_) => format!("{created}-{}", hex(&random::<8>()?)),
             None => format!("{}-{created}", meta.owner),
         };
-        for n in 2.. {
-            if !self.manifest_path(&id)?.exists() {
-                break;
-            }
-            id = format!("{}-{created}-{n}", meta.owner);
-        }
+        let (id, _name) = self.take_name(&first)?;
         let b = Backup { format: self.format(), id, created, meta, disks, read, added: w.added, origin: None };
         self.write_record(&b)?;
         Ok(b)
@@ -574,6 +590,15 @@ impl Repo {
             fs::remove_file(f?.path())?;
         }
         Ok(Some(freed))
+    }
+}
+
+/// The name of a record that is about to be written. `clean` deletes those that a death left.
+struct Taken(PathBuf);
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 

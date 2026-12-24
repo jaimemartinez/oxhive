@@ -325,6 +325,10 @@ pub struct Card {
     /// Node to which it is moving.
     #[serde(default)]
     pub moving_to: Option<String>,
+    /// Of a protected machine: each start has a higher one, and is not given until the previous
+    /// one is over (docs/HA.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
 }
 
 impl Card {
@@ -343,7 +347,8 @@ pub struct Claim<'a> {
 
 /// Which cards and addresses are whose. Whoever had one keeps it until it lets go of it, says that
 /// it is on its way to the other, or is not heard: nobody takes the traffic of a machine by saying
-/// that it is theirs.
+/// that it is theirs. A protected machine that was started again elsewhere does not wait for that
+/// silence: its card says a higher epoch than the one that its holder said.
 #[derive(Clone, Debug, Default)]
 pub struct Holders {
     macs: BTreeMap<String, String>,
@@ -361,10 +366,14 @@ impl Holders {
         }
         self.macs.retain(|m, _| by_mac.contains_key(m.as_str()));
         let mut good: Vec<(&Claim, &Card)> = vec![];
-        for (mac, who) in &by_mac {
+        for (mac, who) in &mut by_mac {
+            let last = who.iter().filter_map(|(_, c)| c.epoch).max();
+            let over = who.iter().any(|(_, c)| c.epoch.is_some() && c.epoch < last);
+            who.retain(|(_, c)| c.epoch.is_none() || c.epoch == last);
             let of = |node: &str| who.iter().find(|(c, _)| c.node == node);
             let first = who.iter().find(|(_, card)| card.moving_to.as_deref().is_some_and(|to| of(to).is_some())).or(who.first());
             let known = self.macs.get(*mac).and_then(|n| of(n));
+            let first = who.iter().find(|(_, c)| over && c.epoch == last).or(first);
             let holder = match known {
                 Some(h) if h.0.heard => h,
                 // Not heard: another one that is takes over, if there is one.
@@ -452,6 +461,13 @@ mod tests {
         assert_eq!(compare(&one, &last), Order::Conflict, "too far behind to know");
     }
 
+    /// Nodes compare their versions by it, also those that are not updated yet: a new field that is
+    /// empty is left out (`skip_serializing_if`), or every network would seem to be changed.
+    #[test]
+    fn the_hash_of_what_there_is_today_never_changes() {
+        assert_eq!(definition().hash(), "b388e9ff9fe767fb16603cc3adb26a1d");
+    }
+
     #[test]
     fn no_part_of_the_range_is_ever_given_twice() {
         let d = definition();
@@ -527,7 +543,7 @@ mod tests {
     }
 
     fn card(mac: u8, ip: u8, to: Option<&str>) -> Card {
-        Card { mac: format!("52:54:00:00:00:{mac:02x}"), ips: vec![[10, 9, 0, ip].into()], any_address: false, name: "m".into(), moving_to: to.map(Into::into) }
+        Card { mac: format!("52:54:00:00:00:{mac:02x}"), ips: vec![[10, 9, 0, ip].into()], any_address: false, name: "m".into(), moving_to: to.map(Into::into), epoch: None }
     }
 
     #[test]
@@ -548,6 +564,14 @@ mod tests {
         // Its node went off and the machine was started on the other one.
         assert_eq!(who((true, &mine), (false, &mine)), ["a", "b"]);
         assert_eq!(who((true, &mine), (true, &mine)), ["a"], "it came back and no longer has it");
+        // A protected one that was started again: the last start counts, whoever is heard.
+        let told = |epoch| [Card { epoch: Some(epoch), ..card(1, 1, None) }];
+        assert_eq!(who((true, &told(5)), (true, &[])), ["a"]);
+        assert_eq!(who((true, &told(5)), (true, &told(6))), ["b"], "without waiting for the silence of the other one");
+        assert_eq!(who((true, &told(5)), (true, &told(6))), ["b"], "it woke up and does not know yet");
+        assert_eq!(who((true, &mine), (true, &told(9))), ["b"], "and it stays there");
+        assert_eq!(who((true, &mine), (true, &[])), ["a"]);
+        assert_eq!(who((true, &mine), (true, &told(9))), ["a"], "one that is not protected is never taken");
         // The address of another machine is not taken either.
         assert_eq!(who((true, &mine), (true, &other)), ["a"]);
         assert_eq!(who((true, &[]), (true, &other)), ["b"]);

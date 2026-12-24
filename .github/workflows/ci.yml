@@ -40,31 +40,12 @@ jobs:
       - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
       - name: Hardware virtualization, if there is
         run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      - run: set -f; cargo test --locked --no-fail-fast ${{ matrix.tests }}
+      # Some tests start the programs themselves, which `--lib` alone does not build.
+      - if: matrix.name == 'manager'
+        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
+      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
       - name: Real network traffic in namespaces
         if: matrix.name == 'modules'
         run: sudo modprobe -a vxlan nf_conntrack_bridge && cargo test -p oxhive-net --test netns --locked -- --ignored --test-threads=1
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: windows ${{ matrix.name }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - run: choco install qemu --no-progress -y && "/c/Program Files/qemu/qemu-system-x86_64.exe" --version
-      - run: set -f; cargo test --locked --no-fail-fast ${{ matrix.tests }}

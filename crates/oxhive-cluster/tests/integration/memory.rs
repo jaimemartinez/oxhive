@@ -15,6 +15,17 @@ use tokio::time::{sleep, timeout};
 const S: Duration = Duration::from_secs(1);
 const MS: Duration = Duration::from_millis(1);
 
+/// A slow computer loses its majority for a moment, and then it says that it does not know: ask again.
+async fn certain<T, F: Future<Output = Result<T, Failure>>>(ask: impl Fn() -> F) -> Result<T, Failure> {
+    let since = now();
+    loop {
+        match ask().await {
+            Err(Failure::Uncertain | Failure::NoQuorum) if now() < since.plus(20 * S) => sleep(50 * MS).await,
+            r => return r,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Links {
     nodes: Mutex<HashMap<u64, Weak<Node>>>,
@@ -211,7 +222,8 @@ async fn election_replication_and_restart() {
     };
     assert!(now() >= restarted.plus(2500 * MS), "handed over too early");
     assert!(new_lease.epoch > before.epoch);
-    assert!(matches!(b.nodes[&follower].renew("vm", before.epoch).await, Err(Failure::Rejection(_))));
+    let renewed = certain(|| b.nodes[&follower].renew("vm", before.epoch)).await;
+    assert!(matches!(renewed, Err(Failure::Rejection(_))), "{renewed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -361,7 +373,7 @@ async fn lagging_node_receives_a_snapshot() {
     b.links.isolate(lagging);
     let last = b.nodes[&lagging].metrics().last_log_index.unwrap();
     for i in 0..60 {
-        b.nodes[&leader].set_maintenance(leader, i % 2 == 0).await.unwrap();
+        certain(|| b.nodes[&leader].set_maintenance(leader, i % 2 == 0)).await.unwrap();
     }
     b.nodes[&leader].set_maintenance(lagging, true).await.unwrap();
     let purged = || b.nodes[&leader].metrics().purged.map_or(0, |l| l.index);

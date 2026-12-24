@@ -66,7 +66,7 @@ impl Default for Config {
             policy: Policy::default(),
             log: Log::default(),
             // The ones every node wants; the others need decisions of their own.
-            modules: [("vm", "oxhive-vm", 8080), ("watch", "oxhive-watch", 8094)]
+            modules: [("vm", "oxhive-vm", 8080), ("watch", "oxhive-watch", 8094), ("advice", "oxhive-advice", 8097)]
                 .map(|(name, command, port)| Module {
                     name: name.into(),
                     command: command.into(),
@@ -136,6 +136,14 @@ impl TryFrom<String> for HealthUrl {
     type Error = String;
     fn try_from(s: String) -> Result<Self, String> {
         Self::parse(&s).map_err(|e| format!("{e:#}"))
+    }
+}
+
+impl Module {
+    /// Without these, the protected machines of the node stop: they keep the priority that the
+    /// supervisor was given. The rest does not, and the machines least of all.
+    pub fn goes_first(&self) -> bool {
+        self.command.file_stem().is_some_and(|n| n == "oxhive-cluster" || n == "oxhive-ha")
     }
 }
 
@@ -262,6 +270,15 @@ mod tests {
             assert!(parse(&format!("{bad}{m}")).is_err(), "{bad}");
         }
         assert!(parse("modules=[]").is_err());
+    }
+
+    #[test]
+    fn only_the_consensus_and_the_availability_go_first() {
+        let c = parse(include_str!("../../../packaging/etc/oxhive.toml")).unwrap();
+        assert!(!c.modules.is_empty() && !c.modules.iter().any(Module::goes_first));
+        let first = |command: &str| Module { name: "x".into(), command: command.into(), args: vec![], env: BTreeMap::new(), health_url: None }.goes_first();
+        assert!(first("oxhive-cluster") && first("/usr/lib/oxhive/oxhive-ha") && first("oxhive-ha.exe"));
+        assert!(!first("oxhive-vm") && !first("/opt/oxhive-ha/other"));
     }
 
     #[test]

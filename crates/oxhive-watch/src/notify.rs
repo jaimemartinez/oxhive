@@ -65,6 +65,10 @@ pub fn subject(m: &Message) -> String {
 pub fn text(m: &Message) -> String {
     let mut out = String::new();
     for a in &m.alerts {
+        if a.status == "notice" {
+            out += &format!("{}\n\n{}\n\n", a.title, a.detail);
+            continue;
+        }
         let head = if a.status == "ended" { "ENDED" } else if a.severity == "critical" { "CRITICAL" } else { "WARNING" };
         out += &format!("{head}: {}\n{}\nSince {}", a.title, a.detail, utc(a.started));
         if let Some(t) = a.ended {

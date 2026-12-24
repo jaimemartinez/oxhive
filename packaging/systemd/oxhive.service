@@ -23,6 +23,14 @@ ManagedOOMPreference=avoid
 # Every machine uses several threads and files, and all of them count here.
 TasksMax=infinity
 LimitNOFILE=65536
+# The consensus and the high availability go before the machines, which are in this same control
+# group, so a weight here cannot tell them apart. The supervisor leaves this priority only to those
+# two modules, and starts the rest without it. On the disk it only counts with the bfq scheduler.
+Nice=-10
+# Twice any other service of the node. It also makes that priority count between processes of
+# different sessions, which the kernel could otherwise share out as equals.
+CPUWeight=200
+IOWeight=200
 
 # Data: only for this user, and the only place where it can write. For backups or storage
 # locations on other drives, add ReadWritePaths=-/their/folder with `systemctl edit oxhive`. With

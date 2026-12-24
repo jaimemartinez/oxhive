@@ -31,7 +31,7 @@ the guest did not answer.
 | 1 hour | 10 s | 360 points |
 | 1 day | 1 min | 1440 points |
 | 31 days | 10 min | the week as it is, 1008 points; the month by 30 min, 1488 |
-| 366 days | 2 h | by day (of UTC), 366 points |
+| 366 days | 2 h | by day (of UTC), 366 points. Whole, 4392 points, only through the API (`range=detail`): [the advice](ADVICE.md) needs it |
 
 Each step is a multiple of the previous one, and gives about as many points as a chart has pixels:
 more would not be seen, and fewer would hide something. The month is kept finer than it is drawn

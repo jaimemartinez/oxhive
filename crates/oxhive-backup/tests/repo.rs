@@ -141,3 +141,30 @@ fn rejects_ids_that_leave_the_repository() {
         assert!(r.get(id).is_err() && r.delete(id).is_err() && r.verify(id, &mut |_| Ok(())).is_err(), "{id}");
     }
 }
+
+/// Two servers that share the folder, each with a machine 100, and several backups at once in each.
+#[test]
+fn backups_of_the_same_second_do_not_replace_each_other() {
+    let d = Dir::new("same second");
+    let repos = [open(&d.0), open(&d.0)];
+    // So that only their records are new.
+    save(&repos[0], b"same");
+    let go = std::sync::Barrier::new(8);
+    let made: Vec<String> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..8)
+            .map(|n| {
+                let (r, go) = (&repos[n % 2], &go);
+                let one = move || {
+                    go.wait();
+                    save(r, b"same").id
+                };
+                s.spawn(move || (0..15).map(|_| one()).collect::<Vec<_>>())
+            })
+            .collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(made.iter().collect::<std::collections::HashSet<_>>().len(), made.len());
+    let (list, bad) = repos[0].list().unwrap();
+    assert_eq!((list.len(), bad.len()), (made.len() + 1, 0));
+    assert_eq!(fs::read_dir(d.0.join("tmp")).unwrap().count(), 0);
+}

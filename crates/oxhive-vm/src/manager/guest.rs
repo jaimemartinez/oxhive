@@ -258,7 +258,7 @@ impl Manager {
 
     /// Asks the guest to shut down: through its agent, which works even if it ignores the power
     /// button, or else with the button. Whether the agent took care of it.
-    async fn ask_to_leave(&self, e: &Entry) -> Result<bool> {
+    pub(super) async fn ask_to_leave(&self, e: &Entry) -> Result<bool> {
         if let Ok((ep, mut c)) = e.agent(&self.vm_dir(e.vm().id)).await {
             // It could not write anything while leaving.
             if c.call(&ep, "guest-fsfreeze-status", None, QUICK).await.is_ok_and(|v| v == "frozen") {
@@ -312,15 +312,22 @@ impl Manager {
     /// machine meanwhile.
     pub async fn reboot(self: &Arc<Self>, id: u32) -> Result<()> {
         let e = self.entry(id)?;
-        let pid = { let _op = e.op.lock().await; e.runtime() }.ok_or_else(|| Error::conflict("The machine is not running"))?.pid;
+        let pid = { let _op = self.turn_of(&e).await?; e.runtime() }.ok_or_else(|| Error::conflict("The machine is not running"))?.pid;
         e.guest.returning.store(true, Ordering::SeqCst);
+        e.ha.expect(Some(ha::Off::Ended));
         let left = self.leave(&e, pid, Duration::from_secs(120)).await;
         // Somebody started it, or switched it off for good, in the meantime.
         let ours = e.guest.returning.swap(false, Ordering::SeqCst);
         match left {
-            Ok(true) if ours => self.power_on(id, false).await,
+            // `oxhive-ha` starts it again.
+            Ok(true) if e.ha.is_marked() => Ok(()),
+            // Deleted while it shut down: its number may be of another one.
+            Ok(true) if ours && self.is_current(&e) => self.power_on(id, false).await,
             Ok(true) => Ok(()),
-            Ok(false) => Err(anyhow::anyhow!("The guest did not shut down within 120 s, so it was not started again; you can reset it").into()),
+            Ok(false) => {
+                e.ha.expect(None);
+                Err(anyhow::anyhow!("The guest did not shut down within 120 s, so it was not started again; you can reset it").into())
+            }
             Err(e) => Err(e),
         }
     }
@@ -344,7 +351,7 @@ impl Manager {
     pub async fn trim(&self, id: u32) -> Result<String> {
         let e = self.entry(id)?;
         let (ep, mut c) = {
-            let _op = e.op.lock().await;
+            let _op = self.turn_of(&e).await?;
             // During a backup, everything released would have to be set aside first.
             e.require_idle()?;
             if e.runtime().is_none() {

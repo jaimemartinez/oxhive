@@ -39,13 +39,18 @@ tower = "0.5"
 url = "2"
 x509-parser = "0.18"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+oxhive-advice = { path = "../oxhive-advice" }
 oxhive-net = { path = "../oxhive-net" }
 oxhive-watch = { path = "../oxhive-watch" }
+reqwest = { version = "0.12", default-features = false }
 tower = { version = "0.5", features = ["util"] }

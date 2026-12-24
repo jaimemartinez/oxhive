@@ -31,3 +31,10 @@ command = "oxhive-watch"
 args = ["serve"]
 env = {}
 health_url = "http://127.0.0.1:8094/healthz"
+
+[[modules]]
+name = "advice"
+command = "oxhive-advice"
+args = ["serve"]
+env = {}
+health_url = "http://127.0.0.1:8097/healthz"

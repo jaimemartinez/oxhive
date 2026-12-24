@@ -1,0 +1,948 @@
+#!/usr/bin/env python3
+"""Three nodes as they are started in production, on one Linux computer: their consensus, their VM
+manager and their high availability, with real machines whose disks are in a folder they share.
+
+    cargo build -p oxhive-vm -p oxhive-cluster -p oxhive-ha
+    python3 crates/oxhive-ha/tests/real/run.py target/debug [scenario ...]
+
+It needs QEMU, KVM and binutils, and takes about half an hour. The last two cases also need sudo. Each guest writes to its disk all the
+time and would notice another one doing it; besides, the processes are counted from outside. What
+this cannot try is what a disk loses in a power cut, a network drive, or a host that is suspended.
+"""
+import http.client, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, uuid
+
+BIN = os.path.abspath(sys.argv[1])
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = tempfile.mkdtemp(prefix="oxhive-real-")
+SHARED = f"{ROOT}/shared"
+MARK = os.path.basename(ROOT)
+BEGAN = time.time()
+
+
+def say(*a):
+    print(f"[{time.time() - BEGAN:6.1f}]", *a, flush=True)
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def until(what, f, limit=120):
+    end, last = time.time() + limit, None
+    while time.time() < end:
+        try:
+            r = f()
+            if r:
+                return r
+        except (OSError, http.client.HTTPException, KeyError, TypeError, AssertionError, ValueError) as e:
+            last = e
+        time.sleep(0.1)
+    raise SystemExit(f"FAILED, never: {what} ({last})")
+
+
+def processes():
+    """What belongs to this trial: pid, folder of its node and command."""
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                if os.stat(f"/proc/{p}").st_uid != os.getuid():
+                    continue
+                cmd = open(f"/proc/{p}/cmdline", "rb").read().decode(errors="replace").split("\0")
+                cwd = os.readlink(f"/proc/{p}/cwd")
+                stat = open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[0]
+            except OSError:
+                continue
+            if stat not in "ZX" and (MARK in cwd or any(MARK in c for c in cmd)):
+                yield int(p), cwd, cmd
+
+
+def qemus(vm):
+    return [(p, cwd) for p, cwd, cmd in processes() if "qemu-system" in cmd[0] and f"oxhive-{vm}" in cmd]
+
+
+def worked(pid):
+    """Time that the processors of a guest have run, which stands still while it is paused."""
+    times = []
+    for t in os.listdir(f"/proc/{pid}/task"):
+        # With KVM and TCG, one for each. With `tcg,thread=single`, one for all.
+        if open(f"/proc/{pid}/task/{t}/comm").read().startswith(("CPU ", "ALL CPUs")):
+            times.append(int(open(f"/proc/{pid}/task/{t}/schedstat").read().split()[0]))
+    if not times:
+        raise OSError(f"{pid} has no processor to look at yet")
+    return sum(times)
+
+
+class Watch(threading.Thread):
+    """From outside: never two processes of the same machine. During a live move there are two for a
+    while, the second one with `-incoming`, as the first if it had moved before: then, never two that
+    make progress. There may be a third one, that a move cut before has left waiting on a node whose
+    manager was dead: from then on it is followed by itself. It must never run, and has to go alone."""
+    # What a processor of a guest that waits may work: to begin, and to answer its manager.
+    WAITING, LEAVES = 20_000_000, 120
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.two, self.end, self.looks, self.moves, self.before, self.left = [], False, 0, 0, {}, {}
+
+    def leftover(self, l):
+        """The newest one is the target of the new move. Of the others, the one that waits is the one
+        that has worked less."""
+        try:
+            began = lambda p: int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[19])
+            old = [x for x in sorted(l, key=lambda x: began(x[0]))[:-1] if x[2]]
+            p, cwd, _ = min(old, key=lambda x: worked(x[0]))
+            self.left[p] = (time.time(), cwd, worked(p))
+            say(f"  (a third process, {p} in {cwd}: its guest has worked {self.left[p][2] / 1e6:.1f} ms)")
+        except (OSError, ValueError, IndexError):
+            pass
+
+    def follow(self, there):
+        for p, (since, cwd, _) in list(self.left.items()):
+            took = time.time() - since
+            try:
+                work = worked(p)
+            except OSError:
+                work = 0  # It is ending: the next look tells.
+            if p not in there:
+                say(f"  (the third process, {p}, went by itself after {took:.1f} s, and never ran)")
+                del self.left[p]
+            elif work > self.WAITING or took > self.LEAVES:
+                self.two.append((time.time() - BEGAN, f"third process {p}: worked {work / 1e6:.1f} ms, there for {took:.1f} s", cwd))
+                del self.left[p]
+
+    def pair(self, l):
+        now = {}
+        for p, _, _ in l:
+            try:
+                now[p] = worked(p)
+            except OSError:
+                return False
+        moved = [p for p in now if p in self.before and now[p] > self.before[p]]
+        self.before = now
+        self.moves += 1
+        return len(moved) > 1
+
+    def check(self):
+        """If it had stopped looking, what it did not see would mean nothing."""
+        assert self.is_alive(), "nobody was watching"
+        assert not self.two, self.two[:3]
+
+    def run(self):
+        while not self.end:
+            count = {}
+            for p, cwd, cmd in processes():
+                # Also one that only says its version.
+                if "qemu-system" in cmd[0] and "-name" in cmd:
+                    count.setdefault(cmd[cmd.index("-name") + 1], []).append((p, cwd, "-incoming" in cmd))
+            for name, l in count.items():
+                # What is not `-incoming` runs, or did: two of those are never right.
+                if len(l) > 1 and (sum(not i for _, _, i in l) > 1 or len(l) > 3 or self.pair(l)):
+                    self.two.append((time.time() - BEGAN, name, l))
+                if len(l) > 2 and not any(p in self.left for p, _, _ in l):
+                    self.leftover(l)
+            self.follow({p for l in count.values() for p, _, _ in l})
+            self.looks += 1
+            time.sleep(0.03)
+
+
+def consensus():
+    """What the consensus of each node says of itself: leader, how many vote and what it warns of."""
+    told = {}
+    for n in list(nodes):
+        try:
+            with open(f"{n.dir}/cluster/api.token") as f:
+                token = f.read().strip()
+            c = http.client.HTTPConnection("127.0.0.1", n.api, timeout=2)
+            c.request("GET", "/v1/cluster", headers={"authorization": f"Bearer {token}"})
+            v = json.loads(c.getresponse().read())
+            c.close()
+            told[n.name] = (v["id"], v["quorum"], v["leader"], v["voters"], v["warnings"])
+        except Exception as e:
+            told[n.name] = repr(e)
+    return told
+
+
+class Quorum(threading.Thread):
+    """When each node says that there is no quorum: a computer with too much work loses it by itself."""
+    def __init__(self):
+        super().__init__(daemon=True)
+
+    def run(self):
+        lost = {}
+        while True:
+            for n in list(nodes):
+                try:
+                    now = any("quorum" in p for p in ha(n)["problems"])
+                except Exception:
+                    continue
+                if now and n.name not in lost:
+                    lost[n.name] = time.time()
+                    say(f"  ({n.name} has no quorum; the consensus says {consensus()})")
+                elif not now and n.name in lost:
+                    began = lost.pop(n.name)
+                    say(f"  ({n.name} had no quorum for {time.time() - began:.1f} s until now)")
+            time.sleep(0.5)
+
+
+class Disk(threading.Thread):
+    """The nodes share the disk of this computer, and the consensus waits for it at each step: with more
+    than a second for each write there is no agreement, and it is not the product that is measured."""
+    def __init__(self):
+        super().__init__(daemon=True)
+
+    def run(self):
+        with open(f"{ROOT}/disk", "wb") as f:
+            while True:
+                t = time.time()
+                f.write(b"x")
+                f.flush()
+                os.fsync(f.fileno())
+                if time.time() - t > 0.5:
+                    say(f"  (the disk took {time.time() - t:.1f} s for one write)")
+                time.sleep(0.2)
+
+
+# As root: a program that sees another boot and clocks that far behind, and runs as who asked for it.
+ANOTHER_BOOT = """
+import os, subprocess, sys
+name, boottime, monotonic, uid, gid, *program = sys.argv[1:]
+os.unshare(os.CLONE_NEWNS | os.CLONE_NEWTIME)
+with open("/proc/self/timens_offsets", "w") as f:
+    f.write(f"monotonic -{monotonic} 0\\nboottime -{boottime} 0\\n")
+if child := os.fork():
+    sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) & 255)
+subprocess.run(["mount", "--make-rprivate", "/"], check=True)
+subprocess.run(["mount", "--bind", name, "/proc/sys/kernel/random/boot_id"], check=True)
+os.execvp("setpriv", ["setpriv", "--reuid", uid, "--regid", gid, "--init-groups", "--", *program])
+"""
+
+
+class Node:
+    def __init__(self, n, first=None):
+        self.name, self.dir, self.n = f"n{n}", f"{ROOT}/n{n}", n
+        self.api, self.peers, self.vm, self.nodes, self.ha = (port() for _ in range(5))
+        os.makedirs(self.dir)
+        new = ["--name", self.name, "--address", f"127.0.0.1:{self.peers}", "--cpus", "4", "--memory-mib", "2048"]
+        base = [f"{BIN}/oxhive-cluster", "--data", f"{self.dir}/cluster"]
+        if first is None:
+            subprocess.run([*base, "init", *new], check=True, stdout=subprocess.DEVNULL)
+        else:
+            def invite():
+                r = subprocess.run([f"{BIN}/oxhive-cluster", "--data", f"{first.dir}/cluster", "invite"], capture_output=True, text=True)
+                return r.returncode == 0 and max(r.stdout.split(), key=len)
+            code = until("an invite", invite)
+            subprocess.run([*base, "join", "-", *new], input=code + "\n", text=True, check=True, stdout=subprocess.DEVNULL)
+        self.cookie = None
+        self.started = {}
+        self.boots = 0
+        self.start()
+
+    def run(self, what, *args):
+        log = open(f"{self.dir}/{what}.log", "ab")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OXHIVE")}
+        self.started[what] = subprocess.Popen([*self.booted(), f"{BIN}/{what}", *args], cwd=self.dir, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+    def booted(self):
+        """After a power cut: another boot, whose clocks start again. Until then, those of this computer."""
+        if not self.boots:
+            return []
+        name = f"{self.dir}/boot-{self.boots}"
+        if not os.path.exists(name):
+            with open(name, "w") as f:
+                f.write(f"{uuid.uuid4()}\n")
+            # Not at the same time in all of them, and a little after zero.
+            self.back = [int(time.clock_gettime(c)) - 20 - 7 * self.n for c in (time.CLOCK_BOOTTIME, time.CLOCK_MONOTONIC)]
+        return ["sudo", "-n", sys.executable, "-I", "-c", ANOTHER_BOOT, name, *map(str, self.back), str(os.getuid()), str(os.getgid())]
+
+    def start(self):
+        d = self.dir
+        self.run("oxhive-cluster", "--data", f"{d}/cluster", "serve", "--api", f"127.0.0.1:{self.api}")
+        self.run("oxhive-vm", "--data", d, "serve", "--listen", f"127.0.0.1:{self.vm}", "--node-listen", f"127.0.0.1:{self.nodes}", "--accel", "kvm")
+        self.run("oxhive-ha", "serve", "--data", d, "--listen", f"127.0.0.1:{self.ha}", "--vm", f"127.0.0.1:{self.vm}", "--stable-secs", "5", "--shutdown-secs", "5")
+        until(f"{self.name} answers", lambda: self.raw("GET", "/healthz")[0] == 200)
+        if not self.cookie:
+            self.password = until("a password", lambda: re.search(r"Password: (\S+)", open(f"{d}/oxhive-vm.log").read())).group(1)
+        self.login()
+
+    def raw(self, *a):
+        return self.answer(*a)[:2]
+
+    def answer(self, method, path, body=None, headers=()):
+        """Status, body and cookie. Nothing is kept in the node: several threads ask it at once."""
+        c = http.client.HTTPConnection("127.0.0.1", self.vm, timeout=60)
+        c.request(method, path, json.dumps(body) if body is not None else None, {"content-type": "application/json", "x-oxhive": "1", **dict(headers)})
+        r = c.getresponse()
+        text = r.read()
+        cookie = r.getheader("set-cookie")
+        try:
+            return r.status, json.loads(text), cookie
+        except ValueError:
+            return r.status, text.decode(errors="replace"), cookie
+
+    def login(self):
+        status, _, cookie = self.answer("POST", "/api/login", {"user": "admin", "password": self.password})
+        assert status == 200 and cookie, f"{self.name} does not let in: {status}"
+        self.cookie = cookie.split(";")[0]
+
+    def call(self, method, path, body=None):
+        return self.raw(method, f"/api{path}", body, {"cookie": self.cookie})
+
+    def get(self, path):
+        s, v = self.call("GET", path)
+        assert s == 200, (path, s, v)
+        return v
+
+    def do(self, method, path, body=None):
+        s, v = self.call(method, path, body)
+        if s == 202:
+            t = until(path, lambda: (lambda t: t["state"] != "running" and t)(self.get(f"/tasks/{v['task']}")))
+            return t["state"] == "ok", t.get("message")
+        return s < 300, v
+
+    def must(self, *a):
+        ok, v = self.do(*a)
+        assert ok, (self.name, a, v)
+        return v
+
+    def insist(self, *a):
+        """The cluster may be settling."""
+        def one():
+            ok, v = self.do(*a)
+            if not ok:
+                say("  again:", v)
+                time.sleep(1)
+            return ok
+        until(a, one)
+
+    def has(self, vm):
+        return any(v["id"] == vm for v in self.get("/vms"))
+
+    def mine(self, what=lambda cwd, cmd: True):
+        return [p for p, cwd, cmd in processes() if (cwd == self.dir or cwd.startswith(self.dir + "/") or any(self.dir + "/" in c or c == self.dir for c in cmd)) and what(cwd, cmd)]
+
+    def signal(self, s, what=lambda cwd, cmd: True):
+        for p in self.mine(what):
+            try:
+                os.kill(p, s)
+            except ProcessLookupError:
+                pass
+
+    def servers(self, s, *what):
+        """To the servers themselves: after another boot, what this program started is `sudo`, and
+        ending that one leaves the server running."""
+        those = lambda cwd, cmd: os.path.basename(cmd[0]) in (what or self.started) and "serve" in cmd
+        pids = self.mine(those)
+        assert len(pids) == len(what or self.started), f"{self.name} runs {len(pids)} of {what or list(self.started)}"
+        self.signal(s, those)
+        if s == signal.SIGSTOP:
+            until(f"{self.name} has them stopped", lambda: all(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[0] == "T" for p in pids), 10)
+        if s == signal.SIGKILL:
+            until(f"{self.name} has them ended", lambda: not self.mine(those), 10)
+            for w in what or self.started:
+                self.started[w].wait()
+        return pids
+
+    def power_cut(self):
+        """Everything of the node, also what it was starting at that moment."""
+        pids = self.mine()
+        assert len(pids) >= len(self.started), f"{self.name} runs only {pids}"
+        def gone():
+            self.signal(signal.SIGKILL)
+            return not self.mine()
+        until(f"nothing of {self.name} is left", gone, 10)
+        for p in self.started.values():
+            p.wait()
+        return pids
+
+    def holders(self):
+        """Who has the lock of its data folder: its manager, or what was left of another one."""
+        try:
+            lock = os.stat(f"{self.dir}/lock")
+        except OSError:
+            return []
+        out = []
+        for p in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                if any(os.path.samestat(os.stat(f"/proc/{p}/fd/{f}"), lock) for f in os.listdir(f"/proc/{p}/fd")):
+                    out.append((int(p), open(f"/proc/{p}/cmdline").read().split("\0")[:4]))
+            except OSError:
+                pass
+        return out
+
+
+def where(vm):
+    l = qemus(vm)
+    return next((n for n in nodes if l and (l[0][1] + "/").startswith(n.dir + "/")), None)
+
+
+def sector(disk, n):
+    r = subprocess.run(["qemu-io", "-r", "-U", "-f", "qcow2", "-c", f"read -v {n * 512} 16", disk], capture_output=True, text=True)
+    h = re.search(r"^[0-9a-f]+: +((?:[0-9a-f]{2} ){16})", r.stdout, re.M)
+    assert h, r.stdout + r.stderr
+    return struct.unpack("<II", bytes.fromhex(h.group(1))[:8])
+
+
+def starts(vm):
+    return sector(disk_of[vm], 2)[0]
+
+
+def writes(vm):
+    a = sector(disk_of[vm], 1)
+    time.sleep(1.5)
+    return sector(disk_of[vm], 1) != a
+
+
+def ha(n):
+    v = n.get("/ha")["ha"]
+    assert v["state"] == "ok", v
+    return v["data"]
+
+
+def protected(vm, by=None):
+    m = next((m for m in ha(by or nodes[2])["machines"] if m["id"] == vm), None)
+    return m if m and m["armed"] and m["running"] else None
+
+
+def create(n, vm, name, shared=True):
+    settings = {"name": name, "cores": 1, "memory_mib": 64, "networks": []}
+    disk = {"size_gib": 1, **({"location": "nas"} if shared else {})}
+    n.must("POST", "/vms", {"id": vm, "settings": settings, "disks": [disk]})
+    root = SHARED if shared else f"{n.dir}/vms/{vm}"
+    before = set(disk_of.values())
+    disk = next(p for p in (os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if f.endswith(".qcow2")) if p not in before)
+    subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -s {ROOT}/writer.bin 0 512", disk], check=True, stdout=subprocess.DEVNULL)
+    disk_of[vm] = disk
+    n.must("POST", f"/vms/{vm}/power/start")
+    until(f"{name} writes", lambda: starts(vm) == 1 and writes(vm))
+
+
+def protect(n, vm):
+    n.insist("PUT", f"/ha/machines/{vm}", {"order": 0})
+    until(f"{vm} is protected", lambda: protected(vm))
+
+
+def elsewhere(vm, names):
+    until(f"{vm} could start on {names}", lambda: set(protected(vm)["could_start_on"]) == set(names))
+
+
+def moved_once(vm, old, before, since, least=0):
+    new = until(f"{vm} runs elsewhere", lambda: (lambda w: w not in (None, old) and w)(where(vm)))
+    took = time.time() - since
+    until(f"{vm} writes", lambda: writes(vm))
+    assert starts(vm) == before + 1, f"started {starts(vm) - before} times"
+    assert took >= least, took
+    say(f"  machine {vm} started once on {new.name} after {took:.1f} s")
+    return new
+
+
+def would_notice():
+    """Two guests on the same disk, on purpose: if they did not notice, the rest would prove nothing."""
+    disk = f"{ROOT}/two.raw"
+    with open(disk, "wb") as f:
+        f.write(open(f"{ROOT}/writer.bin", "rb").read())
+        f.truncate(1 << 20)
+    drive = f"file={disk},format=raw,if=virtio,file.locking=off"
+    both = [subprocess.Popen(["qemu-system-x86_64", "-accel", "kvm", "-m", "64", "-display", "none", "-nodefaults", "-drive", drive]) for _ in range(2)]
+    try:
+        until("two guests on a disk notice it", lambda: open(disk, "rb").read()[1536:1540] == struct.pack("<I", 0x4F575421), 30)
+    finally:
+        for p in both:
+            p.kill()
+            p.wait()
+
+
+def guard(n, vm, pid):
+    """What the guard of a machine says, asked as the server does: until when, on the clock that it uses."""
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(5)
+    s.connect(f"{n.dir}/vms/{vm}/guard.sock")
+    s.sendall(b'{"ask":"status"}\n')
+    told = json.loads(s.makefile().readline())
+    assert told["pid"] == pid, told
+    return told["until"] / 1000
+
+
+def boot():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def alive(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] not in "ZX"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+# ---- What is tried ----
+
+def node_killed():
+    """Everything of a node dies at once, as with a power cut; then it comes back."""
+    n = where(100)
+    before, since = starts(100), time.time()
+    n.power_cut()
+    new = moved_once(100, n, before, since, 15)
+    ok, why = new.do("DELETE", "/vms/100")
+    assert not ok, why
+    n.start()
+    until("the old copy is given up", lambda: not n.has(100))
+    assert os.path.exists(disk_of[100]) and where(100) is new and starts(100) == before + 1
+    elsewhere(100, [x.name for x in nodes if x is not new])
+
+
+def servers_killed():
+    """Only the servers die: the guard ends the machine in time by itself."""
+    n = where(100)
+    [(pid, _)] = qemus(100)
+    before, since = starts(100), time.time()
+    n.servers(signal.SIGKILL)
+    # Nobody can move it any more.
+    deadline = guard(n, 100, pid)
+    left = deadline - boot()
+    while alive(pid):
+        assert boot() < deadline + 3, "it goes on after its deadline"
+        time.sleep(0.01)
+    late = boot() - deadline
+    say(f"  it had {left:.1f} s left, and ended {late * 1000:.0f} ms after its deadline")
+    assert late > -0.02, "it ended too early"
+    new = moved_once(100, n, before, since, left)
+    n.start()
+    until("the old copy is given up", lambda: not n.has(100))
+    # It is told on both nodes, as done by nobody.
+    told = lambda x: [e for e in x.get("/audit?vm=100")["items"] if "High availability" in json.dumps(e)]
+    until("it is told where it ran", lambda: any(e["action"] == "ha.taken" for e in told(n)))
+    assert any("started" in e["text"] for e in told(new)), told(new)
+
+
+def node_frozen():
+    """A node stops completely, guard and machine included, and wakes up when it has lost it."""
+    n = where(100)
+    [(pid, _)] = qemus(100)
+    before, since = starts(100), time.time()
+    n.signal(signal.SIGSTOP)
+    until("the kernel ends it", lambda: all(p != pid for p, _ in qemus(100)), 25)
+    say(f"  it ended after {time.time() - since:.1f} s, frozen")
+    new = moved_once(100, n, before, since, 15)
+    n.signal(signal.SIGCONT)
+    time.sleep(10)
+    assert where(100) is new and starts(100) == before + 1 and writes(100)
+    until("the old copy is given up", lambda: not n.has(100))
+
+
+def servers_frozen():
+    """The same, but only with the servers stopped."""
+    n = where(100)
+    before, since = starts(100), time.time()
+    n.servers(signal.SIGSTOP)
+    new = moved_once(100, n, before, since, 15)
+    n.servers(signal.SIGCONT)
+    time.sleep(10)
+    assert where(100) is new and starts(100) == before + 1
+    until("the old copy is given up", lambda: not n.has(100))
+
+
+def server_restarted():
+    """A new version of the VM manager: the machine does not notice."""
+    n = where(100)
+    before, pid = starts(100), qemus(100)[0][0]
+    n.servers(signal.SIGKILL, "oxhive-vm")
+    time.sleep(3)
+    n.run("oxhive-vm", "--data", n.dir, "serve", "--listen", f"127.0.0.1:{n.vm}", "--node-listen", f"127.0.0.1:{n.nodes}", "--accel", "kvm")
+    until("it answers", lambda: n.raw("GET", "/healthz")[0] == 200)
+    n.login()
+    time.sleep(25)
+    assert qemus(100)[0][0] == pid and starts(100) == before and writes(100)
+
+
+def node_upgraded():
+    """All the servers of a node are replaced at once, as an upgrade does: the machine does not notice."""
+    n = where(100)
+    before, pid = starts(100), qemus(100)[0][0]
+    n.servers(signal.SIGKILL)
+    deadline, since = guard(n, 100, pid), boot()
+    n.start()
+    while boot() < deadline + 2 and guard(n, 100, pid) == deadline:
+        time.sleep(0.02)
+    say(f"  it had {deadline - since:.1f} s left, and was renewed after {boot() - since:.1f} s")
+    time.sleep(25)
+    assert qemus(100)[0][0] == pid and starts(100) == before and writes(100)
+
+
+def cut_everything():
+    """Power goes everywhere at once and comes back: each machine starts once, and nobody has to do anything."""
+    assert subprocess.run(["sudo", "-n", "true"]).returncode == 0, "giving each node another boot needs root"
+    vms = {100: where(100), 105: nodes[1], 106: nodes[2]}
+    for vm in (105, 106):
+        create(vms[vm], vm, f"other{vm}")
+        protect(vms[vm], vm)
+    def cut():
+        before = {vm: starts(vm) for vm in vms}
+        for _ in range(3):
+            for p, _, _ in processes():
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.2)
+        assert not list(processes())
+        for n in nodes:
+            for p in n.started.values():
+                p.wait()
+            n.boots += 1
+        time.sleep(3)
+        return before, time.time()
+    def all_back(before, since, alive):
+        for vm in vms:
+            until(f"{vm} starts", lambda: qemus(vm) and starts(vm) > before[vm] and writes(vm), 300)
+            say(f"  machine {vm} runs on {where(vm).name}, {time.time() - since:.1f} s after the power came back")
+        until("all are protected", lambda: all(protected(vm, alive[0]) for vm in vms), 180)
+        time.sleep(30)
+        assert {vm: starts(vm) for vm in vms} == {vm: n + 1 for vm, n in before.items()}, "one did not start exactly once"
+        assert all(len(qemus(vm)) == 1 and writes(vm) for vm in vms)
+    say("  all the nodes come back")
+    before, since = cut()
+    for n in nodes:
+        n.start()
+    all_back(before, since, nodes)
+    say("  two come back, and the third one much later")
+    late = where(106)
+    before, since = cut()
+    here = [n for n in nodes if n is not late]
+    for n in here:
+        n.start()
+    all_back(before, since, here)
+    assert where(106) is not late
+    late.start()
+    until("the old copy is given up", lambda: not late.has(106))
+    time.sleep(10)
+    assert {vm: starts(vm) for vm in vms} == {vm: n + 1 for vm, n in before.items()}
+    until("the cluster is well", lambda: all(ha(n)["problems"] == [] for n in nodes))
+
+
+def no_quorum():
+    """Two nodes of three disappear: the protected machine ends, and the other one goes on."""
+    n = where(100)
+    others = [x for x in nodes if x is not n]
+    create(n, 102, "loose")
+    before, loose = starts(100), qemus(102)[0][0]
+    for x in others:
+        x.servers(signal.SIGSTOP, "oxhive-cluster")
+    until("the protected one ends", lambda: not qemus(100), 40)
+    time.sleep(15)
+    assert not qemus(100) and starts(100) == before and qemus(102)[0][0] == loose and writes(102)
+    ok, why = n.do("POST", "/vms/100/power/start")
+    say("  asked by hand without quorum:", why)
+    assert not qemus(100)
+    for x in others:
+        x.servers(signal.SIGCONT, "oxhive-cluster")
+    until("it starts again", lambda: qemus(100))
+    until("it writes", lambda: writes(100))
+    assert starts(100) == before + 1
+    until("it is protected", lambda: protected(100))
+
+
+def by_hand():
+    """What people do with a protected machine."""
+    n = where(100)
+    before = starts(100)
+    n.must("POST", "/vms/100/power/stop")
+    time.sleep(25)
+    assert not qemus(100), "it was switched off by a person"
+    for path, method, body in [("/vms/100", "DELETE", None), ("/vms/100/snapshots", "POST", {"name": "x"})]:
+        ok, why = n.do(method, path, body)
+        assert not ok and "protected" in str(why), (path, why)
+    until("started by the button", lambda: n.do("POST", "/vms/100/power/start")[0])
+    until("it runs", lambda: qemus(100) and writes(100))
+    assert starts(100) == before + 1
+    # It crashes: it comes back.
+    os.kill(qemus(100)[0][0], signal.SIGSEGV)
+    until("it comes back", lambda: starts(100) == before + 2 and writes(100))
+    until("it is protected", lambda: protected(100))
+    # And without a guard it does not go on.
+    guard = next(p for p, cwd, cmd in processes() if "guard" in cmd[1:2] and "oxhive-100" in cmd)
+    [(pid, _)] = qemus(100)
+    os.kill(guard, signal.SIGKILL)
+    until("it ends with its guard", lambda: all(p != pid for p, _ in qemus(100)), 5)
+    until("it comes back", lambda: starts(100) == before + 3 and writes(100))
+    until("it is protected", lambda: protected(100))
+
+
+def only_here():
+    """A machine whose disk is only on its node: it is said, and it is not started elsewhere."""
+    n = nodes[0]
+    create(n, 103, "local", shared=False)
+    alone = n.get("/ha")["here"]["103"]["alone"]
+    assert "data folder of this node" in alone, alone
+    protect(n, 103)
+    m = until("others say no", lambda: (lambda m: len(m["cannot"]) == 2 and m)(protected(103)))
+    assert not m["could_start_on"], m
+    say("  ", m["cannot"])
+    n.insist("DELETE", "/ha/machines/103")
+    until("it is free", lambda: not next(v for v in n.get("/vms") if v["id"] == 103)["protected"])
+    n.must("POST", "/vms/103/power/stop")
+
+
+def maintenance():
+    """A node is emptied, moving its machines without stopping them."""
+    n = where(100)
+    pid, before = qemus(100)[0][0], starts(100)
+    def begin():
+        s, p = n.call("POST", "/ha/plan")
+        if s != 200 or p["blockers"]:
+            say("  plan:", p if s != 200 else p["blockers"])
+            time.sleep(2)
+            return False
+        say("  plan:", [x["text"] for x in p["steps"]], p["risks"], p["warnings"])
+        s, v = n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})
+        say("  start:", s, v)
+        return s == 204 and p
+    until("maintenance begins", begin)
+    until("the node is empty", lambda: ha(n)["maintenance"][str(ha(n)["node"])]["phase"] == "ready", 240)
+    new = where(100)
+    assert new and new is not n, "it did not leave"
+    # Its disk did not move.
+    assert os.path.exists(disk_of[100]) and not [f for f in os.listdir(f"{new.dir}/vms/100") if f.endswith(".qcow2")]
+    until("it writes", lambda: writes(100))
+    say(f"  now on {new.name}, started {starts(100) - before} more times")
+    assert starts(100) == before
+    here = new.get("/ha")["here"]["100"]
+    assert here["alone"] is None, here
+    # Under its new lease, and with several renewals of it, it is still the same one.
+    here, told = qemus(100)[0][0], None
+    end = time.time() + 45
+    while time.time() < end:
+        d = ha(new)
+        m = next(m for m in d["machines"] if m["id"] == 100)
+        if (m["text"], m["armed"], m["running"], d["problems"]) != told:
+            told = (m["text"], m["armed"], m["running"], d["problems"])
+            say("  ", *told, m["note"])
+        assert [p for p, _ in qemus(100)] == [here] and starts(100) == before, "it did not go on running"
+        time.sleep(0.5)
+    until("it is protected there", lambda: protected(100))
+    elsewhere(100, [x.name for x in nodes if x not in (n, new)])
+    n.insist("DELETE", f"/ha/maintenance/{ha(n)['node']}")
+    until("maintenance ends", lambda: ha(n)["maintenance"] == {})
+    elsewhere(100, [x.name for x in nodes if x is not new])
+
+
+# Where a move is cut, what dies there, and how many times the machine starts again because of it.
+CUTS = [
+    ("source promised", "target", "manager", 0),
+    ("source ready", "source", "node", 1),
+    ("source ready", "both", "manager", 0),
+    ("source handed", "source", "manager", 0),
+    ("target owned", "source", "node", 0),
+    ("target owned", "target", "node", 1),
+    ("target resumed", "target", "manager", 0),
+    ("target resumed", "both", "node", 1),
+    ("source moved", "source", "node", 0),
+]
+
+
+def all_vote(limit=30):
+    """Without the vote of the three, losing one can stop everything: it would be measuring something else."""
+    end = time.time() + limit
+    while True:
+        told = consensus()
+        if all(isinstance(v, tuple) and v[1] and v[3] == 3 for v in told.values()):
+            return
+        assert time.time() < end, f"the three do not vote after {limit} s: {told}"
+        time.sleep(0.5)
+
+
+def move_cut():
+    """Maintenance moves the machine, and one node or both die halfway: it is protected again, by itself."""
+    told = []
+    for point, side, what, more in CUTS * int(os.environ.get("ROUNDS", 1)):
+        all_vote()
+        n = where(100)
+        before = starts(100)
+        say(f"  -- at {point!r}, {what} of {side}; the consensus says {consensus()}")
+        stops = [f"{x.dir}/stop-at" for x in nodes if (x is n) == point.startswith("source")]
+        for f in stops:
+            with open(f, "w") as o:
+                o.write(point)
+        def begin():
+            s, p = n.call("POST", "/ha/plan")
+            if s != 200 or p["blockers"] or any(x["how"] != "live" for x in p["steps"]):
+                time.sleep(2)
+                return False
+            return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})[0] == 204
+        until("maintenance begins", begin)
+        there = until(point, lambda: next((x for x in nodes if os.path.exists(f"{x.dir}/stopped-at")), None))
+        to = there if there is not n else next(x for x in nodes if x is not n and any("-incoming" in cmd and (cwd + "/").startswith(x.dir + "/") for _, cwd, cmd in processes()))
+        die = {"source": [n], "target": [to], "both": [n, to]}[side]
+        # Both prove that nothing of it is left: a cut that did not cut would look clean.
+        ended = {x.name: x.power_cut() if what == "node" else x.servers(signal.SIGKILL, "oxhive-vm") for x in die}
+        say("  ended:", ended)
+        for f in stops:
+            os.remove(f)
+        os.remove(f"{there.dir}/stopped-at")
+        cut = time.time()
+        off = 0 if qemus(100) and writes(100) else None
+        # Long enough for the others to do something wrong.
+        time.sleep(30 if what == "node" else 5)
+        watch.check()
+        left = [p for p, _ in qemus(100)]
+        say(f"  meanwhile {len(left)} of its processes, started {starts(100) - before} more times")
+        since = time.time()
+        for x in die:
+            if what == "node":
+                x.boots += 1
+                x.start()
+            else:
+                x.run("oxhive-vm", "--data", x.dir, "serve", "--listen", f"127.0.0.1:{x.vm}", "--node-listen", f"127.0.0.1:{x.nodes}", "--accel", "kvm")
+                until("it answers", lambda: x.raw("GET", "/healthz")[0] == 200)
+                x.login()
+        if off is None:
+            until("it runs again", lambda: qemus(100) and starts(100) > before or writes(100), 300)
+            off = time.time() - cut
+        all_vote()
+        until("it is protected and nothing is halfway", lambda: protected(100) and all(x.get("/nodes")["moves"] == [] for x in nodes) and [x.has(100) for x in nodes].count(True) == 1, 300)
+        until("it writes", lambda: writes(100))
+        safe = time.time() - since
+        say(f"  protected on {where(100).name} {safe:.1f} s after they came back, without running {off:.1f} s, started {starts(100) - before} more times")
+        n.insist("DELETE", f"/ha/maintenance/{ha(n)['node']}")
+        until("maintenance ends", lambda: ha(n)["maintenance"] == {} and ha(n)["problems"] == [])
+        until("it is protected", lambda: protected(100))
+        time.sleep(10)
+        watch.check()
+        again, copies, alive, two = starts(100) - before, len(qemus(100)), writes(100), sector(disk_of[100], 3)[0]
+        say(f"  after 10 s more: started {again} more times, {copies} of its processes, {'it writes' if alive else 'IT DOES NOT WRITE'}, {'TWO AT ONCE WROTE ON ITS DISK' if two else 'only one wrote on its disk'}")
+        assert two == 0, "two at once wrote on its disk"
+        assert again == more, f"started {again} times and not {more}"
+        assert copies == 1, f"{copies} of its processes and not 1"
+        assert alive, "it does not write"
+        told.append((point, side, what, starts(100) - before, round(off, 1), round(safe, 1)))
+    say(f"  {len(told)} cuts: where, who, what, times it started again, seconds without running since the cut, seconds until protected since they came back")
+    for t in sorted(told):
+        say("   ", *t)
+
+
+def pair(a, b):
+    a.must("POST", "/nodes", {"name": b.name, "fingerprint": b.get("/nodes")["fingerprint"], "address": f"127.0.0.1:{b.nodes}"})
+
+
+def maintenance_off():
+    """The same, with a machine that cannot move while it runs: it is shut down and starts elsewhere."""
+    n = where(100)
+    before = starts(100)
+    others = [x for x in nodes if x is not n]
+    for x in others:
+        n.must("DELETE", f"/nodes/{x.get('/nodes')['fingerprint']}")
+    def begin():
+        s, p = n.call("POST", "/ha/plan")
+        if s != 200 or p["blockers"]:
+            say("  plan:", p if s != 200 else p["blockers"])
+            time.sleep(2)
+            return False
+        say("  plan:", [x["text"] for x in p["steps"]], p["risks"], p["warnings"])
+        assert all(x["how"] != "live" for x in p["steps"])
+        return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})[0] == 204
+    try:
+        until("maintenance begins", begin)
+        since = time.time()
+        until("the node is empty", lambda: ha(n)["maintenance"][str(ha(n)["node"])]["phase"] == "ready", 240)
+        until("it runs elsewhere", lambda: where(100) not in (None, n))
+        until("it writes", lambda: writes(100))
+        say(f"  on {where(100).name}, started {starts(100) - before} more times, {time.time() - since:.1f} s after it began")
+        assert starts(100) == before + 1
+        until("the old copy is given up", lambda: not n.has(100))
+        n.insist("DELETE", f"/ha/maintenance/{ha(n)['node']}")
+        until("maintenance ends", lambda: ha(n)["maintenance"] == {})
+    finally:
+        for x in others:
+            pair(n, x)
+
+
+def node_shut_down():
+    """What systemd does when a node is switched off: it closes the servers, and then the machines."""
+    n = where(100)
+    [(pid, _)] = qemus(100)
+    before, since = starts(100), time.time()
+    n.servers(signal.SIGTERM)
+    for p in n.started.values():
+        p.wait(60)
+    deadline = guard(n, 100, pid)
+    r = subprocess.run([f"{BIN}/oxhive-vm", "--data", n.dir, "leave-with-node", "--now"], capture_output=True, text=True, timeout=120)
+    say("  ", r.stdout.strip().replace("\n", " / "), r.stderr.strip())
+    assert not alive(pid) and boot() < deadline + 3 and r.returncode == 0
+    say(f"  its machines were off after {time.time() - since:.1f} s")
+    new = moved_once(100, n, before, since)
+    time.sleep(5)
+    n.start()
+    until("the old copy is given up", lambda: not n.has(100))
+    assert where(100) is new and starts(100) == before + 1
+
+
+ALL = [servers_killed, node_killed, node_frozen, servers_frozen, server_restarted, node_upgraded, node_shut_down, no_quorum, by_hand, only_here, maintenance, maintenance_off, move_cut, cut_everything]
+nodes, disk_of = [], {}
+watch = Watch()
+failed = True
+try:
+    os.makedirs(SHARED)
+    subprocess.run(["as", "--32", "-o", f"{ROOT}/w.o", f"{HERE}/writer.s"], check=True)
+    subprocess.run(["ld", "-m", "elf_i386", "-Ttext", "0x7c00", "--oformat", "binary", "-o", f"{ROOT}/writer.bin", f"{ROOT}/w.o"], check=True)
+    assert os.path.getsize(f"{ROOT}/writer.bin") == 512
+    would_notice()
+    say("the guest notices another one on its disk; it began at", int(BEGAN))
+    for i in (1, 2, 3):
+        nodes.append(Node(i, nodes[0] if nodes else None))
+        say(nodes[-1].name, "answers")
+    for n in nodes:
+        n.must("POST", "/storage", {"name": "nas", "path": SHARED})
+        for o in nodes:
+            if o is not n:
+                pair(n, o)
+    until("the cluster is well", lambda: all(ha(n)["problems"] == [] for n in nodes))
+    all_vote()
+    watch.start()
+    Quorum().start()
+    Disk().start()
+    create(nodes[0], 100, "writer")
+    protect(nodes[0], 100)
+    elsewhere(100, ["n2", "n3"])
+    say("protected, and it could start on the other two")
+    # In the order asked for, and as many times.
+    chosen = [next(t for t in ALL if t.__name__ == a) for a in sys.argv[2:]] or ALL
+    for t in chosen:
+        say(f"{t.__name__}: {t.__doc__}")
+        until("all is well before", lambda: all(ha(n)["problems"] == [] for n in nodes) and protected(100), 180)
+        time.sleep(8)
+        t()
+        watch.check()
+        for vm, d in disk_of.items():
+            if os.path.exists(d):
+                assert sector(d, 3)[0] == 0, f"two at once wrote on the disk of {vm}"
+        say(f"  ok, after looking {watch.looks} times, {watch.moves} of them with a move under way")
+    failed = False
+    say("ALL GOOD:", ", ".join(t.__name__ for t in chosen))
+finally:
+    watch.end = True
+    if failed:
+        say("processes:", [(p, cwd, cmd[:4]) for p, cwd, cmd in processes()])
+        for n in nodes:
+            try:
+                say(n.name, [(t["action"], t["vm"], t["state"], t.get("message"), t["started"]) for t in n.get("/tasks")[:8]], time.time())
+                d = ha(n)
+                say(n.name, d["problems"], [(m["id"], m["text"], m["note"], m["cannot"]) for m in d["machines"]], d["maintenance"])
+                say(n.name, "its lock is held by", n.holders())
+            except Exception as e:
+                say(n.name, "does not answer:", repr(e))
+        say("consensus:", consensus())
+        for n in nodes:
+            for w in ("oxhive-vm", "oxhive-ha", "oxhive-cluster"):
+                say(n.name, w)
+                print("".join(l for l in open(f"{n.dir}/{w}.log", errors="replace").readlines()[-15:] if "Password" not in l))
+    for _ in range(3):
+        for p, _, _ in processes():
+            try:
+                os.kill(p, signal.SIGCONT)
+                os.kill(p, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.3)
+    if not (failed and os.environ.get("KEEP")):
+        shutil.rmtree(ROOT, ignore_errors=True)
+sys.exit(failed)

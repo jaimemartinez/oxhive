@@ -138,6 +138,24 @@ pub fn metrics_router(watch: Arc<Watch>, token: &str) -> Router {
         .with_state(watch)
 }
 
+/// What other modules of the node want to be told, with a token that is good for nothing else.
+pub fn notices_router(watch: Arc<Watch>, token: &str) -> Router {
+    Router::new()
+        .route("/v1/notices", post(async |State(w): App, Json(n): Json<Notice>| {
+            let r = w.engine().notice(&n.title, &n.text, now());
+            done(&w, r).await
+        }))
+        .route_layer(from_fn_with_state(Arc::<str>::from(token), require_token))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .with_state(watch)
+}
+
+#[derive(Deserialize)]
+struct Notice {
+    title: String,
+    text: String,
+}
+
 pub fn router(watch: Arc<Watch>, token: &str, metrics_token: &str) -> Router {
     let private = Router::new()
         .route("/v1/alerts", get(alerts))

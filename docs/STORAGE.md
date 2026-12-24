@@ -15,12 +15,14 @@ of a running machine needs) stays in the data folder.
 oxhive-location.json          its identity: a random number
 oxhive-disks/SERVER/lock      held while that server is running
 oxhive-disks/SERVER/*.qcow2   the disks of that server
+oxhive-machines/              copy of the configuration of protected machines
 ```
 
 - The identity is checked before each operation. Without it, or with another one, the location is
   "not connected". And as the folder for disks is only created when the location is added, there is
   nowhere to write by mistake in the empty folder of a drive that is not mounted.
-- Several servers can share a location: each one only touches its own folder. Two servers with a copy
+- Several servers can share a location: each one only touches its own folder, except for the disks of a
+  protected machine that it has taken over from another node ([how](HA.md#the-copy-of-the-configuration)). Two servers with a copy
   of the same data folder cannot use it at once, because of the lock.
 - A location without disks can be removed. The folder is left as it is.
 - With the package, the service can only write in its own folder. Add the location with

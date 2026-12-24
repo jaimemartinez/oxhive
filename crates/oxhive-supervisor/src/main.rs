@@ -17,7 +17,7 @@ struct Cli {
 enum Cmd {
     /// Start the modules and watch them until stopped with Ctrl-C
     Run {
-        /// TOML file; without it, `oxhive-vm` and `oxhive-watch` are started
+        /// TOML file; without it, `oxhive-vm`, `oxhive-watch` and `oxhive-advice` are started
         #[arg(long)]
         config: Option<PathBuf>,
         /// Data folder (default: .oxhive in your home folder)

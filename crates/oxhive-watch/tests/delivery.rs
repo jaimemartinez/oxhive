@@ -1,9 +1,9 @@
 //! Real deliveries, always to fake receivers on this machine.
 
-use oxhive_watch::api::{Watch, metrics_router, router};
+use oxhive_watch::api::{Watch, metrics_router, notices_router, router};
 use oxhive_watch::config::{Config, Email, Secret, Tls, Webhook};
 use oxhive_watch::engine::{Engine, Event, Message};
-use oxhive_watch::notify::{Sender, sign};
+use oxhive_watch::notify::{Sender, sign, subject, text};
 use oxhive_watch::source::*;
 use oxhive_watch::{now, random_hex, write_private};
 use serde_json::{Value, json};
@@ -363,4 +363,39 @@ async fn tells_missing_modules_from_broken_ones() {
     assert!(matches!((&o.vm, &o.cluster), (Reading::Error(a), Reading::Error(b)) if a.contains("not on this machine") && b.contains("not on this machine")));
     std::fs::write(dir.0.join("api.addr"), closed.local_addr().unwrap().to_string()).unwrap();
     assert!(matches!(s.observe().await.cluster, Reading::Error(e) if e.contains("not running")), "it belongs to a cluster, so it should be there");
+}
+
+#[tokio::test]
+async fn another_module_tells_everybody_something_that_is_not_an_alert() {
+    let dir = Dir::new();
+    let mut second = hook("http://127.0.0.1:1/".into());
+    second.name = "second".into();
+    let config = Config { webhooks: vec![hook("http://127.0.0.1:1/".into()), second], ..Config::default() };
+    let w = Watch::open(Engine::new(config, false), dir.0.join("state.json"));
+    let none = Watch::open(Engine::new(Config::default(), false), dir.0.join("other.json"));
+    let http = client().unwrap();
+    let post = async |w: &Arc<Watch>, token: &str, body: Value| {
+        let (l, addr) = listen().await;
+        let app = router(w.clone(), "own", "reader").merge(notices_router(w.clone(), "notice"));
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let r = http.post(format!("http://{addr}/v1/notices")).bearer_auth(token).json(&body).send().await.unwrap();
+        // The token of the notices opens nothing else.
+        let other = http.get(format!("http://{addr}/v1/alerts")).bearer_auth("notice").send().await.unwrap();
+        assert_eq!(other.status().as_u16(), 401);
+        r.status().as_u16()
+    };
+    let notice = json!({ "title": "Week of hive1: nothing to do", "text": "One\nTwo" });
+    for bad in ["", "own", "reader"] {
+        assert_eq!(post(&w, bad, notice.clone()).await, 401);
+    }
+    assert_eq!(post(&none, "notice", notice.clone()).await, 400, "there is nobody to tell");
+    for bad in [json!({ "title": "", "text": "x" }), json!({ "title": "a\r\nBcc: x", "text": "x" }), json!({ "title": "x", "text": "y".repeat(4001) })] {
+        assert_eq!(post(&w, "notice", bad).await, 400);
+    }
+    assert_eq!(post(&w, "notice", notice).await, 204);
+    let m = w.engine().next("ops", now()).unwrap().message;
+    assert_eq!(w.engine().next("second", now()).unwrap().message, m);
+    assert!(subject(&m).ends_with("] Week of hive1: nothing to do") && text(&m).starts_with("Week of hive1: nothing to do\n\nOne\nTwo\n\nNode "), "{}", text(&m));
+    // It is not an alert: nothing is under way because of it.
+    assert_eq!(w.engine().firing().count(), 0);
 }

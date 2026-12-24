@@ -64,6 +64,12 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/storage/{name}/unused/{volume}", Strict, "storage.volume_delete", "delete volume {volume}, which no machine has, from location {name}", "deleted volume {volume}, which no machine had, from location {name}", &[]),
     a("DELETE", "/users/{name}/totp", Strict, "user.factor_off", "turn off the second factor of {name}", "turned off the second factor of {name}", &[]),
     a("PUT", "/cluster/nodes/{id}/maintenance", Normal, "node.maintenance", "change the maintenance of node {id}", "changed the maintenance of node {id}", &["active"]),
+    a("PUT", "/ha/machines/{id}", Normal, "ha.protect", "protect machine {id} with high availability", "protected machine {id} with high availability", &["order"]),
+    a("DELETE", "/ha/machines/{id}", Strict, "ha.unprotect", "remove the high availability of machine {id}", "removed the high availability of machine {id}", &[]),
+    quiet("POST", "/ha/plan"),
+    a("POST", "/ha/maintenance", Strict, "ha.maintenance", "empty this node for maintenance", "began to empty this node for maintenance", &["accept_risk"]),
+    a("DELETE", "/ha/maintenance/{node}", Strict, "ha.maintenance_end", "end the maintenance of node {node}", "ended the maintenance of node {node}", &[]),
+    a("POST", "/ha/maintenance/{node}/restart", Strict, "ha.maintenance_restart", "let machine {machine} be shut down to empty node {node}", "let machine {machine} be shut down to empty node {node}", &["machine"]),
     a("PUT", "/networks", Strict, "network.change", "change the networks", "changed the networks", &["accept_risk"]),
     quiet("POST", "/networks/preview"),
     a("POST", "/networks/confirm", Normal, "network.confirm", "keep the network change", "kept the network change", &[]),
@@ -79,6 +85,11 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/alerts/silences/{id}", Normal, "alert.unsilence", "end silence {id}", "ended silence {id}", &[]),
     a("POST", "/alerts/{key}/accept", Normal, "alert.accept", "accept the alert {key}", "accepted the alert {key}", &[]),
     a("POST", "/alerts/destinations/{name}/test", Normal, "alert.test", "send a test alert to {name}", "sent a test alert to {name}", &[]),
+    quiet("POST", "/advice/what-if"),
+    quiet("POST", "/advice/refresh"),
+    a("POST", "/advice/{key}/dismiss", Normal, "advice.dismiss", "put away the advice {key}", "put away the advice {key}", &[]),
+    a("DELETE", "/advice/{key}/dismiss", Normal, "advice.restore", "bring back the advice {key}", "brought back the advice {key}", &[]),
+    a("PUT", "/advice/settings", Normal, "advice.settings", "change the prices and groups of the costs", "changed the prices and groups of the costs", &["weekly"]),
     a("POST", "/vms", Normal, "vm.create", "create machine {settings.name}", "created machine {new} {settings.name}", &["id", "settings.name", "settings.cores", "settings.memory_mib", "settings.iso", "disks.*.size_gib", "disks.*.location"]),
     a("PUT", "/vms/{id}", Normal, "vm.update", "configure machine {vm}", "configured machine {vm}", SETTINGS),
     a("DELETE", "/vms/{id}", Strict, "vm.delete", "delete machine {vm}", "deleted machine {vm}", &[]),
@@ -141,7 +152,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/networks", "/networks/shared", "/modules", "/alerts", "/vms", "/vms/{id}", "/nodes",
+    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/modules", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
     "/vms/{id}/links", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
 ];
 
@@ -151,6 +162,9 @@ pub const ELSEWHERE: &str = "/at/{node}/{*path}";
 pub const ASK: &str = "node.ask";
 /// A task that nobody asked for.
 pub const TASK: &str = "system.task";
+/// The end of a protected machine that this node could no longer be sure of having alone.
+pub const DEADLINE: &str = "ha.deadline";
+pub const TAKEN: &str = "ha.taken";
 /// Something refused that has no line of its own above.
 pub const REFUSED: &str = "request";
 pub const LOGIN: &str = "session.login";
@@ -172,6 +186,8 @@ const OTHERS: &[(&str, &str, &str)] = &[
     (REFUSED, "ask for {route}", "asked for {route}"),
     (ASK, "ask node {at} for something", "asked node {at} for something"),
     (TASK, "do “{task}” {vm}", "did “{task}” {vm}"),
+    (DEADLINE, "", "ended machine {vm}: this node could no longer be sure that no other one would start it"),
+    (TAKEN, "", "removed the old description of machine {vm}, which runs on {by} now"),
     ("cli.passwd", "change the password of {name}", "changed the password of {name}"),
     ("server.start", "", "started, version {version}"),
     ("server.stop", "", "stopped"),
@@ -188,6 +204,10 @@ const TASKS: &[(&str, &str, &str)] = &[
     ("automatic test restore", "test the backup of machine {vm}", "tested the backup of machine {vm}"),
     ("copy backups to the second repository", "copy the backups to the second repository", "copied the backups to the second repository"),
     ("receive machine", "receive machine {vm} from another node", "received machine {vm} from another node"),
+    ("start by high availability", "start machine {vm}", "started machine {vm}"),
+    ("stop by high availability", "stop machine {vm}", "stopped machine {vm}"),
+    ("shut down by high availability", "shut down machine {vm}", "asked machine {vm} to shut down"),
+    ("move for maintenance", "move machine {vm} to empty this node", "moved machine {vm} to empty this node"),
     ("shut down with the node", "shut down machine {vm} with the node", "shut down machine {vm} with the node"),
     ("settle migration", "finish the migration of machine {vm}", "finished the migration of machine {vm}"),
 ];
@@ -299,7 +319,7 @@ mod tests {
     #[test]
     fn what_destroys_or_gives_access_is_strict() {
         for a in ACTIONS.iter().filter(|a| a.method == "DELETE" || a.path.starts_with("/users") || a.path == "/oidc" || a.path.starts_with("/storage") || a.path.starts_with("/nodes")) {
-            let harmless = ["/alerts/silences/{id}", "/backups/previous"].contains(&a.path);
+            let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss"].contains(&a.path);
             assert_eq!(a.class == Strict, !harmless, "{} {}", a.method, a.path);
         }
     }

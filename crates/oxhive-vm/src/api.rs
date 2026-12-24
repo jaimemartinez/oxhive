@@ -1,9 +1,11 @@
 //! REST API and interface files.
 
+use crate::advice;
 use crate::audit::note;
 use crate::audit_api;
 use crate::auth::{Auth, Login, SESSION_SECS};
 use crate::error::{Error, Result};
+use crate::ha_api;
 use crate::manager::{Input, Manager, NewClone, NewImport, Place, Policy, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
@@ -156,6 +158,8 @@ pub fn router(app: App) -> Router {
         .route("/oidc", get(oidc_api::view).put(oidc_api::save).delete(oidc_api::remove))
         .route("/oidc/check", post(oidc_api::check))
         .merge(watch::bridge())
+        .merge(advice::bridge())
+        .merge(ha_api::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
 
     let api = Router::new()
@@ -169,6 +173,7 @@ pub fn router(app: App) -> Router {
         .nest("/api", api)
         .route("/healthz", get(async || "ok"))
         .merge(watch::feed())
+        .merge(ha_api::feed(&app))
         .route("/", get(async || asset("text/html; charset=utf-8", include_str!("../ui/index.html"))))
         .route("/app.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/app.js"))))
         .route("/pages.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/pages.js"))))
@@ -193,12 +198,14 @@ pub fn router(app: App) -> Router {
         .route("/guest.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/guest.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
         .route("/storage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/storage.js"))))
+        .route("/advice.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/advice.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
         .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
+        .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
@@ -396,7 +403,7 @@ struct Target {
 }
 
 async fn check_migration(State(app): State<App>, Path(id): Path<u32>, Json(t): Json<Target>) -> Result<Json<Value>> {
-    Ok(Json(app.manager.check_migration(id, &t.node, t.location).await?))
+    Ok(Json(app.manager.check_migration(id, &t.node, t.location, false).await?))
 }
 
 async fn migrate(State(app): State<App>, Path(id): Path<u32>, Json(t): Json<Trip>) -> Result<Accepted> {
@@ -520,6 +527,7 @@ async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) 
     app.manager.view(id)?;
     let vm = Some(id);
     Ok(match action.as_str() {
+        "start" if app.manager.is_protected(id) => ha_api::start(&app, id),
         "start" => app.run("start", vm, |m| async move { m.start(id).await }),
         "stop" => app.run("force stop", vm, |m| async move { m.stop(id).await }),
         "shutdown" => app.run("shut down", vm, |m| async move { m.shutdown(id).await }),

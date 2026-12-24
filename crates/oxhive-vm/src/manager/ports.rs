@@ -74,7 +74,7 @@ impl Manager {
             let Network::Named { network, addresses, any_address, .. } = &c.network else { return None };
             Some(super::shared::Plug {
                 vm: vm.id, name: vm.settings.name.clone(), network: network.clone(), mac: vm.mac(c), fixed: addresses.clone(), any_address: *any_address,
-                arriving: arriving.contains(&vm.id), coming_from: going(vm.id, true), moving_to: going(vm.id, false),
+                arriving: arriving.contains(&vm.id), coming_from: going(vm.id, true), moving_to: going(vm.id, false), epoch: self.ha.epoch_of(vm),
             })
         })).collect();
         let (given, shared) = self.shared.prepare(&self.nodes, &plugs)?;
@@ -135,6 +135,10 @@ impl Manager {
 
     /// Whether this node has the networks of a machine that wants to come.
     pub(super) async fn check_networks(&self, vm: &Vm) -> Result<()> {
+        self.require_networks(self.unshared_networks(vm)?).await
+    }
+
+    fn unshared_networks<'a>(&self, vm: &'a Vm) -> Result<Vec<&'a String>> {
         let mut wanted: Vec<&String> = vec![];
         for c in named(vm) {
             let Network::Named { network, .. } = &c.network else { continue };
@@ -144,6 +148,36 @@ impl Manager {
                 None => wanted.push(network),
             }
         }
+        Ok(wanted)
+    }
+
+    /// The same for a protected machine. `theirs` are the networks between nodes that it was on,
+    /// by name, if it comes from another node.
+    pub(super) async fn check_networks_again(&self, vm: &Vm, theirs: Option<&BTreeMap<String, String>>) -> Result<()> {
+        let mut wanted = vec![];
+        for c in named(vm) {
+            let Network::Named { network, .. } = &c.network else { continue };
+            let here = self.shared_id(network);
+            if let Some(theirs) = theirs
+                && theirs.get(network) != here.as_ref()
+            {
+                return Err(Error::conflict(match here {
+                    Some(_) => format!("Network {network} is between nodes here, and the machine is on another one with that name"),
+                    None if theirs.contains_key(network) => format!("Network {network} does not reach this node, or it has not been accepted here"),
+                    None => unreachable!("they would be equal"),
+                }));
+            }
+            if here.is_none() {
+                wanted.push(network);
+            } else if theirs.is_some() && self.is_known_there(vm, c, network) != Some(true) {
+                // It would be given another address.
+                return Err(Error::conflict(format!("This node has not been told yet of the card of this machine on network {network}")));
+            }
+        }
+        self.require_networks(wanted).await
+    }
+
+    async fn require_networks(&self, wanted: Vec<&String>) -> Result<()> {
         if wanted.is_empty() {
             return Ok(());
         }

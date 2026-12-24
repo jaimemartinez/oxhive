@@ -8,6 +8,7 @@
 //! the configuration is saved. `moving.json` lets a new server finish what one that died began.
 
 use super::backup::{Busy, Job, Occupied};
+use super::brake::Brake;
 use super::storage::{aside, capital};
 use super::template::RESERVE;
 use super::*;
@@ -126,10 +127,10 @@ impl Manager {
         // One full copy at a time, so as not to saturate the disks of the node.
         let _turn = self.copy_turn.lock().await;
         let e = self.entry(id)?;
-        let op = e.op.lock().await;
+        let op = self.turn_of(&e).await?;
         e.require_idle()?;
-        self.entry(id)?;
         self.require_unlinked(id)?;
+        self.require_unshared(&e)?;
         self.release(&e).await?;
         let vm = e.vm();
         let source = self.disk_file(&vm, index)?;
@@ -165,6 +166,7 @@ impl Manager {
         }
         self.copy_stopped(&source, &new.path, len, &busy).await?;
         let _op = e.op.lock().await;
+        self.require_unshared(&e)?;
         let mut vm = e.vm();
         vm.disks[index].place = new.place.clone();
         self.save(&e, vm)
@@ -219,6 +221,8 @@ impl Manager {
             Ok(m) => self.follow_mirror(e, &m, &new.path, busy).await.map(|_| m),
             Err(err) => Err(err),
         };
+        // However it ended.
+        let _ = e.unbrake().await;
         let _op = e.op.lock().await;
         let finished = match mirrored {
             Ok(m) => self.finish_mirror(e, m).await,
@@ -276,6 +280,7 @@ impl Manager {
     async fn follow_mirror(&self, e: &Entry, m: &Moving, target: &Path, busy: &Busy) -> Result<()> {
         let mut looked = Instant::now();
         let mut wait = Duration::from_millis(200);
+        let mut brake = Brake::new(m.disk..m.disk + 1);
         loop {
             let j = self.job(e, &m.job()).await?.ok_or_else(|| Error::conflict("QEMU gave up the copy"))?;
             let number = |k: &str| j[k].as_u64().unwrap_or(0);
@@ -285,14 +290,22 @@ impl Manager {
                 return Err(Error::conflict(GIVEN_UP));
             }
             match j["status"].as_str().unwrap_or_default() {
-                "pending" => return Ok(()),
+                "pending" => {
+                    brake.release(e).await;
+                    return Ok(());
+                }
                 "concluded" | "aborting" => return Err(Error::conflict(capital(j["error"].as_str().unwrap_or("QEMU gave up the copy")))),
                 "ready" if wait.as_millis() > 20 => {
                     // Never with "write-blocking", although a busy guest would let it end sooner: if
-                    // that copy is interrupted, QEMU 8.2 can crash, and the guest with it.
+                    // that copy is interrupted, QEMU 8.2 can crash, and the guest with it. A guest
+                    // that never lets it end is slowed down instead.
+                    brake.wait(e.written(m.disk..m.disk + 1).await?);
                     e.qmp("job-complete", Some(json!({ "id": m.job() }))).await?;
                     // The guest will be waiting for us.
                     wait = Duration::from_millis(20);
+                }
+                "ready" => {
+                    brake.press(e, e.written(m.disk..m.disk + 1).await?).await?;
                 }
                 _ => {}
             }
@@ -312,6 +325,8 @@ impl Manager {
         if self.job(e, &m.job()).await?.is_none_or(|j| j["status"] != "pending") {
             return Err(Error::conflict("QEMU gave up the copy"));
         }
+        // Nor may others have been told meanwhile where its disks are.
+        self.require_unshared(e)?;
         let mut vm = e.vm();
         vm.disks[m.disk].place = m.to;
         self.save(e, vm)

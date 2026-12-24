@@ -31,11 +31,18 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /vms/{id}/metrics", "The use of the machine over a time: average and highest of each point, null if it was not measured"),
     ("GET /openapi.json", "This API, described in OpenAPI 3.1"),
     ("GET /cluster", "The state of the cluster module"),
+    ("GET /ha", "Which machines are protected, whether they could start on another node now and why not, and the state of the nodes"),
+    ("POST /ha/plan", "What emptying this node for maintenance would do, without doing it"),
     ("GET /networks", "The virtual networks and what they are waiting for. Only their names for whoever sees some machines"),
     ("POST /networks/preview", "What a change of the networks would do, without doing it"),
     ("POST /networks/explain", "Whether a machine may reach another one, and why"),
     ("GET /modules", "The modules, as the supervisor sees them"),
     ("GET /alerts", "The alerts under way, the silences and the destinations"),
+    ("GET /advice", "What will run out, what is wasted and what is not known yet, from the most important to the least"),
+    ("GET /advice/costs", "What the node and each machine cost in a month, at the prices that were given"),
+    ("GET /advice/report", "A table for a spreadsheet, in CSV"),
+    ("POST /advice/what-if", "Whether everything would fit if a node failed, was replaced or got more machines. It changes nothing. The questions are in [the module](../crates/oxhive-advice/README.md)"),
+    ("POST /advice/refresh", "Look again now at one machine or at everything"),
     ("GET /vms", "The machines: settings, state and use"),
     ("GET /vms/{id}", "A machine: settings, state and use"),
     ("GET /vms/{id}/links", "The template of a machine, or the machines linked to it"),
@@ -60,8 +67,9 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Backups", &["/backups"]),
     ("Images", &["/isos", "/imports"]),
     ("Storage and networks", &["/storage", "/networks"]),
-    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/cluster", "/openapi.json"]),
+    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/cluster", "/ha", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
+    ("Capacity and costs", &["/advice"]),
     ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
     ("Audit", &["/audit"]),
     ("Users and accounts", &["/me", "/logout", "/account", "/users", "/oidc"]),
@@ -260,7 +268,7 @@ impl Code {
                     walk(&e, root, out);
                 } else if e.extension().is_some_and(|x| x == "rs") {
                     let text = std::fs::read_to_string(&e).unwrap().replace("\r\n", "\n");
-                    let text = text.split("#[cfg(test)]\nmod tests").next().unwrap().to_string();
+                    let text = text.split("#[cfg(test)]\nmod tests {").next().unwrap().to_string();
                     out.insert(e.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"), text);
                 }
             }
@@ -274,7 +282,7 @@ impl Code {
     /// The routes behind `authorize`, with what their handlers take and answer.
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
-        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}")] {
+        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("advice.rs", "pub fn bridge()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {
@@ -300,7 +308,7 @@ impl Code {
     fn handler(&self, call: &str, file: &str) -> (Handler, String) {
         if let Some(rest) = call.trim().strip_prefix("async |") {
             let (takes, body) = rest.split_once('|').unwrap();
-            let status = if body.contains("NO_CONTENT") { 204 } else if body.contains("ask(") { 202 } else { 200 };
+            let status = if body.contains("NO_CONTENT") { 204 } else if body.contains("ask(") || body.contains("change(") { 202 } else { 200 };
             return (Handler { status, ..takes_of(takes) }, file.into());
         }
         if call.contains('|') || call.trim().is_empty() {

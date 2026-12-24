@@ -210,3 +210,50 @@ fn three_processes() {
     }
     assert!(exit.expect("it does not exit").success());
 }
+
+/// The two that a dead leader leaves may have never needed each other before, and one of them was
+/// already killed and started again. A lease lasts 20 s: they have to agree well before.
+#[test]
+fn a_node_that_came_back_counts_when_the_leader_dies() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut a, r) = Process::create(root.path(), "a", None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    a.start();
+    wait_until("a has quorum and is listed as a member", || a.ready(1) && a.status()["nodes"][0]["id"] == 1);
+    let mut all = vec![a];
+    for name in ["b", "c"] {
+        let (mut p, r) = Process::create(root.path(), name, Some(&all[0].create_invite()));
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        p.start();
+        all.push(p);
+    }
+    wait_until("three voters", || all.iter().all(|p| p.ready(3)));
+    // Twice, so that also the leader that came back is the one needed.
+    for round in 0..2 {
+        let leader = all[0].status()["leader"].as_u64().unwrap();
+        let at = all.iter().position(|p| p.status()["id"] == leader).unwrap();
+        let other = (at + 1) % 3;
+        all[other].kill();
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(all[at].ready(3), "round {round}: it lost quorum with two of three");
+        all[other].start();
+        wait_until("it is back", || all.iter().all(|p| p.ready(3)));
+        let leader = all[0].status()["leader"].as_u64().unwrap();
+        let at = all.iter().position(|p| p.status()["id"] == leader).unwrap();
+        all[at].kill();
+        let t = Instant::now();
+        let left: Vec<usize> = (0..3).filter(|i| *i != at).collect();
+        // Until they notice, both still say that there is quorum: only a new leader counts.
+        let agreed = |i: &usize| {
+            let e = all[*i].status();
+            e["quorum"] == true && e["leader"].as_u64().is_some_and(|l| l != leader)
+        };
+        while !left.iter().all(agreed) {
+            let told: Vec<Value> = left.iter().map(|i| all[*i].status()).collect();
+            assert!(t.elapsed() < Duration::from_secs(10), "round {round}: two of three without quorum: {told:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        all[at].start();
+        wait_until("the old leader is back", || all.iter().all(|p| p.ready(3)));
+    }
+}

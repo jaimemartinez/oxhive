@@ -2,7 +2,7 @@
 
 use crate::clock::Ms;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Names of leases and records in the cluster.
 pub fn machine_key(id: u32) -> String {
@@ -51,6 +51,9 @@ pub struct Machine {
     pub running: Option<u64>,
     /// Starts since it last ran without trouble for a while.
     pub attempts: u32,
+    /// The last start went well: it is not counted if its node dies later.
+    #[serde(default)]
+    pub proven: bool,
     /// Too many attempts: a person has to look at it.
     pub gave_up: bool,
     /// Nodes where it has just failed.
@@ -59,6 +62,16 @@ pub struct Machine {
     pub leaving: bool,
     /// Why it is where it is, or what went wrong last.
     pub note: String,
+}
+
+impl Machine {
+    /// It is off through no fault of its own. One that takes its node down as it starts is never
+    /// proven, so it does not go on to take down the rest.
+    pub fn excuse(&mut self) {
+        if std::mem::take(&mut self.proven) {
+            self.attempts = self.attempts.saturating_sub(1);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +126,13 @@ pub struct Maintenance {
     pub phase: Phase,
     /// The person accepted the risks that the plan listed.
     pub accept_risk: bool,
+    /// Machines that the person accepted to shut down here and start elsewhere. The others only leave
+    /// without stopping.
+    #[serde(default)]
+    pub restart: BTreeSet<u32>,
+    /// One that cannot leave like that now: it waits for this to change, or for the person.
+    #[serde(default)]
+    pub waits: Option<u32>,
     pub note: String,
 }
 

@@ -51,6 +51,12 @@ signature and refuse old timestamps.
  "status":"started","severity":"critical","title":"…","detail":"…","started":1800000000,"ended":null}]}
 ```
 
+Another module of the node may have something to tell that is not an alert, like the weekly
+summary of [`oxhive-advice`](../oxhive-advice/README.md). It goes to every destination through the
+same queue, with `status` and `key` as `notice`, `severity` as `note`, and no end:
+`POST /v1/notices` with `{"title","text"}` and the token in `DATA/watch/notice.token`, which is
+good for nothing else.
+
 It never follows redirects, ignores proxies and only connects to public addresses, checked
 when connecting. `allow_private` opens private networks and this machine, never link-local ones.
 

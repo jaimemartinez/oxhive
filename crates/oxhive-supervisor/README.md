@@ -4,7 +4,7 @@ The `oxhive` executable starts each module as an independent process and watches
 fails, the others never notice.
 
 ```
-oxhive run                            # oxhive-vm and oxhive-watch, the ones next to oxhive
+oxhive run                            # oxhive-vm, oxhive-watch and oxhive-advice, the ones next to oxhive
 oxhive run --config oxhive.toml       # the modules in the file
 oxhive status [--config F | --listen IP:PORT] [--json]
 ```
@@ -37,6 +37,8 @@ Modules receive the data folder (`--data`) in `OXHIVE_DATA`.
   is checked once per second the file can exceed the limit. Each rotation keeps the tail.
 - If the supervisor dies abruptly, the modules see stdin close and stop by themselves. One that
   ignores it is orphaned: a new supervisor does not adopt it.
+- If it is started with more priority than usual (`Nice=-10` in the unit), only `oxhive-cluster` and
+  `oxhive-ha` keep it. They are known by the name of their program.
 - Configuration changes require restarting `oxhive`.
 - With systemd, use `KillMode=process`; with any other value, systemd would also kill the VMs.
 - On Windows, if something starts `oxhive` inside a *job object* that kills its processes when

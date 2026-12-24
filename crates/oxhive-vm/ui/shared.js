@@ -211,7 +211,7 @@ export function sharedNetworks(S) {
   function draw() {
     const mine = V.networks.filter((n) => n.accepted);
     details.hidden = !mine.length;
-    const key = JSON.stringify([V.fault, V.port, V.networks.map((n) => [n.revision, n.accepted, n.member, n.problems, n.conflicts, n.from, n.members.map((m) => [m.name, m.contact?.large, m.contact?.connected])])]);
+    const key = JSON.stringify([V.fault, V.port, V.newer, V.networks.map((n) => [n.revision, n.accepted, n.member, n.problems, n.conflicts, n.from, n.members.map((m) => [m.name, m.contact?.large, m.contact?.connected])])]);
     if (key !== shown) {
       shown = key;
       const narrow = new Set(mine.flatMap((n) => others(n).filter((m) => m.contact?.connected && m.contact.large === false).map((m) => m.name)));
@@ -222,6 +222,7 @@ export function sharedNetworks(S) {
         ...mine.flatMap((n) => n.conflicts.map((c) => note(`${name(n)} was changed here and on ${c.name} without them hearing each other. Each node goes on with its own version.`, admin && btn("Choose one", () => resolve(n, c))))),
         ...mine.filter((n) => !n.member).map((n) => note(`This node was taken out of ${name(n)}. Its machines only reach each other: move them to another network and leave this one.`)),
         ...mine.flatMap((n) => n.problems.map((p) => note(`${name(n)}: ${p}`))),
+        V.newer?.length > 0 && note(`${V.newer.join(", ")} has a newer version of Oxhive, and says of a network something that this one does not understand. Everything goes on as it was. Update this node before changing that network.`),
         deaf.size > 0 && note(`${[...deaf].join(", ")} cannot be heard. Machines of this node go on among themselves. Check that UDP port ${V.port ?? ""} is open between the nodes.`),
         narrow.size > 0 && note(`Large packets do not reach ${[...narrow].join(", ")}: the network in between has an MTU smaller than usual, and some connections may hang.`),
       ].filter(Boolean));

@@ -23,13 +23,13 @@ impl Core {
             let mut live = BTreeMap::new();
             for n in &others {
                 let (a, _) = self.can_move.get(&(l.id, *n)).filter(|(_, t)| now < t + MOVE_ANSWER)?;
-                let failed = self.failed_move.get(&(l.id, *n)).filter(|(t, _)| now < t + MOVE_RETRY);
-                live.insert(*n, failed.map_or_else(|| a.clone(), |(_, e)| Answer::no(e.clone())));
+                live.insert(*n, self.not_yet(l.id, *n, now).map_or_else(|| a.clone(), Answer::no));
             }
             let record = self.machines.get(&l.id).map(|(m, _)| m).filter(|m| m.identity == l.identity);
-            // Starting it elsewhere needs its protection to be complete.
+            // Starting it elsewhere needs its protection to be complete, or this node to leave it to the
+            // others once it is off, as it does in maintenance.
             let start = others.iter().map(|n| match record {
-                Some(m) if m.armed => (*n, self.says_yes(l.id, *n).map_or_else(Answer::no, |()| Answer::yes())),
+                Some(m) if m.armed || m.moving.is_none() && m.target == Some(me) && self.flagged(me) => (*n, self.says_yes(l.id, *n).map_or_else(Answer::no, |()| Answer::yes())),
                 _ => (*n, Answer::no("it is not protected at the moment")),
             });
             let key = if record.is_some() { Key::Protected(l.id) } else { Key::Other(me, l.id) };
@@ -37,12 +37,9 @@ impl Core {
         }
         let mut plan = plan::drain(w.clone(), me, movers, &self.s);
         let here = self.name(me);
-        let voters = self.snap.nodes.iter().filter(|n| n.voter);
-        let (total, left) = (voters.clone().count(), voters.filter(|n| n.id != me && self.alive(n.id, now)).count());
         let protected: Vec<u32> =
             self.machines.iter().filter(|(_, (m, _))| m.wanted == Wanted::Running && !m.gave_up).map(|(id, _)| *id).collect();
-        if left * 2 <= total {
-            let e = format!("without {here} only {left} of the {total} nodes that vote would be left, which is not a majority");
+        if let Some(e) = self.no_majority_without(me, now) {
             if protected.is_empty() {
                 plan.warnings.push(format!("{e}: nothing shared could be changed meanwhile"));
             } else {
@@ -133,7 +130,7 @@ impl Core {
             return;
         }
         let note = |this: &mut Self, phase: Phase, note: String| {
-            let new = Maintenance { phase, note: clean(&note), ..m.clone() };
+            let new = Maintenance { phase, waits: None, note: clean(&note), ..m.clone() };
             if new != m {
                 this.put(maintenance_key(me), Some(&new), version, now);
             }
@@ -152,7 +149,8 @@ impl Core {
             return;
         }
         if let Some((id, since)) = self.stepping {
-            let waiting = self.machines.get(&id).is_some_and(|(m, _)| m.wanted == Wanted::Running && !m.gave_up && m.running.is_none());
+            let off = !self.running_here().any(|l| l.id == id);
+            let waiting = off && self.machines.get(&id).is_some_and(|(m, _)| m.wanted == Wanted::Running && !m.gave_up && m.running.is_none());
             if waiting && now < since + STEP_PATIENCE {
                 return;
             }
@@ -162,9 +160,20 @@ impl Core {
         if !plan.blockers.is_empty() || !plan.risks.is_empty() && !m.accept_risk {
             return note(self, Phase::Draining, format!("waiting, and trying again whenever something changes. {}", plan.summary));
         }
-        let Some(step) = plan.steps.first() else { return };
+        // RULE: what the person accepted is the limit. The plan of now may be worse.
+        let allowed = |s: &&plan::Step| s.how == How::Live || m.restart.contains(&s.id);
+        let Some(step) = plan.steps.iter().find(allowed) else {
+            let Some(s) = plan.steps.first() else { return };
+            let name = self.local.get(&s.id).map_or("it", |l| &l.name);
+            let text = format!("{name} ({}) cannot leave without stopping it, and the plan that was accepted did not say so. It goes on running here, and this is tried again. {}", s.id, s.why);
+            let new = Maintenance { waits: Some(s.id), note: clean(&text), ..m.clone() };
+            if new != m {
+                self.put(maintenance_key(me), Some(&new), version, now);
+            }
+            return;
+        };
         let text = clean(&format!("{left} left. Now: {}", step.text));
-        if m.note != text {
+        if m.note != text || m.waits.is_some() {
             return note(self, Phase::Draining, text);
         }
         self.take(step, now);
@@ -206,8 +215,24 @@ impl Core {
                     m.note = format!("being moved from {here} to {there}: not protected meanwhile");
                 });
             }
+            // A move that failed left it without a deadline. Once it is off, it is left to the others.
+            How::Restart if !self.machines[&id].0.armed => {
+                let r = &self.machines[&id].0;
+                if r.claim.is_some() || r.running.is_some() {
+                    // First, or it would look like a person who switches it off.
+                    self.change(id, now, |m| {
+                        m.excuse();
+                        (m.claim, m.running) = (None, None);
+                        m.note = format!("shut down to start on another node because {here} enters maintenance");
+                    });
+                } else {
+                    self.shut_down(id, l.epoch, now);
+                    self.stepping = Some((id, now));
+                }
+            }
             How::Restart => {
                 let sent = self.change(id, now, |m| {
+                    m.excuse();
                     (m.target, m.claim, m.running) = (Some(to), None, None);
                     m.note = format!("restarted on {there} because {here} enters maintenance");
                 });

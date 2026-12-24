@@ -125,6 +125,8 @@ pub struct Node {
     transport: Arc<dyn Transport>,
     settings: Settings,
     quorum: Mutex<Quorum>,
+    /// Why the last change of members failed. Only the leader makes them.
+    refused: Mutex<Option<String>>,
     /// Local deadline of each lease held by this node.
     own: Mutex<HashMap<String, (u64, Moment)>>,
     /// Operations on the same VM run one at a time.
@@ -166,6 +168,7 @@ impl Node {
             transport,
             settings: a,
             quorum: Mutex::new(Quorum { ok: false, last: now() }),
+            refused: Default::default(),
             own: Default::default(),
             turns: Default::default(),
             invites: Default::default(),
@@ -276,19 +279,19 @@ impl Node {
         let nodes = self.view.data().nodes;
         if nodes.is_empty() {
             let me = Command::Register { data: self.identity.data.clone(), key: self.identity.public };
-            let _ = timeout(deadline, self.raft.client_write(me)).await;
+            self.changed("this node could not be registered", timeout(deadline, self.raft.client_write(me)).await);
             return;
         }
         let members = m.membership_config.membership();
         let voters: Vec<u64> = members.voter_ids().collect();
         if let Some(n) = nodes.values().find(|n| members.get_node(&n.id).is_none()) {
-            let _ = timeout(deadline, self.raft.add_learner(n.id, n.peer(), false)).await;
-            return;
+            let r = timeout(deadline, self.raft.add_learner(n.id, n.peer(), false)).await;
+            return self.changed(&format!("{} could not be added", n.data.name), r);
         }
         if let Some((id, _)) = members.nodes().find(|(id, _)| !nodes.contains_key(*id) && !voters.contains(*id)) {
             let remove = ChangeMembers::RemoveNodes([*id].into());
-            let _ = timeout(deadline, self.raft.change_membership(remove, true)).await;
-            return;
+            let r = timeout(deadline, self.raft.change_membership(remove, true)).await;
+            return self.changed(&format!("node {id} could not be removed"), r);
         }
         let caught_up = |id: &u64| {
             let matched = m.replication.as_ref().and_then(|r| r.get(id)).and_then(|l| l.as_ref().map(|l| l.index));
@@ -296,7 +299,22 @@ impl Node {
         };
         if let Some(id) = nodes.keys().find(|id| !voters.contains(*id) && caught_up(id)) {
             let promote = ChangeMembers::AddVoterIds([*id].into());
-            let _ = timeout(deadline, self.raft.change_membership(promote, true)).await;
+            let r = timeout(deadline, self.raft.change_membership(promote, true)).await;
+            return self.changed(&format!("{} could not be given its vote", nodes[id].data.name), r);
+        }
+        *self.refused.lock().unwrap() = None;
+    }
+
+    /// It is tried again by itself, but a failure that repeats must be seen.
+    fn changed<T, E: fmt::Display>(&self, what: &str, r: Result<Result<T, E>, tokio::time::error::Elapsed>) {
+        let e = match r {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(format!("{what}: {e}")),
+            Err(_) => Some(format!("{what}: it was not agreed in {} s", self.settings.limit.as_secs_f32())),
+        };
+        let before = std::mem::replace(&mut *self.refused.lock().unwrap(), e.clone());
+        if let Some(e) = e.filter(|e| before.as_ref() != Some(e)) {
+            eprintln!("WARNING: {e}. It will be tried again.");
         }
     }
 
@@ -325,12 +343,15 @@ impl Node {
         match voters {
             1 => warnings.push("a single voter: there is no fault tolerance".into()),
             2 => warnings.push(
-                "2 voters tolerate no failures: if either one goes down, writes stop. Add a third".into(),
+                "2 voters tolerate no failures: if either one goes down, writes stop. It takes three that vote".into(),
             ),
             _ => {}
         }
         for n in data.nodes.values().filter(|n| !voting.contains(&n.id)) {
             warnings.push(format!("node {} does not vote yet: start it or wait for it to catch up", n.data.name));
+        }
+        if m.state == ServerState::Leader {
+            warnings.extend(self.refused.lock().unwrap().iter().map(|e| format!("{e}. It is tried again by itself")));
         }
         let leases = data.leases.into_values();
         Status {

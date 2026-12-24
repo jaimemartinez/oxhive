@@ -3,6 +3,9 @@
 A modular QEMU virtual machine manager written in Rust, with a web interface.
 Independent project at an early stage: **do not use it in production yet**.
 
+Oxhive is made for Linux, and only there is it checked before each version. It may start on Windows, but
+nothing new is made for it. Machines with Windows inside are another matter: they matter as much as those with Linux.
+
 ## What works today
 
 A single node: create, start, pause, shut down and delete VMs; add and grow disks;
@@ -14,7 +17,8 @@ them even while the VM runs; Secure Boot and TPM 2.0 for Windows 11 (Linux only,
 console in the browser; ISO uploads; NAT networking with published ports (or a bridge on Linux),
 with up to 8 network cards per VM; automatic start with the node, in order; an activity log and an
 [audit log](docs/AUDIT.md); what each machine and the node used in the last hour, day, week, month and year
-([how it is kept](docs/METRICS.md)); metrics for Prometheus; and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
+([how it is kept](docs/METRICS.md)); when each drive will fill, what is wasted, what if a node fails
+and what each machine costs ([how often it is right](docs/ADVICE.md)); metrics for Prometheus; and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
 Everything goes through a [documented API](docs/API.md).
 
 Machines can be moved to another node, running or stopped, without shared storage. Tested between two
@@ -25,8 +29,9 @@ On Linux, also virtual switches, VLANs and tunnels between nodes, with a firewal
 may reach db on tcp/5432" and protection against false addresses and DHCP servers. Tried on
 Ubuntu 24.04 with two machines, whose traffic goes on even if both processes of Oxhive are killed.
 
-The cluster, placement, storage and [high availability](docs/HA.md) modules exist and are tested on their
-own, but machines do not use them yet: nothing is started on another node by itself. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
+[High availability](docs/HA.md) (Linux, three nodes or more) starts a protected machine on another node when its own is lost,
+if all its disks are in a storage location that both see, and empties a node for maintenance. The web interface says first what is not protected and why.
+It has only been tried with three nodes on one computer: do not rely on it yet. The web interface also shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
 
 ## Usage
 
@@ -191,7 +196,8 @@ machines on NAT or on a bridge work all the same.
 cargo clippy --all-targets && cargo test
 ```
 
-The `oxhive-vm` tests need QEMU; set `OXHIVE_TEST_ACCEL=kvm` to run them with KVM. See the [plan](docs/PLAN.md) and the
+The `oxhive-vm` tests need QEMU; set `OXHIVE_TEST_ACCEL=kvm` to run them with KVM, and `OXHIVE_TEST_EVERY=1` to interrupt
+migrations at every point and not only at the main ones. See the [plan](docs/PLAN.md) and the
 [lessons from other platforms](docs/LESSONS.md).
 
 ## License

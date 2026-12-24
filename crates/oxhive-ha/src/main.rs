@@ -127,13 +127,15 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(a.listen).await.with_context(|| format!("cannot listen on {}", a.listen))?;
     let addr = listener.local_addr()?;
-    write_private(&dir.join("api.addr"), addr.to_string().as_bytes())?;
-    println!("High availability at http://{addr}");
 
     let shared = HttpShared { dir: a.cluster_dir.unwrap_or_else(|| data.join("cluster")), limit: Duration::from_secs(7) };
     let driver = HttpDriver { addr: a.vm, token: token.clone(), limit: Duration::from_secs(5) };
     let ha = Ha::new(Core::new(settings), Arc::new(shared), Arc::new(driver));
+    // Before anything that waits for the disk: its machines may have only seconds left.
     let decisions = tokio::spawn(ha.clone().run());
+    let file = dir.join("api.addr");
+    tokio::task::spawn_blocking(move || write_private(&file, addr.to_string().as_bytes())).await??;
+    println!("High availability at http://{addr}");
     let server = tokio::spawn(axum::serve(listener, api::router(ha, &token)).into_future());
     // Nothing to tidy up: the machines go on until their deadline, and the next process renews it.
     tokio::select! {

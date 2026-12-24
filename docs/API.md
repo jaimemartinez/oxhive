@@ -148,6 +148,13 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /openapi.json` | This API, described in OpenAPI 3.1 | Anyone |  | `200` |
 | `GET /cluster` | The state of the cluster module | Viewer of all |  | `200` |
 | `PUT /cluster/nodes/{id}/maintenance` | Change the maintenance of node `id` | Administrator of all | [Maintenance](#maintenance) | `202`, a task |
+| `GET /ha` | Which machines are protected, whether they could start on another node now and why not, and the state of the nodes | Viewer of all |  | `200` |
+| `PUT /ha/machines/{id}` | Protect machine `id` with high availability | Administrator of all | [Protect](#protect) | `204` |
+| `DELETE /ha/machines/{id}` | Remove the high availability of machine `id` | Administrator of all |  | `204` |
+| `POST /ha/plan` | What emptying this node for maintenance would do, without doing it | Administrator of all |  | `200` |
+| `POST /ha/maintenance` | Empty this node for maintenance | Administrator of all | [Maintain](#maintain) | `204` |
+| `DELETE /ha/maintenance/{node}` | End the maintenance of node `node` | Administrator of all |  | `204` |
+| `POST /ha/maintenance/{node}/restart` | Let machine `machine` be shut down to empty node `node` | Administrator of all | [Restart](#restart) | `204` |
 | `GET /modules` | The modules, as the supervisor sees them | Viewer of all |  | `200` |
 | `GET /tasks` | The last tasks, from new to old | Viewer, with what they see |  | `200` |
 | `GET /tasks/{id}` | A task: `state` is `running`, `ok` or `error`, and then `message` says why | Viewer, with what they see |  | `200` |
@@ -161,6 +168,19 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /alerts/silences/{id}` | End silence `id` | Operator of all |  | `202`, a task |
 | `POST /alerts/{key}/accept` | Accept the alert `key` | Operator of all |  | `202`, a task |
 | `POST /alerts/destinations/{name}/test` | Send a test alert to `name` | Administrator of all |  | `202`, a task |
+
+## Capacity and costs
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /advice` | What will run out, what is wasted and what is not known yet, from the most important to the least | Viewer of all |  | `200` |
+| `GET /advice/costs` | What the node and each machine cost in a month, at the prices that were given | Viewer of all |  | `200` |
+| `GET /advice/report` | A table for a spreadsheet, in CSV | Viewer of all | `?` [Sheet](#sheet) | `200` |
+| `POST /advice/what-if` | Whether everything would fit if a node failed, was replaced or got more machines. It changes nothing. The questions are in [the module](../crates/oxhive-advice/README.md) | Viewer of all | anything | `200` |
+| `POST /advice/refresh` | Look again now at one machine or at everything | Operator of all | [Reread](#reread) | `202`, a task |
+| `POST /advice/{key}/dismiss` | Put away the advice `key` | Operator of all | [PutAway](#putaway) | `202`, a task |
+| `DELETE /advice/{key}/dismiss` | Bring back the advice `key` | Operator of all |  | `202`, a task |
+| `PUT /advice/settings` | Change the prices and groups of the costs | Administrator of all | anything | `202`, a task |
 
 ## Other nodes
 
@@ -386,6 +406,13 @@ With `"type": "button"`
 | `button` | [Button](#button) | Required. |
 | `down` | yes or no | Required. |
 
+### Maintain
+
+| Field | Type | |
+|---|---|---|
+| `plan` | text | Required. The `id` of the plan that was shown. |
+| `accept_risk` | yes or no | Needed if the plan has risks. |
+
 ### Maintenance
 
 | Field | Type | |
@@ -574,6 +601,18 @@ To create an encrypted repository where there is none. The recovery key is given
 | `password` | text |  |
 | `code` | text |  |
 
+### Protect
+
+| Field | Type | |
+|---|---|---|
+| `order` | number | Those with lower numbers start first. |
+
+### PutAway
+
+| Field | Type | |
+|---|---|---|
+| `reason` | text |  |
+
 ### Question
 
 | Field | Type | |
@@ -586,13 +625,25 @@ To create an encrypted repository where there is none. The recovery key is given
 
 | Field | Type | |
 |---|---|---|
-| `range` | text | Required. `hour`, `day`, `week`, `month` or `year`, up to now. |
+| `range` | text | Required. `hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now. |
+
+### Reread
+
+| Field | Type | |
+|---|---|---|
+| `vm` | number or null | Only this machine and the node; without it, everything. |
 
 ### Resize
 
 | Field | Type | |
 |---|---|---|
 | `size_gib` | number | Required. |
+
+### Restart
+
+| Field | Type | |
+|---|---|---|
+| `machine` | number | Required. The number of the machine that waits. |
 
 ### Restore
 
@@ -661,6 +712,12 @@ What a person may change.
 | `members` | list of text | Required. Fingerprints, with this node among them. |
 | `groups` | list of [Group](#group) |  |
 | `rules` | list of [NetworkRule](#networkrule) |  |
+
+### Sheet
+
+| Field | Type | |
+|---|---|---|
+| `what` | text | Required. `machines` or `advice`. |
 
 ### Silence
 

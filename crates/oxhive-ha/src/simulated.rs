@@ -19,10 +19,14 @@ pub struct Host {
     pub machines: BTreeMap<u32, Local>,
     /// Machines it could start although they are not here yet: their disks are reachable.
     pub reachable: BTreeMap<u32, Local>,
+    /// Epoch closed for each number that has no machine here.
+    pub closed: BTreeMap<u32, u64>,
     /// Why it cannot start or receive a machine.
     pub cannot: BTreeMap<u32, String>,
     /// The next starts fail.
     pub broken: bool,
+    /// What runs cannot be moved away.
+    pub stays: bool,
     /// Without deadlines there is nothing to hold on to when the other modules die.
     pub no_deadlines: bool,
 }
@@ -40,6 +44,7 @@ impl Host {
             Ask::List => Ok(Got::Machines(self.machines.values().cloned().collect())),
             Ask::CanStart { id, identity } => Ok(Got::Answer(self.can_start(*id, identity))),
             Ask::CanMove { id, .. } => Ok(Got::Answer(match self.machines.get(id) {
+                Some(_) if self.stays => Answer::no("the other node does not answer"),
                 Some(l) if matches!(l.state, State::Running { .. }) => Answer::yes(),
                 _ => Answer::no("it is not running here"),
             })),
@@ -51,11 +56,11 @@ impl Host {
                 if self.no_deadlines {
                     return no("this VM manager cannot give deadlines to machines");
                 }
-                if !self.machines.contains_key(id) {
-                    let l = self.reachable[id].clone();
-                    self.machines.insert(*id, Local { epoch: 0, ..l });
-                }
-                let l = self.machines.get_mut(id).unwrap();
+                // It is not of this host until it is really going to start.
+                let mut l = match self.machines.get(id) {
+                    Some(l) => l.clone(),
+                    None => Local { epoch: self.closed.get(id).copied().unwrap_or(0), ..self.reachable[id].clone() },
+                };
                 if !matches!(l.state, State::Off { .. }) {
                     return no("it is already running or being moved");
                 }
@@ -70,10 +75,12 @@ impl Host {
                 if self.broken {
                     l.note = "QEMU did not start".into();
                     l.state = State::Off { why: Off::Crashed };
+                    self.machines.insert(*id, l);
                     return no("QEMU did not start");
                 }
                 l.note.clear();
                 l.state = State::Running { until: Some(*until) };
+                self.machines.insert(*id, l);
                 Ok(Got::Done)
             }
             Ask::Extend { id, epoch, until } => {
@@ -94,10 +101,23 @@ impl Host {
                 self.expire(now);
                 Ok(Got::Done)
             }
+            Ask::Mark { id, epoch } => {
+                let Some(l) = self.machines.get_mut(id) else { return no("it is not here") };
+                if *epoch < l.epoch || *epoch == l.epoch && !l.marked {
+                    return no("that epoch is closed");
+                }
+                if !matches!(l.state, State::Off { .. }) {
+                    return no("it is running or being moved");
+                }
+                if let Some(why) = self.cannot.get(id) {
+                    return no(why);
+                }
+                (l.epoch, l.marked) = (*epoch, true);
+                Ok(Got::Done)
+            }
             Ask::Shutdown { .. } => Ok(Got::Done),
             Ask::Stop { id, epoch } => {
-                // Also of machines it does not know: the order to start them may be on its way.
-                let Some(l) = self.known(*id) else { return Ok(Got::Done) };
+                let Some(l) = self.machines.get_mut(id) else { return self.close(*id, *epoch) };
                 if l.epoch > *epoch {
                     return no("it has a higher epoch");
                 }
@@ -111,7 +131,7 @@ impl Host {
                 Ok(Got::Done)
             }
             Ask::Free { id, epoch } => {
-                let Some(l) = self.known(*id) else { return Ok(Got::Done) };
+                let Some(l) = self.machines.get_mut(id) else { return self.close(*id, *epoch) };
                 if l.epoch > *epoch {
                     return no("it has a higher epoch");
                 }
@@ -119,6 +139,7 @@ impl Host {
                     // Only on purpose: an order from before the move must not erase its trace.
                     if *epoch > l.epoch {
                         self.machines.remove(id);
+                        self.closed.insert(*id, *epoch);
                     }
                     return Ok(Got::Done);
                 }
@@ -130,6 +151,9 @@ impl Host {
             }
             Ask::Migrate { id, .. } => {
                 let Some(l) = self.machines.get_mut(id) else { return no("it is not here") };
+                if self.stays {
+                    return no("the other node does not answer");
+                }
                 match l.state {
                     State::Running { until: None } => {
                         l.note.clear();
@@ -143,11 +167,14 @@ impl Host {
         }
     }
 
-    fn known(&mut self, id: u32) -> Option<&mut Local> {
-        if !self.machines.contains_key(&id) && let Some(l) = self.reachable.get(&id) {
-            self.machines.insert(id, Local { epoch: 0, marked: false, ..l.clone() });
+    /// Of what is not here, only the epoch is noted: the order to start it may be on its way.
+    fn close(&mut self, id: u32, epoch: u64) -> Result<Got, Failure> {
+        let last = self.closed.entry(id).or_default();
+        if *last > epoch {
+            return Err(Failure::Refused("it has a higher epoch".into()));
         }
-        self.machines.get_mut(&id)
+        *last = epoch;
+        Ok(Got::Done)
     }
 
     fn can_start(&self, id: u32, identity: &str) -> Answer {
@@ -216,7 +243,7 @@ pub fn hand_over(hosts: &mut BTreeMap<u64, Host>, id: u32, from: u64, to: u64) {
     let arriving = Local { state: State::Running { until: None }, marked: false, epoch: 0, note: String::new(), ..l.clone() };
     l.state = State::Moved { to };
     let there = hosts.get_mut(&to).unwrap();
-    let epoch = there.machines.get(&id).map_or(0, |l| l.epoch);
+    let epoch = there.machines.get(&id).map(|l| l.epoch).or(there.closed.get(&id).copied()).unwrap_or(0);
     there.machines.insert(id, Local { epoch, ..arriving });
 }
 
@@ -252,6 +279,7 @@ pub fn router(host: Arc<Simulated>, token: String) -> Router {
             "can-move" => Ask::CanMove { id, to },
             "start" => Ask::Start { id, identity, epoch: n("epoch"), until: n("until") },
             "extend" => Ask::Extend { id, epoch: n("epoch"), until: n("until") },
+            "mark" => Ask::Mark { id, epoch: n("epoch") },
             "shutdown" => Ask::Shutdown { id },
             "stop" => Ask::Stop { id, epoch: n("epoch") },
             "free" => Ask::Free { id, epoch: n("epoch") },

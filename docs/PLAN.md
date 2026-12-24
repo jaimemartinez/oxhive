@@ -18,11 +18,12 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-supervisor` | Starts the modules, watches them and restarts them | — |
 | `oxhive-cluster` | Membership, consensus and HA leases | — |
 | `oxhive-placement` | Decides and explains which node each VM goes to | — |
-| `oxhive-ha` | Decides where protected machines run, never in two places, and empties a node for maintenance. **Not connected to `oxhive-vm` yet** ([design](HA.md)) | `oxhive-cluster` |
+| `oxhive-ha` | Decides where protected machines run, never in two places, and empties a node for maintenance. Linux only ([design](HA.md)) | `oxhive-cluster` |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
 | `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
+| `oxhive-advice` | When things run out, what is wasted, what if and what each machine costs. It only reads ([design](ADVICE.md)) | `oxhive-placement` |
 | `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
 
 ### Module contract
@@ -73,9 +74,9 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Network | Group-based firewall | Explains why something is allowed or blocked. Against false MACs, IPs and DHCP servers by default. On networks between nodes, groups span them | 2 and 3 | In progress |
 | Cluster | Membership and consensus | Losing quorum does not reboot machines | 2 | In progress |
 | Cluster | Placement and load balancing | Decides and explains; no flapping | 2 and 3 | In progress |
-| Cluster | Maintenance mode | A plan first, refused if unsafe; one machine at a time, and it can be cancelled ([how](HA.md#maintenance)) | 3 | Decisions done and tested in a simulator and with three real processes; not connected to the VM manager |
-| Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)) | 4 | Tested between two real servers with KVM. The pause was 2.9 s with slow hard drives and a busy guest, which is too long: being shortened |
-| Cluster | High availability | Leases with epochs and a deadline on each host, no double start ([how](HA.md)) | 4 | Decisions done and tested in a simulator and with three real processes; not connected to the VM manager, so it protects nothing yet |
+| Cluster | Maintenance mode | A plan first, refused if unsafe; one machine at a time, and it can be cancelled ([how](HA.md#maintenance)) | 3 | Works through live migration between paired nodes, or shutting down and starting there. Tried with three real nodes on one computer; not between separate servers |
+| Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)). High availability leaves the disks where they are if both nodes see them | 4 | Done; tested with emulation on Windows and with KVM between two Linux servers. Without copying the disks, only between nodes on one computer |
+| Cluster | High availability | Leases with epochs and a deadline on each host, no double start ([how](HA.md)) | 4 | In progress: on Linux, for machines whose disks are all in a location that several nodes see, and without a TPM. Tried with real machines and three nodes on one computer: killing, freezing, upgrading and shutting down one, and cutting all of them at once; not with separate servers or a network drive |
 | Protection | Backups | Always complete, deduplicated, verified by reading them back; manual or scheduled | 4 | Done |
 | Protection | Backup encryption and second copies | With the key outside the repository; a second repository with its own key, after each backup. Not tested yet with a real network drive | 4 | Done |
 | Protection | Automatic test restore | Boots the backup without network and says whether a system starts, not whether it works. If the guest has an agent, it also tells what the agent says of its services. Tested with a small Linux, without KVM; not yet with Windows | 4 | In progress |
@@ -101,6 +102,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 
 | Wave | Missing | How we want it |
 |---|---|---|
+| 1 | An ISO image that installs Oxhive on an empty server | A few questions (drive, network, password), and the page is open at the end. It shows what it will erase before erasing, can also be answered from a file, and what it installs is updated like any other node |
 | 1 | Linux containers | A machine like the others for whoever uses it: same page, networks, backups and permissions. Unprivileged always; also from OCI images |
 | 1 | Command line, and machines described in a file | One program for everything, with only the public API. The file says what must exist; it shows the difference first, and never deletes by surprise |
 | 1 | Restore single files, start a machine directly from its backup, backups in S3 or on another server, retention for each machine, backups that nobody can delete before their date | From the page, without mounting anything by hand. The machine runs in seconds while its disk arrives |
@@ -115,7 +117,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 3 | Physical cards of the node, bonds, IPv6, names and DHCP reservations, load balancer, remote access by VPN, traffic seen by machine | A change that cuts the way to the node undoes itself |
 | 3 | Network drives, iSCSI and NVMe over TCP connected from the page; encryption of disks; images and templates shared by all nodes; an ISO image from its address | An image is checked against its published sum. The key never lies beside the disk |
 | 3 | LDAP and Active Directory, passkeys, roles of one's own, groups and tags, quotas and self-service, scheduled actions, certificates from ACME | Permissions can be asked "why can this person do this?" |
-| 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place; an image that installs a node | Node by node, stopping by itself at the first problem |
+| 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place | Node by node, stopping by itself at the first problem |
 | 4 | Advice: machines too large or too small, forgotten snapshots, when the space ends | Few, with the figures behind them and the action beside them |
 | 1 | A live screen instead of pictures: fluid, any keyboard, shared clipboard, the size of the window, sound, several screens, text console, phone | It feels like sitting in front of it. No drivers of our own: Oxhive says which one the guest lacks and offers it |
 | 4 | Shared folders with the node; export as OVA | Only the folder that was given, and read-only unless asked |
@@ -137,7 +139,7 @@ and its manager of several centres. What is already in a wave above is not repea
 | Wave | What | How we want it |
 |---|---|---|
 | 1 | Clean room against ransomware | The backup starts isolated, is compared with the one before, and shows since when files look encrypted. Nothing goes back to the network until a person says so |
-| 1 | Advice, forecasts, what each machine costs, "what if a node fails or I add ten machines?" | From the year of history that is already kept, with the figures behind each answer and how sure it is |
+| 1 | Advice, forecasts, what each machine costs, "what if a node fails or I add ten machines?" | From the year of history that is already kept, with the figures behind each answer and how sure it is. **Done**: [ADVICE.md](ADVICE.md) |
 | 2 | Copy of a machine while it runs, in seconds; more memory than the node has, on a fast drive | The copy has its own identity. It says what the slower memory costs before the guest suffers it |
 | 2 | Memory of a machine that not even the node can read (SEV-SNP, TDX) | Only where the processor can prove it, and the proof can be seen |
 | 2 | One graphics card for several machines, SR-IOV | What the card and its maker allow, said before buying or changing anything |

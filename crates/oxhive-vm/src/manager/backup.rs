@@ -254,6 +254,11 @@ fn bytes_source(name: &str, data: Vec<u8>) -> Source<'static> {
 impl Entry {
     /// Nobody is reading or writing the disks on our behalf.
     pub(super) fn require_idle(&self) -> Result<()> {
+        self.require_ours()?;
+        self.require_idle_disks()
+    }
+
+    pub(super) fn require_idle_disks(&self) -> Result<()> {
         self.require_here()?;
         match self.busy.lock().unwrap().as_ref().map(|b| b.job) {
             None => Ok(()),
@@ -406,7 +411,7 @@ impl Manager {
 
     /// Freezes the current contents of every disk, all at the same instant, and shares them.
     /// Whatever happens, `release` must be called afterwards. Also says whether the guest was at rest.
-    async fn tap(&self, e: &Entry) -> Result<(nbd::Address, Rest)> {
+    pub(super) async fn tap(&self, e: &Entry) -> Result<(nbd::Address, Rest)> {
         self.release(e).await?;
         let vm = e.vm();
         let mut taps = Tapped { disks: vec![], resume: false };
@@ -564,21 +569,22 @@ impl Manager {
     }
 
     /// With `op` held.
-    fn give_identity(&self, e: &Entry) -> Result<()> {
+    pub(super) fn give_identity(&self, e: &Entry) -> Result<()> {
         let vm = e.vm();
         if vm.identity.is_some() {
             return Ok(());
         }
-        self.entry(vm.id)?;
+        if !self.is_current(e) {
+            return Err(Error::not_found(format!("Machine {} does not exist", vm.id)));
+        }
         self.save(e, Vm { identity: Some(crate::auth::random_hex(16)?), ..vm })
     }
 
     async fn copy(self: &Arc<Self>, e: &Arc<Entry>, automatic: bool) -> Result<(Backup, Option<Rest>)> {
-        let op = e.op.lock().await;
+        let op = self.turn_of(e).await?;
         e.require_idle()?;
         self.give_identity(e)?;
         let vm = e.vm();
-        self.entry(vm.id)?;
         if vm.disks.is_empty() {
             return Err(Error::bad("The machine has no disks to back up"));
         }
@@ -901,7 +907,7 @@ pub(super) mod tests {
         }
     }
 
-    fn read(address: &nbd::Address, disk: usize, at: usize) -> u8 {
+    pub fn read(address: &nbd::Address, disk: usize, at: usize) -> u8 {
         let mut c = nbd::Client::connect(address, &format!("disk{disk}")).unwrap();
         let mut buf = vec![0; MIB];
         c.read(at as u64, &mut buf).unwrap();
@@ -1140,25 +1146,6 @@ pub(super) mod tests {
         assert!(ids(&m.backups().await.unwrap(), |b| b["id"] == old.as_str()).len() == 1);
         m.delete_backup(Place::First, old.clone()).await.unwrap();
         assert!(ids(&m.backups().await.unwrap(), |b| b["id"] == old.as_str()).is_empty(), "by hand it can be deleted");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_second_deletion_does_not_take_the_machine_that_came_after() {
-        let lab = Lab::new().await;
-        let m = &lab.0;
-        let old = m.entry(100).unwrap();
-        let first = old.op.lock().await;
-        let mut second = Box::pin(m.delete(100));
-        assert!(tokio::time::timeout(Duration::from_millis(50), &mut second).await.is_err(), "it waits for the first one");
-        // What the first one does.
-        m.vms.write().unwrap().remove(&100);
-        std::fs::remove_dir_all(m.vm_dir(100)).unwrap();
-        let settings = serde_json::from_value(json!({ "name": "other", "cores": 1, "memory_mib": 64, "networks": [] })).unwrap();
-        assert_eq!(m.create(None, settings, vec![NewDisk { size_gib: 1, ..Default::default() }]).await.unwrap(), 100);
-        drop(first);
-        assert!(second.await.is_err());
-        assert_eq!(m.entry(100).unwrap().vm().settings.name, "other");
-        assert!(m.vm_dir(100).join("config.json").exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

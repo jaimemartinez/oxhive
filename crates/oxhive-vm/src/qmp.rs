@@ -28,12 +28,14 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 struct Client {
     lines: Lines<BufReader<ReadHalf<Box<dyn Stream>>>>,
     tx: WriteHalf<Box<dyn Stream>>,
+    /// It said that its guest or a person switched it off.
+    off: bool,
 }
 
 impl Client {
     async fn new(stream: Box<dyn Stream>) -> Result<Self> {
         let (rx, tx) = tokio::io::split(stream);
-        let mut c = Self { lines: BufReader::new(rx).lines(), tx };
+        let mut c = Self { lines: BufReader::new(rx).lines(), tx, off: false };
         if c.read().await?.get("QMP").is_none() {
             bail!("unexpected QMP greeting");
         }
@@ -45,7 +47,14 @@ impl Client {
 
     async fn read(&mut self) -> Result<Value> {
         let line = self.lines.next_line().await?.context("QEMU closed the connection")?;
-        Ok(serde_json::from_str(&line)?)
+        let msg: Value = serde_json::from_str(&line)?;
+        self.off |= msg["event"] == "SHUTDOWN" && msg["data"]["reason"] != "guest-panic" && msg["data"]["reason"] != "host-error";
+        Ok(msg)
+    }
+
+    /// What it said before ending is still there to be read.
+    async fn drain(&mut self) {
+        while tokio::time::timeout(Duration::from_millis(200), self.read()).await.is_ok_and(|r| r.is_ok()) {}
     }
 
     /// Outer error: broken transport. Inner error: QEMU rejected the command.
@@ -81,7 +90,7 @@ async fn connect(ep: &Endpoint) -> Result<Client> {
 
 /// Reusable connection. After a transport failure it is dropped and the next command reconnects.
 #[derive(Default)]
-pub struct Connection(Option<Client>);
+pub struct Connection(Option<Client>, bool);
 
 impl Connection {
     pub async fn execute(&mut self, ep: &Endpoint, cmd: &str, args: Option<Value>) -> Result<Value> {
@@ -96,14 +105,28 @@ impl Connection {
             };
             c.execute(cmd, args).await
         })
-        .await
-        .with_context(|| format!("QEMU did not answer {cmd} in time"))??;
+        .await;
+        if matches!(reply, Ok(Err(_))) && let Some(c) = &mut client {
+            // It may have ended before it was asked, with its reason still to be read.
+            c.drain().await;
+        }
+        self.1 |= client.as_ref().is_some_and(|c| c.off);
+        let reply = reply.with_context(|| format!("QEMU did not answer {cmd} in time"))??;
         self.0 = client;
         reply.map_err(|e| anyhow::anyhow!("{cmd}: {e}"))
     }
 
+    /// Of a QEMU that has ended: whether it said that it was being switched off.
+    pub async fn switched_off(&mut self) -> bool {
+        if let Some(mut c) = self.0.take() {
+            c.drain().await;
+            self.1 |= c.off;
+        }
+        std::mem::take(&mut self.1)
+    }
+
     pub fn close(&mut self) {
-        self.0 = None;
+        (self.0, self.1) = (None, false);
     }
 }
 

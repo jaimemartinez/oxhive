@@ -164,9 +164,10 @@ async fn each_role_reaches_only_its_routes() {
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
         (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/audit") => "nnny",
-        ("GET", "/cluster" | "/modules" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared") | (_, "/networks/explain" | "/at/{node}/{*path}") => "yynn+",
+        ("GET", "/cluster" | "/ha" | "/modules" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
         (_, "/alerts/destinations/{name}/test") => "nnny",
-        (_, p) if p.starts_with("/alerts/") => "nynn+",
+        (_, "/advice/settings") => "nnny",
+        (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nynn+",
         ("GET", "/backups/{backup}/trial/screen") => "nyhy",
         ("GET", "/imports" | "/storage/pools") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",

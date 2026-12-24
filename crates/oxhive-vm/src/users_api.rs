@@ -83,6 +83,14 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // It lists machines of every node.
     ("GET", "/cluster", Node(Viewer)),
     ("PUT", "/cluster/nodes/{id}/maintenance", Node(Administrator)),
+    // The same, and it moves machines between nodes.
+    ("GET", "/ha", Node(Viewer)),
+    ("PUT", "/ha/machines/{id}", Node(Administrator)),
+    ("DELETE", "/ha/machines/{id}", Node(Administrator)),
+    ("POST", "/ha/plan", Node(Administrator)),
+    ("POST", "/ha/maintenance", Node(Administrator)),
+    ("DELETE", "/ha/maintenance/{node}", Node(Administrator)),
+    ("POST", "/ha/maintenance/{node}/restart", Node(Administrator)),
     // The names, to choose one for a card; the rest only for those who see the whole node.
     ("GET", "/networks", Need::Some(Viewer)),
     ("PUT", "/networks", Node(Administrator)),
@@ -105,6 +113,15 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("DELETE", "/alerts/silences/{id}", Node(Operator)),
     ("POST", "/alerts/{key}/accept", Node(Operator)),
     ("POST", "/alerts/destinations/{name}/test", Node(Administrator)),
+    // They name any machine. Nothing here touches one.
+    ("GET", "/advice", Node(Viewer)),
+    ("GET", "/advice/costs", Node(Viewer)),
+    ("GET", "/advice/report", Node(Viewer)),
+    ("POST", "/advice/what-if", Node(Viewer)),
+    ("POST", "/advice/refresh", Node(Operator)),
+    ("POST", "/advice/{key}/dismiss", Node(Operator)),
+    ("DELETE", "/advice/{key}/dismiss", Node(Operator)),
+    ("PUT", "/advice/settings", Node(Administrator)),
     ("GET", "/vms", Need::Some(Viewer)),
     ("POST", "/vms", Node(Administrator)),
     ("GET", "/vms/{id}", Vm(Viewer)),
@@ -224,7 +241,9 @@ fn identify(auth: &Auth, h: &HeaderMap, secure: Secured) -> Option<Identity> {
 
 pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPathParams, req: Request, next: Next) -> Response {
     let caller = req.extensions().get::<Caller>().map(|c| c.0.clone());
-    let Some(who) = caller.or_else(|| identify(&app.auth, req.headers(), Secured::of(req.extensions(), req.headers()))) else {
+    let who = caller.or_else(|| identify(&app.auth, req.headers(), Secured::of(req.extensions(), req.headers())));
+    let who = who.or_else(|| crate::advice::reader(&app, req.headers(), req.method().as_str(), path.as_str().strip_prefix("/api")?));
+    let Some(who) = who else {
         return Error { status: StatusCode::UNAUTHORIZED, message: "Log in first".into() }.into_response();
     };
     let param = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
@@ -316,7 +335,7 @@ pub async fn history(State(app): State<App>) -> Json<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Range {
-    /// `hour`, `day`, `week`, `month` or `year`, up to now.
+    /// `hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now.
     range: String,
 }
 
@@ -603,6 +622,8 @@ mod tests {
     fn every_route_declares_what_it_needs() {
         let mut routes = self::routes(include_str!("api.rs"), "let private = Router::new()", ".route_layer(");
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
         let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
         routes.sort();
         rules.sort();

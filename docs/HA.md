@@ -6,16 +6,27 @@ runs in two places at once**. When it cannot be sure, it starts nothing and says
 
 ## What is really protected today
 
-Nothing yet. The decisions are written and tested, but `oxhive-vm` does not have the API they
-need ([below](#what-the-vm-manager-has-to-provide)). Once it does, there will still be no shared or
-replicated storage for the disks of machines, and that decides who can be saved:
+A machine that is protected **and** whose disks are all in a [storage location](STORAGE.md) that
+another node also has, on Linux, in a cluster of three nodes or more. Everything else is said in the
+page *Availability* before anything else, with its reason:
 
 | Situation | What happens |
 |---|---|
-| The disk is only on the node that failed | It is not started anywhere. It says so from the first day, not on the day of the failure: "If that node failed, it could not start anywhere else" |
-| The disk is within reach of another node (for example, a network file system mounted on both by the administrator) | It starts there |
-| The machine stops by itself and its node is fine | It starts again on the same node, with or without shared disks |
-| Maintenance, with all nodes well | It can be moved live with its disk ([how](MIGRATION.md)), so shared storage is not needed |
+| All its disks are in a location that another node sees now | It starts there |
+| Any of its disks is in the data folder of its node, on a volume of LVM or ZFS, or depends on a template | It is not started anywhere else. It says so from the first day, not on the day of the failure |
+| It has a TPM | The same: its keys never leave its node. It can only be started again where it is |
+| The machine stops by itself and its node is fine | It starts again on the same node, wherever its disks are |
+| Maintenance, with all nodes well | It is moved live ([how](MIGRATION.md)) if its node and the target are paired **with the same names as in the cluster**; if it cannot be, it is shut down and started there, but only if the plan that was accepted said so or a person accepts it later |
+| The node runs Windows | Nothing can be protected there: deadlines are only available on Linux |
+| It is not protected | Nothing. It is not ended if the node is cut off, and it is not started elsewhere |
+
+What the guest had not written to its disk is lost, as in a power cut. This is not a second running
+copy of the machine.
+
+When maintenance moves a machine whose disks are in a shared location, **the disks stay there** and only
+its memory travels, so it is as protected on its new node as before
+([how](MIGRATION.md#without-copying-the-disks)). A machine that was only on the disk of its node takes
+its disks along, as in any migration, and goes on being able to start only where it is.
 
 This module never assumes that a disk is reachable. It asks each VM manager "could you start this
 machine here?" every 30 seconds, and again just before starting it, and anything other than a clear
@@ -62,7 +73,8 @@ from *after* seeing it. So network delays, a slow disk or a paused process only 
 3. A lease is given back only when the VM manager confirms that the machine is off and that no order
    with that epoch, or a lower one, can start it any more.
 4. A machine is `armed` only after its deadline is in place. Only armed machines can be started
-   elsewhere.
+   elsewhere. If it is off, its mark is enough: nobody starts it there without a later lease. That is how
+   a node in maintenance, which gets no lease, lets others start what a failed move left off on it.
 5. To remove the deadline (when unprotecting it or moving it live), first `armed` is removed for
    everyone, and only then the deadline.
 6. To unprotect a machine on behalf of a node that is gone, its lease has to be obtained first.
@@ -134,6 +146,10 @@ pending writes, and when it is resumed nobody knows whether another copy has alr
 | The guest or a person switches it off | It is respected: it stays off until a person asks | |
 | QEMU crashes | It is started again, after 10 s, 20 s, 40 s… up to 5 min | After three failures, on another node |
 | It cannot start | Another node is tried | After five attempts it gives up until a person asks |
+| Its node dies again and again | Each time it starts on another node. The attempt is not counted if it had been running there for `--stable-secs` (60 s), or if it had been moved since it started | If its nodes always die sooner than that, it may be the cause: after five attempts it gives up |
+| A move fails while a node is emptied | The machine goes on running there, **without protection**: a node in maintenance gets no lease. Another node is tried at once, and the same one after 10 s, 20 s, 40 s… up to 5 min | If that node dies meanwhile, it is as in the next row |
+| The node being emptied dies while it moves a machine, and comes back | The machine is off there. It marks it and leaves it to the others | One of them starts it |
+| The same, and it comes back without the storage of the machine | It cannot write there that the machine is no longer its own, so **nobody starts it**. *Availability* says so on every node, with the reason. A person has to make that storage reachable from that node again; then it starts by itself. If that node does not come back at all, nobody starts it either until it does | It may have been running, so they wait |
 | QEMU does not die when killed (blocked on a disk that does not answer) | **Not covered**: the guard cannot end it in time | It could write if the disk came back. It needs storage that rejects old epochs |
 
 There are no avalanches: each node starts two machines at a time, in the order asked for (one that
@@ -149,8 +165,11 @@ decided by `oxhive-placement`. Attempts are forgotten after five minutes running
 2. **Start.** It needs the identifier of the plan that was seen: if anything has changed since, it is
    refused. With blockers it is always refused; with risks, unless they are accepted.
 3. **Execution**, one machine at a time. Before each step the plan is made again with what is there at
-   that moment. If something no longer fits, it waits, says why and tries again. The state is in the
-   cluster, so it goes on after restarting the module or the node.
+   that moment. If something no longer fits, it waits, says why and tries again. What was accepted is
+   the limit: a machine that was to move live and now cannot is **not shut down**. It goes on running,
+   the others that can leave do, and *Availability* offers to wait, to shut that one down and start it
+   elsewhere, or to end the maintenance. The state is in the cluster, so it goes on after restarting
+   the module or the node.
 4. **Ready**: nothing runs on the node. Nothing new arrives while it lasts.
 5. **End**, or cancel halfway: whatever is moving is allowed to finish, and what was already moved
    stays where it is.
@@ -171,6 +190,7 @@ was not done **and never will be**; anything else, that it is not known.
 | `POST …/can-move` | `{"to":{"id","name"}}` | `{"yes", "why"}`: the prior check of a live migration |
 | `POST …/start` | `{"identity","epoch","until"}` | Starts it with a deadline. Refused if `epoch` is not above the last one, or if `until` has passed, which is checked last |
 | `POST …/extend` | `{"epoch","until"}` | Moves the deadline forward, or gives one to a machine that has none, and marks it. Refused if that epoch is closed or if it is being moved |
+| `POST …/mark` | `{"epoch"}` | Marks a machine that is off and closes that epoch, without a deadline. Refused if it runs, if it is being moved or if that epoch is closed |
 | `POST …/shutdown` | `{}` | Asks the guest to shut down and returns |
 | `POST …/stop` | `{"epoch"}` | Ends it and closes every epoch up to that one. It answers when it is off. Also for machines it does not know. Refused if it has a higher epoch |
 | `POST …/free` | `{"epoch"}` | Removes the deadline and the mark, and closes the epochs up to that one. The trace of a machine that was moved is only erased if `epoch` is above its own |
@@ -196,17 +216,130 @@ Besides, and the safety of everything depends on it:
 
 `crates/oxhive-ha/src/simulated.rs` is a reference that keeps this contract in memory, also over HTTP.
 
+## How the VM manager does it
+
+### The guard
+
+`oxhive-vm guard` is a process for each running protected machine. It is not the one that has to be on
+time: it only gives two orders to the kernel, which carries them out even if every process of Oxhive
+is dead or stopped.
+
+1. A timer on `CLOCK_BOOTTIME` that sends SIGKILL **to the guard** at the deadline. A stopped
+   process also dies of it.
+2. A pipe whose writing end only the guard has. The reading end is given to QEMU through its control
+   socket, with the order of sending it SIGKILL when something happens there (`O_ASYNC`, `F_SETSIG`,
+   `F_SETOWN`). When the guard ends, for whatever reason, the pipe closes and QEMU is killed.
+
+`PR_SET_PDEATHSIG`, the usual way of dying with a parent, is no good here. It follows the *thread* that
+started the process; it cannot be given to a machine that already runs, which is how they are
+protected; and when the server is restarted the parent of its machines becomes `init`, which never
+ends. With the pipe it does not matter who the parent is: a new server finds the guard at its socket
+and goes on extending the deadline.
+
+A machine that is started protected does so paused, and its guest runs only once the guard has
+confirmed both orders. If a server that starts finds a marked machine without a guard, it ends it. If
+the guard cannot be confirmed, `extend` refuses and the machine is not armed.
+
+### The copy of the configuration
+
+Next to the disks, in `oxhive-machines/ID-IDENTITY/`, there is a file for each epoch with the
+configuration, who owns it, and the UEFI variables. An epoch belongs to a single node, so nobody writes
+over what another one wrote: the highest counts, and a node that wakes up late writes in a file that
+nobody reads any more. It is written before the machine is armed, and brought up to date when
+something changes: up to 5 seconds of changes of UEFI variables may be lost.
+
+When a node that lost a machine sees there a higher epoch of another, it removes its own old
+description of it, without touching the disks. Until it can read it, it lets nobody start that machine
+or change anything of it.
+
+"Yes, it could start here" needs all of this at that moment: the location answers and has its mark, it
+has the configuration, each disk can be opened to write, and the node has the same ISO, networks, free
+ports, kind of firmware and that number free.
+
+[Networks between nodes](NETWORKS.md) are compared by their identity, not by their name, and the node must
+have been told already of the card of the machine, so that it keeps its address. The other networks of
+`oxhive-net` and the bridges are compared **by name**: that the network `lan` of two nodes is the same one is
+something that only people know.
+
+Its card moves with it. The rest of the nodes keep a card with whoever had it until that node is silent for
+35 seconds, but a protected machine says with its card the epoch of its last start. A higher epoch is only
+given once the previous one is over, so it wins at once. This trusts the nodes of that network: one that lied
+about the epoch could take the traffic of a protected machine, though not that of one that is not protected.
+All of them need a version that knows this before a machine on such a network is protected.
+
+The nodes hear the first epoch before the machine counts as protected, so that a node that fails right
+after that does not leave its card in doubt. One that does not answer within two seconds is not waited
+for: it is told in the next round, 10 seconds later at most if it answers by then. If the node of the
+machine fails before that, whoever was not told keeps the card for it until the 35 seconds of silence have
+passed. If that is the node that has to start it, it refuses until then, and it is tried again after a wait
+or on another node. If it is a third one, the machine starts, but that node does not reach it meanwhile.
+
+This was seen before it was put right: with six copies of the same test at once, the node of the machine
+failed just after it was protected, and in 9 of 60 tries its card stayed with that node, 8 times for the one
+that had to start it and once for the third. Now it has not happened in 60. A test that asks what the other
+nodes know at that moment fails 59 times of 60 without this, and never with it.
+
+### Two nodes with the same disk
+
+What keeps two copies apart is the deadline. **The lock that QEMU puts on its images is only a second
+barrier**, and how much it is worth depends on where they are:
+
+- **NFS 4**: the server holds the lock. If a node dies, it keeps it until its lease ends, 90 s by
+  default: the other node cannot start the machine before, and tries again until it can.
+- **NFS 3**: the lock of a node that dies is not released until that node boots again or somebody
+  removes it on the server. The machine **may not start by itself**. Use NFS 4.
+- **NFS with `nolock` or `local_lock`**, or a file system without locks between nodes: there is no
+  second barrier. Do not use it.
+- With `soft` mounts, a write that takes too long is given to the guest as an error. With `hard`, QEMU
+  may not die while the server does not answer: see the last row of the table above.
+
+Oxhive has to run as the same user number on all nodes that share a location, or they could not open
+each other's disks; "could start here" checks it.
+
+### Who may start or change a protected machine
+
+Only `start`. The button and the API pass the wish on to `oxhive-ha`, which decides where. The
+automatic start and the return after a restart leave it to `oxhive-ha`. While it is off, its
+configuration, disks and snapshots cannot be touched, nor can it be deleted, because another node may
+be starting it. To change it, stop protecting it first. Migrating it by hand is refused: maintenance
+does it. A restored backup or a copy is another machine, without protection.
+
+The orders of `oxhive-ha` are only accepted from this computer and with its own token. No user, API
+token or paired node can give them.
+
+What `oxhive-ha` starts, stops or moves is in the [audit log](AUDIT.md) as done by *High availability*, and so
+is a machine that reached its deadline, or that another node took over.
+
+**Closing `oxhive-ha` for longer than about 12 seconds ends the protected machines of the node**, since
+nobody extends their deadlines: they have between 12 and 17 left. A module that starts renews them with the
+first answers of the other two, before anything else. When a node is shut down, its protected machines are asked to shut down like
+the others, but they have those seconds and not the usual 90: those that take longer are cut off, and
+start on another node. **Use maintenance before shutting a node down.** Restarting the service, as an
+upgrade does, takes much less.
+
 ## Limits
 
 - Each protected machine costs a write by consensus every 5 s. It has not been measured with many;
   about a hundred is a prudent limit.
 - The consensus needs its share of processor. On a test server with six times more work than
   processors, the cluster kept losing its quorum for tens of seconds: protected machines would have
-  stopped. Leave some processor for the host.
+  stopped. With the package, `oxhive-cluster` and `oxhive-ha` go before the machines when there is not enough
+  processor for everybody (`Nice=-10` in `oxhive.service`). The VM manager does not, because the machines
+  would start with its priority and because it also makes backups; it has seconds to spare for each
+  deadline. For the disk there is no such order, except with the `bfq` scheduler, and what other programs
+  do in the same drive counts too. Measured with `crates/oxhive-ha/tests/real/share.py`: three nodes on
+  a computer with 4 processors, two turns of 120 s each way. With 20 busy guests per processor, far
+  beyond what is reasonable for a node, it had no leader that answered in time for 97 and 117 s without the
+  priority, in one stretch until the end of the turn, and 0 s with it. With 6 per processor it was 0 s
+  both ways, so there it proves nothing. Leave some processor for the host all the same.
 - Only a machine that is running can be protected, and from the node where it runs. Of one that is off,
   nobody could tell whether another node has it running without protection.
 - `can-start` says whether the disk is within reach, not whether another program is using it. If
   somebody starts by hand, outside Oxhive, a machine with the same disk, this does not see it.
+- If somebody creates a machine on the node that has just been chosen to start a protected one, and gives it the
+  same number, the protected one is not started there, nor given to another node while that one answers. Nothing
+  is lost, and that node says that another of its machines has the same number. Delete the new machine, or
+  turn that node off after moving what it has, and it starts by itself.
 - All nodes need the same version of `oxhive-cluster`: the records are a new type of entry in its log.
 - An order to set maintenance that arrives after it ended may leave the node marked. The interface
   says so, and ending maintenance again clears it.
@@ -239,4 +372,38 @@ The last version went through 120,000 stories (1.1 million starts, 87,000 live m
 Earlier ones did not: the simulator found two ways of running a machine twice and several of getting
 stuck, which are now corrected.
 
-It has not been tried with real machines, nor cutting the power of a server.
+### With real machines
+
+[`crates/oxhive-ha/tests/real/run.py`](../crates/oxhive-ha/tests/real/run.py) starts three nodes as in
+production, on one Linux computer, with a folder that they share. The guest writes all the time to its
+disk and notices if somebody else does; from outside, its processes are counted. Before the cases, two
+guests are put on one disk on purpose, to check that they would notice.
+
+The thirteen cases passed in the last run, with KVM. In all of them each machine ran once:
+
+| What happens | What became of the machine |
+|---|---|
+| A node dies whole, or it or only its servers freeze | Started on another node after 20 to 23 s; the host had ended the frozen one after 12.6 s |
+| Only the servers of a node die | Ended by its guard, started on another node after 20.5 s |
+| Its VM manager restarts, or all the servers of the node at once, as in an upgrade | It does not notice. All renewed within 5.2 s, with 11.9 s left |
+| Its node shuts down in order | Off after 13 s, started on another node after 21 s |
+| Two nodes of three disappear | It ends, and starts again when they return. One without protection goes on |
+| A person switches it off, it crashes, or its guard dies | It stays off; it comes back; it comes back |
+| Its disk is only on its node | It says so, and it is not started elsewhere |
+| Maintenance | Moved live, its disk stays where it was, and it can still start on a third node |
+| Maintenance, if it cannot move while it runs | Shut down and started on another node in 9 s |
+| **Power is cut everywhere at once** and returns, with three machines | Each one starts by itself, once: after 7 to 21 s. If one node stays off, its machine is on another after 35 to 45 s |
+
+After the power cut each node wakes up in another boot, with its clock near zero. What it had not yet put
+on disk is not lost in this trial, as it could be in a real cut.
+
+The guard was tried twelve more times on its own, on a computer with several times more work than
+processors: it ended the machine between 3 and 137 ms after its deadline, never before. A machine that
+ends sooner than usual after its servers die had a renewal that came late.
+
+On that computer the consensus lost its quorum for up to 54 s at a time, from lack of processor, and the
+protected machines stopped, as the limits above say. The nodes of these trials keep their data in memory,
+because its disk was as busy.
+
+It has not been tried on a network drive, with separate servers, cutting the power of a real one, nor
+suspending it.

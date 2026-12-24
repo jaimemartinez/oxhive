@@ -75,8 +75,18 @@ const CHOICES = {
   "handed-over": [["Keep it here", "The machine goes on at this node", RISK], ["Delete this copy", "The disks on this node are deleted", "Do this only after checking that the machine is complete on the other node. This cannot be undone."]],
   received: [["Start it here", "The machine becomes part of this node", RISK], ["Delete this copy", "What arrived is deleted", "The other node still has the machine."]],
   owned: [["Keep it here", "The other node deletes its copy", "The machine stays on this node, switched off."], ["Give it back", "The copy on this node is deleted", "The other node starts it again where it was."]],
+  refused: [["Keep it here", "It becomes a machine of this node like any other", "If the other node has it too, there will be two of them with the same data."], ["Delete this copy", "This machine and its disks are deleted", "Look first that the other node has it."]],
 };
-const decision = (m, at = "") => (everywhere("administrator") ? CHOICES[m.stage].map(([label, what, text], i) =>
+/** Its disks are the same for both nodes. */
+const SAME = "Do this only if the other node is switched off or you are sure that the machine is not running there and will not start: two copies running at once on the same disks destroy them.";
+const HERE = ["Keep it here", "The machine stays on this node, switched off", SAME], AWAY = ["Give it back", "The machine leaves this node, and its disks are not touched", "The other node has it, switched off."];
+const SHARED = {
+  "handed-over": [HERE, ["Forget it here", "The machine leaves this node, and its disks are not touched", "Do this only after checking that the machine is on the other node."]],
+  received: [["Start it here", "The machine becomes part of this node", SAME], ["Give it back", "What arrived is deleted, and the disks are not touched", "The other node still has the machine."]],
+  owned: [HERE, AWAY],
+  started: [HERE, AWAY],
+};
+const decision = (m, at = "") => (everywhere("administrator") ? (m.stays ? SHARED : CHOICES)[m.stage].map(([label, what, text], i) =>
   btn(`${label}…`, () => ask(`${label}: ${m.name}`, `${what}. ${text}`, label, () => post(`${at}/moves/${m.id}/decide`, { here: i === 0 })), "plain")) : []);
 
 /** Panel of a machine that is being moved, empty if it is not. */

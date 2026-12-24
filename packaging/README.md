@@ -40,7 +40,10 @@ The alternative was a systemd scope for each machine, with its own limits. It is
 unprivileged user needs polkit rules to create them, and with those it could manage other units.
 
 - `systemctl kill oxhive` does reach every process, machines included: do not use it.
-- The limits of the unit apply to Oxhive and all the machines together.
+- The limits of the unit apply to Oxhive and all the machines together. So do its weights (`CPUWeight`,
+  `IOWeight`), which only count against the other services of the node.
+- `Nice=-10` is for the consensus and the high availability. The supervisor starts the other modules, and
+  with them the machines, with the usual priority.
 
 ## Shutting down the node
 
@@ -134,7 +137,7 @@ sudo apt install -y ./target/deb/oxhive_*.deb
 systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
-oxhive status                                                        # vm and watch: running
+oxhive status                                                        # vm, watch and advice: running
 id oxhive; sudo stat -c '%U:%G %a' /var/lib/oxhive                   # in kvm; oxhive:oxhive 700
 sudo grep Password /var/lib/oxhive/logs/vm.log
 

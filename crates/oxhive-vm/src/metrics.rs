@@ -68,8 +68,8 @@ const T: usize = TIERS.len();
 
 /// What can be asked for: its name, its tier, how many records make each point, and how many points.
 /// Never more points than a wide screen can show, and for a year whole days (of UTC): with less, every
-/// day and its night make a solid block.
-pub const RANGES: [(&str, usize, u32, u32); 5] = [("hour", 0, 1, 360), ("day", 1, 1, 1440), ("week", 2, 1, 1008), ("month", 2, 3, 1488), ("year", 3, 12, 366)];
+/// day and its night make a solid block. The last one is not to be drawn: it is all that is kept of the year.
+pub const RANGES: [(&str, usize, u32, u32); 6] = [("hour", 0, 1, 360), ("day", 1, 1, 1440), ("week", 2, 1, 1008), ("month", 2, 3, 1488), ("year", 3, 12, 366), ("detail", 3, 1, 4392)];
 
 const MAGIC: &[u8; 8] = b"OXHMET01";
 const HEADER: u64 = 64;

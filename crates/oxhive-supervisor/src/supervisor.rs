@@ -149,6 +149,19 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
+/// Gives up the priority of the supervisor, if it has any: no privilege is needed for that. What
+/// this process starts, such as the machines, begins without it too.
+#[cfg(unix)]
+fn without_priority() -> std::io::Result<()> {
+    // SAFETY: it has no memory to look after. 0 is this process.
+    unsafe {
+        if libc::getpriority(libc::PRIO_PROCESS as _, 0) < 0 {
+            libc::setpriority(libc::PRIO_PROCESS as _, 0, 0);
+        }
+    }
+    Ok(())
+}
+
 impl Job {
     async fn supervise(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let name = &self.module.name;
@@ -220,6 +233,11 @@ impl Job {
         cmd.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(unix)]
+        if !self.module.goes_first() {
+            // SAFETY: only two system calls, between `fork` and `exec`.
+            unsafe { cmd.pre_exec(without_priority) };
+        }
         Ok(cmd.spawn()?)
     }
 

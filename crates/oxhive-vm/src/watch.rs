@@ -84,8 +84,8 @@ fn machine(v: &Value, tasks: &[Task]) -> Value {
 /// Whether the last thing asked of its power was to stop. `tasks` go from new to old.
 fn stop_asked(id: u32, tasks: &[Task], now: u64) -> bool {
     let of = |t: &&Task| t.vm == Some(id);
-    let stops = |t: &Task| matches!(t.action.as_str(), "force stop" | "shut down") || t.action.contains("migrat");
-    let starts = |t: &Task| matches!(t.action.as_str(), "start" | "automatic start");
+    let stops = |t: &Task| matches!(t.action.as_str(), "force stop" | "shut down" | "stop by high availability" | "move for maintenance") || t.action.contains("migrat");
+    let starts = |t: &Task| matches!(t.action.as_str(), "start" | "automatic start" | "start by high availability");
     let last = tasks.iter().filter(of).find(|t| stops(t) || starts(t));
     // A guest that took too long may still obey for a while; much later, it would be another matter.
     last.is_some_and(|t| stops(t) && (t.state != TaskState::Error || t.ended.is_none_or(|e| now.saturating_sub(e) < 900)))

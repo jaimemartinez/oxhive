@@ -267,6 +267,19 @@ impl Site {
         Some(self.spec.name.as_str()).filter(|n| !n.is_empty())
     }
 
+    /// Its identity, the same for every node that uses it.
+    pub(super) fn mark(&self) -> &str {
+        &self.spec.id
+    }
+
+    pub(super) fn is_pool(&self) -> bool {
+        self.spec.pool.is_some()
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.spec.path
+    }
+
     pub(super) fn words(&self) -> String {
         in_words(self.name())
     }
@@ -370,6 +383,15 @@ impl Storage {
 
     fn sites(&self) -> Vec<Arc<Site>> {
         self.sites.read().unwrap().clone()
+    }
+
+    pub(super) fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The folders that other nodes may also have: neither the data folder nor the pools of volumes.
+    pub(super) fn common(&self) -> Vec<Arc<Site>> {
+        self.sites().into_iter().skip(1).filter(|s| !s.is_pool()).collect()
     }
 
     pub(super) fn site(&self, name: Option<&str>) -> Result<Arc<Site>> {
@@ -553,6 +575,20 @@ impl Manager {
         Ok(self.storage.forget(&self.data, vm)?)
     }
 
+    /// The disks of a machine that is another node's now are never cleaned from here.
+    pub(super) fn disown(&self, vm: &Vm) -> Result<()> {
+        let mut list = self.storage.leftovers.lock().unwrap();
+        let theirs = |s: &Spot| Self::spots_of(vm).any(|v| v == *s);
+        if list.iter().any(|(s, uses)| *uses > 0 && theirs(s)) {
+            return Err(Error::conflict("Something is being done with its disks"));
+        }
+        let mut new = list.clone();
+        new.retain(|(s, _)| !theirs(s));
+        self.save_leftovers(&new)?;
+        *list = new;
+        Ok(())
+    }
+
     /// Nobody cleans the disks of a machine that is about to be on the list, or off it.
     pub(super) fn hold_disks(self: &Arc<Self>, vm: &Vm) -> Result<Held> {
         self.hold(Self::spots_of(vm).collect())
@@ -610,22 +646,27 @@ impl Manager {
                 continue;
             }
             let has = |v: Vm| Self::spots_of(&v).any(|s| s == spot);
-            let wanted = || self.entries().iter().any(|e| has(e.vm())) || self.arriving().into_iter().any(has);
+            let taken = || self.entries().iter().any(|e| has(e.vm()));
+            // If it does not end well, it has to be deleted after all.
+            let awaited = || self.arriving().into_iter().any(has);
             let Some(location) = &spot.location else {
                 let parts: PathBuf = spot.file.split('/').collect();
                 // These names are used again, so nobody may take this one while it is deleted.
                 let list = self.storage.leftovers.lock().unwrap();
-                if list.iter().any(|(s, uses)| *s == spot && *uses > 0) {
+                if list.iter().any(|(s, uses)| *s == spot && *uses > 0) || !taken() && awaited() {
                     continue;
                 }
-                match if wanted() { Ok(()) } else { std::fs::remove_file(self.data.join(parts)) } {
+                match if taken() { Ok(()) } else { std::fs::remove_file(self.data.join(parts)) } {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("Warning: could not delete {}, which is no longer needed: {e}", spot.file),
                     _ => done.push(spot),
                 }
                 continue;
             };
-            if wanted() {
+            if taken() {
                 done.push(spot);
+                continue;
+            }
+            if awaited() {
                 continue;
             }
             let Ok(site) = self.ready(Some(location)).await else { continue };

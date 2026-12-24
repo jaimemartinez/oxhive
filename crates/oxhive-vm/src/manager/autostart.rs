@@ -138,7 +138,7 @@ impl Manager {
             if !self.is_waiting(id) {
                 continue;
             }
-            let Some(rule) = self.entry(id).ok().and_then(|e| e.vm().settings.autostart) else {
+            let Some(rule) = self.entry(id).ok().filter(|e| !e.ha.is_marked()).and_then(|e| e.vm().settings.autostart) else {
                 self.cancel_autostart(id);
                 continue;
             };

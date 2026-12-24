@@ -500,6 +500,22 @@
           }
         ]
       },
+      "Maintain": {
+        "properties": {
+          "accept_risk": {
+            "description": "Needed if the plan has risks.",
+            "type": "boolean"
+          },
+          "plan": {
+            "description": "The `id` of the plan that was shown.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan"
+        ],
+        "type": "object"
+      },
       "Maintenance": {
         "properties": {
           "active": {
@@ -1052,6 +1068,24 @@
         },
         "type": "object"
       },
+      "Protect": {
+        "properties": {
+          "order": {
+            "description": "Those with lower numbers start first.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "PutAway": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Question": {
         "properties": {
           "from": {
@@ -1074,13 +1108,26 @@
       "Range": {
         "properties": {
           "range": {
-            "description": "`hour`, `day`, `week`, `month` or `year`, up to now.",
+            "description": "`hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now.",
             "type": "string"
           }
         },
         "required": [
           "range"
         ],
+        "type": "object"
+      },
+      "Reread": {
+        "properties": {
+          "vm": {
+            "description": "Only this machine and the node; without it, everything.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "Resize": {
@@ -1092,6 +1139,19 @@
         },
         "required": [
           "size_gib"
+        ],
+        "type": "object"
+      },
+      "Restart": {
+        "properties": {
+          "machine": {
+            "description": "The number of the machine that waits.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "machine"
         ],
         "type": "object"
       },
@@ -1285,6 +1345,18 @@
         },
         "required": [
           "members"
+        ],
+        "type": "object"
+      },
+      "Sheet": {
+        "properties": {
+          "what": {
+            "description": "`machines` or `advice`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what"
         ],
         "type": "object"
       },
@@ -1733,6 +1805,255 @@
         "summary": "Turn on your second factor",
         "tags": [
           "Users and accounts"
+        ]
+      }
+    },
+    "/advice": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What will run out, what is wasted and what is not known yet, from the most important to the least",
+        "tags": [
+          "Capacity and costs"
+        ]
+      }
+    },
+    "/advice/costs": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What the node and each machine cost in a month, at the prices that were given",
+        "tags": [
+          "Capacity and costs"
+        ]
+      }
+    },
+    "/advice/refresh": {
+      "post": {
+        "description": "Needs: Operator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reread"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Look again now at one machine or at everything",
+        "tags": [
+          "Capacity and costs"
+        ]
+      }
+    },
+    "/advice/report": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "parameters": [
+          {
+            "description": "`machines` or `advice`.",
+            "in": "query",
+            "name": "what",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "A table for a spreadsheet, in CSV",
+        "tags": [
+          "Capacity and costs"
+        ]
+      }
+    },
+    "/advice/settings": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the prices and groups of the costs",
+        "tags": [
+          "Capacity and costs"
+        ]
+      }
+    },
+    "/advice/what-if": {
+      "post": {
+        "description": "Needs: Viewer of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Whether everything would fit if a node failed, was replaced or got more machines. It changes nothing. The questions are in [the module](../crates/oxhive-advice/README.md)",
+        "tags": [
+          "Capacity and costs"
+        ]
+      }
+    },
+    "/advice/{key}/dismiss": {
+      "delete": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Bring back the advice `key`",
+        "tags": [
+          "Capacity and costs"
+        ]
+      },
+      "post": {
+        "description": "Needs: Operator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutAway"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put away the advice `key`",
+        "tags": [
+          "Capacity and costs"
         ]
       }
     },
@@ -2838,6 +3159,203 @@
         ]
       }
     },
+    "/ha": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Which machines are protected, whether they could start on another node now and why not, and the state of the nodes",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/ha/machines/{id}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove the high availability of machine `id`",
+        "tags": [
+          "The node"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Protect"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Protect machine `id` with high availability",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/ha/maintenance": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Maintain"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Empty this node for maintenance",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/ha/maintenance/{node}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "End the maintenance of node `node`",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/ha/maintenance/{node}/restart": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Restart"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Let machine `machine` be shut down to empty node `node`",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/ha/plan": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What emptying this node for maintenance would do, without doing it",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
     "/history": {
       "get": {
         "description": "Needs: Viewer, with what they see",
@@ -3627,7 +4145,7 @@
         "description": "Needs: Viewer of all",
         "parameters": [
           {
-            "description": "`hour`, `day`, `week`, `month` or `year`, up to now.",
+            "description": "`hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now.",
             "in": "query",
             "name": "range",
             "required": true,
@@ -4857,7 +5375,7 @@
             }
           },
           {
-            "description": "`hour`, `day`, `week`, `month` or `year`, up to now.",
+            "description": "`hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now.",
             "in": "query",
             "name": "range",
             "required": true,
@@ -5417,6 +5935,9 @@
     },
     {
       "name": "Alerts"
+    },
+    {
+      "name": "Capacity and costs"
     },
     {
       "name": "Other nodes"

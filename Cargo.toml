@@ -11,6 +11,9 @@ publish = false
 [profile.dev]
 debug = "line-tables-only"
 
+# Its tests simulate years of hundreds of machines.
+[profile.dev.package.oxhive-advice]
+opt-level = 2
 # Its tests simulate thousands of clusters.
 [profile.dev.package.oxhive-ha]
 opt-level = 2

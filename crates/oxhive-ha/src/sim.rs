@@ -6,11 +6,11 @@
 use crate::clock::Ms;
 use crate::core::{Action, Core, Done, Reply, Weak};
 use crate::driver::{Ask, Failure, Got, Local, Off, State};
-use crate::model::{Machine, Settings, Wanted, machine_key};
+use crate::model::{Answer, Machine, Settings, Wanted, machine_key};
 use crate::shared::{Capacity, Heard, LeaseView, NodeView, Record, Say, Snapshot};
 use crate::simulated::{Host, hand_over, machine};
 use oxhive_cluster::model::{Command, Data, NodeSpec, Outcome, PublicKey};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Rng(u64);
@@ -79,6 +79,7 @@ enum Ev {
     Mended(usize),
     User,
     Enter(usize),
+    Autostart(usize),
     Calm,
 }
 
@@ -118,9 +119,14 @@ pub struct World {
     /// Side of each node while the network is cut.
     sides: Vec<u8>,
     leader: Option<usize>,
+    /// Nodes that the cluster has and do not vote.
+    silent: BTreeSet<u64>,
     pending: HashMap<u64, (usize, u32, Action, Ms)>,
     ops: u64,
     calm: bool,
+    /// Every answer arrives, and soon. Without it one in many is lost or slow even when calm, and
+    /// two in a row are enough to reach a deadline.
+    prompt: bool,
     broken: Option<Broken>,
     weak: Option<Weak>,
     settings: Settings,
@@ -132,7 +138,9 @@ pub struct World {
 }
 
 const FAULTS_UNTIL: u64 = 300_000;
-const END: u64 = 900_000;
+/// Until then nobody does anything: what is to run has to be running by itself.
+const ALONE_UNTIL: u64 = 700_000;
+const END: u64 = 1_300_000;
 const MACHINES: u32 = 4;
 /// Not protected at the beginning.
 const EXTRA: u32 = 5;
@@ -153,9 +161,11 @@ impl World {
             log: vec![],
             sides: vec![0; n],
             leader: None,
+            silent: BTreeSet::new(),
             pending: HashMap::new(),
             ops: 0,
             calm: false,
+            prompt: false,
             broken,
             weak,
             settings,
@@ -218,6 +228,13 @@ impl World {
         }
     }
 
+    /// The last that was said of a machine.
+    fn told(&self, id: u32) -> String {
+        let of = [format!("id: {id},"), format!("id: {id} "), format!("achine {id} "), format!("ha-vm-{id}\"")];
+        let l: Vec<&str> = self.trace.iter().flatten().filter(|l| of.iter().any(|o| l.contains(o))).map(|l| l.as_str()).collect();
+        l[l.len().saturating_sub(60)..].join("\n")
+    }
+
     fn clock(&self, n: usize) -> Ms {
         let (t, base) = self.nodes[n].boot;
         base + (self.t - t) * self.nodes[n].rate / 1_000_000
@@ -235,6 +252,9 @@ impl World {
     /// Mostly quick, sometimes not, and much worse with a slow disk.
     fn delay(&mut self, n: usize) -> u64 {
         let slow = self.nodes[n].slow;
+        if self.prompt {
+            return self.rng.range(1, 60);
+        }
         match self.rng.range(0, 99) {
             0..=2 => self.rng.range(1_000, 8_000),
             3..=30 if slow => self.rng.range(1_000, 12_000),
@@ -278,6 +298,11 @@ impl World {
     }
 
     fn ask(&mut self, n: usize, action: Action) {
+        if let Action::Driver(Ask::Shutdown { id }) = &action
+            && let Some(e) = self.uncalled(n, *id)
+        {
+            self.wrong.get_or_insert(e);
+        }
         self.ops += 1;
         let (id, now) = (self.ops, self.clock(n));
         self.pending.insert(id, (n, self.nodes[n].ha_life, action.clone(), now));
@@ -317,7 +342,7 @@ impl World {
             name: x.data.name.clone(),
             capacity: Capacity { cpus: x.data.capacity.cpus.into(), memory_mib: x.data.capacity.memory_mib },
             maintenance: x.maintenance,
-            voter: true,
+            voter: !self.silent.contains(&x.id),
         });
         let leases = node.data.leases.values().map(|l| LeaseView { vm: l.vm.clone(), node: l.node, epoch: l.epoch, renewed: l.renewed });
         let records = node.data.records.iter().map(|(k, r)| (k.clone(), Record { value: r.value.clone(), version: r.version }));
@@ -406,18 +431,23 @@ impl World {
             return;
         }
         let (index, outcome) = self.append(l, command);
-        if !self.rng.one_in(50) {
+        if self.prompt || !self.rng.one_in(50) {
             let wait = self.rng.range(1, 40);
             let life = self.nodes[op.node].cluster_life;
             self.at(wait, Ev::Back(op, life, index, outcome));
+        } else {
+            self.say(|| format!("n{} is not told of {index}: {:?}", op.node + 1, op.action));
         }
     }
 
     fn append(&mut self, l: usize, command: Command) -> (u64, Outcome) {
         self.apply(l, self.log.len() as u64);
         self.check_delete(l, &command);
+        let index = self.log.len() as u64 + 1;
+        if !matches!(command, Command::Renew { .. }) {
+            self.say(|| format!("{index}: {command:?}"));
+        }
         self.log.push(command);
-        let index = self.log.len() as u64;
         let outcome = self.apply(l, index);
         for o in (0..self.nodes.len()).filter(|o| *o != l && self.linked(l, *o)).collect::<Vec<_>>() {
             let wait = self.delay(o);
@@ -606,7 +636,11 @@ impl World {
         x.manager_life += 1;
         self.dying.retain(|(h, _), _| *h != n);
         let forget = self.rng.one_in(2);
-        for l in self.hosts.get_mut(&(n as u64 + 1)).unwrap().machines.values_mut() {
+        let host = self.hosts.get_mut(&(n as u64 + 1)).unwrap();
+        if forget {
+            host.closed.clear();
+        }
+        for l in host.machines.values_mut() {
             if matches!(l.state, State::Running { .. } | State::Moving) {
                 l.state = State::Off { why: Off::Idle };
             }
@@ -692,7 +726,7 @@ impl World {
     fn user(&mut self) {
         let n = self.rng.range(0, self.nodes.len() as u64 - 1) as usize;
         let id = self.rng.range(1, MACHINES.into()) as u32;
-        let what = if self.t < 25_000 { 0 } else { self.rng.range(0, 14) };
+        let what = if self.t < 25_000 { 0 } else { self.rng.range(0, 16) };
         let now = self.clock(n);
         if what <= 4 {
             self.start_by_hand(n, id);
@@ -708,6 +742,7 @@ impl World {
                     self.at(6_000, Ev::Enter(n));
                     None
                 }
+                13 | 14 => (1..=5).find_map(|n| (1..=MACHINES).find_map(|id| core.accept_restart(n, id).ok())),
                 _ => (1..=5).find_map(|n| core.stop_maintenance(n).ok()),
             };
             if let Some(say) = say {
@@ -721,10 +756,11 @@ impl World {
         }
     }
 
-    /// Somebody starts a machine that nobody protects and that runs nowhere, as they always did.
+    /// Somebody, or the host when it boots, starts a machine that runs nowhere and that is not
+    /// marked there: nobody protects it, or its protection was removed to move it.
     fn start_by_hand(&mut self, n: usize, id: u32) {
         let last = self.nodes.iter().max_by_key(|x| x.applied).unwrap();
-        let free = last.applied == self.log.len() as u64 && !last.data.records.contains_key(&machine_key(id));
+        let free = last.applied == self.log.len() as u64 && last.data.records.get(&machine_key(id)).is_none_or(|r| serde_json::from_str::<Machine>(&r.value).unwrap().target == Some(n as u64 + 1));
         let nowhere = self.copies(id).is_empty() && !self.hosts.values().any(|h| h.runs(id));
         if !free || !nowhere || !self.nodes[n].manager || self.nodes[n].asleep {
             return;
@@ -747,7 +783,24 @@ impl World {
         {
             self.say(|| format!("maintenance of n{}: {}", n + 1, p.summary));
             self.ask(n, Action::Shared(say));
+            if self.rng.one_in(3) {
+                self.hosts.get_mut(&(n as u64 + 1)).unwrap().stays = true;
+                let long = self.rng.range(1_000, 90_000);
+                self.at(long, Ev::Mended(n));
+            }
         }
+    }
+
+    /// A healthy machine is about to be shut down to empty its node, and nobody accepted it.
+    fn uncalled(&self, n: usize, id: u32) -> Option<String> {
+        let (me, records) = (n as u64 + 1, &self.nodes[n].data.records);
+        let m: Machine = serde_json::from_str(&records.get(&machine_key(id))?.value).unwrap();
+        let x: crate::model::Maintenance = serde_json::from_str(&records.get(&format!("ha-maint-{me}"))?.value).unwrap();
+        // Its node was gone, or the order to start it was given up and came late.
+        let excused = m.note.contains("stopped answering") || m.avoid.contains(&me);
+        let moved = m.note.starts_with("restarted on") || m.note.starts_with("assigned to") && !excused;
+        let here = m.target == Some(me) && !m.armed;
+        ((here || moved && m.target != Some(me)) && !m.leaving && !x.restart.contains(&id)).then(|| format!("machine {id} is shut down on n{me} without asking: {m:?}, {x:?}"))
     }
 
     fn elect(&mut self) {
@@ -785,8 +838,17 @@ impl World {
             self.at(3, Ev::ManagerUp(n));
         }
         for h in self.hosts.values_mut() {
-            h.broken = false;
+            (h.broken, h.stays) = (false, false);
             h.cannot.clear();
+        }
+        // One node goes on without the storage of some of them.
+        let n = self.rng.range(1, self.nodes.len() as u64);
+        for id in 1..=MACHINES {
+            let there = &self.hosts[&n].machines;
+            // It would run there without being able to come back, which is another matter.
+            if self.rng.one_in(3) && there.get(&id).is_none_or(|l| matches!(l.state, State::Off { .. })) {
+                self.hosts.get_mut(&n).unwrap().cannot.insert(id, "its disk is not reachable".into());
+            }
         }
     }
 
@@ -794,7 +856,7 @@ impl World {
 
     fn node_of(ev: &Ev) -> Option<usize> {
         match ev {
-            Ev::Tick(n, _) | Ev::Applied(n, _) | Ev::Deadline(n) | Ev::GuestOff(n, ..) | Ev::Enter(n) => Some(*n),
+            Ev::Tick(n, _) | Ev::Applied(n, _) | Ev::Deadline(n) | Ev::GuestOff(n, ..) | Ev::Enter(n) | Ev::Autostart(n) => Some(*n),
             Ev::AtCluster(op, _) | Ev::AtManager(op, _) | Ev::Back(op, ..) => Some(op.node),
             Ev::AtLeader(_, l) | Ev::Commit(_, l, _) => Some(*l),
             _ => None,
@@ -855,6 +917,8 @@ impl World {
                     self.nodes[n].manager = true;
                     self.cluster_up(n);
                     self.ha_up(n);
+                    let wait = self.rng.range(0, 10_000);
+                    self.at(wait, Ev::Autostart(n));
                 }
             }
             Ev::HaUp(n) => {
@@ -869,16 +933,20 @@ impl World {
             }
             Ev::ManagerUp(n) => self.nodes[n].manager |= self.nodes[n].up,
             Ev::Wake(n) => self.wake(n),
-            Ev::Mended(n) => self.hosts.get_mut(&(n as u64 + 1)).unwrap().broken = false,
+            Ev::Mended(n) => {
+                let h = self.hosts.get_mut(&(n as u64 + 1)).unwrap();
+                (h.broken, h.stays) = (false, false);
+            }
             Ev::User => self.user(),
             Ev::Enter(n) => self.enter(n),
+            Ev::Autostart(n) => (1..=MACHINES).for_each(|id| self.start_by_hand(n, id)),
             Ev::Calm => self.repair(),
         }
     }
 
     /// Until something that must never happen happens, or the end.
     fn run(&mut self) -> Result<(), String> {
-        let (mut next, mut asked, mut good) = (FAULTS_UNTIL + 20_000, 0, 0);
+        let (mut next, mut asked, mut good, mut alone) = (FAULTS_UNTIL + 20_000, 0, 0, 0);
         while let Some(((t, _), ev)) = self.queue.pop_first() {
             self.t = t;
             if t >= END {
@@ -890,14 +958,22 @@ impl World {
             }
             if self.calm && t > next {
                 next += 10_000;
-                good = if self.settled().is_ok() { good + 1 } else { 0 };
-                if good == 4 {
-                    return Ok(());
-                }
-                // A person puts back what gave up, was off or in maintenance, a few times.
-                if asked < 10 {
-                    asked += 1;
-                    self.tidy();
+                if alone < 4 {
+                    let left = self.nobody_starts();
+                    alone = if left.is_none() { alone + 1 } else { 0 };
+                    if let Some(e) = left.filter(|_| t > ALONE_UNTIL) {
+                        return Err(e);
+                    }
+                } else {
+                    good = if self.settled().is_ok() { good + 1 } else { 0 };
+                    if good == 4 {
+                        return Ok(());
+                    }
+                    // A person puts back what gave up, was off or in maintenance, a few times.
+                    if asked < 10 {
+                        asked += 1;
+                        self.tidy();
+                    }
                 }
             }
             self.handle(ev);
@@ -929,6 +1005,20 @@ impl World {
         for s in says {
             self.ask(n, Action::Shared(s));
         }
+    }
+
+    /// A protected machine that should run and does not, although some node could have it.
+    fn nobody_starts(&self) -> Option<String> {
+        let data = &self.nodes[0].data;
+        (1..=MACHINES).find_map(|id| {
+            let m: Machine = serde_json::from_str(&data.records.get(&machine_key(id))?.value).unwrap();
+            let on = self.copies(id);
+            let could = data.nodes.values().any(|n| !n.maintenance && !self.hosts[&n.id].cannot.contains_key(&id));
+            let wanted = m.wanted == Wanted::Running && !m.gave_up && !m.leaving && could;
+            // Its node cannot leave it to the others without its storage, but it says so.
+            let told = !m.armed && m.target.is_some_and(|t| self.hosts[&t].cannot.contains_key(&id)) && m.note.contains("no node may start it");
+            (wanted && !told && on.len() != 1).then(|| format!("nobody starts machine {id}: on {on:?}, {m:?}"))
+        })
     }
 
     /// With everything repaired, what is protected runs, and what was asked for is done.
@@ -1015,6 +1105,7 @@ fn every_rule_is_needed() {
         Weak::ReleaseWithoutStopping,
         Weak::TakeWithoutWaiting,
         Weak::ArmWithoutDeadline,
+        Weak::ArmWithoutMark,
         Weak::MoveWhileArmed,
         Weak::DeleteWithoutLease,
     ];
@@ -1081,6 +1172,42 @@ impl World {
     }
 }
 
+/// Its machines have a deadline that does not wait for it.
+#[test]
+fn a_new_process_renews_with_the_first_answers() {
+    let lease = machine_key(1);
+    let record = Machine { identity: "uuid-1".into(), target: Some(1), armed: true, running: Some(7), ..Default::default() };
+    let shared = Snapshot {
+        id: 1,
+        quorum: true,
+        applied: 9,
+        leases: vec![LeaseView { vm: lease.clone(), node: 1, epoch: 7, renewed: 3 }],
+        records: [(lease.clone(), Record { value: serde_json::to_string(&record).unwrap(), version: 8 })].into(),
+        ..Default::default()
+    };
+    let here = Local { marked: true, epoch: 7, state: State::Running { until: Some(5_000) }, ..machine(1, 100) };
+    let read = Done { action: Action::Shared(Say::Read), sent: 1_000, reply: Reply::Shared(Ok(Heard::Snapshot(Box::new(shared)))) };
+    let list = Done { action: Action::Driver(Ask::List), sent: 1_000, reply: Reply::Driver(Ok(Got::Machines(vec![here]))) };
+    for (first, last) in [(&read, &list), (&list, &read)] {
+        let mut ha = Core::new(Settings::default());
+        let asked = |l: Vec<Action>| l.contains(&read.action) && l.contains(&list.action);
+        assert!(asked(ha.step(0, None)));
+        for d in [&read, &list] {
+            let reply = match d.reply {
+                Reply::Shared(_) => Reply::Shared(Err(Failure::Unknown("starting".into()))),
+                Reply::Driver(_) => Reply::Driver(Err(Failure::Unknown("starting".into()))),
+            };
+            ha.step(5, Some(Done { sent: 0, reply, ..d.clone() }));
+        }
+        assert!(asked(ha.step(200, None)), "nobody answered, and it did not ask again");
+        ha.step(1_010, Some(first.clone()));
+        let renew = Action::Shared(Say::Renew { lease: lease.clone(), epoch: 7 });
+        assert!(ha.step(1_020, Some(last.clone())).contains(&renew));
+        let done = Done { action: renew, sent: 1_020, reply: Reply::Shared(Ok(Heard::Lease { epoch: 7, valid: 20_000 })) };
+        assert!(ha.step(1_030, Some(done)).contains(&Action::Driver(Ask::Extend { id: 1, epoch: 7, until: 18_020 })));
+    }
+}
+
 #[test]
 fn starts_in_order_and_a_few_at_a_time() {
     let mut w = quiet();
@@ -1129,6 +1256,68 @@ fn gives_up_after_a_few_attempts_until_a_person_asks() {
     w.ask(1, Action::Shared(say));
     w.until(w.t + 60_000);
     assert_eq!(w.copies(1).len(), 1);
+}
+
+/// Nodes die under it long before it counts as settled: alone, after a move and in the middle of one.
+#[test]
+fn a_machine_whose_nodes_die_never_gives_up() {
+    let mut w = quiet();
+    for round in 0..12 {
+        let n = w.copies(1)[0] as usize - 1;
+        let maintenance = format!("ha-maint-{}", n + 1);
+        if round % 3 > 0 {
+            let say = loop {
+                let now = w.clock(n);
+                w.nodes[n].ha.as_mut().unwrap().want_plan(now);
+                w.until(w.t + 8_000);
+                let (core, now) = (w.nodes[n].ha.as_ref().unwrap(), w.clock(n));
+                if let Some(say) = core.plan(now).and_then(|p| core.start_maintenance(&p.id, true, now).ok()) {
+                    break say;
+                }
+            };
+            w.ask(n, Action::Shared(say));
+            let since = w.t;
+            let halfway = |w: &World| w.hosts[&(n as u64 + 1)].machines.get(&1).is_some_and(|l| l.state == State::Moving);
+            while if round % 3 == 1 { !halfway(&w) } else { w.copies(1) == [n as u64 + 1] || w.record(1).running.is_none() } {
+                w.until(w.t + 20);
+                assert!(w.t < since + 200_000, "round {round}: {:?}", w.record(1));
+            }
+        }
+        let dies = if round % 3 == 2 { w.copies(1)[0] as usize - 1 } else { n };
+        w.until(w.t + if round % 3 == 1 { 0 } else { 10_000 });
+        w.crash(dies);
+        w.at(20_000, Ev::HostUp(dies));
+        let since = w.t;
+        while w.copies(1).is_empty() || !w.record(1).armed || w.record(1).running.is_none() {
+            w.until(w.t + 100);
+            assert!(!w.record(1).gave_up && w.t < since + 60_000, "round {round}: {:?}", w.record(1));
+        }
+        w.until(since + 25_000);
+        while w.nodes[0].data.records.get(&maintenance).is_some_and(|r| !r.value.contains("ending")) {
+            let say = w.nodes[0].ha.as_ref().unwrap().stop_maintenance(n as u64 + 1).unwrap();
+            w.ask(0, Action::Shared(say));
+            w.until(w.t + 1_200);
+        }
+        w.until(w.t + 15_000);
+        assert!(w.copies(1).len() == 1 && w.record(1).attempts <= 1, "round {round}: {:?}", w.record(1));
+    }
+}
+
+/// It would go through all of them.
+#[test]
+fn a_machine_that_takes_its_nodes_down_as_it_starts_gives_up() {
+    let mut w = quiet();
+    w.guest_off(0, 1, 0, Off::Crashed);
+    let (end, mut down) = (w.t + 1_500_000, 0);
+    while w.t < end && !w.record(1).gave_up {
+        if let Some(n) = w.copies(1).first().map(|n| *n as usize - 1) {
+            w.crash(n);
+            w.at(20_000, Ev::HostUp(n));
+            down += 1;
+        }
+        w.until(w.t + 20);
+    }
+    assert!(w.record(1).gave_up && down == w.settings.max_attempts, "{down} {:?}", w.record(1));
 }
 
 #[test]
@@ -1187,4 +1376,346 @@ fn maintenance_can_be_cancelled_and_repeated() {
     assert!((1..=MACHINES).all(|m| w.copies(m).len() == 1 && w.copies(m) != [1] && w.record(m).armed));
     let status = w.nodes[1].ha.as_ref().unwrap().status(w.clock(1));
     assert_eq!(status.maintenance[&1].phase, crate::model::Phase::Ready, "{status:?}");
+}
+
+/// With five nodes and only two votes, losing one that votes stops everything: it is not promised.
+#[test]
+fn without_enough_votes_it_does_not_promise_to_start_elsewhere() {
+    let mut w = quiet();
+    let told = |w: &World| w.nodes[0].ha.as_ref().unwrap().status(w.clock(0));
+    let s = told(&w);
+    assert!(s.warnings.is_empty() && s.machines.iter().all(|m| !m.could_start_on.is_empty()), "{s:?}");
+    w.silent = [3, 4, 5].into();
+    w.until(w.t + 5_000);
+    let s = told(&w);
+    // The module works, so nobody has to restart it.
+    assert!(s.problems.is_empty() && s.warnings.len() == 4 && s.warnings[0].contains("does not vote yet") && s.warnings[3].contains("only 2 of the nodes vote. If one more"), "{s:?}");
+    for m in &s.machines {
+        assert!(m.undecided && !m.text.contains("could not start anywhere else") && m.could_start_on.is_empty() && m.cannot.len() == 4, "{m:?}");
+        assert!(m.cannot.values().all(|e| e.contains("only 1 of the 2 nodes that vote") && e.contains("does not vote yet")), "{m:?}");
+    }
+    let now = w.clock(0);
+    w.nodes[0].ha.as_mut().unwrap().want_plan(now);
+    w.until(w.t + 8_000);
+    let plan = w.nodes[0].ha.as_ref().unwrap().plan(w.clock(0)).unwrap();
+    assert!(plan.risks.iter().any(|r| r.contains("every protected machine stops until it is back")), "{plan:?}");
+    // Three vote and one of them is lost: what helps is that one, and it is said once.
+    w.silent = [4, 5].into();
+    w.nodes[2].up = false;
+    w.until(w.t + 40_000);
+    let s = told(&w);
+    let of_it: Vec<_> = s.warnings.iter().filter(|e| e.contains("Bring n3 back")).collect();
+    assert!(of_it.len() == 1 && of_it[0].contains("1 of the 3 nodes that vote does not answer: n3."), "{:?}", s.warnings);
+    assert!(s.machines.iter().all(|m| m.undecided && m.could_start_on.is_empty()), "{s:?}");
+    w.nodes[2].up = true;
+    w.silent.clear();
+    w.until(w.t + 60_000);
+    let s = told(&w);
+    assert!(s.warnings.is_empty() && s.machines.iter().all(|m| !m.could_start_on.is_empty()), "{s:?}");
+}
+
+/// Moves that fail, one to each of the other nodes: it is not left without protection for long.
+#[test]
+fn a_failed_move_is_soon_tried_again() {
+    let mut w = quiet();
+    let now = w.clock(0);
+    w.nodes[0].ha.as_mut().unwrap().want_plan(now);
+    w.until(w.t + 8_000);
+    let (core, now) = (w.nodes[0].ha.as_ref().unwrap(), w.clock(0));
+    let say = core.start_maintenance(&core.plan(now).unwrap().id, false, now).unwrap();
+    w.ask(0, Action::Shared(say));
+    let (mut first, mut left) = (None, w.nodes.len() - 1);
+    while left > 0 {
+        w.until(w.t + 20);
+        assert!(w.t < 300_000, "{left} left to fail");
+        let on_its_way = w.hosts.get_mut(&1).unwrap().machines.values_mut().find(|l| l.state == State::Moving && first.is_none_or(|id| l.id == id));
+        if let Some(l) = on_its_way {
+            (l.state, l.note) = (State::Running { until: None }, "the manager was gone".into());
+            (first, left) = (Some(l.id), left - 1);
+        }
+    }
+    let (id, since) = (first.unwrap(), w.t);
+    while w.copies(id) == [1] || !w.record(id).armed {
+        w.until(w.t + 100);
+        assert!(w.copies(id).len() == 1 && w.t < since + 100_000, "{:?}", w.record(id));
+    }
+}
+
+/// The plan said that nothing would stop, and then the first node cannot move what runs. It waits for
+/// that to change or for a person, who accepts it for one machine only. Its module starts again meanwhile.
+#[test]
+fn what_was_accepted_without_stopping_is_never_shut_down() {
+    let mut w = quiet();
+    w.prompt = true;
+    let now = w.clock(0);
+    w.nodes[0].ha.as_mut().unwrap().want_plan(now);
+    w.until(w.t + 8_000);
+    let (core, now) = (w.nodes[0].ha.as_ref().unwrap(), w.clock(0));
+    let plan = core.plan(now).unwrap();
+    assert!(plan.steps.len() == MACHINES as usize && plan.steps.iter().all(|s| s.how == crate::plan::How::Live));
+    let say = core.start_maintenance(&plan.id, false, now).unwrap();
+    w.hosts.get_mut(&1).unwrap().stays = true;
+    w.ask(0, Action::Shared(say));
+    let maintenance = |w: &World| w.nodes[1].ha.as_ref().unwrap().status(w.clock(1)).maintenance[&1].clone();
+    let here = |w: &World| (1..=MACHINES).filter(|m| w.copies(*m) == [1]).count();
+    for restarts in [true, false] {
+        w.until(w.t + 100_000);
+        if restarts {
+            w.nodes[0].ha = None;
+            w.nodes[0].ha_life += 1;
+            w.at(5_000, Ev::HaUp(0));
+        }
+    }
+    let m = maintenance(&w);
+    assert!(w.wrong.is_none() && here(&w) == MACHINES as usize, "{:?} {m:?}", w.wrong);
+    assert!((1..=MACHINES).all(|m| w.record(m).running.is_some()));
+    let id = m.waits.expect(&m.note);
+    assert!(m.note.contains("cannot leave without stopping it") && m.note.contains("the other node does not answer"), "{}", m.note);
+    let core = w.nodes[2].ha.as_ref().unwrap();
+    assert!(core.accept_restart(1, id % MACHINES + 1).is_err());
+    let say = core.accept_restart(1, id).unwrap();
+    w.ask(2, Action::Shared(say));
+    w.until(w.t + 100_000);
+    let m = maintenance(&w);
+    assert!(w.copies(id).len() == 1 && w.copies(id) != [1] && here(&w) == MACHINES as usize - 1 && m.waits.is_some_and(|o| o != id), "{m:?} {:?} {:?}", w.copies(id), w.record(id));
+    w.hosts.get_mut(&1).unwrap().stays = false;
+    w.until(w.t + 300_000);
+    assert!(w.wrong.is_none() && here(&w) == 0 && maintenance(&w).phase == crate::model::Phase::Ready, "{:?} {:?}", w.wrong, maintenance(&w));
+}
+
+/// Its node has just received them and has not written yet that they run, when it is to be emptied.
+#[test]
+fn what_runs_on_a_node_in_maintenance_is_not_given_to_another() {
+    let mut w = quiet();
+    w.prompt = true;
+    let now = w.clock(0);
+    w.nodes[0].ha.as_mut().unwrap().want_plan(now);
+    w.until(w.t + 8_000);
+    let (core, now) = (w.nodes[0].ha.as_ref().unwrap(), w.clock(0));
+    let say = core.start_maintenance(&core.plan(now).unwrap().id, false, now).unwrap();
+    w.hosts.get_mut(&1).unwrap().stays = true;
+    w.ask(0, Action::Shared(say));
+    w.until(w.t + 20_000);
+    for _ in 0..40 {
+        for id in (1..=MACHINES).filter(|id| w.record(*id).armed).collect::<Vec<_>>() {
+            let (key, m) = (machine_key(id), Machine { running: None, ..w.record(id) });
+            let expect = w.nodes[1].data.records[&key].version;
+            w.ask(1, Action::Shared(Say::Put { key, value: Some(serde_json::to_string(&m).unwrap()), expect }));
+        }
+        w.until(w.t + 5_130);
+        assert!(w.wrong.is_none() && (1..=MACHINES).all(|m| w.copies(m) == [1] && w.record(m).target == Some(1)), "{:?}", w.wrong);
+    }
+}
+
+/// The first node is being emptied, and dies with a machine on its way. Returns it.
+fn dies_while_it_is_emptied(memory: u32) -> (World, u32) {
+    let mut w = quiet();
+    let now = w.clock(0);
+    w.nodes[0].ha.as_mut().unwrap().want_plan(now);
+    w.until(w.t + 8_000);
+    let (core, now) = (w.nodes[0].ha.as_ref().unwrap(), w.clock(0));
+    let say = core.start_maintenance(&core.plan(now).unwrap().id, false, now).unwrap();
+    w.ask(0, Action::Shared(say));
+    let on_its_way = |w: &World| w.hosts[&1].machines.values().find(|l| l.state == State::Moving).map(|l| l.id);
+    while on_its_way(&w).is_none() {
+        w.until(w.t + 20);
+        assert!(w.t < 300_000);
+    }
+    let id = on_its_way(&w).unwrap();
+    // Each time what the manager remembers is another.
+    for _ in 0..memory {
+        w.rng.next();
+    }
+    w.crash(0);
+    w.at(20_000, Ev::HostUp(0));
+    (w, id)
+}
+
+/// The machine is off at a node that may not start it.
+#[test]
+fn a_node_that_dies_while_it_is_emptied_leaves_nothing_off() {
+    for memory in 0..8 {
+        let (mut w, id) = dies_while_it_is_emptied(memory);
+        w.until(w.t + 20_010);
+        w.queue.retain(|_, e| !matches!(e, Ev::Autostart(_)));
+        w.until(w.t + 200_000);
+        let m = w.record(id);
+        assert!(w.copies(id).len() == 1 && w.copies(id) != [1] && m.armed, "{:?} {m:?}", w.copies(id));
+        // Two renewals in a row may get no answer, and then it starts again.
+        let since = w.t;
+        while !(1..=MACHINES).all(|m| w.copies(m).len() == 1) {
+            w.until(w.t + 100);
+            assert!(w.t < since + 60_000);
+        }
+    }
+}
+
+/// Without its storage, that node cannot leave it to the others: every node says so, and what to do.
+#[test]
+fn what_nobody_may_start_is_told_everywhere() {
+    let (mut w, id) = dies_while_it_is_emptied(0);
+    w.until(w.t + 20_010);
+    w.queue.retain(|_, e| !matches!(e, Ev::Autostart(_)));
+    w.hosts.get_mut(&1).unwrap().cannot.insert(id, "its disk is not reachable".into());
+    w.until(w.t + 100_000);
+    assert!(w.copies(id).is_empty());
+    for n in 0..w.nodes.len() {
+        let status = w.nodes[n].ha.as_ref().unwrap().status(w.clock(n));
+        let text = &status.machines.iter().find(|m| m.id == id).unwrap().text;
+        assert!(text.contains("no node may start it") && text.contains("its disk is not reachable") && text.contains("starts by itself once"), "n{}: {text}", n + 1);
+    }
+    w.hosts.get_mut(&1).unwrap().cannot.clear();
+    w.until(w.t + 60_000);
+    assert!(w.copies(id).len() == 1 && w.copies(id) != [1]);
+}
+
+/// Just before the mark, somebody starts it: it is not ended for that, and leaves without stopping.
+#[test]
+fn what_is_started_before_its_mark_goes_on() {
+    let back = |memory| {
+        let (mut w, id) = dies_while_it_is_emptied(memory);
+        w.until(w.t + 20_010);
+        w.queue.retain(|_, e| !matches!(e, Ev::Autostart(_)));
+        w.prompt = true;
+        (w, id)
+    };
+    let (mut tried, mut early) = (0, 0);
+    for memory in 0..8 {
+        // From when it is seen off until its mark, without anybody in between.
+        let (mut w, id) = back(memory);
+        let waits = |w: &World| w.hosts[&1].machines.get(&id).is_some_and(|l| !l.marked && matches!(l.state, State::Off { .. }));
+        let end = w.t + 100_000;
+        while !waits(&w) && w.t < end {
+            w.until(w.t + 1);
+        }
+        let from = w.t;
+        while waits(&w) && w.t < end {
+            w.until(w.t + 1);
+        }
+        let to = w.t;
+        for k in 0..8 {
+            if from == to {
+                break;
+            }
+            let (mut w, id) = back(memory);
+            w.until(from + (to - from) * k / 8);
+            w.start_by_hand(0, id);
+            let mine = w.copies(id) == [1];
+            (tried, early) = (tried + 1, early + u32::from(mine));
+            let since = w.t;
+            while w.t < since + 200_000 {
+                w.until(w.t + 20);
+                assert!(w.copies(id).len() <= 1);
+                assert!(!mine || w.copies(id).len() == 1, "it was ended {} ms after somebody started it\n{}", w.t - since, w.told(id));
+            }
+            assert!(w.copies(id).len() == 1 && w.record(id).armed, "{:?} {:?}", w.copies(id), w.record(id));
+        }
+    }
+    assert!(early >= 8 && early * 2 > tried, "in time: {early} of {tried}");
+}
+
+/// A node alone, whose lease arrives after the mark that replaces it.
+#[test]
+fn a_lease_from_before_the_mark_is_not_used() {
+    let key = machine_key(1);
+    let mut record = Machine { identity: "uuid-1".into(), target: Some(1), floor: 5, ..Default::default() };
+    let mut here = Local { epoch: 5, ..machine(1, 100) };
+    let (mut version, mut applied, mut flagged, mut late) = (6, 6, false, None);
+    let mut ha = Core::new(Settings::default());
+    let mut todo: VecDeque<Action> = ha.step(0, None).into();
+    for t in 1..4_000 {
+        let now = t * 10;
+        // Asked for before the node was flagged, and answered after the mark.
+        if here.marked && let Some(action) = late.take() {
+            todo.extend(ha.step(now, Some(Done { action, sent: now, reply: Reply::Shared(Ok(Heard::Lease { epoch: 7, valid: 20_000 })) })));
+        }
+        let Some(a) = todo.pop_front() else {
+            todo.extend(ha.step(now, None));
+            continue;
+        };
+        let reply = match &a {
+            Action::Shared(Say::Read) => {
+                let node = NodeView { id: 1, name: "n1".into(), capacity: Capacity { cpus: 8, memory_mib: 1000 }, maintenance: flagged, voter: true };
+                let value = serde_json::to_string(&record).unwrap();
+                Reply::Shared(Ok(Heard::Snapshot(Box::new(Snapshot { id: 1, quorum: true, applied, nodes: vec![node], records: [(key.clone(), Record { value, version })].into(), ..Default::default() }))))
+            }
+            Action::Shared(Say::Acquire { lease, .. }) if *lease == key => {
+                (flagged, applied, late) = (true, 9, Some(a));
+                continue;
+            }
+            Action::Shared(Say::Put { key: k, value: Some(v), .. }) if *k == key => {
+                record = serde_json::from_str(v).unwrap();
+                (applied, version) = (applied + 1, applied + 1);
+                Reply::Shared(Ok(Heard::Done))
+            }
+            Action::Driver(Ask::List) => Reply::Driver(Ok(Got::Machines(vec![here.clone()]))),
+            Action::Driver(Ask::Mark { epoch, .. }) => {
+                (here.marked, here.epoch) = (true, *epoch);
+                Reply::Driver(Ok(Got::Done))
+            }
+            Action::Driver(Ask::Extend { epoch, .. } | Ask::Start { epoch, .. }) => panic!("it uses epoch {epoch}: {here:?}"),
+            Action::Shared(_) => Reply::Shared(Err(Failure::Refused("not now".into()))),
+            Action::Driver(_) => Reply::Driver(Err(Failure::Refused("not now".into()))),
+        };
+        todo.extend(ha.step(now, Some(Done { action: a, sent: now, reply })));
+        if record.armed {
+            // Whoever starts it elsewhere needs a lease from after the mark, too.
+            assert!(record.floor >= here.epoch && here.epoch > 7, "{record:?} {here:?}");
+            return;
+        }
+    }
+    panic!("it is never armed: {record:?} {here:?}");
+}
+
+/// Another node still holds a lease from before the mark: the floor of the record rules it out.
+#[test]
+fn an_older_lease_of_another_node_does_not_start_it() {
+    // The mark was 9. With the floor below it, as if it had not been raised, that lease is used.
+    for (floor, used) in [(9, 12), (5, 7)] {
+        let key = machine_key(1);
+        let mut record = Machine { identity: "uuid-1".into(), target: Some(1), ..Default::default() };
+        let (mut applied, mut version, mut leases) = (6, 6, vec![7, 12]);
+        let mut ha = Core::new(Settings::default());
+        let mut todo: VecDeque<Action> = ha.step(0, None).into();
+        let mut started = None;
+        for t in 1..3_000 {
+            let now = t * 10;
+            let Some(a) = todo.pop_front() else {
+                todo.extend(ha.step(now, None));
+                continue;
+            };
+            let reply = match &a {
+                Action::Shared(Say::Read) => {
+                    let node = NodeView { id: 1, name: "n1".into(), capacity: Capacity { cpus: 8, memory_mib: 1000 }, maintenance: false, voter: true };
+                    let value = serde_json::to_string(&record).unwrap();
+                    Reply::Shared(Ok(Heard::Snapshot(Box::new(Snapshot { id: 1, quorum: true, applied, nodes: vec![node], records: [(key.clone(), Record { value, version })].into(), ..Default::default() }))))
+                }
+                Action::Shared(Say::Acquire { lease, .. }) if *lease == key => {
+                    let epoch = leases.remove(0);
+                    if epoch == 7 {
+                        // Just then, the first node arms it and it is assigned to this one.
+                        (record.armed, record.floor, record.wanted, applied, version) = (true, floor, Wanted::Running, 11, 11);
+                    } else {
+                        applied = 12;
+                    }
+                    Reply::Shared(Ok(Heard::Lease { epoch, valid: 1_000_000 }))
+                }
+                Action::Shared(Say::Put { key: k, value: Some(v), .. }) if *k == key => {
+                    record = serde_json::from_str(v).unwrap();
+                    (applied, version) = (applied + 1, applied + 1);
+                    Reply::Shared(Ok(Heard::Done))
+                }
+                Action::Driver(Ask::List) => Reply::Driver(Ok(Got::Machines(vec![machine(1, 100)]))),
+                Action::Driver(Ask::CanStart { .. }) => Reply::Driver(Ok(Got::Answer(Answer::yes()))),
+                Action::Driver(Ask::Start { epoch, .. }) => {
+                    started = Some(*epoch);
+                    break;
+                }
+                Action::Shared(_) => Reply::Shared(Err(Failure::Refused("not now".into()))),
+                Action::Driver(_) => Reply::Driver(Err(Failure::Refused("not now".into()))),
+            };
+            todo.extend(ha.step(now, Some(Done { action: a, sent: now, reply })));
+        }
+        assert_eq!(started, Some(used), "floor {floor}: {record:?}");
+    }
 }

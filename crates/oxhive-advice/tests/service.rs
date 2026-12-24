@@ -1,0 +1,187 @@
+//! The whole module against a made-up `oxhive-vm`, which fails when it is told to. With
+//! `MACHINES=1000` it also says what it costs, which is in docs/ADVICE.md.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::{get, post}};
+use oxhive_advice::{DAY, now, service::Service, source::Source, store::Settings, whatif::Question};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+struct Fake {
+    machines: u32,
+    history: BTreeMap<&'static str, String>,
+    broken: AtomicBool,
+    /// Machines that were deleted.
+    gone: Mutex<Vec<u32>>,
+    told: Mutex<Vec<(String, Value)>>,
+}
+
+/// A year of a machine that does little, and of a drive that grows.
+fn history(range: &str) -> String {
+    let (step, count) = if range == "detail" { (7200u64, 4392u64) } else { (1800, 1488) };
+    let first = now() / step + 1 - count;
+    let line = |f: &dyn Fn(u64) -> f64, high: f64| json!({ "average": (0..count).map(|i| f((first + i) * step)).collect::<Vec<_>>(), "highest": (0..count).map(|i| f((first + i) * step) * high).collect::<Vec<_>>() });
+    let ago = |t: u64| (now().saturating_sub(t)) as f64 / DAY as f64;
+    let busy = |t: u64| 3.0 + ((t / 7200) % 12) as f64 * 0.5;
+    let series = json!({
+        "cpu": line(&busy, 2.0), "memory": line(&|_| 3e9, 1.0), "disk_read": line(&|_| 1234.5, 3.0), "disk_write": line(&|_| 2345.6, 3.0), "read_latency": line(&|_| 0.4, 9.0), "write_latency": line(&|_| 0.5, 9.0),
+        "space": line(&|t| 9.5e11 - ago(t) * 1e9, 1.0), "net_in": line(&|_| 3456.7, 5.0), "net_out": line(&|_| 4567.8, 5.0), "guest_in": null, "guest_out": null,
+    });
+    json!({ "range": range, "step": step, "from": first * step, "count": count, "series": series, "drive": 1_000_000_000_000u64, "problem": null }).to_string()
+}
+
+type S = State<Arc<Fake>>;
+
+async fn answer(State(f): S, Path(path): Path<String>, Query(q): Query<BTreeMap<String, String>>) -> Response {
+    if f.broken.load(Ordering::Relaxed) && path != "node" {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "no").into_response();
+    }
+    if path.ends_with("/metrics") {
+        return ([("content-type", "application/json")], f.history[q["range"].as_str()].clone()).into_response();
+    }
+    let vm = |id: u32| json!({ "id": id, "settings": { "name": format!("m{id}"), "cores": 8, "memory_mib": 16384, "iso": null, "networks": [{ "mode": "user" }], "autostart": null }, "status": "running", "template": false, "disks": [{ "size_gib": 50 }] });
+    Json(match path.as_str() {
+        "node" => json!({ "hostname": "hive", "cores": 64, "memory_total": u64::from(f.machines) * (20 << 30) }),
+        "vms" => (0..f.machines).map(|i| 100 + i).filter(|id| !f.gone.lock().unwrap().contains(id)).map(vm).collect(),
+        "storage" => json!([{ "name": null, "total": 1_000_000_000_000u64, "free": 50_000_000_000u64, "unused": [] }, { "name": "nas", "total": null, "free": null, "unused": [], "problem": "gone" }]),
+        "isos" => json!([{ "name": "a.iso", "size": 5 }]),
+        "backups" => json!({ "items": [{ "vm": 100, "created": 5, "verified": { "damaged": 0 } }, { "vm": 100, "created": 9, "verified": null }] }),
+        "fleet" => json!({ "nodes": [{ "name": "far", "managed": true, "state": "lost", "node": { "hostname": "far", "cores": 8, "memory_total": 1u64 << 36 }, "vms": [vm(100)], "storage": null }, { "name": "new", "managed": true, "state": "waiting", "node": null, "vms": null, "storage": null }] }),
+        p if p.ends_with("/snapshots") => json!([{ "name": "old", "created": now() - 90 * DAY }]),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    }).into_response()
+}
+
+async fn begin(machines: u32) -> (Arc<Fake>, Arc<Service>, PathBuf, std::net::SocketAddr) {
+    let f = Arc::new(Fake { machines, history: ["detail", "month"].map(|r| (r, history(r))).into(), broken: false.into(), gone: Mutex::default(), told: Mutex::default() });
+    let notices = post(async |State(f): S, h: axum::http::HeaderMap, Json(v): Json<Value>| {
+        if f.broken.load(Ordering::Relaxed) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "message": "There is nobody to tell" }))).into_response();
+        }
+        f.told.lock().unwrap().push((h["authorization"].to_str().unwrap().into(), v));
+        StatusCode::NO_CONTENT.into_response()
+    });
+    let app = Router::new().route("/api/{*path}", get(answer)).route("/v1/notices", notices).with_state(f.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await });
+    let mut b = [0u8; 6];
+    getrandom::fill(&mut b).unwrap();
+    let dir = std::env::temp_dir().join(format!("oxhive-advice-{}", b.map(|x| format!("{x:02x}")).concat()));
+    std::fs::create_dir_all(dir.join("watch")).unwrap();
+    let s = Service::open(&dir, dir.join("watch"), Source::new(addr, "t".into()).unwrap());
+    (f, s, dir, addr)
+}
+
+fn keys(v: &Value) -> Vec<&str> {
+    v["advice"].as_array().unwrap().iter().map(|a| a["key"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn it_reads_judges_remembers_and_survives_failures() {
+    let (f, s, dir, addr) = begin(2).await;
+    assert_eq!((s.view()["at"].clone(), s.ask(&Question::Fail { node: "hive".into() }).is_err()), (Value::Null, true));
+    s.round().await;
+    let v = s.view();
+    assert_eq!(keys(&v)[0], "ends:drive", "{v}");
+    assert!(v["advice"][0]["needs"] == true && v["advice"][0]["figures"][2][1].as_str().unwrap().contains("m100"), "{v}");
+    assert_eq!(v["advice"][0]["action"]["path"], "/storage");
+    assert!(v["problems"].as_array().unwrap().is_empty() && v["reading"].is_null(), "{v}");
+    let large = v["advice"].as_array().unwrap().iter().find(|a| a["key"] == "large:100").unwrap();
+    assert_eq!((&large["action"]["do"], &large["action"]["to_cores"], &large["worth"]), (&json!("resize"), &json!(2), &Value::Null), "{large}");
+    // The far one does not answer: it is not counted on, and what is not known of the other is left out.
+    let a = s.ask(&Question::Fail { node: "hive".into() }).unwrap();
+    assert!(a.left.len() == 2 && a.nodes.len() == 2 && a.but.iter().any(|b| b.ends_with("now: far.")), "{a:?}");
+
+    // What is put away stays away after a restart, and what fails takes nothing with it.
+    s.dismiss("large:100", "ana", "It is for the summer").unwrap();
+    assert!(s.dismiss("large:100", "ana", "").is_err() && !keys(&s.view()).contains(&"large:100"));
+    f.broken.store(true, Ordering::Relaxed);
+    s.round().await;
+    let v = s.view();
+    assert!(v["problems"][0].as_str().unwrap().contains("code 500") && keys(&v)[0] == "ends:drive", "{v}");
+    f.broken.store(false, Ordering::Relaxed);
+    let s = Service::open(&dir, dir.join("watch"), Source::new(addr, "t".into()).unwrap());
+    s.round().await;
+    let v = s.view();
+    assert!(!keys(&v).contains(&"large:100") && v["dismissed"][0]["reason"] == "It is for the summer", "{v}");
+    s.restore("large:100").unwrap();
+    assert!(keys(&s.view()).contains(&"large:100"));
+
+    // It was deleted meanwhile.
+    f.gone.lock().unwrap().push(101);
+    s.round().await;
+    assert!(!keys(&s.view()).iter().any(|k| k.ends_with(":101")));
+
+    // The week is told once, and tried again if it could not be.
+    let monday = (now() / DAY + 3) / 7 * 7 + 4;
+    s.weekly(monday * DAY + 8 * 3600).await;
+    assert!(f.told.lock().unwrap().is_empty(), "it is off until somebody turns it on");
+    s.set(serde_json::from_value::<Settings>(json!({ "weekly": true })).unwrap()).unwrap();
+    s.weekly(monday * DAY + 3600).await;
+    s.weekly(monday * DAY + 8 * 3600).await;
+    assert!(s.view()["problems"][0].as_str().unwrap().contains("the alerts module is not running"));
+    std::fs::write(dir.join("watch/api.addr"), addr.to_string()).unwrap();
+    std::fs::write(dir.join("watch/notice.token"), "n0tice\n").unwrap();
+    f.broken.store(true, Ordering::Relaxed);
+    s.weekly(monday * DAY + 9 * 3600).await;
+    assert!(s.view()["problems"][0].as_str().unwrap().ends_with("There is nobody to tell"));
+    f.broken.store(false, Ordering::Relaxed);
+    for hour in [10, 11, 90] {
+        s.weekly(monday * DAY + hour * 3600).await;
+    }
+    let told = f.told.lock().unwrap().clone();
+    assert_eq!((told.len(), told[0].0.as_str()), (1, "Bearer n0tice"));
+    assert!(told[0].1["title"].as_str().unwrap().starts_with("Week of hive: 1 thing needs somebody") && s.view()["problems"] == json!([]), "{told:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_node_that_has_not_measured_itself_is_not_full() {
+    // Without machines, the made-up one says that it has no memory.
+    let (_, s, dir, _) = begin(0).await;
+    s.round().await;
+    let v = s.view();
+    assert!(keys(&v).is_empty() && v["at"].is_null() && v["problems"][0].as_str().unwrap().contains("not measured itself yet"), "{v}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Processor time of this process, in seconds.
+fn cpu() -> f64 {
+    let t = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let n: Vec<f64> = t.rsplit(')').next().unwrap_or("").split_whitespace().skip(11).take(2).filter_map(|v| v.parse().ok()).collect();
+    n.iter().sum::<f64>() / 100.0
+}
+
+fn memory() -> String {
+    std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM")).collect::<Vec<_>>().join(", ")
+}
+
+#[tokio::test]
+async fn what_it_costs() {
+    let machines = std::env::var("MACHINES").ok().and_then(|m| m.parse().ok()).unwrap_or(20);
+    let (_, s, dir, _) = begin(machines).await;
+    let (t, c) = (Instant::now(), cpu());
+    s.round().await;
+    println!("{machines} machines. The histories: {:.1} s, {:.1} s of processor. {}", t.elapsed().as_secs_f64(), cpu() - c, memory());
+    let (t, c) = (Instant::now(), cpu());
+    s.round().await;
+    println!("Each round of ten minutes: {:.0} ms, {:.0} ms of processor", t.elapsed().as_secs_f64() * 1000.0, (cpu() - c) * 1000.0);
+    let t = Instant::now();
+    let v = s.view().to_string();
+    println!("What the page asks for: {:.0} ms, {} KiB", t.elapsed().as_secs_f64() * 1000.0, v.len() / 1024);
+    let t = Instant::now();
+    s.ask(&Question::Add { count: 200, cores: 4, memory_mib: 4096, disk_gib: 0 }).unwrap();
+    println!("What if, with 200 more: {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+    let t = Instant::now();
+    s.ask(&Question::Fail { node: "hive".into() }).unwrap();
+    println!("What if the node fails: {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+    assert!(v.len() < 1 << 20, "oxhive-vm would not take it");
+    std::fs::remove_dir_all(dir).unwrap();
+}

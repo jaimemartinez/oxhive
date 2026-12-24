@@ -22,6 +22,7 @@ const GUEST: [u8; 96] = [
     0x10, 0x00, 0x01, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // address packet
 ];
 const VM: u32 = 100;
+mod stay;
 
 /// A place where a node waits until the test lets it go on.
 #[derive(Clone)]
@@ -80,7 +81,8 @@ impl Side {
             }
             m.on_release(Arc::new(move |id| {
                 assert!(data.join("vms").join(id.to_string()).exists(), "the id was already free");
-                Ok(std::fs::write(data.join("released"), id.to_string())?)
+                use std::io::Write;
+                Ok(writeln!(std::fs::File::options().create(true).append(true).open(data.join("released"))?, "{id}")?)
             }));
             let l = loop {
                 match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
@@ -131,6 +133,26 @@ impl Side {
         found.into_iter().flatten().filter_map(|v| serde_json::from_value(v).ok()).find(|rt| is_alive(rt, false))
     }
 
+    fn lose_power(&mut self) {
+        self.kill();
+        if let Some(rt) = self.qemu() {
+            is_alive(&rt, true);
+            // Windows lists it for a moment more, and after a power cut there is nothing to list.
+            let pid = Pid::from_u32(rt.pid);
+            until("its QEMU is gone", || System::new().refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing()) == 0);
+        }
+        for f in std::fs::read_dir(self.data.join("moves")).unwrap() {
+            let path = f.unwrap().path();
+            if path.extension().is_some_and(|x| x == "seal") {
+                pact::new_seal(&path).unwrap();
+            } else if path.extension().is_some_and(|x| x == "json") {
+                let mut r: Record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                r.boot = r.boot.map(|_| "before".into());
+                std::fs::write(&path, serde_json::to_vec(&r).unwrap()).unwrap();
+            }
+        }
+    }
+
     fn kill_qemu(&self) {
         is_alive(&self.qemu().expect("there is no QEMU to kill"), true);
     }
@@ -166,6 +188,10 @@ impl Side {
 
 impl Drop for Side {
     fn drop(&mut self) {
+        // If QEMU ended by itself, it says why there.
+        if std::thread::panicking() && let Ok(log) = std::fs::read_to_string(self.dir().join("qemu.log")) {
+            eprintln!("{}: {log}", self.data.display());
+        }
         if self.rt.is_some() {
             self.kill();
         }
@@ -178,7 +204,7 @@ impl Drop for Side {
 }
 
 /// The guests never rest: too many at once would slow down the tests of everything else.
-static ROOM: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(2), std::sync::Condvar::new());
+static ROOM: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(3), std::sync::Condvar::new());
 struct Room;
 
 impl Room {
@@ -245,12 +271,23 @@ impl Lab {
         until("the guest writes", || self.a.number() > 50);
     }
 
+    /// So fast that what the guest changes is nothing, and QEMU stops it by itself. Without a
+    /// limit of its own the memory goes slowly in the tests, and we choose the moment.
+    fn fast_trip(&self) -> Trip {
+        Trip { limit_mib: Some(1000), ..self.trip() }
+    }
+
     fn trip(&self) -> Trip {
-        Trip { node: self.b_print(), limit_mib: None, patience_secs: None, location: None }
+        Trip { node: self.b_print(), limit_mib: None, patience_secs: None, location: None, stay: false }
     }
 
     fn b_print(&self) -> String {
         serde_json::from_slice::<Value>(&std::fs::read(self.a.data.join("nodes.json")).unwrap()).unwrap()[0]["fingerprint"].as_str().unwrap().into()
+    }
+
+    /// How many times the access to its machine was forgotten at the source.
+    fn released(&self) -> usize {
+        std::fs::read_to_string(&self.a.released).map_or(0, |t| t.lines().count())
     }
 
     /// As the API does it.
@@ -306,6 +343,7 @@ impl Lab {
         });
         let (has, other) = if self.a.has_machine() { (&self.a, &self.b) } else { (&self.b, &self.a) };
         until("the other side is clean", || std::fs::read_dir(other.data.join("vms")).unwrap().count() == 0);
+        until("the records are gone", || [&self.a, &self.b].iter().all(|s| std::fs::read_dir(s.data.join("moves")).unwrap().count() == 0));
         assert!(other.qemu().is_none(), "a QEMU was left behind");
         assert!(self.running() <= 1);
         let left: Vec<_> = std::fs::read_dir(has.dir()).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|n| !is_known(n)).collect();
@@ -378,7 +416,7 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 fn moves_a_running_machine_that_never_stops_writing() {
     let lab = Lab::new();
     lab.start();
-    let check = lab.a.run(lab.a.m().check_migration(VM, &lab.b_print(), None)).unwrap();
+    let check = lab.a.run(lab.a.m().check_migration(VM, &lab.b_print(), None, false)).unwrap();
     assert_eq!((&check["reasons"], &check["live"]), (&json!([]), &json!(true)), "{check}");
     let macs = lab.a.m().view(VM).unwrap().macs;
     let before = lab.a.number();
@@ -390,7 +428,8 @@ fn moves_a_running_machine_that_never_stops_writing() {
     let v = lab.b.m().view(VM).unwrap();
     assert_eq!((v.macs, v.status.as_str(), v.vm.settings.autostart.map(|a| a.order)), (macs, "running", Some(7)));
     lab.check_clean(&lab.b);
-    assert_eq!(lab.b.tasks.list().iter().find(|t| t.action == "receive machine").unwrap().state, State::Ok);
+    let told = lab.b.tasks.list().into_iter().filter(|t| t.action == "receive machine");
+    assert_eq!(told.map(|t| (t.vm, t.message)).collect::<Vec<_>>(), [(Some(VM), Some("From a".into()))]);
     lab.check_numbers(&lab.b, before);
     // It is a machine like any other: it starts again there.
     lab.b.run(lab.b.m().start(VM)).unwrap();
@@ -489,8 +528,73 @@ fn a_stopped_machine_leaves_its_location() {
 
 #[test]
 fn a_dead_source_still_cleans_its_locations() {
+    from_another_location(true, Some("source told"));
     from_another_location(true, Some("source moved"));
     from_another_location(false, Some("source gone"));
+}
+
+/// Armed or promised, but not told to start: the source still has it all, also elsewhere.
+#[test]
+fn a_promised_machine_keeps_its_disks_and_its_people() {
+    for (point, dies) in [("source promised", KillSource), ("source ready", KillSource), ("source stopped", KillTarget)] {
+        println!("{dies:?} at {point}");
+        let mut lab = Lab::new();
+        let drive = Drive::new(&lab.a);
+        lab.a.run(lab.a.m().move_disk(VM, 1, Some("fast".into()))).unwrap();
+        lab.start();
+        let gate = lab.a.gate(point);
+        lab.launch(lab.trip());
+        until(point, || *gate.here.borrow());
+        // Nobody takes its disks there for something left over, although it is not on the list yet.
+        assert!(!lab.b.has_machine() && lab.b.m().arriving().iter().any(|v| v.id == VM && v.disks.iter().all(|d| d.place.is_none())));
+        lab.b.run(lab.b.m().clean_leftovers());
+        assert!((0..2).all(|i| disk_path(&lab.b.dir(), i).exists()));
+        assert_eq!((lab.released(), drive.disks()), (0, 1));
+        let before = lab.a.number();
+        let side = if dies == KillSource { &mut lab.a } else { &mut lab.b };
+        side.kill();
+        gate.open.send_replace(true);
+        std::thread::sleep(Duration::from_secs(1));
+        side.open();
+        assert!(std::ptr::eq(lab.settled(), &lab.a));
+        lab.a.run(lab.a.m().clean_leftovers());
+        assert_eq!((lab.released(), drive.disks()), (0, 1));
+        assert!(lab.a.m().view(VM).unwrap().vm.disks[1].place.is_some());
+        until("it runs", || lab.running() == 1);
+        lab.check_numbers(&lab.a, before);
+    }
+}
+
+#[test]
+fn the_clock_is_put_right_after_arriving() {
+    use crate::agent::{Line, fake::{Agent, Mood}};
+    let lab = Lab::new();
+    lab.start();
+    let gate = lab.a.gate("source promised");
+    let id = lab.launch(lab.trip());
+    until("promised", || *gate.here.borrow());
+    let agent = lab.b.run(Agent::new(Mood::Good));
+    let there = lab.b.m().all_moves()[0].arrival().unwrap().entry.clone();
+    *there.guest.fake.lock().unwrap() = Some(Line::Open(agent.endpoint()));
+    assert!(!agent.saw("guest-set-time"));
+    gate.open.send_replace(true);
+    assert_eq!(lab.result(id).0, State::Ok);
+    until("its clock is right", || agent.saw("guest-set-time"));
+}
+
+#[test]
+fn an_arrival_is_told_once_whoever_finishes_it() {
+    let lab = Lab::new();
+    lab.start();
+    let gate = lab.a.gate("source told");
+    let id = lab.launch(lab.trip());
+    until("told", || *gate.here.borrow());
+    let told = || lab.b.tasks.list().iter().filter(|t| t.action == "receive machine").count();
+    until("the target finishes by itself", || told() == 1);
+    gate.open.send_replace(true);
+    assert_eq!(lab.result(id).0, State::Ok);
+    lab.settled();
+    assert_eq!(told(), 1);
 }
 
 #[test]
@@ -502,7 +606,7 @@ fn a_move_at_a_time() {
     {
         let _busy = super::super::backup::Occupied::new(&e, super::super::backup::Job::Move);
         assert!(lab.a.run(m.migrate(VM, lab.trip())).unwrap_err().message.contains("A disk of this machine is being moved"));
-        let check = lab.a.run(m.check_migration(VM, &lab.b_print(), None)).unwrap();
+        let check = lab.a.run(m.check_migration(VM, &lab.b_print(), None, false)).unwrap();
         assert!(check["reasons"][0].as_str().unwrap().contains("being moved"), "{check}");
     }
     let gate = lab.a.gate("source copying");
@@ -531,7 +635,7 @@ fn moves_stopped_and_paused_machines() {
     let address = Some(format!("127.0.0.1:{}", lab.a.port));
     lab.b.m().nodes.pair(Peer { name: "a".into(), fingerprint: lab.a.m().nodes.fingerprint.clone(), address }).unwrap();
     let node = lab.a.m().nodes.fingerprint.clone();
-    let text = lab.b.run(lab.b.m().migrate(VM, Trip { node, limit_mib: Some(500), patience_secs: None, location: None })).unwrap();
+    let text = lab.b.run(lab.b.m().migrate(VM, Trip { node, limit_mib: Some(500), patience_secs: None, location: None, stay: false })).unwrap();
     assert_eq!(text, "Now on a");
     assert!(std::ptr::eq(lab.settled(), &lab.a));
     assert!(lab.a.qemu().is_none(), "a stopped machine stays stopped");
@@ -555,7 +659,8 @@ fn uefi_variables_travel() {
         let (mut before, mut quiet) = (empty.clone(), 0);
         for _ in 0..90 {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let read = std::fs::read(qemu::vars_path(&lab.a.dir())).unwrap();
+            let mut read = std::fs::read(qemu::vars_path(&lab.a.dir())).unwrap();
+            read.truncate(empty.len());
             quiet = if read == before { quiet + 1 } else { 0 };
             before = read;
             if before != empty && quiet >= 10 {
@@ -564,9 +669,11 @@ fn uefi_variables_travel() {
         }
         assert!(before != empty, "nothing was written");
         assert!(quiet >= 10, "it never stops writing");
-        let text = lab.a.m().migrate(VM, lab.trip()).await.unwrap();
+        let text = lab.a.m().migrate(VM, lab.fast_trip()).await.unwrap();
         println!("{text}");
-        assert!(before == std::fs::read(qemu::vars_path(&lab.b.dir())).unwrap());
+        let arrived = std::fs::read(qemu::vars_path(&lab.b.dir())).unwrap();
+        assert!(arrived.starts_with(&before));
+        assert_eq!(arrived.len() > before.len(), cfg!(target_os = "linux"), "with its firmware");
     });
     assert!(std::ptr::eq(lab.settled(), &lab.b));
     lab.b.run(lab.b.m().stop(VM)).unwrap();
@@ -577,9 +684,11 @@ fn uefi_variables_travel() {
 fn the_prior_check_gives_every_reason() {
     let lab = Lab::new();
     let reasons = |side: &Side, node: &str| -> String {
-        side.run(side.m().check_migration(VM, node, None)).unwrap()["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string() + "\n").collect()
+        side.run(side.m().check_migration(VM, node, None, false)).unwrap()["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string() + "\n").collect()
     };
     let node = lab.b_print();
+    // Written after a while in any machine that runs.
+    std::fs::write(lab.a.dir().join("metrics.bin"), b"x").unwrap();
     assert_eq!(reasons(&lab.a, &node), "");
     std::fs::write(lab.a.data.join("iso/x.iso"), b"x").unwrap();
     std::fs::write(lab.a.dir().join("strange.img"), b"x").unwrap();
@@ -604,7 +713,7 @@ fn the_prior_check_gives_every_reason() {
     // What the target thinks of machines that this one cannot have.
     lab.b.run(async {
         let e = lab.a.m().entry(VM).unwrap();
-        let (mut o, _) = lab.a.m().offer(&e).await.unwrap();
+        let (mut o, _) = lab.a.m().offer(&e, false).await.unwrap();
         o.used = 1 << 60;
         o.vm.settings.memory_mib = 1 << 20;
         let (version, _) = lab.a.m().versions().await.unwrap();
@@ -625,7 +734,7 @@ fn the_prior_check_gives_every_reason() {
 fn can_be_cancelled_and_gives_up_if_it_does_not_converge() {
     let lab = Lab::new();
     lab.start();
-    for point in ["source prepared", "source copying", "source stopped"] {
+    for point in ["source prepared", "source copying", "source promised", "source stopped"] {
         let gate = lab.a.gate(point);
         let id = lab.launch(lab.trip());
         until(point, || *gate.here.borrow());
@@ -651,6 +760,96 @@ fn can_be_cancelled_and_gives_up_if_it_does_not_converge() {
     assert!(std::ptr::eq(lab.settled(), &lab.a));
     lab.check_clean(&lab.a);
     lab.check_numbers(&lab.a, 0);
+}
+
+/// What the disks of the machine accept per second, all together. Without a limit, nothing.
+fn limits(side: &Side) -> u64 {
+    side.run(async {
+        let all = side.m().entry(VM).unwrap().qmp("query-block", None).await.unwrap();
+        all.as_array().unwrap().iter().map(|b| b["inserted"]["bps_wr"].as_u64().unwrap_or(0) + b["inserted"]["iops_wr"].as_u64().unwrap_or(0)).sum()
+    })
+}
+
+fn press(side: &Side) -> super::super::brake::Brake {
+    let e = side.m().entry(VM).unwrap();
+    let mut b = super::super::brake::Brake::new(0..2);
+    until("the disks are limited", || {
+        side.run(async { b.press(&e, e.written(0..2).await.unwrap()).await }).unwrap();
+        limits(side) > 0
+    });
+    b
+}
+
+#[test]
+fn a_limit_on_the_disks_never_stays() {
+    let mut lab = Lab::new();
+    lab.start();
+    let e = lab.a.m().entry(VM).unwrap();
+    let b = press(&lab.a);
+    assert!(b.why().unwrap().contains("until it is"));
+    let n = lab.a.number();
+    until("it goes on, slower", || lab.a.number() > n + 5);
+    lab.a.run(b.release(&e));
+    assert_eq!(limits(&lab.a), 0);
+    drop(e);
+    // The server dies, and the next one takes it off.
+    drop(press(&lab.a));
+    assert!(limits(&lab.a) > 0);
+    lab.a.kill();
+    lab.a.open();
+    lab.a.run(lab.a.m().adopt());
+    assert_eq!(limits(&lab.a), 0);
+    // A migration that is given up, too.
+    let gate = lab.a.gate("source promised");
+    let id = lab.launch(lab.trip());
+    until("it gets there", || *gate.here.borrow());
+    drop(press(&lab.a));
+    lab.a.m().cancel_migration(VM).unwrap();
+    gate.open.send_replace(true);
+    assert_eq!(lab.result(id).0, State::Error);
+    GATES.lock().unwrap().remove(&lab.a.data);
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    assert_eq!(limits(&lab.a), 0);
+    lab.check_numbers(&lab.a, n);
+}
+
+#[test]
+fn a_disk_that_never_rests_can_be_moved_and_the_move_cancelled() {
+    let lab = Lab::new();
+    let drive = Drive::new(&lab.a);
+    lab.start();
+    let qemu = lab.a.qemu().unwrap().pid;
+    let start = |to: Option<&str>| {
+        let (m, to) = (lab.a.m().clone(), to.map(String::from));
+        lab.a.rt.as_ref().unwrap().spawn(async move { m.move_disk(VM, 0, to).await })
+    };
+    let (mut cancelled, mut home) = (0, true);
+    for ms in (0..30).map(|i| i * 8) {
+        let work = start(if home { Some("fast") } else { None });
+        std::thread::sleep(Duration::from_millis(ms));
+        let _ = lab.a.m().cancel_disk_move(VM);
+        match lab.a.run(work).unwrap() {
+            Ok(()) => home = !home,
+            Err(e) => {
+                assert!(e.message.contains("cancelled"), "{}", e.message);
+                cancelled += 1;
+            }
+        }
+        assert_eq!(lab.a.qemu().map(|q| q.pid), Some(qemu), "the same process goes on");
+        assert_eq!(limits(&lab.a), 0);
+        let n = lab.a.number();
+        until("the guest goes on", || lab.a.number() > n + 5);
+        until("only one copy is left", || { lab.a.run(lab.a.m().clean_leftovers()); drive.disks() == !home as usize });
+    }
+    assert!(cancelled > 0);
+    for _ in 0..2 {
+        lab.a.run(start(if home { Some("fast") } else { None })).unwrap().unwrap();
+        home = !home;
+    }
+    println!("{cancelled} moves cancelled; limited {} times", super::super::brake::PRESSED.load(Ordering::SeqCst));
+    assert_eq!(limits(&lab.a), 0);
+    let n = lab.a.number();
+    lab.check_numbers(&lab.a, n);
 }
 
 /// The same machine moves twice. The first time it fails, and what is left of that arrives later than
@@ -708,8 +907,46 @@ fn a_restart_does_not_delete_what_came_after() {
     }
     lab.b.open();
     assert!(lab.b.has_machine() && lab.b.dir().join("config.json").exists());
-    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    // The refused one stays until its source says that it knows, and here nobody will.
+    until("only the refused one is left", || std::fs::read_dir(&folder).unwrap().count() == 1);
+    assert!(folder.join(format!("{}.json", "a".repeat(32))).exists());
+    assert!(lab.b.unsettled() == 0 && !lab.a.has_machine() && lab.a.qemu().is_none() && lab.running() == 1);
     lab.check_numbers(&lab.b, n);
+}
+
+/// An earlier version refused a machine and the server ended before it deleted its copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_had_to_be_deleted_does_not_start_by_itself() {
+    for (later, here) in [(true, true), (false, true), (false, false)] {
+        let mut lab = backup::tests::Lab::new().await;
+        let (id, folder) = ("a".repeat(32), lab.1.join("vms/100"));
+        let r = Record { id: id.clone(), node: "n".into(), stage: Refused, vm: lab.0.entry(VM).unwrap().vm(), live: false, resume: false, hooked: false, runtime: None, stays: false, stale: false, boot: None, marked: false, doubtful: None };
+        std::fs::write(lab.1.join("moves").join(format!("{id}.json")), serde_json::to_vec(&r).unwrap()).unwrap();
+        if later {
+            // It came again after that, so it is another copy.
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(folder.join("config.json"), serde_json::to_vec(&r.vm).unwrap()).unwrap();
+        }
+        lab.0 = backup::tests::Lab::open(&lab.1);
+        let e = lab.0.entry(VM).unwrap();
+        assert_eq!(e.require_here().is_ok(), later);
+        if later {
+            assert!(lab.0.nodes_view()["moves"].as_array().unwrap().is_empty());
+            continue;
+        }
+        let v = &lab.0.nodes_view()["moves"][0];
+        assert_eq!((&v["stage"], &v["decide"]), (&json!("refused"), &json!(true)));
+        assert!(lab.0.start(VM).await.unwrap_err().message.contains("decide"));
+        assert!(lab.0.delete(VM).await.is_err());
+        // The other node says that it knows: that does not tell what is here.
+        let m = lab.0.find_move(&id).unwrap();
+        lab.0.discard(&m, false).await.unwrap();
+        assert!(folder.join("disk-0.qcow2").exists() && lab.0.find_move(&id).is_some());
+        lab.0.decide(&id, here).await.unwrap();
+        assert_eq!((lab.0.entry(VM).is_ok(), folder.exists()), (here, here));
+        lab.0 = backup::tests::Lab::open(&lab.1);
+        assert_eq!(lab.0.entry(VM).is_ok_and(|e| e.require_here().is_ok()), here, "it is not asked twice");
+    }
 }
 
 /// Every state in which a power cut can leave the folder, for each record that deletes it.
@@ -746,7 +983,7 @@ fn a_restart_only_deletes_what_arrived_with_that_move() {
                     std::fs::remove_dir(&old).unwrap();
                     std::fs::rename(&dir, &old).unwrap();
                 }
-                let r = Record { id: id.clone(), node: "n".into(), stage, vm: vm.clone(), live: false, resume: false, hooked: false, runtime: None };
+                let r = Record { id: id.clone(), node: "n".into(), stage, vm: vm.clone(), live: false, resume: false, hooked: false, runtime: None, stays: false, stale: false, boot: None, marked: false, doubtful: None };
                 let file = data.join("moves").join(format!("{id}.json"));
                 std::fs::write(&file, serde_json::to_vec(&r).unwrap()).unwrap();
                 // Twice: the second one finds what the first one left.
@@ -769,6 +1006,16 @@ enum Fault {
     KillTarget,
     KillSourceQemu,
     KillTargetQemu,
+    /// The whole node goes down: the server and its QEMU.
+    TargetDown,
+    /// Both nodes go down.
+    AllDown,
+    /// Only both servers.
+    KillServers,
+    /// A node goes down, and what its system had not put on disk yet is lost.
+    PowerSource,
+    PowerTarget,
+    PowerBoth,
     Cut,
     Silence,
 }
@@ -782,21 +1029,37 @@ enum Expect {
     /// At the source, but it was switched off.
     SourceOff,
     Target,
+    /// At the target, but it was switched off.
+    TargetOff,
     /// It arrived, but its QEMU died: a person decides.
     Undecided,
 }
 use Expect::*;
 
+/// Each point takes about ten seconds. Those with a `*` are close to another one, and `pact` tries
+/// all of them on paper: they are only done with OXHIVE_TEST_EVERY=1, after changing how machines move.
+fn chosen(point: &'static str) -> Option<&'static str> {
+    match point.strip_suffix('*') {
+        Some(p) => std::env::var_os("OXHIVE_TEST_EVERY").map(|_| p),
+        None => Some(point),
+    }
+}
+
 /// Interrupts a migration at one point, checks the key rule there, and lets everything recover.
 fn fault(point: &'static str, fault: Fault, expect: Expect) {
+    let Some(point) = chosen(point) else { return };
+    fault_in(&mut Lab::new(), false, point, fault, expect);
+}
+
+/// `stay`: without copying the disks.
+fn fault_in(lab: &mut Lab, stay: bool, point: &'static str, fault: Fault, expect: Expect) {
     let name = format!("{fault:?} at {point:?}");
     println!("{name}");
-    let mut lab = Lab::new();
     lab.start();
     let before = lab.a.number();
     let at_source = point.starts_with("source");
     let gate = if at_source { lab.a.gate(point) } else { lab.b.gate(point) };
-    let id = lab.launch(lab.trip());
+    let id = lab.launch(Trip { stay, ..if at_source { lab.trip() } else { lab.fast_trip() } });
     until(&name, || {
         let done = lab.a.tasks.get(id).filter(|t| t.ended.is_some() && !*gate.here.borrow());
         assert!(done.is_none(), "{name}: it ended before getting there: {:?}", done.unwrap().message);
@@ -808,6 +1071,25 @@ fn fault(point: &'static str, fault: Fault, expect: Expect) {
         KillTarget => lab.b.kill(),
         KillSourceQemu => lab.a.kill_qemu(),
         KillTargetQemu => lab.b.kill_qemu(),
+        TargetDown | AllDown | KillServers => {
+            lab.b.kill();
+            if fault != TargetDown {
+                lab.a.kill();
+            }
+            // Without its server, a QEMU that was still receiving may have ended already.
+            if fault != KillServers && let Some(rt) = lab.b.qemu() {
+                is_alive(&rt, true);
+            }
+            if fault == AllDown {
+                lab.a.kill_qemu();
+            }
+        }
+        PowerSource => lab.a.lose_power(),
+        PowerTarget => lab.b.lose_power(),
+        PowerBoth => {
+            lab.a.lose_power();
+            lab.b.lose_power();
+        }
         Cut => { lab.wire.send_replace(Wire::Cut); }
         Silence => { lab.wire.send_replace(Wire::Silent); }
     }
@@ -821,8 +1103,12 @@ fn fault(point: &'static str, fault: Fault, expect: Expect) {
         std::thread::sleep(Duration::from_millis(100));
     }
     match fault {
-        KillSource => lab.a.open(),
-        KillTarget => lab.b.open(),
+        KillSource | PowerSource => lab.a.open(),
+        KillTarget | TargetDown | PowerTarget => lab.b.open(),
+        AllDown | KillServers | PowerBoth => {
+            lab.a.open();
+            lab.b.open();
+        }
         Silence => {
             std::thread::sleep(ANSWER + SILENCE);
             assert!(lab.running() <= 1, "{name}: both run");
@@ -836,62 +1122,85 @@ fn fault(point: &'static str, fault: Fault, expect: Expect) {
     }
     if expect == Undecided {
         until(&name, || lab.a.m().nodes_view()["moves"][0]["decide"] == true);
-        assert!(lab.a.has_machine() && lab.b.has_machine(), "{name}: no copy may be deleted");
+        let disks = |s: &Side| (0..2).all(|i| disk_path(&s.dir(), i).exists());
+        assert!(lab.a.has_machine() && disks(&lab.a) && disks(&lab.b), "{name}: no copy may be deleted");
         assert!(lab.a.run(lab.a.m().start(VM)).is_err() && lab.a.run(lab.a.m().stop(VM)).is_err(), "{name}");
         assert_eq!(lab.running(), 0, "{name}");
         // It is given back, and the source goes on where it was.
         let m = lab.b.m().all_moves()[0].record().id;
-        lab.b.run(lab.b.m().decide(&m, false)).unwrap();
+        until("it can be decided", || lab.b.run(lab.b.m().decide(&m, false)).is_ok());
     }
     let has = lab.settled();
-    assert_eq!(std::ptr::eq(has, &lab.b), expect == Target, "{name}");
-    assert_eq!(lab.a.released.exists(), expect == Target, "{name}: who had access to the machine");
-    if fault != KillSource {
+    let gone = matches!(expect, Target | TargetOff);
+    assert_eq!(std::ptr::eq(has, &lab.b), gone, "{name}");
+    assert_eq!(lab.released(), gone as usize, "{name}: who had access to the machine");
+    if !matches!(fault, KillSource | AllDown | KillServers | PowerSource | PowerBoth) {
         let (state, text) = lab.result(id);
-        assert!(expect == Target || state == State::Error, "{name}: {text}");
+        assert!(gone || state == State::Error, "{name}: {text}");
     }
-    if expect == SourceOff {
+    if expect == TargetOff {
+        assert_eq!(lab.running(), 0, "{name}");
+        lab.b.run(lab.b.m().start(VM)).unwrap();
+        return;
+    }
+    if expect == SourceOff || matches!(fault, AllDown | PowerBoth) {
         until(&name, || lab.a.qemu().is_none());
         lab.a.run(lab.a.m().start(VM)).unwrap();
         return;
     }
-    until(&name, || lab.running() == 1);
+    let since = Instant::now();
+    while lab.running() != 1 {
+        assert!(since.elapsed() < Duration::from_secs(60), "{name}: it does not run, but it is {:?}", lab.net.block_on(has.status()));
+        std::thread::sleep(Duration::from_millis(50));
+    }
     lab.check_clean(has);
     lab.check_numbers(has, before);
 }
 
-const BEFORE: [&str; 4] = ["source copying", "source stopped", "source copied", "source ready"];
+const BEFORE: [&str; 6] = ["source copying", "source armed*", "source promised", "source stopped*", "source copied*", "source ready"];
 
 #[test]
 fn a_dead_server_at_the_source() {
     for p in BEFORE {
         fault(p, KillSource, Source);
     }
-    for p in ["source handed", "source moved", "source gone"] {
+    // It did not get to tell the target, but it was about to: it tells it when it returns.
+    for p in ["source handed", "source told", "source moved", "source gone"] {
         fault(p, KillSource, Target);
     }
 }
 
 #[test]
 fn a_dead_server_at_the_target() {
-    for p in ["target arriving", "target complete", "target received"] {
+    for p in ["target arriving", "target armed", "target complete", "target received"] {
         fault(p, KillTarget, Source);
     }
-    for p in ["target owned", "target resumed", "target started"] {
+    for p in ["target owned", "target resumed*", "target started"] {
         fault(p, KillTarget, Target);
     }
-    fault("source copying", KillTarget, Source);
+    for p in ["source copying*", "source promised", "source stopped*"] {
+        fault(p, KillTarget, Source);
+    }
     fault("source handed", KillTarget, Target);
 }
 
 #[test]
+fn a_dead_source_while_the_target_acts() {
+    fault("target armed*", KillSource, Source);
+    fault("target received", KillSource, Source);
+    // It had been told already, so the source learns it when it returns.
+    fault("target owned", KillSource, Target);
+    fault("target resumed*", KillSource, Target);
+}
+
+#[test]
 fn a_dead_qemu_at_the_source() {
-    for p in BEFORE.iter().take(2) {
+    for p in BEFORE.iter().take(4) {
         fault(p, KillSourceQemu, SourceOff);
     }
     // All its memory has left already, so the machine can go on at the target.
     fault("source copied", KillSourceQemu, Target);
-    fault("source handed", KillSourceQemu, Target);
+    fault("source handed*", KillSourceQemu, Target);
 }
 
 #[test]
@@ -905,21 +1214,84 @@ fn a_dead_qemu_at_the_target() {
 }
 
 #[test]
+fn nodes_that_go_down() {
+    for p in ["source promised*", "source stopped*", "source ready*", "source handed"] {
+        // Its seal says that it was not told to start.
+        fault(p, TargetDown, Source);
+        fault(p, AllDown, SourceOff);
+    }
+    for p in ["target owned*", "target resumed"] {
+        fault(p, TargetDown, Undecided);
+        fault(p, AllDown, Undecided);
+    }
+    for p in ["source promised*", "source ready"] {
+        fault(p, KillServers, Source);
+    }
+    fault("source handed", KillServers, Target);
+    fault("target owned", KillServers, Target);
+    fault("source told*", KillServers, Target);
+}
+
+#[test]
+fn nodes_that_lose_what_was_not_on_disk_yet() {
+    for p in ["source armed*", "source promised*", "source ready", "source handed"] {
+        // The target never ran it, and says so.
+        fault(p, PowerSource, SourceOff);
+    }
+    for p in ["target owned", "target resumed*", "source told*"] {
+        fault(p, PowerSource, Target);
+    }
+    for p in ["target armed", "source promised*", "source copied"] {
+        fault(p, PowerTarget, Source);
+    }
+    // The source knows that it told it, or tried to, so it does not go on by itself.
+    for p in ["source ready", "source handed*", "target owned", "target resumed*"] {
+        fault(p, PowerTarget, Undecided);
+    }
+    fault("source armed", PowerBoth, SourceOff);
+    for p in ["source ready", "source handed*", "target resumed*"] {
+        fault(p, PowerBoth, Undecided);
+    }
+}
+
+#[test]
 fn a_broken_connection() {
-    for p in BEFORE.iter().take(3) {
+    for p in BEFORE.iter().take(5) {
         fault(p, Cut, Source);
     }
-    for p in ["source ready", "source handed", "target owned", "target resumed", "target started"] {
+    fault("target armed*", Cut, Source);
+    for p in ["source ready", "source handed", "target owned*", "target resumed", "source told*", "target started*"] {
         fault(p, Cut, Target);
     }
 }
 
 #[test]
 fn a_connection_that_goes_silent() {
-    fault("source copying", Silence, Source);
+    fault("source copying*", Silence, Source);
+    fault("source promised*", Silence, Source);
     fault("source stopped", Silence, Source);
     fault("source handed", Silence, Target);
-    fault("target resumed", Silence, Target);
+    fault("target resumed*", Silence, Target);
+}
+
+#[test]
+fn waits_for_a_short_pause_and_then_for_a_reasonable_one() {
+    let ms = Duration::from_millis;
+    let mut p = Pace::new();
+    p.see(0, ms(30));
+    p.see(20 << 20, ms(700));
+    assert!((30.0..40.0).contains(&p.expect(0)));
+    assert!(p.expect(20 << 20) > 400.0, "{}", p.expect(20 << 20));
+    // A disk that QEMU has not counted yet is not a disk that was copied.
+    let job = |now: u64, all: u64| json!({ "current-progress": now, "total-progress": all });
+    let mut watch = Watch::new(Duration::from_secs(60));
+    for (jobs, least) in [(vec![job(0, 0)], u64::MAX), (vec![job(5, 9), job(0, 0)], u64::MAX), (vec![job(5, 9), job(0, 7)], 11), (vec![job(9, 9), job(7, 7)], 0)] {
+        watch.see(left(&jobs), "disks").unwrap();
+        assert_eq!(watch.least, least);
+    }
+    assert_eq!(allowed(ms(0), PATIENCE), SHORT.0);
+    assert_eq!(allowed(PATIENCE / 2, PATIENCE), SHORT.1);
+    assert_eq!(allowed(PATIENCE * 2, PATIENCE), SHORT.1);
 }
 
 #[test]
@@ -1003,7 +1375,7 @@ fn arrives_on_volumes_and_goes_back() {
         lab.b.run(lab.b.m().add_pool("p", &pool)).unwrap();
         lab.start();
         let node = lab.b_print();
-        let reasons = |l: &str| lab.a.run(lab.a.m().check_migration(VM, &node, Some(l.into()))).unwrap()["reasons"].to_string();
+        let reasons = |l: &str| lab.a.run(lab.a.m().check_migration(VM, &node, Some(l.into()), false)).unwrap()["reasons"].to_string();
         assert!(reasons("none").contains("none"), "{}", reasons("none"));
         assert_eq!(reasons("p"), "[]");
         let trip = || Trip { location: Some("p".into()), ..lab.trip() };

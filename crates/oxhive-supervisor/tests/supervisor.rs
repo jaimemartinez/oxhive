@@ -273,3 +273,41 @@ async fn executable_end_to_end() {
     assert!(!status().status.success());
     assert_eq!(knock(&d.read("grandchild")), "alive");
 }
+
+/// As `oxhive.service` starts it. Without privileges nobody can have more priority than usual.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn only_what_goes_first_keeps_the_priority() {
+    let d = Dir::new();
+    let mut text = format!("listen = '127.0.0.1:{}'\n", free_port());
+    for name in ["oxhive-cluster", "oxhive-ha", "oxhive-vm"] {
+        std::fs::copy(fake(), d.0.join(name)).unwrap();
+        let args = [d.arg("pids", &format!("{name}.pid")), d.arg("child", &format!("{name}.port"))];
+        text += &format!("[[modules]]\nname = '{name}'\ncommand = '{}'\nargs = {args:?}\n", d.0.join(name).display());
+    }
+    std::fs::write(d.0.join("oxhive.toml"), text).unwrap();
+    let mut c = Command::new("nice");
+    c.args(["-n", "-10", env!("CARGO_BIN_EXE_oxhive"), "run", "--supervised", "--data"]).arg(&d.0).arg("--config").arg(d.0.join("oxhive.toml"));
+    let mut run = c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+
+    let nice = |pid: &str| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat.rsplit_once(") ").unwrap().1.split(' ').nth(16).unwrap().parse::<i32>().unwrap()
+    };
+    let mut seen = vec![];
+    for name in ["oxhive-cluster", "oxhive-ha", "oxhive-vm"] {
+        until("its child is ready", || !d.read(&format!("{name}.port")).is_empty()).await;
+        let pid = d.read(&format!("{name}.pid")).trim().to_string();
+        let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+        seen.push((name, nice(&pid), nice(children.trim())));
+    }
+    let own = nice(&run.id().to_string());
+    drop(run.stdin.take());
+    run.wait().unwrap();
+    for name in ["oxhive-cluster", "oxhive-ha", "oxhive-vm"] {
+        assert_eq!(knock(&d.read(&format!("{name}.port"))), "alive");
+    }
+    assert_eq!(own, -10, "it has to run as root");
+    assert_eq!(seen, [("oxhive-cluster", -10, -10), ("oxhive-ha", -10, -10), ("oxhive-vm", 0, 0)]);
+}

@@ -63,6 +63,8 @@ impl Manager {
         if e.require_not_handed().is_err() {
             return Ok(Some("Left as it is: it was handed over to another node".into()));
         }
+        // Nobody wanted it off: it may go on somewhere else.
+        e.ha.expect(Some(ha::Off::Ended));
         let ask = async {
             let status = e.qmp("query-status", None).await?["status"].take();
             if status != "running" {
