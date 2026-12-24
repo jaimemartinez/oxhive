@@ -13,11 +13,30 @@ export const progress = (b) => (b.total ? Math.min(99, (b.done / b.total) * 100)
 const CUT = "Consistent as after a power cut";
 const verdict = (b) => (!b.verified ? state("stopped", "Not verified") : b.verified.damaged ? state("failed", "Damaged") : state("running", "Verified"));
 export const checked = (b) => [verdict(b), b.at_rest === false && h("small", {}, CUT)].filter(Boolean);
-/** Something about the backups needs somebody's attention. */
-export const backupsAlert = (b) => {
-  const copy = b.repositories?.copy;
-  return Boolean(b.error || b.unreadable.length || (copy && !["ready", "checking"].includes(copy.state)) || copy?.error
-    || b.items.some((x) => x.verified?.damaged || x.copy?.state === "failed" || x.trial?.outcome === "failed"));
+export function backupSigns(N) {
+  const b = N.backups, copy = b.repositories?.copy, act = { label: "Open backups", href: `${N.link}/backups` };
+  const one = (key, level, title, detail, more) => ({ key, level, path: "/backups", title, detail, act, ...more });
+  if (b.error) return [one("backups", b.repositories?.first.state === "new" ? "warn" : "bad", b.repositories?.first.state === "new" ? "The backup repository has not been created yet" : "Backups are not available", b.error)];
+  const bad = b.items.filter((x) => x.verified?.damaged), dead = b.items.filter((x) => x.trial?.outcome === "failed"), late = b.items.filter((x) => x.copy?.state === "failed");
+  const of = (list) => [...new Set(list.map((x) => x.name))].join(", ");
+  return [
+    ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.")] : []),
+    ...(b.unreadable.length ? [one("backups:unreadable", "warn", `The record of ${plural(b.unreadable.length, "backup")} cannot be read`, "Nothing old is cleaned up until it is deleted.")] : []),
+    ...(dead.length ? [one("backups:trial", "bad", `A restored copy of ${of(dead)} did not start`, "It was tried without network. The original machine is not affected.")] : []),
+    ...(copy && ["absent", "error"].includes(copy.state) ? [one("backups:copy", "warn", "The second copy of the backups is not available", copy.message)] : copy?.error || late.length ? [one("backups:copy", "warn", "The second copy of the backups is not complete", copy?.error ?? `Of ${of(late)}`)] : []),
+    ...(b.location && b.policy.every_hours === null && N.vms.some((v) => v.disks.length && !v.template) ? [one("backups:off", "note", "Machines are not backed up by themselves", b.beside_machines ? "Automatic backups are off, and the ones made by hand are on the same drive as the machines." : "Automatic backups are off.",
+      everywhere("administrator") ? { act: { label: "Turn on…", run: () => editPolicy(N) } } : {})] : [])];
+}
+
+const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} days` : `every ${plural(n, "hour")}`);
+export const editPolicy = (S) => {
+  const { every_hours: now, keep } = S.backups.policy;
+  openDialog("Automatic backups", [
+    // Whoever opens this while they are off wants them on.
+    select("Back up", "every", [["", "Never"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Every day"], [168, "Every week"]].concat([null, 6, 12, 24, 168].includes(now) ? [] : [[now, every(now)]]), now ?? 24),
+    field("Keep", "keep", { type: "number", min: 1, max: 1000, value: keep }, "copies of each machine"),
+    h("p", { class: "muted" }, "Applies to every machine. Only verified copies count, and the ones you make by hand are never deleted automatically."),
+  ], "Save", (f) => run(`${S.base}/backups/policy`, { method: "PUT", body: { every_hours: f.get("every") ? Number(f.get("every")) : null, keep: Number(f.get("keep")) } }));
 };
 
 const restore = (b, url, N) => attempt(readyStorage(N).then(() => openDialog(`Restore ${b.name}`, [
@@ -102,12 +121,7 @@ export function backupsPage(S, nameOf) {
   const admin = everywhere("administrator");
   // The recovery key is only shown at the node that will use it.
   const there = (state) => (S.base && ["new", "absent"].includes(state) ? `. It is created from the web interface of ${S.name}` : "");
-  const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} days` : `every ${plural(n, "hour")}`);
-  const edit = () => openDialog("Automatic backups", [
-    select("Back up", "every", [["", "Never"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Every day"], [168, "Every week"]].concat([null, 6, 12, 24, 168].includes(S.backups.policy.every_hours) ? [] : [[S.backups.policy.every_hours, every(S.backups.policy.every_hours)]]), S.backups.policy.every_hours ?? ""),
-    field("Keep", "keep", { type: "number", min: 1, max: 1000, value: S.backups.policy.keep }, "copies of each machine"),
-    h("p", { class: "muted" }, "Applies to every machine. Only verified copies count, and the ones you make by hand are never deleted automatically."),
-  ], "Save", (f) => run(`${S.base}/backups/policy`, { method: "PUT", body: { every_hours: f.get("every") ? Number(f.get("every")) : null, keep: Number(f.get("keep")) } }));
+  const edit = () => editPolicy(S);
   const editTrials = () => {
     const now = S.backups.trials.every_days;
     const choices = [["", "Never"], [1, "Every day"], [7, "Every week"], [30, "Every 30 days"]];

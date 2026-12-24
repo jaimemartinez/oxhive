@@ -22,8 +22,12 @@ export async function readyStorage(N) {
     else if (!N.storage.length) throw new Error(`The storage locations of ${N.name ?? "this node"} are not known: ${e.message}`);
   }
 }
-export const storageProblem = (N) => N.storage.some((l) => l.problem || l.warnings.length);
 const title = (name) => name ?? DATA;
+export function storageSigns(N) {
+  const act = { label: "Open storage", href: `${N.link}/storage` };
+  return N.storage.flatMap((l) => (l.problem ? [{ key: `storage:${l.name}`, level: "bad", path: "/storage", title: `The storage ${title(l.name)} is not available`, detail: l.problem, act }]
+    : l.warnings.map((w, i) => ({ key: `storage:${l.name}:${i}`, level: "warn", path: "/storage", title: `The storage ${title(l.name)} needs attention`, detail: w, act }))));
+}
 
 /** `extra` are choices to put first. Without other locations there is nothing to choose. */
 export function locationField(N, value = "", { label = "Location", name = "location", extra = [] } = {}) {
@@ -106,9 +110,9 @@ export function storagePage(S) {
     label: "Locations", id: (l) => l.name ?? "",
     columns: [
       { id: "name", label: "Name", value: (l) => title(l.name) },
-      { id: "state", label: "State", value: (l) => (l.problem ? "Not available" : l.warnings.length ? "Needs attention" : "Ready"), cell: (l) => (l.problem ? state("failed", "Not available") : l.warnings.length ? state("busy", "Needs attention") : state("running", "Ready")) },
+      { id: "state", label: "State", value: (l) => (l.problem ? "Not available" : l.warnings.length ? "Needs attention" : "Ready"), cell: (l) => (l.problem ? state("failed", "Not available") : l.warnings.length ? state("paused", "Needs attention") : state("running", "Ready")) },
       { id: "path", label: "Place", hide: "medium", value: (l) => l.path, sig: (l) => `${l.path} ${l.kind}`, cell: (l) => [l.path, l.kind && h("span", { class: "muted" }, ` ${KIND[l.kind] ?? l.kind}`)] },
-      { id: "disks", label: "Disks", num: true, value: (l) => l.disks },
+      { id: "disks", label: "Disks", num: true, hide: "narrow", value: (l) => l.disks },
       { id: "written", label: "Stored", num: true, hide: "medium", value: (l) => l.written ?? -1, cell: (l) => (l.written === null ? "" : bytes(l.written)) },
       { id: "promised", label: "If disks fill up", num: true, hide: "medium", value: (l) => l.promised, sig: (l) => `${l.promised} ${l.missing_space >> 20}`,
         cell: (l) => [bytes(l.promised), l.missing_space > 0 && h("span", { class: "error" }, `, ${bytes(l.missing_space)} too much`)] },

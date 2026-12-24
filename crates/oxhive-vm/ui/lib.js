@@ -43,6 +43,11 @@ const ICONS = {
   edit: "M3 13l.6-2.6L10.8 3.2l2 2-7.2 7.2z",
   save: "M2.5 9.5v4h11v-4M8 2v7.5M5 6.5l3 3 3-3",
   trash: "M3 4.5h10M6 4.5v-2h4v2M4.5 4.5l.5 9h6l.5-9",
+  check: "M3 8.5l3.2 3.2L13 5",
+  shield: "M8 1.8l5 1.9v3.9c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V3.7z",
+  disk: "M2.5 4.2c0-1.2 2.5-1.9 5.5-1.9s5.5.7 5.5 1.9v7.6c0 1.2-2.5 1.9-5.5 1.9s-5.5-.7-5.5-1.9zM2.5 4.2c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9M2.5 8c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9",
+  past: "M3 8a5 5 0 105-5 5.6 5.6 0 00-4 1.7M3.5 2.2v2.7h2.7M8 5.3V8l2 1.3",
+  list: "M2.5 4h.1M2.5 8h.1M2.5 12h.1M5.5 4h8M5.5 8h8M5.5 12h8",
   user: "M8 2.5a2.7 2.7 0 100 5.4 2.7 2.7 0 000-5.4zM2.8 13.5c.4-2.6 2.5-4 5.2-4s4.8 1.4 5.2 4",
   more: "M3.1 8a.4.4 0 10.8 0 .4.4 0 10-.8 0zM7.6 8a.4.4 0 10.8 0 .4.4 0 10-.8 0zM12.1 8a.4.4 0 10.8 0 .4.4 0 10-.8 0z",
   plus: "M8 3v10M3 8h10",
@@ -54,7 +59,31 @@ const ICONS = {
   camera: "M2 5h3l1-1.5h4L11 5h3v8H2zM8 7a2 2 0 100 4 2 2 0 000-4z",
 };
 export const icon = (name) => svg("svg", { viewBox: "0 0 16 16", class: "icon", "aria-hidden": "true" }, svg("path", { d: ICONS[name] }));
-export const btn = (label, onclick, kind = "", props = {}) => h("button", { type: "button", class: `btn ${kind}`, onclick, ...props }, label);
+/** With `why` it cannot be used now, and it says the reason instead: with a finger and a keyboard too. */
+export const btn = (label, onclick, kind = "", { why, ...props } = {}) => h("button", { type: "button", class: `btn ${kind}`, ...props,
+  ...(why ? { "aria-disabled": "true", title: why, "aria-description": why, onclick: (e) => say(e.currentTarget, why) } : { onclick }) }, label);
+
+/** A word beside what was pressed. It goes by itself. */
+let said = null;
+export function say(at, text) {
+  said?.remove();
+  const el = said = h("div", { class: "said", role: "status" }, text), r = at.getBoundingClientRect();
+  // Inside the open dialog, or it would be under it.
+  (at.closest("dialog") ?? document.body).append(el);
+  const w = el.getBoundingClientRect();
+  el.style.left = `${Math.max(8, Math.min(r.right - w.width, innerWidth - w.width - 8))}px`;
+  el.style.top = `${r.bottom + 6 + w.height > innerHeight ? r.top - w.height - 6 : r.bottom + 6}px`;
+  setTimeout(() => el.remove(), 5000);
+}
+addEventListener("pointerdown", () => said?.remove(), true);
+
+export const head = (title, detail, ...tools) => h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, title), detail), h("div", { class: "tools" }, tools));
+/** For a page that has nothing to show: why, what still works and what to do. */
+export const missing = (title, text, command) => h("div", { class: "missing" }, h("h2", {}, title), h("p", {}, text), command && h("pre", {}, command));
+export const capital = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+/** What this browser remembers. */
+export const saved = (key, initial = null) => { try { return localStorage.getItem(key) ?? initial; } catch { return initial; } };
+export const save = (key, v) => { try { localStorage.setItem(key, v); } catch { /* private mode */ } };
 
 // ---- API ----
 
@@ -72,7 +101,11 @@ function checked(path) {
 export async function api(path, { method = "GET", body, signal } = {}) {
   const headers = { "x-oxhive": "1" };
   if (body !== undefined) headers["content-type"] = "application/json";
-  const res = await fetch(checked(path), { method, headers, body: JSON.stringify(body), signal });
+  let res;
+  try { res = await fetch(checked(path), { method, headers, body: JSON.stringify(body), signal }); } catch (e) {
+    if (e.name === "AbortError") throw e;
+    throw Object.assign(new Error(e.name === "TimeoutError" ? "The server did not answer in time" : "There is no connection to the server"), { offline: true });
+  }
   if (res.status === 401 && !path.startsWith("/login")) {
     onExpired();
     throw new Error("Session expired");

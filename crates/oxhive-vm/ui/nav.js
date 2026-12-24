@@ -1,0 +1,113 @@
+// The menu, always the same, and below it the machines: grouped, folded and filtered as each one likes.
+
+import { h, icon, plural, save, saved, statusClass, statusName } from "./lib.js";
+import { menuButton, showMenu } from "./widgets.js";
+import { limitTo } from "./users.js";
+import { fleet, reached } from "./nodes.js";
+import { entries, family, pageAt } from "./pages.js";
+import { markOf, signsOf } from "./signs.js";
+import { fullName, vmMenu } from "./machines.js";
+
+/** The address of a page for the node that is being looked at, if it is about one. */
+export const pathFor = (p, N) => `${p.fleet || !N ? "#" : N.link}${p.path}`;
+
+const GROUPS = { node: "Node", tag: "Tag", state: "State", none: "Nothing" };
+const STATES = [["trouble", "With problems"], ["on", "On"], ["off", "Off"], ["templates", "Templates"], ["away", "Not reachable"]];
+const stateOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
+const on = (v) => v.status !== "stopped" && reached(v.home);
+
+/** `where()` gives { N, path }: the node and the page that are being shown. */
+export function nav(where) {
+  // ---- Pages ----
+  const menu = h("nav", { "aria-label": "Pages" });
+  let shown = "";
+  function drawPages() {
+    const { N, path } = where(), all = fleet.list().map((x) => [x, signsOf(x) ?? []]);
+    const root = pageAt(path)?.under ?? path;
+    const list = entries().map((p) => {
+      const kin = family(p), mine = p.fleet ? all.flatMap(([, s]) => s) : signsOf(N) ?? [];
+      // An entry is there if any of its tabs is.
+      const first = kin.find((x) => limitTo(N.limit, () => x.needs(x.fleet ? fleet.own() : N)));
+      const mark = p.path === "/" ? null : markOf(mine, kin.map((x) => x.path));
+      const off = p.path === "/alerts" && N.alerts?.state === "absent" && first;
+      return first && { p, href: pathFor(first, N), mark, off, on: root === p.path };
+    }).filter(Boolean);
+    const now = JSON.stringify(list.map((x) => [x.href, x.mark, x.off, x.on]));
+    if (now === shown) return;
+    shown = now;
+    const at = menu.contains(document.activeElement) ? document.activeElement.dataset.path : null;
+    const groups = [0, 1, 2, 3].map((g) => list.filter((x) => x.p.group === g)).filter((g) => g.length);
+    menu.replaceChildren(...groups.map((g) => h("ul", {}, g.map(({ p, href, mark, off, on }) => h("li", {}, h("a", { href, "data-path": p.path, "aria-current": on && "page", title: mark?.text ?? null }, icon(p.icon), h("span", { class: "grow" }, p.label),
+      mark && h("span", { class: `count ${mark.bad ? "bad" : "warn"}` }, h("span", { "aria-hidden": "true" }, String(mark.count)), h("span", { class: "sr" }, `, ${mark.text}`)),
+      off && h("small", {}, "Off")))))));
+    if (at) menu.querySelector(`[data-path="${at}"]`)?.focus();
+  }
+
+  // ---- Machines ----
+  const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
+  const tree = h("ul", { class: "tree" }), closed = new Set(saved("closed", "").split("/").filter(Boolean));
+  const several = () => fleet.several(), tagged = () => fleet.vms().some((v) => v.settings.tags?.length);
+  const by = () => { const g = saved("group"); return (g === "node" && !several()) || (g === "tag" && !tagged()) || !GROUPS[g] ? (several() ? "node" : "none") : g; };
+  const order = () => (saved("order") === "state" ? "state" : "name");
+  const pick = (key, v) => { save(key, v); draw(true); };
+  const how = menuButton(() => [
+    ...Object.entries(GROUPS).filter(([k]) => k !== "tag" || tagged()).map(([k, text]) => ({ label: k === "none" ? "Do not group" : `Group by ${text.toLowerCase()}`, on: by() === k, run: () => pick("group", k),
+      why: k === "node" && !several() ? "There is only one node" : null })),
+    null, { label: "Sort by name", on: order() === "name", run: () => pick("order", "name") }, { label: "Those that are on first", on: order() === "state", run: () => pick("order", "state") }], "How the machines are listed");
+  const section = h("section", { class: "machines", "aria-label": "Machines" }, h("div", { class: "find" }, filter, how), tree);
+
+  const label = (v) => (reached(v.home) ? statusName(v.status) : "Not reachable");
+  const item = (v) => h("li", {}, h("a", { href: v.href, title: `${fullName(v)}, ${label(v)}`,
+    oncontextmenu: (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, vmMenu(v.home.vms.find((x) => x.id === v.id) ?? v), e.currentTarget); } },
+  h("span", { class: `vm ${!reached(v.home) ? "unknown" : v.problem ? "failed" : statusClass(v.status)}` }, icon("vm")), h("span", { class: "grow" }, v.settings.name), h("span", { class: "sr" }, `, ${label(v)}`)));
+
+  /** [key, name, machines, link, note] */
+  function grouped(vms) {
+    if (by() === "node") return fleet.list().map((N) => [`node:${N.name}`, N.name ?? "This node", vms.filter((v) => v.home === N), N.home, reached(N) ? "" : N.state === "waiting" ? "Connecting" : "Not reachable"]);
+    if (by() === "state") return STATES.map(([k, text]) => [`state:${k}`, text, vms.filter((v) => stateOf(v) === k)]).filter(([, , l]) => l.length);
+    const tags = [...new Set(vms.flatMap((v) => v.settings.tags ?? []))].sort((a, b) => a.localeCompare(b, "en", { numeric: true })), bare = vms.filter((v) => !v.settings.tags?.length);
+    return [...tags.map((t) => [`tag:${t}`, t, vms.filter((v) => v.settings.tags?.includes(t))]), ...(bare.length ? [["tag:", "Without tags", bare]] : [])];
+  }
+  let last = "";
+  function draw(force) {
+    drawPages();
+    const words = filter.value.trim().toLowerCase().split(/\s+/).filter(Boolean), total = fleet.vms(), { hash } = location;
+    const key = JSON.stringify([hash, several(), fleet.list().map((N) => [N.name, N.state]), total.map((v) => [v.key, v.settings.name, v.settings.tags, stateOf(v), v.status])]);
+    if (key === last && !force) return;
+    last = key;
+    section.hidden = !total.length && !several();
+    const rank = (v) => (order() === "state" ? STATES.findIndex(([k]) => k === stateOf(v)) : 0);
+    const vms = total.filter((v) => words.every((w) => `${v.settings.name} ${v.id} ${(v.settings.tags ?? []).join(" ")}`.toLowerCase().includes(w)))
+      .sort((a, b) => rank(a) - rank(b) || a.settings.name.localeCompare(b.settings.name, "en", { numeric: true }));
+    const at = tree.contains(document.activeElement) ? document.activeElement : null, focused = at?.getAttribute("href"), fold = at?.dataset.fold;
+    const nothing = (text) => h("li", { class: "muted" }, text);
+    if (by() === "none") tree.replaceChildren(...(vms.length ? vms.map(item) : [nothing("No match")]));
+    else {
+      const groups = grouped(vms).filter(([, , l]) => l.length || !words.length);
+      tree.replaceChildren(...(groups.length ? groups.map(([id, name, list, href, note]) => {
+        const shut = !words.length && closed.has(id), bad = list.filter((v) => stateOf(v) === "trouble").length;
+        const toggle = h("button", { type: "button", class: "fold", "aria-expanded": String(!shut), "aria-label": `Machines of ${name}`, "data-fold": id, onclick: () => {
+          closed.has(id) ? closed.delete(id) : closed.add(id);
+          save("closed", [...closed].join("/"));
+          draw(true);
+        } }, icon("down"));
+        const count = h("small", { class: "num", title: `${list.filter(on).length} of ${list.length} on` }, note || `${list.filter(on).length}/${list.length}`, !note && h("span", { class: "sr" }, " on"));
+        return h("li", { class: note ? "group away" : "group" }, h("div", {}, toggle, href ? h("a", { href }, h("span", { class: "grow" }, name), count) : h("span", { class: "name", onclick: () => toggle.click() }, h("span", { class: "grow" }, name), count),
+          bad > 0 && h("span", { class: "count bad", title: plural(bad, "machine with problems", "machines with problems") }, String(bad))),
+        h("ul", { hidden: shut }, list.length ? list.map(item) : nothing("No machines")));
+      }) : [nothing("No match")]));
+    }
+    for (const a of tree.querySelectorAll("a")) if (a.getAttribute("href") === hash) { a.setAttribute("aria-current", "page"); if (!force) a.scrollIntoView({ block: "nearest" }); }
+    if (focused) tree.querySelector(`a[href="${CSS.escape(focused)}"]`)?.focus();
+    else if (fold !== undefined) tree.querySelector(`[data-fold="${CSS.escape(fold)}"]`)?.focus();
+  }
+  const el = h("aside", { class: "side", id: "side" }, menu, section);
+  return { el, update: () => draw(false), filter };
+}
+
+/** The tabs of the page that is shown, and the node it is about when there are several. */
+export function subnav(p, N) {
+  const kin = family(p).filter((x) => limitTo(N.limit, () => x.needs(x.fleet ? fleet.own() : N)));
+  if (kin.length < 2 || p.hidden) return null;
+  return h("nav", { class: "subnav", "aria-label": pageAt(p.under ?? p.path).label }, kin.map((x) => h("a", { href: pathFor(x, N), "aria-current": x === p && "page" }, x.tab ?? x.label)));
+}

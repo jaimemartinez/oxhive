@@ -12,14 +12,13 @@ export function closeMenu() {
   from?.focus?.();
 }
 
-/** `items`: { label, icon, run, enabled, danger } or null for a separator. */
+/** `items`: { label, icon, run, enabled, why, danger, on } or null for a separator. What cannot be done now can
+ * still be reached, and its reason is above it, once for all that share it. */
 export function showMenu(x, y, items, from) {
   closeMenu();
-  const el = h("div", { class: "menu", role: "menu" }, items.map((i) => i === null ? h("hr")
-    : h("button", { type: "button", role: "menuitem", class: i.danger && "danger", disabled: i.enabled === false,
-      onclick: () => { closeMenu(); i.run(); } }, icon(i.icon), i.label)));
+  const el = h("div", { class: "menu", role: "menu" }, rows(items));
   el.addEventListener("keydown", (e) => {
-    const list = [...el.querySelectorAll("button:enabled")];
+    const list = [...el.querySelectorAll("button")];
     const at = list.indexOf(document.activeElement);
     const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: -1 }[e.key];
     if (to !== undefined) { e.preventDefault(); list.at(to % list.length)?.focus(); }
@@ -30,7 +29,20 @@ export function showMenu(x, y, items, from) {
   el.style.left = `${Math.max(6, Math.min(x, innerWidth - r.width - 6))}px`;
   el.style.top = `${Math.max(6, Math.min(y, innerHeight - r.height - 6))}px`;
   openMenu = { el, from };
-  el.querySelector("button:enabled")?.focus();
+  (el.querySelector("button:not([aria-disabled])") ?? el.querySelector("button"))?.focus();
+}
+let whys = 0;
+function rows(items) {
+  let reason = "", id = "";
+  return items.map((i) => {
+    if (i === null) { reason = ""; return h("hr"); }
+    const off = i.enabled === false || Boolean(i.why), say = off && i.why && i.why !== reason;
+    reason = off ? i.why ?? "" : "";
+    if (say) id = `why-${++whys}`;
+    return [say && h("p", { class: "why", id }, i.why),
+      h("button", { type: "button", role: i.on === undefined ? "menuitem" : "menuitemradio", "aria-checked": i.on === undefined ? null : String(i.on), class: i.danger && "danger", "aria-disabled": off && "true", "aria-describedby": off && i.why ? id : null,
+        onclick: () => { if (!off) { closeMenu(); i.run(); } } }, i.on === undefined ? icon(i.icon) : i.on ? icon("check") : h("span", { class: "icon" }), i.label)];
+  });
 }
 addEventListener("pointerdown", (e) => { if (openMenu && !openMenu.el.contains(e.target)) closeMenu(); }, true);
 addEventListener("resize", closeMenu);
@@ -50,7 +62,7 @@ export function menuButton(items, label = "More actions") {
  * selection and scrolling survive the refreshes.
  * Column: { id, label, value(row), cell(row), sig(row), num, hide }
  */
-export function table({ columns, id, label, empty, menu, open, selected, onselect, sort }) {
+export function table({ columns, id, label, empty, menu, open, selected, onselect, sort, name = id }) {
   const rows = new Map();
   let data = [], by = sort ?? null, up = true;
   const all = selected && h("input", { type: "checkbox", "aria-label": "Select all", onchange: () => {
@@ -59,7 +71,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
     paint();
     onselect();
   } });
-  const heads = columns.map((c) => h("th", { class: `${c.num ? "num" : ""} ${c.hide ?? ""}`, scope: "col" }, c.value && c.label
+  const heads = columns.map((c) => h("th", { class: `${c.num ? "num" : ""} ${c.hide ?? ""}`, scope: "col" }, !c.label ? h("span", { class: "sr" }, "Actions") : c.value
     ? h("button", { type: "button", onclick: () => { up = by === c.id ? !up : true; by = c.id; paint(); } }, c.label) : c.label));
   const body = h("tbody");
   const none = h("div", { class: "none" });
@@ -68,7 +80,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
 
   function create(key) {
     const row = { cells: columns.map((c) => ({ td: h("td", { class: `${c.num ? "num" : ""} ${c.hide ?? ""}` }), sig: undefined })) };
-    if (selected) row.check = h("input", { type: "checkbox", "aria-label": `Select ${key}`, onchange: () => {
+    if (selected) row.check = h("input", { type: "checkbox", "aria-label": `Select ${name(data.find((r) => id(r) === key))}`, onchange: () => {
       row.check.checked ? selected.add(key) : selected.delete(key);
       paint();
       onselect();
@@ -115,6 +127,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
       all.indeterminate = n > 0 && n < data.length;
     }
     none.hidden = data.length > 0;
+    el.classList.toggle("empty", !data.length);
   }
   return {
     el,

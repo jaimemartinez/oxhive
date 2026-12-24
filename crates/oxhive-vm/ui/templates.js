@@ -90,16 +90,17 @@ const setTemplate = (vm, active) => run(`${vm.url}/template`, { method: "PUT", b
 
 /** Actions for the menu of a machine; the ones that do not apply are left out. */
 export function templateActions(vm) {
-  const off = vm.status === "stopped", idle = off && !vm.backup && !vm.clone && !vm.disk_move;
+  const busy = vm.status !== "stopped" ? "Shut it down first" : vm.backup ? "Wait for its backup" : vm.clone ? "Wait for its copy" : vm.disk_move && "Wait until its disk is moved";
+  const node = !everywhere("administrator") && "It makes another machine, and you cannot create any";
   return {
     clone: vm.clone ? { label: "Cancel copy", icon: "stop", run: () => attempt(api(`${vm.url}/clone/cancel`, { method: "POST" })) }
-      : { label: vm.template ? "Full copy…" : "Copy…", icon: "vm", enabled: idle && everywhere("administrator"), run: () => attempt(copy(vm, false)) },
-    ...(vm.template && { linked: { label: "New machine…", icon: "plus", enabled: idle && everywhere("administrator"), run: () => attempt(copy(vm, true)) } }),
-    template: vm.template ? { label: "Turn back into machine", icon: "reset", enabled: idle, run: () => attempt(setTemplate(vm, false)) }
-      : { label: "Turn into template…", icon: "module", enabled: idle && vm.disks.length > 0, run: () => openDialog(`Turn ${vm.settings.name} into a template`,
+      : { label: vm.template ? "Full copy…" : "Copy…", icon: "vm", why: busy || node, run: () => attempt(copy(vm, false)) },
+    ...(vm.template && { linked: { label: "New machine…", icon: "plus", why: busy || node, run: () => attempt(copy(vm, true)) } }),
+    template: vm.template ? { label: "Turn back into machine", icon: "reset", why: busy, run: () => attempt(setTemplate(vm, false)) }
+      : { label: "Turn into template…", icon: "module", why: busy || (!vm.disks.length && "It has no disks"), run: () => openDialog(`Turn ${vm.settings.name} into a template`,
         h("p", {}, "It cannot be started or changed while it is a template, and new machines can be made from it. It can be turned back as long as no machine is linked to it."),
         "Turn into template", () => setTemplate(vm, true)) },
-    guest: { label: "Initial configuration…", icon: "edit", enabled: idle && !vm.template, run: () => editGuest(vm) },
+    guest: { label: "Initial configuration…", icon: "edit", why: vm.template ? "Turn it back into a machine first" : busy, run: () => editGuest(vm) },
   };
 }
 

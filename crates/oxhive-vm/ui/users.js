@@ -26,10 +26,14 @@ export const can = (role) => [current.access.role, ceiling ?? role].every((r) =>
 /** On every machine and on the node itself. */
 export const everywhere = (role = "viewer") => current.access.vms === null && can(role);
 
+export const beyond = (role) => `Your role does not include this: it needs ${ROLES[role]}`;
 const OPERATOR = ["start", "shutdown", "reboot", "trim", "pause", "reset", "stop", "backup"];
-/** Disables the actions on a machine that are beyond the role; an unknown one needs an administrator. */
+/** Says which actions on a machine are beyond the role; an unknown one needs an administrator. */
 export function allow(actions) {
-  for (const [key, a] of Object.entries(actions)) if (!can(OPERATOR.includes(key) ? "operator" : "administrator")) a.enabled = false;
+  for (const [key, a] of Object.entries(actions)) {
+    const role = OPERATOR.includes(key) ? "operator" : "administrator";
+    if (!can(role)) a.why = beyond(role);
+  }
   return actions;
 }
 
@@ -114,7 +118,7 @@ export function usersPage(S) {
   let first = true;
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Users"), h("p", { class: "muted" }, "What each person may do on this node")),
-      h("div", { class: "tools" }, h("a", { class: "btn", href: "#/users/company" }, "Company account"), btn([icon("plus"), "New user"], create, "primary"))), list.el],
+      h("div", { class: "tools" }, btn([icon("plus"), "New user"], create, "primary"))), list.el],
     async update() { if (first) { first = false; await load(); } },
   };
 }

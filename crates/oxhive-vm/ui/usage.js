@@ -1,15 +1,13 @@
 // What a machine or a node used over an hour, a day, a week, a month or a year. Four charts with
 // one cursor. The line is the average of each stretch of time and the band reaches its highest.
 
-import { api, btn, bytes, h, pct, svg } from "./lib.js";
+import { api, btn, bytes, h, pct, save, saved, svg } from "./lib.js";
 
 const RANGES = [["hour", "Hour"], ["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]];
 /** How many points make a row of the table: 5 minutes, an hour, 6 hours, a day and a week. */
 const ROW = { hour: 30, day: 60, week: 36, month: 48, year: 7 };
 const W = 1000, H = 100;
 
-const saved = () => { try { return localStorage.getItem("range"); } catch { return null; } };
-const save = (v) => { try { localStorage.setItem("range", v); } catch { /* private mode */ } };
 
 // ---- Words ----
 
@@ -187,7 +185,7 @@ function plot(title, views, share) {
 
 /** `about()` tells how it is now: { cpu, cores, memory, total, machine, cards, agent, linux } with null for what is not known. */
 export function usagePanel(url, about) {
-  let range = RANGES.some(([r]) => r === saved()) ? saved() : "hour", data = null, asked = 0, turn = 0, tabular = false;
+  let range = RANGES.some(([r]) => r === saved("range")) ? saved("range") : "hour", data = null, asked = 0, turn = 0, tabular = false;
   const now = (n, text, detail) => () => { const v = n(about()); return [[h("b", {}, v === null || v === undefined ? "–" : text(v)), h("span", { class: "muted" }, ` ${detail(about())}`)]]; };
   /** The last thing measured, if it is recent. */
   const latest = (keys, text) => () => {
@@ -200,22 +198,24 @@ export function usagePanel(url, about) {
     share.from = from;
     share.show();
   } };
-  const noNetwork = () => (!about().linux && !about().machine ? "Not measured on this system" : about().cards === 0 ? "It has no network card" : about().machine && !data?.series.net_in ? "Only the guest could tell" : undefined);
-  const charts = [
+  const noNetwork = () => (about().cards === 0 ? "It has no network card" : about().machine && !data?.series.net_in ? "Only the guest could tell" : undefined);
+  let charts = [];
+  /** Only once it is known what is measured there: what never is has no place on the page. */
+  const build = () => (charts = [
     plot("Processor", [{ name: "cpu", series: [["cpu", "Processor"]], text: finer, top: () => 100, now: now((a) => a.cpu, pct, (a) => a.coresText) }], share),
     plot("Memory", [{ name: "memory", series: [["memory", "Memory"]], text: bytes, unit: 1024, least: 1024, top: () => about().total, now: now((a) => a.memory, bytes, (a) => `of ${bytes(a.total)}`) }], share),
     plot("Disk", [
-      { name: "speed", label: "Speed", series: [["disk_read", "Read"], ["disk_write", "Write"]], text: speed, unit: 1024, least: 1024, now: latest(["disk_read", "disk_write"], speed), missing: () => (about().machine || about().linux ? undefined : "Not measured on this system") },
-      { name: "wait", label: "Latency", average: false, series: [["read_ms", "Read"], ["write_ms", "Write"]], text: ms, least: 1, now: latest(["read_ms", "write_ms"], ms), missing: () => (about().machine || about().linux ? undefined : "Not measured on this system") },
+      ...(about().machine || about().linux ? [{ name: "speed", label: "Speed", series: [["disk_read", "Read"], ["disk_write", "Write"]], text: speed, unit: 1024, least: 1024, now: latest(["disk_read", "disk_write"], speed) },
+      { name: "wait", label: "Latency", average: false, series: [["read_ms", "Read"], ["write_ms", "Write"]], text: ms, least: 1, now: latest(["read_ms", "write_ms"], ms) }] : []),
       { name: "space", label: "Space", series: [["space", "Space"]], text: bytes, unit: 1024, least: 1024, top: (d) => d.drive, now: latest(["space"], bytes) },
     ], share),
-    plot("Network", [{ name: "net", series: [["in", "In"], ["out", "Out"]], text: speed, unit: 1024, least: 1024, now: latest(["in", "out"], speed), missing: noNetwork }], share),
-  ];
-  const choice = h("div", { class: "ranges", role: "group", "aria-label": "Time shown" }, RANGES.map(([r, label]) => btn(label, () => { range = r; save(r); share.at = null; pick(); load(); }, "plain", { "data-range": r })));
+    (about().machine || about().linux) && plot("Network", [{ name: "net", series: [["in", "In"], ["out", "Out"]], text: speed, unit: 1024, least: 1024, now: latest(["in", "out"], speed), missing: noNetwork }], share),
+  ].filter(Boolean));
+  const choice = h("div", { class: "ranges", role: "group", "aria-label": "Time shown" }, RANGES.map(([r, label]) => btn(label, () => { range = r; save("range", r); share.at = null; pick(); load(); }, "plain", { "data-range": r })));
   const pick = () => [...choice.children].forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.range === range)));
   const swap = btn("Table", () => { tabular = !tabular; swap.setAttribute("aria-pressed", String(tabular)); draw(); }, "plain", { "aria-pressed": "false" });
   const wrong = h("p", { class: "muted", role: "status", hidden: true });
-  const grid = h("div", { class: "charts" }, charts.map((c) => c.el)), sheet = h("div", { class: "scroll sheet", tabindex: 0, role: "region", "aria-label": "Use as a table", hidden: true }), note = h("p", { class: "muted source" });
+  const grid = h("div", { class: "charts" }, []), sheet = h("div", { class: "scroll sheet", tabindex: 0, role: "region", "aria-label": "Use as a table", hidden: true }), note = h("p", { class: "muted" }), source = h("details", { class: "source" }, h("summary", {}, "About these numbers"), note);
   pick();
 
   /** Where each number comes from, because they do not all deserve the same trust. */
@@ -283,9 +283,10 @@ export function usagePanel(url, about) {
   }
 
   return {
-    el: h("section", { class: "usage", "aria-label": "Use over time" }, h("div", { class: "bar" }, h("h2", { class: "grow" }, "Use"), choice, swap), wrong, grid, sheet, note),
+    el: h("section", { class: "usage", "aria-label": "Use over time" }, h("div", { class: "bar" }, h("h2", { class: "grow" }, "Use"), choice, swap), wrong, grid, sheet, source),
     /** As often as there is something new. */
     update() {
+      if (!charts.length) grid.replaceChildren(...build().map((c) => c.el));
       const every = { hour: 10, day: 60 }[range] ?? 300;
       if (Date.now() - asked >= every * 1000 - 500 || (!data && Date.now() - asked > 9000)) load();
       if (share.at === null) share.show();

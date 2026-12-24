@@ -21,7 +21,7 @@ export const moveProgress = (vm) => (vm.migration?.stage === "copying" && vm.mig
 
 const cancel = (vm) => attempt(api(`${vm.url}/migrate/cancel`, { method: "POST" }));
 export const migrateAction = (vm) => (vm.migration?.stage === "copying" ? { label: "Cancel migration", icon: "stop", run: () => cancel(vm) }
-  : { label: "Migrate…", icon: "exit", enabled: !vm.migration, run: () => attempt(migrate(vm)) });
+  : { label: "Migrate…", icon: "exit", why: vm.migration && "It is already being moved", run: () => attempt(migrate(vm)) });
 
 async function migrate(vm) {
   const nodes = (await api(`${vm.home.base}/nodes`)).nodes.filter((n) => n.address);

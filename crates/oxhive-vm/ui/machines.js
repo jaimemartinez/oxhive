@@ -1,0 +1,98 @@
+// What a machine is called, how it is and what can be done with it. The same list of actions feeds
+// buttons, menus and the search.
+
+import { api, ask, attempt, date, duration, field, h, openDialog, plural, run, state, vmState } from "./lib.js";
+import { allow, can, everywhere, limitTo } from "./users.js";
+import { fleet, reached } from "./nodes.js";
+import { migrateAction, moveLabel } from "./migrate.js";
+import { trimAction } from "./guest.js";
+import { templateActions } from "./templates.js";
+import { editSecurity } from "./security.js";
+import { backUp } from "./backups.js";
+import { editVm, post } from "./settings.js";
+
+export const go = (hash) => { location.hash = hash; };
+export const nameOf = (id, N) => N.vms.find((v) => v.id === id)?.settings.name;
+/** Its name and, if there are several nodes, where it is. */
+export const fullName = (v) => `${v.settings.name}${fleet.several() ? ` on ${v.home.name}` : ""}`;
+export const memoryShare = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
+export const minutes = (started) => { const s = Date.now() / 1000 - started; return s < 60 ? "< 1m" : duration(s).replace(/ \d+s$/, ""); };
+export const network = (n) => (n.mode === "bridge" ? `Bridge ${n.bridge}` : n.mode === "named" ? n.network : "NAT");
+export const networks = (s) => [...new Set(s.networks.map(network))].join(", ") || "Not connected";
+export const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(a.delay_secs)} wait` : ""}`;
+
+const deleteVm = (vm) => {
+  const kept = vm.home.backups.items.filter((b) => b.vm === vm.id && b.verified && !b.verified.damaged).sort((a, b) => b.created - a.created);
+  const size = vm.disks.reduce((n, d) => n + d.size_gib, 0);
+  return openDialog(`Delete ${fullName(vm)}`, [
+    h("p", {}, `${vm.disks.length ? `Its ${vm.disks.length === 1 ? "disk" : `${vm.disks.length} disks`} (${size} GiB)` : "The machine"} and its snapshots are deleted. This cannot be undone.`),
+    h("p", { class: kept.length ? "muted" : "" }, kept.length ? `${plural(kept.length, "verified backup")} of it ${kept.length === 1 ? "stays" : "stay"}, the last one from ${date(kept[0].created)}.` : vm.disks.length ? "It has no verified backup on this node: what is in its disks is lost." : ""),
+    field(`Type ${vm.settings.name} to confirm`, "confirm", { autocomplete: "off" }),
+  ], "Delete permanently", async (f) => {
+    if (f.get("confirm") !== vm.settings.name) throw new Error("The name does not match");
+    await run(vm.url, { method: "DELETE" });
+    if (location.hash === vm.href) go("#/");
+  }, { danger: true });
+};
+
+const power = (vm, action) => post(`${vm.url}/power/${action}`);
+export const forceStop = (vms) => ask(`Force stop ${vms.length === 1 ? fullName(vms[0]) : plural(vms.length, "machine")}`,
+  "This is like cutting the power: anything unsaved is lost.", "Force stop", () => each(vms, "stop"));
+/** Runs on all of them even if one fails, and then reports every failure. */
+export async function each(vms, action) {
+  const done = await Promise.allSettled(vms.map((v) => power(v, action)));
+  const bad = done.map((r, i) => r.reason && `${fullName(vms[i])}: ${r.reason.message}`).filter(Boolean);
+  if (bad.length) throw new Error(bad.join(". "));
+}
+
+const doing = (vm, action) => vm.home.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === action);
+/** The guest was asked to shut down and has not finished. */
+export const leaving = (vm) => vm.status !== "stopped" && doing(vm, "shut down");
+export const returning = (vm) => doing(vm, "restart");
+/** Its automatic start has not come yet, or failed and will be tried again. */
+export const waiting = (vm) => vm.waiting && vm.status === "stopped";
+export const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
+
+/** Each one is { label, icon, run, danger, why }: `why` is what keeps it from being done now. */
+export function actions(vm) {
+  const all = limitTo(vm.home.limit, () => actionsHere(vm));
+  // What was known of it is not enough to do anything.
+  if (!reached(vm.home)) for (const a of Object.values(all)) a.why = `${vm.home.name} does not answer`;
+  for (const a of Object.values(all)) a.enabled = !a.why && a.enabled !== false;
+  return all;
+}
+function actionsHere(vm) {
+  const live = vm.status !== "stopped", paused = vm.status === "paused", going = leaving(vm) || returning(vm);
+  const still = vm.template ? "It is a template" : live && "Shut it down first";
+  return allow({
+    ...(paused ? { start: { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) } }
+      : !live && { start: { label: "Start", icon: "play", why: vm.template && "Templates do not start: make a machine from it", run: () => attempt(power(vm, "start")) } }),
+    ...(live && {
+      ...(!paused && {
+        shutdown: { label: "Shut down", icon: "power", why: going && "It is already on its way", run: () => attempt(power(vm, "shutdown")) },
+        reboot: { label: "Restart", icon: "reset", why: going && "It is already on its way", run: () => attempt(power(vm, "reboot")) },
+        pause: { label: "Pause", icon: "pause", why: vm.status !== "running" && "It is not running yet", run: () => attempt(power(vm, "pause")) } }),
+      reset: { label: "Reset…", icon: "reset", danger: true, run: () => ask(`Reset ${vm.settings.name}`, "This is like pressing its reset button: anything unsaved is lost. \"Restart\" shuts it down first.", "Reset", () => power(vm, "reset")) },
+      stop: { label: "Force stop…", icon: "stop", danger: true, run: () => forceStop([vm]) } }),
+    ...(waiting(vm) && { stop: { label: "Cancel automatic start", icon: "stop", run: () => attempt(power(vm, "stop")) } }),
+    backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${vm.url}/backups/cancel`, { method: "POST" })) }
+      : { label: "Back up now", icon: "save", why: !vm.disks.length && "It has no disks", run: () => backUp(vm) },
+    trim: trimAction(vm),
+    ...(everywhere("administrator") && { migrate: migrateAction(vm) }),
+    edit: { label: "Settings…", icon: "edit", why: vm.template && "Turn it back into a machine first", run: () => editVm(vm) },
+    ...(vm.security_fixed && vm.settings.firmware === "uefi" && { security: { label: "Firmware security…", icon: "edit", why: still || (vm.backup && "Wait for its backup") || (vm.clone && "Wait for its copy"), run: () => editSecurity(vm, vm.home.node) } }),
+    ...templateActions(vm),
+    remove: { label: "Delete…", icon: "trash", danger: true, why: live && "Shut it down first", run: () => deleteVm(vm) },
+  });
+}
+/** What needs the machine stopped goes together, so that the reason is said once. */
+export function vmMenu(vm, open = true) {
+  const a = actions(vm);
+  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.shutdown, a.reboot, a.pause, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim], [a.linked, a.clone, a.template, a.guest, a.security, a.remove]]
+    .map((g) => (g || []).filter(Boolean)).filter((g) => g.length).flatMap((g, i) => [...(i ? [null] : []), ...g]);
+}
+/** The one that makes most sense now. */
+export function mainAction(vm, a = actions(vm)) {
+  return vm.template ? a.linked : a.start ?? (leaving(vm) ? a.stop : a.shutdown);
+}
+export const mayOperate = (v) => reached(v.home) && limitTo(v.home.limit, () => can("operator"));

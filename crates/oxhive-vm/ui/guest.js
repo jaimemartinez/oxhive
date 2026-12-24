@@ -31,6 +31,6 @@ export function systemLines(vm) {
 }
 
 export const trimAction = (vm) => ({
-  label: "Release unused space", icon: "iso", enabled: vm.status === "running" && vm.agent?.state === "up" && !vm.backup && !vm.clone,
+  label: "Release unused space", icon: "iso", why: vm.status !== "running" ? "Only while it runs" : vm.agent?.state !== "up" ? "Its guest agent does not answer" : vm.backup ? "Wait for its backup" : vm.clone && "Wait for its copy",
   run: () => attempt(run(`${vm.url}/trim`, { method: "POST" })),
 });

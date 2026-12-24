@@ -1,0 +1,65 @@
+// The pages there are, in the order of the menu. This is the only place to add one:
+//   path   its address, after `#` and the node
+//   label  its name in the menu; `tab`, if it is another, its name among the tabs of its entry
+//   group  0 to 3: what goes together, separated by some space
+//   under  the path of the entry where it is a tab; it has no entry of its own
+//   needs  (N) who may see it, on that node; hiding is a courtesy, the server decides
+//   make   (N) => { el, update, stop }: `update` is called on each refresh and touches only what changed
+//   match  optional, a RegExp for addresses with something in them; `make` gets what it takes, after N
+//   sign   optional, (N) => what a person has to know: null or { level: "bad"|"warn"|"note", title, detail, act }
+//   load   optional, (N) => reads what `sign` needs and keeps it in N, each `every` seconds; it must not throw
+//   find   other words for the search
+
+import { everywhere } from "./users.js";
+import { activityPage } from "./activity.js";
+import { alertsPage } from "./alerts.js";
+import { auditPage } from "./audit.js";
+import { backupsPage, copiesPage } from "./backups.js";
+import { clusterPage, modulesPage } from "./cluster.js";
+import { isosPage } from "./images.js";
+import { nameOf } from "./machines.js";
+import { nodesPage } from "./migrate.js";
+import { networksPage } from "./networks.js";
+import { companyPage } from "./oidc.js";
+import { overviewPage } from "./overview.js";
+import { storagePage } from "./storage.js";
+import { importsPage } from "./templates.js";
+import { accountPage, usersPage } from "./users.js";
+
+const all = () => everywhere(), admin = () => everywhere("administrator"), anyone = () => true;
+/** Only about the node that serves this page. */
+const here = (test) => (N) => !N.base && test();
+
+export const PAGES = [
+  { path: "/", label: "Overview", icon: "list", group: 0, needs: here(anyone), fleet: true, make: () => overviewPage(), find: "home start machines problems" },
+
+  { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space" },
+  { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, find: "firewall vlan bridge rules groups switch" },
+  { path: "/isos", label: "Images", tab: "Installation discs", icon: "iso", group: 1, needs: anyone, make: isosPage, find: "iso upload cd dvd" },
+  { path: "/imports", label: "Import", tab: "Disk images", under: "/isos", needs: admin, make: importsPage, find: "ova vmdk qcow2 vhd vmware import upload" },
+
+  { path: "/backups", label: "Backups", icon: "past", group: 2, needs: anyone, make: (N) => backupsPage(N, (id) => nameOf(id, N)), find: "restore copy schedule encryption" },
+  { path: "/backups/copy", label: "Second copy", under: "/backups", hidden: true, needs: all, make: copiesPage },
+  { path: "/alerts", label: "Alerts", icon: "alert", group: 2, needs: all, make: alertsPage, find: "notifications mail webhook silence" },
+
+  { path: "/nodes", label: "Nodes", icon: "node", group: 3, needs: here(all), fleet: true, make: nodesPage, find: "pair servers hosts" },
+  { path: "/cluster", label: "Cluster", under: "/nodes", needs: all, make: clusterPage, find: "quorum maintenance leader" },
+  { path: "/modules", label: "Services", under: "/nodes", needs: all, make: modulesPage, find: "modules supervisor processes" },
+  { path: "/users", label: "Users", icon: "user", group: 3, needs: here(admin), fleet: true, make: usersPage, find: "people roles access permissions" },
+  { path: "/users/company", label: "Company account", under: "/users", needs: here(admin), fleet: true, make: companyPage, find: "sso oidc single sign-on" },
+  { path: "/audit", label: "Audit", under: "/users", needs: admin, make: auditPage, find: "log who did history" },
+
+  { path: "/activity", label: "Activity", needs: here(anyone), fleet: true, make: () => activityPage(), find: "tasks jobs failed log" },
+  { path: "/account", label: "My account", needs: here(anyone), fleet: true, make: accountPage, find: "password second factor api tokens" },
+];
+export const pageAt = (path) => PAGES.find((p) => p.path === path);
+/** The page of an address, with what its `match` took from it. */
+export function pageFor(path) {
+  const exact = pageAt(path);
+  if (exact) return { page: exact, args: [] };
+  for (const page of PAGES) { const m = page.match?.exec(path); if (m) return { page, args: m.slice(1) }; }
+  return {};
+}
+export const entries = () => PAGES.filter((p) => p.group !== undefined);
+/** An entry and its tabs. */
+export const family = (p) => { const root = p.under ?? p.path; return PAGES.filter((x) => (x.path === root || x.under === root) && !x.hidden); };

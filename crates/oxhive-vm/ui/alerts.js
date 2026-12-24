@@ -17,8 +17,22 @@ function blind(a) {
   return lost.length ? `There is no data about ${lost.join(" and ")}` : "";
 }
 
-/** Marks the entry of the inventory: something is wrong, or nobody would know if it were. */
-export const alarming = (a) => Boolean(blind(a)) || a.data.alerts.some((x) => !x.silenced_until) || a.data.destinations.some((d) => d.error);
+/** What is wrong and, if nobody is watching, that. A service that is off is no alarm: it is something to know. */
+export function alertSigns(N) {
+  const a = N.alerts, act = { label: "Open alerts", href: `${N.link}/alerts` }, one = (level, title, detail, more) => ({ key: `alerts:${title}`, level, path: "/alerts", title, detail, act, ...more });
+  if (!a || (a.state === "absent" && !N.vms.length)) return [];
+  if (a.state === "absent") return [one("note", "Nobody would tell you if something failed", "The alerts service is not running on this node.", { act: { ...act, label: "How to turn it on" } })];
+  if (a.state !== "ok") return [one("warn", "The alerts service does not answer", `${a.message ?? ""}. Something may be wrong without showing here.`.replace(/^\. /, ""))];
+  const why = a.data.checked && blind(a);
+  return [
+    ...a.data.alerts.filter((x) => !x.silenced_until).map((x) => {
+      const vm = N.vms.find((v) => /^(vm_stopped|backup):/.test(x.key) && x.key.endsWith(`:${v.id}`));
+      return one(x.critical ? "bad" : "warn", x.title, x.stale ? `${x.detail} There is no news of it.` : x.detail, { alert: x.key, ...(vm && { act: { label: `Open ${vm.settings.name}`, href: vm.href } }) });
+    }),
+    ...(why ? [one("warn", why, "Something may be wrong without showing here.")] : []),
+    ...a.data.destinations.filter((d) => d.error).map((d) => one("warn", `Alerts do not reach ${d.name}`, d.error)),
+    ...(a.data.destinations.length ? [] : [one("note", "Alerts are not sent to anybody", "They are only seen by whoever opens this page.", { act: { ...act, label: "How to send them" } })])];
+}
 
 export function alertsPage(S) {
   const title = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("div");
@@ -90,7 +104,9 @@ export function alertsPage(S) {
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Alerts"), title)), notes, out],
     update() {
-      const a = S.alerts, d = a.data, why = blind(a);
+      const a = S.alerts;
+      if (!a) return;
+      const d = a.data, why = blind(a);
       if (a.state !== shown) {
         shown = a.state;
         out.replaceChildren(...(a.state === "ok" ? [bar("Now"), alerts.el, bar("Destinations"), destinations.el, bar("Silences"), silences.el, bar("Ended"), ended.el]

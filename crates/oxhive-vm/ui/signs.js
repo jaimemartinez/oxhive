@@ -1,0 +1,62 @@
+// What a person has to know about a node: what is wrong, what may go wrong and what is worth doing,
+// each with what to do next. The first screen, the menu and the list of nodes read it from here.
+
+import { date, plural } from "./lib.js";
+import { everywhere, limitTo } from "./users.js";
+import { alertSigns } from "./alerts.js";
+import { backupSigns } from "./backups.js";
+import { storageSigns } from "./storage.js";
+import { reached } from "./nodes.js";
+import { PAGES } from "./pages.js";
+
+const LEVELS = ["bad", "warn", "note"];
+
+function machineSigns(N) {
+  return N.vms.flatMap((v) => {
+    const name = v.settings.name, act = { label: "Open", href: v.href }, one = (level, title, detail, label) => ({ key: `vm:${v.key}:${title}`, level, title, detail, vm: v.id, act: label ? { ...act, label } : act });
+    if (v.migration?.decide) return [one("bad", `${name}: a person has to settle its migration`, v.migration.note ?? "The other node does not answer", "Decide")];
+    if (v.problem) return [one("bad", `${name} is paused by an error`, v.problem.replace(/^Paused: ./, (x) => x.at(-1).toUpperCase()))];
+    if (v.tpm_lost) return [one("warn", `The TPM of ${name} stopped`, "Restart the machine to have it back.")];
+    return [];
+  });
+}
+
+function nodeSigns(N) {
+  const out = [], link = (label, path) => ({ label, href: `${N.link}${path}` });
+  if (N.node?.audit_failing) out.push({ key: "audit", level: "bad", path: "/audit", title: "What is done is not being recorded", detail: "The audit log cannot be written. Until it can, nothing can be deleted and no permission changed.", act: link("See why", "/audit") });
+  const m = N.modules;
+  if (m?.state === "error") out.push({ key: "services", level: "warn", path: "/modules", title: "The state of the services is not known", detail: `${m.message ?? "The supervisor does not answer"}. Machines are not affected.`, act: link("Open services", "/modules") });
+  const broken = m?.data?.modules?.filter((x) => x.state === "failed" || (x.state === "running" && x.healthy === false)) ?? [];
+  if (broken.length) out.push({ key: "services", level: "bad", path: "/modules", title: `${broken.map((x) => x.name).join(", ")} ${broken.length === 1 ? "does" : "do"} not work`, detail: "Machines keep running. What depends on it does not work until it starts again.", act: link("Open services", "/modules") });
+  const c = N.cluster;
+  if (c?.state === "error") out.push({ key: "cluster", level: "warn", path: "/cluster", title: "The cluster service does not answer", detail: `${c.message ?? ""}`, act: link("Open cluster", "/cluster") });
+  if (c?.data?.quorum === false) out.push({ key: "cluster", level: "bad", path: "/cluster", title: "The cluster has no majority", detail: "Too many of its nodes do not answer, so it cannot decide anything. Machines keep running.", act: link("Open cluster", "/cluster") });
+  for (const x of N.nodes?.moves ?? []) if (x.decide && !N.vms.some((v) => v.id === x.vm)) out.push({ key: `move:${x.id}`, level: "bad", path: "/nodes", title: `${x.name}: a person has to settle its migration`, detail: x.note ?? "", act: N.base ? null : link("Decide", "/nodes") });
+  return out;
+}
+
+/** All of them, the worst first. Null while they are not known. */
+export function signsOf(N) {
+  if (!reached(N)) return N.state === "waiting" ? null : [{ home: N, id: `${N.base}node`, key: "node", level: "bad", path: "/nodes", title: `${N.name} does not answer`, detail: `${N.message ?? ""}${N.at ? `. Last seen on ${date(N.at / 1000)}. Its machines may be running all the same` : ""}`.replace(/^\. /, ""), act: { label: "Open node", href: N.home } }];
+  if (!N.node) return null;
+  return limitTo(N.limit, () => {
+    // What another node says may have any shape: it must not break the page.
+    const from = (fn) => { try { return fn(); } catch (e) { console.error(e); return []; } };
+    // Of another node, its own page may have read something newer.
+    const known = N.base && !N.slow ? Object.assign(Object.create(N), Object.fromEntries(Object.entries(N.health ?? {}).filter(([, v]) => v))) : N;
+    const own = [...from(() => machineSigns(N)), ...(everywhere() ? [() => nodeSigns(known), () => storageSigns(known), () => alertSigns(known)].flatMap(from) : []), ...from(() => backupSigns(known)),
+      ...PAGES.flatMap((p) => (p.sign && p.needs(N) ? from(() => [p.sign(N)].flat().filter(Boolean).map((s) => ({ key: p.path, path: p.path, act: { label: "Open", href: `${N.link}${p.path}` }, ...s }))) : []))];
+    // The alerts tell again what is already here, with less to do about it.
+    const has = (key) => own.some((s) => s.key === key);
+    const again = (s) => s.alert && ((s.alert.startsWith("audit:") && has("audit")) || (s.alert.startsWith("module:") && has("services")) || (s.alert.startsWith("backup_store:") && has("backups")));
+    return own.filter((s) => !again(s)).map((s) => Object.assign(s, { home: N, id: `${N.base}${s.key}` })).sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level));
+  });
+}
+
+const problems = (list) => list.filter((s) => s.level !== "note");
+/** For the entry of a page: how many, and in words for who does not see the mark. */
+export function markOf(list, paths) {
+  const mine = problems(list).filter((s) => paths.includes(s.path));
+  return mine.length ? { count: mine.length, bad: mine.some((s) => s.level === "bad"), text: `${plural(mine.length, "problem")}: ${mine.map((s) => s.title).join(". ")}` } : null;
+}
+export { problems };

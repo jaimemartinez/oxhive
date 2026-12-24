@@ -2,9 +2,7 @@
 // is shown of all of them together. With a single node nothing of this is seen.
 
 import { bytes, duration, h, openDialog, pct, plural, run, select, state } from "./lib.js";
-import { alarming } from "./alerts.js";
-import { backupsAlert } from "./backups.js";
-import { storageProblem } from "./storage.js";
+import { problems, signsOf } from "./signs.js";
 import { meter, table } from "./widgets.js";
 
 const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
@@ -26,6 +24,7 @@ export const fleet = {
   /** `S` is the state of this node, and `make` gives an empty one. */
   begin(S, make) { [own, blank] = [S, make]; },
   forget() { far.clear(); all = []; },
+  own: () => own,
   /** This node first, then the others by name. */
   list: () => [own, ...far.values()],
   several: () => far.size > 0,
@@ -63,29 +62,12 @@ export const reached = (N) => N.state === "ok";
 export const lastSeen = (v, name) => `was ${name} ${ago(v.home)}`;
 export const nodeState = (N) => (reached(N) ? state("running", "Reachable") : state(N.state === "waiting" ? "busy" : "unknown", LOST[N.state] ?? "Not reachable"));
 
-/** What needs somebody, in few words. Null while it is not known. */
-function troubles(N) {
-  const d = N.base ? N.health : N;
-  if (!d.alerts || !d.modules || !d.backups) return null;
-  // It comes from another node: whatever it is, it does not break the page.
-  try {
-    const loud = d.alerts.state === "ok" ? d.alerts.data.alerts.filter((a) => !a.silenced_until).length : 0;
-    return [
-      loud > 0 && [plural(loud, "alert"), "/alerts"],
-      !loud && alarming(d.alerts) && [d.alerts.state === "absent" ? "Nobody watching" : "Alerts not working", "/alerts"],
-      backupsAlert(d.backups) && ["Backups", "/backups"],
-      storageProblem(d) && ["Storage", "/storage"],
-      N.node?.audit_failing === true && ["Audit log not written", "/audit"],
-      (d.modules.state === "error" || d.modules.data?.modules.some((m) => m.state === "failed")) && ["Modules", "/modules"],
-      d.nodes?.moves?.some((m) => m.decide) && ["Migration not settled", ""],
-    ].filter(Boolean);
-  } catch { return null; }
-}
 function health(N) {
-  const list = reached(N) ? troubles(N) : null;
-  if (!list) return h("span", { class: "muted" }, "Not known");
-  if (!list.length) return state("running", "Nothing wrong");
-  return h("span", { class: "state failed" }, h("span", {}, list.flatMap(([text, path], i) => [i ? ", " : null, h("a", { href: path ? `${N.link}${path}` : N.base ? N.home : "#/nodes" }, text)])));
+  const list = signsOf(N);
+  if (!reached(N) || !list) return h("span", { class: "muted" }, "Not known");
+  const mine = problems(list);
+  if (!mine.length) return state("running", "No problems found");
+  return h("span", { class: `state ${mine.some((s) => s.level === "bad") ? "failed" : "paused"}` }, mine.length === 1 ? h("span", { class: "cut", title: mine[0].title }, mine[0].title) : `${mine.length} problems`);
 }
 
 /** One line for each node, for the page that shows them together. */
@@ -102,7 +84,7 @@ export function nodesTable() {
       { id: "vms", label: "Machines", hide: "narrow", value: (N) => N.vms.length, sig: (N) => `${N.state} ${running(N)} ${N.vms.length}`, cell: (N) => (reached(N) ? `${running(N)} of ${N.vms.length} running` : N.at ? h("span", { class: "muted" }, plural(N.vms.length, "machine")) : "") },
       { id: "cpu", label: "Processor", hide: "narrow", value: (N) => load(N)?.cpu_percent ?? -1, sig: (N) => (load(N) ? `${Math.round(load(N).cpu_percent)} ${load(N).cores}` : ""), cell: (N) => (load(N) ? `${pct(load(N).cpu_percent)} of ${plural(load(N).cores, "core")}` : "") },
       { id: "memory", label: "Memory", hide: "medium", value: (N) => (load(N) ? share(load(N)) : -1), sig: (N) => (load(N) ? Math.round(share(load(N))) : ""), cell: (N) => (load(N) ? h("span", { class: "use" }, h("span", {}, `${bytes(load(N).memory_used)} of ${bytes(load(N).memory_total)}`), meter(share(load(N)))) : "") },
-      { id: "health", label: "Health", value: (N) => troubles(N)?.length ?? 9, sig: (N) => `${N.state} ${JSON.stringify(troubles(N))}`, cell: health },
+      { id: "health", label: "Health", value: (N) => signsOf(N)?.length ?? 99, sig: (N) => `${N.state} ${signsOf(N)?.map((s) => s.title)}`, cell: health },
       { id: "version", label: "Version", hide: "wide", value: (N) => N.node?.version ?? "" },
     ],
     empty: () => h("p", {}, "No nodes"),
@@ -110,19 +92,28 @@ export function nodesTable() {
   return { el: list.el, update: () => list.set(fleet.list()) };
 }
 
-/** Above the pages of another node: which one it is and whether what is seen is of now. */
+/** Above a page about one node, when there are several: which one, with the choice of another, and
+ * whether what is seen is of now. */
 export function whereabouts() {
-  const el = h("div", { class: "where", hidden: true, role: "status" });
+  const text = h("span"), choice = h("select", { "aria-label": "Node", onchange: () => { location.hash = choice.value; } }), name = h("a"), el = h("div", { class: "where", hidden: true, role: "status" }, h("span", { class: "muted" }, "Node"), choice, name, text);
   let key = "";
-  return { el, update(N) {
-    el.hidden = !N?.base;
-    const now = N?.base ? `${N.name} ${N.state} ${N.message} ${N.limit} ${N.at && !reached(N) ? ago(N) : ""}` : "";
+  return { el, update(N, p) {
+    const own = p && !p.fleet, list = fleet.list();
+    el.hidden = !N || !fleet.several() || (!own && !N.base);
+    const now = el.hidden ? "" : `${p?.path} ${list.map((x) => x.name)} ${N.name} ${N.state} ${N.message} ${N.limit} ${N.at && !reached(N) ? ago(N) : ""}`;
     if (now === key) return;
     key = now;
     if (!now) return;
     el.classList.toggle("stale", !reached(N));
-    el.replaceChildren(h("a", { href: N.home }, N.name), h("span", {}, reached(N) ? `${ROLES[N.limit] ?? "Viewer"} access from this node`
-      : `${N.message ?? "Connecting"}.${N.at ? ` Last known state, from ${ago(N)}.` : ""}`));
+    choice.hidden = !own;
+    name.hidden = own;
+    name.textContent = N.name;
+    name.href = N.home;
+    if (own) {
+      choice.replaceChildren(...list.map((x) => h("option", { value: `${x.link}${p.path}` }, `${x.name}${reached(x) ? "" : " (not reachable)"}`)));
+      choice.value = `${N.link}${p.path}`;
+    }
+    text.textContent = !reached(N) ? `${N.message ?? "Connecting"}.${N.at ? ` Last known state, from ${ago(N)}.` : ""}` : N.base ? `You have ${ROLES[N.limit] ?? "Viewer"} access to it from here` : "The one that serves this page";
   } };
 }
 
