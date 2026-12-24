@@ -107,7 +107,7 @@ impl Default for Policy {
 }
 
 /// QEMU without a machine: it only opens disks and shares them with us.
-struct Helper {
+pub(super) struct Helper {
     child: tokio::process::Child,
     endpoint: Endpoint,
     qmp: qmp::Connection,
@@ -138,7 +138,7 @@ pub(super) fn kill_stray_helper(dir: &Path) {
     let _ = std::fs::remove_file(file);
 }
 
-fn share_address(dir: &Path) -> anyhow::Result<nbd::Address> {
+pub(super) fn share_address(dir: &Path) -> anyhow::Result<nbd::Address> {
     if cfg!(unix) {
         let path = dir.join("nbd.sock");
         let _ = std::fs::remove_file(&path);
@@ -149,7 +149,7 @@ fn share_address(dir: &Path) -> anyhow::Result<nbd::Address> {
 }
 
 /// QMP commands that share `nodes` as `disk0`, `disk1`…
-fn share_commands(address: &nbd::Address, nodes: &[String], writable: bool) -> Vec<(&'static str, Value)> {
+pub(super) fn share_commands(address: &nbd::Address, nodes: &[String], writable: bool) -> Vec<(&'static str, Value)> {
     let addr = match address {
         nbd::Address::Tcp(port) => json!({ "type": "inet", "data": { "host": "127.0.0.1", "port": port.to_string() } }),
         nbd::Address::Unix(path) => json!({ "type": "unix", "data": { "path": path.to_string_lossy() } }),
@@ -163,11 +163,11 @@ fn share_commands(address: &nbd::Address, nodes: &[String], writable: bool) -> V
 }
 
 impl Helper {
-    async fn exec(&mut self, cmd: &str, args: Option<Value>) -> anyhow::Result<Value> {
+    pub(super) async fn exec(&mut self, cmd: &str, args: Option<Value>) -> anyhow::Result<Value> {
         self.qmp.execute(&self.endpoint, cmd, args).await
     }
 
-    async fn close(mut self) -> anyhow::Result<()> {
+    pub(super) async fn close(mut self) -> anyhow::Result<()> {
         let _ = self.exec("quit", None).await;
         self.qmp.close();
         let status = tokio::time::timeout(Duration::from_secs(60), self.child.wait()).await.context("the auxiliary QEMU does not exit")??;
@@ -200,6 +200,7 @@ fn bytes_source(name: &str, data: Vec<u8>) -> Source<'static> {
 impl Entry {
     /// Nobody is reading or writing the disks on our behalf.
     pub(super) fn require_idle(&self) -> Result<()> {
+        self.require_here()?;
         match self.busy.lock().unwrap().as_ref().map(|b| b.job) {
             None => Ok(()),
             Some(Job::Backup) => Err(Error::conflict("A backup is reading the disks of this machine: wait for it or cancel it")),
@@ -277,7 +278,7 @@ impl Manager {
 
     // ---- Reading the disks ----
 
-    async fn helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
+    pub(super) async fn helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
         for _ in 0..4 {
             match self.open_helper(dir, images, writable).await {
                 Err(e) if port_taken(&format!("{e:#}")) => {}

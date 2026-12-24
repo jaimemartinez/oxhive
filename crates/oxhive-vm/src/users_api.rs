@@ -74,6 +74,15 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/power/{action}", Vm(Operator)),
     ("POST", "/vms/{id}/clone", FromVm(Administrator)),
     ("POST", "/vms/{id}/clone/cancel", Vm(Administrator)),
+    // It creates a machine on another node and deletes this one.
+    ("POST", "/vms/{id}/migrate", FromVm(Administrator)),
+    ("POST", "/vms/{id}/migrate/check", FromVm(Administrator)),
+    ("POST", "/vms/{id}/migrate/cancel", FromVm(Administrator)),
+    ("POST", "/moves/{id}/decide", Node(Administrator)),
+    ("GET", "/nodes", Node(Viewer)),
+    // A paired node can create machines here: as delicate as creating a user.
+    ("POST", "/nodes", Need::Users),
+    ("DELETE", "/nodes/{fingerprint}", Need::Users),
     ("GET", "/vms/{id}/links", Vm(Viewer)),
     ("PUT", "/vms/{id}/template", Vm(Administrator)),
     ("PUT", "/vms/{id}/guest", Vm(Administrator)),

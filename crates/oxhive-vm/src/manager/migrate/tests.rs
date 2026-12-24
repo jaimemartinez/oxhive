@@ -1,0 +1,727 @@
+//! Two nodes on this machine, each with its own runtime so that it can die like a process, real
+//! QEMU, and a guest that never stops writing consecutive numbers to its disk. If it ever ran
+//! twice, went back in time or lost a write, the numbers would tell.
+
+use super::*;
+use crate::tasks::State;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+use tokio::runtime::Runtime as Tokio;
+use tokio::sync::watch;
+
+/// Counts at 0x8000 and writes each number to its own sector, from 2048 on, through the BIOS.
+const GUEST: [u8; 96] = [
+    0xfa, 0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c, 0xfc, 0xfb, // no data segments, stack
+    0x88, 0x16, 0x00, 0x7f, 0x66, 0xa3, 0x00, 0x80, // mov [0x7f00], dl; mov [0x8000], eax
+    0x66, 0xc7, 0x06, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, // mov dword [0x8000], 0
+    0x66, 0xff, 0x06, 0x00, 0x80, 0x66, 0xa1, 0x00, 0x80, // again: inc dword [0x8000]; mov eax, [0x8000]
+    0xbf, 0x00, 0x90, 0xb9, 0x80, 0x00, 0x66, 0xf3, 0xab, // fill 512 bytes at 0x9000 with it
+    0x66, 0x25, 0xff, 0xff, 0x0f, 0x00, 0x66, 0x05, 0x00, 0x08, 0x00, 0x00, // and eax, 0xfffff; add eax, 2048
+    0x66, 0xa3, 0x58, 0x7c, 0xbe, 0x50, 0x7c, 0xb8, 0x00, 0x43, 0x8a, 0x16, 0x00, 0x7f, 0xcd, 0x13, // int 0x13, extended write
+    0xeb, 0xd0, 0x90, // jmp again
+    0x10, 0x00, 0x01, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // address packet
+];
+const VM: u32 = 100;
+
+/// A place where a node waits until the test lets it go on.
+#[derive(Clone)]
+struct Gate {
+    point: &'static str,
+    here: Arc<watch::Sender<bool>>,
+    open: Arc<watch::Sender<bool>>,
+}
+
+static GATES: LazyLock<Mutex<HashMap<PathBuf, Gate>>> = LazyLock::new(Default::default);
+
+pub(super) async fn reached(data: &Path, point: &str) {
+    let gate = GATES.lock().unwrap().get(data).filter(|g| g.point == point).cloned();
+    if let Some(g) = gate {
+        g.here.send_replace(true);
+        let _ = g.open.subscribe().wait_for(|o| *o).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Wire {
+    Up,
+    /// Cut, and both ends notice.
+    Cut,
+    /// Nothing arrives and nobody is told.
+    Silent,
+}
+
+struct Side {
+    data: PathBuf,
+    rt: Option<Tokio>,
+    m: Option<Arc<Manager>>,
+    tasks: Arc<Tasks>,
+    port: u16,
+}
+
+impl Side {
+    fn new(name: &str) -> Self {
+        let data = std::env::temp_dir().join(format!("oxhive-move-{name}-{}", crate::auth::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&data).unwrap();
+        let mut s = Self { tasks: Arc::new(Tasks::load(data.join("tasks.jsonl"))), data, rt: None, m: None, port: 0 };
+        s.open();
+        s
+    }
+
+    fn open(&mut self) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().unwrap();
+        let (data, port, tasks) = (self.data.clone(), self.port, self.tasks.clone());
+        let (m, port) = rt.block_on(async move {
+            let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
+            let m = Manager::new(data.clone(), data.join("backups"), Tools::find(None).unwrap(), vec![accel]).unwrap();
+            let l = loop {
+                match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                    Ok(l) => break l,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            };
+            let port = l.local_addr().unwrap().port();
+            tokio::spawn(m.clone().serve_nodes(l, tasks.clone()));
+            tokio::spawn(m.clone().follow_moves(tasks));
+            (m, port)
+        });
+        (self.rt, self.m, self.port) = (Some(rt), Some(m), port);
+    }
+
+    /// Like killing the process: every task stops where it was, and QEMU does not notice.
+    fn kill(&mut self) {
+        GATES.lock().unwrap().remove(&self.data);
+        self.m = None;
+        self.rt.take().unwrap().shutdown_timeout(Duration::from_secs(5));
+    }
+
+    fn m(&self) -> &Arc<Manager> {
+        self.m.as_ref().unwrap()
+    }
+
+    fn run<T>(&self, f: impl Future<Output = T>) -> T {
+        self.rt.as_ref().unwrap().block_on(f)
+    }
+
+    fn gate(&self, point: &'static str) -> Gate {
+        let g = Gate { point, here: Arc::new(watch::channel(false).0), open: Arc::new(watch::channel(false).0) };
+        GATES.lock().unwrap().insert(self.data.clone(), g.clone());
+        g
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.data.join("vms").join(VM.to_string())
+    }
+
+    /// The QEMU of the machine, whether it is already part of the list or not.
+    fn qemu(&self) -> Option<Runtime> {
+        let read = |p: PathBuf| std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let mut found = vec![read(self.dir().join("runtime.json"))];
+        for f in std::fs::read_dir(self.data.join("moves")).into_iter().flatten().flatten() {
+            found.push(read(f.path()).map(|v| v["runtime"].clone()));
+        }
+        found.into_iter().flatten().filter_map(|v| serde_json::from_value(v).ok()).find(|rt| is_alive(rt, false))
+    }
+
+    fn kill_qemu(&self) {
+        is_alive(&self.qemu().expect("there is no QEMU to kill"), true);
+    }
+
+    /// What the machine is doing, asked through the server, or directly if the server is dead.
+    async fn status(&self) -> Option<String> {
+        let rt = self.qemu()?;
+        let entry = self.m.as_ref().and_then(|m| m.entry(VM).ok().or_else(|| m.all_moves().iter().find_map(|x| x.arrival()).map(|a| a.entry.clone())));
+        let v = match entry {
+            Some(e) => e.qmp("query-status", None).await.ok()?,
+            None if self.m.is_some() => return None,
+            None => qmp::Connection::default().execute(&rt.qmp, "query-status", None).await.ok()?,
+        };
+        v["status"].as_str().map(Into::into)
+    }
+
+    fn has_machine(&self) -> bool {
+        self.m().entry(VM).is_ok()
+    }
+
+    fn unsettled(&self) -> usize {
+        self.m().all_moves().iter().filter(|m| !matches!(m.stage(), Started | Refused)).count()
+    }
+
+    fn number(&self) -> u32 {
+        self.run(async {
+            let v = self.m().entry(VM).unwrap().qmp("human-monitor-command", Some(json!({ "command-line": "xp /1wx 0x8000" }))).await.unwrap();
+            let text = v.as_str().unwrap().to_string();
+            u32::from_str_radix(text.split("0x").last().unwrap().trim(), 16).unwrap()
+        })
+    }
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        if self.rt.is_some() {
+            self.kill();
+        }
+        if let Some(rt) = self.qemu() {
+            is_alive(&rt, true);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+/// The guests never rest: too many at once would slow down the tests of everything else.
+static ROOM: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(2), std::sync::Condvar::new());
+struct Room;
+
+impl Room {
+    fn take() -> Self {
+        *ROOM.1.wait_while(ROOM.0.lock().unwrap(), |free| *free == 0).unwrap() -= 1;
+        Self
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        *ROOM.0.lock().unwrap() += 1;
+        ROOM.1.notify_one();
+    }
+}
+
+struct Lab {
+    a: Side,
+    b: Side,
+    wire: watch::Sender<Wire>,
+    net: Tokio,
+    /// Last, so that it is given back when the rest is closed.
+    _room: Room,
+}
+
+impl Lab {
+    /// Machine 100 on A, with two disks. All that goes to B crosses a wire that can be cut.
+    fn new() -> Self {
+        let _room = Room::take();
+        let net = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (a, b) = (Side::new("a"), Side::new("b"));
+        let (wire, state) = watch::channel(Wire::Up);
+        let to = b.port;
+        let port = net.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((s, _)) = l.accept().await else { continue };
+                    tokio::spawn(carry_wire(s, to, state.clone()));
+                }
+            });
+            port
+        });
+        let peer = |name: &str, s: &Side, address: Option<String>| Peer { name: name.into(), fingerprint: s.m().nodes.fingerprint.clone(), address };
+        a.m().nodes.pair(peer("b", &b, Some(format!("127.0.0.1:{port}")))).unwrap();
+        b.m().nodes.pair(peer("a", &a, None)).unwrap();
+        let disk = |bus| Disk { size_gib: 1, bus };
+        let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "user" }], "autostart": { "order": 7 } });
+        a.run(a.m().create(None, serde_json::from_value(settings).unwrap(), vec![disk(crate::model::Bus::Virtio), disk(crate::model::Bus::Sata)])).unwrap();
+        let mut sector = [0; 512];
+        sector[..GUEST.len()].copy_from_slice(&GUEST);
+        sector[510..].copy_from_slice(&[0x55, 0xaa]);
+        let raw = a.data.join("boot.raw");
+        std::fs::write(&raw, sector).unwrap();
+        std::fs::File::options().write(true).open(&raw).unwrap().set_len(1 << 30).unwrap();
+        a.run(convert(a.m(), &raw, "raw", &disk_path(&a.dir(), 0), "qcow2"));
+        std::fs::remove_file(raw).unwrap();
+        Self { a, b, wire, net, _room }
+    }
+
+    fn start(&self) {
+        self.a.run(self.a.m().start(VM)).unwrap();
+        until("the guest writes", || self.a.number() > 50);
+    }
+
+    fn trip(&self) -> Trip {
+        Trip { node: self.b_print(), limit_mib: None, patience_secs: None }
+    }
+
+    fn b_print(&self) -> String {
+        serde_json::from_slice::<Value>(&std::fs::read(self.a.data.join("nodes.json")).unwrap()).unwrap()[0]["fingerprint"].as_str().unwrap().into()
+    }
+
+    /// As the API does it.
+    fn launch(&self, trip: Trip) -> u64 {
+        let (m, tasks) = (self.a.m().clone(), self.a.tasks.clone());
+        self.a.run(async move { tasks.spawn("migrate", Some(VM), "test", async move { m.migrate(VM, trip).await }) })
+    }
+
+    fn result(&self, id: u64) -> (State, String) {
+        until("the task ends", || self.a.tasks.get(id).unwrap().ended.is_some());
+        let t = self.a.tasks.get(id).unwrap();
+        (t.state, t.message.unwrap_or_default())
+    }
+
+    fn running(&self) -> usize {
+        self.net.block_on(async { [self.a.status().await, self.b.status().await].iter().flatten().filter(|s| *s == "running").count() })
+    }
+
+    /// Everything the guest wrote is on the disk of the side that has the machine now, up to the
+    /// number it has in memory.
+    fn check_numbers(&self, side: &Side, at_least: u32) {
+        let n = side.number();
+        assert!(n >= at_least, "the machine went back from {at_least} to {n}");
+        until("the guest goes on", || side.number() > n + 20);
+        side.run(side.m().command(VM, "stop")).unwrap();
+        let last = side.number();
+        side.run(side.m().stop(VM)).unwrap();
+        self.check_disk(side, last);
+    }
+
+    fn check_disk(&self, side: &Side, last: u32) {
+        let raw = side.data.join("check.raw");
+        side.run(convert(side.m(), &disk_path(&side.dir(), 0), "qcow2", &raw, "raw"));
+        let mut f = std::fs::File::open(&raw).unwrap();
+        use std::io::{Read, Seek};
+        f.seek(std::io::SeekFrom::Start(2048 * 512)).unwrap();
+        let mut b = vec![0; last as usize * 512 + 512];
+        f.read_exact(&mut b).unwrap();
+        // The last one may not have reached the disk yet.
+        for n in 1..last {
+            let s = &b[n as usize * 512..][..512];
+            assert!(s.chunks(4).all(|w| w == n.to_le_bytes()), "sector {n} of {last} contains {:?}", &s[..4]);
+        }
+        drop(f);
+        std::fs::remove_file(raw).unwrap();
+    }
+
+    /// Exactly one side has the machine, nothing is pending and nothing is left behind.
+    fn settled(&self) -> &Side {
+        until("both sides agree", || {
+            self.a.unsettled() == 0 && self.b.unsettled() == 0 && self.a.has_machine() != self.b.has_machine()
+        });
+        let (has, other) = if self.a.has_machine() { (&self.a, &self.b) } else { (&self.b, &self.a) };
+        until("the other side is clean", || std::fs::read_dir(other.data.join("vms")).unwrap().count() == 0);
+        assert!(other.qemu().is_none(), "a QEMU was left behind");
+        assert!(self.running() <= 1);
+        let left: Vec<_> = std::fs::read_dir(has.dir()).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|n| !is_known(n)).collect();
+        assert!(left.is_empty(), "{left:?}");
+        has
+    }
+
+    /// The machine of a side has no trace of the move, so that it can go on with its life.
+    fn check_clean(&self, side: &Side) {
+        side.run(async {
+            let e = side.m().entry(VM).unwrap();
+            assert!(e.require_here().is_ok());
+            assert_eq!(e.qmp("query-jobs", None).await.unwrap(), json!([]));
+            let nodes = e.qmp("query-named-block-nodes", None).await.unwrap().to_string();
+            assert!(!nodes.contains("moved") && !nodes.contains("mirror"), "{nodes}");
+        });
+    }
+}
+
+async fn convert(m: &Manager, from: &Path, a: &str, to: &Path, b: &str) {
+    qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), a.as_ref(), "-O".as_ref(), b.as_ref(), from.as_os_str(), to.as_os_str()]).await.unwrap();
+}
+
+async fn carry_wire(mut a: tokio::net::TcpStream, to: u16, mut state: watch::Receiver<Wire>) {
+    if *state.borrow() == Wire::Cut {
+        return;
+    }
+    let _ = state.wait_for(|s| *s != Wire::Silent).await;
+    let Ok(mut b) = tokio::net::TcpStream::connect(("127.0.0.1", to)).await else { return };
+    let mut watched = state.clone();
+    let copy = async {
+        let (mut ra, mut wa) = a.split();
+        let (mut rb, mut wb) = b.split();
+        let one = async |r: &mut tokio::net::tcp::ReadHalf<'_>, w: &mut tokio::net::tcp::WriteHalf<'_>, mut s: watch::Receiver<Wire>| {
+            let mut buf = vec![0; 1 << 16];
+            while let Ok(n @ 1..) = r.read(&mut buf).await {
+                // What was on its way when the wire went silent is lost, not late.
+                if *s.borrow_and_update() == Wire::Silent {
+                    std::future::pending::<()>().await;
+                }
+                if w.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = w.shutdown().await;
+        };
+        tokio::join!(one(&mut ra, &mut wb, state.clone()), one(&mut rb, &mut wa, state.clone()));
+    };
+    tokio::select! {
+        _ = copy => {}
+        _ = watched.wait_for(|s| *s == Wire::Cut) => {}
+    }
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let since = Instant::now();
+    while !f() {
+        assert!(since.elapsed() < Duration::from_secs(90), "waited too long until {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn moves_a_running_machine_that_never_stops_writing() {
+    let lab = Lab::new();
+    lab.start();
+    let check = lab.a.run(lab.a.m().check_migration(VM, &lab.b_print())).unwrap();
+    assert_eq!((&check["reasons"], &check["live"]), (&json!([]), &json!(true)), "{check}");
+    let macs = lab.a.m().view(VM).unwrap().macs;
+    let before = lab.a.number();
+    let (state, text) = lab.result(lab.launch(lab.trip()));
+    assert_eq!(state, State::Ok, "{text}");
+    assert!(text.contains("stopped for"), "{text}");
+    println!("{text}");
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    let v = lab.b.m().view(VM).unwrap();
+    assert_eq!((v.macs, v.status.as_str(), v.vm.settings.autostart.map(|a| a.order)), (macs, "running", Some(7)));
+    lab.check_clean(&lab.b);
+    assert_eq!(lab.b.tasks.list().iter().find(|t| t.action == "receive machine").unwrap().state, State::Ok);
+    lab.check_numbers(&lab.b, before);
+    // It is a machine like any other: it starts again there.
+    lab.b.run(lab.b.m().start(VM)).unwrap();
+}
+
+#[test]
+fn moves_stopped_and_paused_machines() {
+    let lab = Lab::new();
+    lab.start();
+    lab.a.run(lab.a.m().command(VM, "stop")).unwrap();
+    let last = lab.a.number();
+    let (state, text) = lab.result(lab.launch(lab.trip()));
+    assert_eq!((state, text.as_str()), (State::Ok, "Now on b"));
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    lab.net.block_on(async { assert_eq!(lab.b.status().await.as_deref(), Some("paused"), "it does not start by itself") });
+    assert_eq!(lab.b.number(), last);
+    lab.b.run(lab.b.m().command(VM, "cont")).unwrap();
+    lab.check_numbers(&lab.b, last);
+
+    // And back, stopped.
+    let address = Some(format!("127.0.0.1:{}", lab.a.port));
+    lab.b.m().nodes.pair(Peer { name: "a".into(), fingerprint: lab.a.m().nodes.fingerprint.clone(), address }).unwrap();
+    let node = lab.a.m().nodes.fingerprint.clone();
+    let text = lab.b.run(lab.b.m().migrate(VM, Trip { node, limit_mib: Some(500), patience_secs: None })).unwrap();
+    assert_eq!(text, "Now on a");
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    assert!(lab.a.qemu().is_none(), "a stopped machine stays stopped");
+    lab.check_disk(&lab.a, last);
+    lab.a.run(lab.a.m().start(VM)).unwrap();
+}
+
+#[test]
+fn uefi_variables_travel() {
+    let lab = Lab::new();
+    if lab.a.m().tools.uefi.is_none() {
+        return;
+    }
+    let mut s = lab.a.m().entry(VM).unwrap().vm().settings;
+    s.firmware = Firmware::Uefi;
+    lab.a.run(async {
+        lab.a.m().update(VM, s).await.unwrap();
+        lab.a.m().start(VM).await.unwrap();
+        // The firmware writes its variables during the first seconds.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let before = std::fs::read(qemu::vars_path(&lab.a.dir())).unwrap();
+        assert!(before != std::fs::read(&lab.a.m().tools.uefi.as_ref().unwrap().1).unwrap(), "nothing was written");
+        let text = lab.a.m().migrate(VM, lab.trip()).await.unwrap();
+        println!("{text}");
+        assert!(before == std::fs::read(qemu::vars_path(&lab.b.dir())).unwrap());
+    });
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    lab.b.run(lab.b.m().stop(VM)).unwrap();
+    lab.b.run(lab.b.m().start(VM)).unwrap();
+}
+
+#[test]
+fn the_prior_check_gives_every_reason() {
+    let lab = Lab::new();
+    let reasons = |side: &Side, node: &str| -> String {
+        side.run(side.m().check_migration(VM, node)).unwrap()["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string() + "\n").collect()
+    };
+    let node = lab.b_print();
+    assert_eq!(reasons(&lab.a, &node), "");
+    std::fs::write(lab.a.data.join("iso/x.iso"), b"x").unwrap();
+    std::fs::write(lab.a.dir().join("strange.img"), b"x").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut s = lab.a.m().entry(VM).unwrap().vm().settings;
+    s.iso = Some("x.iso".into());
+    s.networks = serde_json::from_value(json!([{ "slot": 0, "mode": "user", "forwards": [{ "host": port.local_addr().unwrap().port(), "guest": 22 }] }])).unwrap();
+    lab.a.run(async {
+        lab.a.m().update(VM, s).await.unwrap();
+        lab.a.m().snapshot_create(VM, "before").await.unwrap();
+    });
+    let other = serde_json::from_value(json!({ "name": "other", "cores": 1, "memory_mib": 64 })).unwrap();
+    lab.b.run(lab.b.m().create(Some(VM), other, vec![])).unwrap();
+    let all = reasons(&lab.a, &node);
+    for part in ["strange.img", "snapshots", "before", "ISO x.iso is missing", "is in use", "already in use"] {
+        assert!(all.contains(part), "{part}: {all}");
+    }
+    let err = lab.a.run(lab.a.m().migrate(VM, lab.trip())).unwrap_err().message;
+    assert!(err.contains("snapshots"), "{err}");
+    assert_eq!(lab.a.unsettled() + lab.b.unsettled(), 0, "nothing was changed");
+
+    // What the target thinks of machines that this one cannot have.
+    lab.b.run(async {
+        let e = lab.a.m().entry(VM).unwrap();
+        let (mut o, _) = lab.a.m().offer(&e).await.unwrap();
+        o.used = 1 << 60;
+        o.vm.settings.memory_mib = 1 << 20;
+        let (version, _) = lab.a.m().versions().await.unwrap();
+        o.live = Some(Live { version: (version.0 + 1, 0), machine: "pc-q35-99.0".into(), accel: "kvm".into(), cpu: "max".into(), processor: Processor { model: "Other".into(), features: String::new() }, running: true });
+        let all = lab.b.m().objections(&o).await.join("\n");
+        for part in ["space", "memory", "the same version", "pc-q35-99.0", "kvm", "processors are different"] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+    });
+    lab.wire.send_replace(Wire::Cut);
+    assert!(reasons(&lab.a, &node).contains("Cannot connect to b"));
+    let e = lab.a.m().entry(VM).unwrap();
+    let _op = e.op.try_lock().unwrap();
+    assert!(reasons(&lab.a, &node).contains("Another operation"));
+}
+
+#[test]
+fn can_be_cancelled_and_gives_up_if_it_does_not_converge() {
+    let lab = Lab::new();
+    lab.start();
+    for point in ["source prepared", "source copying", "source stopped"] {
+        let gate = lab.a.gate(point);
+        let id = lab.launch(lab.trip());
+        until(point, || *gate.here.borrow());
+        let busy = lab.a.run(lab.a.m().snapshot_create(VM, "x")).unwrap_err().message;
+        assert!(busy.contains("moved"), "{busy}");
+        lab.a.m().cancel_migration(VM).unwrap();
+        gate.open.send_replace(true);
+        let (state, text) = lab.result(id);
+        assert!(state == State::Error && text.contains("cancelled") && text.contains("stays"), "{text}");
+        GATES.lock().unwrap().remove(&lab.a.data);
+        assert!(std::ptr::eq(lab.settled(), &lab.a));
+        lab.check_clean(&lab.a);
+        let n = lab.a.number();
+        until("it goes on", || lab.a.number() > n + 5);
+    }
+    assert!(lab.a.run(async { lab.a.m().cancel_migration(VM) }).is_err());
+    // Much faster than 1 MiB per second.
+    let e = lab.a.m().entry(VM).unwrap();
+    lab.a.run(async { e.qmp("human-monitor-command", Some(json!({ "command-line": "qemu-io disk1 \"write -P 7 0 50M\"" }))).await.unwrap() });
+    let trip = Trip { limit_mib: Some(1), patience_secs: Some(0), ..lab.trip() };
+    let (state, text) = lab.result(lab.launch(trip));
+    assert!(state == State::Error && text.contains("faster than the network"), "{text}");
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    lab.check_clean(&lab.a);
+    lab.check_numbers(&lab.a, 0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    KillSource,
+    KillTarget,
+    KillSourceQemu,
+    KillTargetQemu,
+    Cut,
+    Silence,
+}
+use Fault::*;
+
+/// Who must have the machine after a fault at a point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Expect {
+    /// At the source, without having noticed.
+    Source,
+    /// At the source, but it was switched off.
+    SourceOff,
+    Target,
+    /// It arrived, but its QEMU died: a person decides.
+    Undecided,
+}
+use Expect::*;
+
+/// Interrupts a migration at one point, checks the key rule there, and lets everything recover.
+fn fault(point: &'static str, fault: Fault, expect: Expect) {
+    let name = format!("{fault:?} at {point:?}");
+    println!("{name}");
+    let mut lab = Lab::new();
+    lab.start();
+    let before = lab.a.number();
+    let at_source = point.starts_with("source");
+    let gate = if at_source { lab.a.gate(point) } else { lab.b.gate(point) };
+    let id = lab.launch(lab.trip());
+    until(&name, || *gate.here.borrow());
+    assert!(lab.running() <= 1, "{name}: both run");
+    match fault {
+        KillSource => lab.a.kill(),
+        KillTarget => lab.b.kill(),
+        KillSourceQemu => lab.a.kill_qemu(),
+        KillTargetQemu => lab.b.kill_qemu(),
+        Cut => { lab.wire.send_replace(Wire::Cut); }
+        Silence => { lab.wire.send_replace(Wire::Silent); }
+    }
+    gate.open.send_replace(true);
+    for s in [&lab.a, &lab.b] {
+        GATES.lock().unwrap().remove(&s.data);
+    }
+    // Long enough for whoever is left to do something wrong.
+    for _ in 0..15 {
+        assert!(lab.running() <= 1, "{name}: both run");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    match fault {
+        KillSource => lab.a.open(),
+        KillTarget => lab.b.open(),
+        Silence => {
+            std::thread::sleep(ANSWER + SILENCE);
+            assert!(lab.running() <= 1, "{name}: both run");
+            // The old connections do not come back to life.
+            lab.wire.send_replace(Wire::Cut);
+            std::thread::sleep(Duration::from_millis(200));
+            lab.wire.send_replace(Wire::Up);
+        }
+        Cut => { lab.wire.send_replace(Wire::Up); }
+        _ => {}
+    }
+    if expect == Undecided {
+        until(&name, || lab.a.m().nodes_view()["moves"][0]["decide"] == true);
+        assert!(lab.a.has_machine() && lab.b.has_machine(), "{name}: no copy may be deleted");
+        assert!(lab.a.run(lab.a.m().start(VM)).is_err() && lab.a.run(lab.a.m().stop(VM)).is_err(), "{name}");
+        assert_eq!(lab.running(), 0, "{name}");
+        // It is given back, and the source goes on where it was.
+        let m = lab.b.m().all_moves()[0].record().id;
+        lab.b.run(lab.b.m().decide(&m, false)).unwrap();
+    }
+    let has = lab.settled();
+    assert_eq!(std::ptr::eq(has, &lab.b), expect == Target, "{name}");
+    if fault != KillSource {
+        let (state, text) = lab.result(id);
+        assert!(expect == Target || state == State::Error, "{name}: {text}");
+    }
+    if expect == SourceOff {
+        until(&name, || lab.a.qemu().is_none());
+        lab.a.run(lab.a.m().start(VM)).unwrap();
+        return;
+    }
+    until(&name, || lab.running() == 1);
+    lab.check_clean(has);
+    lab.check_numbers(has, before);
+}
+
+const BEFORE: [&str; 4] = ["source copying", "source stopped", "source copied", "source ready"];
+
+#[test]
+fn a_dead_server_at_the_source() {
+    for p in BEFORE {
+        fault(p, KillSource, Source);
+    }
+    for p in ["source handed", "source moved", "source gone"] {
+        fault(p, KillSource, Target);
+    }
+}
+
+#[test]
+fn a_dead_server_at_the_target() {
+    for p in ["target arriving", "target complete", "target received"] {
+        fault(p, KillTarget, Source);
+    }
+    for p in ["target owned", "target resumed", "target started"] {
+        fault(p, KillTarget, Target);
+    }
+    fault("source copying", KillTarget, Source);
+    fault("source handed", KillTarget, Target);
+}
+
+#[test]
+fn a_dead_qemu_at_the_source() {
+    for p in BEFORE.iter().take(2) {
+        fault(p, KillSourceQemu, SourceOff);
+    }
+    // All its memory has left already, so the machine can go on at the target.
+    fault("source copied", KillSourceQemu, Target);
+    fault("source handed", KillSourceQemu, Target);
+}
+
+#[test]
+fn a_dead_qemu_at_the_target() {
+    for p in BEFORE {
+        // At the last one everything had arrived, and the target says that it never started.
+        fault(p, KillTargetQemu, Source);
+    }
+    fault("source handed", KillTargetQemu, Source);
+    fault("target owned", KillTargetQemu, Undecided);
+}
+
+#[test]
+fn a_broken_connection() {
+    for p in BEFORE.iter().take(3) {
+        fault(p, Cut, Source);
+    }
+    for p in ["source ready", "source handed", "target owned", "target resumed", "target started"] {
+        fault(p, Cut, Target);
+    }
+}
+
+#[test]
+fn a_connection_that_goes_silent() {
+    fault("source copying", Silence, Source);
+    fault("source stopped", Silence, Source);
+    fault("source handed", Silence, Target);
+    fault("target resumed", Silence, Target);
+}
+
+#[test]
+fn a_stopped_machine_survives_dead_servers() {
+    for (point, dies, target) in [
+        ("source copying", KillSource, false), ("source ready", KillSource, false), ("source handed", KillSource, true), ("source moved", KillSource, true),
+        ("target arriving", KillTarget, false), ("target received", KillTarget, true), ("target owned", KillTarget, true),
+    ] {
+        println!("stopped, {dies:?} at {point}");
+        let mut lab = Lab::new();
+        lab.start();
+        lab.a.run(lab.a.m().command(VM, "stop")).unwrap();
+        let last = lab.a.number();
+        lab.a.run(lab.a.m().stop(VM)).unwrap();
+        let gate = if point.starts_with("source") { lab.a.gate(point) } else { lab.b.gate(point) };
+        lab.launch(lab.trip());
+        until(point, || *gate.here.borrow());
+        let side = if dies == KillSource { &mut lab.a } else { &mut lab.b };
+        side.kill();
+        std::thread::sleep(Duration::from_secs(1));
+        side.open();
+        let has = lab.settled();
+        // Once the target has everything, the answer that was lost decides whether it goes on.
+        if point != "target received" {
+            assert_eq!(std::ptr::eq(has, &lab.b), target, "{point}");
+        }
+        lab.check_disk(has, last);
+        has.run(has.m().start(VM)).unwrap();
+    }
+}
+
+#[test]
+fn a_person_decides_if_the_other_node_never_answers() {
+    let mut lab = Lab::new();
+    lab.start();
+    let gate = lab.a.gate("source handed");
+    let id = lab.launch(lab.trip());
+    until("handed", || *gate.here.borrow());
+    let before = lab.net.block_on(async { lab.a.status().await });
+    assert_eq!(before.as_deref(), Some("postmigrate"));
+    lab.wire.send_replace(Wire::Cut);
+    gate.open.send_replace(true);
+    let (state, text) = lab.result(id);
+    assert!(state == State::Error && text.contains("not known"), "{text}");
+    assert_eq!(lab.running(), 0, "nobody starts it");
+    assert!(lab.a.run(lab.a.m().command(VM, "cont")).is_err());
+    // Nor does a new server on either side.
+    lab.a.kill();
+    lab.b.kill();
+    lab.a.open();
+    lab.b.open();
+    std::thread::sleep(RETRY * 3);
+    assert_eq!(lab.running(), 0, "nobody starts it");
+    assert!(lab.a.run(lab.a.m().command(VM, "cont")).is_err());
+    let m = lab.a.m().all_moves()[0].record().id;
+    until("it can be decided", || lab.a.run(lab.a.m().decide(&m, true)).is_ok());
+    assert_eq!(lab.running(), 1);
+    lab.check_clean(&lab.a);
+    // When the other node is back, it forgets its copy.
+    lab.wire.send_replace(Wire::Up);
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    lab.check_numbers(&lab.a, 1);
+}

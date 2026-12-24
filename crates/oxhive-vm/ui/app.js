@@ -5,12 +5,13 @@ import { chart, menuButton, meter, palette, showMenu, spark, table } from "./wid
 import { createConsole } from "./console.js";
 import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./users.js";
 import { alarming, alertsPage } from "./alerts.js";
+import { migrateAction, moveLabel, movePanel, moveProgress, nodesPage } from "./migrate.js";
 import { guestLines, importsPage, templateActions } from "./templates.js";
 import { editSecurity, followFirmware, presetField, readSecurity, restoreNote, securityFields, securityLines, securityMark, snapshotNote } from "./security.js";
 
 const root = document.getElementById("app");
 /** Last data received; every view draws from here. */
-const blank = () => ({ node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" }, alerts: { state: "absent" } });
+const blank = () => ({ node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" }, alerts: { state: "absent" }, nodes: { nodes: [], moves: [] } });
 const S = blank();
 const nameOf = (id) => S.vms.find((v) => v.id === id)?.settings.name;
 const vmMemory = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
@@ -207,7 +208,7 @@ async function each(vms, action) {
 const leaving = (vm) => vm.status !== "stopped" && S.tasks.some((t) => t.vm === vm.id && t.state === "running" && t.action === "shut down");
 /** Its automatic start has not come yet, or failed and will be tried again. */
 const waiting = (vm) => vm.waiting && vm.status === "stopped";
-const vmLabel = (vm) => (vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : leaving(vm) ? state("busy", "Shutting down") : vmState(vm.status));
+const vmLabel = (vm) => moveLabel(vm) ?? (vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : leaving(vm) ? state("busy", "Shutting down") : vmState(vm.status));
 
 function actions(vm) {
   const live = vm.status !== "stopped", off = !live && !vm.template, paused = vm.status === "paused";
@@ -221,6 +222,7 @@ function actions(vm) {
       : { label: "Force stop…", icon: "stop", enabled: live, danger: true, run: () => forceStop([vm]) },
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`/vms/${vm.id}/backups/cancel`, { method: "POST" })) }
       : { label: "Back up now", icon: "save", enabled: vm.disks.length > 0, run: () => backUp(vm) },
+    ...(everywhere("administrator") && { migrate: migrateAction(vm) }),
     edit: { label: "Settings…", icon: "edit", enabled: !vm.template, run: () => editVm(vm) },
     ...(vm.security_fixed && vm.settings.firmware === "uefi" && { security: { label: "Firmware security…", icon: "edit", enabled: off && !vm.backup && !vm.clone, run: () => editSecurity(vm, S.node) } }),
     ...templateActions(vm),
@@ -229,7 +231,7 @@ function actions(vm) {
 }
 function vmMenu(vm) {
   const a = actions(vm);
-  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.pause, a.reset, a.stop, null, a.clone, a.linked, a.template, null, a.backup, a.guest, a.edit, a.security, a.remove].filter((x) => x !== undefined);
+  return [{ label: "Open", icon: "open", run: () => go(`#/vm/${vm.id}`) }, null, a.start, a.shutdown, a.pause, a.reset, a.stop, null, a.clone, a.linked, a.template, null, a.backup, a.migrate, a.guest, a.edit, a.security, a.remove].filter((x) => x !== undefined);
 }
 
 // ---- Pages. Each one returns { el, update, stop } ----
@@ -252,7 +254,7 @@ function nodePage() {
     columns: [
       { id: "name", label: "Name", value: (v) => v.settings.name, cell: (v) => h("a", { href: `#/vm/${v.id}` }, v.settings.name) },
       { id: "id", label: "ID", num: true, value: (v) => v.id },
-      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${v.template} ${waiting(v)} ${leaving(v)} ${Boolean(v.clone)} ${v.backup ?? v.clone ? Math.round(progress(v.backup ?? v.clone)) : ""}`, cell: (v) => (v.backup ?? v.clone ? [vmLabel(v), h("span", { class: "muted" }, ` ${v.backup ? "backing up" : "copying"} ${pct(progress(v.backup ?? v.clone))}`)] : vmLabel(v)) },
+      { id: "status", label: "State", value: (v) => statusName(v.status), sig: (v) => `${v.status} ${v.template} ${waiting(v)} ${leaving(v)} ${Boolean(v.clone)} ${v.migration?.stage} ${v.migration?.decide} ${moveProgress(v)} ${v.backup ?? v.clone ? Math.round(progress(v.backup ?? v.clone)) : ""}`, cell: (v) => (v.backup ?? v.clone ? [vmLabel(v), h("span", { class: "muted" }, ` ${v.backup ? "backing up" : "copying"} ${pct(progress(v.backup ?? v.clone))}`)] : [vmLabel(v), h("span", { class: "muted" }, ` ${moveProgress(v)}`)]) },
       { id: "cpu", label: "Processor", value: (v) => (v.status === "stopped" ? -1 : v.cpu_percent), hide: "narrow", sig: (v) => (v.status === "stopped" ? "" : `${recent(v)}`),
         cell: (v) => (v.status === "stopped" ? "" : h("span", { class: "use" }, spark(recent(v)), h("span", {}, pct(v.cpu_percent)))) },
       { id: "cores", label: "Cores", num: true, hide: "medium", value: (v) => v.settings.cores },
@@ -315,6 +317,7 @@ function vmPage(id) {
   const cpu = chart("Processor"), memory = chart("Memory");
   const copies = h("section", { class: "panel" });
   let copiesKey = "";
+  const move = movePanel();
   const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = h("section", { class: "panel" });
   let last = "", snapKey = "", list = [], links = null, linkKey = "";
   const find = () => S.vms.find((v) => v.id === id);
@@ -378,7 +381,7 @@ function vmPage(id) {
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), h("p", { class: "muted" }, `Machine ${id}`)), tools),
-      h("div", { class: "detail" }, con.el, h("aside", {}, cpu.el, memory.el, hardware, disks, snaps, copies))],
+      h("div", { class: "detail" }, con.el, h("aside", {}, move.el, cpu.el, memory.el, hardware, disks, snaps, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
@@ -391,9 +394,10 @@ function vmPage(id) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`/vms/${id}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm), vm.template, vm.guest, Boolean(vm.clone), links, vm.tpm_lost, vm.security_fixed]);
+      const key = JSON.stringify([vm.status, vm.settings, vm.macs, vm.disks, waiting(vm), leaving(vm), vm.template, vm.guest, Boolean(vm.clone), links, vm.tpm_lost, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawCopies(vm);
+      move.update(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;
       const now = `${key} ${tasks}`;
       if (now === snapKey) return;
@@ -547,7 +551,7 @@ const taskTable = () => table({
   label: "Tasks", id: (t) => t.id,
   columns: [
     { id: "state", label: "State", value: (t) => TASK[t.state][1], cell: (t) => state(...TASK[t.state]) },
-    { id: "action", label: "Task", value: (t) => capital(t.action), sig: (t) => t.message ?? "", cell: (t) => [capital(t.action), t.message && h("span", { class: "error" }, ` ${t.message}`)] },
+    { id: "action", label: "Task", value: (t) => capital(t.action), sig: (t) => t.message ?? "", cell: (t) => [capital(t.action), t.message && h("span", { class: t.state === "error" ? "error" : "muted" }, ` ${t.message}`)] },
     { id: "vm", label: "Machine", value: (t) => (t.vm === null ? "" : nameOf(t.vm) ?? t.vm), cell: (t) => (t.vm === null ? "" : nameOf(t.vm) ? h("a", { href: `#/vm/${t.vm}` }, nameOf(t.vm)) : String(t.vm)) },
     { id: "user", label: "User", hide: "medium", value: (t) => t.user },
     { id: "started", label: "Started", num: true, hide: "narrow", value: (t) => t.started, cell: (t) => h("span", { title: date(t.started) }, Date.now() / 1000 - t.started < 43200 ? clock(t.started) : date(t.started)) },
@@ -580,8 +584,8 @@ function sidebar() {
   const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
   const node = h("a", { href: "#/" }), vms = h("ul");
   const place = (href, name, text) => h("li", {}, h("a", { href }, icon(name), h("span", { class: "grow" }, text), h("i", { class: "badge" })));
-  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/alerts", "alert", "Alerts"), place("#/users", "user", "Users"));
-  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere()], [6, everywhere("administrator")]]) more.children[i].hidden = !shown;
+  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/nodes", "node", "Paired nodes"), place("#/alerts", "alert", "Alerts"), place("#/users", "user", "Users"));
+  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere()], [6, everywhere()], [7, everywhere("administrator")]]) more.children[i].hidden = !shown;
   let last = "";
   function draw(force) {
     const text = filter.value.trim().toLowerCase();
@@ -597,11 +601,12 @@ function sidebar() {
         : [h("li", { class: "muted" }, S.vms.length ? "No match" : "No machines")]));
       if (focused) vms.querySelector(`a[href="${focused}"]`)?.focus();
     }
-    const [, imports, backups, cluster, modules, alerts, users] = [...more.querySelectorAll(".badge")];
+    const [, imports, backups, cluster, modules, nodes, alerts, users] = [...more.querySelectorAll(".badge")];
     backups.hidden = !(S.backups.error || S.backups.unreadable.length || S.backups.items.some((b) => b.verified?.damaged));
     cluster.hidden = !(S.cluster.state === "error" || S.cluster.data?.quorum === false);
     modules.hidden = !(S.modules.state === "error" || S.modules.data?.modules.some((m) => m.state === "failed"));
     alerts.hidden = !everywhere() || !alarming(S.alerts);
+    nodes.hidden = !S.nodes.moves.some((m) => m.decide);
     more.querySelector(".badge").hidden = imports.hidden = users.hidden = true;
     for (const a of el.querySelectorAll("a")) (a.getAttribute("href") === (location.hash || "#/")) ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
   }
@@ -614,7 +619,7 @@ function commands() {
   const list = [
     ...(everywhere("administrator") ? [{ label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "Import a machine", hint: "Go to", icon: "save", run: () => go("#/imports") }, { label: "Users", hint: "Go to", icon: "user", run: () => go("#/users") }] : []), { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
     { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, ...(everywhere() ? [{ label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
-    { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }, { label: "Alerts", hint: "Go to", icon: "alert", run: () => go("#/alerts") }] : []), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
+    { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }, { label: "Paired nodes", hint: "Go to", icon: "node", run: () => go("#/nodes") }, { label: "Alerts", hint: "Go to", icon: "alert", run: () => go("#/alerts") }] : []), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
   const open = S.vms.map((v) => ({ label: v.settings.name, hint: `${statusName(v.status)}, ${v.id}`, icon: "vm", run: () => go(`#/vm/${v.id}`) }));
   const acts = S.vms.flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled !== false).map((a) => ({ label: `${a.label.replace("…", "")} ${v.settings.name}`, hint: String(v.id), icon: a.icon, run: a.run })));
   return [...open, ...list, ...acts];
@@ -633,7 +638,7 @@ async function refresh() {
   try {
     const side = Date.now() - slow > 6000;
     if (side) slow = Date.now();
-    const keys = ["node", "vms", "tasks", "history", ...(side && everywhere() ? ["cluster", "modules", "alerts"] : [])];
+    const keys = ["node", "vms", "tasks", "history", ...(side && everywhere() ? ["cluster", "modules", "nodes", "alerts"] : [])];
     // Without the drive of the backups everything else keeps working.
     const extra = side ? api("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })) : null;
     const got = await Promise.all(keys.map((k) => api(`/${k}`)));
@@ -660,7 +665,7 @@ function route() {
   page?.stop?.();
   const hash = location.hash || "#/";
   const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
+  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");

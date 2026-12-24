@@ -31,6 +31,23 @@ pub struct Task {
     pub message: Option<String>,
 }
 
+/// What a task leaves written when it goes well: nothing, or a message.
+pub trait Summary: Send + 'static {
+    fn text(self) -> Option<String>;
+}
+
+impl Summary for () {
+    fn text(self) -> Option<String> {
+        None
+    }
+}
+
+impl Summary for String {
+    fn text(self) -> Option<String> {
+        Some(self)
+    }
+}
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -60,9 +77,9 @@ impl Tasks {
     }
 
     /// Runs the operation detached from the HTTP request: it completes even if the client leaves.
-    pub fn spawn<F>(self: &Arc<Self>, action: &str, vm: Option<u32>, user: &str, work: F) -> u64
+    pub fn spawn<F, T: Summary>(self: &Arc<Self>, action: &str, vm: Option<u32>, user: &str, work: F) -> u64
     where
-        F: Future<Output = Result<()>> + Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
     {
         let id = {
             let mut list = self.list.lock().unwrap();
@@ -89,7 +106,7 @@ impl Tasks {
         let work = tokio::spawn(work);
         tokio::spawn(async move {
             let (state, message) = match work.await {
-                Ok(Ok(())) => (State::Ok, None),
+                Ok(Ok(done)) => (State::Ok, done.text()),
                 Ok(Err(e)) => (State::Error, Some(e.message)),
                 Err(e) => (State::Error, Some(format!("internal failure: {e}"))),
             };

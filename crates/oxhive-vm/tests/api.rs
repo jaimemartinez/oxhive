@@ -390,3 +390,25 @@ async fn image_upload_and_import() {
     assert_eq!(s.call("DELETE", "/api/imports/b.img", None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(s.call("DELETE", "/api/imports/b.img", None).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairs_with_other_nodes_and_checks_before_migrating() {
+    let s = Server::new().await;
+    let other = "ab".repeat(32);
+    assert_eq!(s.app.clone().oneshot(request("GET", "/api/nodes", "", None)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let mine = s.json("/api/nodes").await["fingerprint"].as_str().unwrap().to_string();
+    assert!(s.task("POST", "/api/nodes", Some(json!({ "name": "me", "fingerprint": mine }))).await.is_err());
+    // Nobody listens on port 1.
+    s.task("POST", "/api/nodes", Some(json!({ "name": "other", "fingerprint": other, "address": "127.0.0.1:1" }))).await.unwrap();
+    let settings = json!({ "name": "a", "cores": 1, "memory_mib": 64 });
+    s.task("POST", "/api/vms", Some(json!({ "id": 100, "settings": settings, "disks": [{ "size_gib": 1 }] }))).await.unwrap();
+    let (status, body) = s.call("POST", "/api/vms/100/migrate/check", Some(json!({ "node": other }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let check: Value = serde_json::from_slice(&body).unwrap();
+    assert!(check["reasons"][0].as_str().unwrap().contains("other"), "{check}");
+    assert!(s.task("POST", "/api/vms/100/migrate", Some(json!({ "node": other }))).await.is_err());
+    assert_eq!(s.json("/api/nodes").await["moves"], json!([]));
+    assert_eq!(s.call("POST", "/api/vms/100/migrate/cancel", None).await.0, StatusCode::CONFLICT);
+    s.task("DELETE", &format!("/api/nodes/{other}"), None).await.unwrap();
+    assert_eq!(s.json("/api/nodes").await["nodes"], json!([]));
+}

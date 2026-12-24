@@ -2,11 +2,12 @@
 
 use crate::auth::{Auth, Login, SESSION_SECS};
 use crate::error::{Error, Result};
-use crate::manager::{Input, Manager, NewClone, NewImport, Policy, Snapshot, check_image_name, free_space};
+use crate::manager::{Input, Manager, NewClone, NewImport, Policy, Snapshot, Trip, check_image_name, free_space};
 use crate::model::{Disk, Settings, check_iso_name};
 use crate::modules::Modules;
+use crate::nodes::Peer;
 use crate::seed::NewGuest;
-use crate::tasks::Tasks;
+use crate::tasks::{Summary, Tasks};
 use crate::tls::Secured;
 use crate::users_api::{self, authorize, bearer, me, session_token};
 use crate::watch;
@@ -42,9 +43,9 @@ pub type Accepted = (StatusCode, Json<Value>);
 
 impl App {
     /// Runs an operation as a task and answers with its id.
-    pub(crate) fn run<F>(&self, action: &str, vm: Option<u32>, work: impl FnOnce(Arc<Manager>) -> F) -> Accepted
+    pub(crate) fn run<F, T: Summary>(&self, action: &str, vm: Option<u32>, work: impl FnOnce(Arc<Manager>) -> F) -> Accepted
     where
-        F: Future<Output = Result<()>> + Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
     {
         let id = self.tasks.spawn(action, vm, &me().user, work(self.manager.clone()));
         (StatusCode::ACCEPTED, Json(json!({ "task": id })))
@@ -77,6 +78,12 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/snapshots/{name}/rollback", post(rollback_snapshot))
         .route("/vms/{id}/backups", post(backup_vm))
         .route("/vms/{id}/backups/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_backup(id).map(|_| StatusCode::NO_CONTENT)))
+        .route("/vms/{id}/migrate", post(migrate))
+        .route("/vms/{id}/migrate/check", post(check_migration))
+        .route("/vms/{id}/migrate/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_migration(id).map(|_| StatusCode::NO_CONTENT)))
+        .route("/nodes", get(async |State(a): State<App>| Json(a.manager.nodes_view())).post(pair))
+        .route("/nodes/{fingerprint}", delete(unpair))
+        .route("/moves/{id}/decide", post(decide_move))
         .route("/backups", get(users_api::backups))
         .route("/backups/policy", put(backup_policy))
         .route("/backups/{backup}", delete(delete_backup))
@@ -120,6 +127,7 @@ pub fn router(app: App) -> Router {
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
+        .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
@@ -221,6 +229,42 @@ async fn restore_backup(State(app): State<App>, Path(backup): Path<String>, Json
 
 async fn backup_policy(State(app): State<App>, Json(p): Json<Policy>) -> Accepted {
     app.run("change automatic backups", None, |m| async move { m.set_backup_policy(p) })
+}
+
+// ---- Other nodes ----
+
+async fn pair(State(app): State<App>, Json(p): Json<Peer>) -> Accepted {
+    app.run(&format!("pair with node {}", p.name), None, |m| async move { m.nodes.pair(p) })
+}
+
+async fn unpair(State(app): State<App>, Path(fingerprint): Path<String>) -> Result<Accepted> {
+    let name = app.manager.nodes.peer(&fingerprint)?.name;
+    Ok(app.run(&format!("unpair node {name}"), None, |m| async move { m.unpair(&fingerprint) }))
+}
+
+#[derive(Deserialize)]
+struct Target {
+    node: String,
+}
+
+async fn check_migration(State(app): State<App>, Path(id): Path<u32>, Json(t): Json<Target>) -> Result<Json<Value>> {
+    Ok(Json(app.manager.check_migration(id, &t.node).await?))
+}
+
+async fn migrate(State(app): State<App>, Path(id): Path<u32>, Json(t): Json<Trip>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    Ok(app.run("migrate", Some(id), |m| async move { m.migrate(id, t).await }))
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    /// The machine stays on this node; otherwise, its copy here is deleted.
+    here: bool,
+}
+
+async fn decide_move(State(app): State<App>, Path(id): Path<String>, Json(d): Json<Decision>) -> Accepted {
+    let action = if d.here { "keep the machine of a migration" } else { "give up the machine of a migration" };
+    app.run(action, None, |m| async move { m.decide(&id, d.here).await })
 }
 
 // ---- Cluster ----

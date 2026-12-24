@@ -68,7 +68,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Cluster | Membership and consensus | Losing quorum does not reboot machines | 2 | In progress |
 | Cluster | Placement and load balancing | Decides and explains; no flapping | 2 and 3 | In progress |
 | Cluster | Maintenance mode | Simulated first; refused if unsafe | 3 | Pending |
-| Cluster | Live migration | Prior check and rollback | 4 | Pending |
+| Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)) | 4 | Done with emulation on Windows; untested on Linux, with KVM and between two real servers |
 | Cluster | High availability | Leases with epochs, no double start | 4 | Pending |
 | Protection | Backups | Always complete, deduplicated, verified by reading them back; manual or scheduled | 4 | Done |
 | Protection | Backup encryption and second copies | With the key outside the repository; library and command, not in the interface yet | 4 | In progress |

@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::model::{Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, Settings, Vm, is_safe_name};
+use crate::nodes::Nodes;
 use crate::qemu::{self, Tools, build_args, disk_path, port_taken, process_name};
 use crate::qmp::{self, Endpoint};
 use crate::tpm;
@@ -23,10 +24,12 @@ use tokio::process::Command;
 mod autostart;
 mod backup;
 mod import;
+mod migrate;
 mod security;
 mod template;
 pub use backup::Policy;
 pub use import::{NewImport, check_image_name};
+pub use migrate::Trip;
 pub use template::{NewClone, free_space};
 
 const SAMPLE_SECS: u64 = 5;
@@ -80,6 +83,8 @@ struct Entry {
     busy: Mutex<Option<Arc<backup::Busy>>>,
     /// It is running, but the process of its TPM is not.
     tpm_lost: AtomicBool,
+    /// Set while it is being moved to or from another node.
+    moving: Mutex<Option<Arc<migrate::Move>>>,
 }
 
 /// A disk as the running QEMU sees it.
@@ -113,6 +118,8 @@ pub struct VmView {
     /// It has started before: Secure Boot and the TPM only change through their own route.
     security_fixed: bool,
     tpm_lost: bool,
+    /// The move to or from another node, until it is settled.
+    migration: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -154,6 +161,8 @@ pub struct Manager {
     sys: Mutex<System>,
     usage: Mutex<Usage>,
     autostart: Mutex<autostart::Queue>,
+    pub nodes: Nodes,
+    moves: Mutex<BTreeMap<String, Arc<migrate::Move>>>,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -177,7 +186,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), tpm_lost: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), tpm_lost: Default::default(), moving: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -224,6 +233,7 @@ impl Manager {
             std::fs::create_dir_all(data.join(d))?;
         }
         import::remove_partial_uploads(&data.join("import"))?;
+        let moves = migrate::load(&data)?;
         let mut vms = BTreeMap::new();
         for e in std::fs::read_dir(data.join("vms"))? {
             let dir = e?.path();
@@ -239,6 +249,9 @@ impl Manager {
             };
             let file = dir.join("config.json");
             if !file.exists() {
+                if moves.values().any(|m| m.is_of(id)) {
+                    continue;
+                }
                 eprintln!("Warning: {} has no config.json, ignoring it", dir.display());
                 continue;
             }
@@ -249,7 +262,10 @@ impl Manager {
             let rt = std::fs::read(dir.join("runtime.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
             vms.insert(id, Entry::new(vm, rt));
         }
+        migrate::attach(&moves, &vms);
         Ok(Arc::new(Self {
+            nodes: Nodes::load(&data)?,
+            moves: Mutex::new(moves),
             data,
             backup_dir,
             backup_turn: Default::default(),
@@ -306,6 +322,7 @@ impl Manager {
             guest,
             security_fixed: self.security_fixed(vm.id),
             tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
+            migration: entry.migration(self),
             vm,
         }
     }
@@ -528,6 +545,7 @@ impl Manager {
         settings.validate()?;
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
+        e.require_not_handed()?;
         self.require_free(&e)?;
         let vm = e.vm();
         settings.number_cards(&vm.settings.networks);
@@ -554,6 +572,7 @@ impl Manager {
         let _op = e.op.lock().await;
         e.require_stopped()?;
         self.require_unlinked(id)?;
+        e.require_settled()?;
         self.cancel_autostart(id);
         tpm::settle(&self.vm_dir(id)).await;
         // Removed from the list first so that nobody starts it half-deleted.
@@ -737,17 +756,22 @@ impl Manager {
         let e = self.entry(id)?;
         let was_waiting = self.cancel_autostart(id);
         let _op = e.op.lock().await;
+        e.require_not_handed()?;
         let rt = match e.runtime() {
             Some(rt) => rt,
             None if was_waiting => return Ok(()),
             None => return Err(Error::conflict("The machine is already stopped")),
         };
+        self.power_off(&e, &rt).await
+    }
+
+    async fn power_off(&self, e: &Entry, rt: &Runtime) -> Result<()> {
         // Not behind a command that never ends: below there is a harder way.
         let _ = tokio::time::timeout(Duration::from_secs(5), e.qmp("quit", None)).await;
         for i in 0..100 {
             if self.probe(rt.pid).is_none() {
-                self.clear_runtime(&e, rt.pid);
-                tpm::settle(&self.vm_dir(id)).await;
+                self.clear_runtime(e, rt.pid);
+                tpm::settle(&self.vm_dir(e.vm().id)).await;
                 return Ok(());
             }
             if i == 50
@@ -786,6 +810,8 @@ impl Manager {
     pub async fn command(&self, id: u32, cmd: &str) -> Result<()> {
         let e = self.entry(id)?;
         let _op = e.op.lock().await;
+        // Pausing or resuming would confuse who has to do it when the machine is handed over.
+        if matches!(cmd, "stop" | "cont") { e.require_here() } else { e.require_not_handed() }?;
         e.qmp(cmd, None).await?;
         self.refresh(&e).await;
         Ok(())

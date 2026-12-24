@@ -154,7 +154,7 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Readable only by its owner from the moment it exists.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);

@@ -53,6 +53,10 @@ enum Cmd {
         /// Folder for the backups, better on another drive (default: `backups` in the data folder)
         #[arg(long, env = "OXHIVE_BACKUP_DIR")]
         backup_dir: Option<PathBuf>,
+        /// Address where paired nodes can move machines to this one, for example 0.0.0.0:8445
+        /// (default: machines can leave but not arrive)
+        #[arg(long, env = "OXHIVE_NODE_LISTEN")]
+        node_listen: Option<SocketAddr>,
         /// Status address of the supervisor
         #[arg(long, default_value = "127.0.0.1:8090")]
         supervisor: SocketAddr,
@@ -106,7 +110,7 @@ async fn main() -> Result<()> {
             auth::set_password(&data, &user, p.trim_end_matches(['\r', '\n']), drop_second_factor).map_err(|e| anyhow::anyhow!(e.message))?;
             eprintln!("Password changed; the API tokens of {user} are revoked.");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, supervisor, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, node_listen, supervisor, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
@@ -121,6 +125,12 @@ async fn main() -> Result<()> {
             let monitor = tokio::spawn(manager.clone().monitor());
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             let autostart = tokio::spawn(manager.clone().autostart(tasks.clone()));
+
+            let moves = tokio::spawn(manager.clone().follow_moves(tasks.clone()));
+            if let Some(address) = node_listen {
+                let l = tokio::net::TcpListener::bind(address).await.with_context(|| format!("could not listen at {address} for other nodes"))?;
+                tokio::spawn(manager.clone().serve_nodes(l, tasks.clone()));
+            }
 
             let listener = tokio::net::TcpListener::bind(listen).await?;
             println!("Oxhive at http://{}  (data: {})", listener.local_addr()?, data.display());
@@ -157,6 +167,7 @@ async fn main() -> Result<()> {
             }
             autostart.abort();
             monitor.abort();
+            moves.abort();
             manager.disconnect().await;
             drop(lock);
         }

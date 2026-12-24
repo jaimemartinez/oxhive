@@ -13,6 +13,9 @@ console in the browser; ISO uploads; NAT networking with published ports (or a b
 with up to 8 network cards per VM; automatic start with the node, in order; an activity log; and
 metrics for Prometheus and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
 
+Machines can be moved to another node, running or stopped, without shared storage. Tested with two
+servers on one Windows machine and emulation; **not yet on Linux, with KVM or over a real network**.
+
 The cluster, placement, network and storage modules exist and are tested on their own, but
 machines do not use them yet. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
 
@@ -45,6 +48,12 @@ Data is stored in `.oxhive` in your home folder (change it with `--data`).
 
 On Debian and Ubuntu there is also a [package](packaging/README.md) that installs it as a
 service. It has been tried on Ubuntu 24.04.
+
+### Several nodes
+
+To receive machines, a node needs an address for the others: `oxhive-vm serve --node-listen 0.0.0.0:8445`
+(or `OXHIVE_NODE_LISTEN`). Then enter the fingerprint of each node on the other, in *Paired nodes*,
+and use *Migrate…* in the menu of a machine. [How it works and what happens if it fails](docs/MIGRATION.md).
 
 ## Limitations
 
@@ -82,6 +91,8 @@ service. It has been tried on Ubuntu 24.04.
   which is also in the backups, and cloud-init lets whoever is root in the guest read it.
 - An imported system keeps the drivers it had: if it does not start, try the other firmware. The
   checksums of an OVA are not checked.
+- A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM
+  both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
 - The console sends periodic screenshots: good for installing and administering, not for video.
 
 ## Development

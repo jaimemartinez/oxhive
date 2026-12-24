@@ -1,0 +1,368 @@
+//! Other nodes this one trusts, and the encrypted channel with them.
+//!
+//! Each node has a certificate of its own and pairing means writing down the fingerprint of the
+//! other's, on both sides. There is no authority and the dates are not looked at: a certificate
+//! that expires would cut the nodes off without anybody having changed anything.
+
+use crate::error::{Error, Result};
+use crate::manager::write_atomic;
+use crate::model::is_safe_name;
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs as provider, verify_tls13_signature};
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use tokio_rustls::rustls::server::NoServerSessionStorage;
+use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use tokio_rustls::rustls::version::TLS13;
+use tokio_rustls::rustls::{CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
+use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream, rustls};
+
+const CONNECT: Duration = Duration::from_secs(5);
+const MAX_LINE: u64 = 1 << 20;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Peer {
+    pub name: String,
+    /// SHA-256 of its certificate, in hexadecimal: this is its identity.
+    pub fingerprint: String,
+    /// Where it listens. Without one it can send machines to this node but not receive them.
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
+type Peers = Arc<RwLock<Vec<Peer>>>;
+
+pub struct Nodes {
+    file: PathBuf,
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    pub fingerprint: String,
+    peers: Peers,
+    listen: OnceLock<SocketAddr>,
+}
+
+fn fingerprint(cert: &[u8]) -> String {
+    Sha256::digest(cert).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Accepts a certificate by its fingerprint. That its owner holds the key is checked by rustls.
+#[derive(Debug)]
+struct Pinned {
+    accepted: Accepted,
+    provider: Arc<CryptoProvider>,
+}
+
+#[derive(Debug)]
+enum Accepted {
+    One(String),
+    Paired(Peers),
+}
+
+impl Pinned {
+    fn check(&self, cert: &CertificateDer) -> std::result::Result<(), rustls::Error> {
+        let seen = fingerprint(cert);
+        let known = match &self.accepted {
+            Accepted::One(f) => *f == seen,
+            Accepted::Paired(p) => p.read().unwrap().iter().any(|p| p.fingerprint == seen),
+        };
+        if known { Ok(()) } else { Err(CertificateError::ApplicationVerificationFailure.into()) }
+    }
+
+    fn signature(&self, message: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn old_tls() -> rustls::Error {
+        rustls::Error::General("only TLS 1.3 is accepted".into())
+    }
+
+    fn schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(&self, cert: &CertificateDer, _: &[CertificateDer], _: &ServerName, _: &[u8], _: UnixTime) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        self.check(cert).map(|()| ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer, _: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Err(Self::old_tls())
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.signature(m, c, d)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.schemes()
+    }
+}
+
+impl ClientCertVerifier for Pinned {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(&self, cert: &CertificateDer, _: &[CertificateDer], _: UnixTime) -> std::result::Result<ClientCertVerified, rustls::Error> {
+        self.check(cert).map(|()| ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer, _: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Err(Self::old_tls())
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.signature(m, c, d)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.schemes()
+    }
+}
+
+/// One connection with another node: questions and answers, one JSON per line, until it is
+/// used for something else.
+pub struct Link(pub BufReader<TlsStream<TcpStream>>);
+
+impl Link {
+    pub async fn send(&mut self, v: &impl Serialize) -> anyhow::Result<()> {
+        let mut line = serde_json::to_vec(v)?;
+        line.push(b'\n');
+        self.0.write_all(&line).await?;
+        Ok(self.0.flush().await?)
+    }
+
+    pub async fn receive<T: DeserializeOwned>(&mut self) -> anyhow::Result<T> {
+        let mut line = vec![];
+        (&mut self.0).take(MAX_LINE).read_until(b'\n', &mut line).await?;
+        if line.last() != Some(&b'\n') {
+            bail!("the other node closed the connection");
+        }
+        Ok(serde_json::from_slice(&line)?)
+    }
+
+    pub async fn reply(&mut self, r: std::result::Result<Value, String>) -> anyhow::Result<()> {
+        self.send(&match r {
+            Ok(v) => json!({ "ok": v }),
+            Err(e) => json!({ "error": e }),
+        })
+        .await
+    }
+
+    /// Outer error: the connection failed and the answer is unknown. Inner error: it refused.
+    pub async fn try_ask(&mut self, q: &impl Serialize, limit: Duration) -> anyhow::Result<std::result::Result<Value, String>> {
+        let answer = async {
+            self.send(q).await?;
+            self.receive::<Value>().await
+        };
+        let mut v = tokio::time::timeout(limit, answer).await.context("the other node did not answer in time")??;
+        Ok(match v.get("error").and_then(Value::as_str) {
+            Some(e) => Err(e.into()),
+            None => Ok(v["ok"].take()),
+        })
+    }
+
+    pub async fn ask(&mut self, q: &impl Serialize, limit: Duration) -> anyhow::Result<Value> {
+        self.try_ask(q, limit).await?.map_err(|e| anyhow::anyhow!(e))
+    }
+}
+
+impl Nodes {
+    pub fn load(data: &Path) -> anyhow::Result<Self> {
+        let identity = data.join("node.pem");
+        if !identity.exists() {
+            let made = rcgen::generate_simple_self_signed(vec!["oxhive-node".into()])?;
+            crate::tls::write_private(&identity, format!("{}{}", made.cert.pem(), made.signing_key.serialize_pem()).as_bytes())?;
+        }
+        let pem = std::fs::read(&identity)?;
+        let damaged = || format!("damaged node identity: {}", identity.display());
+        let cert = CertificateDer::from_pem_slice(&pem).with_context(damaged)?;
+        let key = PrivateKeyDer::from_pem_slice(&pem).with_context(damaged)?;
+        let file = data.join("nodes.json");
+        let peers: Vec<Peer> = match std::fs::read(&file) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("damaged list of nodes: {}", file.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { file, fingerprint: fingerprint(&cert), cert, key, peers: Arc::new(RwLock::new(peers)), listen: OnceLock::new() })
+    }
+
+    pub fn view(&self) -> Value {
+        json!({ "fingerprint": self.fingerprint, "listen": self.listen.get(), "nodes": *self.peers.read().unwrap() })
+    }
+
+    pub fn peer(&self, fingerprint: &str) -> Result<Peer> {
+        let peers = self.peers.read().unwrap();
+        peers.iter().find(|p| p.fingerprint == fingerprint).cloned().ok_or_else(|| Error::not_found("That node is not paired with this one"))
+    }
+
+    /// Its name, or what identifies it if it is no longer paired.
+    pub fn name(&self, fingerprint: &str) -> String {
+        self.peer(fingerprint).map_or_else(|_| fingerprint.chars().take(12).collect(), |p| p.name)
+    }
+
+    fn change(&self, f: impl FnOnce(&mut Vec<Peer>)) -> Result<()> {
+        let mut peers = self.peers.write().unwrap();
+        let mut new = peers.clone();
+        f(&mut new);
+        write_atomic(&self.file, &serde_json::to_vec_pretty(&new)?)?;
+        *peers = new;
+        Ok(())
+    }
+
+    /// Pairs with a node, or changes its name and address.
+    pub fn pair(&self, mut p: Peer) -> Result<()> {
+        p.fingerprint = p.fingerprint.chars().filter(|c| !c.is_whitespace() && *c != ':').collect::<String>().to_ascii_lowercase();
+        if p.fingerprint.len() != 64 || !p.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::bad("The fingerprint has 64 hexadecimal digits"));
+        }
+        if p.fingerprint == self.fingerprint {
+            return Err(Error::bad("That is the fingerprint of this very node: use the one shown by the other"));
+        }
+        if !is_safe_name(&p.name, 63) {
+            return Err(Error::bad("Invalid name: up to 63 letters, digits, '.', '-' or '_', starting with a letter or digit"));
+        }
+        let port = |a: &str| a.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0));
+        p.address = p.address.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+        if p.address.as_deref().is_some_and(|a| a.len() > 255 || !port(a)) {
+            return Err(Error::bad("Write the address as host:port"));
+        }
+        if self.peers.read().unwrap().iter().any(|o| o.name == p.name && o.fingerprint != p.fingerprint) {
+            return Err(Error::conflict(format!("There is already a node called {}", p.name)));
+        }
+        self.change(|all| {
+            all.retain(|o| o.fingerprint != p.fingerprint);
+            all.push(p);
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+        })
+    }
+
+    pub fn unpair(&self, fingerprint: &str) -> Result<()> {
+        self.peer(fingerprint)?;
+        self.change(|all| all.retain(|o| o.fingerprint != fingerprint))
+    }
+
+    pub async fn connect(&self, peer: &Peer) -> anyhow::Result<Link> {
+        let address = peer.address.as_deref().with_context(|| format!("The address of {} is not known", peer.name))?;
+        let provider = Arc::new(provider::default_provider());
+        let pinned = Pinned { accepted: Accepted::One(peer.fingerprint.clone()), provider: provider.clone() };
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(pinned))
+            .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key())?;
+        let open = async {
+            let tcp = TcpStream::connect(address).await?;
+            tcp.set_nodelay(true)?;
+            anyhow::Ok(TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("oxhive-node")?, tcp).await?)
+        };
+        let tls = tokio::time::timeout(CONNECT, open).await.context("it does not answer").and_then(|r| r);
+        let tls = tls.with_context(|| format!("Cannot connect to {} at {address}", peer.name))?;
+        Ok(Link(BufReader::with_capacity(1 << 18, tls.into())))
+    }
+
+    fn acceptor(&self) -> anyhow::Result<TlsAcceptor> {
+        let provider = Arc::new(provider::default_provider());
+        let pinned = Pinned { accepted: Accepted::Paired(self.peers.clone()), provider: provider.clone() };
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])?
+            .with_client_cert_verifier(Arc::new(pinned))
+            .with_single_cert(vec![self.cert.clone()], self.key.clone_key())?;
+        // A resumed session would skip the certificate, and the node may no longer be paired.
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
+    /// Serves paired nodes; anybody else does not get past the handshake.
+    pub async fn serve<F, W>(&self, listener: tokio::net::TcpListener, handle: F) -> anyhow::Result<()>
+    where
+        F: Fn(Peer, Link) -> W + Clone + Send + 'static,
+        W: Future<Output = ()> + Send + 'static,
+    {
+        let _ = self.listen.set(listener.local_addr()?);
+        let acceptor = self.acceptor()?;
+        let room = Arc::new(tokio::sync::Semaphore::new(256));
+        loop {
+            let place = room.clone().acquire_owned().await?;
+            let Ok((tcp, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let (acceptor, handle, peers) = (acceptor.clone(), handle.clone(), self.peers.clone());
+            tokio::spawn(async move {
+                let _place = place;
+                let _ = tcp.set_nodelay(true);
+                let Ok(Ok(tls)) = tokio::time::timeout(CONNECT, acceptor.accept(tcp)).await else { return };
+                let seen = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| fingerprint(c));
+                let peer = peers.read().unwrap().iter().find(|p| Some(&p.fingerprint) == seen.as_ref()).cloned();
+                if let Some(peer) = peer {
+                    handle(peer, Link(BufReader::with_capacity(1 << 18, tls.into()))).await;
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str) -> (Arc<Nodes>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oxhive-node-{name}-{}", crate::auth::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Arc::new(Nodes::load(&dir).unwrap()), dir)
+    }
+
+    async fn listen(n: &Arc<Nodes>) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = l.local_addr().unwrap().to_string();
+        let n = n.clone();
+        tokio::spawn(async move {
+            n.serve(l, |peer: Peer, mut link: Link| async move {
+                while let Ok(v) = link.receive::<Value>().await {
+                    let _ = link.reply(Ok(json!([peer.name, v]))).await;
+                }
+            })
+            .await
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn only_paired_nodes_talk_to_each_other() {
+        let ((a, da), (b, db), (c, dc)) = (node("a"), node("b"), node("c"));
+        let address = listen(&b).await;
+        let peer = |name: &str, n: &Nodes, address: Option<&String>| Peer { name: name.into(), fingerprint: n.fingerprint.clone(), address: address.cloned() };
+        let wait = Duration::from_secs(5);
+        a.pair(peer("b", &b, Some(&address))).unwrap();
+        // A trusts B, but B does not know A yet.
+        let mut denied = match a.connect(&a.peer(&b.fingerprint).unwrap()).await {
+            Ok(l) => l,
+            Err(e) => panic!("{e:#}"),
+        };
+        assert!(denied.ask(&json!(1), wait).await.is_err());
+        b.pair(peer("a", &a, None)).unwrap();
+        let mut link = a.connect(&a.peer(&b.fingerprint).unwrap()).await.unwrap();
+        assert_eq!(link.ask(&json!(1), wait).await.unwrap(), json!(["a", 1]));
+        // Somebody else answering at that address.
+        assert!(a.connect(&peer("b", &c, Some(&address))).await.is_err());
+        b.unpair(&a.fingerprint).unwrap();
+        let again = a.connect(&a.peer(&b.fingerprint).unwrap()).await;
+        assert!(match again { Ok(mut l) => l.ask(&json!(1), wait).await.is_err(), Err(_) => true }, "no longer paired");
+
+        assert_eq!(Nodes::load(&da).unwrap().fingerprint, a.fingerprint, "the identity lasts");
+        assert_eq!(Nodes::load(&da).unwrap().peer(&b.fingerprint).unwrap().name, "b");
+        assert!(a.pair(peer("me", &a, None)).is_err());
+        assert!(a.pair(peer("b", &c, None)).is_err(), "names do not repeat");
+        assert!(a.pair(Peer { fingerprint: "12".into(), ..peer("x", &c, None) }).is_err());
+        assert!(a.pair(peer("x", &c, Some(&"nowhere".to_string()))).is_err());
+        for d in [da, db, dc] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
