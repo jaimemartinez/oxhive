@@ -24,6 +24,7 @@ documents every option. Without destinations, alerts only show in the interface.
 | `backup_store` | The backups, or some record, cannot be read | 10 min |
 | `module` | The supervisor gave up on a module, it failed 3 times in a row or it does not answer | 1 min |
 | `node` | Another node of the cluster does not accept connections on its cluster port, and is not in maintenance | 2 min |
+| `audit` | The audit log of `oxhive-vm` cannot be written | 1 min |
 | `no_data` | `oxhive-vm`, the supervisor or the cluster do not answer | 2 min |
 
 - One message when it starts and one when it ends. What starts or ends within 30 seconds

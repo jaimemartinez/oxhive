@@ -574,6 +574,12 @@ impl Manager {
         }
     }
 
+    /// Also of one that is being deleted and is no longer on the list.
+    pub fn name_of(&self, id: u32) -> Option<String> {
+        let gone = || serde_json::from_slice::<Vm>(&std::fs::read(self.vm_dir(id).join("config.json")).ok()?).ok();
+        self.entry(id).ok().map(|e| e.vm()).or_else(gone).map(|v| v.settings.name)
+    }
+
     pub fn on_release(&self, f: Release) {
         let _ = self.on_release.set(f);
     }

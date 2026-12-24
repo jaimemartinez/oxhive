@@ -60,7 +60,7 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
         .iter()
         .map(|t| json!({ "id": t.id, "started": t.started, "ok": match t.state { TaskState::Running => None, s => Some(s == TaskState::Ok) } }))
         .collect();
-    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "backups": backups, "backups_error": error, "tasks": tasks })))
+    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "backups": backups, "backups_error": error, "tasks": tasks, "audit": crate::audit_api::feed(&app.tasks.audit) })))
 }
 
 /// One that is not there has no space, but it has a reason.

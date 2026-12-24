@@ -1,0 +1,86 @@
+# Audit log
+
+Who did what, when, from where and with what result. It is in "Audit", only for administrators of
+the whole node; each person sees their own recent logins in "My account".
+
+## What is recorded
+
+- Every request that changes something, by the catalogue in
+  [`actions.rs`](../crates/oxhive-vm/src/audit/actions.rs). A route without a line there is refused,
+  and a test fails.
+- Logins, failed ones too; passwords, second factors, users, tokens and paired nodes.
+- With a [company account](../README.md#company-accounts): who came in and who did not, with the
+  provider and the number it gives that person; the users that a rule creates, their access when
+  their groups change it, and the accounts linked and unlinked.
+- What somebody known asked for and was not allowed to do.
+- What Oxhive does on its own (automatic start, backups, test restores, taking away the access to a
+  machine whose number becomes free) and `oxhive-vm passwd`.
+- Consoles: one record when somebody starts looking or typing and one when they stop for two minutes.
+  Never what was typed or shown.
+- Exports of this log and recovery keys shown. Other reads are not recorded.
+
+The shutdown of the machines together with their node is only in the activity log: the server, which
+writes this one, has already stopped by then.
+
+With a token, its name is recorded, never its value. Of each request only the fields in the
+catalogue are kept: no passwords, codes, keys or initial configuration. The reason of a failure may
+quote what was sent, so it is not kept either: the page takes it from the list of tasks while it is
+still there. If somebody tries to log in with a name that does not exist, the name is not kept,
+because it is often a password typed in the wrong place.
+
+## If it cannot be written
+
+What destroys something or changes who may do what is **refused**: deleting, going back to a
+snapshot, migrating, users, tokens, second factors, the company provider, networks, storage
+locations, paired nodes, the schedule of the backups. The rest goes on, the interface shows a
+warning, the reply carries the header `x-oxhive-not-recorded`, the alerts module raises an alert, and
+once it can be written again it says how many records are missing.
+
+A sign-in with a company account that would create a user or give more access is refused too. One
+that takes access away goes on, because the opposite would be worse; so does taking away the access to
+a machine that is gone.
+
+Each action leaves a record before and another after. Without the second one, because the server or
+the node died, the result is shown as unknown.
+
+| | Waits for the disk |
+|---|---|
+| Before something that would be refused | Yes: if the power fails, it is there |
+| Everything else, and all the results | No: written at once and on disk within about a second |
+
+## Files
+
+In `audit` in the data folder, one record per line, never rewritten. Up to 64 MiB in 8 parts: when
+there is no more room the oldest part is deleted, and that is recorded too. Change it with
+`--audit-mib` (`OXHIVE_AUDIT_MIB`), and limit the age with `--audit-days` (`OXHIVE_AUDIT_DAYS`): a
+part goes when all of it is older, so records can last up to an eighth more.
+
+Failed logins, refusals and what anybody may do with their own account are written up to 100 at once
+and then one a minute for each origin. Beyond that they are only counted, so that nobody fills the
+log to push out the rest. Somebody with permission to change machines can still fill it.
+
+## What the chain proves
+
+Each line starts with a hash of itself and of the previous one.
+
+```sh
+oxhive-vm audit verify
+```
+
+It notices records that were edited, removed or moved, and an end that was cut off, and tells
+apart the last line that a crash left unfinished. The page does the same check.
+
+**It does not prove that the log is true.** Whoever is root on the node, or the user of the
+service, can write all of it again with correct hashes, and nothing in it would show. That is only
+noticed with a copy of the last hash that they cannot reach:
+
+- "Prove it later" in the page gives a line to keep. Later: `oxhive-vm audit verify --head LINE`.
+- `GET /api/audit` gives it in `head`, for a program on another machine with a token.
+- With Prometheus on another machine there is nothing to do: `oxhive_audit_records` and
+  `oxhive_audit_check` are the number of the last record and the first 48 bits of its hash. To
+  compare them: `oxhive-vm audit verify --head RECORDS:$(printf '%012x' CHECK)`. It is enough to notice
+  a rewritten log, not to resist somebody willing to spend a lot of computing on making it match.
+
+Nor does it prove that a person was at the keyboard, only that their session or token was used. Behind
+a proxy, the address is that of the proxy. What was written after the last copy of the hash is as
+trustworthy as the node.

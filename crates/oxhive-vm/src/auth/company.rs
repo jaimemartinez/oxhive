@@ -5,8 +5,11 @@
 //! keeps its access and its password, and the company account is just another way in.
 
 use super::*;
+use crate::audit::{Actor, Audit, Draft, Open, Outcome, actions};
 use crate::oidc::Config;
 use crate::users::Company;
+use axum::http::StatusCode;
+use std::sync::Arc;
 
 /// What the provider said, already checked.
 pub struct Proven {
@@ -17,12 +20,37 @@ pub struct Proven {
 }
 
 pub enum Entered {
-    /// The session, and the name if the user has just been created.
-    Ok(String, Option<String>),
+    /// The session, the name and whether the user has just been created.
+    Ok(String, String, bool),
     /// Nothing has been granted: `enter_with_code` has to follow.
     NeedsCode(String),
-    /// Disabled, or without a rule that gives them something.
-    NoAccess,
+    /// Disabled, or without a rule that gives them something. The name, if they are known.
+    NoAccess(Option<String>),
+}
+
+/// Where the changes that nobody here asked for are written down.
+pub struct Witness {
+    pub audit: Arc<Audit>,
+    pub from: Option<String>,
+}
+
+impl Witness {
+    fn begin(&self, action: &str, name: &str, who: &Company, was: Option<&Access>, next: &Access) -> Open {
+        let mut d = Draft { from: self.from.clone(), ..Draft::new(action, Actor::System) }.field("name", name);
+        d = crate::audit_api::company(d, who);
+        for (role, vms, a) in was.map(|a| ("was.role", "was.vms", a)).into_iter().chain([("access.role", "access.vms", next)]) {
+            d = d.field(role, json!(a.role)).field(vms, json!(a.vms));
+        }
+        self.audit.begin_now(d, true)
+    }
+}
+
+fn unrecorded() -> Error {
+    Error { status: StatusCode::SERVICE_UNAVAILABLE, message: "It could not be recorded in the audit log".into() }
+}
+
+fn ended<T>(r: &Result<T>) -> Outcome {
+    if r.is_ok() { Outcome::Ok } else { Outcome::Failed }
 }
 
 fn same(u: &User, who: &Company) -> bool {
@@ -50,40 +78,55 @@ impl Auth {
     }
 
     /// `revision` is that of the configuration the proof was checked against.
-    pub fn enter(&self, p: &Proven, revision: u64) -> Result<Entered> {
+    pub fn enter(&self, p: &Proven, revision: u64, log: &Witness) -> Result<Entered> {
         let mut s = self.state();
         let config = self.oidc.current(revision)?;
         let access = config.access(&p.groups);
         let known = s.users.iter().find(|(_, u)| same(u, &p.who)).map(|(n, u)| (n.clone(), u.clone()));
         let (name, created) = match known {
-            Some((_, u)) if u.disabled => return Ok(Entered::NoAccess),
+            Some((name, u)) if u.disabled => return Ok(Entered::NoAccess(Some(name))),
             Some((name, u)) => {
                 let next = if u.managed() { access.clone().unwrap_or_else(Access::nothing) } else { u.access.clone() };
                 if u.access != next || u.company.as_ref() != Some(&p.who) {
-                    s.edit(&self.file, |users| {
+                    let entry = (u.access != next).then(|| log.begin(actions::ACCESS_BY_RULE, &name, &p.who, Some(&u.access), &next));
+                    // Without a record nothing is given, but what they lost is taken away.
+                    if entry.as_ref().is_some_and(|e| e.seq.is_none()) && next.and(&u.access) != next {
+                        return Err(unrecorded());
+                    }
+                    let done = s.edit(&self.file, |users| {
                         let u = user(users, &name)?;
                         (u.access, u.company) = (next, Some(p.who.clone()));
                         Ok(())
-                    })?;
+                    });
+                    if let Some(e) = entry {
+                        e.finish_now(ended(&done), None, None, Default::default());
+                    }
+                    done?;
                 }
                 if u.managed() && access.is_none() {
                     s.end_sessions(&name, None);
-                    return Ok(Entered::NoAccess);
+                    return Ok(Entered::NoAccess(Some(name)));
                 }
-                (name, None)
+                (name, false)
             }
             None => {
-                let Some(access) = access else { return Ok(Entered::NoAccess) };
+                let Some(access) = access else { return Ok(Entered::NoAccess(None)) };
                 let name = free_name(&s.users, &p.name);
-                s.edit(&self.file, |users| {
+                let entry = log.begin(actions::BY_RULE, &name, &p.who, None, &access);
+                if entry.seq.is_none() {
+                    return Err(unrecorded());
+                }
+                let done = s.edit(&self.file, |users| {
                     users.insert(name.clone(), User { company: Some(p.who.clone()), ..User::new(String::new(), access) });
                     Ok(())
-                })?;
-                (name.clone(), Some(name))
+                });
+                entry.finish_now(ended(&done), None, None, Default::default());
+                done?;
+                (name, true)
             }
         };
         Ok(match self.grant(&mut s, &name, "", config.session_secs(), true)? {
-            Login::Ok(token) => Entered::Ok(token, created),
+            Login::Ok(token) => Entered::Ok(token, name, created),
             Login::NeedsCode => Entered::NeedsCode(name),
         })
     }
@@ -169,7 +212,8 @@ mod tests {
         let data = std::env::temp_dir().join(format!("oxhive-company-{}", random_hex(6).unwrap()));
         std::fs::create_dir_all(&data).unwrap();
         let (auth, _) = Auth::load(&data).unwrap();
-        let by = Identity { user: "admin".into(), access: Access::nothing(), session: None };
+        let by = Identity { user: "admin".into(), access: Access::nothing(), session: None, token: None };
+        let log = Witness { audit: Audit::new(data.join("audit")), from: None };
         let who = Company { issuer: "https://idp".into(), subject: "1".into(), label: "ana".into() };
         for (hours, secs) in [(2, 2 * 3600), (12, SESSION_SECS), (99, SESSION_SECS)] {
             let config = serde_json::json!({ "enabled": true, "name": "x", "issuer": "https://idp", "client_id": "x", "address": "https://x", "claim": "groups",
@@ -177,14 +221,14 @@ mod tests {
             auth.set_company(Some(serde_json::from_value(config).unwrap()), &by).unwrap();
             let p = Proven { who: who.clone(), name: "ana".into(), groups: vec!["staff".into()] };
             let revision = auth.oidc.revision();
-            let Ok(Entered::Ok(token, _)) = auth.enter(&p, revision) else { panic!() };
+            let Ok(Entered::Ok(token, ..)) = auth.enter(&p, revision, &log) else { panic!() };
             assert!(auth.by_session(&token).is_some());
             let key = digest(&token);
             let left = auth.state().sessions[&key].expires - now();
             assert!(left.abs_diff(secs) < 30, "{hours}: {left}");
             auth.state().sessions.get_mut(&key).unwrap().expires = now();
             assert!(auth.by_session(&token).is_none());
-            assert!(auth.enter(&p, revision + 1).is_err(), "checked against other settings");
+            assert!(auth.enter(&p, revision + 1, &log).is_err(), "checked against other settings");
         }
         std::fs::remove_dir_all(&data).unwrap();
     }

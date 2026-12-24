@@ -1,5 +1,7 @@
 pub mod agent;
 pub mod api;
+pub mod audit;
+pub mod audit_api;
 pub mod auth;
 pub mod error;
 pub mod manager;

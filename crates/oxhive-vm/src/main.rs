@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use oxhive_vm::{api, auth, manager::{Limits, Manager, Places}, modules::Modules, networks::Net, qemu::{self, Tools}, tasks::Tasks, tls};
+use oxhive_vm::{api, audit::{self, Audit, Limits}, audit_api, auth, manager::{self, Manager, Places}, modules::Modules, networks::Net, qemu::{self, Tools}, tasks::Tasks, tls};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,6 +77,12 @@ enum Cmd {
         net: String,
         #[arg(long, env = "OXHIVE_NET_TOKEN_FILE")]
         net_token_file: Option<PathBuf>,
+        /// Most that the audit log takes, in MiB: the oldest part goes when there is no room
+        #[arg(long, env = "OXHIVE_AUDIT_MIB", default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..=1 << 20))]
+        audit_mib: u64,
+        /// Days that the audit log is kept (default: while there is room)
+        #[arg(long, env = "OXHIVE_AUDIT_DAYS", value_parser = clap::value_parser!(u32).range(1..=36500))]
+        audit_days: Option<u32>,
         /// Shut down cleanly when standard input closes
         #[arg(long)]
         supervised: bool,
@@ -101,6 +107,21 @@ enum Cmd {
         /// Also turn off the second factor, for someone who lost it
         #[arg(long)]
         drop_second_factor: bool,
+    },
+    /// Look at the audit log, also while the server runs
+    Audit {
+        #[command(subcommand)]
+        command: AuditCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// Check that no record was changed or removed; fails if so
+    Verify {
+        /// Last record kept somewhere else, as NUMBER:HASH: the log must still have it
+        #[arg(long, value_parser = audit_api::parse_head)]
+        head: Option<audit::Head>,
     },
 }
 
@@ -193,7 +214,7 @@ async fn main() -> Result<()> {
             let tools = Tools { system: PathBuf::new(), img: PathBuf::new(), uefi: None, secure: None, swtpm: None };
             let manager = Manager::new(data.clone(), data.join("backups"), tools, vec![])?;
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
-            manager.leave_with_node(&tasks, Limits { each: Duration::from_secs(each), all: Duration::from_secs(all) }).await;
+            manager.leave_with_node(&tasks, manager::Limits { each: Duration::from_secs(each), all: Duration::from_secs(all) }).await;
             println!("Done.");
         }
         Cmd::Passwd { user, drop_second_factor } => {
@@ -202,10 +223,16 @@ async fn main() -> Result<()> {
             eprintln!("New password (it will be visible as you type):");
             let mut p = String::new();
             std::io::stdin().read_line(&mut p)?;
-            auth::set_password(&data, &user, p.trim_end_matches(['\r', '\n']), drop_second_factor).map_err(|e| anyhow::anyhow!(e.message))?;
+            let linked = oxhive_vm::users::load(&data)?.is_some_and(|u| u.get(&user).is_some_and(|u| u.company.is_some()));
+            let fields = [("name", user.as_str().into()), ("drop_second_factor", drop_second_factor.into()), ("unlinks_company_account", linked.into())];
+            let change = || auth::set_password(&data, &user, p.trim_end_matches(['\r', '\n']), drop_second_factor);
+            audit_api::from_command(&Audit::new(data.join("audit")), "cli.passwd", &fields, change).map_err(|e| anyhow::anyhow!(e.message))?;
             eprintln!("Password changed; the API tokens of {user} are revoked.");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, supervised } => {
+        Cmd::Audit { command: AuditCmd::Verify { head } } => {
+            anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
+        }
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
@@ -225,6 +252,12 @@ async fn main() -> Result<()> {
                 Err(_) => Net::Socket(net.into()),
             });
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
+            let audit = tasks.audit.clone();
+            audit.limit(Limits { total: audit_mib << 20, days: audit_days });
+            audit_api::know_names(&audit, &manager);
+            let started = audit::Draft::new("server.start", audit::Actor::System).field("version", env!("CARGO_PKG_VERSION"));
+            audit.event(started, audit::Outcome::Ok).await;
+            tokio::spawn(audit.clone().tend());
             let monitor = tokio::spawn(manager.clone().monitor());
             tokio::spawn(manager.clone().watch_ports());
             tokio::spawn(manager.clone().follow_guests());
@@ -278,6 +311,8 @@ async fn main() -> Result<()> {
             watch.abort();
             moves.abort();
             manager.disconnect().await;
+            audit.event_now(audit::Draft::new("server.stop", audit::Actor::System), audit::Outcome::Ok);
+            audit.close();
             drop(lock);
         }
     }

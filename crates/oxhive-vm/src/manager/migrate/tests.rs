@@ -361,10 +361,11 @@ async fn carry_wire(mut a: tokio::net::TcpStream, to: u16, mut state: watch::Rec
 }
 
 #[track_caller]
+// Longer than any limit of a move, so that one that gets stuck fails with its own message.
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let since = Instant::now();
     while !f() {
-        assert!(since.elapsed() < Duration::from_secs(90), "waited too long until {what}");
+        assert!(since.elapsed() < Duration::from_secs(240), "waited too long until {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }

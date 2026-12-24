@@ -400,6 +400,18 @@ impl Server {
         self.back(3, &r.cookie("oxhive_signin").unwrap(), &self.idp.person(r.body["url"].as_str().unwrap(), who)).await
     }
 
+    /// What was recorded, once nothing is under way.
+    async fn log(&self, filter: &str) -> Vec<Value> {
+        loop {
+            let v = self.get(&self.admin, &format!("/audit?{filter}")).await;
+            let items = v["items"].as_array().unwrap();
+            if items.iter().all(|e| e["result"] != "running") {
+                return items.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn check(&self, change: impl FnOnce(&mut Value)) -> HashMap<String, (String, String)> {
         let mut c = self.config();
         change(&mut c);
@@ -883,6 +895,129 @@ async fn the_next_machine_with_the_same_id_is_not_in_the_old_rule() {
         assert_eq!(s.call(&session, "GET", "/vms/100", None).await.status, 404);
     }
     assert_eq!(s.get(&s.admin, "/oidc").await["config"]["rules"], json!([rule("staff", "administrator", json!([]))]));
+    let e = &s.log("action=vm.forget_access").await[0];
+    assert_eq!(e["text"], "Oxhive withdrew the access given to machine 100 one, because its number can be used again");
+    assert_eq!((&e["fields"], &e["result"], &e["actor"]["kind"]), (&json!({ "users": ["ana"], "rules": 1 }), &json!("ok"), &json!("system")));
+}
+
+#[tokio::test]
+async fn the_audit_log_tells_who_came_and_never_with_what() {
+    let start = std::time::Instant::now();
+    let mut s = Server::new().await;
+    let mut secrets = vec![SECRET.to_string(), "only%2Ffor".into()];
+    let mut enter = async |s: &Server, who: Value| {
+        let (url, cookie) = s.leave("#/").await;
+        let answer = s.idp.person(&url, who);
+        secrets.extend(Url::parse(&url).unwrap().query_pairs().filter(|(k, _)| ["state", "nonce", "code_challenge"].contains(&&**k)).map(|(_, v)| v.into_owned()));
+        secrets.push(answer["code"].clone());
+        secrets.push(cookie.split_once('=').unwrap().1.into());
+        let r = s.back(3, &cookie, &answer).await;
+        secrets.extend(r.session().map(|c| c.split_once('=').unwrap().1.to_string()));
+        s.back(3, &cookie, &answer).await;
+        r
+    };
+    enter(&s, person("ana", json!(["ops"]))).await;
+    enter(&s, person("ana", json!(["staff"]))).await;
+    enter(&s, person("ana", json!([]))).await;
+    let hostile = format!("x\r\n{{\"seq\":1}}\u{202e}{}", "y".repeat(180));
+    enter(&s, person(&hostile, json!([]))).await;
+    s.idp.lie(|l| l.sign = Sign::Stranger);
+    enter(&s, person("ana", json!(["ops"]))).await;
+    s.idp.lie(|_| {});
+    // What the provider or the browser say of an error is not repeated either.
+    let (url, cookie) = s.leave("#/").await;
+    let mut answer = s.idp.person(&url, person("ana", json!([])));
+    answer.insert("error".into(), "ZZMARKZZ".into());
+    s.back(3, &cookie, &answer).await;
+
+    let lee = s.local_user("lee", "viewer").await;
+    s.link(&lee, person("lee", json!([]))).await;
+    s.link(&s.local_user("eve", "viewer").await, person("lee", json!([]))).await;
+    let secret = s.call(&lee, "POST", "/account/totp", Some(json!({ "password": PASSWORD }))).await.body["secret"].as_str().unwrap().to_string();
+    let recovery = s.call(&lee, "PUT", "/account/totp", Some(json!({ "code": totp::code(&secret, totp::step(now())).unwrap() }))).await.body["recovery"].clone();
+    let (url, cookie) = s.leave("#/").await;
+    s.back(3, &cookie, &s.idp.person(&url, person("lee", json!([])))).await;
+    for code in ["ZZMARKZZ", recovery[0].as_str().unwrap()] {
+        s.call(&cookie, "POST", "/login/company/code", Some(json!({ "code": code }))).await;
+    }
+    s.call(&lee, "PUT", "/account/password", Some(json!({ "current": PASSWORD, "new": "another one for tests" }))).await;
+    assert_eq!(s.call(&s.admin, "DELETE", "/oidc", None).await.status, 204);
+
+    let all = s.log("").await;
+    let text = |e: &Value| format!("{}{}", e["text"].as_str().unwrap(), e["fields"]["why"].as_str().map(|w| format!(": {w}")).unwrap_or_default());
+    let mut texts: Vec<_> = all.iter().map(text).collect();
+    texts.reverse();
+    let again = "Somebody could not log in with the company account: expired or begun in another browser";
+    assert_eq!(texts, [
+        "admin logged in", "admin changed the settings of the company account",
+        "Oxhive created user ana as operator for a company account", "ana logged in with the company account", again,
+        "Oxhive changed the access of user ana by the groups of the company account", "ana logged in with the company account", again,
+        "Oxhive changed the access of user ana by the groups of the company account", "Somebody as ana could not log in with the company account: disabled or without a rule", again,
+        "Somebody could not log in with the company account: disabled or without a rule", again,
+        "Somebody could not log in with the company account: not accepted", again,
+        "Somebody could not log in with the company account: refused by the provider",
+        "admin created user lee as viewer", "lee logged in", "lee started linking their user to the company account", "lee linked their user to a company account",
+        "admin created user eve as viewer", "eve logged in", "eve started linking their user to the company account", "eve could not link their user to a company account: linked to another user",
+        "lee started setting up their second factor", "lee turned on their second factor",
+        "Somebody as lee was recognised by the company account and was asked for the code",
+        "Somebody as lee could not log in with the company account: wrong code", "lee logged in with the company account",
+        "lee changed their own password", "admin removed the settings of the company account",
+    ]);
+    let at = |t: &str| &all[all.len() - 1 - texts.iter().position(|x| x.starts_with(t)).unwrap()];
+    let made = at("Oxhive created user ana");
+    assert_eq!((&made["fields"]["issuer"], &made["fields"]["subject"], &made["from"]), (&json!(s.idp.url), &json!("ana"), &json!("127.0.0.3")));
+    let less = &at("Oxhive changed the access")["fields"];
+    assert_eq!((&less["was.role"], &less["access.role"], &less["access.vms"]), (&json!("operator"), &json!("viewer"), &json!(null)));
+    let set = &at("admin changed the settings")["fields"];
+    assert_eq!((&set["client_secret"], &set["issuer"], &set["rules.*.group"], &set["rules.*.access.role"]), (&json!(true), &json!(s.idp.url), &json!(["ops", "staff"]), &json!(["operator", "viewer"])));
+    assert_eq!(at("lee changed their own password")["fields"]["unlinks_company_account"], true);
+    let odd = at("Somebody could not log in with the company account: disabled")["fields"]["subject"].as_str().unwrap();
+    assert!(odd.starts_with("x\\u{d}\\u{a}{\"seq\":1}\\u{202e}yy") && odd.len() < 260, "{odd}");
+    let files: String = std::fs::read_dir(s.data.join("audit")).unwrap().map(|f| String::from_utf8_lossy(&std::fs::read(f.unwrap().path()).unwrap()).into_owned()).collect();
+    secrets.extend([secret, "ZZMARKZZ".into(), PASSWORD.into(), cookie.split_once('=').unwrap().1.into()]);
+    secrets.extend(recovery.as_array().unwrap().iter().map(|c| c.as_str().unwrap().into()));
+    for secret in &secrets {
+        assert!(secret.len() > 7 && !files.contains(secret.as_str()), "{}", files.lines().find(|l| l.contains(secret.as_str())).unwrap_or("too short to look for"));
+    }
+
+    // They fill neither the disk nor the page: a hundred at once and then one a minute.
+    s.set(|_| {}).await;
+    for _ in 0..150 {
+        s.back(4, "", &HashMap::from([("state".into(), "made up".into())])).await;
+    }
+    let kept = s.log("action=session.login&result=failed&limit=500").await.len() as u64;
+    assert!(kept <= 100 + start.elapsed().as_secs() / 60, "{kept}");
+    s.admin.clear();
+}
+
+#[tokio::test]
+async fn without_a_record_the_company_account_gives_nothing() {
+    let s = Server::new().await;
+    s.enters(person("ana", json!(["ops"]))).await;
+    let lee = s.local_user("lee", "viewer").await;
+    drop(lee);
+    let data = std::env::temp_dir().join(format!("oxhive-oidc-{}", auth::random_hex(6).unwrap()));
+    std::fs::create_dir_all(&data).unwrap();
+    for f in ["users.json", "oidc.json"] {
+        std::fs::copy(s.data.join(f), data.join(f)).unwrap();
+    }
+    std::fs::write(data.join("audit"), "in the way").unwrap();
+    let mut b = Server { app: open(&data).0, idp: s.idp.clone(), data, admin: String::new(), admin_password: s.admin_password.clone() };
+    b.admin = b.login("admin", &b.admin_password).await;
+    let role = async || b.get(&b.admin, "/users").await[1]["access"]["role"].clone();
+    b.refused(person("new", json!(["staff"])), "failed").await;
+    assert_eq!(b.names().await, ["admin", "ana", "lee"]);
+    b.enters(person("ana", json!(["ops"]))).await;
+    // What they lose is taken away all the same, and is not given back.
+    b.enters(person("ana", json!(["staff"]))).await;
+    assert_eq!(role().await, "viewer");
+    b.refused(person("ana", json!(["ops"])), "failed").await;
+    assert_eq!(role().await, "viewer");
+    let lee = b.login("lee", PASSWORD).await;
+    assert_eq!(b.link(&lee, person("lee", json!([]))).await.location, "/#/signin/failed");
+    assert_eq!(b.get(&lee, "/me").await["company"], json!(null));
+    assert_eq!(b.call(&b.admin, "DELETE", "/oidc", None).await.status, 503);
+    b.refused(person("eve", json!([])), "noaccess").await;
 }
 
 #[tokio::test]

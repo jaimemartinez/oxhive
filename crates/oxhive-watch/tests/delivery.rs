@@ -243,7 +243,7 @@ async fn mail_travels_encrypted_or_not_at_all() {
 
 fn observation(at: u64, status: &str) -> Observation {
     let vm = Vm { id: 100, name: "web".into(), status: status.into(), cores: 1, memory: 1, disks: 1, ..Vm::default() };
-    let feed = Feed { node: Node { hostname: Some("hive1".into()), ..Node::default() }, stores: vec![], vms: vec![vm], backups: Some(Backups::default()), backups_error: None, tasks: vec![] };
+    let feed = Feed { node: Node { hostname: Some("hive1".into()), ..Node::default() }, stores: vec![], vms: vec![vm], backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None };
     Observation { at, vm: Reading::Ok(feed), supervisor: Reading::Absent, cluster: Reading::Absent }
 }
 

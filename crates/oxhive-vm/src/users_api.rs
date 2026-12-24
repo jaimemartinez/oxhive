@@ -1,6 +1,8 @@
 //! What each route demands, checked in a single place, and the routes about users.
 
 use crate::api::App;
+use crate::audit;
+use crate::audit_api::{Asked, address};
 use crate::auth::{Auth, Identity};
 use crate::error::{Error, Result};
 use crate::tasks::Task;
@@ -49,6 +51,11 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/account/tokens", Session),
     ("POST", "/account/tokens", Session),
     ("DELETE", "/account/tokens/{token}", Session),
+    ("GET", "/account/sign-ins", Session),
+    // It tells what everybody does.
+    ("GET", "/audit", Node(Administrator)),
+    ("GET", "/audit/verify", Node(Administrator)),
+    ("GET", "/audit/export", Node(Administrator)),
     ("POST", "/account/company", Session),
     ("DELETE", "/account/company", Session),
     ("GET", "/users", Need::Users),
@@ -197,10 +204,14 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
     let method = if req.method() == "HEAD" { "GET" } else { req.method().as_str() };
     let path = path.as_str().strip_prefix("/api").unwrap_or_default();
     let need = RULES.iter().find(|(m, p, _)| *m == method && *p == path).map(|(_, _, n)| n);
+    let (from, method) = (address(&req), method.to_string());
+    let asked = Asked { app: &app, who: &who, method: &method, path, params: &params, from };
     if let Err(e) = check(&app, &who, need, param).await {
+        asked.refused(&e).await;
         return e.into_response();
     }
-    ME.scope(Arc::new(who), next.run(req)).await
+    let me = Arc::new(who.clone());
+    asked.recorded(matches!(need, Some(Known | Session)), req, |req| ME.scope(me, next.run(req))).await
 }
 
 /// What a user does not see answers exactly like what does not exist.
@@ -256,6 +267,8 @@ pub async fn node(State(app): State<App>) -> Json<Value> {
     let mut v = app.manager.node();
     if !me().access.everywhere() {
         (v["cpu_percent"], v["memory_used"]) = (Value::Null, Value::Null);
+    } else {
+        v["audit_failing"] = json!(app.tasks.audit.failing().is_some());
     }
     Json(v)
 }
@@ -361,6 +374,7 @@ pub struct NewPassword {
 }
 
 pub async fn change_password(State(app): State<App>, ConnectInfo(addr): Address, Json(b): Json<NewPassword>) -> Result<StatusCode> {
+    note_unlinks(&app, &me().user);
     change(&app, move |auth, me| Ok(("change own password".into(), auth.change_password(addr.ip(), me, &b.current, &b.new)?))).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -425,6 +439,9 @@ pub async fn create_token(State(app): State<App>, ConnectInfo(addr): Address, Js
 }
 
 pub async fn revoke_token(State(app): State<App>, Path(id): Path<String>) -> Result<StatusCode> {
+    if let Some(t) = app.auth.tokens(&me().user).iter().find(|t| t["id"] == id) {
+        audit::note("name", t["name"].clone());
+    }
     change(&app, move |auth, me| Ok((format!("revoke API token {}", auth.revoke_token(&me.user, &id)?), ()))).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -464,10 +481,20 @@ fn not_mine(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A new password also takes away the company account.
+fn note_unlinks(app: &App, user: &str) {
+    if app.auth.linked(user) {
+        audit::note("unlinks_company_account", true);
+    }
+}
+
 pub async fn update_user(State(app): State<App>, Path(name): Path<String>, Json(b): Json<UserChange>) -> Result<StatusCode> {
     check_vms(&app, &me().access, &b.access)?;
     if b.password.is_some() {
         not_mine(&name)?;
+    }
+    if b.password.is_some() || b.disabled {
+        note_unlinks(&app, &name);
     }
     change(&app, move |auth, _| Ok((format!("change user {name}"), auth.update_user(&name, b.access, b.disabled, b.password.as_deref())?))).await?;
     Ok(StatusCode::NO_CONTENT)

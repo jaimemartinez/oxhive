@@ -27,4 +27,4 @@ translated directly, that file will keep its MIT license notice.
 ## One necessary difference
 
 In WordJS, auditing never blocks an operation. In Oxhive, destructive or permission-related
-actions will fail if they cannot be recorded.
+actions fail if they cannot be recorded: see [AUDIT.md](AUDIT.md).

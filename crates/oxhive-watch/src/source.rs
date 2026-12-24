@@ -88,6 +88,15 @@ pub struct Task {
     pub ok: Option<bool>,
 }
 
+/// The audit log, in short.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Audit {
+    pub records: u64,
+    /// The first 48 bits of the hash of the last record.
+    pub check: u64,
+    pub failing: bool,
+}
+
 /// What `oxhive-vm` tells: see `src/watch.rs` there.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Feed {
@@ -97,6 +106,8 @@ pub struct Feed {
     pub backups: Option<Backups>,
     pub backups_error: Option<String>,
     pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub audit: Option<Audit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

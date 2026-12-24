@@ -1,0 +1,282 @@
+//! The catalogue: what is recorded of each route, and how it is told.
+
+use super::{Entry, clean};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Class {
+    /// Destroys something or changes who may do what: without a record on disk it is refused.
+    Strict,
+    /// If it cannot be recorded it goes on, with a warning.
+    Normal,
+    /// Looked at or typed on many times in a row: one record when it starts and one when it ends.
+    Watched,
+    /// Not recorded, because it changes nothing.
+    Quiet,
+}
+use Class::{Normal, Quiet, Strict, Watched};
+
+pub struct Action {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub class: Class,
+    pub id: &'static str,
+    /// "ana could not ..."
+    pub todo: &'static str,
+    /// "ana ..."
+    pub done: &'static str,
+    /// What is kept of the body, and nothing else of it: `a.b`, `*` for each one in a list, and
+    /// a final `?` to say only whether it was there. Never free text or anything secret.
+    pub body: &'static [&'static str],
+}
+
+const fn a(method: &'static str, path: &'static str, class: Class, id: &'static str, todo: &'static str, done: &'static str, body: &'static [&'static str]) -> Action {
+    Action { method, path, class, id, todo, done, body }
+}
+const fn quiet(method: &'static str, path: &'static str) -> Action {
+    a(method, path, Quiet, "", "", "", &[])
+}
+
+const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?"];
+
+/// Each route that changes something needs its line, or it is refused. `{vm}` is the machine;
+/// the rest, parameters of the route and fields. A value in the place of `{action}` goes first.
+pub const ACTIONS: &[Action] = &[
+    a("POST", "/logout", Normal, "session.logout", "log out", "logged out", &[]),
+    a("PUT", "/account/password", Strict, "account.password", "change their own password", "changed their own password", &[]),
+    a("POST", "/account/totp", Normal, "account.factor_begin", "start setting up their second factor", "started setting up their second factor", &[]),
+    a("PUT", "/account/totp", Strict, "account.factor_on", "turn on their second factor", "turned on their second factor", &[]),
+    a("DELETE", "/account/totp", Strict, "account.factor_off", "turn off their second factor", "turned off their second factor", &[]),
+    a("POST", "/account/tokens", Strict, "token.create", "create the API token {name}", "created the API token {name}", &["name", "days", "access.role", "access.vms"]),
+    a("DELETE", "/account/tokens/{token}", Strict, "token.revoke", "revoke the API token {name}", "revoked the API token {name}", &[]),
+    a("POST", "/users", Strict, "user.create", "create user {name}", "created user {name} as {access.role}", &["name", "access.role", "access.vms"]),
+    a("PUT", "/users/{name}", Strict, "user.update", "change user {name}", "changed user {name}", &["access.role", "access.vms", "disabled", "password?"]),
+    a("DELETE", "/users/{name}", Strict, "user.delete", "delete user {name}", "deleted user {name}", &[]),
+    a("DELETE", "/users/{name}/company", Strict, "user.company_unlink", "unlink user {name} from the company account", "unlinked user {name} from the company account", &[]),
+    a("POST", "/account/company", Normal, "account.company_begin", "start linking their user to the company account", "started linking their user to the company account", &[]),
+    a("DELETE", "/account/company", Strict, "account.company_unlink", "unlink their user from the company account", "unlinked their user from the company account", &[]),
+    // The addresses are noted once checked: what somebody types there could have a password.
+    a("PUT", "/oidc", Strict, "company.change", "change the settings of the company account", "changed the settings of the company account", &["enabled", "name", "client_id", "client_secret?", "scopes", "claim", "session_hours", "rules.*.group", "rules.*.access.role", "rules.*.access.vms"]),
+    a("DELETE", "/oidc", Strict, "company.remove", "remove the settings of the company account", "removed the settings of the company account", &[]),
+    a("POST", "/oidc/check", Normal, "company.check", "try the settings of the company account", "tried the settings of the company account", &[]),
+    a("POST", "/storage", Strict, "storage.add", "add the storage location {name}", "added the storage location {name}", &["name", "path"]),
+    a("DELETE", "/storage/{name}", Strict, "storage.remove", "remove the storage location {name}", "removed the storage location {name}", &[]),
+    a("DELETE", "/users/{name}/totp", Strict, "user.factor_off", "turn off the second factor of {name}", "turned off the second factor of {name}", &[]),
+    a("PUT", "/cluster/nodes/{id}/maintenance", Normal, "node.maintenance", "change the maintenance of node {id}", "changed the maintenance of node {id}", &["active"]),
+    a("PUT", "/networks", Strict, "network.change", "change the networks", "changed the networks", &["accept_risk"]),
+    quiet("POST", "/networks/preview"),
+    a("POST", "/networks/confirm", Normal, "network.confirm", "keep the network change", "kept the network change", &[]),
+    // Never refused: it is the way back.
+    a("POST", "/networks/revert", Normal, "network.revert", "undo the network change", "undid the network change", &[]),
+    quiet("POST", "/networks/explain"),
+    a("POST", "/alerts/silences", Normal, "alert.silence", "silence the alert {target}", "silenced the alert {target} for {minutes} minutes", &["target", "minutes"]),
+    a("DELETE", "/alerts/silences/{id}", Normal, "alert.unsilence", "end silence {id}", "ended silence {id}", &[]),
+    a("POST", "/alerts/{key}/accept", Normal, "alert.accept", "accept the alert {key}", "accepted the alert {key}", &[]),
+    a("POST", "/alerts/destinations/{name}/test", Normal, "alert.test", "send a test alert to {name}", "sent a test alert to {name}", &[]),
+    a("POST", "/vms", Normal, "vm.create", "create machine {settings.name}", "created machine {new} {settings.name}", &["id", "settings.name", "settings.cores", "settings.memory_mib", "settings.iso", "disks.*.size_gib", "disks.*.location"]),
+    a("PUT", "/vms/{id}", Normal, "vm.update", "configure machine {vm}", "configured machine {vm}", SETTINGS),
+    a("DELETE", "/vms/{id}", Strict, "vm.delete", "delete machine {vm}", "deleted machine {vm}", &[]),
+    a("POST", "/vms/{id}/power/start", Normal, "vm.start", "start machine {vm}", "started machine {vm}", &[]),
+    a("POST", "/vms/{id}/power/stop", Normal, "vm.stop", "force machine {vm} to stop", "forced machine {vm} to stop", &[]),
+    a("POST", "/vms/{id}/power/shutdown", Normal, "vm.shutdown", "shut down machine {vm}", "shut down machine {vm}", &[]),
+    a("POST", "/vms/{id}/power/reset", Normal, "vm.reset", "reset machine {vm}", "reset machine {vm}", &[]),
+    a("POST", "/vms/{id}/power/pause", Normal, "vm.pause", "pause machine {vm}", "paused machine {vm}", &[]),
+    a("POST", "/vms/{id}/power/resume", Normal, "vm.resume", "resume machine {vm}", "resumed machine {vm}", &[]),
+    a("POST", "/vms/{id}/power/{action}", Normal, "vm.power", "send “{action}” to machine {vm}", "sent “{action}” to machine {vm}", &[]),
+    a("POST", "/vms/{id}/clone", Normal, "vm.clone", "copy machine {vm} to {name}", "copied machine {vm} to {new} {name}", &["id", "name", "linked", "locations"]),
+    a("POST", "/vms/{id}/clone/cancel", Normal, "vm.clone_cancel", "cancel the copy of machine {vm}", "cancelled the copy of machine {vm}", &[]),
+    a("POST", "/vms/{id}/migrate", Strict, "vm.migrate", "move machine {vm} to {to}", "moved machine {vm} to {to}", &["node", "limit_mib"]),
+    quiet("POST", "/vms/{id}/migrate/check"),
+    a("POST", "/vms/{id}/migrate/cancel", Normal, "vm.migrate_cancel", "cancel the migration of machine {vm}", "cancelled the migration of machine {vm}", &[]),
+    a("POST", "/moves/{id}/decide", Strict, "vm.migrate_decide", "settle the migration {id} by hand", "settled the migration {id} by hand", &["here"]),
+    a("POST", "/nodes", Strict, "node.pair", "pair this node with {name}", "paired this node with {name}", &["name", "fingerprint", "address"]),
+    a("DELETE", "/nodes/{fingerprint}", Strict, "node.unpair", "unpair node {name}", "unpaired node {name}", &[]),
+    a("PUT", "/vms/{id}/template", Normal, "vm.template", "change whether machine {vm} is a template", "changed whether machine {vm} is a template", &["active"]),
+    a("PUT", "/vms/{id}/guest", Normal, "vm.guest", "change the initial configuration of machine {vm}", "changed the initial configuration of machine {vm}", &[]),
+    a("POST", "/vms/{id}/trim", Normal, "vm.trim", "release the unused space of machine {vm}", "released the unused space of machine {vm}", &[]),
+    a("PUT", "/vms/{id}/security", Strict, "vm.security", "change Secure Boot and TPM of machine {vm}", "changed Secure Boot and TPM of machine {vm}", &["secure_boot", "tpm"]),
+    a("PUT", "/imports/{name}", Normal, "image.upload", "upload the image {name}", "uploaded the image {name}", &[]),
+    a("POST", "/imports/{name}", Normal, "image.import", "import the image {name}", "imported the image {name} as machine {new}", &["id", "cores", "memory_mib", "location"]),
+    a("DELETE", "/imports/{name}", Strict, "image.delete", "delete the image {name}", "deleted the image {name}", &[]),
+    a("POST", "/imports/{name}/cancel", Normal, "image.cancel", "cancel the import of {name}", "cancelled the import of {name}", &[]),
+    a("POST", "/vms/{id}/disks", Normal, "disk.add", "add a disk to machine {vm}", "added a disk of {size_gib} GiB to machine {vm}", &["size_gib", "bus", "location"]),
+    a("POST", "/vms/{id}/disks/{index}/resize", Normal, "disk.resize", "grow disk {index} of machine {vm}", "grew disk {index} of machine {vm} to {size_gib} GiB", &["size_gib"]),
+    a("POST", "/vms/{id}/disks/{index}/move", Normal, "disk.move", "move disk {index} of machine {vm} to another location", "moved disk {index} of machine {vm} to another location", &["location"]),
+    a("POST", "/vms/{id}/move/cancel", Normal, "disk.move_cancel", "cancel moving a disk of machine {vm}", "cancelled moving a disk of machine {vm}", &[]),
+    a("POST", "/vms/{id}/snapshots", Normal, "snapshot.create", "create snapshot {name} of machine {vm}", "created snapshot {name} of machine {vm}", &["name"]),
+    a("DELETE", "/vms/{id}/snapshots/{name}", Strict, "snapshot.delete", "delete snapshot {name} of machine {vm}", "deleted snapshot {name} of machine {vm}", &[]),
+    a("POST", "/vms/{id}/snapshots/{name}/rollback", Strict, "snapshot.restore", "return machine {vm} to snapshot {name}", "returned machine {vm} to snapshot {name}", &[]),
+    a("POST", "/vms/{id}/backups", Normal, "backup.create", "back up machine {vm}", "backed up machine {vm}", &[]),
+    a("POST", "/vms/{id}/backups/cancel", Normal, "backup.cancel", "cancel the backup of machine {vm}", "cancelled the backup of machine {vm}", &[]),
+    a("PUT", "/backups/policy", Strict, "backup.policy", "change the automatic backups", "changed the automatic backups", &["every_hours", "keep"]),
+    a("DELETE", "/backups/{backup}", Strict, "backup.delete", "delete backup {backup}", "deleted backup {backup}", &[]),
+    a("POST", "/backups/{backup}/verify", Normal, "backup.verify", "verify backup {backup}", "verified backup {backup}", &[]),
+    a("POST", "/backups/{backup}/restore", Normal, "backup.restore", "restore backup {backup}", "restored backup {backup} as machine {new}", &["id", "new_address", "locations"]),
+    a("POST", "/backups/{backup}/trial", Normal, "backup.trial", "test backup {backup}", "tested backup {backup}", &[]),
+    a("POST", "/backups/{backup}/trial/cancel", Normal, "backup.trial_cancel", "cancel the test of backup {backup}", "cancelled the test of backup {backup}", &[]),
+    a("GET", "/backups/{backup}/trial/screen", Watched, "backup.trial_screen", "", "looked at the screen of the test of backup {backup}", &[]),
+    a("PUT", "/backups/trials", Normal, "backup.trials", "change the automatic test restores", "changed the automatic test restores", &["every_days"]),
+    a("POST", "/backups/previous", Normal, "backup.previous", "bring the backups of the previous repository", "brought the backups of the previous repository", &[]),
+    a("DELETE", "/backups/previous", Normal, "backup.leave_previous", "leave the previous repository", "left the previous repository", &[]),
+    a("POST", "/backups/copy", Normal, "copy.create", "copy the backups to the second repository", "copied the backups to the second repository", &[]),
+    a("POST", "/backups/copy/cancel", Normal, "copy.cancel", "cancel the copies", "cancelled the copies", &[]),
+    a("DELETE", "/backups/copy/{backup}", Strict, "copy.delete", "delete the second copy {backup}", "deleted the second copy {backup}", &[]),
+    a("POST", "/backups/copy/{backup}/verify", Normal, "copy.verify", "verify the second copy {backup}", "verified the second copy {backup}", &[]),
+    a("POST", "/backups/copy/{backup}/restore", Normal, "copy.restore", "restore the second copy {backup}", "restored the second copy {backup} as machine {new}", &["id", "new_address", "locations"]),
+    a("POST", "/backups/key/{place}", Strict, "key.offer", "see a new recovery key for the backups ({place})", "saw a new recovery key for the backups ({place})", &["again"]),
+    a("PUT", "/backups/key/{place}", Strict, "key.create", "create an encrypted repository ({place})", "created an encrypted repository ({place})", &["again"]),
+    a("GET", "/vms/{id}/screen", Watched, "console.view", "", "looked at the console of machine {vm}", &[]),
+    a("POST", "/vms/{id}/input", Watched, "console.input", "", "used the keyboard or mouse of machine {vm}", &[]),
+    a("PUT", "/isos/{name}", Normal, "iso.upload", "upload the ISO {name}", "uploaded the ISO {name}", &[]),
+    a("DELETE", "/isos/{name}", Strict, "iso.delete", "delete the ISO {name}", "deleted the ISO {name}", &[]),
+    a("GET", "/audit/export", Normal, "audit.export", "export the audit log", "exported the audit log", &[]),
+];
+
+/// Reads that show nothing worth a record. A new one goes here only after thinking about it.
+pub const READS: &[&str] = &[
+    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/cluster", "/networks", "/modules", "/alerts", "/vms", "/vms/{id}", "/nodes",
+    "/vms/{id}/links", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage",
+];
+
+/// A task that nobody asked for.
+pub const TASK: &str = "system.task";
+/// Something refused that has no line of its own above.
+pub const REFUSED: &str = "request";
+pub const LOGIN: &str = "session.login";
+pub const COMPANY_CODE: &str = "session.company_code";
+pub const COMPANY_LINK: &str = "account.company_link";
+pub const BY_RULE: &str = "user.create_by_rule";
+pub const ACCESS_BY_RULE: &str = "user.access_by_rule";
+pub const FORGET: &str = "vm.forget_access";
+
+/// What does not come from a route.
+const OTHERS: &[(&str, &str, &str)] = &[
+    (LOGIN, "log in {by}", "logged in {by}"),
+    ("session.code", "", "gave the right password and was asked for the code"),
+    (COMPANY_CODE, "", "was recognised by the company account and was asked for the code"),
+    (COMPANY_LINK, "link their user to a company account", "linked their user to a company account"),
+    (BY_RULE, "create user {name} for a company account", "created user {name} as {access.role} for a company account"),
+    (ACCESS_BY_RULE, "change the access of user {name} by the groups of the company account", "changed the access of user {name} by the groups of the company account"),
+    (FORGET, "withdraw the access given to machine {vm}", "withdrew the access given to machine {vm}, because its number can be used again"),
+    (REFUSED, "ask for {route}", "asked for {route}"),
+    (TASK, "do “{task}” {vm}", "did “{task}” {vm}"),
+    ("cli.passwd", "change the password of {name}", "changed the password of {name}"),
+    ("server.start", "", "started, version {version}"),
+    ("server.stop", "", "stopped"),
+    ("audit.prune", "", "deleted the oldest part of this log, up to record {until}, to make room"),
+    ("audit.gap", "", "could not record {count} things before this"),
+    ("audit.omitted", "", "left out {count} more like the previous ones, from {origin}"),
+    ("audit.damaged", "", "found that this log had been changed or cut"),
+];
+
+/// Tasks of the system, by the name they have in the list of tasks.
+const TASKS: &[(&str, &str, &str)] = &[
+    ("automatic start", "start machine {vm} automatically", "started machine {vm} automatically"),
+    ("automatic backup", "back up machine {vm} automatically", "backed up machine {vm} automatically"),
+    ("automatic test restore", "test the backup of machine {vm}", "tested the backup of machine {vm}"),
+    ("copy backups to the second repository", "copy the backups to the second repository", "copied the backups to the second repository"),
+    ("receive machine", "receive machine {vm} from another node", "received machine {vm} from another node"),
+    ("settle migration", "finish the migration of machine {vm}", "finished the migration of machine {vm}"),
+];
+
+pub fn find(method: &str, path: &str, action: Option<&str>) -> Option<&'static Action> {
+    let of = |p: &str| ACTIONS.iter().find(|a| a.method == method && a.path == p);
+    action.and_then(|v| of(&path.replace("{action}", v))).or_else(|| of(path))
+}
+
+/// Every id with what it means, to choose from.
+pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let routes = ACTIONS.iter().filter(|a| a.class != Quiet).map(|a| (a.id, a.done));
+    routes.chain(OTHERS.iter().map(|(id, _, done)| (*id, *done)))
+}
+
+fn show(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        v => v.to_string(),
+    }
+}
+
+fn fill(text: &str, e: &Entry) -> String {
+    let mut out = String::new();
+    for (i, part) in text.split(['{', '}']).enumerate() {
+        match part {
+            text if i % 2 == 0 => out += text,
+            "vm" => out += &e.vm.as_ref().map(|m| format!("{} {}", m.id, m.name.as_deref().unwrap_or_default())).unwrap_or_default(),
+            key => out += &e.fields.get(key).map(show).unwrap_or_default(),
+        }
+    }
+    // What is not known leaves a gap.
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl Entry {
+    /// "ana deleted machine 102 web-01".
+    pub fn text(&self) -> String {
+        let who = self.actor.as_ref().map_or("Somebody".into(), |a| a.label());
+        let route = ACTIONS.iter().find(|a| a.id == self.action).map(|a| (a.todo, a.done));
+        let other = || OTHERS.iter().find(|o| o.0 == self.action).map(|o| (o.1, o.2));
+        let task = || TASKS.iter().find(|t| self.action == TASK && self.fields.get("task").is_some_and(|v| v == t.0)).map(|t| (t.1, t.2));
+        // Of another version of Oxhive.
+        let (todo, done) = task().or(route).or_else(other).unwrap_or(("", ""));
+        if done.is_empty() {
+            return format!("{who}: {}", clean(&self.action));
+        }
+        let (todo, done) = (fill(todo, self), fill(done, self));
+        match self.result {
+            _ if todo.is_empty() => format!("{who} {done}"),
+            "ok" => format!("{who} {done}"),
+            "refused" => format!("{who} was not allowed to {todo}"),
+            "failed" => format!("{who} could not {todo}"),
+            "running" => format!("{who} asked to {todo}"),
+            _ => format!("{who} asked to {todo}, and it is not known how it ended"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::users_api::RULES;
+
+    #[test]
+    fn every_route_is_in_the_catalogue() {
+        let known = |m: &str, p: &str| ACTIONS.iter().any(|a| a.method == m && a.path == p) || m == "GET" && READS.contains(&p);
+        for (method, path, _) in RULES {
+            assert!(known(method, path), "{method} {path} has no line in ACTIONS or, if it changes nothing and shows nothing delicate, in READS");
+        }
+        for a in ACTIONS {
+            let rule = if a.path.contains("/power/") { "/vms/{id}/power/{action}" } else { a.path };
+            assert!(RULES.iter().any(|(m, p, _)| *m == a.method && *p == rule), "{} {} does not exist", a.method, a.path);
+            assert_eq!(a.class == Quiet, a.id.is_empty(), "{}", a.path);
+            assert!(a.class == Quiet || !a.done.is_empty() && (a.class == Watched || !a.todo.is_empty()), "{}", a.path);
+        }
+        for p in READS {
+            assert!(RULES.iter().any(|(m, r, _)| *m == "GET" && r == p), "GET {p} does not exist");
+        }
+        let mut ids: Vec<_> = all().map(|a| a.0).collect();
+        ids.sort();
+        let count = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "an id is repeated");
+    }
+
+    /// Only what cannot be undone or gives power to somebody stops when there is no record.
+    #[test]
+    fn what_destroys_or_gives_access_is_strict() {
+        for a in ACTIONS.iter().filter(|a| a.method == "DELETE" || a.path.starts_with("/users") || a.path == "/oidc" || a.path.starts_with("/storage") || a.path.starts_with("/nodes")) {
+            let harmless = ["/alerts/silences/{id}", "/backups/previous"].contains(&a.path);
+            assert_eq!(a.class == Strict, !harmless, "{} {}", a.method, a.path);
+        }
+    }
+
+    #[test]
+    fn nothing_secret_is_asked_of_a_body() {
+        for f in ACTIONS.iter().flat_map(|a| a.body).filter(|f| !f.ends_with('?')) {
+            for word in ["password", "code", "recovery", "guest", "key", "secret", "reason", "user", "intent"] {
+                assert!(!f.split('.').any(|p| p.contains(word)), "{f}");
+            }
+        }
+    }
+}

@@ -85,6 +85,11 @@ pub fn render(engine: &Engine, obs: Option<&Observation>, now: u64) -> String {
                 p.gauge("vm_backup_last_good_age_seconds", "Age of the last verified backup.", last().map(|(k, t)| (k, now.saturating_sub(t) as f64)));
                 p.one("backups_unreadable", "Backups whose record cannot be read.", b.unreadable.into());
             }
+            if let Some(a) = &f.audit {
+                p.one("audit_records", "Number of the last record of the audit log.", a.records as f64);
+                p.one("audit_check", "First 48 bits of the hash of that record. Kept elsewhere, it shows later whether the log was rewritten.", a.check as f64);
+                p.one("audit_failing", "Whether the audit log cannot be written.", yes(a.failing));
+            }
             p.one("backups_available", "Whether the backups can be read.", yes(f.backups.is_some()));
         }
         if let Some(modules) = obs.supervisor.ok() {

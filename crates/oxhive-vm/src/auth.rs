@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 mod company;
-pub use company::{Entered, Proven};
+pub use company::{Entered, Proven, Witness};
 
 pub const SESSION_SECS: u64 = 12 * 3600;
 const MAX_FAILURES: u32 = 8;
@@ -28,6 +28,7 @@ const RECOVERY_CODES: usize = 10;
 const MAX_TOKENS: usize = 50;
 /// Makes a leaked token easy to recognise.
 const TOKEN_PREFIX: &str = "oxh_";
+pub const WRONG_CODE: &str = "Wrong code, or already used";
 const WRONG_CURRENT: &str = "That is not your current password";
 
 type Attempts<K> = HashMap<K, (u32, u64)>;
@@ -64,6 +65,8 @@ pub struct Identity {
     pub access: Access,
     /// `None` when it came with a token.
     pub session: Option<String>,
+    /// Name of that token.
+    pub token: Option<String>,
 }
 
 pub enum Login {
@@ -248,7 +251,7 @@ impl Auth {
                 return Ok(Login::NeedsCode);
             }
             if !s.second_factor(&self.file, name, code)? {
-                return Err(Error { message: "Wrong code, or already used".into(), ..denied() });
+                return Err(Error { message: WRONG_CODE.into(), ..denied() });
             }
         }
         let token = random_hex(32)?;
@@ -261,7 +264,7 @@ impl Auth {
         let (s, key) = (self.state(), digest(token));
         let name = &s.sessions.get(&key).filter(|x| x.expires > now())?.user;
         let u = s.users.get(name).filter(|u| !u.disabled)?;
-        Some(Identity { user: name.clone(), access: u.access.clone(), session: Some(key) })
+        Some(Identity { user: name.clone(), access: u.access.clone(), session: Some(key), token: None })
     }
 
     pub fn by_token(&self, token: &str) -> Option<Identity> {
@@ -270,7 +273,24 @@ impl Auth {
         if u.disabled || t.expires.is_some_and(|e| e <= now()) {
             return None;
         }
-        Some(Identity { user: name.clone(), access: u.access.and(&t.access), session: None })
+        Some(Identity { user: name.clone(), access: u.access.and(&t.access), session: None, token: Some(t.name.clone()) })
+    }
+
+    pub fn exists(&self, name: &str) -> bool {
+        self.state().users.contains_key(name)
+    }
+
+    /// Whether they also come in with a company account, besides their password.
+    pub fn linked(&self, name: &str) -> bool {
+        self.state().users.get(name).is_some_and(|u| u.company.is_some() && !u.managed())
+    }
+
+    /// The users named in the access to a machine, by themselves or by a token, and how many rules.
+    pub fn listing(&self, vm: u32) -> (Vec<String>, usize) {
+        let listed = |a: &Access| a.vms.as_ref().is_some_and(|l| l.contains(&vm));
+        let s = self.state();
+        let users = s.users.iter().filter(|(_, u)| listed(&u.access) || u.tokens.iter().any(|t| listed(&t.access)));
+        (users.map(|(n, _)| n.clone()).collect(), self.oidc.listing(vm))
     }
 
     pub fn logout(&self, token: &str) {
@@ -350,7 +370,7 @@ impl Auth {
         self.confirm(ip, &who.user, password)?;
         let mut s = self.state();
         if !s.second_factor(&self.file, &who.user, code)? {
-            return Err(forbidden("Wrong code, or already used"));
+            return Err(forbidden(WRONG_CODE));
         }
         s.edit(&self.file, |users| {
             let u = user(users, &who.user)?;

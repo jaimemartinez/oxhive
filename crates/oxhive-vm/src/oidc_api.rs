@@ -1,7 +1,9 @@
 //! Routes of the company account: signing in with it, linking it and its settings.
 
 use crate::api::App;
-use crate::auth::{Entered, Login, SESSION_SECS};
+use crate::audit::{Actor, Doing, Draft, Outcome, actions, note};
+use crate::audit_api::{Arrival, End as Told, arrived, company};
+use crate::auth::{Entered, Login, SESSION_SECS, WRONG_CODE, Witness};
 use crate::error::{Error, Result};
 use crate::oidc::{self, Answer, CALLBACK, Config, FLOW_SECS, Flow, Half, Purpose};
 use crate::tasks::now;
@@ -83,6 +85,19 @@ impl End {
             End::Code => "code",
         }
     }
+
+    /// For the audit log.
+    fn told(self) -> Told {
+        Told::Failed(match self {
+            End::Expired => "expired or begun in another browser",
+            End::Refused => "refused by the provider",
+            End::Busy => "too many attempts",
+            End::Failed => "not accepted",
+            End::NoAccess => "disabled or without a rule",
+            End::Taken => "linked to another user",
+            End::Code => return Told::NeedsCode,
+        })
+    }
 }
 
 /// Always to this same interface.
@@ -96,11 +111,29 @@ async fn callback(State(app): State<App>, ConnectInfo(addr): Address, secure: Se
     let answer = q.map(|q| q.0).unwrap_or_default();
     // Without a flow of ours nothing is asked of the provider, nor is anything of this browser touched.
     let Some(flow) = app.auth.oidc.take(&answer.state, browser) else {
+        arrived(&app.tasks.audit, addr.ip(), Arrival::default(), End::Expired.told()).await;
         return back(&format!("#/signin/{}", End::Expired.word()), vec![]);
     };
     let done = set_cookie(secure, "", 0);
-    match arrive(&app, addr.ip(), &flow, &answer, browser).await {
-        Ok(Some(token)) => back(&flow.to, vec![secure.set_cookie(&token, SESSION_SECS), done]),
+    let (to, browser) = (flow.to.clone(), browser.to_string());
+    // Apart from the connection, like with a password: whoever hangs up is recorded too.
+    let all = tokio::spawn(async move {
+        let mut a = Arrival { linking: if let Purpose::Link(me, _) = &flow.purpose { Some(me.user.clone()) } else { None }, ..Default::default() };
+        let end = arrive(&app, addr.ip(), &flow, &answer, &browser, &mut a).await;
+        let told = match &end {
+            Ok(Some(_)) => Some(Told::In),
+            // It already has its own.
+            _ if a.recorded => None,
+            Ok(None) => None,
+            Err(e) => Some(e.told()),
+        };
+        if let Some(t) = told {
+            arrived(&app.tasks.audit, addr.ip(), a, t).await;
+        }
+        end
+    });
+    match all.await.unwrap_or(Err(End::Failed)) {
+        Ok(Some(token)) => back(&to, vec![secure.set_cookie(&token, SESSION_SECS), done]),
         Ok(None) => back("#/account", vec![done]),
         Err(End::Code) => back("#/signin/code", vec![]),
         Err(e) => back(&format!("#/signin/{}", e.word()), vec![done]),
@@ -108,7 +141,7 @@ async fn callback(State(app): State<App>, ConnectInfo(addr): Address, secure: Se
 }
 
 /// Returns the session, or nothing if it was only to link an account.
-async fn arrive(app: &App, ip: IpAddr, flow: &Flow, answer: &Answer, browser: &str) -> std::result::Result<Option<String>, End> {
+async fn arrive(app: &App, ip: IpAddr, flow: &Flow, answer: &Answer, browser: &str, seen: &mut Arrival) -> std::result::Result<Option<String>, End> {
     let failed = |e: Error| {
         app.auth.oidc.note(&anyhow::anyhow!(e.message));
         End::Failed
@@ -120,27 +153,47 @@ async fn arrive(app: &App, ip: IpAddr, flow: &Flow, answer: &Answer, browser: &s
     })?;
     app.auth.attempt_succeeded(ip);
     let (auth, revision, who) = (app.auth.clone(), flow.revision, proven.who.clone());
+    seen.who = Some(who.clone());
+    let (audit, from) = (app.tasks.audit.clone(), Some(ip.to_canonical().to_string()));
     if let Purpose::Link(me, hash) = &flow.purpose {
         let (me, hash, user) = (me.clone(), hash.clone(), me.user.clone());
-        let linked = tokio::task::spawn_blocking(move || auth.link(&me, &hash, &who, revision)).await.map_err(|e| failed(e.into()))?.map_err(failed)?;
-        if !linked {
+        let draft = company(Draft { from, ..Draft::new(actions::COMPANY_LINK, Actor::User { user: user.clone() }) }, &who);
+        let entry = audit.begin(draft, true).await;
+        if entry.seq.is_none() {
+            return Err(End::Failed);
+        }
+        let linked = tokio::task::spawn_blocking(move || auth.link(&me, &hash, &who, revision)).await.unwrap_or_else(|e| Err(e.into()));
+        let (outcome, why) = match &linked {
+            Ok(true) => (Outcome::Ok, None),
+            Ok(false) => (Outcome::Failed, Some("linked to another user")),
+            Err(_) => (Outcome::Failed, Some("not accepted")),
+        };
+        entry.finish(outcome, None, None, why.map(|w| ("why".to_string(), w.into())).into_iter().collect()).await;
+        seen.recorded = true;
+        if !linked.map_err(failed)? {
             return Err(End::Taken);
         }
-        app.tasks.spawn("link own user to a company account", None, &user, async { Ok(()) });
+        Doing::told().run(async { app.tasks.spawn("link own user to a company account", None, &user, async { Ok(()) }) }).await;
         return Ok(None);
     }
-    match tokio::task::spawn_blocking(move || auth.enter(&proven, revision)).await.map_err(|e| failed(e.into()))?.map_err(failed)? {
-        Entered::Ok(token, created) => {
-            if let Some(name) = created {
-                app.tasks.spawn(&format!("create user {name} from the company account"), None, "oxhive", async { Ok(()) });
+    let log = Witness { audit, from };
+    match tokio::task::spawn_blocking(move || auth.enter(&proven, revision, &log)).await.map_err(|e| failed(e.into()))?.map_err(failed)? {
+        Entered::Ok(token, name, created) => {
+            if created {
+                Doing::told().run(async { app.tasks.spawn(&format!("create user {name} from the company account"), None, "oxhive", async { Ok(()) }) }).await;
             }
+            seen.user = Some(name);
             Ok(Some(token))
         }
         Entered::NeedsCode(name) => {
+            seen.user = Some(name.clone());
             app.auth.oidc.wait_for_code(browser, Half { name, who, to: flow.to.clone(), revision, until: now() + CODE_SECS });
             Err(End::Code)
         }
-        Entered::NoAccess => Err(End::NoAccess),
+        Entered::NoAccess(name) => {
+            seen.user = name;
+            Err(End::NoAccess)
+        }
     }
 }
 
@@ -151,13 +204,26 @@ struct Code {
 }
 
 /// The second factor of this server, for those who already came back from the provider.
-async fn code(State(app): State<App>, secure: Secured, headers: HeaderMap, Json(b): Json<Code>) -> Result<Response> {
+async fn code(State(app): State<App>, ConnectInfo(addr): Address, secure: Secured, headers: HeaderMap, Json(b): Json<Code>) -> Result<Response> {
     let browser = browser(&headers, secure).unwrap_or_default().to_string();
-    let half = app.auth.oidc.half(&browser);
-    let half = half.ok_or_else(|| Error { status: StatusCode::UNAUTHORIZED, message: "The time to enter the code ran out: sign in again".into() })?;
-    let (auth, to) = (app.auth.clone(), half.to.clone());
-    let done = tokio::task::spawn_blocking(move || auth.enter_with_code(&half.name, &half.who, &b.code, half.revision)).await??;
-    let Login::Ok(token) = done else {
+    let Some(half) = app.auth.oidc.half(&browser) else {
+        arrived(&app.tasks.audit, addr.ip(), Arrival::default(), End::Expired.told()).await;
+        return Err(Error { status: StatusCode::UNAUTHORIZED, message: "The time to enter the code ran out: sign in again".into() });
+    };
+    let (auth, to, audit) = (app.auth.clone(), half.to.clone(), app.tasks.audit.clone());
+    let all = tokio::spawn(async move {
+        let a = Arrival { user: Some(half.name.clone()), who: Some(half.who.clone()), second_factor: true, ..Default::default() };
+        let done = tokio::task::spawn_blocking(move || auth.enter_with_code(&half.name, &half.who, &b.code, half.revision)).await?;
+        let (a, end) = match &done {
+            Ok(Login::Ok(_)) => (a, Told::In),
+            Err(e) if e.status == StatusCode::TOO_MANY_REQUESTS => (a, End::Busy.told()),
+            Err(e) if e.message != WRONG_CODE => (a, End::Failed.told()),
+            _ => (a, Told::Failed("wrong code")),
+        };
+        arrived(&audit, addr.ip(), a, end).await;
+        done
+    });
+    let Login::Ok(token) = all.await?? else {
         return Err(Error { status: StatusCode::UNAUTHORIZED, message: "Enter the code from your authenticator".into() });
     };
     app.auth.oidc.end_half(&browser);
@@ -204,6 +270,9 @@ fn complete(app: &App, new: Config) -> Result<Config> {
 
 pub async fn save(State(app): State<App>, Json(new): Json<Config>) -> Result<StatusCode> {
     let new = complete(&app, new)?;
+    for (k, v) in [("issuer", json!(new.issuer)), ("address_of_oxhive", json!(new.address)), ("rules", json!(new.rules.len())), ("own_authority", json!(!new.ca.is_empty()))] {
+        note(k, v);
+    }
     change(&app, move |auth, me| Ok(("change the settings of the company account".into(), auth.set_company(Some(new), me)?))).await?;
     Ok(StatusCode::NO_CONTENT)
 }

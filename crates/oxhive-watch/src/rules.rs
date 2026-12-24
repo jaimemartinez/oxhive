@@ -15,6 +15,7 @@ pub enum Rule {
     BackupStore,
     Module,
     Node,
+    Audit,
     NoData,
 }
 
@@ -29,7 +30,7 @@ pub struct Spec {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 7] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Module, Rule::Node, Rule::NoData];
+    pub const ALL: [Rule; 8] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Module, Rule::Node, Rule::Audit, Rule::NoData];
 
     pub fn spec(self) -> Spec {
         let (name, label, critical, hold, clear) = match self {
@@ -39,6 +40,7 @@ impl Rule {
             Rule::BackupStore => ("backup_store", "Backups cannot be read", false, 600, 60),
             Rule::Module => ("module", "Module keeps failing", false, 60, 300),
             Rule::Node => ("node", "Node does not answer", true, 120, 60),
+            Rule::Audit => ("audit", "Audit log cannot be written", true, 60, 60),
             Rule::NoData => ("no_data", "No data to watch", true, 120, 30),
         };
         Spec { name, label, critical, hold, clear }
@@ -174,6 +176,13 @@ pub fn evaluate(cfg: &Rules, m: &mut Memory, supervised: bool, obs: &Observation
         machines(&mut f, m, obs.at, feed);
         space(&mut f, cfg, m, obs.at, feed, active);
         backups(&mut f, m, obs.at, feed);
+        if let Some(a) = &feed.audit {
+            f.known.insert(Rule::Audit);
+            if a.failing {
+                let detail = "Who does what is not being recorded, so nothing can be deleted and no permission changed until it is. The reason is in the output of the machine manager.";
+                f.problems.push(Problem { rule: Rule::Audit, subject: "log".into(), title: "The audit log cannot be written".into(), detail: detail.into(), acceptable: false });
+            }
+        }
     }
     if let Reading::Ok(modules) = &obs.supervisor {
         f.known.insert(Rule::Module);

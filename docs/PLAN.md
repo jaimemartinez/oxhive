@@ -81,7 +81,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place; a route without a declared permission is refused | 5 | Done |
 | Administration | Built-in HTTPS | Remote access without a separate proxy; own certificate, reloaded when it changes, or a self-signed one that renews itself | 5 | Done |
-| Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design | 5 | Signed notifications: done; audit log pending |
+| Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design. Nothing is destroyed without a record; each record is chained to the one before ([what it proves](AUDIT.md)) | 5 | Done; not yet tried with a disk that is really full |
 | Administration | Second factor | A single authentication path; codes work once and there are recovery codes | 5 | Done |
 | Administration | Single sign-on (OIDC) | Through the same path; the groups of the company give the access, nothing is joined by e-mail, and an administrator with a password always remains | 5 | In progress: tested with a fake provider, not yet with a real one |
 | Administration | Metrics, history and alerts | Prometheus; few alerts, told once when they start and once when they end; no data is never "all well" | 5 | Done, except long-term history; tested with fake receivers, not with a real mail server or several nodes |

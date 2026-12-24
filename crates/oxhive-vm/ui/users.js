@@ -4,6 +4,7 @@
 import { api, ask, attempt, btn, date, field, h, icon, openDialog, plural, select, state } from "./lib.js";
 import { companyPanel } from "./oidc.js";
 import { menuButton, table } from "./widgets.js";
+import { signIns } from "./audit.js";
 
 export const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
 const RANK = Object.keys(ROLES);
@@ -115,6 +116,7 @@ export function accountPage(S) {
   const change = btn("Change password", () => password()), create = btn("New token", () => newToken()), company = companyPanel(() => reload());
   const detail = h("p", { class: "muted" }), factor = h("section", { class: "panel" }), notes = h("ul", { class: "notes" });
   let tokens = [];
+  const logins = signIns();
   const reload = async () => { await loadMe(); tokens = await api("/account/tokens"); draw(); await company.update(); };
 
   const password = () => openDialog("Change password", [
@@ -185,7 +187,8 @@ export function accountPage(S) {
   let first = true;
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, current.user), detail), h("div", { class: "tools" }, change)), notes, company.el, factor,
-      h("div", { class: "bar" }, h("h2", {}, "API tokens"), h("span", { class: "grow" }), create), list.el],
-    async update() { if (first) { first = false; await reload(); } },
+      h("div", { class: "bar" }, h("h2", {}, "API tokens"), h("span", { class: "grow" }), create), list.el,
+      h("div", { class: "bar" }, h("h2", {}, "Recent logins")), logins.el],
+    async update() { if (first) { first = false; await reload(); await logins.load(); } },
   };
 }

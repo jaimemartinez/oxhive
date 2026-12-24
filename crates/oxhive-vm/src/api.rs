@@ -1,5 +1,7 @@
 //! REST API and interface files.
 
+use crate::audit::note;
+use crate::audit_api;
 use crate::auth::{Auth, Login, SESSION_SECS};
 use crate::error::{Error, Result};
 use crate::manager::{Input, Manager, NewClone, NewImport, Place, Policy, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
@@ -55,8 +57,9 @@ impl App {
 }
 
 pub fn router(app: App) -> Router {
-    let auth = app.auth.clone();
-    app.manager.on_release(Arc::new(move |id| auth.forget_vm(id)));
+    let (auth, audit) = (app.auth.clone(), app.tasks.audit.clone());
+    audit_api::know_names(&audit, &app.manager);
+    app.manager.on_release(Arc::new(move |id| audit_api::forget_vm(&audit, &auth, id)));
     // Each one needs its line in `users_api::RULES`, or it is refused.
     let private = Router::new()
         .route("/me", get(async |State(a): State<App>| Json(a.auth.me(&me()))))
@@ -127,6 +130,10 @@ pub fn router(app: App) -> Router {
         .route("/account/totp", post(users_api::begin_enrol).put(users_api::enrol).delete(users_api::end_second_factor))
         .route("/account/tokens", get(users_api::tokens).post(users_api::create_token))
         .route("/account/tokens/{token}", delete(users_api::revoke_token))
+        .route("/account/sign-ins", get(audit_api::sign_ins))
+        .route("/audit", get(audit_api::list))
+        .route("/audit/verify", get(audit_api::check))
+        .route("/audit/export", get(audit_api::export))
         .route("/users", get(users_api::users).post(users_api::create_user))
         .route("/users/{name}", put(users_api::update_user).delete(users_api::delete_user))
         .route("/users/{name}/totp", delete(users_api::reset_second_factor))
@@ -163,6 +170,7 @@ pub fn router(app: App) -> Router {
         .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
+        .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
@@ -213,9 +221,15 @@ async fn login(
     Json(c): Json<Credentials>,
 ) -> Result<Response> {
     let auth = app.auth.clone();
-    let user = c.user.clone();
-    let result = tokio::task::spawn_blocking(move || auth.login(addr.ip(), &c.user, &c.password, &c.code)).await??;
-    Ok(match result {
+    let (user, with_code) = (c.user.clone(), !c.code.trim().is_empty());
+    let name = user.clone();
+    // Apart from the connection: whoever hangs up without waiting is recorded too.
+    let attempt = tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || auth.login(addr.ip(), &c.user, &c.password, &c.code)).await?;
+        audit_api::signed_in(&app, addr.ip(), &name, with_code, &result).await;
+        result
+    });
+    Ok(match attempt.await?? {
         Login::Ok(token) => {
             let cookie = secure.set_cookie(&token, SESSION_SECS);
             ([(header::SET_COOKIE, cookie)], Json(json!({ "user": user }))).into_response()
@@ -262,7 +276,7 @@ struct Restore {
 }
 
 async fn restore_backup(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
-    app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address, r.locations).await.map(|_| ()) })
+    app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address, r.locations).await.map(|id| note("new", id)) })
 }
 
 async fn try_backup(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
@@ -298,7 +312,7 @@ async fn delete_copy(State(app): State<App>, Path(backup): Path<String>) -> Acce
 }
 
 async fn restore_copy(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
-    app.run(&format!("restore second copy {backup}"), None, |m| async move { m.restore_from(Place::Copy, backup, r.id, r.new_address, r.locations).await.map(|_| ()) })
+    app.run(&format!("restore second copy {backup}"), None, |m| async move { m.restore_from(Place::Copy, backup, r.id, r.new_address, r.locations).await.map(|id| note("new", id)) })
 }
 
 /// To create an encrypted repository where there is none. The recovery key is given only in the
@@ -340,6 +354,7 @@ async fn pair(State(app): State<App>, Json(p): Json<Peer>) -> Accepted {
 
 async fn unpair(State(app): State<App>, Path(fingerprint): Path<String>) -> Result<Accepted> {
     let name = app.manager.nodes.peer(&fingerprint)?.name;
+    note("name", name.as_str());
     Ok(app.run(&format!("unpair node {name}"), None, |m| async move { m.unpair(&fingerprint) }))
 }
 
@@ -354,6 +369,7 @@ async fn check_migration(State(app): State<App>, Path(id): Path<u32>, Json(t): J
 
 async fn migrate(State(app): State<App>, Path(id): Path<u32>, Json(t): Json<Trip>) -> Result<Accepted> {
     app.manager.view(id)?;
+    note("to", app.manager.nodes.name(&t.node));
     Ok(app.run("migrate", Some(id), |m| async move { m.migrate(id, t).await }))
 }
 
@@ -398,6 +414,7 @@ async fn create_vm(State(app): State<App>, Json(b): Json<NewVm>) -> Result<Accep
     b.guest.iter().try_for_each(NewGuest::validate)?;
     Ok(app.run("create", b.id, |m| async move {
         let id = m.create(b.id, b.settings, b.disks).await?;
+        note("new", id);
         if b.guest.is_some() { m.set_guest(id, b.guest).await } else { Ok(()) }
     }))
 }
@@ -406,7 +423,7 @@ async fn clone_vm(State(app): State<App>, Path(id): Path<u32>, Json(b): Json<New
     app.manager.view(id)?;
     b.guest.iter().try_for_each(NewGuest::validate)?;
     let action = format!("{} {}", if b.linked { "create linked machine" } else { "copy to" }, b.name.escape_debug());
-    Ok(app.run(&action, Some(id), |m| async move { m.clone_vm(id, b).await.map(drop) }))
+    Ok(app.run(&action, Some(id), |m| async move { m.clone_vm(id, b).await.map(|id| note("new", id)) }))
 }
 
 #[derive(Deserialize)]
@@ -570,7 +587,7 @@ async fn upload_image(State(app): State<App>, Path(name): Path<String>, body: Bo
 async fn import_image(State(app): State<App>, Path(name): Path<String>, Json(b): Json<NewImport>) -> Result<Accepted> {
     check_image_name(&name)?;
     b.guest.iter().try_for_each(NewGuest::validate)?;
-    Ok(app.run(&format!("import {name}"), b.id, |m| async move { m.import_image(name, b).await.map(drop) }))
+    Ok(app.run(&format!("import {name}"), b.id, |m| async move { m.import_image(name, b).await.map(|id| note("new", id)) }))
 }
 
 async fn delete_image(State(app): State<App>, Path(name): Path<String>) -> Result<StatusCode> {

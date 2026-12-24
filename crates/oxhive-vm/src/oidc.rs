@@ -364,6 +364,12 @@ impl Oidc {
     }
 
     /// Ids are used again.
+    /// Rules that name a machine.
+    pub fn listing(&self, vm: u32) -> usize {
+        let c = self.current.read().unwrap();
+        c.config.as_ref().map_or(0, |c| c.rules.iter().filter(|r| r.access.vms.as_ref().is_some_and(|l| l.contains(&vm))).count())
+    }
+
     pub fn forget_vm(&self, vm: u32) -> Result<()> {
         let mut c = self.current.write().unwrap();
         let Some(old) = &c.config else { return Ok(()) };

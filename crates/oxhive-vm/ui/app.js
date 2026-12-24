@@ -6,6 +6,7 @@ import { createConsole } from "./console.js";
 import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./users.js";
 import { companyLogin, companyPage, sayEnding } from "./oidc.js";
 import { alarming, alertsPage } from "./alerts.js";
+import { auditPage } from "./audit.js";
 import { migrateAction, moveLabel, movePanel, moveProgress, nodesPage } from "./migrate.js";
 import { cardLines, namedFields, networkNames, networksPage, readNamed } from "./networks.js";
 import { guestAddress, guestWords, systemLines, trimAction } from "./guest.js";
@@ -560,8 +561,8 @@ function sidebar() {
   const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
   const node = h("a", { href: "#/" }), vms = h("ul");
   const place = (href, name, text) => h("li", {}, h("a", { href }, icon(name), h("span", { class: "grow" }, text), h("i", { class: "badge" })));
-  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/networks", "network", "Networks"), place("#/storage", "module", "Storage"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/nodes", "node", "Paired nodes"), place("#/alerts", "alert", "Alerts"), place("#/users", "user", "Users"));
-  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere()], [6, everywhere()], [7, everywhere()], [8, everywhere()], [9, everywhere("administrator")]]) more.children[i].hidden = !shown;
+  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/networks", "network", "Networks"), place("#/storage", "module", "Storage"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/nodes", "node", "Paired nodes"), place("#/alerts", "alert", "Alerts"), place("#/users", "user", "Users"), place("#/audit", "log", "Audit"));
+  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere()], [6, everywhere()], [7, everywhere()], [8, everywhere()], [9, everywhere("administrator")], [10, everywhere("administrator")]]) more.children[i].hidden = !shown;
   let last = "";
   function draw(force) {
     const text = filter.value.trim().toLowerCase();
@@ -577,13 +578,14 @@ function sidebar() {
         : [h("li", { class: "muted" }, S.vms.length ? "No match" : "No machines")]));
       if (focused) vms.querySelector(`a[href="${focused}"]`)?.focus();
     }
-    const [, imports, backups, networks, storage, cluster, modules, nodes, alerts, users] = [...more.querySelectorAll(".badge")];
+    const [, imports, backups, networks, storage, cluster, modules, nodes, alerts, users, audit] = [...more.querySelectorAll(".badge")];
     storage.hidden = !storageProblem();
     backups.hidden = !backupsAlert(S.backups);
     cluster.hidden = !(S.cluster.state === "error" || S.cluster.data?.quorum === false);
     modules.hidden = !(S.modules.state === "error" || S.modules.data?.modules.some((m) => m.state === "failed"));
     alerts.hidden = !everywhere() || !alarming(S.alerts);
     nodes.hidden = !S.nodes.moves.some((m) => m.decide);
+    audit.hidden = !S.node?.audit_failing;
     more.querySelector(".badge").hidden = imports.hidden = networks.hidden = users.hidden = true;
     for (const a of el.querySelectorAll("a")) (a.getAttribute("href") === (location.hash || "#/")) ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
   }
@@ -594,7 +596,7 @@ function sidebar() {
 
 function commands() {
   const list = [
-    ...(everywhere("administrator") ? [{ label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "Import a machine", hint: "Go to", icon: "save", run: () => go("#/imports") }, { label: "Users", hint: "Go to", icon: "user", run: () => go("#/users") }] : []), { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
+    ...(everywhere("administrator") ? [{ label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "Import a machine", hint: "Go to", icon: "save", run: () => go("#/imports") }, { label: "Users", hint: "Go to", icon: "user", run: () => go("#/users") }, { label: "Audit", hint: "Go to", icon: "log", run: () => go("#/audit") }] : []), { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
     { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, ...(everywhere() ? [{ label: "Networks", hint: "Go to", icon: "network", run: () => go("#/networks") }, { label: "Storage", hint: "Go to", icon: "module", run: () => go("#/storage") }, { label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
     { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }, { label: "Paired nodes", hint: "Go to", icon: "node", run: () => go("#/nodes") }, { label: "Alerts", hint: "Go to", icon: "alert", run: () => go("#/alerts") }] : []), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
   const open = S.vms.map((v) => ({ label: v.settings.name, hint: `${statusName(v.status)}, ${v.id}`, icon: "vm", run: () => go(`#/vm/${v.id}`) }));
@@ -625,6 +627,7 @@ async function refresh() {
     if (mine === shell) {
       keys.forEach((k, i) => { S[k] = got[i]; });
       shell.lost.hidden = true;
+      shell.blind.hidden = !S.node.audit_failing;
       shell.side.update();
       shell.dock.update();
       await page.update();
@@ -644,7 +647,7 @@ function route() {
   page?.stop?.();
   const hash = location.hash || "#/";
   const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage(S, nameOf) : hash === "#/backups/copy" && everywhere() ? copiesPage() : hash === "#/networks" && everywhere() ? networksPage(S) : hash === "#/storage" && everywhere() ? storagePage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/users/company" && everywhere("administrator") ? companyPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
+  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage(S, nameOf) : hash === "#/backups/copy" && everywhere() ? copiesPage() : hash === "#/networks" && everywhere() ? networksPage(S) : hash === "#/storage" && everywhere() ? storagePage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/users/company" && everywhere("administrator") ? companyPage(S) : hash === "#/audit" && everywhere("administrator") ? auditPage() : hash === "#/account" ? accountPage(S) : nodePage();
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");
@@ -659,13 +662,14 @@ const logout = async () => { await api("/logout", { method: "POST" }).catch(() =
 function start() {
   const side = sidebar(), tasks = dock(), main = h("main");
   const lost = h("div", { class: "lost", role: "alert", hidden: true }, "No connection to the server. Retrying. Your machines keep running.");
+  const blind = h("div", { class: "lost blind", role: "status", hidden: true }, "What is done now is not being recorded: the audit log cannot be written.");
   const el = h("div", { class: "shell" }, h("div", { class: "top" },
     btn(icon("menu"), () => el.classList.toggle("open"), "square drawer", { "aria-label": "Inventory", "aria-controls": "side" }),
     h("a", { class: "brand", href: "#/" }, icon("hive"), "Oxhive"),
     h("button", { type: "button", class: "search", onclick: () => palette(commands) }, icon("search"), h("span", { class: "grow" }, "Search or run an action"), h("kbd", {}, "Ctrl K")),
-    h("a", { class: "btn plain", href: "#/account", title: "My account" }, icon("user"), me().user), btn("Log out", logout, "plain")), side.el, h("div", { class: "center" }, lost, main, tasks.el));
+    h("a", { class: "btn plain", href: "#/account", title: "My account" }, icon("user"), me().user), btn("Log out", logout, "plain")), side.el, h("div", { class: "center" }, lost, blind, main, tasks.el));
   main.addEventListener("pointerdown", () => el.classList.remove("open"));
-  shell = { el, side, dock: tasks, main, lost };
+  shell = { el, side, dock: tasks, main, lost, blind };
   root.replaceChildren(el);
   sayEnding();
   route();

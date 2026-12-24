@@ -16,7 +16,7 @@ fn vm(status: &str) -> Vm {
 fn feed(vms: Vec<Vm>) -> Feed {
     let node = Node { hostname: Some("hive1".into()), version: "1".into(), uptime: 5, cores: 4, cpu_percent: 50.0, memory_total: 8 * GIB, memory_used: GIB };
     let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB, problem: None }];
-    Feed { node, stores, vms, backups: Some(Backups::default()), backups_error: None, tasks: vec![] }
+    Feed { node, stores, vms, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None }
 }
 
 struct Lab {
@@ -476,4 +476,21 @@ fn the_view_hides_the_address_of_the_webhook() {
     let l = Lab::new(vec![vm("running")]);
     let v = l.engine.view(Some(START), &l.obs.sources(), Some(false), START).to_string();
     assert!(v.contains("example.com") && !v.contains("T0KEN"));
+}
+
+#[test]
+fn an_audit_log_that_cannot_be_written_is_an_alert() {
+    let mut l = Lab::new(vec![vm("running")]);
+    assert!(!render(&l.engine, Some(&l.obs), l.obs.at).contains("oxhive_audit"), "an older oxhive-vm does not say");
+    l.feed().audit = Some(Audit { records: 12, check: (1 << 48) - 1, failing: false });
+    l.pass(120);
+    assert!(l.firing().is_empty());
+    let page = render(&l.engine, Some(&l.obs), l.obs.at);
+    assert!(page.contains("oxhive_audit_records 12\n") && page.contains("oxhive_audit_check 281474976710655\n"), "every digit counts");
+    l.feed().audit.as_mut().unwrap().failing = true;
+    l.pass(90);
+    assert_eq!(l.firing(), ["audit:log"]);
+    l.feed().audit.as_mut().unwrap().failing = false;
+    l.pass(120);
+    assert!(l.firing().is_empty());
 }

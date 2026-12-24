@@ -1,5 +1,7 @@
 //! Operation log: every change runs as a task and is recorded.
 
+use crate::audit::{Audit, Job, Outcome};
+use crate::audit_api::outcome;
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -59,6 +61,8 @@ pub fn now() -> u64 {
 }
 
 pub struct Tasks {
+    /// In `audit`, beside the file of the tasks.
+    pub audit: Arc<Audit>,
     list: Mutex<VecDeque<Task>>,
     file: PathBuf,
 }
@@ -70,7 +74,7 @@ impl Tasks {
         while list.len() > KEEP {
             list.pop_front();
         }
-        Self { list: Mutex::new(list), file }
+        Self { audit: Audit::new(file.with_file_name("audit")), list: Mutex::new(list), file }
     }
 
     /// Most recent first.
@@ -115,13 +119,15 @@ impl Tasks {
         };
         let this = self.clone();
         // Nested task so that a panic is also recorded as an error.
-        let work = tokio::spawn(work);
+        let job = Job::new(&self.audit, action, vm);
+        let work = tokio::spawn(job.clone().run(work));
         tokio::spawn(async move {
-            let (state, message) = match work.await {
-                Ok(Ok(done)) => (State::Ok, done.text()),
-                Ok(Err(e)) => (State::Error, Some(e.message)),
-                Err(e) => (State::Error, Some(format!("internal failure: {e}"))),
+            let (state, message, result, code) = match work.await {
+                Ok(Ok(done)) => (State::Ok, done.text(), Outcome::Ok, None),
+                Ok(Err(e)) => (State::Error, Some(e.message), outcome(e.status), Some(e.status.as_u16())),
+                Err(e) => (State::Error, Some(format!("internal failure: {e}")), Outcome::Failed, None),
             };
+            job.finish(result, code, id).await;
             this.finish(id, state, message);
         });
         id
