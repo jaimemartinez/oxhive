@@ -392,7 +392,7 @@ impl Manager {
             let location = storage::choice(&new.locations, i).cloned().flatten();
             let disk = NewDisk { size_gib: size.div_ceil(1 << 30), bus: new.bus.unwrap_or(Bus::Sata), location };
             disk.at(None).validate()?;
-            let file = self.allot(&dir.0, i, &settings.name, disk.location.as_deref()).await?;
+            let file = self.allot(&dir.0, i, &settings.name, disk.size_gib, disk.location.as_deref()).await?;
             copies.extend(source.map(|source| Copy { to: file.path.clone(), source, size }));
             disks.push(disk.at(file.place.clone()));
             files.push(file);

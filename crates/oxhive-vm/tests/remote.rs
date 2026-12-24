@@ -182,7 +182,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p.starts_with("/at/") || p == "/fleet" => "nnn",
         ("POST", "/nodes") | (_, "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
         ("GET", "/vms/{id}/screen" | "/backups/{backup}/trial/screen") => "nyy",
-        ("GET", "/imports" | "/audit" | "/audit/verify" | "/audit/export") => "nny",
+        ("GET", "/imports" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools") => "nny",
         ("GET", _) | (_, "/networks/explain") => "yyy",
         (_, "/alerts/destinations/{name}/test") => "nny",
         (_, p) if p.starts_with("/alerts/") => "nyy",
@@ -190,7 +190,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, p) if p.starts_with("/vms/{id}/migrate") => "nny",
         (_, p) if p.starts_with("/vms/{id}/") => "nyy",
         ("POST", p) if p.starts_with("/backups/{backup}") || p.starts_with("/backups/copy") => "nyy",
-        ("POST", "/storage") | ("DELETE", "/storage/{name}") => "nny",
+        ("POST", "/storage") | ("DELETE", "/storage/{name}" | "/storage/{name}/unused/{volume}") => "nny",
         _ => "nny",
     };
     for (method, path, need) in RULES.iter().filter(|(m, p, _)| *p != "/logout" && (*m, *p) != ("DELETE", "/vms/{id}")) {

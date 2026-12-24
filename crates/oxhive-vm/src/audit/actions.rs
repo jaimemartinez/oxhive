@@ -59,8 +59,9 @@ pub const ACTIONS: &[Action] = &[
     a("PUT", "/oidc", Strict, "company.change", "change the settings of the company account", "changed the settings of the company account", &["enabled", "name", "client_id", "client_secret?", "scopes", "claim", "session_hours", "rules.*.group", "rules.*.access.role", "rules.*.access.vms"]),
     a("DELETE", "/oidc", Strict, "company.remove", "remove the settings of the company account", "removed the settings of the company account", &[]),
     a("POST", "/oidc/check", Normal, "company.check", "try the settings of the company account", "tried the settings of the company account", &[]),
-    a("POST", "/storage", Strict, "storage.add", "add the storage location {name}", "added the storage location {name}", &["name", "path"]),
+    a("POST", "/storage", Strict, "storage.add", "add the storage location {name}", "added the storage location {name}", &["name", "path", "pool"]),
     a("DELETE", "/storage/{name}", Strict, "storage.remove", "remove the storage location {name}", "removed the storage location {name}", &[]),
+    a("DELETE", "/storage/{name}/unused/{volume}", Strict, "storage.volume_delete", "delete volume {volume}, which no machine has, from location {name}", "deleted volume {volume}, which no machine had, from location {name}", &[]),
     a("DELETE", "/users/{name}/totp", Strict, "user.factor_off", "turn off the second factor of {name}", "turned off the second factor of {name}", &[]),
     a("PUT", "/cluster/nodes/{id}/maintenance", Normal, "node.maintenance", "change the maintenance of node {id}", "changed the maintenance of node {id}", &["active"]),
     a("PUT", "/networks", Strict, "network.change", "change the networks", "changed the networks", &["accept_risk"]),
@@ -85,7 +86,7 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/power/{action}", Normal, "vm.power", "send “{action}” to machine {vm}", "sent “{action}” to machine {vm}", &[]),
     a("POST", "/vms/{id}/clone", Normal, "vm.clone", "copy machine {vm} to {name}", "copied machine {vm} to {new} {name}", &["id", "name", "linked", "locations"]),
     a("POST", "/vms/{id}/clone/cancel", Normal, "vm.clone_cancel", "cancel the copy of machine {vm}", "cancelled the copy of machine {vm}", &[]),
-    a("POST", "/vms/{id}/migrate", Strict, "vm.migrate", "move machine {vm} to {to}", "moved machine {vm} to {to}", &["node", "limit_mib"]),
+    a("POST", "/vms/{id}/migrate", Strict, "vm.migrate", "move machine {vm} to {to}", "moved machine {vm} to {to}", &["node", "location", "limit_mib"]),
     quiet("POST", "/vms/{id}/migrate/check"),
     a("POST", "/vms/{id}/migrate/cancel", Normal, "vm.migrate_cancel", "cancel the migration of machine {vm}", "cancelled the migration of machine {vm}", &[]),
     a("POST", "/moves/{id}/decide", Strict, "vm.migrate_decide", "settle the migration {id} by hand", "settled the migration {id} by hand", &["here"]),
@@ -136,7 +137,7 @@ pub const ACTIONS: &[Action] = &[
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
     "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/cluster", "/networks", "/modules", "/alerts", "/vms", "/vms/{id}", "/nodes",
-    "/vms/{id}/links", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/fleet", ELSEWHERE,
+    "/vms/{id}/links", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
 ];
 
 /// Whatever is asked of another node. It is told by the line above of what is asked, and that node

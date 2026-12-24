@@ -336,7 +336,7 @@ impl Manager {
         let mut nodes = vec![];
         for (i, image) in images.iter().enumerate() {
             let node = format!("image{i}");
-            let file = json!({ "driver": "file", "filename": image.to_string_lossy() });
+            let file = json!({ "driver": storage::driver_of(image), "filename": image.to_string_lossy() });
             h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "file": file }))).await?;
             nodes.push(node);
         }

@@ -15,6 +15,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod volumes;
+pub(super) use volumes::{driver_of, is_volume, note_widest};
+#[cfg(all(test, unix))]
+pub(super) use volumes::tests::labs;
+
 const FOLDER: &str = "oxhive-disks";
 const MARK: &str = "oxhive-location.json";
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -27,6 +32,9 @@ struct Spec {
     path: PathBuf,
     /// The one in its mark.
     id: String,
+    /// It is not a folder of files, but of links to volumes of this pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool: Option<oxhive_volumes::proto::Pool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +52,7 @@ pub(super) struct Site {
     lock: Mutex<Option<File>>,
     /// Its file system does not know about locks.
     loose: AtomicBool,
+    volumes: volumes::Access,
     #[cfg(test)]
     pub(super) stall: Mutex<()>,
 }
@@ -56,11 +65,15 @@ pub(super) struct Spot {
     file: String,
 }
 
+#[derive(Clone, Default)]
 struct Space {
     free: u64,
     total: u64,
     /// What each file takes up; none if it is not there.
     files: Vec<Option<u64>>,
+    /// Only in pools: what is wrong with them, and every volume.
+    notes: Vec<String>,
+    volumes: Vec<oxhive_volumes::proto::Volume>,
 }
 
 pub(super) struct Storage {
@@ -73,6 +86,8 @@ pub(super) struct Storage {
     cleaning: tokio::sync::Mutex<()>,
     /// What the last periodic look found.
     seen: Mutex<Vec<Value>>,
+    /// Where the volumes module is.
+    socket: volumes::Socket,
 }
 
 /// While it exists its files are not cleaned. Afterwards only those of a machine stay.
@@ -235,9 +250,10 @@ pub(super) fn fault(vm: &Vm, blocks: &Value) -> Option<String> {
 }
 
 impl Site {
-    fn new(spec: Spec) -> Arc<Self> {
+    fn new(spec: Spec, socket: &volumes::Socket) -> Arc<Self> {
         Arc::new(Self {
             spec,
+            volumes: volumes::Access::new(socket),
             turn: Default::default(),
             stuck: Default::default(),
             lock: Default::default(),
@@ -277,6 +293,9 @@ impl Site {
     fn look(&self, server: &str, files: &[PathBuf]) -> anyhow::Result<Space> {
         #[cfg(test)]
         drop(self.stall.lock());
+        if let Some(pool) = &self.spec.pool {
+            return self.look_at_pool(pool, server, files);
+        }
         let path = &self.spec.path;
         if self.name().is_some() {
             let id = std::fs::read(path.join(MARK)).ok().and_then(|b| serde_json::from_slice::<Mark>(&b).ok()).map(|m| m.id);
@@ -291,7 +310,7 @@ impl Site {
             self.claim(&own)?;
         }
         let (free, total) = space(path)?;
-        Ok(Space { free, total, files: files.iter().map(|f| allocated(f).ok()).collect() })
+        Ok(Space { free, total, files: files.iter().map(|f| allocated(f).ok()).collect(), ..Default::default() })
     }
 
     /// Closing a file of a network drive that does not answer waits for it, even if the process is
@@ -335,12 +354,14 @@ impl Storage {
             write_atomic(&data.join("server-id.json"), &serde_json::to_vec(&server)?)?;
         }
         anyhow::ensure!(is_safe_name(&server, 64), "damaged file: server-id.json");
-        let mut specs = vec![Spec { name: String::new(), path: data.join("vms"), id: String::new() }];
+        let mut specs = vec![Spec { name: String::new(), path: data.join("vms"), id: String::new(), pool: None }];
         specs.extend(read::<Vec<Spec>>(data.join("locations.json"))?);
         let leftovers = read::<Vec<Spot>>(data.join("leftovers.json"))?;
+        let socket = volumes::Socket::default();
         Ok(Self {
             server,
-            sites: RwLock::new(specs.into_iter().map(Site::new).collect()),
+            sites: RwLock::new(specs.into_iter().map(|s| Site::new(s, &socket)).collect()),
+            socket,
             leftovers: Mutex::new(leftovers.into_iter().map(|s| (s, 0)).collect()),
             cleaning: Default::default(),
             seen: Default::default(),
@@ -360,6 +381,19 @@ impl Storage {
     fn site_of(&self, file: &Path) -> Arc<Site> {
         let sites = self.sites();
         sites.iter().skip(1).find(|s| file.starts_with(&s.spec.path)).unwrap_or(&sites[0]).clone()
+    }
+
+    pub(super) fn forget(&self, data: &Path, vm: &Vm) -> anyhow::Result<()> {
+        let mut list = self.leftovers.lock().unwrap();
+        let mut new = list.clone();
+        for s in Manager::spots_of(vm).filter(|s| s.location.is_some()) {
+            if !new.iter().any(|(l, _)| *l == s) {
+                new.push((s, 0));
+            }
+        }
+        save_leftovers(data, &new)?;
+        *list = new;
+        Ok(())
     }
 
     pub(super) async fn unlock(&self) {
@@ -386,7 +420,7 @@ impl Manager {
             None => Ok(disk_path(&self.vm_dir(vm.id), index)),
             Some(p) => {
                 let site = self.storage.site(Some(&p.location)).map_err(|_| Error::conflict(format!("Disk {index} is in location {}, which is not among those of this server", p.location)))?;
-                Ok(site.spec.path.join(FOLDER).join(p.file.split('/').collect::<PathBuf>()))
+                Ok(site.file(&p.file))
             }
         }
     }
@@ -444,7 +478,11 @@ impl Manager {
 
     /// The same for the location of a file.
     pub(super) async fn free_beside(&self, file: &Path) -> Result<u64> {
-        self.free_in(&self.storage.site_of(file)).await
+        let site = self.storage.site_of(file);
+        match site.recent_free() {
+            Some(free) => Ok(free),
+            None => self.free_in(&site).await,
+        }
     }
 
     /// The disks of a machine, after checking that they are there with everything they are made from.
@@ -462,7 +500,10 @@ impl Manager {
             let site = self.storage.site_of(&file);
             self.free_in(&site).await?;
             let f = file.clone();
-            let seen = aside(PATIENCE, move || template::backing(&f).map(|b| (b, direct(&f)))).await;
+            let seen = match site.open(&file).await {
+                Ok(()) => aside(PATIENCE, move || template::backing(&f).map(|b| (b, direct(&f)))).await,
+                Err(e) => Some(Err(e)),
+            };
             match seen {
                 None => return Err(Error::conflict(format!("{} does not answer", capital(&site.words())))),
                 Some(Err(e)) if depth == 0 => {
@@ -489,8 +530,7 @@ impl Manager {
     // ---- New files and those no longer needed ----
 
     fn save_leftovers(&self, list: &[(Spot, usize)]) -> anyhow::Result<()> {
-        let spots: Vec<&Spot> = list.iter().map(|(s, _)| s).collect();
-        write_atomic(&self.data.join("leftovers.json"), &serde_json::to_vec(&spots)?)
+        save_leftovers(&self.data, list)
     }
 
     /// From now on, whatever happens, these files last only as long as a machine has them.
@@ -510,16 +550,7 @@ impl Manager {
 
     /// The disks of a machine that is no longer here. Those of the data folder go with it.
     pub(super) fn forget_disks(&self, vm: &Vm) -> Result<()> {
-        let mut list = self.storage.leftovers.lock().unwrap();
-        let mut new = list.clone();
-        for s in Self::spots_of(vm).filter(|s| s.location.is_some()) {
-            if !new.iter().any(|(l, _)| *l == s) {
-                new.push((s, 0));
-            }
-        }
-        self.save_leftovers(&new)?;
-        *list = new;
-        Ok(())
+        Ok(self.storage.forget(&self.data, vm)?)
     }
 
     /// Nobody cleans the disks of a machine that is about to be on the list, or off it.
@@ -527,8 +558,9 @@ impl Manager {
         self.hold(Self::spots_of(vm).collect())
     }
 
-    /// Chooses the file for disk `index` of the machine in `dir`, which will be called `name`.
-    pub(super) async fn allot(self: &Arc<Self>, dir: &Path, index: usize, name: &str, location: Option<&str>) -> Result<NewFile> {
+    /// Chooses the file for disk `index` of the machine in `dir`, which will be called `name`. The
+    /// size only matters to volumes, which exist from this moment.
+    pub(super) async fn allot(self: &Arc<Self>, dir: &Path, index: usize, name: &str, size_gib: u64, location: Option<&str>) -> Result<NewFile> {
         let site = self.ready(location).await?;
         let Some(location) = site.name() else {
             let path = disk_path(dir, index);
@@ -542,8 +574,11 @@ impl Manager {
             let held = self.hold(vec![Spot { location: None, file: format!("vms/{machine}/disk-{index}.qcow2") }])?;
             return Ok(NewFile { path, place: None, _held: held });
         };
+        if site.spec.pool.is_some() {
+            return self.allot_volume(&site, index, name, size_gib).await;
+        }
         let (server, tail) = (&self.storage.server, crate::auth::random_hex(6)?);
-        let place = Place { location: location.into(), file: format!("{server}/{name}-{index}-{tail}.qcow2"), base: None };
+        let place = Place { location: location.into(), file: format!("{server}/{name}-{index}-{tail}.qcow2"), ..Default::default() };
         let path = site.spec.path.join(FOLDER).join(server).join(format!("{name}-{index}-{tail}.qcow2"));
         let held = self.hold(vec![Self::spot(0, index, &Some(place.clone()))])?;
         Ok(NewFile { path, place: Some(place), _held: held })
@@ -576,8 +611,8 @@ impl Manager {
             }
             let has = |v: Vm| Self::spots_of(&v).any(|s| s == spot);
             let wanted = || self.entries().iter().any(|e| has(e.vm())) || self.arriving().into_iter().any(has);
-            let parts: PathBuf = spot.file.split('/').collect();
             let Some(location) = &spot.location else {
+                let parts: PathBuf = spot.file.split('/').collect();
                 // These names are used again, so nobody may take this one while it is deleted.
                 let list = self.storage.leftovers.lock().unwrap();
                 if list.iter().any(|(s, uses)| *s == spot && *uses > 0) {
@@ -594,9 +629,9 @@ impl Manager {
                 continue;
             }
             let Ok(site) = self.ready(Some(location)).await else { continue };
-            let file = site.spec.path.join(FOLDER).join(parts);
+            let file = site.file(&spot.file);
             let shown = file.display().to_string();
-            match aside(PATIENCE * 6, move || std::fs::remove_file(file)).await {
+            match site.remove(file).await {
                 Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("Warning: could not delete {shown}, which is no longer needed: {e}"),
                 Some(_) => done.push(spot),
                 None => {}
@@ -615,9 +650,7 @@ impl Manager {
     // ---- Locations ----
 
     pub async fn add_location(&self, name: &str, path: &str) -> Result<()> {
-        if !is_safe_name(name, 32) {
-            return Err(Error::bad("Invalid name: up to 32 letters, digits, '.', '-' or '_', starting with a letter or digit"));
-        }
+        check_name(name)?;
         let path = PathBuf::from(path);
         let plain = path.to_str().is_some_and(|p| p.len() <= 1000 && !p.contains(char::is_control));
         if !plain || !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
@@ -641,7 +674,11 @@ impl Manager {
         if let Some(s) = sites.iter().find(|s| s.spec.id == id) {
             return part_of(&s.spec.name);
         }
-        let site = Site::new(Spec { name: name.into(), path, id });
+        self.keep_location(Spec { name: name.into(), path, id, pool: None }).await
+    }
+
+    async fn keep_location(&self, spec: Spec) -> Result<()> {
+        let site = Site::new(spec, &self.storage.socket);
         site.probe(&self.storage.server, vec![]).await.map_err(|e| Error::conflict(capital(&format!("{e:#}"))))?;
         let mut sites = self.storage.sites.write().unwrap();
         let mut new = sites.clone();
@@ -701,11 +738,14 @@ impl Manager {
         let promised: u64 = disks.iter().map(|(v, i)| v.disks[*i].size_gib << 30).sum();
         let mut machines: Vec<u32> = disks.iter().map(|(v, _)| v.id).collect();
         machines.dedup();
-        let (kind, options) = mount_of(mounts, &site.spec.path).unzip();
+        let (kind, options) = mount_of(mounts, &site.spec.path).filter(|_| site.spec.pool.is_none()).unzip();
         let mut out = json!({
             "name": site.name(), "path": site.spec.path, "kind": kind, "ready": seen.is_ok(), "disks": disks.len(), "machines": machines,
             "promised": promised, "problem": Value::Null, "warnings": [], "free": Value::Null, "total": Value::Null, "written": Value::Null, "missing_space": 0,
         });
+        if let Some(pool) = &site.spec.pool {
+            (out["pool"], out["path"], out["kind"]) = (json!(pool.name), json!(pool.of), json!(pool.kind));
+        }
         let space = match seen {
             Ok(s) => s,
             Err(e) => {
@@ -716,7 +756,7 @@ impl Manager {
         let written: u64 = space.files.iter().flatten().sum();
         // What the disks could still ask for beyond what there is.
         let short = promised.saturating_sub(written).saturating_sub(space.free);
-        let mut warnings = vec![];
+        let mut warnings = space.notes.clone();
         if is_low(&space) {
             warnings.push(format!("Only {} GiB are free. When it fills up, the machines that write there are paused until there is space", space.free >> 30));
         }
@@ -727,6 +767,9 @@ impl Manager {
             warnings.push("It is mounted without locks that other computers can see, so nothing stops two of them from using the same disk at once. Mount it without nolock".into());
         }
         (out["free"], out["total"], out["written"], out["missing_space"], out["warnings"]) = (json!(space.free), json!(space.total), json!(written), json!(short), json!(warnings));
+        if site.spec.pool.is_some() {
+            out["unused"] = json!(self.unused(site, &space.volumes));
+        }
         out
     }
 
@@ -759,6 +802,18 @@ impl Manager {
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     }
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if !is_safe_name(name, 32) {
+        return Err(Error::bad("Invalid name: up to 32 letters, digits, '.', '-' or '_', starting with a letter or digit"));
+    }
+    Ok(())
+}
+
+fn save_leftovers(data: &Path, list: &[(Spot, usize)]) -> anyhow::Result<()> {
+    let spots: Vec<&Spot> = list.iter().map(|(s, _)| s).collect();
+    write_atomic(&data.join("leftovers.json"), &serde_json::to_vec(&spots)?)
 }
 
 fn is_low(s: &Space) -> bool {
@@ -905,7 +960,7 @@ pub(super) mod tests {
 
     #[test]
     fn warns_before_it_fills_up() {
-        let low = |free: u64, total: u64| is_low(&Space { free: free << 30, total: total << 30, files: vec![] });
+        let low = |free: u64, total: u64| is_low(&Space { free: free << 30, total: total << 30, ..Default::default() });
         assert!(low(9, 100) && !low(11, 100));
         assert!(!low(60, 10_000) && low(40, 10_000), "large drives do not need a tenth free");
         assert!(low(1, 5) && !low(3, 5));
@@ -1181,7 +1236,7 @@ pub(super) mod tests {
         let d = Drives::new().await;
         let m = &d.lab.0;
         let dir = m.building().unwrap();
-        let new = m.allot(&dir.0, 0, "half", Some("a")).await.unwrap();
+        let new = m.allot(&dir.0, 0, "half", 1, Some("a")).await.unwrap();
         m.create_image(&new.path, Some(1 << 30), None).await.unwrap();
         m.clean_leftovers().await;
         assert_eq!(d.files("a").len(), 1, "somebody is using it");

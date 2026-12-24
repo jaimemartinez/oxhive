@@ -172,6 +172,9 @@ td:last-child, th:last-child { text-align: right; }
 /* Cluster and modules */
 .notes li { margin-bottom: 6px; padding: 6px 10px; border-left: 3px solid var(--warn); background: var(--fill); }
 .notes li::first-letter { text-transform: uppercase; }
+.volumes li { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; overflow-wrap: anywhere; }
+.volumes li::first-letter { text-transform: none; }
+.volumes .btn { margin-left: auto; }
 .missing { max-width: 640px; display: grid; gap: 6px; padding-top: 14px; border-top: 1px solid var(--line); }
 pre { margin-top: 6px; padding: 10px 12px; overflow-x: auto; background: var(--fill); border-radius: 5px; font: 12px/1.6 ui-monospace, "Cascadia Mono", Consolas, monospace; user-select: all; }
 .zone { min-height: 50vh; }

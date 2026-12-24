@@ -119,6 +119,9 @@ struct Offer {
     /// Sizes of the UEFI code and of its variables, if it already has them.
     uefi: Option<(u64, Option<u64>)>,
     live: Option<Live>,
+    /// Where the source asks to put the disks.
+    #[serde(default)]
+    location: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +175,9 @@ pub struct Trip {
     /// Seconds without getting closer to the end before giving up.
     #[serde(default)]
     pub patience_secs: Option<u64>,
+    /// Storage location of the target for its disks; none for its data folder.
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 enum Outcome {
@@ -488,7 +494,7 @@ impl Entry {
 }
 
 /// Reads the records and finishes what does not need anybody else. Called before the machines are read.
-pub(super) fn load(data: &Path) -> anyhow::Result<BTreeMap<String, Arc<Move>>> {
+pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BTreeMap<String, Arc<Move>>> {
     let folder = data.join("moves");
     std::fs::create_dir_all(&folder)?;
     let mut all = BTreeMap::new();
@@ -508,7 +514,7 @@ pub(super) fn load(data: &Path) -> anyhow::Result<BTreeMap<String, Arc<Move>>> {
                     is_alive(rt, true);
                 }
                 kill_stray_helper(&dir);
-                match remove_dir(&dir) {
+                match storage.forget(data, &r.vm).and_then(|()| remove_dir(&dir)) {
                     Ok(()) => { std::fs::remove_file(&path)?; continue }
                     Err(e) => eprintln!("Warning: {e:#}"),
                 }
@@ -530,6 +536,8 @@ pub(super) fn load(data: &Path) -> anyhow::Result<BTreeMap<String, Arc<Move>>> {
             write_durable(&path, &serde_json::to_vec_pretty(&r)?)?;
         }
         if r.stage == Refused {
+            // Its volumes too. If it is told twice, those that a machine has are not deleted.
+            storage.forget(data, &r.vm)?;
             let _ = remove_dir(&dir);
         }
         let m = Move::new(r.clone());
@@ -687,13 +695,16 @@ impl Manager {
         }
         // The locations of this node mean nothing there.
         without_places(&mut vm);
-        let mut offer = Offer { disks: vec![], used: 0, iso: None, uefi: None, live: None, vm };
+        let mut offer = Offer { disks: vec![], used: 0, iso: None, uefi: None, live: None, location: None, vm };
         let mut names = std::collections::BTreeSet::new();
         for (i, image) in images.iter().enumerate() {
             let size = image["virtual-size"].as_u64().ok_or_else(|| Error::conflict(format!("QEMU does not report disk {i}")))?;
             // One based on another image is copied whole.
             let whole = image.get("backing-filename").is_some();
-            offer.used += image["actual-size"].as_u64().filter(|_| !whole).unwrap_or(size);
+            // QEMU does not know what a volume takes up.
+            let volume = self.disk_file(&e.vm(), i).ok().filter(|p| storage::is_volume(p));
+            let used = if let Some(p) = volume { self.stored(&p).await.ok() } else { image["actual-size"].as_u64() };
+            offer.used += used.filter(|_| !whole).unwrap_or(size);
             offer.disks.push(size);
             names.extend(snapshots_in(image).into_iter().map(|s| s.name));
         }
@@ -771,9 +782,17 @@ impl Manager {
             _ => {}
         }
         let space = o.used + (1 << 30);
-        match free_space(&self.data) {
+        let free = match &o.location {
+            None => free_space(&self.data),
+            Some(l) => match self.storage.site(Some(l)) {
+                Ok(site) => self.free_in(&site).await.map_err(plain),
+                Err(e) => Err(plain(e)),
+            },
+        };
+        match free {
             Ok(free) if free < space => no.push(format!("Not enough space: it needs {} and there are {} free", gib(space), gib(free))),
             Ok(_) => {}
+            Err(e) if o.location.is_some() => no.push(format!("{e:#}")),
             Err(_) => no.push("Cannot find out how much space is free".into()),
         }
         let (available, total) = {
@@ -849,13 +868,14 @@ impl Manager {
     }
 
     /// Asks both sides whether the machine can be moved, and lists every reason why it cannot.
-    pub async fn check_migration(&self, id: u32, node: &str) -> Result<Value> {
+    pub async fn check_migration(&self, id: u32, node: &str, location: Option<String>) -> Result<Value> {
         let e = self.entry(id)?;
         let peer = self.nodes.peer(node)?;
         let Ok(_op) = e.op.try_lock() else {
             return Ok(json!({ "live": e.runtime().is_some(), "reasons": ["Another operation on this machine is under way"] }));
         };
-        let (offer, mut reasons) = self.offer(&e).await?;
+        let (mut offer, mut reasons) = self.offer(&e).await?;
+        offer.location = location;
         if let Err(busy) = e.require_idle() {
             reasons.push(busy.message);
         }
@@ -887,7 +907,8 @@ impl Manager {
         e.require_idle()?;
         self.release(&e).await?;
         self.entry(id)?;
-        let (offer, mut reasons) = self.offer(&e).await?;
+        let (mut offer, mut reasons) = self.offer(&e).await?;
+        offer.location = trip.location.clone();
         if reasons.is_empty() {
             reasons = self.objections_of(&peer, offer.clone()).await?.into_iter().map(|r| format!("On {}: {r}", peer.name)).collect();
         }
@@ -1430,7 +1451,7 @@ impl Manager {
         let guard = self.create.lock().await;
         let no = self.objections(&offer).await;
         ensure!(no.is_empty(), no.join(". "));
-        let (vm, dir) = (offer.vm.clone(), self.vm_dir(offer.vm.id));
+        let (mut vm, dir) = (offer.vm.clone(), self.vm_dir(offer.vm.id));
         let live = offer.live.clone();
         let m = Move::new(Record {
             id: id.clone(), node: peer.fingerprint.clone(), stage: Arriving, vm: vm.clone(),
@@ -1449,8 +1470,10 @@ impl Manager {
 
         let mut images = vec![];
         for (i, size) in offer.disks.iter().enumerate() {
-            // In the data folder, wherever they were. It waits if a file with that name is being cleaned.
-            let new = self.allot(&dir, i, &vm.settings.name, None).await.map_err(plain)?;
+            // Wherever they were. It waits if a file with that name is being cleaned.
+            let new = self.allot(&dir, i, &vm.settings.name, size.div_ceil(1 << 30), offer.location.as_deref()).await.map_err(plain)?;
+            vm.disks[i].place = new.place.clone();
+            self.mark(&m, |r| r.vm.disks[i].place = new.place.clone())?;
             self.create_image(&new.path, Some(*size), None).await.map_err(plain)?;
             images.push(new.path.clone());
         }
@@ -1557,8 +1580,12 @@ impl Manager {
                     h.close().await?;
                 }
             }
-            Ask::Receive { vm } => {
-                ensure!(vm.id == r.vm.id && vm.disks == r.vm.disks, "The machine changed during the migration");
+            Ask::Receive { mut vm } => {
+                // The source does not know where we put them.
+                let mut ours = r.vm.clone();
+                without_places(&mut ours);
+                ensure!(vm.id == r.vm.id && vm.disks == ours.disks, "The machine changed during the migration");
+                vm.disks = r.vm.disks.clone();
                 vm.settings.validate().map_err(plain)?;
                 loop {
                     if !r.live {
@@ -1575,7 +1602,7 @@ impl Manager {
                 }
                 ensure!(a.helper.lock().await.is_none(), "The disks are still open");
                 for i in 0..vm.disks.len() {
-                    sync_file(&disk_path(&dir, i))?;
+                    sync_file(&self.disk_file(&vm, i).map_err(plain)?)?;
                 }
                 if qemu::vars_path(&dir).exists() {
                     sync_file(&qemu::vars_path(&dir))?;
@@ -1706,6 +1733,7 @@ impl Manager {
                 m.active.store(false, Ordering::SeqCst);
                 return Err(e);
             }
+            self.forget_disks(&r.vm).map_err(plain)?;
         }
         if remember { Ok(()) } else { self.drop_move(m) }
     }

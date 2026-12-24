@@ -42,12 +42,16 @@ impl Moving {
 }
 
 /// Copies a file exactly, whatever is in it, and reads the copy back. Empty pieces are left as holes.
-fn copy_file(from: &Path, to: &Path, busy: &Busy) -> anyhow::Result<()> {
+/// `len` because a volume is larger than what is in it.
+fn copy_file(from: &Path, to: &Path, len: u64, busy: &Busy) -> anyhow::Result<()> {
     let mut a = File::open(from)?;
-    let mut b = File::options().read(true).write(true).create_new(true).open(to)?;
-    let len = a.metadata()?.len();
+    let mut b = File::options();
+    b.read(true).write(true);
+    let mut b = if storage::is_volume(to) { b.open(to)? } else { b.create_new(true).open(to)? };
     busy.total.store(len * 2, Ordering::Relaxed);
-    b.set_len(len)?;
+    if !storage::is_volume(to) {
+        b.set_len(len)?;
+    }
     let (mut buf, mut other) = (vec![0; 16 * PIECE], vec![0; 16 * PIECE]);
     let mut pending = 0;
     let step = |done: u64| {
@@ -89,7 +93,7 @@ fn copy_file(from: &Path, to: &Path, busy: &Busy) -> anyhow::Result<()> {
         at += n as u64;
         step(len + at)?;
     }
-    ensure!(a.metadata()?.len() == len, "the original changed during the copy: something else is using it");
+    ensure!(storage::is_volume(from) || a.metadata()?.len() == len, "the original changed during the copy: something else is using it");
     Ok(())
 }
 
@@ -141,14 +145,13 @@ impl Manager {
             },
         };
         let (_occupied, busy) = Occupied::new(&e, Job::Move);
-        let mut new = self.allot(&self.vm_dir(id), index, &vm.settings.name, location.as_deref()).await?;
+        let mut new = self.allot(&self.vm_dir(id), index, &vm.settings.name, vm.disks[index].size_gib, location.as_deref()).await?;
         if let Some(p) = &mut new.place {
             p.base = base;
         }
         // Whichever of the two is not the disk at the end is deleted.
         let _old = self.hold(vec![Self::spot(id, index, &vm.disks[index].place)])?;
-        let file = source.clone();
-        let size = aside(Duration::from_secs(10), move || storage::allocated(&file)).await.context("the storage location does not answer")??;
+        let size = self.stored(&source).await?;
         if self.free_beside(&new.path).await? < size.saturating_add(RESERVE) {
             return Err(Error::conflict(format!("Not enough free space there: {} MiB are needed", (size + RESERVE) >> 20)));
         }
@@ -156,19 +159,23 @@ impl Manager {
             return self.move_running(&e, op, index, &source, &new, &busy).await;
         }
         drop(op);
-        self.copy_stopped(&source, &new.path, &busy).await?;
+        let len = self.length(&source).await?;
+        if let Some(p) = &mut new.place {
+            p.widest = self.make_room(&vm, index, &new.path, len).await?;
+        }
+        self.copy_stopped(&source, &new.path, len, &busy).await?;
         let _op = e.op.lock().await;
         let mut vm = e.vm();
         vm.disks[index].place = new.place.clone();
         self.save(&e, vm)
     }
 
-    async fn copy_stopped(&self, source: &Path, target: &Path, busy: &Arc<Busy>) -> Result<()> {
+    async fn copy_stopped(&self, source: &Path, target: &Path, len: u64, busy: &Arc<Busy>) -> Result<()> {
         // It refuses if another QEMU, maybe in another computer, is writing to it.
         qemu::img(&self.tools, ["info".as_ref(), source.as_os_str()]).await?;
         let (from, to, b) = (source.to_path_buf(), target.to_path_buf(), busy.clone());
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || drop(tx.send(copy_file(&from, &to, &b))));
+        std::thread::spawn(move || drop(tx.send(copy_file(&from, &to, len, &b))));
         let (mut seen, mut since) = (0, Instant::now());
         loop {
             tokio::select! {
@@ -250,7 +257,7 @@ impl Manager {
         write_atomic(&self.journal(id), &serde_json::to_vec(&m)?)?;
         e.qmp("blockdev-add", Some(json!({
             "driver": "qcow2", "node-name": m.new_node, "discard": "unmap", "cache": { "direct": direct, "no-flush": false },
-            "file": { "driver": "file", "filename": new.path.to_string_lossy() },
+            "file": { "driver": storage::driver_of(&new.path), "filename": new.path.to_string_lossy() },
         }))).await?;
         e.qmp("blockdev-mirror", Some(json!({
             "job-id": m.job(), "device": format!("disk{index}"), "target": m.new_node, "sync": if base.is_some() { "top" } else { "full" },
@@ -474,7 +481,7 @@ mod tests {
         d.one_file(0, false).await;
 
         // The server dies in the middle, and also right after deciding.
-        let new = m.allot(&m.vm_dir(100), 0, "x", A).await.unwrap();
+        let new = m.allot(&m.vm_dir(100), 0, "x", 1, A).await.unwrap();
         let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
         std::fs::copy(d.file(&m, 0), &new.path).unwrap();
         let place = new.place.clone();
@@ -485,7 +492,7 @@ mod tests {
         assert_eq!((d.files("a").len(), disk_path(&m.vm_dir(100), 0).exists()), (0, true), "before the change, the old one stays");
         second.disconnect().await;
 
-        let new = m.allot(&m.vm_dir(100), 0, "x", A).await.unwrap();
+        let new = m.allot(&m.vm_dir(100), 0, "x", 1, A).await.unwrap();
         let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
         std::fs::copy(d.file(&m, 0), &new.path).unwrap();
         assert_ne!(place, new.place);
@@ -518,12 +525,12 @@ mod tests {
         *data.last_mut().unwrap() = 9;
         std::fs::write(dir.join("a"), &data).unwrap();
         let busy = Busy::new(Job::Move);
-        copy_file(&dir.join("a"), &dir.join("b"), &busy).unwrap();
+        copy_file(&dir.join("a"), &dir.join("b"), std::fs::metadata(dir.join("a")).unwrap().len(), &busy).unwrap();
         assert!(std::fs::read(dir.join("b")).unwrap() == data);
         assert_eq!(busy.done.load(Ordering::Relaxed), 2 * data.len() as u64);
-        assert!(copy_file(&dir.join("a"), &dir.join("b"), &busy).is_err(), "nothing is overwritten");
+        assert!(copy_file(&dir.join("a"), &dir.join("b"), std::fs::metadata(dir.join("a")).unwrap().len(), &busy).is_err(), "nothing is overwritten");
         busy.cancel();
-        assert!(copy_file(&dir.join("a"), &dir.join("c"), &busy).unwrap_err().to_string().contains("cancelled"));
+        assert!(copy_file(&dir.join("a"), &dir.join("c"), std::fs::metadata(dir.join("a")).unwrap().len(), &busy).unwrap_err().to_string().contains("cancelled"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -613,7 +620,7 @@ mod tests {
                 // What a guest does not flush may be lost if QEMU dies, with a move or without it.
                 d.lab.guest(0, "flush").await;
                 let e = m.entry(100).unwrap();
-                let new = m.allot(&m.vm_dir(100), 0, "x", A).await.unwrap();
+                let new = m.allot(&m.vm_dir(100), 0, "x", 1, A).await.unwrap();
                 let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
                 let journal = m.begin_mirror(&e, 0, &d.file(&m, 0), &new).await.unwrap();
                 let id = json!({ "id": journal.job() });

@@ -35,7 +35,7 @@ fi
 dpkg --validate-version "$version"
 
 # oxhive-store is experimental and nothing uses it yet, so it is not installed.
-binaries=(oxhive oxhive-vm oxhive-watch oxhive-cluster oxhive-placement oxhive-net oxhive-backup)
+binaries=(oxhive oxhive-vm oxhive-watch oxhive-cluster oxhive-placement oxhive-net oxhive-volumes oxhive-backup)
 for b in "${binaries[@]}"; do
     [ -x "$bin_dir/$b" ] || { echo "$bin_dir/$b is missing: run cargo build --release first" >&2; exit 1; }
 done
@@ -51,13 +51,13 @@ for b in "${binaries[@]}"; do
 done
 # The supervisor looks for the modules next to its real file.
 ln -s ../lib/oxhive/oxhive "$root/usr/bin/oxhive"
-for unit in oxhive.service oxhive-machines.service oxhive-net.service; do
+for unit in oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service; do
     install -D -m 0644 "$here/systemd/$unit" "$root/usr/lib/systemd/system/$unit"
 done
 install -m 0644 "$here/etc/oxhive.toml" "$root/etc/oxhive/oxhive.toml"
 install -m 0644 "$here/README.md" "$doc/README.md"
 install -m 0644 "$repo/LICENSE" "$doc/copyright"
-install -m 0644 "$repo/crates/oxhive-supervisor/oxhive.example.toml" "$repo/crates/oxhive-watch/watch.example.toml" "$doc/"
+install -m 0644 "$repo/crates/oxhive-supervisor/oxhive.example.toml" "$repo/crates/oxhive-watch/watch.example.toml" "$here/etc/volumes.example.toml" "$doc/"
 for script in postinst prerm postrm; do
     install -m 0755 "$here/deb/$script" "$root/DEBIAN/$script"
 done
@@ -78,7 +78,7 @@ Maintainer: Oxhive contributors <oxhive@localhost>
 Installed-Size: $size
 Depends: $libs, adduser, ca-certificates, init-system-helpers, qemu-system-x86, qemu-utils
 Recommends: ovmf, swtpm
-Suggests: iproute2, nftables
+Suggests: iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux
 Section: admin
 Priority: optional
 Description: Modular manager of QEMU virtual machines

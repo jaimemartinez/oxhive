@@ -315,7 +315,7 @@ impl Manager {
         for (i, d) in disks.iter_mut().enumerate() {
             let same = d.place.as_ref().map(|p| p.location.clone());
             let location = storage::choice(&new.locations, i).cloned().unwrap_or(same);
-            let mut file = self.allot(&dir.0, i, &settings.name, location.as_deref()).await?;
+            let mut file = self.allot(&dir.0, i, &settings.name, d.size_gib, location.as_deref()).await?;
             if new.linked && let Some(p) = &mut file.place {
                 p.base = Some(id);
             }
@@ -327,7 +327,7 @@ impl Manager {
                 self.create_image(&file.path, None, Some(&self.base_name(&original.path, &file.path))).await?;
             }
         } else {
-            let source = |p: &Path| format!("driver=qcow2,file.driver=file,file.filename={}", qemu::esc(p));
+            let source = |p: &Path| format!("driver=qcow2,file.driver={},file.filename={}", storage::driver_of(p), qemu::esc(p));
             let copies = originals.iter().zip(&files).zip(&disks);
             let sources: Vec<_> = copies.map(|((o, f), d)| Copy { to: f.path.clone(), source: source(&o.path), size: d.size_gib << 30 }).collect();
             self.copy_images(&sources, &dir.0, &busy).await?;

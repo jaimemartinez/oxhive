@@ -1,7 +1,7 @@
 [Unit]
 Description=Oxhive virtual machine manager
 Documentation=file:///usr/share/doc/oxhive/README.md
-After=network.target
+After=network.target oxhive-volumes.service
 RequiresMountsFor=/var/lib/oxhive
 
 [Service]
@@ -40,6 +40,10 @@ NoNewPrivileges=yes
 DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
 DeviceAllow=/dev/net/tun rw
+# For disks on volumes. This only lets through what the permissions of each device allow, and
+# those belong to root except the ones that oxhive-volumes gives to this user.
+DeviceAllow=block-device-mapper rw
+DeviceAllow=block-zvol rw
 
 ProtectControlGroups=yes
 ProtectKernelLogs=yes

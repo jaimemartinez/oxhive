@@ -16,6 +16,7 @@ clap = { version = "4", features = ["derive", "env"] }
 fs4 = { version = "1", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 oxhive-backup = { path = "../oxhive-backup" }
+oxhive-volumes = { path = "../oxhive-volumes" }
 getrandom = "0.3"
 hmac = "0.13"
 hyper = { version = "1", features = ["client", "http1", "server"] }

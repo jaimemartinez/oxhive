@@ -90,7 +90,9 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/disks/{index}/move", post(move_disk))
         .route("/vms/{id}/move/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_disk_move(id).map(|_| StatusCode::NO_CONTENT)))
         .route("/storage", get(users_api::storage).post(add_location))
+        .route("/storage/pools", get(async |State(a): State<App>| a.manager.pools().await.map(Json)))
         .route("/storage/{name}", delete(remove_location))
+        .route("/storage/{name}/unused/{volume}", delete(delete_unused))
         .route("/vms/{id}/snapshots", get(list_snapshots).post(create_snapshot))
         .route("/vms/{id}/snapshots/{name}", delete(delete_snapshot))
         .route("/vms/{id}/snapshots/{name}/rollback", post(rollback_snapshot))
@@ -366,10 +368,12 @@ async fn unpair(State(app): State<App>, Path(fingerprint): Path<String>) -> Resu
 #[derive(Deserialize)]
 struct Target {
     node: String,
+    #[serde(default)]
+    location: Option<String>,
 }
 
 async fn check_migration(State(app): State<App>, Path(id): Path<u32>, Json(t): Json<Target>) -> Result<Json<Value>> {
-    Ok(Json(app.manager.check_migration(id, &t.node).await?))
+    Ok(Json(app.manager.check_migration(id, &t.node, t.location).await?))
 }
 
 async fn migrate(State(app): State<App>, Path(id): Path<u32>, Json(t): Json<Trip>) -> Result<Accepted> {
@@ -532,17 +536,32 @@ async fn move_disk(State(app): State<App>, Path((id, index)): Path<(u32, usize)>
 #[serde(deny_unknown_fields)]
 struct NewLocation {
     name: String,
-    path: String,
+    /// One of the two: a folder, or a pool of `GET /storage/pools`.
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    pool: Option<String>,
 }
 
 async fn add_location(State(app): State<App>, Json(b): Json<NewLocation>) -> Accepted {
     let action = format!("add storage location {}", b.name.escape_debug());
-    app.run(&action, None, |m| async move { m.add_location(&b.name, &b.path).await })
+    app.run(&action, None, |m| async move {
+        match (b.path, b.pool) {
+            (Some(path), None) => m.add_location(&b.name, &path).await,
+            (None, Some(pool)) => m.add_pool(&b.name, &pool).await,
+            _ => Err(Error::bad("Say either a folder or a pool")),
+        }
+    })
 }
 
 async fn remove_location(State(app): State<App>, Path(name): Path<String>) -> Accepted {
     let action = format!("remove storage location {}", name.escape_debug());
     app.run(&action, None, |m| async move { m.remove_location(&name).await })
+}
+
+async fn delete_unused(State(app): State<App>, Path((name, volume)): Path<(String, String)>) -> Accepted {
+    let action = format!("delete unused volume {}", volume.escape_debug());
+    app.run(&action, None, |m| async move { m.delete_unused(&name, &volume).await })
 }
 
 #[derive(Deserialize)]

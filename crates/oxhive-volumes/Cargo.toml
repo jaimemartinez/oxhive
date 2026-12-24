@@ -1,0 +1,17 @@
+[package]
+name = "oxhive-volumes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The few operations on LVM and ZFS volumes that need root, for the VM manager"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "net", "process"] }
+toml = "0.9"

@@ -1,0 +1,50 @@
+# Not enabled on install. Only for disks on LVM or ZFS volumes: it creates and deletes them for
+# the VM manager, which has no privileges, in the pools of /etc/oxhive/volumes.toml. It runs as
+# root because LVM and ZFS ask for it.
+[Unit]
+Description=Oxhive LVM and ZFS volumes
+Documentation=file:///usr/share/doc/oxhive/README.md
+After=local-fs.target zfs.target lvm2-monitor.service blk-availability.service
+Before=oxhive.service
+ConditionPathExists=/etc/oxhive/volumes.toml
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/oxhive/oxhive-volumes serve
+Restart=on-failure
+RestartSec=5
+# An LVM command that is cut short by force can leave the pool suspended, and with it every
+# machine that has disks there. This way it ends its work, even if the service has gone.
+KillMode=process
+
+# The socket, and the links to the devices of the machines, which go on while this restarts.
+RuntimeDirectory=oxhive-volumes
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+ProtectSystem=strict
+ReadWritePaths=-/etc/lvm -/run/lvm -/run/lock
+ProtectHome=yes
+PrivateTmp=yes
+# It talks to nobody but the VM manager and the kernel.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# SYS_ADMIN is what the kernel wants for both LVM and ZFS; the rest is to give a device to the
+# VM manager and to open it afterwards, and what LVM does to its own process.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_MKNOD CAP_IPC_LOCK CAP_SYS_NICE
+NoNewPrivileges=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

@@ -17,6 +17,7 @@ checks are at the end.
 | Programs | `/usr/lib/oxhive`, and `oxhive` in the PATH |
 | Configuration | `/etc/oxhive/oxhive.toml` (modules) and `/etc/oxhive/watch.toml` (alerts, optional) |
 | Machines, backups and logs | `/var/lib/oxhive`, only for the user `oxhive` |
+| Pools for volumes | `/etc/oxhive/volumes.toml`, optional; example in `/usr/share/doc/oxhive` |
 | Service | `oxhive.service`; its own messages are in `journalctl -u oxhive` |
 | Shutdown of the machines with the node | `oxhive-machines.service`; what it did is in `journalctl -u oxhive-machines -b -1` |
 
@@ -99,6 +100,12 @@ that runs as root, and the unit forbids it. NAT and published ports do work.
 machines do not use its networks yet. To try it: `sudo apt install nftables` and
 `sudo systemctl enable --now oxhive-net`.
 
+`oxhive-volumes` creates the disks that are [LVM or ZFS volumes](../docs/STORAGE.md#lvm-and-zfs-volumes).
+It is **not enabled**, and does not start without `/etc/oxhive/volumes.toml`. It runs as root without
+network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM and ZFS require.
+`oxhive.service` can use the devices of LVM and ZFS that belong to its user, which are only those that
+`oxhive-volumes` gives it.
+
 ## Upgrade and removal
 
 An upgrade replaces the programs and then restarts the service; the machines do not notice. If
@@ -120,7 +127,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm and watch: running

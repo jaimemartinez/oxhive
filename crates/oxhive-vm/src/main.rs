@@ -77,6 +77,9 @@ enum Cmd {
         net: String,
         #[arg(long, env = "OXHIVE_NET_TOKEN_FILE")]
         net_token_file: Option<PathBuf>,
+        /// Where oxhive-volumes serves the VM manager, for disks on LVM or ZFS volumes
+        #[arg(long, env = "OXHIVE_VOLUMES", default_value = "/run/oxhive-volumes/vm.sock")]
+        volumes: PathBuf,
         /// Most that the audit log takes, in MiB: the oldest part goes when there is no room
         #[arg(long, env = "OXHIVE_AUDIT_MIB", default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..=1 << 20))]
         audit_mib: u64,
@@ -213,6 +216,8 @@ async fn main() -> Result<()> {
             // It creates nothing, so it needs neither QEMU nor the drive of the backups.
             let tools = Tools { system: PathBuf::new(), img: PathBuf::new(), uefi: None, secure: None, swtpm: None };
             let manager = Manager::new(data.clone(), data.join("backups"), tools, vec![])?;
+            // Nor the module of the volumes: the machines already have theirs open.
+            manager.use_volumes(PathBuf::new());
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
             tasks.audit.limit(Limits::NONE);
             audit_api::know_names(&tasks.audit, &manager);
@@ -235,7 +240,7 @@ async fn main() -> Result<()> {
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
@@ -254,6 +259,7 @@ async fn main() -> Result<()> {
                 Ok(addr) => Net::Tcp { addr, token_file: net_token_file.context("an address for --net also needs --net-token-file")? },
                 Err(_) => Net::Socket(net.into()),
             });
+            manager.use_volumes(volumes);
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
             let audit = tasks.audit.clone();
             audit.limit(Limits { total: audit_mib << 20, days: audit_days });

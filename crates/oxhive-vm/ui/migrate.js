@@ -31,12 +31,13 @@ async function migrate(vm) {
     return;
   }
   const choice = select("Move to", "node", nodes.map((n) => [n.fingerprint, fleet.find(n.fingerprint)?.name ?? n.name]), nodes[0].fingerprint);
+  const place = field("Location on that node", "location", { required: false, maxlength: 32, ...NAME, placeholder: "Data folder", autocomplete: "off" });
   const out = h("div", { role: "status" });
   let turn = 0, live = false;
-  openDialog(`Migrate ${vm.settings.name}`, [choice, out,
+  openDialog(`Migrate ${vm.settings.name}`, [choice, place, out,
     field("Speed limit", "limit", { type: "number", min: 1, max: 1048576, required: false, placeholder: "None" }, "MiB per second")], "Migrate", (f) => {
     // It may take long: the progress is on the page of the machine.
-    attempt(post(`${vm.url}/migrate`, { node: f.get("node"), limit_mib: f.get("limit") ? Number(f.get("limit")) : null }));
+    attempt(post(`${vm.url}/migrate`, { node: f.get("node"), location: f.get("location") || null, limit_mib: f.get("limit") ? Number(f.get("limit")) : null }));
   }, { wide: true });
   const go = out.closest("form").querySelector(".btn.primary");
   async function check() {
@@ -44,7 +45,7 @@ async function migrate(vm) {
     go.disabled = true;
     out.replaceChildren(h("p", { class: "muted" }, "Checking both nodes. Nothing is changed."));
     let r;
-    try { r = await api(`${vm.url}/migrate/check`, { method: "POST", body: { node: choice.querySelector("select").value } }); } catch (e) { r = { reasons: [e.message] }; }
+    try { r = await api(`${vm.url}/migrate/check`, { method: "POST", body: { node: choice.querySelector("select").value, location: place.querySelector("input").value || null } }); } catch (e) { r = { reasons: [e.message] }; }
     if (mine !== turn) return;
     live = r.live;
     go.disabled = r.reasons.length > 0;
@@ -53,6 +54,7 @@ async function migrate(vm) {
         h("p", { class: "muted" }, "If anything fails before the end, it stays where it is. Afterwards its disks on that node are deleted. Its backups stay there.")]));
   }
   choice.querySelector("select").addEventListener("change", check);
+  place.querySelector("input").addEventListener("change", check);
   check();
 }
 

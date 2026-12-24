@@ -401,6 +401,16 @@ async fn disks_in_other_locations() {
     s.task("POST", "/api/storage", Some(json!({ "name": "fast", "path": folder }))).await.unwrap();
     assert!(s.task("POST", "/api/storage", Some(json!({ "name": "other", "path": s.data }))).await.is_err());
 
+    // Pools, which the administrator of the node has to allow.
+    s.manager.use_volumes(s.data.join("none"));
+    assert_eq!(s.json("/api/storage/pools").await, json!([]));
+    for body in [json!({ "name": "p" }), json!({ "name": "p", "path": "/x", "pool": "x" }), json!({ "name": "p", "pool": "x" }), json!({ "name": "fast", "pool": "x" })] {
+        assert!(s.task("POST", "/api/storage", Some(body.clone())).await.is_err(), "{body}");
+    }
+    for path in ["/api/storage/fast/unused/x", "/api/storage/none/unused/x"] {
+        assert!(s.task("DELETE", path, None).await.is_err(), "{path}");
+    }
+
     let mut v = vm(100);
     v["disks"] = json!([{ "size_gib": 1, "location": "fast" }]);
     s.task("POST", "/api/vms", Some(v.clone())).await.unwrap();

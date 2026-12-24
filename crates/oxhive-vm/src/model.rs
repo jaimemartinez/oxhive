@@ -53,7 +53,7 @@ pub struct Disk {
 }
 
 /// Where a disk is, in a storage location.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Place {
     pub location: String,
     /// Inside the folder of the location for disks, with `/`.
@@ -62,6 +62,9 @@ pub struct Place {
     /// absent, and then nobody could tell whether that machine may change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<u32>,
+    /// Largest size in GiB that the disk had, if it is smaller now: its snapshots may need it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widest: Option<u64>,
 }
 
 /// What is asked for. Files are always chosen here, never by whoever asks.

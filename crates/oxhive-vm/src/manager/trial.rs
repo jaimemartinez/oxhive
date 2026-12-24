@@ -580,6 +580,20 @@ mod tests {
         std::fs::read_dir(lab.1.join("vms")).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect()
     }
 
+    /// It is tried in the data folder, whatever the pool has.
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_of_a_volume_starts_too() {
+        for (lab, _) in storage::labs().await {
+            lab.0.move_disk(100, 0, Some("p".into())).await.unwrap();
+            let id = backup_with(&lab, &system()).await;
+            lab.0.try_with(id.clone(), SHORT).await.unwrap();
+            assert_eq!(lab.0.trial_state(&id)["outcome"], "started");
+            lab.0.delete(100).await.unwrap();
+            lab.0.clean_leftovers().await;
+        }
+    }
+
     #[test]
     fn tells_a_system_from_the_firmware() {
         let seen = |idt: &str, cr0: &str, efer: &str| system_in_control(&format!("CPL=0 II=0\r\nGDT=     0 0\r\nIDT=     {idt} 00000fff\r\nCR0={cr0} CR2=0 CR3=0\r\nEFER={efer}\r\n"));

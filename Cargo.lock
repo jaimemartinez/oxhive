@@ -1728,6 +1728,7 @@ dependencies = [
  "hyper-util",
  "oxhive-backup",
  "oxhive-net",
+ "oxhive-volumes",
  "oxhive-watch",
  "rcgen",
  "roxmltree",
@@ -1748,6 +1749,18 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
  "x509-parser",
+]
+
+[[package]]
+name = "oxhive-volumes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rustix",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

@@ -20,6 +20,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-placement` | Decides and explains which node each VM goes to | — |
 | `oxhive-ha` | Decides where protected machines run, never in two places, and empties a node for maintenance. **Not connected to `oxhive-vm` yet** ([design](HA.md)) | `oxhive-cluster` |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
+| `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
 | `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
@@ -64,7 +65,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Storage | Several locations: folders and mounted network drives | [An identity checked before each use](STORAGE.md), and never waited for; tested on Windows, and on Linux with ext4, XFS, tmpfs and NFS 4.2, also cut off. SMB and two real computers are untested | 5 | Done |
 | Storage | Move a disk, running or stopped | The original is deleted only once the new one is in use; interrupted at each step in the tests, on Windows and on Linux with KVM | 5 | Done |
 | Storage | Pause instead of failing when a drive fills up | It says why and goes on where it was; tested with a file system that was really full, on Linux | 5 | Done |
-| Storage | LVM and ZFS volumes | Through a [small helper with root](STORAGE.md#lvm-and-zfs-volumes-not-done), designed and not written | 5 | Pending |
+| Storage | LVM and ZFS volumes | Thin pools and datasets, through a [small helper with root](STORAGE.md#lvm-and-zfs-volumes) that only touches what it created. Tested on Linux with real pools over files: full, suspended, and interrupted | 5 | Done |
 | Storage | Storage replicated across nodes | Each VM declares copies and failures to tolerate | 2 and 6 | In progress |
 | Network | NAT and published ports | Loopback only by default | 1 | Done |
 | Network | Several network cards per VM | Up to 8, each one on its own network and with an address that does not change | 3 | Done |

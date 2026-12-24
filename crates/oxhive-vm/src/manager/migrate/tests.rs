@@ -75,6 +75,9 @@ impl Side {
         let (m, port) = rt.block_on(async move {
             let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
             let m = Manager::new(data.clone(), data.join("backups"), Tools::find(None).unwrap(), vec![accel]).unwrap();
+            if let Ok(socket) = std::env::var("OXHIVE_TEST_VOLUMES") {
+                m.use_volumes(socket.into());
+            }
             m.on_release(Arc::new(move |id| {
                 assert!(data.join("vms").join(id.to_string()).exists(), "the id was already free");
                 Ok(std::fs::write(data.join("released"), id.to_string())?)
@@ -243,7 +246,7 @@ impl Lab {
     }
 
     fn trip(&self) -> Trip {
-        Trip { node: self.b_print(), limit_mib: None, patience_secs: None }
+        Trip { node: self.b_print(), limit_mib: None, patience_secs: None, location: None }
     }
 
     fn b_print(&self) -> String {
@@ -280,7 +283,8 @@ impl Lab {
 
     fn check_disk(&self, side: &Side, last: u32) {
         let raw = side.data.join("check.raw");
-        side.run(convert(side.m(), &disk_path(&side.dir(), 0), "qcow2", &raw, "raw"));
+        let file = side.m().disk_file(&side.m().entry(VM).unwrap().vm(), 0).unwrap();
+        side.run(convert(side.m(), &file, "qcow2", &raw, "raw"));
         let mut f = std::fs::File::open(&raw).unwrap();
         use std::io::{Read, Seek};
         f.seek(std::io::SeekFrom::Start(2048 * 512)).unwrap();
@@ -374,7 +378,7 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 fn moves_a_running_machine_that_never_stops_writing() {
     let lab = Lab::new();
     lab.start();
-    let check = lab.a.run(lab.a.m().check_migration(VM, &lab.b_print())).unwrap();
+    let check = lab.a.run(lab.a.m().check_migration(VM, &lab.b_print(), None)).unwrap();
     assert_eq!((&check["reasons"], &check["live"]), (&json!([]), &json!(true)), "{check}");
     let macs = lab.a.m().view(VM).unwrap().macs;
     let before = lab.a.number();
@@ -498,7 +502,7 @@ fn a_move_at_a_time() {
     {
         let _busy = super::super::backup::Occupied::new(&e, super::super::backup::Job::Move);
         assert!(lab.a.run(m.migrate(VM, lab.trip())).unwrap_err().message.contains("A disk of this machine is being moved"));
-        let check = lab.a.run(m.check_migration(VM, &lab.b_print())).unwrap();
+        let check = lab.a.run(m.check_migration(VM, &lab.b_print(), None)).unwrap();
         assert!(check["reasons"][0].as_str().unwrap().contains("being moved"), "{check}");
     }
     let gate = lab.a.gate("source copying");
@@ -527,7 +531,7 @@ fn moves_stopped_and_paused_machines() {
     let address = Some(format!("127.0.0.1:{}", lab.a.port));
     lab.b.m().nodes.pair(Peer { name: "a".into(), fingerprint: lab.a.m().nodes.fingerprint.clone(), address }).unwrap();
     let node = lab.a.m().nodes.fingerprint.clone();
-    let text = lab.b.run(lab.b.m().migrate(VM, Trip { node, limit_mib: Some(500), patience_secs: None })).unwrap();
+    let text = lab.b.run(lab.b.m().migrate(VM, Trip { node, limit_mib: Some(500), patience_secs: None, location: None })).unwrap();
     assert_eq!(text, "Now on a");
     assert!(std::ptr::eq(lab.settled(), &lab.a));
     assert!(lab.a.qemu().is_none(), "a stopped machine stays stopped");
@@ -573,7 +577,7 @@ fn uefi_variables_travel() {
 fn the_prior_check_gives_every_reason() {
     let lab = Lab::new();
     let reasons = |side: &Side, node: &str| -> String {
-        side.run(side.m().check_migration(VM, node)).unwrap()["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string() + "\n").collect()
+        side.run(side.m().check_migration(VM, node, None)).unwrap()["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string() + "\n").collect()
     };
     let node = lab.b_print();
     assert_eq!(reasons(&lab.a, &node), "");
@@ -868,4 +872,57 @@ fn a_person_decides_if_the_other_node_never_answers() {
     lab.wire.send_replace(Wire::Up);
     assert!(std::ptr::eq(lab.settled(), &lab.a));
     lab.check_numbers(&lab.a, 1);
+}
+
+/// With the pools of `storage/volumes/tests.rs`, and only if there are any.
+#[cfg(unix)]
+#[test]
+fn arrives_on_volumes_and_goes_back() {
+    let pools = |s: &Side| s.run(s.m().pools()).unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).filter(|n| n.starts_with("oxt") && !n.contains("small")).collect::<Vec<_>>();
+    let volumes = |s: &Side| {
+        s.run(s.m().clean_leftovers());
+        let l = s.run(s.m().storage()).into_iter().find(|l| l["name"] == "p").unwrap();
+        assert!(l["problem"].is_null() && l["unused"].as_array().unwrap().iter().all(|v| v["ours"] == false), "{l}");
+        l["disks"].as_u64().unwrap()
+    };
+    if std::env::var("OXHIVE_TEST_VOLUMES").is_err() {
+        return;
+    }
+    for pool in pools(&Side::new("ask")) {
+        let mut lab = Lab::new();
+        lab.b.run(lab.b.m().add_pool("p", &pool)).unwrap();
+        lab.start();
+        let node = lab.b_print();
+        let reasons = |l: &str| lab.a.run(lab.a.m().check_migration(VM, &node, Some(l.into()))).unwrap()["reasons"].to_string();
+        assert!(reasons("none").contains("none"), "{}", reasons("none"));
+        assert_eq!(reasons("p"), "[]");
+        let trip = || Trip { location: Some("p".into()), ..lab.trip() };
+
+        // Cancelled while it copies: nothing is left there.
+        let slow = Trip { limit_mib: Some(1), ..trip() };
+        let gate = lab.a.gate("source copying");
+        let id = lab.launch(slow);
+        until("it copies", || *gate.here.borrow() || lab.a.tasks.get(id).unwrap().ended.is_some());
+        lab.a.m().cancel_migration(VM).unwrap();
+        gate.open.send_replace(true);
+        assert_eq!(lab.result(id).0, State::Error);
+        until("the other side is clean", || volumes(&lab.b) == 0 && lab.b.unsettled() == 0);
+        GATES.lock().unwrap().remove(&lab.a.data);
+
+        let before = lab.a.number();
+        let (state, text) = lab.result(lab.launch(trip()));
+        assert_eq!(state, State::Ok, "{text}");
+        assert!(std::ptr::eq(lab.settled(), &lab.b));
+        assert_eq!(volumes(&lab.b), 2);
+        lab.check_clean(&lab.b);
+        // Its server restarts, and everything is where it was.
+        lab.b.kill();
+        lab.b.open();
+        assert_eq!(volumes(&lab.b), 2);
+        lab.check_numbers(&lab.b, before);
+        lab.b.run(lab.b.m().start(VM)).unwrap();
+        lab.b.run(lab.b.m().stop(VM)).unwrap();
+        lab.b.run(lab.b.m().delete(VM)).unwrap();
+        assert_eq!(volumes(&lab.b), 0);
+    }
 }

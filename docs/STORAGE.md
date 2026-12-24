@@ -96,8 +96,8 @@ lost, but the link has to be corrected by hand (`qemu-img rebase -u`).
 ## Together with the rest
 
 - **Another node**: the locations of a node mean nothing in another one. A machine that is
-  [migrated](MIGRATION.md) arrives whole in the data folder of its new node, linked disks included, and
-  can then be moved to a location there. Its disks in the locations of the source are deleted when the
+  [migrated](MIGRATION.md) arrives whole in the data folder of its new node, linked disks included, or in the
+  location of that node that is written when migrating it. Its disks in the locations of the source are deleted when the
   machine is no longer there, or when their drive comes back. While a disk is being moved, the machine
   cannot be migrated, and the other way round.
 - **Restore**, also from the second copy: by default each disk goes where it was, or to the data folder if
@@ -116,23 +116,148 @@ its own network and name but on the same computer, was refused the location and 
 
 Not tested: SMB, NFS 3 with its lock service, and two separate computers.
 
-## LVM and ZFS volumes: not done
+## LVM and ZFS volumes
 
-Creating, growing, activating and deleting volumes needs root, and the VM manager does not have it
-and must not. A ZFS file system or an LVM volume **with a file system, mounted by the system**, works
-as any other folder. For the volumes themselves the design is:
+On Linux a location can also be a **thin pool of LVM or a ZFS dataset**. Each disk is then a volume of
+its own. Creating, growing, activating and deleting volumes needs root, and the VM manager does not
+have it and must not. A small separate process, `oxhive-volumes`, does those things for it.
 
-- `oxhive-volumes`, a small process with root, started by the system and not by the supervisor, with
-  a Unix socket that only the user of `oxhive-vm` can open.
-- A configuration owned by root lists the thin pools and ZFS datasets it may touch. The other side
-  names a pool of that list and a volume, never a path or a command.
-- Few operations: list, create, grow, delete, snapshot, and *open*. Volumes are named
-  `oxhive-SERVER-ID`, and it refuses to touch any other.
-- *Open* activates the volume and passes the open file through the socket, so QEMU receives a
-  descriptor (`/dev/fdset`) and nobody has to change the permissions of `/dev`.
-- It reports the space of the pool, data and metadata: a thin pool without metadata is worse than a
-  full one. The machine is paused as with a folder.
-- Volumes would hold qcow2 at first, so that snapshots, linked disks and moves do not change.
+To use it, write `/etc/oxhive/volumes.toml` (there is an example in the documentation of the
+package), look at the result with `sudo /usr/lib/oxhive/oxhive-volumes check`, and run
+`sudo systemctl enable --now oxhive-volumes`. The pool then appears in "Storage", "Add location".
 
-What is missing to do it well is a place to try it: pools that fill up, a helper that dies halfway
-and volumes that stay active. Doing half of it would risk disks.
+```toml
+user = "oxhive"
+
+[[pools]]
+name = "fast"
+lvm = "vg0/thin"        # group/thin-pool
+
+[[pools]]
+name = "tank"
+zfs = "tank/oxhive"     # never the root of the pool
+```
+
+A ZFS file system or an LVM volume *with a file system, mounted by the system*, needs none of this: it
+is a folder like any other.
+
+### What is in a volume
+
+**The same qcow2 image as in a file**, not the raw disk of the guest. So snapshots at the same
+instant in all the disks, linked copies, backups and moves are the same as in a folder, and can be
+mixed. There is another reason: the node looks at the devices that appear in it, and a raw disk
+written by a guest can have LVM groups, RAID members or ZFS pools that the node would pick up as its
+own. A device that starts with a qcow2 header, and whose end is never written, has none.
+
+A file grows by itself; a volume does not. So it is made with room for everything that the image
+could need: the disk, and once more for each snapshot. That takes up nothing until it is written. The
+volume grows before a snapshot or a larger disk needs it, and never shrinks.
+
+The snapshots of LVM and ZFS are not used, and `oxhive-volumes` cannot make them. Those that
+an administrator makes are theirs: in ZFS they prevent deleting the volume, which then stays pending.
+
+### Who can do what
+
+| Who | Can |
+|---|---|
+| `oxhive-volumes`, root, without network | Only in the pools of the file: list, create, open, grow and delete volumes that it created |
+| `oxhive-vm`, without privileges | Ask for that, and use the devices of the volumes that it has opened |
+| The guest | Its disk |
+
+- **Denied by default.** A pool that is not in the file cannot be named. The file and its folder have to
+  belong to root, with nobody else able to write to them, or the process does not start.
+- **It only touches its own.** A volume needs a name `oxhive-SERVER-…` *and* the mark it was given when it
+  was created: a tag in LVM, a property of its own (not inherited) in ZFS. In LVM it must also belong to
+  that thin pool. LVM checks the tag again in the same step that deletes it.
+- **Who asks** is what the kernel says of the other end of the socket, not what it says of itself.
+- **What is asked** is one line of at most 4 KiB with known fields only. Names allow lower case
+  letters, digits and hyphens, and sizes have limits. The tools are run by their complete path, without a
+  shell or any of its environment, and with limits of time and output.
+- **Access** is given by changing the owner of that one node of `/dev`, after checking that the
+  device behind it is that volume: by its identifier in LVM, and by asking the device in ZFS.
+
+If somebody takes control of `oxhive-vm`, they have what it has: the disks of its machines, also those
+of other Oxhive servers of the same user in the declared pools, which they can read and delete.
+They can fill the pools. They cannot reach any other volume, pool or device, or run anything as root.
+Someone with root needs none of this, and is not a threat it considers. It does trust the LVM and ZFS
+tools and the kernel, which read what is in the pool, never what a guest wrote.
+
+The earlier design passed an open file to QEMU instead of changing the owner of the device. It does not work
+with the rest: `qemu-img` does not take the files of others, and snapshots, linked disks and the
+recovery after a restart name the disks by their path. The node of the kernel disappears
+with its volume, so the permission cannot end up on another one. Making a second node in a folder of our
+own would have that danger, because the numbers of the devices are used again.
+
+The unit of `oxhive-vm` lets it use the devices of LVM and ZFS, because systemd cannot say which ones.
+What decides is still the owner of each one.
+
+### What was written before
+
+**A new volume never shows what a deleted one had.** ZFS does not, and LVM zeroes each block before using
+it. That can be switched off in a thin pool, and then `oxhive-volumes` refuses the whole pool.
+
+### When the pool fills up
+
+- "Storage" warns as with a folder, and also when the *metadata* of a thin pool is 75% full. Without
+  metadata nothing can be written even if there is space, so the free space that is shown counts both.
+- When it is full, the machine is **paused** and goes on where it was once there is room.
+- LVM by default holds the writes for a minute before saying that there is no space, and the machine seems
+  frozen meanwhile. `lvchange --errorwhenfull y GROUP/POOL` pauses it at once; the page says so.
+- If the metadata does run out, LVM makes the whole pool read-only: its machines are paused too, and what
+  they had written out is still there. It needs their machines stopped, the pool deactivated
+  (`lvchange -an`) and `lvextend --poolmetadatasize`. So extend it when the warning appears, which can be done
+  with everything running.
+- ZFS gives back the space of a deleted volume some seconds later.
+
+### When something goes wrong
+
+- The volume is written down in `leftovers.json` before it is created, as files are. After a crash it is
+  either the disk of a machine or on that list, and what is on the list and in no machine is deleted.
+- **A volume of this server that nobody knows about is shown, and never deleted automatically**: it may
+  come from restoring an old copy of the data folder. "Volumes without a machine" in the menu of the location
+  lists them, and an administrator can delete them one by one. That is refused if a disk was made from it,
+  or if that cannot be found out. Those of other servers are shown too, but not deleted from here.
+- Without `oxhive-volumes`, the machines that are running do not notice. Nothing can be started, created
+  or deleted in its pools, and the page says why. What was going to be deleted waits.
+- When the node shuts down, the machines are shut down without asking anything of `oxhive-volumes`, and
+  before it, LVM and ZFS stop.
+- A pool that is suspended or missing a drive is "not available". Each pool has its own turn, and
+  if one of its tools hangs in the kernel nothing else is sent after it until it ends. The other pools
+  and `oxhive-vm` go on.
+- LVM suspends the pool for an instant during each change. If the command dies by force right then, the
+  pool stays suspended, and its machines with it, until `lvchange --refresh` is used on the pool and then on
+  its volumes. So `oxhive-volumes` never ends a command by force, and its unit lets them finish
+  even if the service dies. The page names this case.
+- The identity of a location is that of the pool itself (the UUID of LVM, the GUID of ZFS). Another
+  with the same name is not accepted. A lock prevents two servers with copies of the same data folder
+  from using it at once.
+
+### What is not supported
+
+It is refused with the reason: LVM without a thin pool, groups shared between computers (`lvmlockd`), and the
+root of a ZFS pool as dataset. Raw disks of the guest on a volume, and importing volumes made by others,
+do not exist either. LVM and ZFS below NFS or iSCSI have not been tried.
+
+### What has been tested with volumes
+
+On Linux 6.8 with LVM 2.03, ZFS 2.2, QEMU 8.2 and KVM, with real pools over files (not on whole drives), and
+with `oxhive-volumes` running under its unit:
+
+- On both: disks, snapshots, growing, moves to and from folders with the machine stopped and running, backups,
+  restores and test restores, full and linked copies, and a machine that migrates to a volume of
+  another server while it writes, or is cancelled halfway. The last tests are run with
+  `OXHIVE_TEST_VOLUMES` (see `storage/volumes/tests.rs`).
+- A pool filled by a guest that writes numbered pieces: it pauses, goes on after making room, pauses
+  again, and every piece is there. With LVM, only with `--errorwhenfull y`.
+- A thin pool whose metadata was filled up with 95,600 scattered writes: the warning came at 78%, the pool became
+  read-only at the end, everything that had been written out was correct, and it worked again after extending it.
+- Shutting down with the node a machine that writes to a volume, with `oxhive-volumes` out of reach. The order
+  of the units is only what systemd says of it.
+- What a new volume contains, read after deleting others full of data in the same pool.
+- `oxhive-volumes` killed at random moments while creating, growing and deleting. Of 75 operations, 63 were
+  cut short with LVM and 27 with ZFS: repeating them always reached the same end, and nothing was left behind.
+- A suspended LVM pool, and a ZFS pool whose only drive stops answering and comes back: it is said at once, the
+  other pools go on, and the pending writes finish afterwards.
+
+Not tested: restarting the whole node (only deactivating the volume and closing its device, as a restart
+does), a power cut, pools on real drives or with several of them, and newer versions of LVM and ZFS.

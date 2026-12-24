@@ -168,7 +168,7 @@ async fn each_role_reaches_only_its_routes() {
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, p) if p.starts_with("/alerts/") => "nynn+",
         ("GET", "/backups/{backup}/trial/screen") => "nyhy",
-        ("GET", "/imports") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
+        ("GET", "/imports" | "/storage/pools") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen") | ("POST", "/vms/{id}/trim") => "nyyy",
         ("GET", _) => "yyyy",
@@ -186,7 +186,7 @@ async fn each_role_reaches_only_its_routes() {
             want = format!("{}y", &want[..3]);
         }
         // An unknown power action and an unreadable body keep the machine as it is.
-        let url = path.replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none");
+        let url = path.replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none").replace("{volume}", "none");
         if *method == "DELETE" && (*path == "/vms/{id}") {
             continue;
         }

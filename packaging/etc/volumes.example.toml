@@ -1,0 +1,16 @@
+# LVM thin pools and ZFS datasets where Oxhive may create volumes for the disks of the machines.
+# Copy it to /etc/oxhive/volumes.toml, owned by root and writable by nobody else, check it with
+# `sudo /usr/lib/oxhive/oxhive-volumes check` and run `sudo systemctl enable --now oxhive-volumes`.
+# After a change: sudo systemctl restart oxhive-volumes
+
+# The only user that is served.
+user = "oxhive"
+
+# The pool must exist. Oxhive sees and deletes only the volumes that it creates.
+#[[pools]]
+#name = "fast"
+#lvm = "vg0/thin"
+
+#[[pools]]
+#name = "tank"
+#zfs = "tank/oxhive"

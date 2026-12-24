@@ -279,7 +279,7 @@ impl Manager {
         }
         import::remove_partial_uploads(&data.join("import"))?;
         let storage = storage::Storage::load(&data)?;
-        let moves = migrate::load(&data)?;
+        let moves = migrate::load(&data, &storage)?;
         let mut vms = BTreeMap::new();
         for e in std::fs::read_dir(data.join("vms"))? {
             let dir = e?.path();
@@ -559,7 +559,7 @@ impl Manager {
     }
 
     async fn create_disk(self: &Arc<Self>, dir: &Path, index: usize, name: &str, disk: &NewDisk) -> Result<storage::NewFile> {
-        let new = self.allot(dir, index, name, disk.location.as_deref()).await?;
+        let new = self.allot(dir, index, name, disk.size_gib, disk.location.as_deref()).await?;
         self.create_image(&new.path, Some(disk.size_gib << 30), None).await?;
         Ok(new)
     }
@@ -713,6 +713,7 @@ impl Manager {
         disk.size_gib = size_gib;
         disk.validate()?;
         let path = self.drive(index, self.disk_file(&vm, index)?).await?.path;
+        self.widen(&e, &vm, index, 0).await?;
         let size = format!("{size_gib}G");
         qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()])
             .await?;
@@ -982,6 +983,9 @@ impl Manager {
         if disks.iter().any(|(_, has)| *has) {
             return Err(Error::conflict(format!("Snapshot {name} already exists")));
         }
+        for i in 0..disks.len() {
+            self.widen(&e, &e.vm(), i, 1).await?;
+        }
         self.keep_security(&e.vm(), name).await?;
         let resting = if e.runtime().is_some() { Some(Resting::new(&e, &self.vm_dir(id)).await) } else { None };
         let taken = self.snapshot_disks(&e, name, &disks).await;
@@ -1031,6 +1035,7 @@ impl Manager {
         for (d, (p, _)) in vm.disks.iter_mut().zip(&disks) {
             let out = qemu::img(&self.tools, ["info".as_ref(), "--output=json".as_ref(), p.as_os_str()]).await?;
             if let Some(b) = serde_json::from_str::<Value>(&out)?["virtual-size"].as_u64() {
+                storage::note_widest(d, b >> 30);
                 d.size_gib = b >> 30;
             }
         }

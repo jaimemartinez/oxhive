@@ -145,7 +145,8 @@ machines on NAT or on a bridge work all the same.
   copy. Tried with Ubuntu 24.04; not with Windows. A restored VM is always a new one and keeps the
   network address it had, unless you ask for another. By default backups are not encrypted and are
   stored next to the VMs: see above.
-- Storage locations are folders: there are no LVM or ZFS volumes. A VM whose drive fills up or fails
+- Storage locations are folders, or on Linux also LVM thin pools and ZFS datasets, which need
+  [a separate process with root](docs/STORAGE.md#lvm-and-zfs-volumes). A VM whose drive fills up or fails
   is paused until you fix it and resume it. Moving a disk of a running VM is refused if it has
   snapshots. Tested on Windows and Linux, with a real NFS drive also cut
   off, but not with SMB nor with two computers sharing a drive.
