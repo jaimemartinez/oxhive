@@ -2,7 +2,8 @@ use clap::{Args, Parser, Subcommand};
 use oxhive_net::api::{self, App, DynHost};
 use oxhive_net::engine::{Engine, Options, Preview};
 use oxhive_net::explain::{Query, Verdict, explain};
-use oxhive_net::host::SystemHost;
+use oxhive_net::host::{Simulated, SystemHost};
+use oxhive_net::manage::Limits;
 use oxhive_net::model::Service;
 use oxhive_net::{Desired, Error, Result};
 use std::net::SocketAddr;
@@ -45,6 +46,20 @@ enum Cmd {
         /// On start, put back the last applied network (useful after a reboot)
         #[arg(long)]
         restore: bool,
+        /// User that runs the VMs, by name or number. It alone may open their interfaces and use
+        /// the socket
+        #[arg(long, env = "OXHIVE_VM_USER")]
+        vm_user: Option<String>,
+        /// Socket for the VM manager (Unix); only made if there is a --vm-user
+        #[arg(long, default_value = "/run/oxhive-net/vm.sock")]
+        vm_socket: PathBuf,
+        /// Only physical interfaces that the VM manager may use, separated by commas. By default,
+        /// all but those that the node needs for itself
+        #[arg(long, value_delimiter = ',', env = "OXHIVE_NET_UPLINKS")]
+        uplinks: Option<Vec<String>>,
+        /// Try it on an imaginary node: the network of this one is neither read nor changed
+        #[arg(long)]
+        simulate: bool,
         /// Shut down cleanly when standard input is closed
         #[arg(long)]
         supervised: bool,
@@ -193,7 +208,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Apply { target, accept_risk, confirm_secs, .. } => {
             let e = engine(target.node)?;
-            let a = e.apply(&load(&target.file)?, &Options { accept_risk, confirm_secs }, &|id| spawn_watcher(&e.dir, id))?;
+            let a = e.apply(&load(&target.file)?, &Options { accept_risk, always_confirm: false, confirm_secs }, &|id| spawn_watcher(&e.dir, id))?;
             warn(&a.warnings);
             println!("{}", if a.changed { "Applied." } else { "No changes." });
             if let Some(p) = a.pending {
@@ -202,43 +217,131 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Confirm { id } => {
             engine(String::new())?.confirm(&id)?;
-            println!("Confirmado.");
+            println!("Confirmed.");
         }
         Cmd::Revert => {
             println!("{}", if engine(String::new())?.revert()? { "Undone." } else { "There was nothing to undo." });
         }
         Cmd::Watch { id } => engine(String::new())?.watch(&id)?,
-        Cmd::Serve { listen, node, token_file, restore, supervised } => {
-            serve(engine(node)?, listen, token_file, restore, supervised)?;
+        Cmd::Serve { listen, node, token_file, restore, vm_user, vm_socket, uplinks, simulate, supervised } => {
+            let owner = vm_user.as_deref().map(user_id).transpose()?;
+            let limits = Limits { owner: owner.unwrap_or(0), uplinks: uplinks.map(|u| u.into_iter().collect()) };
+            let mut engine = engine(node)?;
+            if simulate {
+                eprintln!("WARNING: this node is simulated; nothing is really connected.");
+                engine.host = Box::new(Simulated::default());
+                // What is declared for the real node has to stay as it is.
+                engine.dir = engine.dir.join("simulated");
+                std::fs::create_dir_all(&engine.dir)?;
+            }
+            let token_file = token_file.unwrap_or_else(|| engine.dir.join("token"));
+            let token = api::load_token(&token_file)?.into();
+            let engine = Arc::new(engine);
+            let e = engine.clone();
+            // The separate process would act on the real node.
+            let guard: api::SpawnGuard = if simulate {
+                Arc::new(move |id| {
+                    let (e, id) = (e.clone(), id.to_string());
+                    std::thread::spawn(move || e.watch(&id));
+                    Ok(())
+                })
+            } else {
+                Arc::new(move |id| spawn_watcher(&e.dir, id))
+            };
+            serve(App { engine, token, guard, limits }, listen, &token_file, restore || simulate, owner.map(|_| vm_socket), supervised)?;
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
+/// The users that run services are always in this file.
+fn user_id(user: &str) -> Result<u32> {
+    if let Ok(id) = user.parse() {
+        return Ok(id);
+    }
+    let all = std::fs::read_to_string("/etc/passwd")?;
+    let id = all.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == user).and_then(|f| f.get(2)?.parse().ok());
+    id.ok_or_else(|| Error::invalid(format!("There is no user {user:?} in /etc/passwd")))
+}
+
+/// Without secrets: the kernel says which user is at the other end, and only root can be behind
+/// the socket. With a port, another program could take it while this one is stopped.
+#[cfg(unix)]
+mod socket {
+    use super::*;
+    use axum::extract::{ConnectInfo, Request, connect_info::Connected};
+    use axum::middleware::{Next, from_fn};
+    use axum::response::{IntoResponse, Response};
+    use axum::serve::IncomingStream;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use tokio::net::UnixListener;
+
+    #[derive(Clone)]
+    struct Peer(Option<u32>);
+
+    impl Connected<IncomingStream<'_, UnixListener>> for Peer {
+        fn connect_info(s: IncomingStream<'_, UnixListener>) -> Self {
+            Peer(s.io().peer_cred().ok().map(|c| c.uid()))
+        }
+    }
+
+    pub fn serve(app: App, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent().filter(|d| !d.exists()) {
+            std::fs::create_dir_all(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+        }
+        // Left by a previous run. Anything else is not ours to delete.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            std::fs::remove_file(path)?;
+        }
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+        let owner = app.limits.owner;
+        let guard = move |ConnectInfo(peer): ConnectInfo<Peer>, req: Request, next: Next| async move {
+            if peer.0.is_some_and(|uid| uid == owner || uid == 0) {
+                return next.run(req).await;
+            }
+            let e = serde_json::json!({ "error": "oxhive-net does not serve this user; look at its --vm-user" });
+            (axum::http::StatusCode::FORBIDDEN, axum::Json(e)).into_response() as Response
+        };
+        let service = api::vm_routes().with_state(app).layer(from_fn(guard)).into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        println!("The VM manager is served at {}", path.display());
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+mod socket {
+    use super::*;
+    pub fn serve(_: App, _: &Path) -> Result<()> {
+        Err(Error::Unsupported("The socket for the VM manager only works on Linux".into()))
+    }
+}
+
 #[tokio::main]
-async fn serve(engine: Engine<DynHost>, listen: SocketAddr, token_file: Option<PathBuf>, restore: bool, supervised: bool) -> Result<()> {
+async fn serve(app: App, listen: SocketAddr, token_file: &Path, restore: bool, vm_socket: Option<PathBuf>, supervised: bool) -> Result<()> {
     if !listen.ip().is_loopback() {
         return Err(Error::invalid("This module only listens on this machine (127.0.0.1)"));
     }
-    let token_file = token_file.unwrap_or_else(|| engine.dir.join("token"));
-    let token = api::load_token(&token_file)?;
     // A failure here does not prevent starting: validate and explain are still useful.
-    match engine.recover() {
+    match app.engine.recover() {
         Ok(Some(id)) => {
             eprintln!("WARNING: change {id} is still unconfirmed.");
-            spawn_watcher(&engine.dir, &id)?;
+            (app.guard)(&id)?;
         }
-        Ok(None) if restore => match engine.restore() {
+        Ok(None) if restore => match app.engine.restore() {
             Ok(a) => warn(&a.map(|a| a.warnings).unwrap_or_default()),
             Err(e) => eprintln!("WARNING: could not put the network back: {e}"),
         },
         Ok(None) => {}
         Err(e) => eprintln!("WARNING: could not undo the pending change: {e}"),
     }
-    let dir = engine.dir.clone();
-    let app = App { engine: Arc::new(engine), token: token.into(), guard: Arc::new(move |id| spawn_watcher(&dir, id)) };
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("oxhive-net at http://{}  (token: {})", listener.local_addr()?, token_file.display());
+    if let Some(path) = vm_socket {
+        socket::serve(app.clone(), &path)?;
+    }
     axum::serve(listener, api::router(app))
         .with_graceful_shutdown(async move {
             tokio::select! {

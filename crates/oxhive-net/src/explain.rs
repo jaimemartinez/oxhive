@@ -147,9 +147,10 @@ fn walk(d: &Desired, q: &Query, src: Option<&Port>, dst: Option<&Port>, outside:
         (None, Some(i), Some(o)) => hops.push((i, o)),
         _ => {}
     }
-    let mut last = None;
+    let mut last: Option<Trace> = None;
     for (i, o) in hops {
-        let p = Packet { input: i, output: o, mac: src.map(|p| p.mac), sources: &sources, service: q.service };
+        let stopped = last.map(|t| t.stopped).unwrap_or_default();
+        let p = Packet { input: i, output: o, mac: src.map(|p| p.mac), sources: &sources, stopped: &stopped, service: q.service };
         let t = cfg.rules.evaluate(&p);
         let stop = !t.accepted;
         last = Some(t);
@@ -179,6 +180,9 @@ fn describe(cfg: &NodeConfig, net: &Network, dst: Option<&Port>, t: Trace) -> Pa
             Verdict::DependsOnIp,
             format!("Rule '{}' covers only some of the IPs the source may use; give it fixed IPs.", t.partial.join("', '")),
         ),
+        (_, false) if t.chain.starts_with("out_") => {
+            (Verdict::Blocked, format!("The protection of the card stops it ({}).", t.note))
+        }
         (_, false) => (Verdict::Blocked, "No rule allows it and inbound traffic is denied by default.".into()),
     };
     Path { network: Some(net.name.clone()), verdict, rule: t.rule, point, detail }

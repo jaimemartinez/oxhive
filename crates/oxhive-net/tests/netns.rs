@@ -9,10 +9,14 @@
 #![cfg(target_os = "linux")]
 
 use oxhive_net::{Desired, compile};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 const PREFIX: &str = "oxhtest-";
@@ -156,6 +160,11 @@ fn wait(what: &str, mut f: impl FnMut() -> bool) {
 #[ignore]
 fn helper() {
     let (Ok(role), Ok(addr)) = (std::env::var("OXHTEST_ROLE"), std::env::var("OXHTEST_ADDR")) else { return };
+    match role.as_str() {
+        "call" => return call(&addr),
+        "tap" => return tap(&addr),
+        _ => {}
+    }
     let mut buf = vec![7; PAYLOAD];
     if role == "listen" {
         for s in TcpListener::bind(&addr).unwrap().incoming() {
@@ -293,4 +302,260 @@ fn real_connectivity_and_blocking() {
     let tables = lab.inside("a", &["nft", "list", "tables"]);
     assert!(!String::from_utf8_lossy(&tables.stdout).contains("oxhive"));
     assert!(foreign(&lab), "foreign things must stay intact");
+}
+
+// ---- The ports of the VM manager ----
+
+/// Stand-ins for the user of the VM manager and for any other one. No account is needed.
+const MANAGER: u32 = 65534;
+const STRANGER: u32 = 65533;
+
+/// Sends what is in OXHTEST_REQUEST through the socket and prints the reply.
+fn call(socket: &str) {
+    let mut s = UnixStream::connect(socket).unwrap();
+    s.write_all(std::env::var("OXHTEST_REQUEST").unwrap().as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    println!("{out}");
+}
+
+/// Opens an interface as QEMU does. Sends the frames read from standard input, in hexadecimal,
+/// and prints those that arrive.
+fn tap(name: &str) {
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+    }
+    const TUNSETIFF: std::ffi::c_ulong = 0x4004_54ca;
+    let mut tun = std::fs::File::options().read(true).write(true).open("/dev/net/tun").unwrap();
+    let mut request = [0u8; 40];
+    request[..name.len()].copy_from_slice(name.as_bytes());
+    request[16..18].copy_from_slice(&0x1002u16.to_ne_bytes()); // IFF_TAP | IFF_NO_PI
+    // SAFETY: the descriptor is open and the request is a complete `ifreq`.
+    let r = unsafe { ioctl(tun.as_raw_fd(), TUNSETIFF, request.as_mut_ptr()) };
+    assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+    println!("ready");
+    let mut out = tun.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for l in std::io::stdin().lines() {
+            let l = l.unwrap();
+            let frame: Vec<u8> = (0..l.len()).step_by(2).map(|i| u8::from_str_radix(&l[i..i + 2], 16).unwrap()).collect();
+            let _ = out.write_all(&frame);
+        }
+        std::process::exit(0);
+    });
+    let mut buf = [0; 2000];
+    loop {
+        let n = tun.read(&mut buf).unwrap();
+        println!("frame {}", hex(&buf[..n]));
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A machine that holds its interface open.
+struct Guest {
+    input: ChildStdin,
+    frames: Receiver<String>,
+}
+
+impl Guest {
+    fn sends(&mut self, frame: &[u8]) {
+        writeln!(self.input, "{}", hex(frame)).unwrap();
+    }
+    fn gets(&self, frame: &[u8]) -> bool {
+        let (want, start) = (format!("frame {}", hex(frame)), Instant::now());
+        while let Some(left) = Duration::from_secs(1).checked_sub(start.elapsed()) {
+            // Frames shorter than the minimum may arrive padded.
+            if self.frames.recv_timeout(left).is_ok_and(|f| f.starts_with(&want)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn mac(vm: u8) -> [u8; 6] {
+    [0x52, 0x54, 0, 0, 0, vm]
+}
+
+fn arp(source: [u8; 6], ip: [u8; 4]) -> Vec<u8> {
+    let mut f = [&[0xff; 6][..], &source, &[8, 6, 0, 1, 8, 0, 6, 4, 0, 1], &source, &ip, &[0; 6], &[10, 10, 0, 99]].concat();
+    f.resize(60, 0);
+    f
+}
+
+fn udp(source: [u8; 6], ip: [u8; 4], from: u16, to: u16) -> Vec<u8> {
+    let mut head = [&[0x45, 0, 0, 48, 0, 1, 0, 0, 64, 17, 0, 0][..], &ip, &[255; 4]].concat();
+    let sum: u32 = head.chunks(2).map(|c| u32::from(u16::from_be_bytes([c[0], c[1]]))).sum();
+    let sum = !((sum % 0xffff) as u16);
+    head[10..12].copy_from_slice(&sum.to_be_bytes());
+    [&[0xff; 6][..], &source, &[8, 0], &head, &from.to_be_bytes(), &to.to_be_bytes(), &[0, 28, 0, 0], &[1; 20]].concat()
+}
+
+impl Lab {
+    /// As an unprivileged user. Its copy of this program is in a folder that anyone can read.
+    fn as_user(&self, uid: u32, role: &str, addr: &str, inside: Option<&str>) -> Command {
+        let program = self.dir.join("helper");
+        if !program.exists() {
+            std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+            ok(&["chmod", "755", self.dir.to_str().unwrap(), program.to_str().unwrap()]);
+        }
+        let mut c = match inside {
+            Some(ns) => {
+                let (mut c, id) = (Command::new("ip"), uid.to_string());
+                c.args(["netns", "exec", &self.ns(ns), "setpriv", "--reuid", &id, "--regid", &id, "--clear-groups"]).arg(&program);
+                c
+            }
+            None => {
+                let mut c = Command::new(&program);
+                c.uid(uid).gid(uid);
+                c
+            }
+        };
+        c.args(["--ignored", "--exact", "helper", "--nocapture"]).current_dir("/");
+        c.env("OXHTEST_ROLE", role).env("OXHTEST_ADDR", addr).stderr(Stdio::null());
+        c
+    }
+
+    fn socket(&self) -> String {
+        self.dir.join("run/vm.sock").to_str().unwrap().into()
+    }
+
+    fn call_as(&self, uid: u32, method: &str, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let request = format!("{method} {path} HTTP/1.0\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let o = self.as_user(uid, "call", &self.socket(), None).env("OXHTEST_REQUEST", request).output().unwrap();
+        let text = String::from_utf8_lossy(&o.stdout);
+        let reply = &text.split_once("HTTP/1.").unwrap_or_else(|| panic!("no reply to {path}: {text}")).1[2..];
+        let json = reply.split_once("\r\n\r\n").unwrap().1;
+        // The report of the test harness follows.
+        let json = serde_json::Deserializer::from_str(json).into_iter().next().and_then(|v| v.ok()).unwrap_or_default();
+        (reply[..3].parse().unwrap(), json)
+    }
+
+    fn call(&self, method: &str, path: &str, body: serde_json::Value) -> serde_json::Value {
+        let (status, reply) = self.call_as(MANAGER, method, path, &body);
+        assert_eq!(status, 200, "{path}: {reply}");
+        reply
+    }
+
+    fn serve(&mut self) {
+        let data = self.dir.join("a");
+        let mut c = Command::new("ip");
+        c.args(["netns", "exec", &self.ns("a"), env!("CARGO_BIN_EXE_oxhive-net"), "--data", data.to_str().unwrap()]);
+        c.args(["serve", "--node", "node-a", "--restore", "--vm-user", &MANAGER.to_string(), "--vm-socket", &self.socket()]);
+        self.children.push(c.stdin(Stdio::null()).spawn().unwrap());
+        let ready = || UnixStream::connect(self.socket()).is_ok();
+        wait("oxhive-net listens", ready);
+    }
+
+    /// Without giving it time to clean up.
+    fn kill_last(&mut self) {
+        let mut c = self.children.pop().unwrap();
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+
+    fn boot(&mut self, tap: &str) -> Guest {
+        let mut c = self.as_user(MANAGER, "tap", tap, Some("a")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (input, output) = (c.stdin.take().unwrap(), c.stdout.take().unwrap());
+        self.children.push(c);
+        let (tx, frames) = channel();
+        std::thread::spawn(move || BufReader::new(output).lines().map_while(Result::ok).for_each(|l| drop(tx.send(l))));
+        let g = Guest { input, frames };
+        // The harness may have written on the same line.
+        let start = Instant::now();
+        while !g.frames.recv_timeout(Duration::from_secs(10)).expect("the interface could not be opened").ends_with("ready") {
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+        g
+    }
+
+    fn links(&self) -> String {
+        self.ip("a", "link show")
+    }
+}
+
+#[test]
+#[ignore = "needs Linux, root, iproute2, nftables and /dev/net/tun"]
+fn ports_for_an_unprivileged_vm_manager() {
+    use serde_json::{Value, json};
+    let mut lab = Lab::new();
+    lab.serve();
+
+    // Only for that user, and only what it needs.
+    assert_eq!(lab.call_as(STRANGER, "GET", "/v1/vm/state", &Value::Null).0, 403);
+    assert_eq!(lab.call_as(MANAGER, "POST", "/v1/apply", &json!({})).0, 404);
+
+    let now = lab.call("GET", "/v1/vm/state", Value::Null);
+    let mut intent = now["intent"].clone();
+    intent["networks"] = json!([{ "name": "lan", "kind": { "local": { "node": "node-a" } }, "cidrs": ["10.10.0.0/24"] }]);
+    let change = json!({ "change": { "revision": now["revision"], "intent": intent }, "confirm_secs": 60 });
+    let done = lab.call("POST", "/v1/vm/change", change);
+    lab.call("POST", "/v1/vm/confirm", json!({ "id": done["pending"]["id"] }));
+
+    let card = |vm: u8, server: bool| json!({ "vm": vm, "network": "lan", "mac": format!("52:54:00:00:00:{vm:02x}"), "ips": [format!("10.10.0.{vm}")], "dhcp_server": server, "running": true });
+    let cards = json!({ "vms": [1, 2], "cards": [card(1, false), card(2, true)] });
+    let ports = lab.call("PUT", "/v1/vm/ports", cards.clone());
+    let taps = [0, 1].map(|i| ports[i]["tap"].as_str().unwrap_or_else(|| panic!("{ports}")).to_string());
+    let stranger = lab.as_user(STRANGER, "tap", &taps[0], Some("a")).stdin(Stdio::null()).stdout(Stdio::null()).status().unwrap();
+    assert!(!stranger.success(), "another user could open the interface");
+
+    let (mut a, mut b) = (lab.boot(&taps[0]), lab.boot(&taps[1]));
+    let mine = arp(mac(1), [10, 10, 0, 1]);
+    wait("the first frame arrives", || {
+        a.sends(&mine);
+        b.gets(&mine)
+    });
+    for (what, frame) in [
+        ("the MAC of another", arp(mac(2), [10, 10, 0, 1])),
+        ("the IP of another", arp(mac(1), [10, 10, 0, 2])),
+        ("a rogue DHCP server", udp(mac(1), [10, 10, 0, 1], 67, 68)),
+        ("traffic without a rule", udp(mac(1), [10, 10, 0, 1], 5000, 5000)),
+    ] {
+        a.sends(&frame);
+        assert!(!b.gets(&frame), "{what} got through");
+    }
+    let ask = udp(mac(1), [0; 4], 68, 67);
+    a.sends(&ask);
+    assert!(b.gets(&ask), "the DHCP server is not asked");
+    let offer = udp(mac(2), [10, 10, 0, 2], 67, 68);
+    b.sends(&offer);
+    assert!(a.gets(&offer), "the DHCP server does not reach its clients");
+
+    // The module dies and comes back, and meanwhile nothing is cut. It is the first child.
+    lab.children.swap(0, 2);
+    lab.kill_last();
+    a.sends(&mine);
+    assert!(b.gets(&mine), "traffic stopped with the module");
+    lab.serve();
+    lab.call("PUT", "/v1/vm/ports", cards);
+    a.sends(&mine);
+    assert!(b.gets(&mine), "traffic stopped when the module came back");
+    lab.call("PUT", "/v1/vm/ports", json!({ "vms": [], "cards": [] }));
+    assert!(taps.iter().all(|t| lab.links().contains(t.as_str())), "an interface in use was deleted");
+    a.sends(&mine);
+    assert!(b.gets(&mine));
+
+    // QEMU itself, if there is one: it opens the interface and keeps running until stopped.
+    drop(a);
+    let released = |lab: &Lab, tap: &str| {
+        lab.call("PUT", "/v1/vm/ports", json!({ "vms": [], "cards": [] }));
+        !lab.links().contains(tap)
+    };
+    wait("the port is released", || released(&lab, &taps[0]));
+    assert!(lab.links().contains(&taps[1]));
+    lab.call("PUT", "/v1/vm/ports", json!({ "vms": [1], "cards": [card(1, false)] }));
+    if Command::new("qemu-system-x86_64").arg("--version").output().is_ok() {
+        let (id, netdev) = (MANAGER.to_string(), format!("tap,id=net0,ifname={},script=no,downscript=no", taps[0]));
+        let qemu = ["timeout", "3", "qemu-system-x86_64", "-machine", "none", "-nodefaults", "-display", "none", "-netdev", &netdev];
+        let o = lab.inside("a", &[&["setpriv", "--reuid", &id, "--regid", &id, "--clear-groups"][..], &qemu].concat());
+        assert_eq!(o.status.code(), Some(124), "{}", String::from_utf8_lossy(&o.stderr));
+    } else {
+        println!("Without QEMU: not tried with it.");
+    }
+    drop(b);
+    wait("every port is released", || released(&lab, &taps[0]) && released(&lab, &taps[1]));
 }

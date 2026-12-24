@@ -41,7 +41,8 @@ fn source() -> impl Strategy<Value = Source> {
 /// Small valid declarations, so that matches are frequent.
 fn desired() -> impl Strategy<Value = Desired> {
     let nets = prop::collection::vec(0u8..4, 1..4);
-    let ports = prop::collection::vec((any::<bool>(), 0u8..3), VMS.len() * 3);
+    // Every fourth card, on average, is that of a router and as many serve DHCP.
+    let ports = prop::collection::vec((any::<bool>(), 0u8..3, 0u8..16), VMS.len() * 3);
     let rules = prop::collection::vec((source(), select(GROUPS.to_vec()), prop::collection::vec(service(), 1..3)), 0..5);
     let groups = prop::collection::vec(subsequence(VMS.to_vec(), 0..=VMS.len()), GROUPS.len());
     (nets, ports, groups, rules).prop_map(|(kinds, picks, groups, rules)| {
@@ -51,11 +52,11 @@ fn desired() -> impl Strategy<Value = Desired> {
         }
         for (i, k) in kinds.iter().enumerate() {
             let cidrs = vec![format!("10.0.{i}.0/24").parse().unwrap()];
-            d.networks.push(Network { name: format!("net{i}"), kind: kind(i, *k), cidrs, mtu: None });
+            d.networks.push(Network { name: format!("net{i}"), kind: kind(i, *k), cidrs, mtu: None, gateway: None });
         }
         for (j, vm) in VMS.iter().enumerate() {
             for i in 0..kinds.len() {
-                let (present, ips) = picks[j * 3 + i];
+                let (present, ips, flags) = picks[j * 3 + i];
                 if present {
                     let ip = |k: usize| [10, 0, i as u8, (10 + j * 10 + k) as u8].into();
                     d.ports.push(Port {
@@ -63,6 +64,9 @@ fn desired() -> impl Strategy<Value = Desired> {
                         network: format!("net{i}"),
                         mac: Mac([0x52, 0x54, 0, 0, i as u8, j as u8]),
                         ips: (0..ips as usize).map(ip).collect(),
+                        any_address: flags & 3 == 3,
+                        dhcp_server: flags & 12 == 12,
+                        plug: (flags & 1 == 1).then(|| Plug { node: NODES[j % 2].into(), owner: 990 }),
                     });
                 }
             }
@@ -104,12 +108,14 @@ fn ip_body(s: Service) -> Body {
 
 /// Addresses a port may use: all of its own, or a sample of the network falling on
 /// both sides of the blocks used by the rules.
-fn addresses(p: &Port) -> Vec<String> {
+fn addresses(d: &Desired, p: &Port) -> Vec<String> {
     if !p.ips.is_empty() {
         return p.ips.iter().map(|i| i.to_string()).collect();
     }
     let third = p.mac.0[4];
-    [10, 77, 200].map(|h| format!("10.0.{third}.{h}")).to_vec()
+    // An address fixed for one VM cannot be used by another; those next to it can.
+    let free = |ip: &String| !d.ports.iter().any(|o| o.vm != p.vm && o.ips.iter().any(|i| i.to_string() == *ip));
+    [10, 77, 200].iter().filter_map(|h| (*h..h + 10).map(|h| format!("10.0.{third}.{h}")).find(free)).collect()
 }
 
 /// The intent, read straight from the declaration.
@@ -144,7 +150,7 @@ fn check_flows(d: &Desired, s: Service) -> Result<(), TestCaseError> {
             let net = d.network(&src.network).unwrap();
             let path = e.paths.iter().find(|p| p.network.as_ref() == Some(&net.name)).unwrap();
             let mut outcomes = Vec::new();
-            for ip in addresses(src) {
+            for ip in addresses(d, src) {
                 let want = intended(d, Some(&src.vm), &ip, dst, s);
                 let mut f = frame(d, src, &ip, ip_body(s));
                 // Same node.
@@ -165,7 +171,7 @@ fn check_flows(d: &Desired, s: Service) -> Result<(), TestCaseError> {
                 let mut only = d.clone();
                 only.rules.retain(|r| Some(&r.name) == path.rule.as_ref());
                 prop_assert_eq!(only.rules.len(), 1);
-                prop_assert!(addresses(src).iter().all(|ip| intended(&only, Some(&src.vm), ip, dst, s)));
+                prop_assert!(addresses(d, src).iter().all(|ip| intended(&only, Some(&src.vm), ip, dst, s)));
             }
         }
     }
@@ -210,27 +216,52 @@ proptest! {
         let state = if established { "established" } else { "new" };
         for p in &d.ports {
             let net = d.network(&p.network).unwrap();
-            let own = addresses(p)[0].clone();
+            let own = addresses(&d, p)[0].clone();
             let mut outs: Vec<_> = d.ports.iter().filter(|q| q.network == p.network).map(Port::tap).collect();
             outs.extend(net.uplink("n0"));
+            let reserved: Vec<String> = d.ports.iter().filter(|q| q.network == p.network && q.vm != p.vm).flat_map(|q| &q.ips).map(|i| i.to_string()).collect();
+            let theirs = d.ports.iter().find(|q| q.network == p.network && q.vm != p.vm).map(|q| q.mac.to_string());
             for oif in outs {
                 let mut f = Frame { oif, state, ..frame(&d, p, &own, Body::Ip("tcp", 1, 443)) };
-                let other = "52:54:00:00:09:09".to_string();
-                for ip in ["10.9.9.9", "0.0.0.0", "10.0.0.250"] {
-                    if !(p.ips.is_empty() && p.network == "net0" && ip.starts_with("10.0.0.")) {
-                        prop_assert!(!filter.accepts("forward", &Frame { ip: ip.into(), ..f.clone() }), "should be blocked");
-                        let arp = Body::Arp { mac: p.mac.to_string() };
-                        let sent = filter.accepts("forward", &Frame { ip: ip.into(), body: arp, ..f.clone() });
-                        prop_assert_eq!(sent, ip == "0.0.0.0", "ARP from {}", ip); // legitimate probe
+                let arp = |mac: &str| Body::Arp { mac: mac.into() };
+                let mac = p.mac.to_string();
+                for ip in ["10.9.9.9", "0.0.0.0", "10.0.0.250"].into_iter().chain(reserved.iter().map(String::as_str)) {
+                    let of_another = reserved.iter().any(|r| r == ip);
+                    if !of_another && (p.any_address || (p.ips.is_empty() && p.network == "net0" && ip.starts_with("10.0.0."))) {
+                        continue;
                     }
+                    prop_assert!(!filter.accepts("forward", &Frame { ip: ip.into(), ..f.clone() }), "should be blocked");
+                    let sent = filter.accepts("forward", &Frame { ip: ip.into(), body: arp(&mac), ..f.clone() });
+                    prop_assert_eq!(sent, ip == "0.0.0.0", "ARP from {}", ip); // legitimate probe
                 }
-                prop_assert!(!filter.accepts("forward", &Frame { mac: other.clone(), ..f.clone() }), "should be blocked");
-                f.body = Body::Arp { mac: other };
-                prop_assert!(!filter.accepts("forward", &f));
-                f.body = Body::Arp { mac: p.mac.to_string() };
-                prop_assert!(filter.accepts("forward", &f));
+                // Not even a router may pass for another VM: the rules know them by their MAC.
+                for other in theirs.iter().cloned().chain((!p.any_address).then(|| "52:54:00:00:09:09".to_string())) {
+                    prop_assert!(!filter.accepts("forward", &Frame { mac: other.clone(), ..f.clone() }), "should be blocked");
+                    prop_assert!(!filter.accepts("forward", &Frame { body: arp(&other), ..f.clone() }), "should be blocked");
+                }
+                prop_assert!(filter.accepts("forward", &Frame { body: arp(&mac), ..f.clone() }), "its own ARP");
                 f.body = Body::Other;
                 prop_assert!(!filter.accepts("forward", &f));
+            }
+        }
+    }
+
+    /// Asking is always possible, and only those with permission answer.
+    #[test]
+    fn dhcp_works_and_only_from_allowed_servers(d in desired()) {
+        let filter = nft(&d, "n0");
+        for a in &d.ports {
+            for b in d.ports.iter().filter(|b| b.network == a.network && b.vm != a.vm) {
+                let ask = Frame { oif: b.tap(), ..frame(&d, a, "0.0.0.0", Body::Ip("udp", 68, 67)) };
+                prop_assert_eq!(filter.accepts("forward", &ask), b.dhcp_server);
+                for port in [67, 1067] {
+                    let answer = Frame { oif: b.tap(), ..frame(&d, a, &addresses(&d, a)[0], Body::Ip("udp", port, 68)) };
+                    prop_assert_eq!(filter.accepts("forward", &answer), a.dhcp_server);
+                }
+            }
+            if let Some(uplink) = d.network(&a.network).unwrap().uplink("n0") {
+                let f = Frame { iif: uplink, oif: a.tap(), ..frame(&d, a, "10.0.0.1", Body::Ip("udp", 67, 68)) };
+                prop_assert!(filter.accepts("forward", &f), "from the server of the physical network");
             }
         }
     }
@@ -239,7 +270,7 @@ proptest! {
     fn replies_pass_and_foreign_traffic_is_untouched(d in desired()) {
         let filter = nft(&d, "n0");
         for a in &d.ports {
-            let f = frame(&d, a, &addresses(a)[0], Body::Ip("tcp", 443, 40000));
+            let f = frame(&d, a, &addresses(&d, a)[0], Body::Ip("tcp", 443, 40000));
             for b in d.ports.iter().filter(|b| b.network == a.network && b.vm != a.vm) {
                 let reply = Frame { oif: b.tap(), state: "established", ..f.clone() };
                 prop_assert!(filter.accepts("forward", &reply));
@@ -337,6 +368,29 @@ fn example_is_explained_in_plain_words() {
 }
 
 #[test]
+fn a_member_without_ports_is_only_a_warning_and_the_gateway_is_reserved() {
+    let mut d = example();
+    d.groups[0].vms.insert("ghost".into());
+    d.validate().unwrap();
+    assert!(d.warnings().iter().any(|w| w.contains("\"ghost\"")));
+    d.networks[0].gateway = Some([10, 10, 0, 1].into());
+    d.ports[0].ips.clear();
+    let from = |d: &Desired| {
+        let f = frame(d, &d.ports[0], "10.10.0.1", Body::Ip("tcp", 1, 5432));
+        Nft::parse(&compile(d, "node-a").unwrap().rules.render()).accepts("forward", &Frame { oif: d.ports[1].tap(), ..f })
+    };
+    assert!(!from(&d));
+    d.ports[0].ips = vec![[10, 10, 0, 1].into()];
+    assert!(from(&d), "it is its own");
+
+    // A rule for an address that the source can never use is not a "depends".
+    d.ports[0].ips.clear();
+    d.rules = vec![Rule { from: Source::Cidr("10.10.0.1".parse().unwrap()), ..d.rules[0].clone() }];
+    let (from, to) = (d.ports[0].vm.clone(), d.ports[1].vm.clone());
+    assert_eq!(explain(&d, &Query { from, to, service: d.rules[0].services[0] }).unwrap().verdict, Verdict::Blocked);
+}
+
+#[test]
 fn vxlan_accounts_for_overhead_and_warns_about_encryption() {
     let c = compile(&example(), "node-a").unwrap();
     let vx = &c.state.links["oxx-internal"];
@@ -383,7 +437,9 @@ fn validation_rejects_each_mistake() {
         ("Duplicate IP", Box::new(|d| d.ports[0].ips = d.ports[1].ips.clone())),
         ("two ports", Box::new(|d| d.ports.push(Port { mac: Mac([2, 0, 0, 0, 0, 9]), ips: vec![], ..d.ports[0].clone() }))),
         ("group that does not exist", Box::new(|d| d.rules[0].to = "nobody".into())),
-        ("has no ports", Box::new(|d| d.groups[0].vms.extend(["ghost".to_string()]))),
+        ("Invalid VM name", Box::new(|d| d.groups[0].vms.extend(["a b".to_string()]))),
+        ("gateway 10.10.1.1", Box::new(|d| d.networks[0].gateway = Some([10, 10, 1, 1].into()))),
+        ("needs an IP", Box::new(|d| d.nodes[0].ip = [0, 0, 0, 0].into())),
         ("node that does not exist", Box::new(|d| drop(d.nodes.pop()))),
         ("IP of node", Box::new(|d| d.nodes[0].ip = [10, 10, 0, 9].into())),
     ];

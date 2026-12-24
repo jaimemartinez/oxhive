@@ -7,7 +7,7 @@ use crate::rules::{Action, Chain, Cond, FORWARD, Line, Ruleset};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// Interface the VM manager must create and plug in.
+/// Interface of a VM. Unless the port says where it is plugged in, the VM manager must create it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Tap {
     pub vm: String,
@@ -24,6 +24,8 @@ pub struct NodeConfig {
     pub taps: Vec<Tap>,
 }
 
+const DHCP_REQUEST: Service = Service::Udp(67, 67);
+const DHCP_REPLY: Service = Service::Udp(68, 68);
 const DEFAULT_DENY: &str = "no rule allows it";
 
 pub fn compile(desired: &Desired, node: &str) -> Result<NodeConfig> {
@@ -64,6 +66,14 @@ pub fn compile(desired: &Desired, node: &str) -> Result<NodeConfig> {
         nets.iter().flat_map(|n| desired.ports.iter().filter(|p| p.network == n.name).map(|p| (*n, p))).collect();
     ports.sort_by_key(|(n, p)| (&n.name, &p.vm));
 
+    for (n, p) in &ports {
+        if let Some(plug) = p.plug.as_ref().filter(|x| x.node == node) {
+            let kind = LinkKind::Tap { owner: plug.owner };
+            let l = Link { kind, mtu: desired.mtu(n), master: Some(n.bridge()), up: true, peers: Default::default() };
+            state.links.insert(p.tap(), l);
+        }
+    }
+
     let rules = if nets.is_empty() { Ruleset::default() } else { ruleset(desired, node, &nets, &ports, &state) };
     if !nets.is_empty() {
         state.filter = Some(Filter::from(&rules));
@@ -93,28 +103,18 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
         let mut lines = vec![
             Line::new(vec![Cond::Arp], Action::Accept, "ARP"),
             Line::new(vec![], Action::ByState, "replies"),
+            // The answer does not look like one to the kernel, because the request was a
+            // broadcast. No VM can send it without permission.
+            Line::new(vec![Cond::Service(DHCP_REPLY)], Action::Accept, "DHCP reply"),
         ];
+        if p.dhcp_server {
+            lines.push(Line::new(vec![Cond::Service(DHCP_REQUEST)], Action::Accept, "DHCP request to a server"));
+        }
         lines.extend(allowed(d, p));
         lines.push(drop(vec![], DEFAULT_DENY));
         chain("bridge", &inbound, None, lines);
 
-        let mut own: Vec<Cidr> = p.ips.iter().map(|ip| (*ip).into()).collect();
-        if own.is_empty() {
-            own.clone_from(&net.cidrs);
-        }
-        own.sort();
-        let mut arp = own.clone();
-        arp.insert(0, std::net::Ipv4Addr::UNSPECIFIED.into()); // duplicate address probe
-        let go = || Action::Goto("deliver".into());
-        chain("bridge", &outbound, None, vec![
-            drop(vec![Cond::MacNot(p.mac)], "spoofed MAC"),
-            drop(vec![Cond::Arp, Cond::ArpMacNot(p.mac)], "spoofed MAC in ARP"),
-            drop(vec![Cond::Arp, Cond::ArpIpNotIn(arp)], "spoofed IP in ARP"),
-            Line::new(vec![Cond::Arp], go(), "ARP"),
-            Line::new(vec![Cond::DhcpRequest], go(), "DHCP request"),
-            drop(vec![Cond::IpNotIn(own)], "spoofed IP"),
-            Line::new(vec![], go(), "valid source"),
-        ]);
+        chain("bridge", &outbound, None, leaving(net, p, ports));
         inputs.insert(p.tap(), outbound);
         outputs.insert(p.tap(), Some(inbound));
     }
@@ -154,6 +154,53 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
     Ruleset(chains)
 }
 
+/// What a port may send. The rules recognise a VM by its MAC, so not even `any_address` lets
+/// it use one of another port.
+fn leaving(net: &Network, p: &Port, ports: &[(&Network, &Port)]) -> Vec<Line> {
+    let drop = |conds, note| Line::new(conds, Action::Drop, note);
+    let go = |conds, note| Line::new(conds, Action::Goto("deliver".into()), note);
+    let others = || ports.iter().filter(|(n, o)| n.name == net.name && o.vm != p.vm).map(|(_, o)| o);
+    let mut fixed: Vec<Cidr> = others().flat_map(|o| &o.ips).map(|ip| (*ip).into()).collect();
+    let mut lines = Vec::new();
+    if p.any_address {
+        let mut macs: Vec<_> = others().map(|o| o.mac).collect();
+        macs.sort();
+        if !macs.is_empty() {
+            lines.push(drop(vec![Cond::MacIn(macs.clone())], "MAC of another VM"));
+            lines.push(drop(vec![Cond::Arp, Cond::ArpMacIn(macs)], "MAC of another VM in ARP"));
+        }
+    } else {
+        lines.push(drop(vec![Cond::MacNot(p.mac)], "spoofed MAC"));
+        lines.push(drop(vec![Cond::Arp, Cond::ArpMacNot(p.mac)], "spoofed MAC in ARP"));
+        fixed.extend(net.gateway.map(Cidr::from));
+    }
+    if !p.dhcp_server {
+        lines.push(drop(vec![Cond::Service(DHCP_REPLY)], "this VM may not serve DHCP"));
+    }
+    let mut own: Vec<Cidr> = p.ips.iter().map(|ip| (*ip).into()).collect();
+    if own.is_empty() || p.any_address {
+        fixed.retain(|c| !own.contains(c));
+        fixed.sort();
+        fixed.dedup();
+        if !fixed.is_empty() {
+            lines.push(drop(vec![Cond::Arp, Cond::ArpIpIn(fixed.clone())], "IP of another machine in ARP"));
+            lines.push(drop(vec![Cond::IpIn(fixed)], "IP of another machine"));
+        }
+        own.clone_from(&net.cidrs);
+    }
+    if !p.any_address {
+        own.sort();
+        let mut arp = own.clone();
+        arp.insert(0, std::net::Ipv4Addr::UNSPECIFIED.into()); // duplicate address probe
+        lines.push(drop(vec![Cond::Arp, Cond::ArpIpNotIn(arp)], "spoofed IP in ARP"));
+        lines.push(go(vec![Cond::Arp], "ARP"));
+        lines.push(go(vec![Cond::DhcpRequest], "DHCP request"));
+        lines.push(drop(vec![Cond::IpNotIn(own)], "spoofed IP"));
+    }
+    lines.push(go(vec![], "valid source"));
+    lines
+}
+
 /// What the user's rules let into a port.
 ///
 /// The source is recognised by its MAC: within a network it arrives intact even across
@@ -165,7 +212,7 @@ fn allowed(d: &Desired, to: &Port) -> Vec<Line> {
     let mut out = Vec::new();
     for r in rules {
         let from = match &r.from {
-            Source::Cidr(c) => Cond::IpIn(*c),
+            Source::Cidr(c) => Cond::IpIn(vec![*c]),
             Source::Group(g) => {
                 let mut macs: Vec<_> = d
                     .ports

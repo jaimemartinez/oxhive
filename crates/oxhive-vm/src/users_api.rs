@@ -59,6 +59,14 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // It lists machines of every node.
     ("GET", "/cluster", Node(Viewer)),
     ("PUT", "/cluster/nodes/{id}/maintenance", Node(Administrator)),
+    // The names, to choose one for a card; the rest only for those who see the whole node.
+    ("GET", "/networks", Need::Some(Viewer)),
+    ("PUT", "/networks", Node(Administrator)),
+    ("POST", "/networks/preview", Node(Administrator)),
+    ("POST", "/networks/confirm", Node(Administrator)),
+    ("POST", "/networks/revert", Node(Administrator)),
+    // It changes nothing, but it talks about any machine.
+    ("POST", "/networks/explain", Node(Viewer)),
     ("GET", "/modules", Node(Viewer)),
     // Alerts name any machine.
     ("GET", "/alerts", Node(Viewer)),

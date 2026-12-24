@@ -1707,6 +1707,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "oxhive-backup",
+ "oxhive-net",
  "oxhive-watch",
  "rcgen",
  "roxmltree",

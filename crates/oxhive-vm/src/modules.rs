@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_REPLY: u64 = 1 << 20;
 
@@ -20,13 +20,28 @@ pub struct Modules {
 
 pub(crate) async fn call(addr: SocketAddr, method: &str, path: &str, token: &str, body: &str, limit: Duration) -> anyhow::Result<(u16, Vec<u8>)> {
     ensure!(addr.ip().is_loopback(), "{addr} is not on this machine");
-    let work = async {
+    let connect = async {
         // On loopback a listener accepts at once; Windows takes seconds to refuse when there is none.
         let connect = tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr));
-        let mut s = connect.await.map_err(|_| std::io::Error::from(std::io::ErrorKind::ConnectionRefused))??;
+        Ok(connect.await.map_err(|_| std::io::Error::from(std::io::ErrorKind::ConnectionRefused))??)
+    };
+    exchange(connect, &addr.to_string(), method, path, token, body, limit).await
+}
+
+pub(crate) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    connect: impl Future<Output = anyhow::Result<S>>,
+    host: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+    limit: Duration,
+) -> anyhow::Result<(u16, Vec<u8>)> {
+    let work = async {
+        let mut s = connect.await?;
         let auth = if token.is_empty() { String::new() } else { format!("Authorization: Bearer {token}\r\n") };
         let head = format!(
-            "{method} {path} HTTP/1.0\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.0\r\nHost: {host}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         s.write_all(head.as_bytes()).await?;

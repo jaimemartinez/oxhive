@@ -187,12 +187,22 @@ pub fn build_args(
                 format!("user,id=net{slot}{}", ports.collect::<String>())
             }
             Network::Bridge { bridge } => format!("bridge,id=net{slot},br={bridge}"),
+            // It already exists and is connected; QEMU has no permission to create another.
+            Network::Named { tap, .. } => {
+                let name = tap.as_ref().map_or("unplugged", |t| &t.name);
+                format!("tap,id=net{slot},ifname={name},script=no,downscript=no")
+            }
+        };
+        // Tunnels between nodes leave less room, and larger packets would be lost silently.
+        let mtu = match &c.network {
+            Network::Named { tap: Some(t), .. } if t.mtu != 1500 => format!(",host_mtu={}", t.mtu),
+            _ => String::new(),
         };
         opt("netdev", net);
         // Linux names its interfaces after the PCI position, so it must not depend on the other
         // cards either. The first one stays where QEMU has always put it.
         let place = if slot == 0 { String::new() } else { format!(",addr={:#x}", 0xf + slot) };
-        opt("device", format!("virtio-net-pci,netdev=net{slot},mac={}{place}", vm.mac(c)));
+        opt("device", format!("virtio-net-pci,netdev=net{slot},mac={}{place}{mtu}", vm.mac(c)));
     }
     if vm.guest.is_some() {
         // VirtIO because the kernels of cloud images often lack SATA. In a slot of its own, so
@@ -314,6 +324,17 @@ mod tests {
         let vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"network":{"mode":"none"}}}"#);
         let s = build_args(&vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
         assert!(s.contains("-nic none") && !s.contains("netdev") && !s.contains("seed"));
+    }
+
+    #[test]
+    fn a_named_network_uses_the_interface_it_was_given() {
+        let mut vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"networks":[{"slot":0,"mode":"named","network":"lan"}]}}"#);
+        let args = |vm: &Vm| build_args(vm, Path::new("d"), Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
+        assert!(args(&vm).contains("ifname=unplugged"));
+        let Network::Named { tap, .. } = &mut vm.settings.networks[0].network else { panic!() };
+        *tap = Some(crate::model::Tap { name: "oxt1".into(), mtu: 1450 });
+        let s = args(&vm);
+        assert!(s.contains("tap,id=net0,ifname=oxt1,script=no,downscript=no -device virtio-net-pci,netdev=net0,mac=52:54:00:00:00:64,host_mtu=1450"), "{s}");
     }
 
     #[test]

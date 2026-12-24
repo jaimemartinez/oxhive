@@ -25,6 +25,7 @@ mod autostart;
 mod backup;
 mod import;
 mod migrate;
+mod ports;
 mod second_copy;
 mod security;
 mod template;
@@ -128,6 +129,12 @@ pub struct VmView {
     migration: Option<Value>,
 }
 
+impl VmView {
+    pub fn settings(&self) -> &Settings {
+        &self.vm.settings
+    }
+}
+
 #[derive(Serialize)]
 pub struct Snapshot {
     name: String,
@@ -172,6 +179,7 @@ pub struct Manager {
     autostart: Mutex<autostart::Queue>,
     pub nodes: Nodes,
     moves: Mutex<BTreeMap<String, Arc<migrate::Move>>>,
+    ports: ports::Ports,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -295,6 +303,7 @@ impl Manager {
             sys: Mutex::new(System::new()),
             usage: Default::default(),
             autostart: Default::default(),
+            ports: Default::default(),
         }))
     }
 
@@ -318,6 +327,7 @@ impl Manager {
     fn save(&self, entry: &Entry, vm: Vm) -> Result<()> {
         write_atomic(&self.vm_dir(vm.id).join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         *entry.vm.write().unwrap() = vm;
+        self.check_ports();
         Ok(())
     }
 
@@ -408,6 +418,7 @@ impl Manager {
             let dir = self.vm_dir(entry.vm().id);
             let _ = std::fs::remove_file(dir.join("runtime.json"));
             *rt = None;
+            self.check_ports();
             entry.tpm_lost.store(false, Ordering::Relaxed);
             if entry.vm().settings.tpm {
                 tokio::spawn(async move { tpm::settle(&dir).await });
@@ -602,6 +613,7 @@ impl Manager {
             }
             return Err(err.into());
         }
+        self.check_ports();
         Ok(())
     }
 
@@ -650,10 +662,10 @@ impl Manager {
         Ok(Endpoint::Tcp(l.local_addr()?.port()))
     }
 
-    /// Another running machine on a bridge with an address of this one. Behind NAT each card is alone.
+    /// Another running machine on a shared network with an address of this one. Behind NAT each card is alone.
     fn address_clash(&self, vm: &Vm) -> Option<(u32, String)> {
         let bridged = |v: &Vm| -> Vec<String> {
-            v.settings.networks.iter().filter(|c| matches!(c.network, Network::Bridge { .. })).map(|c| v.mac(c)).collect()
+            v.settings.networks.iter().filter(|c| !matches!(c.network, Network::User { .. })).map(|c| v.mac(c)).collect()
         };
         let mine = bridged(vm);
         let others = self.entries().into_iter().filter(|e| e.runtime().is_some()).map(|e| e.vm());
@@ -681,7 +693,7 @@ impl Manager {
         // It may have been deleted while we waited for our turn.
         self.entry(id)?;
         self.require_free(&e)?;
-        let vm = e.vm();
+        let mut vm = e.vm();
         self.check_iso(&vm.settings)?;
         self.check_security(&vm.settings)?;
         for f in vm.settings.forwards() {
@@ -707,6 +719,7 @@ impl Manager {
         if let Some(g) = &vm.guest {
             write_atomic(&qemu::seed_path(&dir), &g.disc(&vm))?;
         }
+        let _ports = self.plug(&mut vm).await?;
         for _ in 0..4 {
             match self.launch(&e, &vm, &dir).await {
                 Err(err) if port_taken(&err.message) => {}

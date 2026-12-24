@@ -279,3 +279,13 @@ label > span:first-child { color: var(--muted); }
 .choices { max-height: 180px; overflow: auto; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
 .choices label { grid-template-columns: 18px minmax(0, 1fr); min-height: 26px; gap: 8px; }
 .secret { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Networks */
+.steps { margin: 0; padding-left: 18px; }
+.steps, .steps li { list-style: disc outside; }
+.notes .steps li { display: list-item; margin: 0; padding: 2px 0; border: 0; background: none; }
+.check { grid-template-columns: 18px minmax(0, 1fr); }
+.question { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+.question input { width: 180px; }
+.question input[name=service] { width: 110px; }
+.answer p { display: grid; justify-items: start; gap: 2px; padding-top: 10px; }

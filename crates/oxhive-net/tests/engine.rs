@@ -81,7 +81,7 @@ fn untagged() -> Desired {
 
 fn setup() -> (Dir, FakeHost, Engine<FakeHost>) {
     let (dir, host) = (Dir::new(), FakeHost::default());
-    let iface = Iface { mtu: 1500, master: None, up: true };
+    let iface = Iface { mtu: 1500, up: true, ..Iface::default() };
     let mut f = host.0.lock().unwrap();
     f.env.ifaces = [("eno1".to_string(), iface.clone()), ("eno2".to_string(), iface)].into();
     f.env.addresses.insert([192, 0, 2, 11].into(), "eno1".into());
@@ -152,7 +152,7 @@ fn protect(h: &FakeHost) {
     h.0.lock().unwrap().env.protected.insert("eno2".into(), "carries the default route".into());
 }
 
-const RISK: Options = Options { accept_risk: true, confirm_secs: 2 };
+const RISK: Options = Options { accept_risk: true, always_confirm: false, confirm_secs: 2 };
 
 #[test]
 fn management_interface_needs_explicit_consent() {
@@ -242,7 +242,7 @@ fn foreign_things_are_never_taken_over() {
         assert!(m.contains(want), "expected {want:?} in {m:?}");
         assert_eq!(h.0.lock().unwrap().ran, 0);
     };
-    let iface = |master: Option<&str>, mtu| Iface { mtu, master: master.map(Into::into), up: true };
+    let iface = |master: Option<&str>, mtu| Iface { mtu, master: master.map(Into::into), up: true, ..Iface::default() };
     reject(&example(), &|f| drop(f.env.ifaces.insert("oxb-internal".into(), iface(None, 1500))), "Oxhive did not create");
     reject(&example(), &|f| f.env.foreign_table = true, "not Oxhive's");
     reject(&example(), &|f| drop(f.env.ifaces.remove("eno2")), "no interface eno2");
@@ -274,8 +274,11 @@ fn node_state_is_read_from_tool_output() {
           {"ifname":"oxb-lan","mtu":1500,"flags":["UP"],"ifalias":"oxhive-net","linkinfo":{"info_kind":"bridge"}},
           {"ifname":"oxx-int","mtu":1450,"flags":["UP"],"master":"oxb-lan","ifalias":"oxhive-net","linkinfo":{"info_kind":"vxlan","info_data":{"id":7,"local":"192.0.2.11","port":14789}}},
           {"ifname":"oxb-foreign","mtu":1500,"flags":[],"linkinfo":{"info_kind":"bridge"}},
-          {"ifname":"oxtabc","mtu":1500,"flags":["UP"],"master":"oxb-lan","linkinfo":{"info_kind":"tun"}}]"#
+          {"ifname":"oxtabc","mtu":1500,"flags":["UP"],"master":"oxb-lan","linkinfo":{"info_kind":"tun"}},
+          {"ifname":"oxt01","link_type":"ether","mtu":1500,"flags":["UP","LOWER_UP"],"master":"oxb-lan","ifalias":"oxhive-net","linkinfo":{"info_kind":"tun"}},
+          {"ifname":"oxt02","link_type":"ether","mtu":1500,"flags":["NO-CARRIER","UP"],"master":"oxb-lan","ifalias":"oxhive-net","linkinfo":{"info_kind":"tun"}}]"#
             .into(),
+        owners: [("oxt01".to_string(), 990), ("oxt02".to_string(), 990)].into(),
         addresses: r#"[{"ifname":"lo","addr_info":[{"local":"127.0.0.1","scope":"host"}]},
           {"ifname":"eno1.5","addr_info":[{"local":"192.0.2.11","scope":"global"},{"local":"fe80::1","scope":"link"}]}]"#
             .into(),
@@ -293,7 +296,8 @@ fn node_state_is_read_from_tool_output() {
         )],
     };
     let (s, env) = parse(&raw, &["eno2".to_string()].into()).unwrap();
-    assert_eq!(s.links.keys().collect::<Vec<_>>(), ["oxb-lan", "oxx-int"]);
+    assert_eq!(s.links.keys().collect::<Vec<_>>(), ["oxb-lan", "oxt01", "oxt02", "oxx-int"]);
+    assert_eq!((&s.links["oxt01"].kind, &env.in_use), (&LinkKind::Tap { owner: 990 }, &["oxt01".to_string()].into()));
     let vx = &s.links["oxx-int"];
     assert_eq!(vx.kind, LinkKind::Vxlan { vni: 7, local: [192, 0, 2, 11].into(), port: 14789 });
     assert_eq!(vx.peers, [[192, 0, 2, 12].into()].into());
@@ -317,7 +321,7 @@ async fn api_requires_the_token_except_for_health() {
     let engine = Arc::new(Engine { host, dir: e.dir, node: e.node });
     let token = load_token(&dir.0.join("token")).unwrap();
     assert_eq!(load_token(&dir.0.join("token")).unwrap(), token);
-    let app = router(App { engine, token: token.as_str().into(), guard: Arc::new(|_| Ok(())) });
+    let app = router(App { engine, token: token.as_str().into(), guard: Arc::new(|_| Ok(())), limits: Default::default() });
     let call = async |method: &str, uri: &str, auth: Option<String>, body: String| {
         let mut r = Request::builder().method(method).uri(uri);
         if let Some(a) = auth {
@@ -331,7 +335,8 @@ async fn api_requires_the_token_except_for_health() {
     let body = |extra: &str| format!(r#"{{"desired":{}{extra}}}"#, include_str!("../example.json"));
     let good = || Some(format!("Bearer {token}"));
     assert_eq!(call("GET", "/healthz", None, String::new()).await.0, StatusCode::OK);
-    for uri in ["/v1/plan", "/v1/simulate", "/v1/explain", "/v1/apply", "/v1/confirm", "/v1/revert", "/nothing"] {
+    let vm = ["/v1/vm/preview", "/v1/vm/change", "/v1/vm/explain", "/v1/vm/confirm", "/v1/vm/revert", "/v1/vm/ports", "/v1/vm/state"];
+    for uri in ["/v1/plan", "/v1/simulate", "/v1/explain", "/v1/apply", "/v1/confirm", "/v1/revert", "/nothing"].into_iter().chain(vm) {
         for bad in [None, Some("Bearer ".into()), Some(token.clone()), Some(format!("Bearer {token}x")), Some("Bearer ".to_string() + &"g".repeat(64))] {
             assert_eq!(call("POST", uri, bad, body("")).await.0, StatusCode::UNAUTHORIZED, "{uri}");
         }

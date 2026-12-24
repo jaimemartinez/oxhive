@@ -6,6 +6,7 @@ import { createConsole } from "./console.js";
 import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./users.js";
 import { alarming, alertsPage } from "./alerts.js";
 import { migrateAction, moveLabel, movePanel, moveProgress, nodesPage } from "./migrate.js";
+import { cardLines, namedFields, networkNames, networksPage, readNamed } from "./networks.js";
 import { guestLines, importsPage, templateActions } from "./templates.js";
 import { editSecurity, followFirmware, presetField, readSecurity, securityFields, securityLines, securityMark, snapshotNote } from "./security.js";
 import { backUp, backupMenu, backupsAlert, backupsPage, checked, copiesPage, progress } from "./backups.js";
@@ -25,28 +26,29 @@ const group = (title, ...content) => h("fieldset", {}, h("legend", {}, title), c
 
 const MAX_CARDS = 8;
 /** One network card. Every card repeats the same field names, so `readCards` gets them in order. */
-function cardFields(card, mac, bridges, remove) {
-  const mode = select("Connection", "net", [["user", "NAT"], ...(bridges ? [["bridge", "Bridge"]] : [])], card.mode);
+function cardFields(card, mac, bridges, names, remove) {
+  const mode = select("Connection", "net", [["user", "NAT"], ...(names.length || card.mode === "named" ? [["named", "Network"]] : []), ...(bridges ? [["bridge", "Bridge"]] : [])], card.mode);
   const forwards = field("Published ports", "forwards", {
     required: false, placeholder: "2222:22, 8000:80", pattern: "\\s*(\\d+:\\d+\\s*(,\\s*\\d+:\\d+\\s*)*)?", title: "host:guest pairs separated by commas",
     value: (card.forwards ?? []).map((f) => `${f.host}:${f.guest}`).join(", "),
   });
   const bridge = field("Bridge name", "bridge", { required: false, value: card.bridge ?? "" });
+  const own = namedFields(card, names);
   const choice = mode.querySelector("select");
-  const sync = () => { forwards.hidden = choice.value !== "user"; bridge.hidden = choice.value !== "bridge"; };
+  const sync = () => { forwards.hidden = choice.value !== "user"; bridge.hidden = choice.value !== "bridge"; own.hidden = choice.value !== "named"; };
   choice.addEventListener("change", sync);
   sync();
   const title = h("span", { class: "grow" });
   const el = h("div", { class: "card", role: "group" }, h("div", { class: "line" }, title, h("span", { class: "muted num" }, mac ?? "New address"), btn("Remove", () => remove(el), "plain")),
-    h("input", { type: "hidden", name: "slot", value: card.slot ?? "" }), mode, forwards, bridge);
+    h("input", { type: "hidden", name: "slot", value: card.slot ?? "" }), mode, forwards, bridge, own);
   el.rename = (n) => { title.textContent = `Card ${n}`; el.setAttribute("aria-label", `Network card ${n}`); };
   return el;
 }
 
-function networkGroup(cards, macs, bridges) {
+function networkGroup(cards, macs, bridges, names) {
   const list = h("div", { class: "cards" }), none = h("p", { class: "muted" }, "Not connected");
   const add = btn("Add card", () => { list.append(make({ mode: "user" })); count(); list.lastChild.querySelector("select").focus(); });
-  const make = (card, mac) => cardFields(card, mac, bridges, (el) => { el.remove(); count(); add.focus(); });
+  const make = (card, mac) => cardFields(card, mac, bridges, names, (el) => { el.remove(); count(); add.focus(); });
   function count() {
     [...list.children].forEach((el, i) => el.rename(i + 1));
     none.hidden = list.children.length > 0;
@@ -60,6 +62,7 @@ function networkGroup(cards, macs, bridges) {
 const readCards = (f) => f.getAll("net").map((mode, i) => {
   const card = { slot: f.getAll("slot")[i] === "" ? null : Number(f.getAll("slot")[i]), mode };
   if (mode === "bridge") return { ...card, bridge: f.getAll("bridge")[i].trim() };
+  if (mode === "named") return { ...card, ...readNamed(f, i) };
   const forwards = f.getAll("forwards")[i].split(",").map((p) => p.trim()).filter(Boolean).map((p) => {
     const [host, guest] = p.split(":").map(Number);
     return { host, guest };
@@ -86,7 +89,7 @@ function autostartGroup(rule) {
 const readAutostart = (f) => (f.get("autostart") ? { order: Number(f.get("order")), delay_secs: Number(f.get("delay")) } : null);
 
 async function settingsFields(vm, disk) {
-  const [isos, node] = await Promise.all([api("/isos"), api("/node")]);
+  const [isos, node, names] = await Promise.all([api("/isos"), api("/node"), networkNames()]);
   const s = vm?.settings;
   return followFirmware([
     group("Machine",
@@ -100,7 +103,7 @@ async function settingsFields(vm, disk) {
       select("Boot first from", "boot", [["disk", "Disk"], ["cdrom", "ISO image"]], s?.boot ?? "disk"),
       select("Firmware", "firmware", [...(node.uefi_supported ? [["uefi", "UEFI"]] : []), ["bios", "Legacy BIOS"]], s?.firmware ?? (node.uefi_supported ? "uefi" : "bios")),
       node.uefi_supported && [securityMark(vm?.security_fixed), securityFields(s, node.security, vm?.security_fixed)]),
-    networkGroup(s?.networks ?? [{ mode: "user" }], vm?.macs ?? [], node.bridge_supported),
+    networkGroup(s?.networks ?? [{ mode: "user" }], vm?.macs ?? [], node.bridge_supported, names),
     autostartGroup(s?.autostart),
   ]);
 }
@@ -252,7 +255,7 @@ function nodePage() {
 }
 
 const minutes = (started) => { const s = Date.now() / 1000 - started; return s < 60 ? "< 1m" : duration(s).replace(/ \d+s$/, ""); };
-const network = (n) => (n.mode === "bridge" ? `Bridge ${n.bridge}` : "NAT");
+const network = (n) => (n.mode === "bridge" ? `Bridge ${n.bridge}` : n.mode === "named" ? n.network : "NAT");
 const networks = (s) => [...new Set(s.networks.map(network))].join(", ") || "Not connected";
 const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(a.delay_secs)} wait` : ""}`;
 
@@ -282,7 +285,7 @@ function vmPage(id) {
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
       ...s.networks.flatMap((c, i) => [
         [s.networks.length > 1 ? `Network card ${i + 1}` : "Network", [network(c), h("small", { class: "num" }, vm.macs[i])]],
-        ...(c.forwards ?? []).map((f) => [`Port ${f.host}`, `to ${f.guest} in the machine`])]),
+        ...cardLines(c), ...(c.forwards ?? []).map((f) => [`Port ${f.host}`, `to ${f.guest} in the machine`])]),
       ...guestLines(vm, links, nameOf),
     ]));
     const add = () => openDialog("Add disk", diskFields(16), "Add", (f) => post(`/vms/${id}/disks`, readDisk(f)));
@@ -529,8 +532,8 @@ function sidebar() {
   const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
   const node = h("a", { href: "#/" }), vms = h("ul");
   const place = (href, name, text) => h("li", {}, h("a", { href }, icon(name), h("span", { class: "grow" }, text), h("i", { class: "badge" })));
-  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/nodes", "node", "Paired nodes"), place("#/alerts", "alert", "Alerts"), place("#/users", "user", "Users"));
-  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere()], [6, everywhere()], [7, everywhere("administrator")]]) more.children[i].hidden = !shown;
+  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/networks", "network", "Networks"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/nodes", "node", "Paired nodes"), place("#/alerts", "alert", "Alerts"), place("#/users", "user", "Users"));
+  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere()], [6, everywhere()], [7, everywhere()], [8, everywhere("administrator")]]) more.children[i].hidden = !shown;
   let last = "";
   function draw(force) {
     const text = filter.value.trim().toLowerCase();
@@ -546,13 +549,13 @@ function sidebar() {
         : [h("li", { class: "muted" }, S.vms.length ? "No match" : "No machines")]));
       if (focused) vms.querySelector(`a[href="${focused}"]`)?.focus();
     }
-    const [, imports, backups, cluster, modules, nodes, alerts, users] = [...more.querySelectorAll(".badge")];
+    const [, imports, backups, networks, cluster, modules, nodes, alerts, users] = [...more.querySelectorAll(".badge")];
     backups.hidden = !backupsAlert(S.backups);
     cluster.hidden = !(S.cluster.state === "error" || S.cluster.data?.quorum === false);
     modules.hidden = !(S.modules.state === "error" || S.modules.data?.modules.some((m) => m.state === "failed"));
     alerts.hidden = !everywhere() || !alarming(S.alerts);
     nodes.hidden = !S.nodes.moves.some((m) => m.decide);
-    more.querySelector(".badge").hidden = imports.hidden = users.hidden = true;
+    more.querySelector(".badge").hidden = imports.hidden = networks.hidden = users.hidden = true;
     for (const a of el.querySelectorAll("a")) (a.getAttribute("href") === (location.hash || "#/")) ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
   }
   const el = h("aside", { class: "side", id: "side" }, h("div", { class: "find" }, filter),
@@ -563,7 +566,7 @@ function sidebar() {
 function commands() {
   const list = [
     ...(everywhere("administrator") ? [{ label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "Import a machine", hint: "Go to", icon: "save", run: () => go("#/imports") }, { label: "Users", hint: "Go to", icon: "user", run: () => go("#/users") }] : []), { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
-    { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, ...(everywhere() ? [{ label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
+    { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, ...(everywhere() ? [{ label: "Networks", hint: "Go to", icon: "network", run: () => go("#/networks") }, { label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
     { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }, { label: "Paired nodes", hint: "Go to", icon: "node", run: () => go("#/nodes") }, { label: "Alerts", hint: "Go to", icon: "alert", run: () => go("#/alerts") }] : []), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
   const open = S.vms.map((v) => ({ label: v.settings.name, hint: `${statusName(v.status)}, ${v.id}`, icon: "vm", run: () => go(`#/vm/${v.id}`) }));
   const acts = S.vms.flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled !== false).map((a) => ({ label: `${a.label.replace("…", "")} ${v.settings.name}`, hint: String(v.id), icon: a.icon, run: a.run })));
@@ -610,7 +613,7 @@ function route() {
   page?.stop?.();
   const hash = location.hash || "#/";
   const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage(S, nameOf) : hash === "#/backups/copy" && everywhere() ? copiesPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
+  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage(S, nameOf) : hash === "#/backups/copy" && everywhere() ? copiesPage() : hash === "#/networks" && everywhere() ? networksPage(S) : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/nodes" && everywhere() ? nodesPage(S) : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");

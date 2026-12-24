@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use oxhive_vm::{api, auth, manager::{Manager, Places}, modules::Modules, qemu::{self, Tools}, tasks::Tasks, tls};
+use oxhive_vm::{api, auth, manager::{Manager, Places}, modules::Modules, networks::Net, qemu::{self, Tools}, tasks::Tasks, tls};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,6 +70,12 @@ enum Cmd {
         /// Status address of the supervisor
         #[arg(long, default_value = "127.0.0.1:8090")]
         supervisor: SocketAddr,
+        /// Where oxhive-net serves the VM manager: a socket, or an address of this machine for
+        /// trials, which also needs --net-token-file
+        #[arg(long, env = "OXHIVE_NET", default_value = "/run/oxhive-net/vm.sock")]
+        net: String,
+        #[arg(long, env = "OXHIVE_NET_TOKEN_FILE")]
+        net_token_file: Option<PathBuf>,
         /// Shut down cleanly when standard input closes
         #[arg(long)]
         supervised: bool,
@@ -120,7 +126,7 @@ async fn main() -> Result<()> {
             auth::set_password(&data, &user, p.trim_end_matches(['\r', '\n']), drop_second_factor).map_err(|e| anyhow::anyhow!(e.message))?;
             eprintln!("Password changed; the API tokens of {user} are revoked.");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             // Two servers on the same disks would corrupt them.
@@ -136,8 +142,13 @@ async fn main() -> Result<()> {
                 second: full(backup_copy_dir)?.zip(full(backup_copy_key_file)?),
             };
             let manager = Manager::with_backups(data.clone(), backups, tools, accel)?;
+            manager.use_net(match net.parse() {
+                Ok(addr) => Net::Tcp { addr, token_file: net_token_file.context("an address for --net also needs --net-token-file")? },
+                Err(_) => Net::Socket(net.into()),
+            });
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
             let monitor = tokio::spawn(manager.clone().monitor());
+            tokio::spawn(manager.clone().watch_ports());
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             tokio::spawn(manager.clone().keep_copies(tasks.clone()));
             tokio::spawn(manager.clone().schedule_trials(tasks.clone()));

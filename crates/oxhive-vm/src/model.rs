@@ -5,6 +5,7 @@ use crate::seed::Guest;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::net::Ipv4Addr;
 
 pub const MIN_ID: u32 = 100;
 pub const MAX_ID: u32 = 999_999;
@@ -65,6 +66,39 @@ pub enum Network {
     },
     /// Existing host bridge (Linux only).
     Bridge { bridge: String },
+    /// Network of `oxhive-net`, which filters what the card may send and receive.
+    Named {
+        network: String,
+        /// The only ones it may use. Without any, those of the network that nobody has fixed.
+        #[serde(default)]
+        addresses: Vec<Ipv4Addr>,
+        /// Turns off the protection against false addresses: for routers and nested machines.
+        #[serde(default)]
+        any_address: bool,
+        /// Turns off the protection against unexpected DHCP servers.
+        #[serde(default)]
+        dhcp_server: bool,
+        /// Only while starting.
+        #[serde(skip)]
+        tap: Option<Tap>,
+    },
+}
+
+/// Interface of the host that a card uses, already connected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tap {
+    pub name: String,
+    pub mtu: u32,
+}
+
+impl Network {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::User { .. } => "NAT".into(),
+            Self::Bridge { bridge } => format!("the bridge {bridge}"),
+            Self::Named { network, .. } => format!("the network {network}"),
+        }
+    }
 }
 
 impl Default for Network {
@@ -202,7 +236,7 @@ impl Settings {
     pub fn forwards(&self) -> impl Iterator<Item = &Forward> {
         self.networks.iter().flat_map(|c| match &c.network {
             Network::User { forwards } => forwards.as_slice(),
-            Network::Bridge { .. } => &[],
+            Network::Bridge { .. } | Network::Named { .. } => &[],
         })
     }
 
@@ -230,10 +264,22 @@ impl Settings {
         if self.networks.len() > MAX_CARDS {
             return Err(Error::bad(format!("At most {MAX_CARDS} network cards")));
         }
-        let mut slots = HashSet::new();
+        let (mut slots, mut named) = (HashSet::new(), HashSet::new());
         for c in &self.networks {
             if c.slot.is_some_and(|s| s >= SLOTS || !slots.insert(s)) {
                 return Err(Error::bad("Network cards need different slots, from 0 to 15"));
+            }
+            if let Network::Named { network, addresses, .. } = &c.network {
+                // The module checks the rest; this is enough for the name to be harmless.
+                if !is_safe_name(network, 11) || network.contains(['.', '_']) {
+                    return Err(Error::bad("Invalid network name"));
+                }
+                if !named.insert(network) {
+                    return Err(Error::bad(format!("Two cards on the network {network}: a machine can only have one on each")));
+                }
+                if addresses.len() > 16 {
+                    return Err(Error::bad("At most 16 addresses per card"));
+                }
             }
             if let Network::Bridge { bridge } = &c.network {
                 if !cfg!(target_os = "linux") {
@@ -328,6 +374,23 @@ mod tests {
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn named_networks() {
+        let s = with(r#""networks":[{"mode":"named","network":"lan"},{"mode":"named","network":"dmz","addresses":["10.0.0.5"],"dhcp_server":true}]"#).unwrap();
+        s.validate().unwrap();
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(!text.contains("tap") && serde_json::from_str::<Settings>(&text).unwrap() == s, "{text}");
+        for bad in [
+            r#""networks":[{"mode":"named","network":"lan"},{"mode":"named","network":"lan"}]"#,
+            r#""networks":[{"mode":"named","network":"a,b"}]"#,
+            r#""networks":[{"mode":"named","network":""}]"#,
+            r#""networks":[{"mode":"named","network":"a_much_longer"}]"#,
+        ] {
+            assert!(with(bad).unwrap().validate().is_err(), "{bad}");
+        }
+        assert!(with(r#""networks":[{"mode":"named","network":"lan","tap":{"name":"eth0","mtu":1}}]"#).is_err(), "it is not for the user to say");
     }
 
     #[test]

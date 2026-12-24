@@ -5,25 +5,27 @@ use crate::engine::{Applied, Engine, Guard, Options, Preview};
 use crate::error::{Error, Result};
 use crate::explain::{Explanation, Query, explain};
 use crate::host::Host;
+use crate::manage::{Change, Impact, Limits, Machines, Overview, Plugged};
 use crate::model::{Desired, Service};
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
 
 pub type DynHost = Box<dyn Host>;
-type SpawnGuard = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+pub type SpawnGuard = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct App {
     pub engine: Arc<Engine<DynHost>>,
     pub token: Arc<str>,
     pub guard: SpawnGuard,
+    pub limits: Limits,
 }
 
 pub fn random_hex(bytes: usize) -> Result<String> {
@@ -67,8 +69,20 @@ async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
     (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "Missing or invalid token" }))).into_response()
 }
 
-pub fn router(app: App) -> Router {
+/// The only routes for the VM manager. Whoever serves them has to check who is calling.
+pub fn vm_routes() -> Router<App> {
     Router::new()
+        .route("/v1/vm/state", get(vm_state))
+        .route("/v1/vm/ports", put(vm_ports))
+        .route("/v1/vm/preview", post(vm_preview))
+        .route("/v1/vm/change", post(vm_change))
+        .route("/v1/vm/explain", post(vm_explain))
+        .route("/v1/vm/confirm", post(confirm))
+        .route("/v1/vm/revert", post(revert))
+}
+
+pub fn router(app: App) -> Router {
+    vm_routes()
         .route("/v1/plan", post(plan))
         .route("/v1/simulate", post(simulate))
         .route("/v1/explain", post(explain_route))
@@ -168,7 +182,7 @@ async fn apply(State(app): State<App>, s: String) -> Result<Json<ApplyReply>> {
         if b.dry_run {
             return app.engine.preview(&b.desired).map(ApplyReply::Preview);
         }
-        let opts = Options { accept_risk: b.accept_risk, confirm_secs: b.confirm_secs };
+        let opts = Options { accept_risk: b.accept_risk, always_confirm: false, confirm_secs: b.confirm_secs };
         let guard: Guard = &*app.guard;
         app.engine.apply(&b.desired, &opts, guard).map(ApplyReply::Applied)
     })
@@ -188,4 +202,38 @@ async fn confirm(State(app): State<App>, s: String) -> Result<Json<serde_json::V
 
 async fn revert(State(app): State<App>) -> Result<Json<serde_json::Value>> {
     blocking(move || app.engine.revert().map(|r| serde_json::json!({ "reverted": r }))).await
+}
+
+async fn vm_state(State(app): State<App>) -> Result<Json<Overview>> {
+    blocking(move || app.engine.overview(&app.limits)).await
+}
+
+async fn vm_ports(State(app): State<App>, s: String) -> Result<Json<Vec<Plugged>>> {
+    let m: Machines = body(&s)?;
+    blocking(move || app.engine.sync(&m, &app.limits)).await
+}
+
+async fn vm_preview(State(app): State<App>, s: String) -> Result<Json<Impact>> {
+    let c: Change = body(&s)?;
+    blocking(move || app.engine.preview_change(&c, &app.limits)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeBody {
+    change: Change,
+    #[serde(default)]
+    accept_risk: bool,
+    #[serde(default = "default_secs")]
+    confirm_secs: u64,
+}
+
+async fn vm_change(State(app): State<App>, s: String) -> Result<Json<Applied>> {
+    let b: ChangeBody = body(&s)?;
+    blocking(move || app.engine.change(&b.change, &app.limits, b.accept_risk, b.confirm_secs, &*app.guard)).await
+}
+
+async fn vm_explain(State(app): State<App>, s: String) -> Result<Json<Explanation>> {
+    let q: Query = body(&s)?;
+    blocking(move || explain(&app.engine.current()?.ok_or_else(|| Error::conflict("There are no networks yet"))?.desired, &q)).await
 }

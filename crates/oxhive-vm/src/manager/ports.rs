@@ -1,0 +1,144 @@
+//! Keeps the ports of `oxhive-net` in step with the machines.
+//!
+//! Each time it sends every card there is, instead of what changed: that way, whatever either
+//! process missed while it was down is put right by the next call. The interfaces belong to the
+//! kernel, so the traffic of running machines depends on neither of them.
+
+use super::*;
+use crate::model::Tap;
+use crate::networks::{Net, Plugged};
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+use tokio::sync::Notify;
+
+/// In case nobody tells us that the module is back.
+const RECHECK: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct Ports {
+    net: OnceLock<Net>,
+    /// About to run: their process does not exist yet, but their ports have to.
+    starting: Mutex<BTreeSet<u32>>,
+    pub(super) changed: Notify,
+    /// One at a time, so that an older list never arrives after a newer one.
+    turn: tokio::sync::Mutex<()>,
+}
+
+/// While it exists, the ports of the machine are kept.
+pub(super) struct Hold<'a>(&'a Ports, u32);
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.0.starting.lock().unwrap().remove(&self.1);
+        self.0.changed.notify_one();
+    }
+}
+
+fn named(vm: &Vm) -> impl Iterator<Item = &crate::model::Card> {
+    vm.settings.networks.iter().filter(|c| matches!(c.network, Network::Named { .. }))
+}
+
+impl Manager {
+    /// Only once, before anything starts.
+    pub fn use_net(&self, net: Net) {
+        let _ = self.ports.net.set(net);
+    }
+
+    pub fn net(&self) -> Option<Net> {
+        self.ports.net.get().cloned()
+    }
+
+    /// Asks for a check soon.
+    pub fn check_ports(&self) {
+        self.ports.changed.notify_one();
+    }
+
+    fn cards(&self) -> Value {
+        let starting = self.ports.starting.lock().unwrap().clone();
+        let mut vms: Vec<_> = self.entries().iter().map(|e| (e.runtime().is_some(), e.vm())).collect();
+        // Those of another node have their ports before their memory arrives.
+        for vm in self.arriving() {
+            if !vms.iter().any(|(_, v)| v.id == vm.id) {
+                vms.push((true, vm));
+            }
+        }
+        let ids: Vec<_> = vms.iter().map(|(_, v)| v.id).collect();
+        // Two machines may have the same address (a restored one keeps it): the first one wins.
+        vms.sort_by_key(|(runs, v)| (!runs, !starting.contains(&v.id), v.id));
+        let mut cards = vec![];
+        for (runs, vm) in vms.iter().filter(|(_, v)| !v.template) {
+            for c in named(vm) {
+                let Network::Named { network, addresses, any_address, dhcp_server, .. } = &c.network else { continue };
+                cards.push(json!({
+                    "vm": vm.id, "network": network, "mac": vm.mac(c), "ips": addresses, "any_address": any_address,
+                    "dhcp_server": dhcp_server, "running": *runs || starting.contains(&vm.id),
+                }));
+            }
+        }
+        json!({ "vms": ids, "cards": cards })
+    }
+
+    async fn sync_ports(&self) -> Result<Vec<Plugged>> {
+        let net = self.net().ok_or_else(|| Error::conflict("The network module (oxhive-net) is not configured on this node"))?;
+        let _turn = self.ports.turn.lock().await;
+        let reply = net.call("PUT", "/v1/vm/ports", &self.cards(), 60).await?;
+        Ok(serde_json::from_value(reply)?)
+    }
+
+    /// Gets the interfaces for a machine that is about to start and writes them in `vm`. Keep
+    /// the result until its process is recorded.
+    pub(super) async fn plug(&self, vm: &mut Vm) -> Result<Option<Hold<'_>>> {
+        let id = vm.id;
+        let Some(first) = named(vm).next().map(|c| c.network.describe()) else { return Ok(None) };
+        self.ports.starting.lock().unwrap().insert(id);
+        let hold = Hold(&self.ports, id);
+        let ports = self.sync_ports().await.map_err(|e| Error { message: format!("This machine uses {first}. {}", e.message), ..e })?;
+        for c in &mut vm.settings.networks {
+            let what = c.network.describe();
+            let Network::Named { network, tap, .. } = &mut c.network else { continue };
+            let port = ports.iter().find(|p| p.vm == id && p.network == *network);
+            let refused = |m: &str| Error::conflict(format!("This machine cannot use {what}: {m}"));
+            let port = port.ok_or_else(|| refused("the network module did not answer about it"))?;
+            if let Some(e) = &port.error {
+                return Err(refused(e));
+            }
+            let name = port.tap.clone().filter(|t| is_safe_name(t, 15)).ok_or_else(|| refused("there is no interface for it"))?;
+            *tap = Some(Tap { name, mtu: port.mtu });
+        }
+        Ok(Some(hold))
+    }
+
+    /// Whether this node has the networks of a machine that wants to come.
+    pub(super) async fn check_networks(&self, s: &Settings) -> Result<()> {
+        let wanted: Vec<&String> = s.networks.iter().filter_map(|c| if let Network::Named { network, .. } = &c.network { Some(network) } else { None }).collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let net = self.net().ok_or_else(|| Error::conflict("The network module (oxhive-net) is not configured on this node"))?;
+        let state = net.call("GET", "/v1/vm/state", &Value::Null, 15).await?;
+        let has = |name: &String| state["intent"]["networks"].as_array().is_some_and(|l| l.iter().any(|n| n["name"] == **name));
+        match wanted.iter().find(|n| !has(n)) {
+            Some(n) => Err(Error::conflict(format!("This node has no network {n}: create it here first"))),
+            None => Ok(()),
+        }
+    }
+
+    pub async fn watch_ports(self: Arc<Self>) {
+        let mut last = String::new();
+        loop {
+            let error = match self.sync_ports().await {
+                Ok(_) => String::new(),
+                // Nobody misses it.
+                Err(e) if !self.entries().iter().any(|x| named(&x.vm()).next().is_some()) => { drop(e); String::new() }
+                Err(e) => e.message,
+            };
+            if error != last {
+                eprintln!("{}", if error.is_empty() { "The ports of the machines are up to date again.".into() } else { format!("Warning: cannot check the ports of the machines. {error}") });
+                last = error;
+            }
+            let _ = tokio::time::timeout(RECHECK, self.ports.changed.notified()).await;
+            // Several changes usually come together.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}

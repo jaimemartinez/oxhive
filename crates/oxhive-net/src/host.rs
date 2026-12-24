@@ -1,18 +1,22 @@
 //! Reads the node and runs the steps with iproute2 and nftables.
 
 use crate::error::{Error, Result};
-use crate::model::{BRIDGE, VLAN, VXLAN};
+use crate::model::{BRIDGE, TAP, VLAN, VXLAN};
 use crate::plan::{ALIAS, Filter, Link, LinkKind, NodeState, Step};
 use crate::rules::{MARK, RESET, TABLE};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Iface {
     pub mtu: u32,
     pub master: Option<String>,
     pub up: bool,
+    /// Something answers at the other end of the cable.
+    pub carrier: bool,
+    /// A network card or a group of them, not something made by a program.
+    pub physical: bool,
 }
 
 /// What is foreign to Oxhive: consulted so as not to step on it, never modified.
@@ -24,6 +28,8 @@ pub struct Env {
     pub addresses: BTreeMap<Ipv4Addr, String>,
     /// Foreign interfaces (mostly VM taps) plugged into each of our switches.
     pub members: BTreeMap<String, Vec<String>>,
+    /// Our taps that a program has open: a VM is using them.
+    pub in_use: BTreeSet<String>,
     /// There is a table with our name that we did not create.
     pub foreign_table: bool,
     pub warnings: Vec<String>,
@@ -44,6 +50,8 @@ pub struct Raw {
     pub addresses: String,
     pub routes: Vec<String>,
     pub fdb: String,
+    /// User that may open each tap. `ip` gives its name, which is ambiguous.
+    pub owners: BTreeMap<String, u32>,
     /// `nft -j list table` and `nft list table` of those of our tables that exist.
     pub tables: Vec<(String, String)>,
 }
@@ -68,12 +76,17 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         let iface = Iface {
             mtu: l["mtu"].as_u64().unwrap_or(0) as u32,
             master: text(l, "master"),
-            up: l["flags"].as_array().is_some_and(|f| f.iter().any(|x| x == "UP")),
+            up: flag(l, "UP"),
+            carrier: flag(l, "LOWER_UP"),
+            physical: l["link_type"] == "ether" && matches!(l["linkinfo"]["info_kind"].as_str(), None | Some("bond" | "team")),
         };
-        let prefixed = [BRIDGE, VLAN, VXLAN].iter().any(|p| name.starts_with(p));
+        let prefixed = [BRIDGE, VLAN, VXLAN, TAP].iter().any(|p| name.starts_with(p));
         let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
-        match owned.then(|| link_kind(l)).flatten() {
+        match owned.then(|| link_kind(l, raw.owners.get(&name))).flatten() {
             Some(kind) => {
+                if matches!(kind, LinkKind::Tap { .. }) && iface.carrier {
+                    env.in_use.insert(name.clone());
+                }
                 let peers = BTreeSet::new();
                 state.links.insert(name, Link { kind, mtu: iface.mtu, master: iface.master, up: iface.up, peers });
             }
@@ -104,7 +117,11 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
     Ok((state, env))
 }
 
-fn link_kind(l: &Value) -> Option<LinkKind> {
+fn flag(l: &Value, name: &str) -> bool {
+    l["flags"].as_array().is_some_and(|f| f.iter().any(|x| x == name))
+}
+
+fn link_kind(l: &Value, owner: Option<&u32>) -> Option<LinkKind> {
     let info = &l["linkinfo"];
     let data = &info["info_data"];
     match info["info_kind"].as_str()? {
@@ -118,6 +135,7 @@ fn link_kind(l: &Value) -> Option<LinkKind> {
             local: data["local"].as_str().and_then(|s| s.parse().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED),
             port: data["port"].as_u64()?.try_into().ok()?,
         }),
+        "tun" => Some(LinkKind::Tap { owner: *owner? }),
         _ => None,
     }
 }
@@ -199,6 +217,34 @@ impl Host for Box<dyn Host> {
     }
     fn run(&self, steps: &[Step]) -> Result<()> {
         (**self).run(steps)
+    }
+}
+
+/// A node that only exists in memory, with two network cards, to try everything without
+/// touching a network. The first card is the one the node is managed through.
+pub struct Simulated(pub std::sync::Mutex<(NodeState, Env)>);
+
+impl Default for Simulated {
+    fn default() -> Self {
+        let mut env = Env::default();
+        for name in ["eno1", "eno2"] {
+            env.ifaces.insert(name.into(), Iface { mtu: 1500, master: None, up: true, carrier: true, physical: true });
+        }
+        env.addresses.insert(Ipv4Addr::new(192, 0, 2, 11), "eno1".into());
+        env.protected.insert("eno1".into(), "carries the default route".into());
+        env.warnings.push("This node is simulated: nothing is really connected".into());
+        Self(std::sync::Mutex::new((NodeState::default(), env)))
+    }
+}
+
+impl Host for Simulated {
+    fn read(&self, _: &BTreeSet<String>) -> Result<(NodeState, Env)> {
+        Ok(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+    fn run(&self, steps: &[Step]) -> Result<()> {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        steps.iter().for_each(|x| x.apply_to(&mut s.0));
+        Ok(())
     }
 }
 
@@ -294,6 +340,13 @@ mod linux {
                 if let (Some(family @ ("bridge" | "inet")), Some(TABLE)) = (t["family"].as_str(), t["name"].as_str()) {
                     let args = ["-j", "list", "table", family, TABLE];
                     raw.tables.push((exec("nft", &args, "")?, exec("nft", &args[1..], "")?));
+                }
+            }
+            for l in array(&raw.links)? {
+                let Some(name) = text(&l, "ifname").filter(|n| n.starts_with(TAP)) else { continue };
+                let owner = std::fs::read_to_string(format!("/sys/class/net/{name}/owner"));
+                if let Some(uid) = owner.ok().and_then(|o| o.trim().parse().ok()) {
+                    raw.owners.insert(name, uid);
                 }
             }
             let (state, mut env) = parse(&raw, mine)?;

@@ -41,5 +41,6 @@ rustix = { version = "1", features = ["fs"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [dev-dependencies]
+oxhive-net = { path = "../oxhive-net" }
 oxhive-watch = { path = "../oxhive-watch" }
 tower = { version = "0.5", features = ["util"] }

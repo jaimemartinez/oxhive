@@ -132,8 +132,11 @@ fn settings_for_copy(old: &Settings, name: String) -> Settings {
     let mut s = Settings { name, ..old.clone() };
     s.autostart = None;
     for c in &mut s.networks {
-        if let Network::User { forwards } = &mut c.network {
-            forwards.clear();
+        match &mut c.network {
+            Network::User { forwards } => forwards.clear(),
+            // They are of the original.
+            Network::Named { addresses, .. } => addresses.clear(),
+            Network::Bridge { .. } => {}
         }
     }
     s

@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::manager::{Input, Manager, NewClone, NewImport, Place, Policy, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{Disk, Settings, check_iso_name};
 use crate::modules::Modules;
+use crate::networks;
 use crate::nodes::Peer;
 use crate::seed::NewGuest;
 use crate::tasks::{Summary, Tasks};
@@ -61,6 +62,11 @@ pub fn router(app: App) -> Router {
         .route("/history", get(users_api::history))
         .route("/cluster", get(async |State(a): State<App>| Json(a.modules.cluster().await)))
         .route("/cluster/nodes/{id}/maintenance", put(maintenance))
+        .route("/networks", get(networks::list).put(networks::change))
+        .route("/networks/preview", post(networks::preview))
+        .route("/networks/confirm", post(networks::confirm))
+        .route("/networks/revert", post(networks::revert))
+        .route("/networks/explain", post(networks::explain))
         .route("/modules", get(async |State(a): State<App>| Json(a.modules.supervisor().await)))
         .route("/vms", get(users_api::vms).post(create_vm))
         .route("/vms/{id}", get(users_api::vm).put(update_vm).delete(delete_vm))
@@ -133,6 +139,7 @@ pub fn router(app: App) -> Router {
         .route("/app.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/app.js"))))
         .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
+        .route("/networks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/networks.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
@@ -416,7 +423,7 @@ async fn set_security(State(app): State<App>, Path(id): Path<u32>, Json(s): Json
 }
 
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Accepted> {
-    app.manager.view(id)?;
+    networks::check_protection(app.manager.view(id)?.settings(), &s)?;
     s.validate()?;
     Ok(app.run("configure", Some(id), |m| async move { m.update(id, s).await }))
 }

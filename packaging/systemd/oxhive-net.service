@@ -1,6 +1,6 @@
 # Not enabled on install. This module changes the network of the node, so it is the only one
-# that runs as root, on its own and with that single capability. The machines do not use its
-# networks yet.
+# that runs as root, on its own and with that single capability. Only machines connected to its
+# networks need it.
 [Unit]
 Description=Oxhive virtual networks
 Documentation=file:///usr/share/doc/oxhive/README.md
@@ -12,7 +12,7 @@ Type=exec
 # Name of this node in the declaration; change it in /etc/oxhive/net.env.
 Environment=OXHIVE_NODE=%l
 EnvironmentFile=-/etc/oxhive/net.env
-ExecStart=/usr/lib/oxhive/oxhive-net --data /var/lib/oxhive-net serve --restore
+ExecStart=/usr/lib/oxhive/oxhive-net --data /var/lib/oxhive-net serve --restore --vm-user oxhive
 Restart=on-failure
 RestartSec=5
 # The module closes cleanly with this one. Its helper, which undoes a risky change nobody
@@ -22,12 +22,16 @@ KillMode=process
 
 StateDirectory=oxhive-net
 StateDirectoryMode=0700
+# The VM manager talks to it through a socket here; the kernel says who is calling.
+RuntimeDirectory=oxhive-net
+RuntimeDirectoryMode=0755
 UMask=0077
 ProtectSystem=strict
 ProtectHome=yes
 CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=yes
-PrivateDevices=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
 ProtectControlGroups=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes

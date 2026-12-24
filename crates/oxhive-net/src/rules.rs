@@ -28,7 +28,9 @@ pub enum Cond {
     ArpIpNotIn(Vec<Cidr>),
     DhcpRequest,
     IpNotIn(Vec<Cidr>),
-    IpIn(Cidr),
+    IpIn(Vec<Cidr>),
+    ArpMacIn(Vec<Mac>),
+    ArpIpIn(Vec<Cidr>),
     Service(Service),
 }
 
@@ -90,7 +92,10 @@ impl Cond {
             Self::ArpIpNotIn(c) => format!("arp saddr ip != {}", set(c)),
             Self::DhcpRequest => "ip saddr 0.0.0.0 udp sport 68 udp dport 67".into(),
             Self::IpNotIn(c) => format!("ip saddr != {}", set(c)),
-            Self::IpIn(c) => format!("ip saddr {c}"),
+            Self::IpIn(c) if c.len() == 1 => format!("ip saddr {}", c[0]),
+            Self::IpIn(c) => format!("ip saddr {}", set(c)),
+            Self::ArpMacIn(m) => format!("arp saddr ether {}", set(m)),
+            Self::ArpIpIn(c) => format!("arp saddr ip {}", set(c)),
             Self::Service(Service::Icmp) => "ip protocol icmp".into(),
             Self::Service(s) => s.to_string().replace('/', " dport "),
         }
@@ -167,6 +172,8 @@ pub struct Packet<'a> {
     /// `None`: a machine outside, whose MAC we do not know.
     pub mac: Option<Mac>,
     pub sources: &'a [Cidr],
+    /// Those of `sources` that did not get this far.
+    pub stopped: &'a [Cidr],
     pub service: Service,
 }
 
@@ -178,6 +185,8 @@ pub struct Trace {
     pub rule: Option<String>,
     /// Rules that would accept it only from some of the possible IPs.
     pub partial: Vec<String>,
+    /// Source addresses that do not get past here, for the next leg.
+    pub stopped: Vec<Cidr>,
 }
 
 #[derive(PartialEq)]
@@ -202,9 +211,10 @@ impl Cond {
         let yes = match self {
             Self::FromOurBridge | Self::ToOurBridge => true,
             Self::ForeignBridge | Self::OtherProtocol | Self::Arp | Self::ArpMacNot(_) | Self::ArpIpNotIn(_) | Self::DhcpRequest => false,
+            Self::ArpMacIn(_) | Self::ArpIpIn(_) => false,
             Self::MacNot(m) => p.mac != Some(*m),
             Self::MacIn(v) => p.mac.is_some_and(|m| v.contains(&m)),
-            Self::IpIn(c) => return within(p.sources, &[*c]),
+            Self::IpIn(c) => return within(p.sources, c),
             Self::IpNotIn(c) => within(p.sources, c) != Match::Yes,
             Self::Service(s) => s.covers(p.service),
         };
@@ -216,17 +226,19 @@ impl Ruleset {
     /// Walks the forward filter as the kernel would.
     pub fn evaluate(&self, p: &Packet) -> Trace {
         let mut partial = Vec::new();
+        let mut stopped = p.stopped.to_vec();
         let mut name = FORWARD;
         'chain: loop {
-            let end = |accepted, l: Option<&Line>, partial| Trace {
+            let end = |accepted, l: Option<&Line>, partial, stopped| Trace {
                 accepted,
                 chain: name.to_string(),
                 note: l.map(|l| l.note.clone()).unwrap_or_default(),
                 rule: l.and_then(|l| l.rule.clone()),
                 partial,
+                stopped,
             };
             let Some(chain) = self.0.iter().find(|c| c.family == "bridge" && c.name == name) else {
-                return end(true, None, partial); // no filter of our own: accept policy
+                return end(true, None, partial, stopped); // no filter of our own: accept policy
             };
             for l in &chain.lines {
                 let m: Vec<_> = l.conds.iter().map(|c| c.check(p)).collect();
@@ -234,12 +246,17 @@ impl Ruleset {
                     continue;
                 }
                 if m.contains(&Match::Some) {
-                    partial.extend(l.rule.clone());
+                    let blocks = l.conds.iter().filter_map(|c| if let Cond::IpIn(v) = c { Some(v) } else { None }).flatten();
+                    if l.action == Action::Drop {
+                        stopped.extend(blocks);
+                    } else if !blocks.clone().all(|b| stopped.iter().any(|s| s.contains(*b))) {
+                        partial.extend(l.rule.clone());
+                    }
                     continue;
                 }
                 match &l.action {
-                    Action::Accept => return end(true, Some(l), partial),
-                    Action::Drop => return end(false, Some(l), partial),
+                    Action::Accept => return end(true, Some(l), partial, stopped),
+                    Action::Drop => return end(false, Some(l), partial, stopped),
                     Action::Goto(c) => name = c,
                     Action::ByInput(m) => match m.get(p.input) {
                         Some(c) => name = c,
@@ -247,14 +264,14 @@ impl Ruleset {
                     },
                     Action::ByOutput(m) => match m.get(p.output) {
                         Some(Some(c)) => name = c,
-                        Some(None) => return end(true, Some(l), partial),
+                        Some(None) => return end(true, Some(l), partial, stopped),
                         None => continue,
                     },
                     Action::ByState => continue, // always a new connection
                 }
                 continue 'chain;
             }
-            return end(true, None, partial);
+            return end(true, None, partial, stopped);
         }
     }
 }

@@ -7,6 +7,7 @@ pub mod engine;
 pub mod error;
 pub mod explain;
 pub mod host;
+pub mod manage;
 pub mod model;
 pub mod plan;
 pub mod rules;

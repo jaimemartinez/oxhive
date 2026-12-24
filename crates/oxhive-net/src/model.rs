@@ -80,6 +80,10 @@ impl Cidr {
     pub fn contains(self, o: Cidr) -> bool {
         o.len >= self.len && u32::from(o.base) & self.mask() == u32::from(self.base)
     }
+    /// Neither outside the block, nor its network or broadcast address.
+    pub fn is_host(self, ip: Ipv4Addr) -> bool {
+        self.contains(ip.into()) && ip != self.base && ip != self.last()
+    }
     pub fn overlaps(self, o: Cidr) -> bool {
         self.contains(o) || o.contains(self)
     }
@@ -175,7 +179,7 @@ impl fmt::Display for Service {
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub name: String,
-    /// Address the other nodes send VXLAN traffic to.
+    /// Address the other nodes send VXLAN traffic to; `0.0.0.0` if it is in no VXLAN network.
     pub ip: Ipv4Addr,
     /// MTU of the physical network joining the nodes.
     #[serde(default = "default_mtu")]
@@ -210,6 +214,17 @@ pub struct Network {
     pub cidrs: Vec<Cidr>,
     #[serde(default)]
     pub mtu: Option<u32>,
+    /// The router of the network. No VM may use its address unless it is declared as its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<Ipv4Addr>,
+}
+
+/// Where a port is plugged in now, and the only user that may open its interface.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plug {
+    pub node: String,
+    pub owner: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -218,9 +233,22 @@ pub struct Port {
     pub vm: String,
     pub network: String,
     pub mac: Mac,
-    /// Empty: any address of the network, but none from outside it.
+    /// Empty: any address of the network, but none from outside it nor fixed for another VM.
     #[serde(default)]
     pub ips: Vec<Ipv4Addr>,
+    /// For routers and nested VMs: any MAC and IP, except those of other ports.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub any_address: bool,
+    /// It may answer DHCP requests.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dhcp_server: bool,
+    /// With it, this module creates the tap. Without it, the VM manager has to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plug: Option<Plug>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -280,7 +308,7 @@ pub(crate) fn fnv(parts: &[&str]) -> u64 {
 }
 
 impl Port {
-    /// Name of the tap the VM manager must create and plug into the switch.
+    /// Name of the tap that connects the VM to the switch.
     pub fn tap(&self) -> String {
         format!("{TAP}{:012x}", fnv(&[&self.vm, &self.network]) >> 16)
     }
@@ -307,6 +335,42 @@ impl Network {
             Kind::Vlan { vlan: Some(_), .. } => Some(format!("{VLAN}{}", self.name)),
             Kind::Vlan { vlan: None, interfaces } => interfaces.get(node).cloned(),
         }
+    }
+}
+
+/// What the ports seen so far use, and no other port may.
+#[derive(Default)]
+pub struct Taken {
+    ids: BTreeSet<(String, String)>,
+    macs: BTreeSet<Mac>,
+    ips: BTreeSet<Ipv4Addr>,
+    taps: BTreeSet<String>,
+}
+
+impl Taken {
+    /// Notes the port down only if it clashes with none, so that one bad port spoils no other.
+    pub fn add(&mut self, p: &Port) -> Vec<String> {
+        let mut e = Vec::new();
+        let id = (p.vm.clone(), p.network.clone());
+        if self.ids.contains(&id) {
+            e.push(format!("{} has two ports in {}", p.vm, p.network));
+        } else if self.taps.contains(&p.tap()) {
+            e.push("Two ports would get the same interface name; rename one of the VMs".into());
+        }
+        if self.macs.contains(&p.mac) {
+            e.push(format!("Duplicate MAC: {}", p.mac));
+        }
+        let mut own = BTreeSet::new();
+        for ip in p.ips.iter().filter(|ip| !own.insert(**ip) || self.ips.contains(ip)) {
+            e.push(format!("Duplicate IP: {ip}"));
+        }
+        if e.is_empty() {
+            self.ids.insert(id);
+            self.macs.insert(p.mac);
+            self.ips.append(&mut own);
+            self.taps.insert(p.tap());
+        }
+        e
     }
 }
 
@@ -363,7 +427,8 @@ impl Desired {
             if !is_safe_name(&n.name, 63) {
                 e.push(format!("Invalid node name: {:?}", n.name));
             }
-            if n.ip.is_unspecified() || n.ip.is_loopback() || n.ip.is_multicast() || n.ip.is_broadcast() {
+            let tunnels = self.networks.iter().any(|x| matches!(&x.kind, Kind::Vxlan { nodes, .. } if nodes.contains(&n.name)));
+            if (n.ip.is_unspecified() && tunnels) || n.ip.is_loopback() || n.ip.is_multicast() || n.ip.is_broadcast() {
                 e.push(format!("Node {} needs an IP the others can reach, not {}", n.name, n.ip));
             }
             if !(626..=9216).contains(&n.mtu) {
@@ -373,7 +438,7 @@ impl Desired {
         for n in duplicates(self.nodes.iter().map(|n| &n.name)) {
             e.push(format!("Duplicate node: {n}"));
         }
-        for ip in duplicates(self.nodes.iter().map(|n| n.ip)) {
+        for ip in duplicates(self.nodes.iter().map(|n| n.ip).filter(|ip| !ip.is_unspecified())) {
             e.push(format!("Two nodes use IP {ip}"));
         }
     }
@@ -435,6 +500,11 @@ impl Desired {
                 };
                 e.push(format!("The MTU of {name} is {mtu} and must be between 576 and {max}{why}"));
             }
+            if let Some(g) = n.gateway
+                && !n.cidrs.iter().any(|c| c.is_host(g))
+            {
+                e.push(format!("The gateway {g} is not an address of network {name}"));
+            }
             if n.cidrs.is_empty() {
                 e.push(format!("Network {name} needs at least one CIDR"));
             }
@@ -463,42 +533,35 @@ impl Desired {
     }
 
     fn check_ports(&self, e: &mut Vec<String>) {
+        let mut taken = Taken::default();
         for p in &self.ports {
-            let id = format!("{} in {}", p.vm, p.network);
-            if !is_safe_name(&p.vm, 63) || p.vm.parse::<Ipv4Addr>().is_ok() {
-                e.push(format!("Invalid VM name: {:?}", p.vm));
+            e.extend(self.port_problems(p));
+            e.extend(taken.add(p));
+        }
+    }
+
+    /// What is wrong with a port by itself.
+    pub fn port_problems(&self, p: &Port) -> Vec<String> {
+        let mut e = Vec::new();
+        let id = format!("{} in {}", p.vm, p.network);
+        if !is_safe_name(&p.vm, 63) || p.vm.parse::<Ipv4Addr>().is_ok() {
+            e.push(format!("Invalid VM name: {:?}", p.vm));
+        }
+        if p.mac.0[0] & 1 == 1 || p.mac.0 == [0; 6] {
+            e.push(format!("MAC {} of {id} does not identify a single machine", p.mac));
+        }
+        let Some(net) = self.network(&p.network) else {
+            e.push(format!("{} uses a network that does not exist: {:?}", p.vm, p.network));
+            return e;
+        };
+        for ip in &p.ips {
+            match net.cidrs.iter().find(|c| c.contains((*ip).into())) {
+                None => e.push(format!("IP {ip} of {id} is outside the network")),
+                Some(c) if !c.is_host(*ip) => e.push(format!("IP {ip} of {id} is the network or broadcast address")),
+                _ => {}
             }
-            if p.mac.0[0] & 1 == 1 || p.mac.0 == [0; 6] {
-                e.push(format!("MAC {} of {id} does not identify a single machine", p.mac));
-            }
-            let Some(net) = self.network(&p.network) else {
-                e.push(format!("{} uses a network that does not exist: {:?}", p.vm, p.network));
-                continue;
-            };
-            for ip in &p.ips {
-                match net.cidrs.iter().find(|c| c.contains((*ip).into())) {
-                    None => e.push(format!("IP {ip} of {id} is outside the network")),
-                    Some(c) if *ip == c.base || *ip == c.last() => {
-                        e.push(format!("IP {ip} of {id} is the network or broadcast address"));
-                    }
-                    _ => {}
-                }
-            }
         }
-        for (vm, net) in duplicates(self.ports.iter().map(|p| (&p.vm, &p.network))) {
-            e.push(format!("{vm} has two ports in {net}"));
-        }
-        for m in duplicates(self.ports.iter().map(|p| p.mac)) {
-            e.push(format!("Duplicate MAC: {m}"));
-        }
-        for ip in duplicates(self.ports.iter().flat_map(|p| &p.ips)) {
-            e.push(format!("Duplicate IP: {ip}"));
-        }
-        let ids: BTreeSet<_> = self.ports.iter().map(|p| (&p.vm, &p.network)).collect();
-        let taps: BTreeSet<_> = self.ports.iter().map(Port::tap).collect();
-        if taps.len() < ids.len() {
-            e.push("Two ports would get the same interface name; rename one of the VMs".into());
-        }
+        e
     }
 
     fn check_rules(&self, e: &mut Vec<String>) {
@@ -506,10 +569,8 @@ impl Desired {
             if !is_safe_name(&g.name, 63) {
                 e.push(format!("Invalid group name: {:?}", g.name));
             }
-            for vm in &g.vms {
-                if !self.ports.iter().any(|p| &p.vm == vm) {
-                    e.push(format!("Group {} includes {vm:?}, which has no ports", g.name));
-                }
+            for vm in g.vms.iter().filter(|vm| !is_safe_name(vm, 63)) {
+                e.push(format!("Invalid VM name: {vm:?}"));
             }
         }
         for g in duplicates(self.groups.iter().map(|g| &g.name)) {
@@ -541,6 +602,12 @@ impl Desired {
             self.ports.iter().filter(|p| vms.is_some_and(|v| v.contains(&p.vm))).map(|p| p.network.as_str()).collect()
         };
         let mut out = Vec::new();
+        // Not an error: a VM may lose its last port, or get its first one later.
+        for (g, vm) in self.groups.iter().flat_map(|g| g.vms.iter().map(move |vm| (g, vm))) {
+            if !self.ports.iter().any(|p| &p.vm == vm) {
+                out.push(format!("Group {} includes {vm:?}, which has no ports", g.name));
+            }
+        }
         for r in &self.rules {
             if let Source::Group(g) = &r.from
                 && nets(g).is_disjoint(&nets(&r.to))

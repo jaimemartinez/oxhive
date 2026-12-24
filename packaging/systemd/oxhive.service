@@ -32,11 +32,13 @@ UMask=0077
 ProtectSystem=strict
 ProtectHome=yes
 
-# No privileges at all: /dev/kvm is reached through the kvm group.
+# No privileges at all: /dev/kvm is reached through the kvm group, and the interfaces of the
+# virtual networks are made for this user by oxhive-net.
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/net/tun rw
 
 ProtectControlGroups=yes
 ProtectKernelLogs=yes

@@ -4,6 +4,7 @@ pub mod error;
 pub mod manager;
 pub mod model;
 pub mod modules;
+pub mod networks;
 pub mod nodes;
 pub mod qemu;
 pub mod qmp;

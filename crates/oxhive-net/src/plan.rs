@@ -15,6 +15,8 @@ pub enum LinkKind {
     Bridge,
     Vlan { parent: String, id: u16 },
     Vxlan { vni: u32, local: Ipv4Addr, port: u16 },
+    /// Card of a VM. It outlives its program and this one; only `owner` may open it.
+    Tap { owner: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +103,7 @@ impl Step {
                     LinkKind::Vxlan { vni, local, port } => {
                         format!("link add name {name} type vxlan id {vni} local {local} dstport {port}")
                     }
+                    LinkKind::Tap { owner } => format!("tuntap add dev {name} mode tap user {owner}"),
                 };
                 ip(format!("{add}\nlink set dev {name} alias {ALIAS}"))
             }
@@ -112,6 +115,39 @@ impl Step {
             Self::RemovePeer { name, peer } => fdb("delete", name, peer),
             Self::LoadFilter(f) => (Tool::Nft, f.text.clone()),
             Self::RemoveFilter => (Tool::Nft, RESET.into()),
+        }
+    }
+
+    /// The interface it touches, if it is not the filter.
+    pub fn subject(&self) -> Option<&str> {
+        match self {
+            Self::LoadFilter(_) | Self::RemoveFilter => None,
+            Self::Detach { iface: n } | Self::Attach { iface: n, .. } | Self::Delete { name: n } | Self::Create { name: n, .. } => Some(n),
+            Self::SetMtu { name: n, .. } | Self::SetMaster { name: n, .. } | Self::SetUp { name: n, .. } => Some(n),
+            Self::AddPeer { name: n, .. } | Self::RemovePeer { name: n, .. } => Some(n),
+        }
+    }
+
+    /// For people.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Detach { iface } => format!("Disconnect the interface {iface} from its switch"),
+            Self::Attach { iface, bridge } => format!("Connect the whole interface {iface} to the switch {bridge}"),
+            Self::Delete { name } => format!("Remove {name}"),
+            Self::Create { name, kind } => match kind {
+                LinkKind::Bridge => format!("Create the switch {name}"),
+                LinkKind::Vlan { parent, id } => format!("Create {name}: VLAN {id} of {parent}"),
+                LinkKind::Vxlan { vni, local, .. } => format!("Create {name}: tunnel {vni} between nodes, from {local}"),
+                LinkKind::Tap { .. } => format!("Create the machine port {name}"),
+            },
+            Self::SetMtu { name, mtu } => format!("Set the MTU of {name} to {mtu}"),
+            Self::SetMaster { name, master: Some(m) } => format!("Connect {name} to {m}"),
+            Self::SetMaster { name, master: None } => format!("Disconnect {name}"),
+            Self::AddPeer { name, peer } => format!("Reach the node {peer} through {name}"),
+            Self::RemovePeer { name, peer } => format!("Stop reaching the node {peer} through {name}"),
+            Self::SetUp { name, up } => format!("Bring {name} {}", if *up { "up" } else { "down" }),
+            Self::LoadFilter(f) => format!("Load the firewall ({} lines)", f.counts.values().sum::<usize>()),
+            Self::RemoveFilter => "Remove the firewall: no networks are left".into(),
         }
     }
 

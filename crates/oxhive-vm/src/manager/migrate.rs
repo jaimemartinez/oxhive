@@ -564,6 +564,11 @@ impl Manager {
         self.moves.lock().unwrap().values().cloned().collect()
     }
 
+    /// The machines from other nodes that are not in their place here yet.
+    pub(super) fn arriving(&self) -> Vec<Vm> {
+        self.all_moves().iter().map(|m| m.record()).filter(|r| matches!(r.stage, Arriving | Received | Owned)).map(|r| r.vm).collect()
+    }
+
     /// Changes the record, first on disk.
     fn mark(&self, m: &Move, f: impl FnOnce(&mut Record)) -> anyhow::Result<()> {
         let mut now = m.record.lock().unwrap();
@@ -779,6 +784,9 @@ impl Manager {
             {
                 no.push(format!("Bridge {bridge} does not exist"));
             }
+        }
+        if let Err(e) = self.check_networks(s).await {
+            no.push(e.message);
         }
         for f in s.forwards() {
             if std::net::TcpListener::bind(("127.0.0.1", f.host)).is_err() {
@@ -1458,7 +1466,10 @@ impl Manager {
     async fn await_memory(&self, m: &Move, vm: &Vm, dir: &Path, live: &Live) -> anyhow::Result<Arc<Entry>> {
         let endpoint = Self::endpoint_in(dir, "qmp.sock")?;
         let code = self.firmware(&vm.settings).ok().map(|(code, _)| code.as_path());
-        let mut args = build_args(vm, dir, &self.iso_dir(), &endpoint, std::slice::from_ref(&live.accel), code);
+        // From here on it counts among the machines that are arriving, which keep their ports.
+        let mut plugged = vm.clone();
+        let _ports = self.plug(&mut plugged).await.map_err(plain)?;
+        let mut args = build_args(&plugged, dir, &self.iso_dir(), &endpoint, std::slice::from_ref(&live.accel), code);
         for (option, value) in [("-machine", &live.machine), ("-cpu", &live.cpu)] {
             // Values from another node: they must not carry more options with them.
             ensure!(crate::model::is_safe_name(value, 64), "invalid {option} from the source");

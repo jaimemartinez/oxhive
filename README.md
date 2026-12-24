@@ -16,7 +16,11 @@ metrics for Prometheus and alerts by webhook or e-mail ([how to set them up](cra
 Machines can be moved to another node, running or stopped, without shared storage. Tested with two
 servers on one Windows machine and emulation; **not yet on Linux, with KVM or over a real network**.
 
-The cluster, placement, network and storage modules exist and are tested on their own, but
+On Linux, also virtual switches, VLANs and tunnels between nodes, with a firewall written as "web
+may reach db on tcp/5432" and protection against false addresses and DHCP servers. The connection
+with the VM manager is tested on a simulated node only, **not yet with real machines**.
+
+The cluster, placement and storage modules exist and are tested on their own, but
 machines do not use them yet. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
 
 ## Usage
@@ -70,6 +74,12 @@ With `oxhive run`, set `OXHIVE_BACKUP_DIR`, `OXHIVE_BACKUP_KEY_FILE`, `OXHIVE_BA
 recovery key once. **Whoever loses both the passphrase and the recovery key loses the backups.**
 To encrypt existing backups, give a new folder: the page offers to bring the previous ones.
 
+### Virtual networks
+
+Virtual networks need [`oxhive-net`](crates/oxhive-net/README.md) running as root, with the user
+that runs `oxhive-vm`: `oxhive-net serve --node NAME --restore --vm-user USER`. Without it, the
+machines on NAT or on a bridge work all the same.
+
 ## Limitations
 
 - Each user has a role (viewer, operator or administrator) over everything or over a list of VMs.
@@ -113,6 +123,10 @@ To encrypt existing backups, give a new folder: the page offers to bring the pre
   checksums of an OVA are not checked.
 - A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM
   both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
+- Virtual networks carry IPv4 only, and tunnels between nodes are not encrypted. Each node has its
+  own networks, groups and rules: to join two nodes, create the network on both.
+- A user who only manages some VMs can connect them to any network, but not fix their addresses or
+  turn off their protection.
 - The console sends periodic screenshots: good for installing and administering, not for video.
 
 ## Development
