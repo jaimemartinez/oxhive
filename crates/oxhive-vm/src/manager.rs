@@ -627,7 +627,7 @@ impl Manager {
                 files.push(self.create_disk(&dir, i, &settings.name, d).await?);
             }
             let disks = disks.iter().zip(&files).map(|(d, f)| d.at(f.place.clone())).collect();
-            let vm = Vm { id, settings, disks, address_of: None, template: false, guest: None, next: None };
+            let vm = Vm { id, identity: None, settings, disks, address_of: None, template: false, guest: None, next: None };
             let entry = Entry::new(vm.clone(), None);
             self.save(&entry, vm)?;
             Ok(entry)

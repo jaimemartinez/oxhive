@@ -157,6 +157,10 @@ machines on NAT or on a bridge work all the same.
 - The second copy is made after each backup. Nothing is ever deleted there automatically, because
   the folder may be shared with other servers: old copies are deleted by hand. A copy is only read
   back when you ask for it.
+- Automatic backups are only deleted by themselves when they are known to be of a machine of this
+  server. Those of deleted machines, and those made before machines had an identity, stay until
+  somebody deletes them; the page says how many there are. Every server that shares a repository has
+  to be updated: an older one still chooses by the number of the machine.
 - A test restore starts the last backup in a temporary VM without network and with at most 2 cores
   and 4 GiB. "Started" means that an operating system took control and went on using its disks, not
   that its services work. It is off by default and always uses the first repository.

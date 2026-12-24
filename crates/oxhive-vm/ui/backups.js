@@ -144,7 +144,7 @@ export function backupsPage(S, nameOf) {
       { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), cell: checked },
       { id: "copy", label: "Second copy", hide: "medium", value: (b) => b.copy?.state ?? "", cell: (b) => (b.copy ? state(...{ copied: ["running", "Copied"], pending: ["stopped", "Pending"], failed: ["failed", "Failed"] }[b.copy.state]) : "–") },
       { id: "trial", label: "Test restore", hide: "narrow", value: (b) => b.trial?.outcome ?? "", sig: (b) => (b.trial ? `${b.trial.outcome} ${Math.round(progress(b.trial))}` : ""), cell: (b) => trialState(b.trial) || "–" },
-      { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.automatic ? "Automatic" : "Manual") },
+      { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.unlimited ? "Automatic, stays" : b.automatic ? "Automatic" : "Manual") },
       { id: "size", label: "Disks", num: true, hide: "wide", value: (b) => b.size, cell: (b) => bytes(b.size) },
       { id: "read", label: "Data", num: true, hide: "medium", value: (b) => b.read, cell: (b) => bytes(b.read) },
       { id: "added", label: "Space added", num: true, hide: "wide", value: (b) => b.added, cell: (b) => (b.added === null ? "" : bytes(b.added)) },
@@ -192,13 +192,15 @@ export function backupsPage(S, nameOf) {
     update() {
       const b = S.backups, r = b.repositories, copy = r?.copy;
       detail.textContent = b.location ? `Stored in ${b.location}` : b.error ? "Not available" : "Of the machines you can use";
+      const stay = b.items.filter((x) => x.unlimited).length;
       const warnings = [
         ...(b.error && r?.first.state !== "new" ? [b.error] : []),
         ...(b.error && copy?.state === "ready" ? ["The second copy is connected: machines can be restored from it."] : []),
         ...(b.beside_machines ? [["The backups are on the same drive as the machines: if it broke, both would be lost.", admin && btn("Use another drive…", () => howToMove(S), "plain")]] : []),
         ...(copy && ["absent", "error"].includes(copy.state) ? [`Second copy: ${copy.message}`] : copy?.error ? [`Second copy: ${copy.error}`] : []),
         ...(copy?.same_drive ? ["The second copy is on the same drive as the first, or its drive is not mounted: a broken drive would take both."] : []),
-        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
+        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`),
+        ...(stay ? [`${plural(stay, "automatic backup")} will stay until somebody deletes ${stay === 1 ? "it" : "them"} by hand ("Automatic, stays" in the list). This server does not know that a machine of its own made ${stay === 1 ? "it" : "them"}: it may have been before an update, or a machine that was deleted or is in another server. Once there are newer ones, delete the ones that are not needed.`] : [])];
       const now = JSON.stringify([warnings, r, b.policy, b.trials, b.items.map((x) => x.copy?.state)]);
       if (now !== key) {
         const at = [...rules.querySelectorAll(".btn")].indexOf(document.activeElement);

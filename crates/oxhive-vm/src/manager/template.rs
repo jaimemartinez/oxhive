@@ -270,7 +270,7 @@ impl Manager {
     pub(super) async fn adopt_new(self: &Arc<Self>, dir: Building, vm: Vm, id: Option<u32>) -> Result<u32> {
         let _guard = self.create.lock().await;
         let id = self.pick_new_id(id)?;
-        let vm = Vm { id, address_of: None, template: false, next: None, ..vm };
+        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, ..vm };
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;

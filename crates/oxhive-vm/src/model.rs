@@ -240,6 +240,10 @@ pub struct Settings {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Vm {
     pub id: u32,
+    /// Random, and the same wherever the machine goes; a copy of it gets its own. Its number is
+    /// used again when it is deleted, and other servers have the same ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     pub settings: Settings,
     /// The ones it will have from its next start, if they were changed while it was running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -504,7 +508,7 @@ mod tests {
         let mut s = with(r#""networks":[{"mode":"user"},{"mode":"user"},{"mode":"user"}]"#).unwrap();
         s.number_cards(&[]);
         s.validate().unwrap();
-        let mut vm = Vm { id: MAX_ID, settings: s, disks: vec![], address_of: None, template: false, guest: None, next: None };
+        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], address_of: None, template: false, guest: None, next: None };
         let macs = |vm: &Vm| vm.settings.networks.iter().map(|c| vm.mac(c)).collect::<Vec<_>>();
         let before = macs(&vm);
         assert_eq!(before, ["52:54:00:0f:42:3f", "52:54:00:1f:42:3f", "52:54:00:2f:42:3f"]);

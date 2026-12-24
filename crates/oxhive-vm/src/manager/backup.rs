@@ -10,7 +10,7 @@ use crate::tasks::{Tasks, now};
 use anyhow::{bail, ensure};
 use futures_util::future::try_join_all;
 use oxhive_backup::{Backup, Listed, Meta, Repo, Report, Source, Verified, nbd};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Longest a write of the guest may wait for the old contents to be set aside.
@@ -224,6 +224,13 @@ pub(super) fn damage(r: &Report) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The machine that a backup is of. Its number does not tell: it is used again once the machine is
+/// deleted, and another server with the same repository may have the same one. Nothing for those
+/// made before machines had an identity.
+fn maker(b: &Backup) -> Option<&str> {
+    b.meta.config["identity"].as_str()
+}
+
 /// What the interface shows of a backup.
 pub(super) fn item(l: Listed) -> Value {
     let b = l.backup;
@@ -278,11 +285,15 @@ impl Manager {
 
     pub async fn backups(self: &Arc<Self>) -> Result<Value> {
         let (good, unreadable) = self.repo(Repo::list).await?;
+        let here: HashSet<String> = self.entries().iter().filter_map(|e| e.vm().identity).collect();
         let items: Vec<Value> = good
             .into_iter()
             .map(|l| {
                 let (copy, trial) = (self.copy_state(&l.backup.id), self.trial_state(&l.backup.id));
+                let unlimited = l.backup.meta.automatic && maker(&l.backup).is_none_or(|i| !here.contains(i));
                 let mut v = item(l);
+                // No rule of this server deletes it.
+                v["unlimited"] = json!(unlimited);
                 (v["copy"], v["trial"]) = (copy, trial);
                 v
             })
@@ -552,9 +563,20 @@ impl Manager {
         Ok(rest.as_ref().map(describe_rest))
     }
 
+    /// With `op` held.
+    fn give_identity(&self, e: &Entry) -> Result<()> {
+        let vm = e.vm();
+        if vm.identity.is_some() {
+            return Ok(());
+        }
+        self.entry(vm.id)?;
+        self.save(e, Vm { identity: Some(crate::auth::random_hex(16)?), ..vm })
+    }
+
     async fn copy(self: &Arc<Self>, e: &Arc<Entry>, automatic: bool) -> Result<(Backup, Option<Rest>)> {
         let op = e.op.lock().await;
         e.require_idle()?;
+        self.give_identity(e)?;
         let vm = e.vm();
         self.entry(vm.id)?;
         if vm.disks.is_empty() {
@@ -703,7 +725,7 @@ impl Manager {
             Some(id) => self.pick_id(Some(id))?,
             None => self.pick_id(Some(vm.id)).or_else(|_| self.pick_id(None))?,
         };
-        let mut vm = Vm { id, address_of: vm.address_of.filter(|a| *a != id), next: None, ..vm };
+        let mut vm = Vm { id, identity: None, address_of: vm.address_of.filter(|a| *a != id), next: None, ..vm };
         if id != original {
             // The machine it was copied from may still be here, and both would start with the node.
             vm.settings.autostart = None;
@@ -723,14 +745,15 @@ impl Manager {
 
     // ---- Automatic backups ----
 
-    /// Deletes the automatic copies of a machine beyond the good ones that must be kept.
+    /// Deletes the automatic copies of a machine beyond the good ones that must be kept. Only those
+    /// that are known to be of it: the rest are deleted by hand.
     async fn prune(self: &Arc<Self>, id: u32) -> Result<()> {
         let keep = self.backup_policy().keep as usize;
-        let owner = id.to_string();
+        let Some(mine) = self.entry(id)?.vm().identity else { return Ok(()) };
         let deleted = self.repo(move |r| {
             let mut good = 0;
             let mut deleted = vec![];
-            for l in r.list()?.0.into_iter().filter(|l| l.backup.meta.automatic && l.backup.meta.owner == owner) {
+            for l in r.list()?.0.into_iter().filter(|l| l.backup.meta.automatic && maker(&l.backup) == Some(mine.as_str())) {
                 if good >= keep {
                     r.delete(&l.backup.id)?;
                     deleted.push(l.backup.id);
@@ -752,11 +775,12 @@ impl Manager {
         let Some(hours) = self.backup_policy().every_hours else { return Ok(vec![]) };
         let mut last: HashMap<String, u64> = HashMap::new();
         for l in self.repo(Repo::list).await?.0.into_iter().filter(|l| is_good(&l.verified)) {
-            let t = last.entry(l.backup.meta.owner).or_default();
+            let Some(of) = maker(&l.backup) else { continue };
+            let t = last.entry(of.into()).or_default();
             *t = (*t).max(l.backup.created);
         }
-        let old = |id: u32| last.get(&id.to_string()).is_none_or(|t| now().saturating_sub(*t) >= hours as u64 * 3600);
-        Ok(self.entries().iter().map(|e| e.vm()).filter(|v| !v.disks.is_empty() && old(v.id)).map(|v| v.id).collect())
+        let old = |of: Option<String>| of.and_then(|i| last.get(&i)).is_none_or(|t| now().saturating_sub(*t) >= hours as u64 * 3600);
+        Ok(self.entries().iter().map(|e| e.vm()).filter(|v| !v.disks.is_empty() && old(v.identity.clone())).map(|v| v.id).collect())
     }
 
     pub async fn schedule_backups(self: Arc<Self>, tasks: Arc<Tasks>) {
@@ -1082,6 +1106,75 @@ pub(super) mod tests {
         let list = lab.0.backups().await.unwrap()["items"].as_array().unwrap().clone();
         let automatic = list.iter().filter(|b| b["automatic"] == true).count();
         assert_eq!((list.len(), automatic), (3, 2), "the manual one stays");
+    }
+
+    fn ids(all: &Value, what: impl Fn(&Value) -> bool) -> Vec<String> {
+        all["items"].as_array().unwrap().iter().filter(|b| what(b)).map(|b| b["id"].as_str().unwrap().into()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_number_used_again_does_not_take_the_backups_of_the_old_machine() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        m.set_backup_policy(Policy { every_hours: Some(24), keep: 1 }).unwrap();
+        m.backup(100, true).await.unwrap();
+        let old = lab.newest().await["id"].as_str().unwrap().to_string();
+        assert_eq!(lab.newest().await["unlimited"], false);
+        m.delete(100).await.unwrap();
+        let settings = serde_json::from_value(json!({ "name": "other", "cores": 1, "memory_mib": 64, "networks": [] })).unwrap();
+        let new = m.create(None, settings, vec![NewDisk { size_gib: 1, ..Default::default() }]).await.unwrap();
+        assert_eq!(new, 100, "the number is given again");
+        assert_eq!(m.due().await.unwrap(), [100], "the backup of the old one is not of this one");
+        for _ in 0..3 {
+            m.backup(100, true).await.unwrap();
+        }
+        let all = m.backups().await.unwrap();
+        assert_eq!(ids(&all, |b| b["unlimited"] == true), [old.clone()]);
+        assert_eq!(ids(&all, |b| b["unlimited"] == false).len(), 1, "its own are limited as always");
+        assert!(m.due().await.unwrap().is_empty());
+
+        // The original may still be alive in another place, so a restored one is another.
+        let restored = m.restore_backup(old.clone(), None, false, vec![]).await.unwrap();
+        assert_eq!(m.entry(restored).unwrap().vm().identity, None);
+        m.backup(restored, true).await.unwrap();
+        assert!(ids(&m.backups().await.unwrap(), |b| b["id"] == old.as_str()).len() == 1);
+        m.delete_backup(Place::First, old.clone()).await.unwrap();
+        assert!(ids(&m.backups().await.unwrap(), |b| b["id"] == old.as_str()).is_empty(), "by hand it can be deleted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_server_with_the_same_repository_keeps_its_backups() {
+        let (a, b) = (Lab::new().await, Lab::new().await);
+        let tools = Tools::find(None).unwrap();
+        let other = Manager::new(b.1.clone(), a.1.join("backups"), tools, vec!["tcg".into()]).unwrap();
+        for m in [&a.0, &other] {
+            m.set_backup_policy(Policy { every_hours: Some(24), keep: 1 }).unwrap();
+        }
+        a.0.backup(100, true).await.unwrap();
+        let first = a.newest().await["id"].as_str().unwrap().to_string();
+        assert_eq!(other.due().await.unwrap(), [100], "it is the 100 of the other server");
+        for _ in 0..2 {
+            other.backup(100, true).await.unwrap();
+        }
+        let all = other.backups().await.unwrap();
+        assert_eq!(ids(&all, |b| b["unlimited"] == true), [first]);
+        assert_eq!(ids(&all, |_| true).len(), 2);
+        a.0.backup(100, true).await.unwrap();
+        assert_eq!(ids(&a.0.backups().await.unwrap(), |_| true).len(), 2, "one of each");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn those_from_before_machines_had_an_identity_stay_and_it_is_told() {
+        let lab = Lab::new().await;
+        lab.0.set_backup_policy(Policy { every_hours: Some(24), keep: 1 }).unwrap();
+        let meta = Meta { owner: "100".into(), label: "lab".into(), automatic: true, config: json!({ "id": 100 }) };
+        let old = lab.0.repo(move |r| { let b = r.create(meta, vec![], &mut |_| Ok(()))?; r.verify(&b.id, &mut |_| Ok(()))?; Ok(b.id) }).await.unwrap();
+        assert_eq!(lab.0.due().await.unwrap(), [100], "nobody knows whether it is of this one");
+        for _ in 0..2 {
+            lab.0.backup(100, true).await.unwrap();
+        }
+        let all = lab.0.backups().await.unwrap();
+        assert_eq!((ids(&all, |b| b["unlimited"] == true), ids(&all, |_| true).len()), (vec![old], 2));
     }
 
     #[tokio::test(flavor = "multi_thread")]
