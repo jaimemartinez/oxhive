@@ -124,7 +124,7 @@ impl Space {
     fn hours_left(&self, now: u64, free: u64, window: u64, min: u64) -> Option<f64> {
         let (at, before) = *self.samples.iter().find(|s| s.0 + window >= now)?;
         let (secs, used) = (now - at, before.checked_sub(free)?);
-        (secs >= min && used > 0).then(|| free as f64 / used as f64 * secs as f64 / HOUR as f64)
+        (secs >= min && used > 0).then_some(free as f64 / used as f64 * secs as f64 / HOUR as f64)
     }
 
     /// The most optimistic of the long and the short view: one big copy is not a trend, and
