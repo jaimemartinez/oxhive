@@ -1,0 +1,28 @@
+# Modules that `oxhive.service` starts. Every option is explained in
+# /usr/share/doc/oxhive/oxhive.example.toml. Apply changes with `systemctl restart oxhive`:
+# the machines keep running.
+
+[[modules]]
+name = "vm"
+command = "oxhive-vm"
+args = ["serve"]
+health_url = "http://127.0.0.1:8080/healthz"
+
+# Metrics and alerts. To be told by webhook or e-mail, copy watch.example.toml from
+# /usr/share/doc/oxhive to /etc/oxhive/watch.toml. Keep it and its secrets private:
+#   chown root:oxhive FILE && chmod 640 FILE
+[[modules]]
+name = "watch"
+command = "oxhive-watch"
+args = ["serve", "--config", "/etc/oxhive/watch.toml"]
+health_url = "http://127.0.0.1:8094/healthz"
+
+# Once this node belongs to a cluster (`oxhive-cluster init` or `join`, as the user oxhive
+# and with --data /var/lib/oxhive/cluster):
+# [[modules]]
+# name = "cluster"
+# command = "oxhive-cluster"
+# args = ["--data", "/var/lib/oxhive/cluster", "serve"]
+# health_url = "http://127.0.0.1:8701/healthz"
+
+# oxhive-net is not here: it needs privileges and has its own unit, `oxhive-net.service`.

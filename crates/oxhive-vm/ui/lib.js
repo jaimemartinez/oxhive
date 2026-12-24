@@ -31,6 +31,7 @@ const ICONS = {
   iso: "M8 2a6 6 0 100 12A6 6 0 008 2zM8 6.5a1.5 1.5 0 100 3 1.5 1.5 0 000-3z",
   cluster: "M8 2v4M8 6L3.5 10M8 6l4.5 4M6.5 2h3v2.5h-3zM2 10h3v3H2zM11 10h3v3h-3z",
   module: "M2.5 2.5h4.5v4.5H2.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z",
+  alert: "M8 2.2L14.2 13H1.8zM8 6.5v3M8 11.2v.1",
   log: "M3 4h10M3 8h10M3 12h6",
   exit: "M6.5 2.5h-4v11h4M10 5l3 3-3 3M13 8H6",
   play: "M4.5 2.8v10.4L13 8z",

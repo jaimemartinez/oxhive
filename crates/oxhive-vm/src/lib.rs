@@ -11,3 +11,4 @@ pub mod tasks;
 pub mod users;
 pub mod users_api;
 pub mod users_totp;
+pub mod watch;

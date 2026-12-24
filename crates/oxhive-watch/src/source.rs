@@ -1,0 +1,243 @@
+//! Reads the other modules over loopback. Each one is optional and fails on its own.
+
+use crate::now;
+use anyhow::{Context, Result, ensure};
+use reqwest::Client;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const MAX_REPLY: usize = 8 << 20;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reading<T> {
+    Ok(T),
+    /// Not installed or not running: only some modules are always expected.
+    Absent,
+    Error(String),
+}
+
+impl<T> Reading<T> {
+    pub fn ok(&self) -> Option<&T> {
+        if let Self::Ok(v) = self { Some(v) } else { None }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Node {
+    pub hostname: Option<String>,
+    pub version: String,
+    pub uptime: u64,
+    pub cores: u32,
+    pub cpu_percent: f64,
+    pub memory_total: u64,
+    pub memory_used: u64,
+}
+
+/// Free space where the machines or the backups are.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Store {
+    pub name: String,
+    pub total: u64,
+    pub free: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Vm {
+    pub id: u32,
+    pub name: String,
+    pub status: String,
+    /// Its automatic start has not come yet.
+    pub waiting: bool,
+    pub cores: u32,
+    pub cpu_percent: f64,
+    pub memory: u64,
+    pub memory_used: u64,
+    pub started: Option<u64>,
+    pub disks: u32,
+    /// The last thing asked of its power was to stop.
+    pub stop_asked: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct VmBackups {
+    pub good: u32,
+    pub damaged: u32,
+    pub last_good: Option<u64>,
+    /// Whether the newest one, good or bad, passed its check.
+    pub last_ok: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Backups {
+    pub every_hours: Option<u64>,
+    pub unreadable: u32,
+    pub vms: BTreeMap<u32, VmBackups>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+pub struct Task {
+    pub id: u64,
+    pub started: u64,
+    /// `null` while it runs.
+    pub ok: Option<bool>,
+}
+
+/// What `oxhive-vm` tells: see `src/watch.rs` there.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Feed {
+    pub node: Node,
+    pub stores: Vec<Store>,
+    pub vms: Vec<Vm>,
+    pub backups: Option<Backups>,
+    pub backups_error: Option<String>,
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Module {
+    pub name: String,
+    pub state: String,
+    pub healthy: Option<bool>,
+    pub restarts: u64,
+    pub failures: u32,
+    pub last_exit: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Peer {
+    pub id: u64,
+    pub name: String,
+    pub address: String,
+    pub maintenance: bool,
+    /// Whether its cluster port accepts connections.
+    #[serde(skip)]
+    pub up: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Cluster {
+    pub id: u64,
+    pub quorum: bool,
+    pub nodes: Vec<Peer>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Observation {
+    pub at: u64,
+    pub vm: Reading<Feed>,
+    pub supervisor: Reading<Vec<Module>>,
+    pub cluster: Reading<Cluster>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct SourceState {
+    pub name: &'static str,
+    /// `ok`, `absent` or `error`.
+    pub state: &'static str,
+    pub message: Option<String>,
+}
+
+impl Observation {
+    pub fn sources(&self) -> Vec<SourceState> {
+        fn one<T>(name: &'static str, r: &Reading<T>) -> SourceState {
+            let (state, message) = match r {
+                Reading::Ok(_) => ("ok", None),
+                Reading::Absent => ("absent", None),
+                Reading::Error(e) => ("error", Some(e.clone())),
+            };
+            SourceState { name, state, message }
+        }
+        vec![one("vm", &self.vm), one("supervisor", &self.supervisor), one("cluster", &self.cluster)]
+    }
+}
+
+pub struct Sources {
+    pub vm: SocketAddr,
+    pub supervisor: SocketAddr,
+    pub cluster_dir: PathBuf,
+    /// Shown to `oxhive-vm`, which reads it from the same file.
+    pub token: String,
+    pub client: Client,
+}
+
+pub fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(1))
+        .timeout(Duration::from_secs(8))
+        .build()?)
+}
+
+impl Sources {
+    async fn get<T: DeserializeOwned>(&self, addr: SocketAddr, path: &str, token: Option<&str>) -> Reading<T> {
+        let work = async {
+            ensure!(addr.ip().is_loopback(), "{addr} is not on this machine");
+            let mut r = self.client.get(format!("http://{addr}{path}"));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            let mut r = r.send().await?;
+            ensure!(r.status().as_u16() == 200, "it replied with code {}", r.status().as_u16());
+            let mut body = Vec::new();
+            while let Some(b) = r.chunk().await? {
+                body.extend_from_slice(&b);
+                ensure!(body.len() <= MAX_REPLY, "its reply is too large");
+            }
+            serde_json::from_slice(&body).context("unexpected reply")
+        };
+        match work.await {
+            Ok(v) => Reading::Ok(v),
+            Err(e) => match e.downcast_ref::<reqwest::Error>() {
+                Some(e) if e.is_connect() => Reading::Absent,
+                Some(e) if e.is_timeout() => Reading::Error("no answer in time".into()),
+                _ => Reading::Error(format!("{e:#}")),
+            },
+        }
+    }
+
+    async fn cluster(&self) -> Reading<Cluster> {
+        // This file exists once the node belongs to a cluster.
+        let Ok(addr) = tokio::fs::read_to_string(self.cluster_dir.join("api.addr")).await else { return Reading::Absent };
+        let token = tokio::fs::read_to_string(self.cluster_dir.join("api.token")).await;
+        let (Ok(addr), Ok(token)) = (addr.trim().parse(), token) else {
+            return Reading::Error("its address or token cannot be read".into());
+        };
+        let mut c: Cluster = match self.get(addr, "/v1/cluster", Some(token.trim())).await {
+            Reading::Ok(c) => c,
+            Reading::Absent => return Reading::Error("it is not running".into()),
+            Reading::Error(e) => return Reading::Error(e),
+        };
+        let probes: Vec<_> = c.nodes.iter().map(|n| (n.id == c.id, n.address.clone())).map(|(own, a)| tokio::spawn(async move { own || answers(&a).await })).collect();
+        for (n, p) in c.nodes.iter_mut().zip(probes) {
+            n.up = p.await.unwrap_or(false);
+        }
+        Reading::Ok(c)
+    }
+
+    pub async fn observe(&self) -> Observation {
+        #[derive(Deserialize)]
+        struct Status {
+            modules: Vec<Module>,
+        }
+        let (vm, supervisor, cluster) = tokio::join!(
+            self.get(self.vm, "/watch/state", Some(&self.token)),
+            self.get::<Status>(self.supervisor, "/status", None),
+            self.cluster()
+        );
+        let supervisor = match supervisor {
+            Reading::Ok(s) => Reading::Ok(s.modules),
+            Reading::Absent => Reading::Absent,
+            Reading::Error(e) => Reading::Error(e),
+        };
+        Observation { at: now(), vm, supervisor, cluster }
+    }
+}
+
+async fn answers(address: &str) -> bool {
+    let connect = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(address));
+    matches!(connect.await, Ok(Ok(_)))
+}

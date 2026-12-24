@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Builds the .deb from the release binaries. Needs a Debian or Ubuntu system with dpkg-dev, no
+# older than the oldest one it is meant for: the binaries are tied to its C library.
+#
+#   cargo build --release --locked && packaging/build-deb.sh [--bin-dir DIR] [--out DIR] [--version V]
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(dirname "$here")
+bin_dir=$repo/target/release
+out=$repo/target/deb
+version=
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --bin-dir | --out | --version)
+            [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
+            case $1 in
+                --bin-dir) bin_dir=$2 ;;
+                --out) out=$2 ;;
+                --version) version=$2 ;;
+            esac
+            shift 2
+            ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+for tool in dpkg-deb dpkg-shlibdeps dpkg; do
+    command -v "$tool" >/dev/null || { echo "$tool is missing: apt install dpkg-dev" >&2; exit 1; }
+done
+if [ -z "$version" ]; then
+    version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml")
+fi
+dpkg --validate-version "$version"
+
+# oxhive-store is experimental and nothing uses it yet, so it is not installed.
+binaries=(oxhive oxhive-vm oxhive-watch oxhive-cluster oxhive-placement oxhive-net oxhive-backup)
+for b in "${binaries[@]}"; do
+    [ -x "$bin_dir/$b" ] || { echo "$bin_dir/$b is missing: run cargo build --release first" >&2; exit 1; }
+done
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+root=$work/root
+doc=$root/usr/share/doc/oxhive
+umask 022
+install -d "$root/DEBIAN" "$root/usr/bin" "$root/etc/oxhive" "$doc"
+for b in "${binaries[@]}"; do
+    install -D -m 0755 "$bin_dir/$b" "$root/usr/lib/oxhive/$b"
+done
+# The supervisor looks for the modules next to its real file.
+ln -s ../lib/oxhive/oxhive "$root/usr/bin/oxhive"
+for unit in oxhive.service oxhive-net.service; do
+    install -D -m 0644 "$here/systemd/$unit" "$root/usr/lib/systemd/system/$unit"
+done
+install -m 0644 "$here/etc/oxhive.toml" "$root/etc/oxhive/oxhive.toml"
+install -m 0644 "$here/README.md" "$doc/README.md"
+install -m 0644 "$repo/LICENSE" "$doc/copyright"
+install -m 0644 "$repo/crates/oxhive-supervisor/oxhive.example.toml" "$repo/crates/oxhive-watch/watch.example.toml" "$doc/"
+for script in postinst prerm postrm; do
+    install -m 0755 "$here/deb/$script" "$root/DEBIAN/$script"
+done
+install -m 0644 "$here/deb/conffiles" "$root/DEBIAN/conffiles"
+
+# Which C library the binaries need, asked to the tool that knows. It wants a source package.
+mkdir "$work/debian"
+printf 'Source: oxhive\n\nPackage: oxhive\nArchitecture: any\nDescription: oxhive\n' >"$work/debian/control"
+libs=$(cd "$work" && dpkg-shlibdeps -O "${binaries[@]/#/root/usr/lib/oxhive/}" | sed -n 's/^shlibs:Depends=//p')
+[ -n "$libs" ] || { echo "could not find out the libraries the binaries need" >&2; exit 1; }
+
+size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
+cat >"$root/DEBIAN/control" <<EOF
+Package: oxhive
+Version: $version
+Architecture: $(dpkg --print-architecture)
+Maintainer: Oxhive contributors <oxhive@localhost>
+Installed-Size: $size
+Depends: $libs, adduser, ca-certificates, init-system-helpers, qemu-system-x86, qemu-utils
+Recommends: ovmf
+Suggests: iproute2, nftables
+Section: admin
+Priority: optional
+Description: Modular manager of QEMU virtual machines
+ Creates, runs, backs up and watches virtual machines from a web interface.
+ Each module is a process of its own, and the machines keep running while
+ Oxhive is restarted or upgraded. Early stage: not for production yet.
+EOF
+(cd "$root" && find usr -type f -print0 | sort -z | xargs -0 md5sum) >"$root/DEBIAN/md5sums"
+
+mkdir -p "$out"
+dpkg-deb --root-owner-group --build "$root" "$out/oxhive_${version}_$(dpkg --print-architecture).deb"

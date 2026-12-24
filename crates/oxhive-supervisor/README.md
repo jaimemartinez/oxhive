@@ -4,7 +4,7 @@ The `oxhive` executable starts each module as an independent process and watches
 fails, the others never notice.
 
 ```
-oxhive run                            # only oxhive-vm, the one next to oxhive
+oxhive run                            # oxhive-vm and oxhive-watch, the ones next to oxhive
 oxhive run --config oxhive.toml       # the modules in the file
 oxhive status [--config F | --listen IP:PORT] [--json]
 ```

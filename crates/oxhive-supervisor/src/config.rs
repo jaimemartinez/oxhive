@@ -65,13 +65,16 @@ impl Default for Config {
             listen: DEFAULT_LISTEN.parse().unwrap(),
             policy: Policy::default(),
             log: Log::default(),
-            modules: vec![Module {
-                name: "vm".into(),
-                command: "oxhive-vm".into(),
-                args: vec!["serve".into()],
-                env: BTreeMap::new(),
-                health_url: Some(HealthUrl::parse("http://127.0.0.1:8080/healthz").unwrap()),
-            }],
+            // The ones every node wants; the others need decisions of their own.
+            modules: [("vm", "oxhive-vm", 8080), ("watch", "oxhive-watch", 8094)]
+                .map(|(name, command, port)| Module {
+                    name: name.into(),
+                    command: command.into(),
+                    args: vec!["serve".into()],
+                    env: BTreeMap::new(),
+                    health_url: Some(HealthUrl::parse(&format!("http://127.0.0.1:{port}/healthz")).unwrap()),
+                })
+                .into(),
         }
     }
 }

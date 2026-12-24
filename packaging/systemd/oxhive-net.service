@@ -1,0 +1,45 @@
+# Not enabled on install. This module changes the network of the node, so it is the only one
+# that runs as root, on its own and with that single capability. The machines do not use its
+# networks yet.
+[Unit]
+Description=Oxhive virtual networks
+Documentation=file:///usr/share/doc/oxhive/README.md
+After=network.target
+ConditionFileIsExecutable=/usr/sbin/nft
+
+[Service]
+Type=exec
+# Name of this node in the declaration; change it in /etc/oxhive/net.env.
+Environment=OXHIVE_NODE=%l
+EnvironmentFile=-/etc/oxhive/net.env
+ExecStart=/usr/lib/oxhive/oxhive-net --data /var/lib/oxhive-net serve --restore
+Restart=on-failure
+RestartSec=5
+# The module closes cleanly with this one. Its helper, which undoes a risky change nobody
+# confirmed, has to outlive it.
+KillSignal=SIGINT
+KillMode=process
+
+StateDirectory=oxhive-net
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

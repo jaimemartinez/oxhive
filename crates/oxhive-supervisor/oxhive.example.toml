@@ -24,3 +24,10 @@ command = "oxhive-vm"
 args = ["serve"]
 env = {}
 health_url = "http://127.0.0.1:8080/healthz"
+
+[[modules]]
+name = "watch"
+command = "oxhive-watch"
+args = ["serve"]
+env = {}
+health_url = "http://127.0.0.1:8094/healthz"

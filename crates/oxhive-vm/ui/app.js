@@ -4,11 +4,12 @@ import { api, ask, attempt, btn, bytes, clock, date, duration, fail, field, h, i
 import { chart, menuButton, meter, palette, showMenu, spark, table } from "./widgets.js";
 import { createConsole } from "./console.js";
 import { accountPage, allow, can, everywhere, loadMe, me, usersPage } from "./users.js";
+import { alarming, alertsPage } from "./alerts.js";
 import { guestLines, importsPage, templateActions } from "./templates.js";
 
 const root = document.getElementById("app");
 /** Last data received; every view draws from here. */
-const blank = () => ({ node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" } });
+const blank = () => ({ node: null, vms: [], tasks: [], history: null, backups: { items: [], unreadable: [], policy: {} }, cluster: { state: "absent" }, modules: { state: "absent" }, alerts: { state: "absent" } });
 const S = blank();
 const nameOf = (id) => S.vms.find((v) => v.id === id)?.settings.name;
 const vmMemory = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
@@ -574,8 +575,8 @@ function sidebar() {
   const filter = h("input", { type: "search", placeholder: "Find a machine", "aria-label": "Find a machine", oninput: () => draw(true) });
   const node = h("a", { href: "#/" }), vms = h("ul");
   const place = (href, name, text) => h("li", {}, h("a", { href }, icon(name), h("span", { class: "grow" }, text), h("i", { class: "badge" })));
-  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/users", "user", "Users"));
-  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere("administrator")]]) more.children[i].hidden = !shown;
+  const more = h("ul", {}, place("#/isos", "iso", "ISO images"), place("#/imports", "save", "Import"), place("#/backups", "save", "Backups"), place("#/cluster", "cluster", "Cluster"), place("#/modules", "module", "Modules"), place("#/alerts", "alert", "Alerts"), place("#/users", "user", "Users"));
+  for (const [i, shown] of [[1, everywhere("administrator")], [3, everywhere()], [4, everywhere()], [5, everywhere()], [6, everywhere("administrator")]]) more.children[i].hidden = !shown;
   let last = "";
   function draw(force) {
     const text = filter.value.trim().toLowerCase();
@@ -591,10 +592,11 @@ function sidebar() {
         : [h("li", { class: "muted" }, S.vms.length ? "No match" : "No machines")]));
       if (focused) vms.querySelector(`a[href="${focused}"]`)?.focus();
     }
-    const [, imports, backups, cluster, modules, users] = [...more.querySelectorAll(".badge")];
+    const [, imports, backups, cluster, modules, alerts, users] = [...more.querySelectorAll(".badge")];
     backups.hidden = !(S.backups.error || S.backups.unreadable.length || S.backups.items.some((b) => b.verified?.damaged));
     cluster.hidden = !(S.cluster.state === "error" || S.cluster.data?.quorum === false);
     modules.hidden = !(S.modules.state === "error" || S.modules.data?.modules.some((m) => m.state === "failed"));
+    alerts.hidden = !everywhere() || !alarming(S.alerts);
     more.querySelector(".badge").hidden = imports.hidden = users.hidden = true;
     for (const a of el.querySelectorAll("a")) (a.getAttribute("href") === (location.hash || "#/")) ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
   }
@@ -607,7 +609,7 @@ function commands() {
   const list = [
     ...(everywhere("administrator") ? [{ label: "New machine", hint: "Action", icon: "plus", run: newVm }, { label: "Import a machine", hint: "Go to", icon: "save", run: () => go("#/imports") }, { label: "Users", hint: "Go to", icon: "user", run: () => go("#/users") }] : []), { label: "All machines", hint: "Go to", icon: "node", run: () => go("#/") },
     { label: "ISO images", hint: "Go to", icon: "iso", run: () => go("#/isos") }, { label: "Backups", hint: "Go to", icon: "save", run: () => go("#/backups") }, ...(everywhere() ? [{ label: "Cluster", hint: "Go to", icon: "cluster", run: () => go("#/cluster") },
-    { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }] : []), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
+    { label: "Modules", hint: "Go to", icon: "module", run: () => go("#/modules") }, { label: "Alerts", hint: "Go to", icon: "alert", run: () => go("#/alerts") }] : []), { label: "My account", hint: "Go to", icon: "user", run: () => go("#/account") }, { label: "Log out", hint: "Action", icon: "exit", run: logout }];
   const open = S.vms.map((v) => ({ label: v.settings.name, hint: `${statusName(v.status)}, ${v.id}`, icon: "vm", run: () => go(`#/vm/${v.id}`) }));
   const acts = S.vms.flatMap((v) => Object.values(actions(v)).filter((a) => a.enabled !== false).map((a) => ({ label: `${a.label.replace("…", "")} ${v.settings.name}`, hint: String(v.id), icon: a.icon, run: a.run })));
   return [...open, ...list, ...acts];
@@ -626,7 +628,7 @@ async function refresh() {
   try {
     const side = Date.now() - slow > 6000;
     if (side) slow = Date.now();
-    const keys = ["node", "vms", "tasks", "history", ...(side && everywhere() ? ["cluster", "modules"] : [])];
+    const keys = ["node", "vms", "tasks", "history", ...(side && everywhere() ? ["cluster", "modules", "alerts"] : [])];
     // Without the drive of the backups everything else keeps working.
     const extra = side ? api("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })) : null;
     const got = await Promise.all(keys.map((k) => api(`/${k}`)));
@@ -653,7 +655,7 @@ function route() {
   page?.stop?.();
   const hash = location.hash || "#/";
   const vm = /^#\/vm\/(\d+)$/.exec(hash);
-  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
+  page = vm ? vmPage(Number(vm[1])) : hash === "#/isos" ? isosPage() : hash === "#/imports" && everywhere("administrator") ? importsPage() : hash === "#/backups" ? backupsPage() : hash === "#/cluster" && everywhere() ? clusterPage() : hash === "#/modules" && everywhere() ? modulesPage() : hash === "#/alerts" && everywhere() ? alertsPage(S) : hash === "#/users" && everywhere("administrator") ? usersPage(S) : hash === "#/account" ? accountPage(S) : nodePage();
   shell.main.replaceChildren(...page.el);
   shell.main.scrollTop = 0;
   shell.el.classList.remove("open");

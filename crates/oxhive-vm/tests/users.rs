@@ -161,7 +161,9 @@ async fn each_role_reaches_only_its_routes() {
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
         (_, p) if p.starts_with("/users") => "nnny",
-        ("GET", "/cluster" | "/modules") => "yynn+",
+        ("GET", "/cluster" | "/modules" | "/alerts") => "yynn+",
+        (_, "/alerts/destinations/{name}/test") => "nnny",
+        (_, p) if p.starts_with("/alerts/") => "nynn+",
         ("GET", "/imports") | ("POST", "/vms/{id}/clone") => "nnny",
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest") => "nnyy",
         ("GET", "/vms/{id}/screen") => "nyyy",
@@ -180,7 +182,7 @@ async fn each_role_reaches_only_its_routes() {
             want = format!("{}y", &want[..3]);
         }
         // An unknown power action and an unreadable body keep the machine as it is.
-        let url = path.replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{backup}", "none");
+        let url = path.replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{backup}", "none");
         if *method == "DELETE" && (*path == "/vms/{id}") {
             continue;
         }

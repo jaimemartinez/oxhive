@@ -9,7 +9,8 @@ A single node: create, start, pause, shut down and delete VMs; add and grow disk
 snapshots and verified backups of running or stopped VMs; copies and templates, with full or linked
 disks; initial guest configuration through cloud-init; import of disk images and OVA files; a
 console in the browser; ISO uploads; NAT networking with published ports (or a bridge on Linux),
-with up to 8 network cards per VM; automatic start with the node, in order; and an activity log.
+with up to 8 network cards per VM; automatic start with the node, in order; an activity log; and
+metrics for Prometheus and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
 
 The cluster, placement, network and storage modules exist and are tested on their own, but
 machines do not use them yet. The web interface shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
@@ -32,6 +33,9 @@ Add other users in "Users"; the second factor and the API tokens (`Authorization
 "My account". If you lose access, stop Oxhive and run
 `oxhive-vm passwd --user NAME --drop-second-factor`.
 Data is stored in `.oxhive` in your home folder (change it with `--data`).
+
+On Debian and Ubuntu there is also a [package](packaging/README.md) that installs it as a
+service. It has been tried on Ubuntu 24.04.
 
 ## Limitations
 

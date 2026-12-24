@@ -59,6 +59,12 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/cluster", Node(Viewer)),
     ("PUT", "/cluster/nodes/{id}/maintenance", Node(Administrator)),
     ("GET", "/modules", Node(Viewer)),
+    // Alerts name any machine.
+    ("GET", "/alerts", Node(Viewer)),
+    ("POST", "/alerts/silences", Node(Operator)),
+    ("DELETE", "/alerts/silences/{id}", Node(Operator)),
+    ("POST", "/alerts/{key}/accept", Node(Operator)),
+    ("POST", "/alerts/destinations/{name}/test", Node(Administrator)),
     ("GET", "/vms", Need::Some(Viewer)),
     ("POST", "/vms", Node(Administrator)),
     ("GET", "/vms/{id}", Vm(Viewer)),
@@ -417,9 +423,9 @@ mod tests {
 
     /// Every `.route(...)` behind `authorize`, as `METHOD /path`, read from the source because
     /// a router cannot be asked for its routes.
-    fn routes(source: &str) -> Vec<String> {
-        let start = source.find("let private = Router::new()").unwrap();
-        let end = start + source[start..].find(".route_layer(").unwrap();
+    fn routes(source: &str, from: &str, to: &str) -> Vec<String> {
+        let start = source.find(from).unwrap();
+        let end = start + source[start..].find(to).unwrap();
         let mut out = vec![];
         for r in source[start..end].split(".route(").skip(1) {
             let path = r.split('"').nth(1).unwrap();
@@ -450,7 +456,8 @@ mod tests {
 
     #[test]
     fn every_route_declares_what_it_needs() {
-        let mut routes = routes(include_str!("api.rs"));
+        let mut routes = self::routes(include_str!("api.rs"), "let private = Router::new()", ".route_layer(");
+        routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
         routes.sort();
         rules.sort();

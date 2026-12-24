@@ -8,6 +8,7 @@ use crate::modules::Modules;
 use crate::seed::NewGuest;
 use crate::tasks::Tasks;
 use crate::users_api::{self, authorize, bearer, me, session_token};
+use crate::watch;
 use axum::{
     Json, Router,
     body::Body,
@@ -40,7 +41,7 @@ pub type Accepted = (StatusCode, Json<Value>);
 
 impl App {
     /// Runs an operation as a task and answers with its id.
-    fn run<F>(&self, action: &str, vm: Option<u32>, work: impl FnOnce(Arc<Manager>) -> F) -> Accepted
+    pub(crate) fn run<F>(&self, action: &str, vm: Option<u32>, work: impl FnOnce(Arc<Manager>) -> F) -> Accepted
     where
         F: Future<Output = Result<()>> + Send + 'static,
     {
@@ -95,6 +96,7 @@ pub fn router(app: App) -> Router {
         .route("/users", get(users_api::users).post(users_api::create_user))
         .route("/users/{name}", put(users_api::update_user).delete(users_api::delete_user))
         .route("/users/{name}/totp", delete(users_api::reset_second_factor))
+        .merge(watch::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
 
     let api = Router::new()
@@ -106,12 +108,14 @@ pub fn router(app: App) -> Router {
     Router::new()
         .nest("/api", api)
         .route("/healthz", get(async || "ok"))
+        .merge(watch::feed())
         .route("/", get(async || asset("text/html; charset=utf-8", include_str!("../ui/index.html"))))
         .route("/app.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/app.js"))))
         .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
+        .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
         .layer(middleware::from_fn(security_headers))

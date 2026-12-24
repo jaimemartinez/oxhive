@@ -1,0 +1,42 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    if ! getent passwd oxhive >/dev/null; then
+        adduser --system --group --home /var/lib/oxhive --no-create-home --shell /usr/sbin/nologin --gecos "Oxhive" oxhive
+    fi
+    # Normally udev has already created it.
+    getent group kvm >/dev/null || addgroup --system kvm
+    adduser --quiet oxhive kvm
+
+    # Only when it is missing: an existing one belongs to whoever set it up.
+    if [ ! -e /var/lib/oxhive ]; then
+        install -d -o oxhive -g oxhive -m 0700 /var/lib/oxhive
+    fi
+fi
+
+if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigure ] || [ "$1" = abort-remove ]; then
+    deb-systemd-helper unmask oxhive.service >/dev/null || true
+    # Respects the administrator who disabled it.
+    if deb-systemd-helper --quiet was-enabled oxhive.service; then
+        deb-systemd-helper enable oxhive.service >/dev/null || true
+    else
+        deb-systemd-helper update-state oxhive.service >/dev/null || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if [ -z "$2" ]; then
+            deb-systemd-invoke start oxhive.service >/dev/null || true
+            echo "Oxhive is at http://127.0.0.1:8080. The first password of the user admin is in"
+            echo "/var/lib/oxhive/logs/vm.log (readable by root)."
+        else
+            # An upgrade: the machines keep running meanwhile. What was stopped stays stopped.
+            for unit in oxhive.service oxhive-net.service; do
+                if systemctl is-active --quiet "$unit"; then
+                    deb-systemd-invoke restart "$unit" >/dev/null || true
+                fi
+            done
+        fi
+    fi
+fi
+exit 0

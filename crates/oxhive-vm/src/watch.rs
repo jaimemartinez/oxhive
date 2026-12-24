@@ -1,0 +1,247 @@
+//! Both ends of the conversation with `oxhive-watch`: what it reads from here, and the bridge
+//! that takes its alerts to the browser. The secret is its own token, which it leaves in the
+//! data folder; without that module there is no token and nothing is given.
+
+use crate::api::App;
+use crate::error::{Error, Result};
+use crate::modules::{call, outcome};
+use crate::tasks::{State as TaskState, Task, now};
+use anyhow::Context;
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    routing::{delete, get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+use tokio::task::JoinHandle;
+
+fn read(app: &App, file: &str) -> anyhow::Result<String> {
+    let path = app.manager.data.join("watch").join(file);
+    Ok(std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?.trim().into())
+}
+
+// ---- What it reads ----
+
+/// Asking a drive that is gone may never return, so there is a single question at a time.
+type Pending = Arc<Mutex<Option<JoinHandle<Result<(Value, Option<Value>)>>>>>;
+
+/// Outside the sessions of the interface: it has its own token, only good for this.
+pub fn feed() -> Router<App> {
+    Router::new().route("/watch/state", get(state)).layer(Extension(Pending::default()))
+}
+
+async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, headers: HeaderMap) -> Result<Json<Value>> {
+    let given = headers.get(header::AUTHORIZATION).and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
+    let token = read(&app, "api.token").unwrap_or_default();
+    if token.is_empty() || !given.is_some_and(|g| bool::from(g.ct_eq(token.as_bytes()))) {
+        return Err(Error { status: StatusCode::UNAUTHORIZED, message: "Missing or wrong token".into() });
+    }
+    let tasks = app.tasks.list();
+    let vms = serde_json::to_value(app.manager.list())?;
+    let vms: Vec<Value> = vms.as_array().into_iter().flatten().map(|v| machine(v, &tasks)).collect();
+    let mut stores: Vec<Value> = space("machines", app.manager.data.clone()).into_iter().collect();
+    let (backups, error) = match backups(&app, &pending).await {
+        Ok((b, drive)) => {
+            stores.extend(drive);
+            (Some(b), None)
+        }
+        Err(e) => (None, Some(e.message)),
+    };
+    let tasks: Vec<Value> = tasks
+        .iter()
+        .map(|t| json!({ "id": t.id, "started": t.started, "ok": match t.state { TaskState::Running => None, s => Some(s == TaskState::Ok) } }))
+        .collect();
+    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "backups": backups, "backups_error": error, "tasks": tasks })))
+}
+
+fn machine(v: &Value, tasks: &[Task]) -> Value {
+    let id = v["id"].as_u64().unwrap_or(0) as u32;
+    json!({
+        "id": id, "name": v["settings"]["name"], "status": v["status"], "waiting": v["waiting"],
+        "cores": v["settings"]["cores"], "cpu_percent": v["cpu_percent"], "memory": v["settings"]["memory_mib"].as_u64().unwrap_or(0) << 20,
+        "memory_used": v["memory_used"], "started": v["started"], "disks": v["disks"].as_array().map_or(0, Vec::len),
+        "stop_asked": stop_asked(id, tasks, now()),
+    })
+}
+
+/// Whether the last thing asked of its power was to stop. `tasks` go from new to old.
+fn stop_asked(id: u32, tasks: &[Task], now: u64) -> bool {
+    let of = |t: &&Task| t.vm == Some(id);
+    let stops = |t: &Task| matches!(t.action.as_str(), "force stop" | "shut down") || t.action.contains("migrat");
+    let starts = |t: &Task| matches!(t.action.as_str(), "start" | "automatic start");
+    let last = tasks.iter().filter(of).find(|t| stops(t) || starts(t));
+    // A guest that took too long may still obey for a while; much later, it would be another matter.
+    last.is_some_and(|t| stops(t) && (t.state != TaskState::Error || t.ended.is_none_or(|e| now.saturating_sub(e) < 900)))
+}
+
+fn space(name: &str, dir: PathBuf) -> Option<Value> {
+    let (total, free) = (fs4::total_space(&dir).ok()?, fs4::available_space(&dir).ok()?);
+    Some(json!({ "name": name, "total": total, "free": free }))
+}
+
+#[cfg(unix)]
+fn same_drive(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev())
+}
+
+/// By letter: a drive mounted on a folder has another size.
+#[cfg(not(unix))]
+fn same_drive(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.components().next() == b.components().next() && fs4::total_space(a).ok() == fs4::total_space(b).ok()
+}
+
+/// The backups in short and, if it is another one, the space of their drive.
+async fn backups(app: &App, pending: &Pending) -> Result<(Value, Option<Value>)> {
+    let task = pending.lock().unwrap().take();
+    let mut task = task.unwrap_or_else(|| {
+        let m = app.manager.clone();
+        tokio::spawn(async move {
+            let all = m.backups().await?;
+            let (dir, data) = (PathBuf::from(all["location"].as_str().unwrap_or_default()), m.data.clone());
+            let drive = tokio::task::spawn_blocking(move || (!same_drive(&dir, &data)).then(|| space("backups", dir)).flatten()).await?;
+            Ok((summary(&all), drive))
+        })
+    });
+    match tokio::time::timeout(Duration::from_secs(4), &mut task).await {
+        Ok(r) => r?,
+        Err(_) => {
+            *pending.lock().unwrap() = Some(task);
+            Err(Error::conflict("The drive of the backups does not answer"))
+        }
+    }
+}
+
+fn summary(all: &Value) -> Value {
+    let mut vms: BTreeMap<u64, Value> = BTreeMap::new();
+    // From new to old. One not checked yet is neither good nor damaged.
+    for b in all["items"].as_array().into_iter().flatten() {
+        let (Some(id), Some(damaged)) = (b["vm"].as_u64(), b["verified"]["damaged"].as_u64()) else { continue };
+        let good = damaged == 0;
+        let v = vms.entry(id).or_insert_with(|| json!({ "good": 0, "damaged": 0, "last_good": null, "last_ok": good }));
+        let count = if good { "good" } else { "damaged" };
+        v[count] = (v[count].as_u64().unwrap_or(0) + 1).into();
+        if good && v["last_good"].is_null() {
+            v["last_good"] = b["created"].clone();
+        }
+    }
+    json!({ "every_hours": all["policy"]["every_hours"], "unreadable": all["unreadable"].as_array().map_or(0, Vec::len), "vms": vms })
+}
+
+// ---- What the interface shows ----
+
+/// To be merged with the routes that need a session.
+pub fn bridge() -> Router<App> {
+    Router::new()
+        .route("/alerts", get(async |State(a): State<App>| Json(alerts(&a).await)))
+        .route("/alerts/silences", post(silence))
+        .route("/alerts/silences/{id}", delete(async |State(a): State<App>, Path(id): Path<u64>| {
+            ask(a, format!("end silence {id}"), "DELETE", format!("/v1/silences/{id}"), Value::Null).await
+        }))
+        .route("/alerts/{key}/accept", post(async |State(a): State<App>, Path(key): Path<String>| {
+            ask(a, format!("accept alert {}", clean(&key)?), "POST", format!("/v1/alerts/{}/accept", clean(&key)?), Value::Null).await
+        }))
+        .route("/alerts/destinations/{name}/test", post(async |State(a): State<App>, Path(name): Path<String>| {
+            ask(a, format!("test alerts to {}", clean(&name)?), "POST", format!("/v1/destinations/{}/test", clean(&name)?), Value::Null).await
+        }))
+}
+
+/// It ends up in the first line of a request.
+fn clean(s: &str) -> Result<&str> {
+    let ok = (1..=100).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b)) && !s.contains("..");
+    if ok { Ok(s) } else { Err(Error::not_found("That alert does not exist")) }
+}
+
+fn access(app: &App) -> Option<anyhow::Result<(SocketAddr, String)>> {
+    let addr = read(app, "api.addr").ok()?;
+    Some((|| {
+        let token = read(app, "api.token")?;
+        anyhow::ensure!(token.bytes().all(|b| b.is_ascii_graphic()), "the token of the alerts module is damaged");
+        Ok((addr.parse().context("the address of the alerts module is damaged")?, token))
+    })())
+}
+
+async fn alerts(app: &App) -> Value {
+    match access(app) {
+        None => json!({ "state": "absent" }),
+        Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
+        Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/alerts", &token, "", Duration::from_secs(2)).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct Silence {
+    target: String,
+    minutes: u64,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn silence(State(app): State<App>, Json(s): Json<Silence>) -> Result<(StatusCode, Json<Value>)> {
+    let body = json!({ "target": clean(&s.target)?, "minutes": s.minutes, "reason": s.reason });
+    ask(app, format!("silence {}", s.target), "POST", "/v1/silences".into(), body).await
+}
+
+/// As a task, so that it is on record who silenced what.
+async fn ask(app: App, action: String, method: &'static str, path: String, body: Value) -> Result<(StatusCode, Json<Value>)> {
+    let (addr, token) = access(&app).ok_or_else(|| Error::not_found("The alerts module is not running"))??;
+    let body = if body.is_null() { String::new() } else { body.to_string() };
+    Ok(app.run(&action, None, |_| async move {
+        let (status, reply) = call(addr, method, &path, &token, &body, Duration::from_secs(5)).await?;
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let message = serde_json::from_slice::<Value>(&reply).ok().and_then(|v| v["message"].as_str().map(str::to_owned));
+        Err(Error { status: StatusCode::BAD_GATEWAY, message: message.unwrap_or_else(|| "The alerts module refused".into()) })
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(id: u64, action: &str, ended: Option<u64>, state: TaskState) -> Task {
+        Task { id, action: action.into(), vm: Some(100), user: "a".into(), started: 0, ended, state, message: None }
+    }
+
+    #[test]
+    fn knows_who_asked_it_to_stop() {
+        let ok = |a: &str| task(1, a, Some(1000), TaskState::Ok);
+        let asked = |list: &[Task]| stop_asked(100, list, 2000);
+        assert!(!asked(&[]));
+        assert!(asked(&[ok("create snapshot"), ok("shut down"), ok("start")]));
+        assert!(!asked(&[ok("start"), ok("shut down")]));
+        assert!(!asked(&[ok("automatic start"), ok("force stop")]));
+        assert!(asked(&[task(1, "shut down", None, TaskState::Running)]));
+        // The guest ignored it: for a while it may still obey, but not for ever.
+        assert!(asked(&[task(1, "shut down", Some(1900), TaskState::Error)]));
+        assert!(!asked(&[task(1, "shut down", Some(1000), TaskState::Error)]));
+        assert!(!stop_asked(101, &[ok("shut down")], 2000));
+    }
+
+    #[test]
+    fn sums_up_the_backups() {
+        let b = |vm: u64, created: u64, damaged: Value| json!({ "vm": vm, "created": created, "verified": damaged });
+        let v = summary(&json!({ "policy": { "every_hours": 24 }, "unreadable": ["x"], "items": [
+            b(1, 9, json!(null)), b(1, 8, json!({ "damaged": 2 })), b(1, 7, json!({ "damaged": 0 })), b(1, 6, json!({ "damaged": 0 })), b(2, 5, json!({ "damaged": 0 }))] }));
+        assert_eq!(v["vms"]["1"], json!({ "good": 2, "damaged": 1, "last_good": 7, "last_ok": false }));
+        assert_eq!(v["vms"]["2"], json!({ "good": 1, "damaged": 0, "last_good": 5, "last_ok": true }));
+        assert_eq!((&v["every_hours"], &v["unreadable"]), (&json!(24), &json!(1)));
+    }
+
+    #[test]
+    fn nothing_strange_reaches_the_request() {
+        assert!(clean("vm_stopped:100").is_ok());
+        for bad in ["", "a b", "a\r\nX: y", "../x", "a/b", "a?b", "ñ"] {
+            assert!(clean(bad).is_err(), "{bad:?}");
+        }
+    }
+}

@@ -18,7 +18,7 @@ pub struct Modules {
     pub supervisor: SocketAddr,
 }
 
-async fn call(addr: SocketAddr, method: &str, path: &str, token: &str, body: &str, limit: Duration) -> anyhow::Result<(u16, Vec<u8>)> {
+pub(crate) async fn call(addr: SocketAddr, method: &str, path: &str, token: &str, body: &str, limit: Duration) -> anyhow::Result<(u16, Vec<u8>)> {
     ensure!(addr.ip().is_loopback(), "{addr} is not on this machine");
     let work = async {
         // On loopback a listener accepts at once; Windows takes seconds to refuse when there is none.
@@ -45,7 +45,7 @@ async fn call(addr: SocketAddr, method: &str, path: &str, token: &str, body: &st
 }
 
 /// `absent` when nobody is listening; `error` when something is, but it does not answer properly.
-fn outcome(reply: anyhow::Result<(u16, Vec<u8>)>) -> Value {
+pub(crate) fn outcome(reply: anyhow::Result<(u16, Vec<u8>)>) -> Value {
     let refused = |e: &anyhow::Error| {
         e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
     };
