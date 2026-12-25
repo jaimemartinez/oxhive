@@ -184,6 +184,9 @@ struct Live {
     machine: String,
     accel: String,
     cpu: String,
+    /// What it has of `WINDOWS_HELPS`. Its settings may have changed their meaning since it started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    helps: Vec<String>,
     processor: Processor,
     running: bool,
 }
@@ -1029,6 +1032,14 @@ impl Manager {
         let machine = e.qmp("qom-get", Some(json!({ "path": "/machine", "property": "type" }))).await?;
         let cpus = e.qmp("query-cpus-fast", None).await?;
         let cpu = e.qmp("qom-get", Some(json!({ "path": cpus[0]["qom-path"], "property": "type" }))).await?;
+        let mut helps = vec![];
+        let pc = e.vm().settings.arch() == Arch::X86_64;
+        for help in qemu::WINDOWS_HELPS.into_iter().filter(|_| pc) {
+            let (name, value) = help.split_once('=').map_or((help, json!(true)), |(n, v)| (n, json!(v.parse::<u64>().unwrap_or(0))));
+            if e.qmp("qom-get", Some(json!({ "path": cpus[0]["qom-path"], "property": name }))).await.is_ok_and(|v| v == value) {
+                helps.push(help.to_string());
+            }
+        }
         let accel = match e.qmp("query-accelerators", None).await {
             Ok(a) => a["enabled"].as_str().unwrap_or_default().to_string(),
             // Before QEMU 10.
@@ -1040,6 +1051,7 @@ impl Manager {
             machine: name(&machine, "-machine"),
             accel,
             cpu: name(&cpu, if e.vm().settings.arch() == Arch::Aarch64 { "-arm-cpu" } else { "-x86_64-cpu" }),
+            helps,
             processor: processor(),
             running: status == "running",
         })
@@ -1143,6 +1155,9 @@ impl Manager {
         if !machines.contains(&live.machine) {
             no.push(format!("Its QEMU does not support machine type {}", live.machine));
         }
+        if live.helps.iter().any(|h| !qemu::WINDOWS_HELPS.contains(&h.as_str())) {
+            no.push("Its Oxhive does not know all that this machine for Windows was started with: update it, or move the machine stopped".into());
+        }
         if !accel.contains(&live.accel) || live.accel == "kvm" && std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_err() {
             no.push(format!("A running machine that uses {} needs it on both nodes", live.accel));
         }
@@ -1184,9 +1199,26 @@ impl Manager {
             return Ok(cut);
         }
         let mut link = self.nodes.connect(peer).await?;
-        let r = link.try_ask(&Ask::Check { offer }, Duration::from_secs(60)).await;
+        let r = link.try_ask(&Ask::Check { offer: offer.clone() }, Duration::from_secs(60)).await;
+        if r.is_err() && self.is_older(peer, offer).await {
+            return Ok(vec!["Its Oxhive is older and does not know machines for Windows: update it, or take that from the settings of the machine".into()]);
+        }
         let r = r.with_context(|| format!("{} did not accept the connection: is this node paired there too?", peer.name))?;
         Ok(serde_json::from_value(r.map_err(|e| anyhow::anyhow!(e))?)?)
+    }
+
+    /// One that does not understand a question closes without a word. It is asked again without
+    /// what is new in it.
+    async fn is_older(&self, peer: &Peer, mut offer: Offer) -> bool {
+        let whole = offer.clone();
+        let every = std::iter::once(&mut offer.vm.settings).chain(offer.vm.next.as_mut());
+        if every.map(|s| std::mem::take(&mut s.system)).filter(|s| !s.is_other()).count() == 0 {
+            return false;
+        }
+        let Ok(mut link) = self.nodes.connect(peer).await else { return false };
+        let limit = Duration::from_secs(60);
+        // The whole question once more: it may have been the network.
+        link.try_ask(&Ask::Check { offer }, limit).await.is_ok() && link.try_ask(&Ask::Check { offer: whole }, limit).await.is_err()
     }
 
     // ---- Source ----
@@ -1930,6 +1962,10 @@ impl Manager {
         let mut mine: Option<Arc<Move>> = None;
         let mut last = false;
         while let Ok(Ok(q)) = tokio::time::timeout(SILENCE.max(if last { SWITCH } else { SILENCE }), link.receive::<Ask>()).await {
+            #[cfg(test)]
+            if tests::too_new(&self.data, &q) {
+                break;
+            }
             let known = |id: &str| self.find_move(id).filter(|m| m.record().node == peer.fingerprint);
             let answer = match q {
                 Ask::Check { offer } => Ok(json!(self.objections(&offer).await)),
@@ -2125,17 +2161,22 @@ impl Manager {
         let mut plugged = vm.clone();
         let _ports = self.plug(&mut plugged).await.map_err(plain)?;
         let drives = self.drives(vm).await.map_err(plain)?;
+        // What it has for Windows is what the source says, and not what its settings would give now.
+        plugged.settings.system = Default::default();
         let mut args = build_args(&plugged, dir, &drives, &self.iso_dir(), &endpoint, std::slice::from_ref(&live.accel), code);
+        // Values from another node: they must not carry more options with them.
+        let helps: Vec<&str> = qemu::WINDOWS_HELPS.into_iter().filter(|h| live.helps.iter().any(|l| l == h)).collect();
+        ensure!(helps.len() == live.helps.len(), "invalid processor from the source");
         for (option, value) in [("-machine", &live.machine), ("-cpu", &live.cpu)] {
-            // Values from another node: they must not carry more options with them.
             ensure!(crate::model::is_safe_name(value, 64), "invalid {option} from the source");
+            let value = if option == "-cpu" { qemu::processor(value, &helps) } else { value.clone() };
             match args.iter().position(|a| a == option) {
                 // What we say about it after its name stays.
                 Some(i) => {
                     let rest = args[i + 1].find(',').map_or("", |at| &args[i + 1][at..]);
                     args[i + 1] = format!("{value}{rest}");
                 }
-                None => args.extend([option.into(), value.clone()]),
+                None => args.extend([option.into(), value]),
             }
         }
         args.extend(["-S", "-incoming", "defer"].map(String::from));

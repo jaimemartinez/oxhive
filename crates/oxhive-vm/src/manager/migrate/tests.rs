@@ -613,7 +613,11 @@ fn a_move_at_a_time() {
     }
     let gate = lab.a.gate("source copying");
     let task = lab.launch(lab.trip());
-    until("the copy begins", || *gate.here.borrow());
+    until("the copy begins", || {
+        let t = lab.a.tasks.get(task).unwrap();
+        assert!(t.ended.is_none(), "it ended before: {:?}", t.message);
+        *gate.here.borrow()
+    });
     assert!(lab.a.run(m.move_disk(VM, 0, there())).unwrap_err().message.contains("to another node"));
     gate.open.send_replace(true);
     assert_eq!(lab.result(task).0, State::Ok);
@@ -737,12 +741,13 @@ fn secure_boot_arrives_as_strict_as_it_was() {
     assert_eq!(smm(&lab.b), "on");
 }
 
+fn reasons(side: &Side, node: &str) -> String {
+    side.run(side.m().check_migration(VM, node, None, false)).unwrap()["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string() + "\n").collect()
+}
+
 #[test]
 fn the_prior_check_gives_every_reason() {
     let lab = Lab::new();
-    let reasons = |side: &Side, node: &str| -> String {
-        side.run(side.m().check_migration(VM, node, None, false)).unwrap()["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string() + "\n").collect()
-    };
     let node = lab.b_print();
     // Written after a while in any machine that runs.
     std::fs::write(lab.a.dir().join("metrics.bin"), b"x").unwrap();
@@ -774,9 +779,9 @@ fn the_prior_check_gives_every_reason() {
         o.used = 1 << 60;
         o.vm.settings.memory_mib = 1 << 20;
         let (version, _) = lab.a.m().versions(Default::default()).await.unwrap();
-        o.live = Some(Live { version: (version.0 + 1, 0), machine: "pc-q35-99.0".into(), accel: "hvf".into(), cpu: "max".into(), processor: Processor { model: "Other".into(), features: String::new() }, running: true });
+        o.live = Some(Live { version: (version.0 + 1, 0), machine: "pc-q35-99.0".into(), accel: "hvf".into(), cpu: "max".into(), helps: vec!["hv-of-tomorrow".into()], processor: Processor { model: "Other".into(), features: String::new() }, running: true });
         let all = lab.b.m().objections(&o).await.join("\n");
-        for part in ["space", "memory", "the same version", "pc-q35-99.0", "hvf", "processors are different"] {
+        for part in ["space", "memory", "the same version", "pc-q35-99.0", "hvf", "processors are different", "for Windows"] {
             assert!(all.contains(part), "{part}: {all}");
         }
     });
@@ -785,6 +790,72 @@ fn the_prior_check_gives_every_reason() {
     let e = lab.a.m().entry(VM).unwrap();
     let _op = e.op.try_lock().unwrap();
     assert!(reasons(&lab.a, &node).contains("Another operation"));
+}
+
+/// Data folders of nodes from before machines could be for Windows.
+static OLD: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+/// What such a node cannot read: it closes the connection.
+pub(super) fn too_new(data: &Path, q: &Ask) -> bool {
+    let (Ask::Check { offer } | Ask::Prepare { offer, .. }) = q else { return false };
+    let new = std::iter::once(&offer.vm.settings).chain(&offer.vm.next).any(|s| !s.system.is_other());
+    new && OLD.lock().unwrap().iter().any(|d| d == data)
+}
+
+fn helps(side: &Side) -> Vec<String> {
+    side.run(async {
+        let e = side.m().entry(VM).unwrap();
+        side.m().describe(&e, &mut vec![]).await.unwrap().helps
+    })
+}
+
+#[test]
+fn a_machine_for_windows_is_the_same_on_the_other_side() {
+    let lab = Lab::new();
+    let settings = |s: &Side| s.m().entry(VM).unwrap().vm().settings;
+    // One that runs since before stays as it was until it is switched off, wherever it is.
+    lab.start();
+    let windows = crate::model::Settings { system: crate::model::System::Windows, ..settings(&lab.a) };
+    lab.a.run(lab.a.m().update(VM, windows.clone(), true)).unwrap();
+    assert_eq!(helps(&lab.a), [""; 0]);
+    let (state, text) = lab.result(lab.launch(lab.fast_trip()));
+    assert!(state == State::Ok && std::ptr::eq(lab.settled(), &lab.b), "{text}");
+    assert_eq!(helps(&lab.b), [""; 0]);
+    assert!(settings(&lab.b).system.is_other());
+    // What waited, waits there, and comes with its next start.
+    assert_eq!(lab.b.m().entry(VM).unwrap().vm().next.unwrap().system, crate::model::System::Windows);
+    lab.b.run(lab.b.m().stop(VM)).unwrap();
+    lab.b.run(lab.b.m().start(VM)).unwrap();
+    assert!(!settings(&lab.b).system.is_other());
+    let kvm = lab.b.run(async { lab.b.m().entry(VM).unwrap().qmp("query-kvm", None).await.unwrap()["enabled"] == true });
+    let all: Vec<String> = if kvm { crate::qemu::WINDOWS_HELPS.map(String::from).to_vec() } else { vec![] };
+    assert_eq!(helps(&lab.b), all);
+    drop(lab);
+
+    // The version before this one says nothing of them, nor of what it carries.
+    let old = json!({ "version": [8, 2], "machine": "pc-q35-8.2", "accel": "kvm", "cpu": "max", "processor": { "model": "", "features": "" }, "running": true });
+    assert_eq!(serde_json::from_value::<Live>(old).unwrap().helps, [""; 0]);
+
+    let lab = Lab::new();
+    lab.a.run(lab.a.m().update(VM, windows, false)).unwrap();
+    lab.start();
+    assert_eq!(helps(&lab.a), all);
+
+    OLD.lock().unwrap().push(lab.b.data.clone());
+    let why = reasons(&lab.a, &lab.b_print());
+    assert!(why.contains("older and does not know machines for Windows"), "{why}");
+    let err = lab.a.run(lab.a.m().migrate(VM, lab.trip())).unwrap_err().message;
+    assert!(err.contains("older"), "{err}");
+    assert_eq!(lab.a.unsettled() + lab.b.unsettled(), 0);
+    let before = lab.a.number();
+    until("its guest goes on here", || lab.a.number() > before);
+    OLD.lock().unwrap().retain(|d| *d != lab.b.data);
+
+    let n = lab.a.number();
+    let (state, text) = lab.result(lab.launch(lab.fast_trip()));
+    assert!(state == State::Ok && std::ptr::eq(lab.settled(), &lab.b), "{text}");
+    assert_eq!(helps(&lab.b), all);
+    until("it goes on", || lab.b.number() > n);
 }
 
 #[test]

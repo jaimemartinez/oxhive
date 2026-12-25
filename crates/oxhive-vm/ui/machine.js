@@ -10,6 +10,7 @@ import { movePanel } from "./migrate.js";
 import { adopt, reached, whereItWent } from "./nodes.js";
 import { cardLines } from "./networks.js";
 import { systemLines } from "./guest.js";
+import { isWindows, preparedLines } from "./guest-tools.js";
 import { guestLines } from "./templates.js";
 import { canMove, cure, diskMoveProgress, diskPlace, moveDisk, readyStorage } from "./storage.js";
 import { confinementLines, securityLines, snapshotNote } from "./security.js";
@@ -106,7 +107,7 @@ export function vmPage(S, id, show) {
     note.replaceChildren(panel("Note"), h("p", { class: "note" }, s.note ?? ""));
     about.textContent = [`Machine ${id}${S.base ? ` on ${S.name}` : ""}`, ...(s.tags ?? [])].join(", ");
     hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(find() ?? vm), "plain", { why: a.edit.why })), lines([
-      ["Processor", isArm(s) ? [plural(s.cores, "core"), h("small", {}, PROCESSORS.aarch64)] : plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"], ...securityLines(vm), ...confinementLines(vm),
+      ["Processor", isArm(s) ? [plural(s.cores, "core"), h("small", {}, PROCESSORS.aarch64)] : plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"], ...preparedLines(vm), ...securityLines(vm), ...confinementLines(vm),
       ["Disc in the drive", s.iso ?? "None"], ["Boots from", s.boot === "disk" ? "Disk" : "Installation disc"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
       ...s.networks.flatMap((c, i) => [
@@ -211,7 +212,7 @@ export function vmPage(S, id, show) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`${url}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawSystem(vm);
       drawCopies(vm);

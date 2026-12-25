@@ -2034,6 +2034,10 @@
             "description": "Firmware that only starts signed systems, with the keys of Microsoft.",
             "type": "boolean"
           },
+          "system": {
+            "$ref": "#/components/schemas/System",
+            "description": "What it carries: Windows waits and keeps the time with less work if it knows where it is."
+          },
           "tags": {
             "description": "Words to find it and to group it with others. They give no permission.",
             "items": {
@@ -2172,6 +2176,14 @@
         "enum": [
           "group(_string)",
           "cidr(_string)"
+        ],
+        "type": "string"
+      },
+      "System": {
+        "description": "What system it carries, as far as its virtual processor has to know.",
+        "enum": [
+          "other",
+          "windows"
         ],
         "type": "string"
       },

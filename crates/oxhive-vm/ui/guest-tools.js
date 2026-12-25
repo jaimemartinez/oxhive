@@ -26,7 +26,17 @@ export const menuWaiting = (vm) => Boolean(vm) && waits.get(vm.url) > Date.now()
 export const menuDone = (vm) => waits.delete(vm.url);
 
 const WINDOWS = /windows/i;
-export const isWindows = (vm) => WINDOWS.test(vm?.agent?.os ?? "");
+/** What it says that it is and, if it says nothing, what it was prepared for. */
+export const isWindows = (vm) => (vm?.agent?.os ? WINDOWS.test(vm.agent.os) : vm?.settings.system === "windows");
+/** What its virtual processor was prepared for, when there is something to say. */
+export function preparedLines(vm) {
+  // Only the processor of a PC has anything for it.
+  if (vm.settings.arch) return [];
+  if (vm.settings.system === "windows") return [["Prepared for", "Windows"]];
+  if (!isWindows(vm)) return [];
+  const waits = vm.next?.system === "windows";
+  return [["Prepared for", ["Any system", h("small", {}, waits ? "Windows, from its next start" : "It has Windows inside. Choose it in Edit, System, and it will cost the node less")]]];
+}
 /** What is lost with this system, in one line, and what would give it back. `state` is that of the screen. */
 export function lacks(vm, state) {
   const win = isWindows(vm), out = [], seen = { card: "standard", tools: false, ...vm.settings.screen };

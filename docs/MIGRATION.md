@@ -242,6 +242,8 @@ what was decided; if the machine was started on both, it says so and touches nei
   is not moved), machines that others are linked to, unknown files
   in the folder of the machine, and running machines on WHPX, which QEMU cannot move; stopped, they can.
 - With KVM both nodes need the same processor and the same version of QEMU, because machines use `-cpu max`.
+- A machine prepared for [Windows](WINDOWS.md) arrives with exactly what it was started with. A node with an older
+  Oxhive refuses it, and the reason says so.
 - If the copy gets no closer to its end for 3 minutes, it is given up and the machine stays. The stop at the end is
   also limited: after 15 seconds the machine goes on at the source.
 - If the server of the source dies once it has promised the machine (the last seconds of the copy), the guest goes on

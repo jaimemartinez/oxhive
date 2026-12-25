@@ -3,7 +3,7 @@
 use crate::agent;
 use crate::confine::{Mode, Program};
 use crate::manager::apart;
-use crate::model::{Arch, Boot, Bus, Firmware, Network, Pointer, VideoCard, Vm};
+use crate::model::{Arch, Boot, Bus, Firmware, Network, Pointer, System, VideoCard, Vm};
 use crate::qmp::Endpoint;
 use crate::screen::TOOLS;
 use crate::serial::CHARDEV as TEXT;
@@ -218,6 +218,17 @@ pub fn open_menu(args: &mut Vec<String>) {
     args.extend(["-boot".into(), "menu=on,splash-time=20000".into()]);
 }
 
+/// What Windows looks for in a hypervisor, over the processor that all of them get. With any of
+/// them a system believes that it is on Hyper-V, so the others do not get them.
+pub const WINDOWS_HELPS: [&str; 12] = [
+    "hv-relaxed", "hv-vapic", "hv-spinlocks=8191", "hv-time", "hv-vpindex", "hv-runtime", "hv-synic", "hv-stimer", "hv-frequencies", "hv-reset", "hv-tlbflush", "hv-ipi",
+];
+
+/// The value of `-cpu`.
+pub fn processor(model: &str, helps: &[&str]) -> String {
+    std::iter::once(model).chain(helps.iter().copied()).collect::<Vec<_>>().join(",")
+}
+
 pub fn build_args(
     vm: &Vm,
     vm_dir: &Path,
@@ -266,7 +277,7 @@ pub fn build_args(
         opt("device", "tpm-crb,tpmdev=tpm0".into());
     }
     if !arm && accel.first().is_some_and(|x| x == "kvm") {
-        opt("cpu", "max".into());
+        opt("cpu", processor("max", if s.system == System::Windows { &WINDOWS_HELPS } else { &[] }));
     }
     opt("smp", s.cores.to_string());
     opt("m", format!("{}M", s.memory_mib));
@@ -494,6 +505,29 @@ mod tests {
         let uefi = args(&vm, &["whpx", "tcg"]);
         assert!(uefi.contains("-accel whpx -accel tcg"));
         assert!(uefi.contains("readonly=on,file=code.fd") && uefi.contains("efi-vars.fd"));
+    }
+
+    #[test]
+    fn only_windows_is_told_where_it_runs() {
+        let args = |extra: &str, accel: &str| {
+            let vm = vm(&format!(r#"{{"id":100,"disks":[],"settings":{{"name":"a","cores":2,"memory_mib":64{extra}}}}}"#));
+            build_args(&vm, Path::new("d"), &[], Path::new("i"), &Endpoint::Tcp(9), &[accel.into()], None).join(" ") + " "
+        };
+        assert!(args("", "kvm").contains("-cpu max "));
+        assert_eq!(args("", "kvm"), args(r#","system":"other""#, "kvm"));
+        let windows = args(r#","system":"windows""#, "kvm");
+        assert!(windows.contains(&format!("-cpu max,{} ", WINDOWS_HELPS.join(","))), "{windows}");
+        assert_eq!(windows.replace(&processor("max", &WINDOWS_HELPS), "max"), args("", "kvm"), "nothing else changes");
+        assert!(!args(r#","system":"windows""#, "tcg").contains("hv-"));
+        for accel in ["kvm", "tcg"] {
+            let arm = args(r#","system":"windows","arch":"aarch64","firmware":"uefi""#, accel);
+            assert!(arm.contains("-cpu ") && !arm.contains("hv-"), "{arm}");
+            assert_eq!(arm, args(r#","arch":"aarch64","firmware":"uefi""#, accel));
+        }
+        assert!(serde_json::from_str::<System>(r#""windows,hv-evmcs""#).is_err());
+        // One that says nothing is written as before, for nodes that do not know it.
+        let v = serde_json::to_value(vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64}}"#).settings).unwrap();
+        assert!(v.get("system").is_none(), "{v}");
     }
 
     #[test]

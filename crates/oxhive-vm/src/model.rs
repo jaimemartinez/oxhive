@@ -271,6 +271,23 @@ impl Seen {
     }
 }
 
+/// What system it carries, as far as its virtual processor has to know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum System {
+    /// Linux, BSD, or not known.
+    #[default]
+    Other,
+    /// It is told that it runs on a hypervisor, in the words that it understands.
+    Windows,
+}
+
+impl System {
+    pub fn is_other(&self) -> bool {
+        *self == Self::Other
+    }
+}
+
 const MAX_TAGS: usize = 16;
 const MAX_NOTE: usize = 2000;
 
@@ -303,6 +320,9 @@ pub struct Settings {
     pub autostart: Option<Autostart>,
     #[serde(default, skip_serializing_if = "Seen::is_plain")]
     pub screen: Seen,
+    /// What it carries: Windows waits and keeps the time with less work if it knows where it is.
+    #[serde(default, skip_serializing_if = "System::is_other")]
+    pub system: System,
     /// Words to find it and to group it with others. They give no permission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,

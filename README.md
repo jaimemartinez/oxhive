@@ -196,6 +196,8 @@ machines on NAT or on a bridge work all the same.
   turn off their protection.
 - The screen of a machine shows one monitor. A film in a window is fluid; full screen video is not
   what it is made for. See [docs/SCREEN.md](docs/SCREEN.md).
+- Windows costs the node much less in a machine prepared for it, which is chosen in the settings of those
+  that already existed. See [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ## Development
 

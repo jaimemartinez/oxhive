@@ -1048,6 +1048,7 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `networks` | list of [Card](#card) |  |
 | `autostart` | [Autostart](#autostart) or null |  |
 | `screen` | [Seen](#seen) |  |
+| `system` | [System](#system) | What it carries: Windows waits and keeps the time with less work if it knows where it is. |
 | `tags` | list of text | Words to find it and to group it with others. They give no permission. |
 | `note` | text | What whoever looks after it should know. |
 
@@ -1096,6 +1097,13 @@ What a person may change.
 
 - `group(_string)`
 - `cidr(_string)`
+
+### System
+
+What system it carries, as far as its virtual processor has to know.
+
+- `other`: Linux, BSD, or not known.
+- `windows`: It is told that it runs on a hypervisor, in the words that it understands.
 
 ### Target
 

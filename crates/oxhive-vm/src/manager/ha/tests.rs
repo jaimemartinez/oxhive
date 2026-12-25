@@ -252,6 +252,39 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     until("withdrawn", async || p.b.ha_can_start(VM, &id).await["yes"] == false).await;
 }
 
+/// What QEMU says that the processor has, for each thing that Windows looks for.
+async fn helps(m: &Manager) -> Vec<Value> {
+    let e = m.entry(VM).unwrap();
+    let cpu = e.qmp("query-cpus-fast", None).await.unwrap()[0]["qom-path"].take();
+    let mut all = vec![];
+    for help in qemu::WINDOWS_HELPS {
+        let name = help.split('=').next().unwrap();
+        all.push(e.qmp("qom-get", Some(json!({ "path": cpu, "property": name }))).await.unwrap());
+    }
+    all
+}
+
+#[tokio::test]
+async fn a_machine_for_windows_starts_the_same_on_another_node() {
+    let p = Pair::new("bios").await;
+    let id = p.identity();
+    let settings = p.a.entry(VM).unwrap().vm().settings;
+    p.a.start(VM).await.unwrap();
+    let without = helps(&p.a).await;
+    p.a.stop(VM).await.unwrap();
+    p.a.update(VM, crate::model::Settings { system: crate::model::System::Windows, ..settings }, false).await.unwrap();
+    p.a.start(VM).await.unwrap();
+    let with = helps(&p.a).await;
+    if p.a.entry(VM).unwrap().qmp("query-kvm", None).await.unwrap()["enabled"] == true {
+        assert!(with.iter().zip(&without).all(|(a, b)| a != b), "{with:?} {without:?}");
+    }
+    p.a.ha_extend(VM, 1, guard::now() + 60_000).await.unwrap();
+    p.a.ha_stop(VM, 1).await.unwrap();
+    p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    assert_eq!(helps(&p.b).await, with);
+    assert_eq!(p.b.entry(VM).unwrap().vm().settings.system, crate::model::System::Windows);
+}
+
 #[tokio::test]
 async fn what_only_exists_on_a_node_is_said() {
     let p = Pair::new("bios").await;

@@ -126,6 +126,8 @@ export function readSettings(f, old) {
     name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Math.round(Number(f.get("memory")) * 1024),
     iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"), tags: readTags(f), ...(f.get("note")?.trim() && { note: f.get("note").replaceAll("\r\n", "\n").trim() }),
     networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old), screen: readSeen(f),
+    // A new machine says which Windows, to propose what it needs.
+    system: f.has("system") ? (/^(win|server)/.test(f.get("system")) ? "windows" : "other") : old?.system ?? "other",
   };
 }
 
@@ -144,7 +146,8 @@ export function changes(vm) {
   const same = (x, y) => JSON.stringify(x) === JSON.stringify(y), firmware = (s) => (s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"), disc = (s) => s.iso ?? "no disc";
   return [a.cores !== b.cores && `${plural(b.cores, "core")} instead of ${a.cores}`, a.memory_mib !== b.memory_mib && `${mib(b.memory_mib)} of memory instead of ${mib(a.memory_mib)}`,
     a.iso !== b.iso && `${disc(b)} in the drive instead of ${disc(a)}`, a.boot !== b.boot && `boots first from ${b.boot === "disk" ? "the disk" : "the disc"}`, a.firmware !== b.firmware && `${firmware(b)} instead of ${firmware(a)}`,
-    !same(a.networks, b.networks) && "other network cards", !same(a.screen, b.screen) && "another screen or pointer"].filter(Boolean);
+    !same(a.networks, b.networks) && "other network cards", !same(a.screen, b.screen) && "another screen or pointer",
+    (a.system ?? "other") !== (b.system ?? "other") && (b.system === "windows" ? "prepared for Windows" : "no longer prepared for Windows")].filter(Boolean);
 }
 /** Also while it runs: what cannot change then waits for its next start. */
 export const editVm = (vm) => attempt((async () => {
@@ -157,6 +160,8 @@ export const editVm = (vm) => attempt((async () => {
     autostartGroup(now.autostart),
     live && h("p", { class: "next" }, h("b", {}, "From its next start."), ` It is running with ${plural(now.cores, "core")} and ${mib(now.memory_mib)}. What you change below is kept, and used when it is shut down and started from here. Restarting from inside its system is not enough.`),
     group("Size", sizeFields(s, node)),
+    !s.arch && group("System", select("System inside", "system", [["other", "Linux, BSD or another"], ["windows", "Windows"]], s.system ?? "other"),
+      h("p", { class: "muted" }, "Windows is told that it runs in a virtual machine, and so it costs the node less. Other systems need nothing here.")),
     group("Startup", startupFields(live ? vm : { ...vm, next: null }, node, isos)),
     group("Screen", seenFields(s)),
     networkGroup(s.networks, vm.macs, node.bridge_supported, names),

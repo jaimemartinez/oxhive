@@ -569,6 +569,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn what_it_was_prepared_for_is_of_the_machine_and_not_of_its_disks() {
+        use crate::model::System;
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        write(&lab, 0, 1).await;
+        let old = saved(&lab).await;
+        m.snapshot_create(100, "before").await.unwrap();
+        let system = |id: u32| m.entry(id).unwrap().vm().settings.system;
+        m.update(100, Settings { system: System::Windows, ..m.entry(100).unwrap().vm().settings }, false).await.unwrap();
+        m.snapshot_rollback(100, "before").await.unwrap();
+        assert_eq!(system(100), System::Windows);
+        m.snapshot_delete(100, "before").await.unwrap();
+        m.put_back(old.clone(), vec![], false).await.unwrap();
+        assert_eq!(system(100), System::Windows, "somebody chose it after that backup");
+        m.go_back(100).await.unwrap();
+        assert_eq!(system(100), System::Windows);
+        let new = saved(&lab).await;
+        // Another machine made from each one is as that one was, and starts.
+        for (backup, wanted) in [(old, System::Other), (new, System::Windows)] {
+            let id = m.restore_backup(backup, None, true, vec![]).await.unwrap();
+            assert_eq!(system(id), wanted);
+            m.start(id).await.unwrap();
+            m.stop(id).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn dying_at_any_step_loses_nothing() {
         for back in [false, true] {
             for cut in 0.. {
