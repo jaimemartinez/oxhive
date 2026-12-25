@@ -11,7 +11,7 @@ pub mod session;
 mod sound;
 mod tools;
 
-pub use session::{Visit, Watch, same_site, watch};
+pub use session::{PING, SILENT, Visit, Watch, same_site, watch};
 pub use tools::CHARDEV as TOOLS;
 
 use encode::Marks;

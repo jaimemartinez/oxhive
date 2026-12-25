@@ -98,6 +98,10 @@ the clipboard, answer by itself, change the title or open links is ignored.
 
 A Linux guest shows it if its kernel starts with `console=ttyS0`.
 
+The node sends a ping every 15 seconds, also while the machine writes, and closes the console when nothing has come back for 45. A program of yours has to
+answer each ping with what the ping carries, as WebSocket asks: it is how much was sent until there, and no more than 256 KiB are sent ahead of the answers. So who reads slowly is not taken for somebody who left.
+When the node closes a console it says why, and the page tells it and connects again.
+
 ## The hardware of each system
 
 A new machine gets the card and pointer that suit the system that is chosen: VirtIO for the

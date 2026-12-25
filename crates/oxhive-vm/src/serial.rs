@@ -5,7 +5,7 @@
 use crate::api::App;
 use crate::error::{Error, Result};
 use crate::qmp::Endpoint;
-use crate::screen::{Visit, Watch, same_site, watch};
+use crate::screen::{PING, Visit, Watch, same_site, watch};
 use crate::users_api::me;
 use axum::{
     Extension,
@@ -13,13 +13,14 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch as signal};
+use tokio::time::Instant;
 
 /// Name of its connection in QEMU.
 pub const CHARDEV: &str = "text";
@@ -27,6 +28,9 @@ pub const CHARDEV: &str = "text";
 const KEPT: usize = 256 << 10;
 const MAX_PIECE: usize = 32 << 10;
 const MAX_LOOKING: usize = 16;
+/// What may be on its way to one that looks.
+const WINDOW: u64 = 256 << 10;
+const OFF: &str = "The machine was shut down";
 
 /// The one of a machine.
 #[derive(Default)]
@@ -174,51 +178,9 @@ pub async fn text(State(app): State<App>, Path(id): Path<u32>, headers: HeaderMa
 
 async fn attend(socket: WebSocket, line: Looks, visit: Visit) {
     let line = &line.0;
-    let (mut tx, mut rx) = socket.split();
+    let (mut tx, rx) = socket.split();
     let state = Watch::default();
-    let hears = async {
-        while let Some(Ok(m)) = rx.next().await {
-            state.heard();
-            if let Message::Binary(b) = m {
-                state.used();
-                // It waits for a guest that is slow to read.
-                if line.to_guest.send(b.into()).await.is_err() {
-                    break;
-                }
-            }
-        }
-        ""
-    };
-    let shows = async {
-        let (mut told, mut at) = (line.told.subscribe(), 0);
-        loop {
-            told.borrow_and_update();
-            let (b, to) = line.past.lock().unwrap().since(at);
-            at = to;
-            let sent = if !b.is_empty() {
-                tx.send(Message::Binary(b.into())).await
-            } else if line.over() {
-                return "The machine was shut down";
-            } else {
-                match tokio::time::timeout(Duration::from_secs(15), told.changed()).await {
-                    // Letters that come one by one travel together.
-                    Ok(Ok(())) => { tokio::time::sleep(Duration::from_millis(5)).await; Ok(()) }
-                    Ok(Err(_)) => return "The machine was shut down",
-                    Err(_) => tx.send(Message::Ping(Default::default())).await,
-                }
-            };
-            if sent.is_err() {
-                return "";
-            }
-        }
-    };
-    let gone = line.to_guest.closed();
-    let why = tokio::select! {
-        w = hears => w,
-        w = shows => w,
-        w = watch(&state, &visit) => w,
-        _ = async { gone.await; tokio::time::sleep(Duration::from_millis(300)).await } => "The machine was shut down",
-    };
+    let why = talk(&mut tx, rx, line, &state, watch(&state, &visit)).await;
     state.end(&visit).await;
     let bye = async {
         if !why.is_empty() {
@@ -227,6 +189,78 @@ async fn attend(socket: WebSocket, line: Looks, visit: Visit) {
         let _ = tx.send(Message::Close(None)).await;
     };
     let _ = tokio::time::timeout(Duration::from_secs(3), bye).await;
+}
+
+/// Until one of the two leaves or `closes` ends, with the reason that there is to tell, if any.
+///
+/// The ping goes by the clock, also while the guest writes: whoever only reads says nothing else. It
+/// carries how much was sent before it, and its answer brings that back, so that a slow reader never has
+/// more than `WINDOW` in front of a ping. What it cannot follow waits in what is remembered of the line.
+async fn talk<E>(tx: &mut (impl Sink<Message> + Unpin), mut rx: impl Stream<Item = std::result::Result<Message, E>> + Unpin, line: &Line, state: &Watch, closes: impl Future<Output = &'static str>) -> &'static str {
+    let read = signal::channel(0u64).0;
+    let hears = async {
+        while let Some(Ok(m)) = rx.next().await {
+            state.heard();
+            match m {
+                Message::Binary(b) => {
+                    state.used();
+                    // It waits for a guest that is slow to read.
+                    if line.to_guest.send(b.into()).await.is_err() {
+                        break;
+                    }
+                }
+                // One that answers without what it was sent is not slowed down.
+                Message::Pong(b) => {
+                    read.send_replace(<[u8; 8]>::try_from(&b[..]).map_or(u64::MAX, u64::from_be_bytes));
+                }
+                _ => {}
+            }
+        }
+        ""
+    };
+    let shows = async {
+        let (mut told, mut at) = (line.told.subscribe(), 0);
+        let mut read = read.subscribe();
+        let (mut sent, mut marked, mut ping) = (0u64, 0, Instant::now());
+        loop {
+            if ping.elapsed() >= PING || sent - marked >= WINDOW / 4 {
+                (marked, ping) = (sent, Instant::now());
+                if tx.send(Message::Ping(sent.to_be_bytes().to_vec().into())).await.is_err() {
+                    return "";
+                }
+            }
+            let next = ping + PING;
+            if sent.saturating_sub(*read.borrow_and_update()) >= WINDOW {
+                let _ = tokio::time::timeout_at(next, read.changed()).await;
+                continue;
+            }
+            told.borrow_and_update();
+            let (b, to) = line.past.lock().unwrap().since(at);
+            at = to;
+            if !b.is_empty() {
+                sent += b.len() as u64;
+                if tx.send(Message::Binary(b.into())).await.is_err() {
+                    return "";
+                }
+            } else if line.over() {
+                return OFF;
+            } else {
+                match tokio::time::timeout_at(next, told.changed()).await {
+                    // Letters that come one by one travel together.
+                    Ok(Ok(())) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Ok(Err(_)) => return OFF,
+                    Err(_) => {}
+                }
+            }
+        }
+    };
+    let gone = line.to_guest.closed();
+    tokio::select! {
+        w = hears => w,
+        w = shows => w,
+        w = closes => w,
+        _ = async { gone.await; tokio::time::sleep(Duration::from_millis(300)).await } => OFF,
+    }
 }
 
 #[cfg(test)]
@@ -282,5 +316,82 @@ mod tests {
         drop(guest);
         tokio::time::timeout(Duration::from_secs(2), line.to_guest.closed()).await.unwrap();
         assert!(line.over());
+    }
+
+    /// Somebody who looks: what they are sent, and where they answer.
+    type Page = (mpsc::UnboundedReceiver<Message>, mpsc::UnboundedSender<Message>);
+
+    fn looks(line: &Arc<Line>) -> (Page, tokio::task::JoinHandle<&'static str>) {
+        let (to_page, page) = mpsc::unbounded_channel();
+        let (answers, from_page) = mpsc::unbounded_channel();
+        let line = line.clone();
+        let task = tokio::spawn(async move {
+            let mut tx = Box::pin(futures_util::sink::unfold(to_page, |t: mpsc::UnboundedSender<Message>, m| async move { t.send(m).map(|_| t) }));
+            let rx = Box::pin(futures_util::stream::unfold(from_page, |mut r: mpsc::UnboundedReceiver<Message>| async move { r.recv().await.map(|m| (Ok::<_, ()>(m), r)) }));
+            let state = Watch::default();
+            let silent = async {
+                while !state.is_silent() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                crate::screen::SILENT
+            };
+            talk(&mut tx, rx, &line, &state, silent).await
+        });
+        ((page, answers), task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_only_reads_stays_while_the_guest_writes_without_pause() {
+        let (ours, mut guest) = tokio::io::duplex(64);
+        let line = Line::new(ours, Past::default());
+        let ((mut page, answers), task) = looks(&line);
+        let started = Instant::now();
+        let mut read = 0;
+        for n in 0..300 {
+            guest.write_all(b"starting\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            while let Ok(m) = page.try_recv() {
+                match m {
+                    Message::Binary(b) => read += b.len(),
+                    Message::Ping(b) => answers.send(Message::Pong(b)).unwrap(),
+                    m => panic!("{m:?}"),
+                }
+            }
+            assert!(!task.is_finished(), "closed after {n} s");
+        }
+        assert_eq!(read, 300 * 9);
+        // It stops answering, and the guest goes on.
+        let writes = async {
+            loop {
+                guest.write_all(b"starting\n").await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let why = tokio::select! { w = task => w.unwrap(), _ = writes => unreachable!() };
+        assert_eq!(why, crate::screen::SILENT);
+        assert!(started.elapsed() < Duration::from_secs(300 + 65));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_reads_slowly_does_not_have_the_ping_behind_everything() {
+        let (ours, mut guest) = tokio::io::duplex(64 << 10);
+        let line = Line::new(ours, Past::default());
+        let ((mut page, answers), task) = looks(&line);
+        tokio::spawn(async move { while guest.write_all(&[b'x'; 8192]).await.is_ok() { tokio::time::sleep(Duration::from_millis(10)).await } });
+        // 20 KiB each second, in the order in which they were sent.
+        let mut most = 0;
+        for _ in 0..300 {
+            let Some(m) = page.recv().await else { break };
+            most = most.max(page.len());
+            match m {
+                Message::Binary(b) => tokio::time::sleep(Duration::from_secs_f64(b.len() as f64 / 20_480.0)).await,
+                Message::Ping(b) => answers.send(Message::Pong(b)).unwrap(),
+                m => panic!("{m:?}"),
+            }
+        }
+        assert!(!task.is_finished(), "it was reading all the time");
+        assert!(most <= 40, "{most} messages wait for it");
+        drop(answers);
+        assert_eq!(task.await.unwrap(), "");
     }
 }
