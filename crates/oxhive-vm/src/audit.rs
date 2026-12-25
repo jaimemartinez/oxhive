@@ -13,9 +13,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -306,10 +307,33 @@ fn sync_folder(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A file as it was opened once.
+struct Paper {
+    file: File,
+    /// Up to where the drive has it for sure.
+    kept: AtomicU64,
+}
+
+impl Paper {
+    fn new(file: File, kept: u64) -> Arc<Self> {
+        Arc::new(Self { file, kept: kept.into() })
+    }
+}
+
+/// What may be gone from a file after an error.
+struct Again {
+    path: PathBuf,
+    at: u64,
+    bytes: Vec<u8>,
+}
+
 struct Current {
-    file: Arc<File>,
+    paper: Arc<Paper>,
     path: PathBuf,
     size: u64,
+    /// What follows what the drive has. After an error the system may drop it and go on showing it, and the next wait
+    /// says that all is well: it can only be written again by whoever still has it.
+    fresh: Vec<u8>,
     /// When its first record was written.
     since: u64,
 }
@@ -322,6 +346,7 @@ struct Log {
     open: HashSet<u64>,
     error: Option<String>,
     retry: Option<Instant>,
+    again: Option<Again>,
     /// Records that could not be written.
     missed: u64,
     dirty: bool,
@@ -336,8 +361,9 @@ impl Log {
         let json = serde_json::to_vec(&r)?;
         let hash = link(&self.head.hash, &json);
         let line = [hash.as_bytes(), b" ", &json, b"\n"].concat();
-        (&*c.file).write_all(&line)?;
+        (&c.paper.file).write_all(&line)?;
         c.size += line.len() as u64;
+        c.fresh.extend(line);
         self.head = Head { seq: r.seq, hash };
         self.dirty = true;
         Ok(r.seq)
@@ -348,8 +374,38 @@ impl Log {
         let file = File::options().append(true).create_new(true).open(&path)?;
         like_parent(&path, 0o600)?;
         sync_folder(dir)?;
-        self.current = Some(Current { file: Arc::new(file), path, size: 0, since: now() });
+        self.current = Some(Current { paper: Paper::new(file, 0), path, size: 0, fresh: vec![], since: now() });
         self.put(Record { prev: Some(self.head.hash.clone()), ..Record::new(Kind::Start) })?;
+        Ok(())
+    }
+
+    /// Waits for the drive. Only for a file that nobody else is waiting for: an error is told once to all of those.
+    fn settle(&mut self) -> anyhow::Result<()> {
+        let c = self.current.as_mut().context("it is not open")?;
+        c.paper.file.sync_data()?;
+        c.paper.kept.store(c.size, SeqCst);
+        c.fresh.clear();
+        Ok(())
+    }
+
+    /// Writes once more, in its place, what may have been dropped after an error. Never over something else.
+    fn rewrite(&mut self) -> anyhow::Result<()> {
+        let Some(a) = &self.again else { return Ok(()) };
+        match File::options().read(true).write(true).open(&a.path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            file => {
+                let mut file = file?;
+                let mut there = vec![];
+                file.seek(SeekFrom::Start(a.at))?;
+                (&file).take(a.bytes.len() as u64).read_to_end(&mut there)?;
+                // What was dropped reads as zeros, or is past the end.
+                if file.metadata()?.len() >= a.at && there.iter().zip(&a.bytes).all(|(b, ours)| b == ours || *b == 0) {
+                    file.seek(SeekFrom::Start(a.at))?;
+                    file.write_all(&a.bytes)?;
+                    file.sync_data()?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -359,9 +415,10 @@ impl Log {
             std::fs::create_dir_all(dir)?;
             like_parent(dir, 0o700)?;
         }
+        self.rewrite()?;
         let known = Some(self.head.clone()).filter(|h| h.seq > 0).or_else(|| Head::read(dir));
         let list = files(dir)?;
-        let (mut last, mut changed, mut tail, mut since, mut closed) = (None, false, vec![], now(), true);
+        let (mut last, mut changed, mut tail, mut since, mut closed, mut whole) = (None, false, vec![], now(), true, vec![]);
         for (i, (_, path)) in list.iter().enumerate().rev() {
             let bytes = std::fs::read(path)?;
             let mut end = bytes.len();
@@ -380,9 +437,15 @@ impl Log {
                 closed = bytes.last().is_none_or(|b| *b == b'\n');
                 since = bytes.split(|b| *b == b'\n').next().and_then(parse).map_or(since, |(_, r)| r.at);
             }
-            if last.is_some() {
+            let found = last.is_some();
+            if found {
                 let of = |r: &Record| known.as_ref().is_some_and(|k| k.seq == r.seq);
                 changed = bytes.split(|b| *b == b'\n').filter_map(parse).any(|(h, r)| of(&r) && known.as_ref().is_some_and(|k| k.hash != h));
+            }
+            if i + 1 == list.len() {
+                whole = bytes;
+            }
+            if found {
                 break;
             }
         }
@@ -395,12 +458,21 @@ impl Log {
             Some((_, path)) => {
                 let file = File::options().append(true).open(path)?;
                 let size = file.metadata()?.len();
+                // Another process may have left it halfway to the drive.
+                if let Err(e) = file.sync_data() {
+                    self.again = Some(Again { path: path.clone(), at: 0, bytes: whole });
+                    return Err(e.into());
+                }
                 let empty = tail.len() as u64 == size;
-                self.current = Some(Current { file: Arc::new(file), path: path.clone(), size, since });
+                if empty {
+                    sync_folder(dir)?;
+                }
+                self.current = Some(Current { paper: Paper::new(file, size), path: path.clone(), size, fresh: vec![], since });
                 if !closed {
                     let c = self.current.as_mut().context("it is not open")?;
-                    (&*c.file).write_all(b"\n")?;
+                    (&c.paper.file).write_all(b"\n")?;
                     c.size += 1;
+                    c.fresh.push(b'\n');
                 }
                 if empty {
                     self.put(Record { prev: Some(self.head.hash.clone()), ..Record::new(Kind::Start) })?;
@@ -414,6 +486,7 @@ impl Log {
         if gone.is_some() || changed {
             self.put(Record::own("audit.damaged", json!({ "found": last.seq })))?;
         }
+        self.again = None;
         Ok(())
     }
 
@@ -434,7 +507,7 @@ impl Log {
             return Ok(());
         }
         self.put(Record::own("audit.prune", json!({ "until": list[0].0 - 1 })))?;
-        self.current.as_ref().context("it is not open")?.file.sync_data()?;
+        self.settle()?;
         for p in gone {
             std::fs::remove_file(p)?;
         }
@@ -442,7 +515,7 @@ impl Log {
     }
 
     fn turn(&mut self, dir: &Path) -> anyhow::Result<()> {
-        self.current.as_ref().context("it is not open")?.file.sync_data()?;
+        self.settle()?;
         self.create(dir)?;
         self.prune(dir)
     }
@@ -466,13 +539,19 @@ impl Log {
         Ok(())
     }
 
+    fn full(&self) -> bool {
+        self.current.as_ref().is_some_and(|c| c.size > self.limits.total / FILES)
+    }
+
     /// After a failure the file is not trusted: it is read again before going on.
     fn failed(&mut self, e: &anyhow::Error) {
         if self.error.is_none() {
             eprintln!("Warning: the audit log cannot be written: {e:#}");
         }
         self.error = Some(format!("{e:#}"));
-        self.current = None;
+        if let Some(c) = self.current.take().filter(|c| !c.fresh.is_empty()) {
+            self.again = Some(Again { path: c.path, at: c.paper.kept.load(SeqCst), bytes: c.fresh });
+        }
         // What is refused while waiting does not start the wait again: whoever insisted would keep it closed for ever.
         if self.retry.is_none_or(|t| t <= Instant::now()) {
             self.retry = Some(Instant::now() + RETRY);
@@ -500,6 +579,8 @@ type Names = Box<dyn Fn(u32) -> Option<String> + Send + Sync>;
 pub struct Audit {
     pub dir: PathBuf,
     log: Mutex<Log>,
+    /// Whoever waits for the drive, always taken before `log`. One at a time, because an error is told only to one.
+    drive: Mutex<()>,
     live: Mutex<HashMap<String, Live>>,
     buckets: Mutex<HashMap<String, Bucket>>,
     names: OnceLock<Names>,
@@ -542,12 +623,13 @@ impl Audit {
     /// Nothing is opened until there is something to write, and a failure is not final.
     pub fn new(dir: PathBuf) -> Arc<Self> {
         let log = Log {
-            current: None, head: Head::none(), limits: Limits::default(), open: HashSet::new(), error: None, retry: None, missed: 0, dirty: false,
+            current: None, head: Head::none(), limits: Limits::default(), open: HashSet::new(), error: None, retry: None, again: None, missed: 0, dirty: false,
             saved: (0, Instant::now()),
         };
         Arc::new(Self {
             dir,
             log: Mutex::new(log),
+            drive: Default::default(),
             live: Default::default(),
             buckets: Default::default(),
             names: OnceLock::new(),
@@ -576,11 +658,12 @@ impl Audit {
     /// With `sync`, only returns when it would survive a power cut. The disk is waited for
     /// without the lock, so that nobody else waits for it.
     fn append(&self, r: Record, sync: bool) -> anyhow::Result<u64> {
-        let (seq, file) = {
+        let (seq, paper, upto) = {
             let mut log = self.log();
             let written = (|| {
                 log.ready(&self.dir)?;
-                if log.current.as_ref().is_some_and(|c| c.size > log.limits.total / FILES) {
+                // While somebody waits for the drive it goes on in the same file.
+                if log.full() && let Ok(_alone) = self.drive.try_lock() {
                     log.turn(&self.dir)?;
                 }
                 let (kind, of) = (r.kind, r.of);
@@ -590,7 +673,8 @@ impl Audit {
                     (_, Some(of)) => drop(log.open.remove(&of)),
                     _ => {}
                 }
-                Ok((seq, log.current.as_ref().context("it is not open")?.file.clone()))
+                let c = log.current.as_ref().context("it is not open")?;
+                Ok((seq, c.paper.clone(), c.size))
             })();
             if let Err(e) = &written {
                 log.missed += 1;
@@ -598,12 +682,41 @@ impl Audit {
             }
             written?
         };
-        if sync && let Err(e) = file.sync_data() {
-            let e = e.into();
-            self.log().failed(&e);
+        if sync && let Err(e) = self.settle(&paper, upto) {
+            self.log().open.remove(&seq);
             return Err(e);
         }
         Ok(seq)
+    }
+
+    /// Until the drive has it up to there. One wait counts for all who wrote before it.
+    fn settle(&self, paper: &Arc<Paper>, upto: u64) -> anyhow::Result<()> {
+        let _alone = self.drive.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = |log: &Log| log.current.as_ref().filter(|c| Arc::ptr_eq(&c.paper, paper)).map(|c| c.size);
+        let size = ours(&self.log());
+        if paper.kept.load(SeqCst) >= upto {
+            return Ok(());
+        }
+        let size = size.context("it failed for somebody else")?;
+        let done = paper.file.sync_data();
+        let mut log = self.log();
+        let still = ours(&log).is_some();
+        match done {
+            Ok(()) => {
+                let more = size - paper.kept.swap(size, SeqCst);
+                if let Some(c) = log.current.as_mut().filter(|_| still) {
+                    c.fresh.drain(..more as usize);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let e = e.into();
+                if still {
+                    log.failed(&e);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Before the action. `sync` for what must not happen without a trace.
@@ -684,6 +797,7 @@ impl Audit {
         self.end_watched(IDLE_SECS);
         self.count_omitted(COUNT_EVERY);
         let file = {
+            let _alone = self.drive.lock().unwrap_or_else(|e| e.into_inner());
             let mut log = self.log();
             // Somebody took the file away, or writes on it too.
             let touched = log.current.as_ref().is_some_and(|c| c.path.metadata().map_or(true, |m| m.len() != c.size));
@@ -692,20 +806,24 @@ impl Audit {
             let done = (|| {
                 ensure!(!touched, "something else changed its file");
                 log.ready(&self.dir)?;
-                if stale { log.turn(&self.dir) } else { Ok(()) }
+                if stale || log.full() { log.turn(&self.dir) } else { Ok(()) }
             })();
             if let Err(e) = done {
                 log.failed(&e);
+                // What somebody else did to it stays as it is, to be seen.
+                if touched {
+                    log.again = None;
+                }
                 return;
             }
             if !std::mem::take(&mut log.dirty) {
                 return;
             }
-            log.current.as_ref().map(|c| (c.file.clone(), log.head.clone()))
+            log.current.as_ref().map(|c| (c.paper.clone(), c.size, log.head.clone()))
         };
-        let Some((file, head)) = file else { return };
-        if let Err(e) = file.sync_data() {
-            return self.log().failed(&e.into());
+        let Some((paper, size, head)) = file else { return };
+        if self.settle(&paper, size).is_err() {
+            return;
         }
         self.keep_head(head, HEAD_EVERY);
     }
@@ -741,9 +859,9 @@ impl Audit {
         self.count_omitted(0);
         let (file, head) = {
             let log = self.log();
-            (log.current.as_ref().map(|c| c.file.clone()), log.head.clone())
+            (log.current.as_ref().map(|c| (c.paper.clone(), c.size)), log.head.clone())
         };
-        if file.is_some_and(|f| f.sync_data().is_ok()) {
+        if file.is_some_and(|(paper, size)| self.settle(&paper, size).is_ok()) {
             self.keep_head(head, Duration::ZERO);
         }
     }
