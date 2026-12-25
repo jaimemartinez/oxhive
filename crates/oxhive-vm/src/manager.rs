@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::confine::{Program, Report};
-use crate::model::{Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Vm, is_safe_name};
+use crate::model::{Arch, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Vm, is_safe_name};
 use crate::nodes::Nodes;
 use crate::qemu::{self, Tools, build_args, disk_path, port_taken, process_name};
 use crate::qmp::{self, Endpoint};
@@ -515,6 +515,7 @@ impl Manager {
             "memory_used": sys.used_memory(),
             "version": env!("CARGO_PKG_VERSION"),
             "uefi_supported": self.tools.uefi.is_some(),
+            "arm": { "missing": self.tools.arm.missing(), "translated": cfg!(not(target_arch = "aarch64")) },
             "bridge_supported": cfg!(target_os = "linux"),
             "security": self.security_support(),
             "confinement": self.tools.confine,
@@ -549,7 +550,7 @@ impl Manager {
         let mut sys = self.sys.lock().unwrap();
         let kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-        let p = sys.process(pid)?;
+        let p = sys.process(pid).filter(|p| crate::process::runs(p))?;
         p.name().to_string_lossy().starts_with("qemu-system").then(|| (p.cpu_usage(), p.memory(), p.start_time()))
     }
 
@@ -733,10 +734,12 @@ impl Manager {
         settings.validate()?;
         self.check_iso(&settings)?;
         self.check_security(&settings)?;
+        settings.arch = settings.arch.filter(|a| *a != Arch::X86_64);
+        settings.check_secure_memory(None)?;
         if disks.len() > MAX_DISKS {
             return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
-        disks.iter().try_for_each(|d| d.at(None).validate())?;
+        disks.iter().try_for_each(|d| settings.arch().check_bus(d.bus).and_then(|_| d.at(None).validate()))?;
         settings.number_cards(&[]);
 
         // The folder keeps the id, so others can be created meanwhile.
@@ -781,6 +784,7 @@ impl Manager {
         if vm.isolated.is_some() && !settings.networks.is_empty() {
             return Err(Error::conflict("This machine is isolated until somebody decides that it can be connected: do that first"));
         }
+        settings.keep_arch_of(&vm.settings)?;
         settings.number_cards(&vm.settings.networks);
         self.give_macs(vm.address_of.unwrap_or(id), &mut settings, &vm.settings.networks);
         // The name, automatic start, tags and note do not concern QEMU, so they can be changed at any time.
@@ -799,6 +803,7 @@ impl Manager {
             }
             self.check_security(&settings)?;
         }
+        settings.check_secure_memory(Some(&vm.settings)).or_else(|e| vm.next.as_ref().map_or(Err(e), |n| settings.check_secure_memory(Some(n))))?;
         if settings.autostart.is_none() {
             self.cancel_autostart(id);
         }
@@ -848,6 +853,7 @@ impl Manager {
         e.require_stopped()?;
         self.require_free(&e)?;
         let mut vm = e.vm();
+        vm.settings.arch().check_bus(disk.bus)?;
         if vm.disks.len() >= MAX_DISKS {
             return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
@@ -955,6 +961,9 @@ impl Manager {
         }
         self.check_iso(&vm.settings)?;
         self.check_security(&vm.settings)?;
+        if let Err(e) = vm.settings.check_secure_memory(None) {
+            eprintln!("Warning: machine {id}: {}", e.message);
+        }
         for f in vm.settings.forwards() {
             if std::net::TcpListener::bind(("127.0.0.1", f.host)).is_err() {
                 return Err(Error::conflict(format!("Host port {} is in use", f.host)));
@@ -987,14 +996,16 @@ impl Manager {
         let log_path = dir.join("qemu.log");
         let log = std::fs::File::create(&log_path)?;
         let code = self.firmware(&vm.settings).ok().map(|(code, _)| code.as_path());
-        let mut cmd = Program::qemu(&self.tools, reach::machine(vm, dir, drives, &self.iso_dir(), code, &self.accel)?);
+        let accel = self.accel_of(&vm.settings);
+        let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach::machine(vm, dir, drives, &self.iso_dir(), code, &accel)?);
         cmd.current_dir(dir);
-        cmd.args(build_args(vm, dir, drives, &self.iso_dir(), &endpoint, &self.accel, code))
+        let mut args = build_args(vm, dir, drives, &self.iso_dir(), &endpoint, &accel, code);
+        if e.menu.load(Ordering::SeqCst) {
+            qemu::open_menu(&mut args);
+        }
+        cmd.args(args)
             .stdout(log.try_clone()?)
             .stderr(log);
-        if e.menu.load(Ordering::SeqCst) {
-            cmd.args(["-boot", "menu=on,splash-time=20000"]);
-        }
         if until.is_some() {
             // Its guest does not run until it has a guard.
             cmd.arg("-S");

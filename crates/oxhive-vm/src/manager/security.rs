@@ -26,7 +26,18 @@ impl Manager {
         if s.secure_boot {
             return self.tools.secure.as_ref().ok_or_else(|| Error::bad(qemu::NO_SECURE_BOOT));
         }
+        if s.arch() == Arch::Aarch64 {
+            return self.tools.arm.uefi.as_ref().ok_or_else(|| Error::bad(self.tools.arm.missing().unwrap_or_default()));
+        }
         self.tools.uefi.as_ref().ok_or_else(|| Error::bad("Cannot find the QEMU UEFI firmware on this machine"))
+    }
+
+    /// How a machine runs here, from what the node prefers to the last resort.
+    pub(super) fn accel_of(&self, s: &Settings) -> Vec<String> {
+        match s.arch() {
+            Arch::X86_64 => self.accel.clone(),
+            Arch::Aarch64 => crate::arm::accel(&self.accel),
+        }
     }
 
     /// Leaves the firmware ready for a machine that is about to start.
@@ -35,20 +46,31 @@ impl Manager {
             return Ok(());
         }
         let (code, template) = self.firmware(s)?;
+        // Those of ARM have a memory for each, of a whole size.
+        let join = cfg!(target_os = "linux") && s.arch() == Arch::X86_64;
         let vars = qemu::vars_path(dir);
         let old = match std::fs::read(&vars) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             b => Some(b?),
         };
-        let new = qemu::flash(old.clone(), &std::fs::read(code)?, &qemu::template(template)?, cfg!(target_os = "linux"));
+        let new = qemu::flash(old.clone(), &std::fs::read(code)?, &qemu::template(template)?, join);
         if old.as_ref() != Some(&new) {
             write_atomic(&vars, &new)?;
         }
         Ok(())
     }
 
+    /// Whoever creates, starts or receives a machine asks here through `check_security`.
+    fn check_arch(&self, s: &Settings) -> Result<()> {
+        match self.tools.arm.missing() {
+            Some(why) if s.arch() == Arch::Aarch64 => Err(Error::bad(why)),
+            _ => Ok(()),
+        }
+    }
+
     /// Says what is missing before there is a machine that cannot start.
     pub(super) fn check_security(&self, s: &Settings) -> Result<()> {
+        self.check_arch(s)?;
         if s.secure_boot {
             self.firmware(s)?;
         }
@@ -83,6 +105,7 @@ impl Manager {
         let settings = Settings { secure_boot, tpm, ..vm.settings.clone() };
         settings.validate()?;
         self.check_security(&settings)?;
+        settings.check_secure_memory(Some(&vm.settings))?;
         let vars = qemu::vars_path(&self.vm_dir(id));
         if secure_boot != vm.settings.secure_boot && vars.exists() {
             // Before saving: with Secure Boot on and variables without keys it would not protect.
@@ -214,7 +237,8 @@ mod tests {
         let lab = lab(|_| ()).await;
         let e = lab.0.entry(100).unwrap();
         // Before the first start they are settings like any other.
-        let on = Settings { firmware: Firmware::Uefi, secure_boot: true, tpm: true, ..e.vm().settings };
+        let on = Settings { firmware: Firmware::Uefi, secure_boot: true, tpm: true, memory_mib: 128, ..e.vm().settings };
+        assert!(lab.0.update(100, Settings { memory_mib: 96, ..on.clone() }, false).await.unwrap_err().message.contains("at least 128 MiB"));
         lab.0.update(100, on.clone(), false).await.unwrap();
         lab.0.update(100, Settings { tpm: false, ..on.clone() }, false).await.unwrap();
         install(&lab, b"identity", b"keys");

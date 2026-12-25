@@ -29,7 +29,10 @@ pub struct NewImport {
     pub memory_mib: Option<u64>,
     #[serde(default)]
     pub firmware: Option<Firmware>,
-    /// SATA by default: a system installed elsewhere may lack the VirtIO drivers.
+    /// The processor that what is inside is for: an image does not say it.
+    #[serde(default)]
+    pub arch: Option<Arch>,
+    /// SATA by default: a system installed elsewhere may lack the VirtIO drivers. In those for ARM, VirtIO.
     #[serde(default)]
     pub bus: Option<Bus>,
     #[serde(default)]
@@ -367,14 +370,19 @@ impl Manager {
         let (file, stem) = (path.clone(), name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).to_string());
         let plan = blocking(move || Part::whole(&file)?.plan(&name)).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
 
-        let firmware = new.firmware.unwrap_or(if plan.machine.uefi { Firmware::Uefi } else { Firmware::Bios });
+        let arm = new.arch == Some(Arch::Aarch64);
+        let firmware = new.firmware.unwrap_or(if plan.machine.uefi || arm { Firmware::Uefi } else { Firmware::Bios });
         let settings: Settings = serde_json::from_value(json!({
             "name": new.name.unwrap_or_else(|| machine_name(plan.machine.name.as_deref().unwrap_or(&stem))),
             "cores": new.cores.or(plan.machine.cores).unwrap_or(2),
             "memory_mib": new.memory_mib.or(plan.machine.memory_mib).unwrap_or(2048),
             "firmware": firmware,
+            "arch": new.arch.filter(|_| arm),
         }))?;
         settings.validate()?;
+        self.check_security(&settings)?;
+        let bus = new.bus.unwrap_or(if arm { Bus::Virtio } else { Bus::Sata });
+        settings.arch().check_bus(bus)?;
         let guest = match new.guest {
             Some(g) => Some(blocking(move || Ok(g.build(None))).await??),
             None => None,
@@ -390,7 +398,7 @@ impl Manager {
             };
             // Our disks are measured in whole GiB: it grows up to the next one.
             let location = storage::choice(&new.locations, i).cloned().flatten();
-            let disk = NewDisk { size_gib: size.div_ceil(1 << 30), bus: new.bus.unwrap_or(Bus::Sata), location };
+            let disk = NewDisk { size_gib: size.div_ceil(1 << 30), bus, location };
             disk.at(None).validate()?;
             let file = self.allot(&dir.0, i, &settings.name, disk.size_gib, disk.location.as_deref()).await?;
             copies.extend(source.map(|source| Copy { to: file.path.clone(), source, size }));

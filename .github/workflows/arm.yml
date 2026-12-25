@@ -1,0 +1,86 @@
+# Machines for ARM on an ordinary node, with QEMU 10.0 of Debian 13. It is started by hand or by a branch
+# of its own, and never with the usual checks: trial/arm-product tries Oxhive itself (product.py), and
+# trial/arm-speed measures (trial.py). Both are in crates/oxhive-vm/tests/real/arm.
+name: arm
+on:
+  workflow_dispatch:
+    inputs:
+      what: { type: choice, options: [product, speed], default: product }
+  push:
+    branches: ['trial/arm-product**', 'trial/arm-speed**']
+permissions:
+  contents: read
+concurrency:
+  group: arm-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  TRIAL: python3 crates/oxhive-vm/tests/real/arm/trial.py
+  DEBIAN_FRONTEND: noninteractive
+jobs:
+  build:
+    if: inputs.what == 'product' || startsWith(github.ref_name, 'trial/arm-product')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
+      - uses: actions/upload-artifact@v4
+        with: { name: oxhive-vm, path: target/debug/oxhive-vm, retention-days: 1 }
+  product:
+    needs: build
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13
+      # An init, as in any node: somebody has to collect what a server that ends leaves behind.
+      options: --privileged --init
+      volumes: ['/var/tmp:/var/tmp']
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: install, more: qemu-system-arm qemu-efi-aarch64 }
+          - { part: keep, more: qemu-system-arm qemu-efi-aarch64 }
+          - { part: move, more: qemu-system-arm qemu-efi-aarch64 }
+          - { part: button, more: qemu-system-arm qemu-efi-aarch64 }
+          - { part: button, disc: -x86 }
+          - { part: missing }
+    name: product ${{ matrix.part }}${{ matrix.disc }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: { name: oxhive-vm, path: bin }
+      - run: >
+          apt-get update -q && apt-get install -yq --no-install-recommends ca-certificates python3
+          qemu-system-x86 qemu-utils ovmf ${{ matrix.more }}
+      - run: chmod +x bin/oxhive-vm && $TRIAL prepare /var/tmp/trial iso${{ matrix.disc }}
+      - run: python3 crates/oxhive-vm/tests/real/arm/product.py bin/oxhive-vm /var/tmp/trial/alpine${{ matrix.disc }}.iso ${{ matrix.part }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: 'screens-${{ matrix.part }}${{ matrix.disc }}', path: 'screen-*.png', if-no-files-found: ignore }
+  speed:
+    if: inputs.what == 'speed' || startsWith(github.ref_name, 'trial/arm-speed')
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13
+      options: --privileged
+      volumes: ['/var/tmp:/var/tmp']
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [iso, cpu, models, engine, processors, interrupts, pages, disk, reference, candidate, candidate 4, atomic, candidate iso, candidate iso 4]
+    name: speed ${{ matrix.group }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: >
+          apt-get update -q && apt-get install -yq --no-install-recommends ca-certificates python3 e2fsprogs iproute2 kmod
+          qemu-system-arm qemu-system-x86 qemu-efi-aarch64 qemu-user gcc libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - run: $TRIAL prepare /var/tmp/trial ${{ contains(matrix.group, 'iso') && 'iso' || '' }}
+      - run: $TRIAL run /var/tmp/trial "${{ matrix.group }}" 8
+        env:
+          OXHIVE_TRIAL_TITLE: Debian 13

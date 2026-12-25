@@ -243,9 +243,9 @@ impl Manager {
         let mut after = vm.clone();
         if whole {
             // What the system in the disks was installed with.
-            (after.settings.firmware, after.settings.secure_boot, after.settings.tpm) = (old.settings.firmware, old.settings.secure_boot, old.settings.tpm);
+            (after.settings.arch, after.settings.firmware, after.settings.secure_boot, after.settings.tpm) = (old.settings.arch, old.settings.firmware, old.settings.secure_boot, old.settings.tpm);
             if let Some(n) = &mut after.next {
-                (n.firmware, n.secure_boot, n.tpm) = (old.settings.firmware, old.settings.secure_boot, old.settings.tpm);
+                (n.arch, n.firmware, n.secure_boot, n.tpm) = (old.settings.arch, old.settings.firmware, old.settings.secure_boot, old.settings.tpm);
             }
             after.settings.validate()?;
             self.check_security(&after.settings)?;
@@ -349,11 +349,11 @@ impl Manager {
         }
         let mut after = vm.clone();
         if about.whole {
-            (after.settings.firmware, after.settings.secure_boot, after.settings.tpm) = (before.settings.firmware, before.settings.secure_boot, before.settings.tpm);
+            (after.settings.arch, after.settings.firmware, after.settings.secure_boot, after.settings.tpm) = (before.settings.arch, before.settings.firmware, before.settings.secure_boot, before.settings.tpm);
             // The restore took nothing else from what waited: it is there still, was applied, or was changed by somebody.
             let was = before.next.as_ref().unwrap_or(&before.settings);
             let mut next = after.next.take().unwrap_or_else(|| after.settings.clone());
-            (next.firmware, next.secure_boot, next.tpm) = (was.firmware, was.secure_boot, was.tpm);
+            (next.arch, next.firmware, next.secure_boot, next.tpm) = (was.arch, was.firmware, was.secure_boot, was.tpm);
             after.next = (next != after.settings).then_some(next);
             after.disks = before.disks.clone();
         } else {

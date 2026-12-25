@@ -210,6 +210,7 @@ pub fn router(app: App) -> Router {
         .route("/machines.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/machines.js"))))
         .route("/machine.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/machine.js"))))
         .route("/settings.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/settings.js"))))
+        .route("/arm.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/arm.js"))))
         .route("/images.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/images.js"))))
         .route("/cluster.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cluster.js"))))
         .route("/create.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/create.js"))))
@@ -888,6 +889,9 @@ async fn delete_image(State(app): State<App>, Path(name): Path<String>) -> Resul
 struct Iso {
     name: String,
     size: u64,
+    /// The processors it starts on, if the disc says so.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arch: Vec<&'static str>,
 }
 
 async fn list_isos(State(app): State<App>) -> Result<Json<Vec<Iso>>> {
@@ -896,7 +900,9 @@ async fn list_isos(State(app): State<App>) -> Result<Json<Vec<Iso>>> {
     while let Some(e) = dir.next_entry().await? {
         let name = e.file_name().to_string_lossy().into_owned();
         if check_iso_name(&name).is_ok() {
-            out.push(Iso { name, size: e.metadata().await?.len() });
+            let (path, size) = (e.path(), e.metadata().await?.len());
+            let arch = tokio::task::spawn_blocking(move || crate::disc::of(&path)).await?;
+            out.push(Iso { name, size, arch });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));

@@ -682,6 +682,61 @@ fn uefi_variables_travel() {
     lab.b.run(lab.b.m().start(VM)).unwrap();
 }
 
+/// KVM can end a machine at an instruction that it does not know, but not when a test wants. A
+/// machine that switches itself off, and stays, cannot go on either.
+#[test]
+fn a_machine_that_fails_while_it_is_copied_stays_and_can_be_started() {
+    for point in ["source copying", "source promised"] {
+        let lab = Lab::new();
+        lab.start();
+        let e = lab.a.m().entry(VM).unwrap();
+        let gate = lab.a.gate(point);
+        let id = lab.launch(lab.trip());
+        until(point, || *gate.here.borrow());
+        let status = lab.a.run(e.qmp("query-status", None)).unwrap()["status"].take();
+        println!("{point}: {status}");
+        if status != "running" && point == "source promised" {
+            // QEMU had stopped it already, so there is no time left to fail.
+            gate.open.send_replace(true);
+            assert!(lab.result(id).0 == State::Ok);
+            continue;
+        }
+        lab.a.run(async {
+            e.qmp("set-action", Some(json!({ "shutdown": "pause" }))).await.unwrap();
+            // The register that switches a PC off.
+            e.qmp("human-monitor-command", Some(json!({ "command-line": "o /h 0x604 0x2000" }))).await.unwrap();
+        });
+        until("it fails", || lab.a.run(broken(&e)).unwrap());
+        gate.open.send_replace(true);
+        let (state, text) = lab.result(id);
+        assert!(state == State::Error && text.contains("failed by itself") && text.contains("stays on this node"), "{point}: {text}");
+        assert!(std::ptr::eq(lab.settled(), &lab.a));
+        lab.check_clean(&lab.a);
+        lab.a.run(lab.a.m().stop(VM)).unwrap();
+        lab.a.run(lab.a.m().start(VM)).unwrap();
+        assert_eq!(lab.running(), 1);
+    }
+}
+
+#[test]
+fn secure_boot_arrives_as_strict_as_it_was() {
+    let lab = Lab::new();
+    if lab.a.m().tools.secure.is_none() {
+        println!("no firmware for Secure Boot");
+        return;
+    }
+    let mut s = lab.a.m().entry(VM).unwrap().vm().settings;
+    (s.firmware, s.secure_boot, s.memory_mib) = (Firmware::Uefi, true, 256);
+    let smm = |side: &Side| side.run(side.m().entry(VM).unwrap().qmp("qom-get", Some(json!({ "path": "/machine", "property": "smm" })))).unwrap();
+    lab.a.run(lab.a.m().update(VM, s, false)).unwrap();
+    lab.a.run(lab.a.m().start(VM)).unwrap();
+    assert_eq!(smm(&lab.a), "on");
+    lab.a.run(lab.a.m().migrate(VM, lab.fast_trip())).unwrap();
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    // With `auto`, QEMU starts too where it cannot protect the variables.
+    assert_eq!(smm(&lab.b), "on");
+}
+
 #[test]
 fn the_prior_check_gives_every_reason() {
     let lab = Lab::new();
@@ -718,7 +773,7 @@ fn the_prior_check_gives_every_reason() {
         let (mut o, _) = lab.a.m().offer(&e, false).await.unwrap();
         o.used = 1 << 60;
         o.vm.settings.memory_mib = 1 << 20;
-        let (version, _) = lab.a.m().versions().await.unwrap();
+        let (version, _) = lab.a.m().versions(Default::default()).await.unwrap();
         o.live = Some(Live { version: (version.0 + 1, 0), machine: "pc-q35-99.0".into(), accel: "hvf".into(), cpu: "max".into(), processor: Processor { model: "Other".into(), features: String::new() }, running: true });
         let all = lab.b.m().objections(&o).await.join("\n");
         for part in ["space", "memory", "the same version", "pc-q35-99.0", "hvf", "processors are different"] {
@@ -740,8 +795,17 @@ fn can_be_cancelled_and_gives_up_if_it_does_not_converge() {
         let gate = lab.a.gate(point);
         let id = lab.launch(lab.trip());
         until(point, || *gate.here.borrow());
-        let busy = lab.a.run(lab.a.m().snapshot_create(VM, "x")).unwrap_err().message;
-        assert!(busy.contains("moved"), "{busy}");
+        // Once stopped nothing else has its turn, and waiting for it would end the move.
+        if point != "source stopped" {
+            let busy = lab.a.run(lab.a.m().snapshot_create(VM, "x")).unwrap_err().message;
+            assert!(busy.contains("moved"), "{busy}");
+        }
+        if point == "source prepared" {
+            let m = lab.a.m().entry(VM).unwrap().moving.lock().unwrap().clone().unwrap();
+            m.record.lock().unwrap().stage = Kept;
+            lab.a.m().cancel_migration(VM).unwrap();
+            m.record.lock().unwrap().stage = Copying;
+        }
         lab.a.m().cancel_migration(VM).unwrap();
         gate.open.send_replace(true);
         let (state, text) = lab.result(id);

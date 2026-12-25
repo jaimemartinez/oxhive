@@ -625,9 +625,24 @@ mod tests {
 
     /// Machine 100, off, with its contents and its backup.
     async fn made(mib: usize) -> (Lab, String) {
+        made_with(mib, None).await
+    }
+
+    /// With `system`, its first disk starts with that code.
+    async fn made_with(mib: usize, system: Option<&[u8]>) -> (Lab, String) {
         let lab = Lab::new().await;
         lab.0.start(100).await.unwrap();
         pattern(&lab, 0, mib, 1).await;
+        if let Some(code) = system {
+            let mut sector = code.to_vec();
+            sector.resize(510, 0);
+            sector.extend([0x55, 0xaa]);
+            // Byte by byte: QEMU is confined, and could not read it from a file.
+            lab.guest(0, "write -P 0 0 512").await;
+            for (at, byte) in sector.iter().enumerate().filter(|(_, b)| **b != 0) {
+                lab.guest(0, &format!("write -P {byte} {at} 1")).await;
+            }
+        }
         pattern(&lab, 1, 3, 90).await;
         lab.guest(1, "write -P 5 900M 1M").await;
         lab.0.stop(100).await.unwrap();
@@ -742,32 +757,81 @@ mod tests {
         lab.end().await;
     }
 
+    /// With each tick of the clock it reads the next sector of its disk. If it is ever told that it
+    /// could not, it stops for good.
+    #[cfg(target_os = "linux")]
+    #[rustfmt::skip]
+    const READS_ALWAYS: [u8; 41] = [
+        0x31, 0xc0,             //       xor ax, ax
+        0x8e, 0xd8,             //       mov ds, ax
+        0xfb,                   //       sti
+        0xbe, 0x19, 0x7c,       //       mov si, request
+        0xb4, 0x42,             // next: mov ah, 0x42
+        0xcd, 0x13,             //       int 0x13
+        0x72, 0x07,             //       jc end
+        0xff, 0x06, 0x21, 0x7c, //       inc word [request + 8]
+        0xf4,                   //       hlt
+        0xeb, 0xf3,             //       jmp next
+        0xfa,                   // end:  cli
+        0xf4,                   //       hlt
+        0xeb, 0xfc,             //       jmp end
+        // request: 1 sector to 0x7e00, and which one
+        16, 0, 1, 0, 0x00, 0x7e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    /// How many times the guest has read its first disk, and how many it was told that it could not.
+    #[cfg(target_os = "linux")]
+    async fn guest_reads(m: &Arc<Manager>, id: u32) -> (u64, u64) {
+        let all = m.entry(id).unwrap().qmp("query-blockstats", None).await.unwrap();
+        let s = &all.as_array().unwrap().iter().find(|d| d["device"] == "disk0").unwrap()["stats"];
+        (s["rd_operations"].as_u64().unwrap(), s["failed_rd_operations"].as_u64().unwrap())
+    }
+
+    /// Until the guest itself has read `more` times from now on.
+    #[cfg(target_os = "linux")]
+    async fn guest_goes_on_reading(m: &Arc<Manager>, id: u32, more: u64) {
+        let (from, start) = (guest_reads(m, id).await.0, Instant::now());
+        loop {
+            let now = guest_reads(m, id).await;
+            if now.0 >= from + more {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(60) {
+                let log = std::fs::read_to_string(m.vm_dir(id).join("qemu.log")).unwrap_or_default();
+                panic!("the guest does not read its disk: {}, from {from} to {now:?} reads and failures\n{log}", status(m, id).await);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_confined_machine_outlives_what_reads_its_backup() {
         async fn again(lab: &mut Lab) -> Arc<Manager> {
             lab.0.disconnect().await;
-            lab.0 = Lab::open_with(&lab.1, |t| t.confine = crate::confine::Mode::Required);
+            // Translated: with KVM inside another machine, some processors leave this guest stuck at its start.
+            lab.0 = Lab::open_as(&lab.1, "tcg".into(), |t| t.confine = crate::confine::Mode::Required);
             lab.0.adopt().await;
             lab.0.clone()
         }
-        let (mut lab, b) = made(200).await;
+        let (mut lab, b) = made_with(200, Some(&READS_ALWAYS)).await;
         let mut m = again(&mut lab).await;
         let id = m.run_backup(b, None, false, vec![], true, false).await.unwrap();
         let rt = m.entry(id).unwrap().runtime().unwrap();
         assert_eq!(rt.confinement.unwrap().level, crate::confine::Level::Full);
         assert!(reads(&m, id, 0, 212, 30).await);
 
+        // Not a reset to make it read: in the first instants of the firmware that can leave it stuck.
+        guest_goes_on_reading(&m, id, 3).await;
+
         // It ends, and there cannot be another.
         let (repo, away) = (lab.1.join("backups"), lab.1.join("away"));
         std::fs::rename(&repo, &away).unwrap();
         kill(feed_pid(&m, id).unwrap());
-        // The firmware looks for a system in the first disk, and that is the guest reading.
-        m.entry(id).unwrap().qmp("system_reset", None).await.unwrap();
         let following = tokio::spawn(m.clone().follow_arrivals());
         let start = Instant::now();
         while status(&m, id).await != "io-error" {
-            assert!(start.elapsed() < Duration::from_secs(90), "it does not pause");
+            assert!(start.elapsed() < Duration::from_secs(90), "it does not pause: {}, {:?} reads and failures", status(&m, id).await, guest_reads(&m, id).await);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         println!("paused after {:?}", start.elapsed());
@@ -778,11 +842,21 @@ mod tests {
         println!("{said}");
         assert!(said.contains("still running from its backup, which cannot be read now") && said.contains("goes on by itself"), "{said}");
 
+        // By now QEMU has just looked for it in vain, and does not look again for up to 16 s. The guest
+        // goes on before that, asks and pauses again, so it is there for good only when it stays.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
         std::fs::rename(&away, &repo).unwrap();
-        while status(&m, id).await != "running" {
+        let mut since = Instant::now();
+        while since.elapsed() < EACH * 2 {
             assert!(start.elapsed() < Duration::from_secs(150), "it does not go on");
+            if status(&m, id).await != "running" {
+                since = Instant::now();
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // All it had was a wait.
+        guest_goes_on_reading(&m, id, 3).await;
+        assert_eq!(guest_reads(&m, id).await.1, 0, "the guest was told that it could not read");
         following.abort();
         let _ = following.await;
         assert!(reads(&m, id, 0, (190 * 7 + 1) % 250 + 1, 190).await);

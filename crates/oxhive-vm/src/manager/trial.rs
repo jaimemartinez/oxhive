@@ -159,6 +159,10 @@ impl Drop for Turn<'_> {
 fn system_in_control(registers: &str) -> bool {
     let words: Vec<&str> = registers.split_whitespace().collect();
     let hex = |s: &str| u64::from_str_radix(s, 16).unwrap_or(0);
+    // On ARM the kernel itself runs in the upper half, and programs in a mode that firmware does not use.
+    if let Some(at) = words.iter().find_map(|w| w.strip_prefix("PC=")) {
+        return hex(at) >> 63 == 1 || words.iter().any(|w| w.starts_with("EL0"));
+    }
     let register = |name: &str| words.iter().find_map(|w| w.strip_prefix(name)).map_or(0, hex);
     let table = words.iter().position(|w| *w == "IDT=").and_then(|i| words.get(i + 1)).map_or(0, |w| hex(w));
     let (long_mode, paging) = (register("EFER=") & 1 << 10 != 0, register("CR0=") & 1 << 31 != 0);
@@ -418,14 +422,15 @@ impl Manager {
             Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, &dir.0, self.tools.confine).await?),
             _ => None,
         };
+        let accel = self.accel_of(&vm.settings);
         let args = |qmp: &Endpoint| {
             // Without its name, which is the one of the original.
-            let mut a = build_args(&vm, &dir.0, &drives, &self.iso_dir(), qmp, &self.accel, code).split_off(2);
+            let mut a = build_args(&vm, &dir.0, &drives, &self.iso_dir(), qmp, &accel, code).split_off(2);
             // The last card lets a system that knows it say that its kernel gave up.
             a.extend(["-action", "reboot=shutdown,shutdown=pause,panic=pause", "-device", "pvpanic-pci"].map(String::from));
             a
         };
-        let mut q = self.launch_helper(&dir.0, &reach::machine(&vm, &dir.0, &drives, &self.iso_dir(), code, &self.accel)?, args).await?;
+        let mut q = self.launch_helper_with(&self.tools.of(vm.settings.arch()), &dir.0, &reach::machine(&vm, &dir.0, &drives, &self.iso_dir(), code, &accel)?, args).await?;
         let mut witness = Witness { expected: b.meta.config[AT_REST] == true, ..Default::default() };
         #[cfg(test)]
         {
@@ -615,6 +620,9 @@ mod tests {
         assert!(!seen("000f61be", "00000011", "0000000000000000"), "BIOS");
         assert!(!seen("ffff0000", "00000011", "0000000000000000"), "without paging");
         assert!(!system_in_control("something else"));
+        let arm = |pc: &str, mode: &str| system_in_control(&format!("CPU#0\n PC={pc} X00=0000000000000000 X01=ffff800081a2b3c0\nPSTATE=600000c5 -ZC- {mode}\n"));
+        assert!(arm("ffff800080f2c1a4", "EL1h") && arm("0000aaaac1b21c40", "EL0t"), "Linux and one of its programs");
+        assert!(!arm("000000013fb21c40", "EL1h") && !arm("0000000000000000", "EL1h"), "firmware");
     }
 
     #[cfg(target_arch = "x86_64")]

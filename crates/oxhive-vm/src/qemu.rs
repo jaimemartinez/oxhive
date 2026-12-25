@@ -3,11 +3,11 @@
 use crate::agent;
 use crate::confine::{Mode, Program};
 use crate::manager::apart;
-use crate::model::{Boot, Bus, Firmware, Network, Pointer, VideoCard, Vm};
+use crate::model::{Arch, Boot, Bus, Firmware, Network, Pointer, VideoCard, Vm};
 use crate::qmp::Endpoint;
 use crate::screen::TOOLS;
 use crate::serial::CHARDEV as TEXT;
-use crate::{reach, tpm};
+use crate::{arm, reach, tpm};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -24,6 +24,8 @@ pub struct Tools {
     /// The same with Secure Boot, its variables already with the keys of Microsoft.
     pub secure: Option<(PathBuf, PathBuf)>,
     pub swtpm: Option<PathBuf>,
+    /// For machines of ARM, which most nodes do not have.
+    pub arm: arm::Parts,
     pub confine: Mode,
     /// Which disks others may be made from.
     pub templates: reach::Templates,
@@ -46,9 +48,17 @@ impl Tools {
                 .collect(),
         };
         dirs.iter()
-            .map(|d| Tools { system: d.join(exe("qemu-system-x86_64")), img: d.join(exe("qemu-img")), uefi: find_uefi(d), secure: find_secure(Path::new("/usr/share")), swtpm: tpm::find(), confine: Mode::default(), templates: Default::default() })
+            .map(|d| Tools { system: d.join(exe("qemu-system-x86_64")), img: d.join(exe("qemu-img")), uefi: find_uefi(d), secure: find_secure(Path::new("/usr/share")), swtpm: tpm::find(), arm: arm::Parts::find(d, Path::new("/usr/share")), confine: Mode::default(), templates: Default::default() })
             .find(|t| t.system.is_file() && t.img.is_file())
             .context("Cannot find qemu-system-x86_64 and qemu-img; pass their folder with --qemu-dir")
+    }
+
+    /// Those that run machines for that processor. Whoever asks has already seen that they are there.
+    pub fn of(&self, arch: Arch) -> Self {
+        match arch {
+            Arch::X86_64 => self.clone(),
+            Arch::Aarch64 => Self { system: self.arm.system.clone().unwrap_or_default(), uefi: self.arm.uefi.clone(), secure: None, ..self.clone() },
+        }
     }
 }
 
@@ -200,6 +210,14 @@ pub fn qmp_option(e: &Endpoint) -> String {
     }
 }
 
+/// Its firmware waits for whoever wants its menu, instead of whatever it was going to do.
+pub fn open_menu(args: &mut Vec<String>) {
+    if let Some(i) = args.iter().position(|a| a == "-boot") {
+        args.drain(i..i + 2);
+    }
+    args.extend(["-boot".into(), "menu=on,splash-time=20000".into()]);
+}
+
 pub fn build_args(
     vm: &Vm,
     vm_dir: &Path,
@@ -210,13 +228,16 @@ pub fn build_args(
     uefi_code: Option<&Path>,
 ) -> Vec<String> {
     let s = &vm.settings;
+    let arm = s.arch() == Arch::Aarch64;
     let mut a: Vec<String> = Vec::new();
     let mut opt = |k: &str, v: String| a.extend([format!("-{k}"), v]);
     // On Windows QEMU chooses the port, and says which when asked.
     let at = |path: PathBuf| if cfg!(unix) { format!("path={}", esc(&path)) } else { "host=127.0.0.1,port=0".into() };
 
     opt("name", process_name(vm.id));
-    if s.secure_boot {
+    if arm {
+        arm::computer(accel).into_iter().for_each(|(k, v)| opt(k, v));
+    } else if s.secure_boot {
         // Without this the guest could write the variables directly and turn it off.
         opt("machine", "q35,smm=on".into());
         opt("global", "driver=cfi.pflash01,property=secure,value=on".into());
@@ -228,7 +249,7 @@ pub fn build_args(
     // Several -accel: QEMU uses the first one that works.
     // WHPX does not emulate well the real mode used by the BIOS: the VM stops when keys are pressed.
     let bios_on_whpx = |x: &str| s.firmware == Firmware::Bios && accel.len() > 1 && x == "whpx";
-    for x in accel.iter().filter(|x| !bios_on_whpx(x)) {
+    for x in accel.iter().filter(|x| !arm && !bios_on_whpx(x)) {
         opt("accel", x.clone());
     }
     if let (Firmware::Uefi, Some(code)) = (s.firmware, uefi_code) {
@@ -244,7 +265,7 @@ pub fn build_args(
         opt("tpmdev", "emulator,id=tpm0,chardev=tpm".into());
         opt("device", "tpm-crb,tpmdev=tpm0".into());
     }
-    if accel.first().is_some_and(|x| x == "kvm") {
+    if !arm && accel.first().is_some_and(|x| x == "kvm") {
         opt("cpu", "max".into());
     }
     opt("smp", s.cores.to_string());
@@ -261,11 +282,15 @@ pub fn build_args(
         ""
     };
     opt("vnc", format!("none,key-delay-ms=0,lock-key-sync=off{sound}"));
-    // With this option all of them take the same place, so the rest of the devices do not move.
-    opt("vga", match s.screen.card { VideoCard::Standard => "std", VideoCard::Virtio => "virtio", VideoCard::Cirrus => "cirrus" }.into());
-    opt("device", "qemu-xhci".into());
-    if s.screen.pointer == Pointer::Tablet {
-        opt("device", "usb-tablet".into());
+    if arm {
+        arm::screen(s).into_iter().for_each(|(k, v)| opt(k, v));
+    } else {
+        // With this option all of them take the same place, so the rest of the devices do not move.
+        opt("vga", match s.screen.card { VideoCard::Standard => "std", VideoCard::Virtio => "virtio", VideoCard::Cirrus => "cirrus" }.into());
+        opt("device", "qemu-xhci".into());
+        if s.screen.pointer == Pointer::Tablet {
+            opt("device", "usb-tablet".into());
+        }
     }
     opt("qmp", qmp_option(qmp));
     // Without these QEMU puts consoles of its own behind the screen, where Ctrl+Alt+2 leads.
@@ -299,7 +324,11 @@ pub fn build_args(
     if let Some(iso) = &s.iso {
         let file = esc(&iso_dir.join(iso));
         opt("drive", format!("if=none,id=cd,media=cdrom,readonly=on,format=raw,file={file}"));
-        opt("device", format!("ide-cd,bus=ide.5,drive=cd,bootindex={cd_index}"));
+        if arm {
+            arm::disc(cd_index).into_iter().for_each(|(k, v)| opt(k, v));
+        } else {
+            opt("device", format!("ide-cd,bus=ide.5,drive=cd,bootindex={cd_index}"));
+        }
     }
 
     if s.networks.is_empty() {
@@ -327,7 +356,11 @@ pub fn build_args(
         opt("netdev", net);
         // Linux names its interfaces after the PCI position, so it must not depend on the other
         // cards either. The first one stays where QEMU has always put it.
-        let place = if slot == 0 { String::new() } else { format!(",addr={:#x}", 0xf + slot) };
+        let place = match slot {
+            0 if arm => arm::FIRST_CARD.into(),
+            0 => String::new(),
+            _ => format!(",addr={:#x}", 0xf + slot),
+        };
         opt("device", format!("virtio-net-pci,netdev=net{slot},mac={}{place}{mtu}", vm.mac(c)));
     }
     if vm.guest.is_some() {
@@ -417,6 +450,7 @@ mod tests {
         assert!(s.contains("file=a,,b"), "the comma in the path must be escaped: {s}");
         assert!(s.contains("cache.direct=off,cache.no-flush=off,werror=stop,rerror=stop,file=a") && s.contains("cache.direct=on,cache.no-flush=off,werror=stop,rerror=stop,file=c"));
         assert!(s.contains("virtio-blk-pci,drive=disk0,bootindex=2"));
+        assert!(!s.contains("-boot"), "the firmware of a PC does not wait: {s}");
         assert!(s.contains("ide-hd,bus=ide.1,drive=disk1,bootindex=3"));
         assert!(s.contains("drive=cd,bootindex=1"));
         assert!(s.contains("hostfwd=tcp:127.0.0.1:2222-:22"));

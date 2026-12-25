@@ -33,9 +33,11 @@ const SHORT: (f64, f64) = (250.0, 800.0);
 const FIXED: f64 = 100.0;
 /// Without getting any closer to the end: the guest writes faster than the network copies.
 const PATIENCE: Duration = Duration::from_secs(180);
+const BROKEN: &str = "The machine failed by itself while it was copied, and it never ran on the other node. Its disks are here: stop it by force and start it again";
 const STALE: &str = "The machine may have run on the other node with the same disks, so it does not go on where it was: start it";
 const RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-const MAX_VARS: u64 = 16 << 20;
+/// Those of ARM machines are as large as their flash memory.
+const MAX_VARS: u64 = 64 << 20;
 const NO_LIMIT: u64 = if cfg!(test) { 4 << 20 } else { 1 << 40 };
 /// Bytes per second with which QEMU does not get to the end of the memory, nor look for more.
 const HOLD: u64 = 64 << 10;
@@ -448,7 +450,7 @@ fn is_alive(rt: &Runtime, kill: bool) -> bool {
     };
     if kill {
         p.kill();
-        p.wait();
+        crate::process::wait(pid);
     }
     !kill
 }
@@ -920,9 +922,9 @@ impl Manager {
 
     // ---- Prior check ----
 
-    async fn versions(&self) -> anyhow::Result<((u64, u64), Vec<String>)> {
+    async fn versions(&self, arch: Arch) -> anyhow::Result<((u64, u64), Vec<String>)> {
         let run = async |args: &[&str]| {
-            let mut cmd = Program::qemu(&self.tools, Default::default());
+            let mut cmd = Program::qemu(&self.tools.of(arch), Default::default());
             cmd.args(args).kill_on_drop(true);
             let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.context("QEMU does not answer")??;
             anyhow::Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -1004,6 +1006,9 @@ impl Manager {
             offer.uefi = Some((code, vars));
         }
         if e.runtime().is_some() {
+            if broken(e).await.unwrap_or(false) {
+                no.push("It failed by itself and it cannot go on, here or on another node: stop it by force first".into());
+            }
             let live = self.describe(e, &mut no).await?;
             offer.live = Some(live);
         }
@@ -1033,7 +1038,7 @@ impl Manager {
             version: (v["major"].as_u64().unwrap_or(0), v["minor"].as_u64().unwrap_or(0)),
             machine: name(&machine, "-machine"),
             accel,
-            cpu: name(&cpu, "-x86_64-cpu"),
+            cpu: name(&cpu, if e.vm().settings.arch() == Arch::Aarch64 { "-arm-cpu" } else { "-x86_64-cpu" }),
             processor: processor(),
             running: status == "running",
         })
@@ -1049,7 +1054,7 @@ impl Manager {
         if let Err(e) = self.check_security(s) {
             no.push(e.message);
         }
-        if o.stays.is_none() && vm.disks.iter().any(|d| d.place.is_some()) || vm.disks.len() > MAX_DISKS || vm.disks.len() != o.disks.len() || vm.disks.iter().any(|d| d.validate().is_err()) {
+        if o.stays.is_none() && vm.disks.iter().any(|d| d.place.is_some()) || vm.disks.len() > MAX_DISKS || vm.disks.len() != o.disks.len() || vm.disks.iter().any(|d| d.validate().is_err() || s.arch().check_bus(d.bus).is_err()) {
             no.push("Its disks are not valid here".into());
         }
         if let Err(e) = self.pick_id(Some(vm.id)) {
@@ -1117,15 +1122,15 @@ impl Manager {
             }
         }
         if let Some(live) = &o.live {
-            match self.versions().await {
-                Ok((version, machines)) => no.extend(self.incompatible(live, version, &machines)),
+            match self.versions(s.arch()).await {
+                Ok((version, machines)) => no.extend(self.incompatible(live, &self.accel_of(s), version, &machines)),
                 Err(e) => no.push(format!("Cannot check QEMU: {e:#}")),
             }
         }
         no
     }
 
-    fn incompatible(&self, live: &Live, version: (u64, u64), machines: &[String]) -> Vec<String> {
+    fn incompatible(&self, live: &Live, accel: &[String], version: (u64, u64), machines: &[String]) -> Vec<String> {
         let mut no = vec![];
         let text = |v: (u64, u64)| format!("{}.{}", v.0, v.1);
         // `max` is whatever that QEMU offers on that processor: nothing else guarantees the same.
@@ -1137,7 +1142,7 @@ impl Manager {
         if !machines.contains(&live.machine) {
             no.push(format!("Its QEMU does not support machine type {}", live.machine));
         }
-        if !self.accel.contains(&live.accel) || live.accel == "kvm" && std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_err() {
+        if !accel.contains(&live.accel) || live.accel == "kvm" && std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_err() {
             no.push(format!("A running machine that uses {} needs it on both nodes", live.accel));
         }
         if live.accel != "tcg" {
@@ -1305,6 +1310,7 @@ impl Manager {
             let jobs = engine.mirrors(count).await?;
             let sum = |k: &str| jobs.iter().filter_map(|j| j[k].as_u64()).sum::<u64>();
             check_mirrors(&jobs)?;
+            ensure!(!r.resume || !broken(e).await?, BROKEN);
             m.phase("disks", sum("current-progress"), sum("total-progress"));
             if jobs.iter().all(|j| j["status"] == "ready") {
                 break;
@@ -1495,6 +1501,7 @@ impl Manager {
                 m.note(why);
             }
             check_mirrors(&engine.mirrors(count).await?)?;
+            ensure!(!broken(e).await?, BROKEN);
             if armed.is_none() && (early || ram("total") > 0.0 && ram("remaining") / speed < 3000.0) {
                 m.go_on()?;
                 m.ask(link, Ask::Arm { vm: vm.clone() }, Duration::from_secs(60)).await?;
@@ -1604,6 +1611,8 @@ impl Manager {
     pub fn cancel_migration(&self, id: u32) -> Result<()> {
         match &*self.entry(id)?.moving.lock().unwrap() {
             Some(m) if m.stage() == Copying => m.cancel.store(true, Ordering::SeqCst),
+            // It is being undone already, for whatever reason: what was asked for is what happens.
+            Some(m) if m.stage() == Kept => {}
             Some(m) if m.fences() => return Err(Error::conflict("It is too late to cancel: the machine has been handed over")),
             _ => return Err(Error::conflict("This machine is not being moved")),
         }
@@ -2120,14 +2129,18 @@ impl Manager {
             // Values from another node: they must not carry more options with them.
             ensure!(crate::model::is_safe_name(value, 64), "invalid {option} from the source");
             match args.iter().position(|a| a == option) {
-                Some(i) => args[i + 1] = value.clone(),
+                // What we say about it after its name stays.
+                Some(i) => {
+                    let rest = args[i + 1].find(',').map_or("", |at| &args[i + 1][at..]);
+                    args[i + 1] = format!("{value}{rest}");
+                }
                 None => args.extend([option.into(), value.clone()]),
             }
         }
         args.extend(["-S", "-incoming", "defer"].map(String::from));
         let log = std::fs::File::create(dir.join("qemu.log"))?;
         let reach = reach::machine(&plugged, dir, &drives, &self.iso_dir(), code, std::slice::from_ref(&live.accel))?;
-        let mut cmd = Program::qemu(&self.tools, reach);
+        let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach);
         cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log);
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
@@ -2208,6 +2221,8 @@ impl Manager {
                 while r.live && !arrived(&a.entry).await.with_context(|| format!("The memory did not arrive well: {}", qemu_log(&dir)))? {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
+                // It may have failed just before it was stopped. Nothing says yet that it is ours.
+                ensure!(!r.live || !broken(&a.entry).await?, BROKEN);
                 ensure!(a.helper.lock().await.is_none(), "The disks are still open");
                 // Its disks were flushed as they were closed, and the rest was recorded when it was armed.
                 let ready = r.stage == Armed && json!(vm) == json!(r.vm);
@@ -2248,7 +2263,7 @@ impl Manager {
     async fn is_complete(&self, m: &Move) -> anyhow::Result<bool> {
         let a = m.arrival().context("nothing arrived")?;
         Ok(match a.entry.runtime() {
-            Some(rt) if is_alive(&rt, false) => arrived(&a.entry).await.unwrap_or(false),
+            Some(rt) if is_alive(&rt, false) => arrived(&a.entry).await.unwrap_or(false) && !broken(&a.entry).await.unwrap_or(true),
             _ => false,
         })
     }
@@ -2476,6 +2491,13 @@ async fn arrived(e: &Entry) -> anyhow::Result<bool> {
     let state = run("query-migrate").await?["status"].take();
     ensure!(state != "failed", "QEMU could not read it");
     Ok(state == "completed" && run("query-status").await?["status"] != "inmigrate")
+}
+
+/// Its processor stopped by itself, for good. QEMU gives no way to go on from there, not even
+/// on another node, where it would arrive the same.
+async fn broken(e: &Entry) -> anyhow::Result<bool> {
+    let s = e.qmp("query-status", None).await.map_err(plain)?;
+    Ok(matches!(s["status"].as_str(), Some("internal-error" | "shutdown")))
 }
 
 /// The state of the memory copy, or why it will not finish.

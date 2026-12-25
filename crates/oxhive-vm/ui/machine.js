@@ -1,6 +1,7 @@
 // The page of a machine: its screen, its hardware, its snapshots and its backups.
 
 import { api, ask, attempt, btn, bytes, date, field, h, icon, mib, missing, openDialog, plural, run, state } from "./lib.js";
+import { PROCESSORS, fitTo, isArm } from "./arm.js";
 import { menuButton, meter } from "./widgets.js";
 import { usagePanel } from "./usage.js";
 import { createConsole } from "./console.js";
@@ -102,7 +103,7 @@ export function vmPage(S, id, show) {
     note.replaceChildren(panel("Note"), h("p", { class: "note" }, s.note ?? ""));
     about.textContent = [`Machine ${id}${S.base ? ` on ${S.name}` : ""}`, ...(s.tags ?? [])].join(", ");
     hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(find() ?? vm), "plain", { why: a.edit.why })), lines([
-      ["Processor", plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"], ...securityLines(vm), ...confinementLines(vm),
+      ["Processor", isArm(s) ? [plural(s.cores, "core"), h("small", {}, PROCESSORS.aarch64)] : plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"], ...securityLines(vm), ...confinementLines(vm),
       ["Disc in the drive", s.iso ?? "None"], ["Boots from", s.boot === "disk" ? "Disk" : "Installation disc"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
       ...s.networks.flatMap((c, i) => [
@@ -110,7 +111,7 @@ export function vmPage(S, id, show) {
         ...cardLines(c, vm.ipv6?.[i]), ...(c.forwards ?? []).map((f) => [`Port ${f.host}`, `to ${f.guest} in the machine`])]),
       ...guestLines(vm, links, (x) => nameOf(x, S)),
     ]));
-    const add = () => attempt((async () => { await readyStorage(S); openDialog("Add disk", diskFields(S, 16), "Add", (f) => post(`${url}/disks`, readDisk(f))); })());
+    const add = () => attempt((async () => { await readyStorage(S); const { form } = openDialog("Add disk", diskFields(S, 16), "Add", (f) => post(`${url}/disks`, readDisk(f))); if (isArm(s)) fitTo(form, true); })());
     const grow = (d, i) => openDialog(`Grow disk ${i}`, [h("p", {}, "Afterwards, grow the partition from inside the machine."),
       field("New size", "size", { type: "number", min: d.size_gib + 1, max: 16384, value: d.size_gib + 10 }, "GiB")], "Grow",
     (f) => post(`${url}/disks/${i}/resize`, { size_gib: Number(f.get("size")) }));

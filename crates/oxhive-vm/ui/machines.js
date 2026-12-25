@@ -8,6 +8,7 @@ import { migrateAction, moveLabel } from "./migrate.js";
 import { menuWaits } from "./guest-tools.js";
 import { trimAction } from "./guest.js";
 import { templateActions } from "./templates.js";
+import { isArm } from "./arm.js";
 import { editSecurity } from "./security.js";
 import { backUp, ownBackups, unknownBackups } from "./backups.js";
 import { editVm, post } from "./settings.js";
@@ -91,7 +92,7 @@ function actionsHere(vm) {
     trim: trimAction(vm),
     ...(everywhere("administrator") && { migrate: migrateAction(vm) }),
     edit: { label: "Settings…", icon: "edit", why: vm.template && "Turn it back into a machine first", run: () => editVm(vm) },
-    ...(vm.security_fixed && vm.settings.firmware === "uefi" && { security: { label: "Firmware security…", icon: "edit", why: still || (vm.backup && "Wait for its backup") || (vm.clone && "Wait for its copy"), run: () => editSecurity(vm, vm.home.node) } }),
+    ...(vm.security_fixed && vm.settings.firmware === "uefi" && !isArm(vm.settings) && { security: { label: "Firmware security…", icon: "edit", why: still || (vm.backup && "Wait for its backup") || (vm.clone && "Wait for its copy"), run: () => editSecurity(vm, vm.home.node) } }),
     ...templateActions(vm),
     remove: { label: "Delete…", icon: "trash", danger: true, why: live && "Shut it down first", run: () => attempt(deleteVm(vm)) },
   });

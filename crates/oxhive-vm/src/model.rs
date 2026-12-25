@@ -41,6 +41,33 @@ pub enum Firmware {
     Uefi,
 }
 
+/// The processor that a machine has, which may not be the one of its node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Arch {
+    #[default]
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    /// As people call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "Intel and AMD (x86_64)",
+            Arch::Aarch64 => "ARM (aarch64)",
+        }
+    }
+
+    /// Its machines have no SATA controller.
+    pub fn check_bus(self, bus: Bus) -> Result<()> {
+        if self == Arch::Aarch64 && bus == Bus::Sata {
+            return Err(Error::bad("Machines for ARM (aarch64) have no SATA: use VirtIO disks"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Disk {
@@ -254,6 +281,10 @@ pub struct Settings {
     pub name: String,
     pub cores: u32,
     pub memory_mib: u64,
+    /// Fixed when it is created. It is only written if it is not x86_64: thus the machines there were
+    /// do not change, and a node too old to know about others refuses them instead of starting them wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Arch>,
     #[serde(default)]
     pub iso: Option<String>,
     #[serde(default)]
@@ -343,7 +374,33 @@ impl Disk {
     }
 }
 
+/// With less, the firmware of Secure Boot ends the machine before it shows anything: that of 2025
+/// needs from 80 to 96 MiB, and the next one may need more.
+pub const SECURE_MIB: u64 = 128;
+
 impl Settings {
+    pub fn arch(&self) -> Arch {
+        self.arch.unwrap_or_default()
+    }
+
+    /// Whoever changes something else does not need to repeat it, but cannot change it either.
+    pub fn keep_arch_of(&mut self, before: &Settings) -> Result<()> {
+        if self.arch.is_some_and(|a| a != before.arch()) {
+            return Err(Error::conflict(format!("This machine is for {}, and that cannot change: create another one", before.arch().name())));
+        }
+        self.arch = before.arch;
+        Ok(())
+    }
+
+    /// Whether it could not start with its firmware. One that was already so stays as it was.
+    pub fn check_secure_memory(&self, before: Option<&Settings>) -> Result<()> {
+        let short = |s: &Settings| s.secure_boot && s.memory_mib < SECURE_MIB;
+        if short(self) && !before.is_some_and(|b| short(b) && b.memory_mib == self.memory_mib) {
+            return Err(Error::bad(format!("Secure Boot needs at least {SECURE_MIB} MiB of memory: with less, its firmware stops the machine before it starts")));
+        }
+        Ok(())
+    }
+
     /// These, with what does not concern QEMU taken from `other`.
     pub fn with_labels_of(&self, other: &Settings) -> Settings {
         Settings { name: other.name.clone(), autostart: other.autostart, tags: other.tags.clone(), note: other.note.clone(), ..self.clone() }
@@ -413,6 +470,17 @@ impl Settings {
         }
         if (self.secure_boot || self.tpm) && self.firmware != Firmware::Uefi {
             return Err(Error::bad("Secure Boot and the TPM need UEFI firmware"));
+        }
+        if self.arch() == Arch::Aarch64 {
+            if self.firmware != Firmware::Uefi {
+                return Err(Error::bad("Machines for ARM (aarch64) only start with UEFI firmware"));
+            }
+            if self.secure_boot || self.tpm {
+                return Err(Error::bad("Secure Boot and the TPM are not available yet in machines for ARM (aarch64)"));
+            }
+            if self.screen.card == VideoCard::Cirrus {
+                return Err(Error::bad("The Cirrus screen card is only for old systems of Intel and AMD: machines for ARM (aarch64) use VirtIO"));
+            }
         }
         if self.networks.len() > MAX_CARDS {
             return Err(Error::bad(format!("At most {MAX_CARDS} network cards")));
@@ -495,6 +563,12 @@ mod tests {
         assert!(Settings { tpm: true, ..settings() }.validate().is_err());
         assert!(Settings { secure_boot: true, ..settings() }.validate().is_err());
         Settings { tpm: true, secure_boot: true, firmware: Firmware::Uefi, ..settings() }.validate().unwrap();
+        let of = |secure_boot, memory_mib| Settings { secure_boot, memory_mib, firmware: Firmware::Uefi, ..settings() };
+        assert!(of(true, 127).check_secure_memory(None).unwrap_err().message.contains("at least 128 MiB"));
+        assert!(of(true, 128).check_secure_memory(None).is_ok() && of(false, 64).check_secure_memory(None).is_ok());
+        // One from before can still be renamed, but not turned into that nor given another size as short.
+        assert!(of(true, 64).check_secure_memory(Some(&of(true, 64))).is_ok());
+        assert!(of(true, 96).check_secure_memory(Some(&of(true, 64))).is_err() && of(true, 64).check_secure_memory(Some(&of(false, 64))).is_err());
         let f = Forward { host: 2222, guest: 22 };
         let nat = |forwards| Card { slot: None, mac: None, network: Network::User { forwards } };
         assert!(Settings { networks: vec![nat(vec![f.clone(), f.clone()])], ..settings() }.validate().is_err());
@@ -510,6 +584,25 @@ mod tests {
         assert!(Settings { note: "Ask Ana.\nThen restart it".into(), ..settings() }.validate().is_ok());
         assert!(Settings { note: "a\u{1b}[2J".into(), ..settings() }.validate().is_err());
         assert!(!serde_json::to_string(&settings()).unwrap().contains("tags"), "an older node understands a machine that has none");
+    }
+
+    #[test]
+    fn the_processor_is_said_only_when_it_is_another_one_and_never_changes() {
+        let read = |more: &str| serde_json::from_str::<Settings>(&format!(r#"{{"name":"a","cores":1,"memory_mib":64{more}}}"#));
+        let pc = read("").unwrap();
+        assert_eq!(pc.arch(), Arch::X86_64);
+        assert!(!serde_json::to_string(&pc).unwrap().contains("arch"), "an older node understands it");
+        let arm = read(r#","arch":"aarch64","firmware":"uefi""#).unwrap();
+        arm.validate().unwrap();
+        assert_eq!(serde_json::to_value(&arm).unwrap()["arch"], "aarch64");
+        assert!(read(r#","arch":"arm""#).is_err() && read(r#","arch":"x86""#).is_err());
+        for bad in [r#","arch":"aarch64""#, r#","arch":"aarch64","firmware":"uefi","tpm":true"#, r#","arch":"aarch64","firmware":"uefi","secure_boot":true"#] {
+            assert!(read(bad).unwrap().validate().is_err(), "{bad}");
+        }
+        let said = Settings { arch: Some(Arch::X86_64), ..pc.clone() };
+        for (mut new, old, want) in [(pc.clone(), &pc, Some(None)), (said.clone(), &pc, Some(None)), (arm.clone(), &pc, None), (pc.clone(), &arm, Some(Some(Arch::Aarch64))), (said, &arm, None)] {
+            assert_eq!(new.keep_arch_of(old).ok().map(|_| new.arch), want);
+        }
     }
 
     fn with(networks: &str) -> serde_json::Result<Settings> {

@@ -1,6 +1,7 @@
 // Images: installation discs stored on a node. Disks from other platforms are in templates.js.
 
 import { api, ask, attempt, btn, bytes, fail, h, head, icon, pct } from "./lib.js";
+import { discFor } from "./arm.js";
 import { sendFile } from "./upload.js";
 import { meter, table } from "./widgets.js";
 import { everywhere } from "./users.js";
@@ -16,6 +17,7 @@ export function isosPage(S) {
     label: "Installation discs", id: (i) => i.name, sort: "name",
     columns: [
       { id: "name", label: "Name", value: (i) => i.name, cell: (i) => h("span", { class: "name", title: i.name }, i.name) },
+      { id: "arch", label: "For", hide: "narrow", value: discFor },
       { id: "used", label: "Used by", hide: "narrow", value: (i) => used(i.name) },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
       { id: "act", label: "", value: () => 0, cell: (i) => everywhere("administrator") && btn("Delete", () => remove(i), "plain") },

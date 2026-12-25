@@ -157,6 +157,45 @@ async fn iso_upload_and_protection() {
 }
 
 #[tokio::test]
+async fn the_processor_of_a_machine_is_checked_before_beginning_and_never_changes() {
+    let s = Server::new().await;
+    let mut arm = vm(100);
+    (arm["settings"]["arch"], arm["settings"]["firmware"]) = (json!("aarch64"), json!("uefi"));
+    if s.json("/api/node").await["arm"]["missing"].is_string() {
+        let said = s.task("POST", "/api/vms", Some(arm.clone())).await.unwrap_err();
+        assert!(said.contains("ARM (aarch64)") && said.contains("install"), "{said}");
+    } else {
+        for (key, value, why) in [("firmware", json!("bios"), "UEFI"), ("tpm", json!(true), "TPM"), ("secure_boot", json!(true), "Secure Boot"), ("screen", json!({ "card": "cirrus" }), "Cirrus")] {
+            let mut bad = arm.clone();
+            bad["settings"][key] = value;
+            let said = s.task("POST", "/api/vms", Some(bad)).await.unwrap_err();
+            assert!(said.contains("ARM (aarch64)") && said.contains(why), "{said}");
+        }
+        let mut sata = arm.clone();
+        sata["disks"] = json!([{ "size_gib": 1, "bus": "sata" }]);
+        assert!(s.task("POST", "/api/vms", Some(sata)).await.unwrap_err().contains("no SATA"));
+        s.task("POST", "/api/vms", Some(arm.clone())).await.unwrap();
+        assert!(s.task("POST", "/api/vms/100/disks", Some(json!({ "size_gib": 1, "bus": "sata" }))).await.unwrap_err().contains("no SATA"));
+        // Whoever changes something else does not have to know about it.
+        let mut changed = arm["settings"].clone();
+        changed.as_object_mut().unwrap().remove("arch");
+        s.task("PUT", "/api/vms/100", Some(changed)).await.unwrap();
+        assert_eq!(s.json("/api/vms/100").await["settings"]["arch"], "aarch64");
+        s.task("DELETE", "/api/vms/100", None).await.unwrap();
+    }
+    assert_eq!(s.call("GET", "/api/vms/100", None).await.0, StatusCode::NOT_FOUND, "nothing was left");
+
+    let mut pc = vm(100);
+    pc["settings"]["arch"] = json!("x86_64");
+    s.task("POST", "/api/vms", Some(pc.clone())).await.unwrap();
+    let now = s.json("/api/vms/100").await["settings"].clone();
+    assert!(now.get("arch").is_none(), "as any other: {now}");
+    let said = s.task("PUT", "/api/vms/100", Some(arm["settings"].clone())).await.unwrap_err();
+    assert!(said.contains("cannot change"), "{said}");
+    s.task("PUT", "/api/vms/100", Some(pc["settings"].clone())).await.unwrap();
+}
+
+#[tokio::test]
 async fn disks_and_snapshots() {
     let s = Server::new().await;
     s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();

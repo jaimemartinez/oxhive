@@ -78,7 +78,7 @@ Maintainer: Oxhive contributors <oxhive@localhost>
 Installed-Size: $size
 Depends: $libs, adduser, ca-certificates, init-system-helpers, qemu-system-x86, qemu-utils
 Recommends: ovmf, swtpm
-Suggests: iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux, runc, dmsetup, xz-utils
+Suggests: qemu-system-arm, qemu-efi-aarch64, iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux, runc, dmsetup, xz-utils
 Section: admin
 Priority: optional
 Description: Modular manager of QEMU virtual machines

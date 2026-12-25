@@ -84,6 +84,14 @@
           }
         ]
       },
+      "Arch": {
+        "description": "The processor that a machine has, which may not be the one of its node.",
+        "enum": [
+          "x86_64",
+          "aarch64"
+        ],
+        "type": "string"
+      },
       "Autostart": {
         "description": "Start together with the node.",
         "properties": {
@@ -1053,6 +1061,17 @@
       "NewImport": {
         "description": "Whatever is absent comes from the image or, failing that, gets a common value.",
         "properties": {
+          "arch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Arch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The processor that what is inside is for: an image does not say it."
+          },
           "bus": {
             "anyOf": [
               {
@@ -1062,7 +1081,7 @@
                 "type": "null"
               }
             ],
-            "description": "SATA by default: a system installed elsewhere may lack the VirtIO drivers."
+            "description": "SATA by default: a system installed elsewhere may lack the VirtIO drivers. In those for ARM, VirtIO."
           },
           "cores": {
             "minimum": 0,
@@ -1761,6 +1780,17 @@
       "Settings": {
         "description": "The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).",
         "properties": {
+          "arch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Arch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fixed when it is created. It is only written if it is not x86_64: thus the machines there were do not change, and a node too old to know about others refuses them instead of starting them wrong."
+          },
           "autostart": {
             "anyOf": [
               {

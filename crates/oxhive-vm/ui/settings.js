@@ -1,11 +1,12 @@
 // The settings of a machine: the pieces of the form that creates one, and the one that changes it.
 
 import { api, attempt, btn, bytes, field, h, mib, openDialog, plural, run, select } from "./lib.js";
+import { fitTo, isArm } from "./arm.js";
 import { fleet } from "./nodes.js";
 import { namedFields, networkNames, readNamed } from "./networks.js";
 import { locationField, readLocation } from "./storage.js";
 import { readSeen, seenFields } from "./guest-tools.js";
-import { followFirmware, readSecurity, securityFields, securityMark } from "./security.js";
+import { followFirmware, needMemory, readSecurity, securityFields, securityMark } from "./security.js";
 
 export const post = (path, body) => run(path, { method: "POST", body });
 export const NAME = { pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore" };
@@ -75,8 +76,8 @@ export function autostartGroup(rule) {
 }
 const readAutostart = (f) => (f.get("autostart") ? { order: Number(f.get("order")), delay_secs: Number(f.get("delay")) } : null);
 
-/** In GiB, as people say it. The server counts in MiB. */
-const memoryField = (mib) => field("Memory", "memory", { type: "number", min: 0.0625, max: 1024, step: "any", value: Math.round((mib / 1024) * 1000) / 1000 }, "GiB");
+/** In GiB, as people say it. The server counts in MiB, and with four decimals the same ones come back. */
+const memoryField = (mib) => field("Memory", "memory", { type: "number", min: 0.0625, max: 1024, step: "any", value: Math.round((mib / 1024) * 1e4) / 1e4 }, "GiB");
 export const sizeFields = (s, node, disk) => [
   field("Processor", "cores", { type: "number", min: 1, max: 128, value: s?.cores ?? 2 }, `cores, of ${node.cores}`),
   withUnit(memoryField(s?.memory_mib ?? 2048), `GiB, ${bytes(Math.max(0, node.memory_total - node.memory_used))} free of ${bytes(node.memory_total)}`),
@@ -151,7 +152,7 @@ export const editVm = (vm) => attempt((async () => {
   const live = vm.status !== "stopped", now = vm.settings, s = live ? vm.next ?? now : now;
   const note = h("textarea", { name: "note", rows: 3, maxlength: 2000, class: "prose", placeholder: "Who to ask, what it is for" });
   note.value = now.note ?? "";
-  openDialog(`Settings of ${now.name}`, [
+  const { form } = openDialog(`Settings of ${now.name}`, [
     group("Machine", field("Name", "name", { maxlength: 63, ...NAME, value: now.name, autocomplete: "off" }), tagsField(now.tags ?? []), h("label", { class: "tall" }, h("span", {}, "Note"), note)),
     autostartGroup(now.autostart),
     live && h("p", { class: "next" }, h("b", {}, "From its next start."), ` It is running with ${plural(now.cores, "core")} and ${mib(now.memory_mib)}. What you change below is kept, and used when it is shut down and started from here. Restarting from inside its system is not enough.`),
@@ -160,4 +161,6 @@ export const editVm = (vm) => attempt((async () => {
     group("Screen", seenFields(s)),
     networkGroup(s.networks, vm.macs, node.bridge_supported, names),
   ], "Save", (f) => saveVm(vm, readSettings(f, s), live), { wide: true });
+  if (isArm(now)) fitTo(form, true);
+  needMemory(form, s);
 })());

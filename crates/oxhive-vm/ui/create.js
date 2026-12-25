@@ -1,6 +1,7 @@
 // A new machine: what only the person knows is asked, and the rest is chosen from the system and
 // said before accepting. The disc can be uploaded on the way.
 
+import { PROCESSORS, armNotice, discFor, fitTo, guessed, processorOf, readArch } from "./arm.js";
 import { api, attempt, btn, bytes, fail, field, h, openDialog, plural, select } from "./lib.js";
 import { seenFields } from "./guest-tools.js";
 import { adopt, fleet, reached } from "./nodes.js";
@@ -9,6 +10,7 @@ import { readyStorage } from "./storage.js";
 import { copy } from "./templates.js";
 import { everywhere, limitTo } from "./users.js";
 import { fileName, sendFile } from "./upload.js";
+import { needMemory } from "./security.js";
 import { NAME, autostartGroup, diskFields, group, networkGroup, post, readDisk, readSettings, sizeFields, startupFields, tagsField } from "./settings.js";
 
 /** The nodes where a machine can be created now. */
@@ -51,6 +53,8 @@ export const newVm = (at) => attempt((async () => {
   let N = nodes.includes(at) ? at : nodes[0];
   if (!N) throw new Error("There is no node where you can create a machine now");
   let read = await about(N), sending = null, typed = false, turn = 0;
+  // Where the processor is chosen, if the disc does not say it.
+  let recheck = () => {};
   const body = h("div", { class: "fields inner" });
 
   const dialog = openDialog("New machine", body, "Create and start", async (f) => {
@@ -62,8 +66,10 @@ export const newVm = (at) => attempt((async () => {
       if (!sending) throw new Error("Choose the file of the disc first");
       if (!await sending.done) throw new Error("The upload was cancelled");
       iso = sending.name;
+      const disc = (await api(`${N.base}/isos`)).find((i) => i.name === iso), is = processorOf(disc, read.node);
+      if (disc && is !== f.get("arch") && !sending.seen) { sending.seen = true; if (recheck(disc)) throw new Error(is ? `This disc is for ${PROCESSORS[is]}: the settings have changed. Look at them and accept again.` : "Say which processor this disc is for, and accept again."); }
     }
-    const list = () => api(`${N.base}/vms`), before = new Set((await list()).map((v) => v.id)), settings = { ...readSettings(f), iso };
+    const list = () => api(`${N.base}/vms`), before = new Set((await list()).map((v) => v.id)), settings = { ...readSettings(f), iso, ...readArch(f) };
     await post(`${N.base}/vms`, { settings, disks: [readDisk(f)] });
     const now = await list(), vm = now.find((v) => !before.has(v.id) && v.settings.name === settings.name);
     if (!vm) return;
@@ -104,11 +110,12 @@ export const newVm = (at) => attempt((async () => {
     const progress = h("span", { class: "grow", role: "status" }, "An ISO file. It can also be dropped here"), pick = btn("Choose…", () => file.click());
     const upload = h("div", { class: "row", hidden: true }, h("span", {}, "File"), h("div", { class: "line" }, pick, progress, file));
     const system = select("System", "system", Object.entries(SYSTEMS).map(([k, s]) => [k, s.label]), "linux");
+    const processor = select("Made for", "arch", Object.entries(PROCESSORS), "x86_64");
     const warn = h("div", { class: "hints", role: "status" }), whole = h("p", { class: "muted", hidden: true }), summary = h("span", { class: "muted" });
     const more = h("details", { class: "more" }, h("summary", {}, "More settings ", summary), h("div", { class: "fields inner" },
       group("Disk", diskFields(N)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup([{ mode: "user" }], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
     const start = h("label", { class: "check" }, h("input", { type: "checkbox", name: "start", value: "1", checked: true }), h("span", {}, "Start it when it is created"));
-    const own = [system, sizeFields(null, node, 32), warn, more, start].flat();
+    const own = [processor, system, sizeFields(null, node, 32), warn, more, start].flat();
     const name = field("Name", "name", { maxlength: 63, ...NAME, value: old, autocomplete: "off", oninput: (e) => { typed = Boolean(e.target.value); } });
     body.replaceChildren(...[nodes.length > 1 && nodeField(), h("label", {}, h("span", {}, "Install from"), h("span", { class: "control" }, source)), upload, whole, name, ...own].filter(Boolean));
 
@@ -128,6 +135,16 @@ export const newVm = (at) => attempt((async () => {
       put("tpm", s.tpm ? "on" : "");
       get("firmware").dispatchEvent(new Event("change"));
     }
+    /** While the person has to choose, what the disc says. */
+    let asked = null;
+    /** With `arch` null, the person is asked. Returns whether there is something new to look at. */
+    function runOn(arch, first = "x86_64", disc = {}) {
+      const was = get("arch").value, before = asked;
+      asked = arch === null ? discFor(disc) : null;
+      get("arch").value = arch ?? first;
+      return was !== get("arch").value || asked !== null && before === null;
+    }
+    recheck = (disc) => { const look = runOn(processorOf(disc, node), get("arch").value, disc); sync(); return look; };
     const rename = (disc) => { if (!typed) get("name").value = suggest(disc, get("system").value, taken); };
     function insert(disc) { get("system").value = guess(disc); propose(get("system").value); rename(disc); }
     async function take(f) {
@@ -138,6 +155,7 @@ export const newVm = (at) => attempt((async () => {
       const mine = sending = sendFile(`${N.base}/isos`, f, (n, all) => { if (mine === sending) progress.textContent = `${mine.name}, ${Math.floor((n / all) * 100)}% of ${bytes(all)}`; });
       progress.textContent = mine.name;
       insert(mine.name);
+      runOn(guessed(mine.name));
       sync();
       try { if (await mine.done && mine === sending) progress.textContent = `${mine.name}, uploaded`; } catch (e) { if (mine === sending) { sending = null; progress.replaceChildren(h("span", { class: "error" }, e.message)); } }
     }
@@ -148,16 +166,22 @@ export const newVm = (at) => attempt((async () => {
       whole.hidden = !other;
       whole.textContent = kind === "template" ? "It gets the size and the settings of the template. Next, its user and its address can be set." : "Disks and exported machines (OVA, VMDK, VHD, QCOW2) are uploaded in Images, and become machines there.";
       own.forEach((el) => { el.hidden = other; el.querySelectorAll("input, select, textarea").forEach((x) => { if (other) { x.dataset.was ??= String(x.disabled); x.disabled = true; } else if (x.dataset.was) { x.disabled = x.dataset.was === "true"; delete x.dataset.was; } }); });
+      processor.hidden = other || asked === null;
       name.hidden = get("name").disabled = kind === "import";
       const empty = kind === "none";
       if (!other) { start.hidden = get("start").disabled = empty; }
       dialog.ok.textContent = kind === "template" ? "Continue" : kind === "import" ? "Go to Import" : !empty && get("start").checked ? "Create and start" : "Create";
       if (other) return;
+      const arm = v("arch") === "aarch64";
+      fitTo(form, arm);
       const left = node.memory_total - node.memory_used, free = N.storage.find((l) => (l.name ?? "") === (v("location") ?? ""))?.free, sec = node.security, uefi = v("firmware") === "uefi";
-      const lacks = v("system") === "win11" ? [sec.secure_boot_missing && "Secure Boot", sec.tpm_missing && "a TPM"].filter(Boolean) : [];
+      const lacks = !arm && v("system") === "win11" ? [sec.secure_boot_missing && "Secure Boot", sec.tpm_missing && "a TPM"].filter(Boolean) : [];
       const hints = [
+        asked !== null && !empty && (asked ? `This disc is for ${asked}: choose the processor of the machine.` : "This disc does not say which processor it is for: choose it."),
+        arm && armNotice(node),
+        arm && windows(v("system")) && "Windows for ARM cannot be installed yet: its installer has no drivers for the disks and the screen of this machine.",
         lacks.length && `The Windows 11 installer will refuse this machine: this node cannot provide ${lacks.join(" or ")}. More settings says why.`,
-        windows(v("system")) && "When the screen asks to press a key to boot from the disc, press one. Windows has no driver for this network card: when it asks for a network, change the disc for the one with the VirtIO drivers.",
+        !arm && windows(v("system")) && "When the screen asks to press a key to boot from the disc, press one. Windows has no driver for this network card: when it asks for a network, change the disc for the one with the VirtIO drivers.",
         Number(v("cores")) > node.cores && `The node has ${plural(node.cores, "core")}, less than that.`,
         v("memory") * 2 ** 30 > node.memory_total ? `The node has ${bytes(node.memory_total)} of memory: with more than that it will not start.` : v("memory") * 2 ** 30 > left && `Only ${bytes(left)} of memory are free now.`,
         free != null && v("size") * 2 ** 30 > free && `Only ${bytes(free)} are free where the disk goes. It takes up space as it is written to, and the machine is paused if none is left.`,
@@ -169,10 +193,13 @@ export const newVm = (at) => attempt((async () => {
         nets.length ? `network by ${[...new Set(nets)].join(" and ")}` : "no network", v("autostart") ? "starts with the node" : "started by hand"].filter(Boolean).join(", ");
     }
     function chosen() {
-      if (source.value.startsWith("iso:")) insert(source.value.slice(4));
+      const disc = source.value.startsWith("iso:") && isos.find((i) => i.name === source.value.slice(4));
+      if (disc) insert(disc.name);
+      runOn(disc ? processorOf(disc, node) : source.value === "none" && node.arm ? null : "x86_64", disc ? guessed(disc.name) : undefined, disc || undefined);
       sync();
     }
     source.addEventListener("change", chosen);
+    processor.querySelector("select").addEventListener("change", () => { propose(get("system").value); sync(); });
     system.querySelector("select").addEventListener("change", (e) => { propose(e.target.value); if (source.value.startsWith("iso:")) rename(source.value.slice(4)); sync(); });
     body.oninput = body.onchange = body.onclick = () => sync();
     // A field that is wrong inside a closed part would stop everything without saying where.
@@ -186,4 +213,5 @@ export const newVm = (at) => attempt((async () => {
     if (isos.length) get("name").select();
   }
   draw();
+  needMemory(dialog.form);
 })());

@@ -1,6 +1,7 @@
 // Copies, templates, initial guest configuration and imported images.
 
 import { api, ask, attempt, btn, bytes, fail, field, h, icon, openDialog, pct, run, select } from "./lib.js";
+import { PROCESSORS, armNotice, fitTo, readArch } from "./arm.js";
 import { copyNote } from "./security.js";
 import { copiedField, locationField, readCopied, readLocation, readyStorage } from "./storage.js";
 import { everywhere } from "./users.js";
@@ -122,26 +123,29 @@ const KINDS = [".qcow2", ".img", ".raw", ".vmdk", ".vdi", ".vhd", ".vhdx", ".ova
 
 const importDialog = async (image, S) => {
   const [node] = await Promise.all([api(`${S.base}/node`), readyStorage(S)]);
+  const notice = h("p", { class: "muted", hidden: true }, armNotice(node));
   const ova = image.name.toLowerCase().endsWith(".ova");
   const absent = ova ? "From the image" : "";
   const stem = image.name.replace(/\.[^.]+$/, "").slice(0, 63);
-  openDialog(`Import ${image.name}`, [
+  const { form } = openDialog(`Import ${image.name}`, [
     group("Machine",
       field("Name", "name", { ...NAME, required: !ova, placeholder: absent, value: ova ? "" : stem }),
       field("Processor", "cores", { type: "number", min: 1, max: 128, required: !ova, placeholder: absent, value: ova ? "" : 2 }, "cores"),
       field("Memory", "memory", { type: "number", min: 0.0625, max: 1024, required: !ova, placeholder: absent, value: ova ? "" : 2, step: "any" }, "GiB"),
+      select("Made for", "arch", Object.entries(PROCESSORS), "x86_64"), notice,
       select("Firmware", "firmware", [...(ova ? [["", "From the image"]] : []), ["bios", "Legacy BIOS"], ...(node.uefi_supported ? [["uefi", "UEFI"]] : [])], ova ? "" : "bios"),
       select("Disk bus", "bus", [["sata", "SATA, most compatible"], ["virtio", "VirtIO, fastest"]], "sata"),
       locationField(S),
-      h("p", { class: "muted" }, "Choose the firmware the system was installed with. The disks are converted and the uploaded file is deleted at the end.")),
+      h("p", { class: "muted" }, h("span", { "data-pc": "" }, "Choose the firmware the system was installed with. "), "The disks are converted and the uploaded file is deleted at the end.")),
     guestFields(null, "None"),
   ], "Import", (f) => {
     const number = (k) => (f.get(k) ? Number(f.get(k)) : null);
     // Without waiting for it: the progress is on the page.
     attempt(post(`${S.base}/imports/${encodeURIComponent(image.name)}`, {
-      name: f.get("name") || null, cores: number("cores"), memory_mib: number("memory") && Math.round(number("memory") * 1024), firmware: f.get("firmware") || null, bus: f.get("bus"), locations: [readLocation(f)], guest: readGuest(f, f.get("name") || stem),
+      name: f.get("name") || null, cores: number("cores"), memory_mib: number("memory") && Math.round(number("memory") * 1024), ...readArch(f), firmware: f.get("firmware") || null, bus: f.get("bus"), locations: [readLocation(f)], guest: readGuest(f, f.get("name") || stem),
     }));
   }, { wide: true });
+  form.elements.arch.addEventListener("change", (e) => { notice.hidden = e.target.value !== "aarch64"; fitTo(form, !notice.hidden); if (notice.hidden) form.elements.bus.value = "sata"; });
 };
 
 export function importsPage(S) {

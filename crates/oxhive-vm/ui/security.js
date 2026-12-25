@@ -1,5 +1,6 @@
 // Secure Boot and TPM: fields, the Windows 11 preset and what their changes and copies imply.
 
+import { isArm } from "./arm.js";
 import { field, h, openDialog, run, select } from "./lib.js";
 
 const muted = (text) => h("p", { class: "muted" }, text);
@@ -10,12 +11,27 @@ const onOff = (label, name, on, missing) => {
   return el;
 };
 /** Why this node cannot provide something, once each. */
-const reasons = (support) => [support.secure_boot_missing, support.tpm_missing].filter(Boolean).map(muted);
+const reasons = (support) => [support.secure_boot_missing, support.tpm_missing].filter(Boolean).map((text) => h("p", { class: "muted", "data-pc": "" }, text));
 
 /** For the settings of a machine that has never started; afterwards they have their own dialog. */
 export function securityFields(s, support, fixed) {
-  if (fixed) return muted(`Secure Boot is ${s.secure_boot ? "on" : "off"} and the TPM is ${s.tpm ? "on" : "off"}. The system is already installed, so they are changed separately, in "Firmware security".`);
+  if (fixed) return h("p", { class: "muted", "data-pc": "" }, `Secure Boot is ${s.secure_boot ? "on" : "off"} and the TPM is ${s.tpm ? "on" : "off"}. The system is already installed, so they are changed separately, in "Firmware security".`);
   return [onOff("Secure Boot", "secure_boot", s?.secure_boot, support.secure_boot_missing), onOff("TPM 2.0", "tpm", s?.tpm, support.tpm_missing), ...reasons(support)];
+}
+
+/** With less, in MiB, the firmware of Secure Boot ends the machine before it shows anything. */
+const LEAST = 128, NEEDS = `Secure Boot needs at least ${LEAST} MiB of memory (${LEAST / 1024} GiB)`;
+export const shortForSecure = (s) => s.secure_boot && s.memory_mib < LEAST && `${NEEDS}: with less, its firmware stops the machine before it starts.`;
+/** The memory field says it as it is written. One that was already so (`s`) can still be saved. */
+export function needMemory(form, s) {
+  const check = () => {
+    const memory = form.querySelector("[name=memory]");
+    const now = { memory_mib: Math.round(Number(memory.value) * 1024), ...readSecurity(new FormData(form), s) };
+    memory.setCustomValidity((!(s && shortForSecure(s) && s.memory_mib === now.memory_mib) && shortForSecure(now)) || "");
+  };
+  form.addEventListener("input", check);
+  form.addEventListener("change", check);
+  check();
 }
 
 /** What the form says, or what there was if it had no such fields or they do not apply. */
@@ -60,8 +76,8 @@ export const confinementLines = (vm) => (vm.confinement ? [["Confinement", [
   vm.confinement.missing.map((m) => h("small", {}, m))]]] : []);
 
 /** Rows for the hardware panel. */
-export const securityLines = (vm) => (vm.settings.firmware !== "uefi" ? [] : [
-  ["Secure Boot", vm.settings.secure_boot ? "On" : "Off"],
+export const securityLines = (vm) => (vm.settings.firmware !== "uefi" || isArm(vm.settings) ? [] : [
+  ["Secure Boot", vm.settings.secure_boot ? ["On", shortForSecure(vm.settings) && h("small", { class: "error" }, shortForSecure(vm.settings))].filter(Boolean) : "Off"],
   ["TPM 2.0", vm.tpm_lost ? h("span", { class: "error" }, "Stopped: restart the machine") : vm.settings.tpm ? "On" : "Off"]]);
 
 // ---- Copies ----

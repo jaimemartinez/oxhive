@@ -266,7 +266,7 @@ async fn serve(cli: Cli) -> Result<()> {
             }
             let _lock = lock_after_server(&data).await?;
             // It creates nothing, so it needs neither QEMU nor the drive of the backups.
-            let tools = Tools { system: PathBuf::new(), img: PathBuf::new(), uefi: None, secure: None, swtpm: None, confine: Default::default(), templates: Default::default() };
+            let tools = Tools { system: PathBuf::new(), img: PathBuf::new(), uefi: None, secure: None, swtpm: None, arm: Default::default(), confine: Default::default(), templates: Default::default() };
             let manager = Manager::new(data.clone(), data.join("backups"), tools, vec![])?;
             // Nor the module of the volumes: the machines already have theirs open.
             manager.use_volumes(PathBuf::new());

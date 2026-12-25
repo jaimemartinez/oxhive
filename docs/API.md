@@ -312,6 +312,13 @@ With `"mode": "static"`
 | `gateway` | IP address or null |  |
 | `dns` | list of IP address |  |
 
+### Arch
+
+The processor that a machine has, which may not be the one of its node.
+
+- `x86_64`
+- `aarch64`
+
 ### Autostart
 
 Start together with the node.
@@ -667,7 +674,8 @@ Whatever is absent comes from the image or, failing that, gets a common value.
 | `cores` | number or null |  |
 | `memory_mib` | number or null |  |
 | `firmware` | [Firmware](#firmware) or null |  |
-| `bus` | [Bus](#bus) or null | SATA by default: a system installed elsewhere may lack the VirtIO drivers. |
+| `arch` | [Arch](#arch) or null | The processor that what is inside is for: an image does not say it. |
+| `bus` | [Bus](#bus) or null | SATA by default: a system installed elsewhere may lack the VirtIO drivers. In those for ARM, VirtIO. |
 | `guest` | [NewGuest](#newguest) or null |  |
 | `locations` | list of text or null | One for all the disks or one for each; if empty, the data folder. |
 
@@ -951,6 +959,7 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `name` | text | Required. |
 | `cores` | number | Required. |
 | `memory_mib` | number | Required. |
+| `arch` | [Arch](#arch) or null | Fixed when it is created. It is only written if it is not x86_64: thus the machines there were do not change, and a node too old to know about others refuses them instead of starting them wrong. |
 | `iso` | text or null |  |
 | `firmware` | [Firmware](#firmware) |  |
 | `boot` | [Boot](#boot) |  |

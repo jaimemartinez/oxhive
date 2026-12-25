@@ -7,6 +7,7 @@ import { alertSigns, placeOf } from "./alerts.js";
 import { backupSigns } from "./backups.js";
 import { cure, storageSigns } from "./storage.js";
 import { reached } from "./nodes.js";
+import { shortForSecure } from "./security.js";
 import { actions } from "./machines.js";
 import { PAGES } from "./pages.js";
 
@@ -20,6 +21,8 @@ function machineSigns(N) {
     if (v.migration?.decide) return [one("bad", `${name}: a person has to settle its migration`, v.migration.note ?? "The other node does not answer", { label: "Decide", href: v.href })];
     if (v.problem) return [one("bad", `${name} is paused by an error`, v.problem.replace(/^Paused: ./, (x) => x.at(-1).toUpperCase()), cure(v) ?? a.start)];
     if (v.tpm_lost) return [one("warn", `The TPM of ${name} stopped`, "Restart the machine to have it back.", a.reboot)];
+    const short = shortForSecure(v.settings);
+    if (short) return [one("warn", `${name} has too little memory for Secure Boot`, `${short} Give it more in its settings.`)];
     return [];
   });
 }

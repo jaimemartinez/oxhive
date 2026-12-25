@@ -14,7 +14,7 @@ export function seenFields(s) {
     select("Pointer", "pointer", POINTERS, now.pointer),
     select("Clipboard and size", "tools", [["on", "Through the tools of its system"], ["", "Off"]], now.tools ? "on" : ""),
     select("Sound card", "sound", [["", "None"], ["on", "Heard in the page when it is asked for"]], now.sound ? "on" : ""),
-    s && h("p", { class: "muted" }, "An installed system may need another driver after changing the video card."),
+    s && h("p", { class: "muted", "data-pc": "" }, "An installed system may need another driver after changing the video card."),
   ];
 }
 export const readSeen = (f) => ({ card: f.get("card"), pointer: f.get("pointer"), tools: f.get("tools") === "on", sound: f.get("sound") === "on" });

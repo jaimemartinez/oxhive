@@ -129,7 +129,7 @@ pub(super) fn end_stray(pid: Pid, program: &str, ours: impl Fn(&str) -> bool) ->
             std::thread::sleep(Duration::from_millis(100));
         }
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-        let Some(p) = sys.process(pid).filter(|p| p.status() != sysinfo::ProcessStatus::Zombie && is_program(p, program)) else {
+        let Some(p) = sys.process(pid).filter(|p| crate::process::runs(p) && is_program(p, program)) else {
             return true;
         };
         // A process that is starting or ending may not tell its arguments: it is asked again.
@@ -138,7 +138,6 @@ pub(super) fn end_stray(pid: Pid, program: &str, ours: impl Fn(&str) -> bool) ->
                 return true;
             }
             p.kill();
-            p.wait();
         }
     }
     eprintln!("Warning: process {pid} ({program}) was left by an earlier server and does not end");
@@ -377,20 +376,24 @@ impl Manager {
 
     /// A QEMU of our own in `dir`, which does not outlive us: if we die, the next server closes it.
     pub(super) async fn launch_helper(&self, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
+        self.launch_helper_with(&self.tools, dir, reach, args).await
+    }
+
+    pub(super) async fn launch_helper_with(&self, tools: &Tools, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
         for _ in 0..4 {
-            match self.launch_helper_once(dir, reach, &args).await {
+            match self.launch_helper_once(tools, dir, reach, &args).await {
                 Err(e) if port_taken(&format!("{e:#}")) => {}
                 done => return done,
             }
         }
-        self.launch_helper_once(dir, reach, &args).await
+        self.launch_helper_once(tools, dir, reach, &args).await
     }
 
-    async fn launch_helper_once(&self, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
+    async fn launch_helper_once(&self, tools: &Tools, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
         ensure!(kill_stray_helper(dir), "an auxiliary QEMU of an earlier server is still open");
         let endpoint = Self::endpoint_in(dir, "helper.sock")?;
         let log = std::fs::File::create(dir.join("helper.log"))?;
-        let mut cmd = Program::qemu(&self.tools, reach.clone());
+        let mut cmd = Program::qemu(tools, reach.clone());
         let name = helper_name(dir);
         cmd.args(["-name", &name])
             .args(args(&endpoint))
@@ -899,7 +902,10 @@ pub(super) mod tests {
         }
 
         pub fn open_with(data: &Path, change: impl FnOnce(&mut Tools)) -> Arc<Manager> {
-            let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
+            Self::open_as(data, std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into()), change)
+        }
+
+        pub fn open_as(data: &Path, accel: String, change: impl FnOnce(&mut Tools)) -> Arc<Manager> {
             let mut tools = Tools::find(None).unwrap();
             change(&mut tools);
             Manager::new(data.into(), data.join("backups"), tools, vec![accel]).unwrap()

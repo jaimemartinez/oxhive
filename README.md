@@ -14,7 +14,7 @@ clean shutdown, through the QEMU guest agent; copies and templates, with full or
 disks; disks in several storage locations (other drives, or mounted network drives), moved between
 them even while the VM runs; Secure Boot and TPM 2.0 for Windows 11 (Linux only, with `swtpm` and
 `ovmf`; not yet tested with a real Windows); initial guest configuration through cloud-init; import of disk images and OVA files; a
-console in the browser; ISO uploads; NAT networking with published ports (or a bridge on Linux),
+console in the browser; ISO uploads, also of systems for ARM, which are translated and slow ([how slow](docs/ARM.md)); NAT networking with published ports (or a bridge on Linux),
 with up to 8 network cards per VM; automatic start with the node, in order; an activity log and an
 [audit log](docs/AUDIT.md); what each machine and the node used in the last hour, day, week, month and year
 ([how it is kept](docs/METRICS.md)); when each drive will fill, what is wasted, what if a node fails
