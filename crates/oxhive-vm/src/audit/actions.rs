@@ -222,6 +222,12 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/containers/images/{image}", Strict, "container.image_delete", "delete the container image {image}", "deleted the container image {image}", &[]),
     a("POST", "/containers/volumes", Normal, "container.volume_create", "create the volume {name}", "created the volume {name}", &["name", "size_gib"]),
     a("DELETE", "/containers/volumes/{name}", Strict, "container.volume_delete", "delete the volume {name}", "deleted the volume {name}", &[]),
+    // The address may have a key in it: only the server is noted, once it is accepted.
+    a("POST", "/downloads", Normal, "image.download", "download the image {name}", "downloaded the image {name}", &["name", "unchecked"]),
+    quiet("POST", "/downloads/look"),
+    a("PUT", "/downloads/inside", Strict, "image.inside", "change the places inside from which images may be downloaded", "changed the places inside from which images may be downloaded", &["places"]),
+    a("POST", "/downloads/{name}/resume", Normal, "image.resume", "go on with the download of {name}", "went on with the download of {name}", &[]),
+    a("DELETE", "/downloads/{name}", Strict, "image.forget", "remove {name} from the downloads", "removed {name} from the downloads", &[]),
     a("PUT", "/isos/{name}", Normal, "iso.upload", "upload the ISO {name}", "uploaded the ISO {name}", &[]),
     a("DELETE", "/isos/{name}", Strict, "iso.delete", "delete the ISO {name}", "deleted the ISO {name}", &[]),
     a("PUT", "/updates/package", Normal, "update.upload", "upload a version of Oxhive", "uploaded version {version} of Oxhive", &[]),
@@ -237,7 +243,7 @@ pub const ACTIONS: &[Action] = &[
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
     "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
-    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
+    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
 

@@ -107,6 +107,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Updates without stopping VMs | [Module by module, going back by itself, and node by node](UPDATES.md). Missing: a key to publish packages with, and Windows | 5 | In progress |
 | Administration | Health of the drives of the node | [NVMe by itself, the others with smartctl](DRIVES.md); what was not read is never called good. Not on Windows. Untested on real drives | 5 | In progress |
 | Administration | Logs of everything in one place | [Search, by machine, and a report without private data](LOGS.md) | 5 | In progress |
+| Administration | An ISO image or a disk from its address | The node [downloads it, checks its published sum and goes on after a cut](IMAGES.md); tested only with servers made for the tests | 5 | Done |
 | Administration | An image that installs a node | [A first version, never on a real server](ISO.md) | 5 | Pending |
 | Administration | Module supervision | Isolated restarts | 2 | Done |
 | Administration | CLI and documented API | The web interface uses only the public API, whose [reference](API.md) is written from the code | 3 | API done; no command for it yet |

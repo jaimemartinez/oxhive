@@ -321,6 +321,14 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/isos", Need::Some(Viewer)),
     ("PUT", "/isos/{name}", Node(Administrator)),
     ("DELETE", "/isos/{name}", Node(Administrator)),
+    // Its addresses may have a key in them.
+    ("GET", "/downloads", Node(Administrator)),
+    ("POST", "/downloads", Node(Administrator)),
+    ("POST", "/downloads/look", Node(Administrator)),
+    // It lets this node ask things of the inner network: not even with a role of one's own.
+    ("PUT", "/downloads/inside", Need::Users),
+    ("DELETE", "/downloads/{name}", Node(Administrator)),
+    ("POST", "/downloads/{name}/resume", Node(Administrator)),
     ("GET", "/tasks", Need::Some(Viewer)),
     ("GET", "/tasks/{id}", Need::Some(Viewer)),
 ];
@@ -848,6 +856,7 @@ mod tests {
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("containers.rs"), "pub fn router()", "\n}"));

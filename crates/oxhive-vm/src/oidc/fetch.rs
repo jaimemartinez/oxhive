@@ -35,7 +35,7 @@ pub enum Reach {
 
 /// `None` for the ones nobody serves a provider from: link-local (where clouds keep their
 /// credentials), multicast and reserved.
-fn reach(ip: IpAddr) -> Option<Reach> {
+pub fn reach(ip: IpAddr) -> Option<Reach> {
     match ip.to_canonical() {
         IpAddr::V4(ip) => v4(ip),
         IpAddr::V6(ip) => v6(ip),

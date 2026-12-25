@@ -86,6 +86,8 @@ They have no tags, so they are not in projects: creating or copying one takes th
   one's own can include it: a package is run as root, and whoever puts one can do anything on the node. Updating several
   nodes is only done at the browser or with a token of the node that begins it.
 - **[The drives](DRIVES.md) and their health** are seen with the node, by whoever sees its alerts.
+- **[Images from their address](IMAGES.md)** go with managing images. The places inside the network that they may come from do
+  not: only an administrator of everything, at the browser of that node, writes that list.
 - **Reading the [logs](LOGS.md)** is a permission of its own, for the page and for the report, and is only given over
   everything. A line names machines, people and addresses, whoever it is about, so nobody with some machines reads them,
   not even those about their own. What a container writes is with its console.

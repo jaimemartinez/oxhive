@@ -142,6 +142,7 @@ pub const CATALOGUE: &[About] = &[
     ] },
     About { permission: ImagesManage, of: Of::Node, least: Administrator, text: "Upload, download and delete images", routes: &[
         ("PUT", "/isos/{name}"), ("DELETE", "/isos/{name}"), ("GET", "/imports"), ("PUT", "/imports/{name}"), ("DELETE", "/imports/{name}"), ("POST", "/imports/{name}/cancel"),
+        ("GET", "/downloads"), ("POST", "/downloads"), ("POST", "/downloads/look"), ("DELETE", "/downloads/{name}"), ("POST", "/downloads/{name}/resume"),
         ("GET", "/containers/systems"), ("POST", "/containers/images"), ("POST", "/containers/images/cancel"), ("DELETE", "/containers/images/{image}"),
     ] },
     About { permission: StorageManage, of: Of::Node, least: Administrator, text: "Add and remove storage locations, and volumes of containers", routes: &[

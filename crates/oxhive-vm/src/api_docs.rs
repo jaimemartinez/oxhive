@@ -98,6 +98,12 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /backups/{backup}/trial/screen", "The screen of the test of a backup, as a PNG image"),
     ("GET /sites", "The other sites whose copies are here, their machines, the plans to go on here and how the last ones went"),
     ("GET /isos", "The ISO images"),
+    ("GET /downloads", "The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem`"),
+    ("POST /downloads", "Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true"),
+    ("POST /downloads/look", "What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`"),
+    ("PUT /downloads/inside", "The places of the inner network, as `host:port`, from which images may be downloaded"),
+    ("DELETE /downloads/{name}", "Cancel a download, or forget it. A file that is whole stays"),
+    ("POST /downloads/{name}/resume", "Go on with a download that stopped"),
     ("GET /containers", "The containers: `state` is `ok` and `data` has them, `absent` if the module is not on this node, or `error` with a `message`"),
     ("GET /containers/status", "Whether containers can run on this node and, if not, why; the free space and the download under way"),
     ("GET /containers/images", "The images on this node, and the containers made from each"),
@@ -122,7 +128,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Containers", &["/containers"]),
     ("Backups", &["/backups"]),
     ("Other sites", &["/sites", "/plans"]),
-    ("Images", &["/isos", "/imports"]),
+    ("Images", &["/isos", "/imports", "/downloads"]),
     ("Storage and networks", &["/storage", "/networks"]),
     ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
@@ -352,7 +358,7 @@ impl Code {
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
         for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

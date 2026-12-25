@@ -59,11 +59,12 @@ mod vault;
 pub use brake::stand_guard;
 pub use host::Limits;
 pub use import::{NewImport, check_image_name};
+pub(crate) use import::looks_whole;
 pub use migrate::{Disks, Trip};
 pub use files::{Download, this_is_the_program};
 pub use retain::{OwnRule, Policy};
 pub use storage::free_space;
-pub(crate) use storage::{aside as apart, is_volume, normal};
+pub(crate) use storage::{aside as apart, is_volume, normal, sync_folder};
 pub use template::NewClone;
 pub(crate) use template::backing;
 pub use trial::TrialPolicy;
@@ -299,6 +300,7 @@ pub struct Manager {
     meter: measure::Meter,
     saving: measure::Saving,
     pub(crate) care: crate::care::Care,
+    pub(crate) downloads: crate::downloads::Downloads,
     pub(crate) rollouts: crate::rollout::Rollouts,
 }
 
@@ -376,6 +378,8 @@ impl Manager {
             std::fs::create_dir_all(data.join(d))?;
         }
         import::remove_partial_uploads(&data.join("import"))?;
+        import::remove_partial_uploads(&data.join("iso"))?;
+        let downloads = crate::downloads::Downloads::load(&data)?;
         let storage = storage::Storage::load(&data)?;
         let moves = migrate::load(&data, &storage)?;
         let needed = put_back::finish_all(&data.join("vms"))?;
@@ -454,6 +458,7 @@ impl Manager {
             meter: Default::default(),
             saving: Default::default(),
             care: Default::default(),
+            downloads,
             rollouts: Default::default(),
         }))
     }

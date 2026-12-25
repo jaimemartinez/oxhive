@@ -222,6 +222,7 @@ pub fn router(app: App) -> Router {
         .merge(advice::bridge())
         .merge(ha_api::bridge())
         .merge(crate::care::bridge())
+        .merge(crate::downloads::bridge())
         .merge(crate::logs::bridge())
         .merge(crate::updates::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), same_machine))
@@ -253,6 +254,7 @@ pub fn router(app: App) -> Router {
         .route("/machine.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/machine.js"))))
         .route("/settings.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/settings.js"))))
         .route("/arm.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/arm.js"))))
+        .route("/downloads.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/downloads.js"))))
         .route("/images.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/images.js"))))
         .route("/cluster.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cluster.js"))))
         .route("/create.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/create.js"))))
@@ -1043,6 +1045,7 @@ async fn input(State(app): State<App>, Path(id): Path<u32>, Json(ev): Json<Vec<I
 
 async fn upload_image(State(app): State<App>, Path(name): Path<String>, body: Body) -> Result<StatusCode> {
     check_image_name(&name)?;
+    app.manager.downloads.release(&name)?;
     receive(app.manager.import_dir(), &name, body, None).await
 }
 
@@ -1095,6 +1098,7 @@ async fn upload_iso(State(app): State<App>, Path(name): Path<String>, Query(q): 
     if sum.as_ref().is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(Error::bad("A SHA-256 has 64 digits, from 0 to 9 and from a to f"));
     }
+    app.manager.downloads.release(&name)?;
     receive(app.manager.iso_dir(), &name, body, sum).await
 }
 
@@ -1160,5 +1164,7 @@ async fn delete_iso(State(app): State<App>, Path(name): Path<String>) -> Result<
         return Err(Error::not_found("That ISO does not exist"));
     }
     tokio::fs::remove_file(path).await?;
+    // What was known of where it came from goes with it.
+    let _ = app.manager.downloads.release(&name);
     Ok(StatusCode::NO_CONTENT)
 }

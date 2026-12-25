@@ -221,6 +221,11 @@ impl Part {
     }
 }
 
+/// Whether a machine could be made from it, as far as its beginning says.
+pub fn looks_whole(path: &Path, name: &str) -> anyhow::Result<()> {
+    Part::whole(path)?.plan(name).map(drop)
+}
+
 /// A number of a tar header: octal, or binary when it does not fit.
 fn number(field: &[u8]) -> Option<u64> {
     if field[0] == 0x80 {

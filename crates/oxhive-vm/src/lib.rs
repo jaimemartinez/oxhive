@@ -19,6 +19,7 @@ pub mod error;
 pub mod guard;
 mod ha_api;
 pub mod https_api;
+mod downloads;
 mod light;
 mod listen;
 mod logs;

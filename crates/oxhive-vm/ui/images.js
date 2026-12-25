@@ -2,6 +2,7 @@
 
 import { api, ask, attempt, btn, bytes, fail, h, head, icon, pct } from "./lib.js";
 import { discFor } from "./arm.js";
+import { checkedAs, discs, downloads } from "./downloads.js";
 import { sendFile } from "./upload.js";
 import { meter, table } from "./widgets.js";
 import { everywhere } from "./users.js";
@@ -19,12 +20,14 @@ export function isosPage(S) {
       { id: "name", label: "Name", value: (i) => i.name, cell: (i) => h("span", { class: "name", title: i.name }, i.name) },
       { id: "arch", label: "For", hide: "narrow", value: discFor },
       { id: "used", label: "Used by", hide: "narrow", value: (i) => used(i.name) },
+      { id: "checked", label: "Checked", hide: "narrow", value: (i) => checkedAs(far.of(i.name)) },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
       { id: "act", label: "", value: () => 0, cell: (i) => everywhere("administrator", "images-manage") && btn("Delete", () => remove(i), "plain") },
     ],
-    empty: () => h("p", {}, everywhere("administrator", "images-manage") ? "Upload the ISO of the system you want to install, or drop it here." : "There are no installation discs yet."),
+    empty: () => h("p", {}, everywhere("administrator", "images-manage") ? "Download the ISO of the system you want to install from its address, or upload it. It can also be dropped here." : "There are no installation discs yet."),
   });
   const load = async () => { isos = await api(`${S.base}/isos`); list.set(isos); };
+  const far = downloads(S, load, discs);
 
   async function upload(file) {
     const text = h("span", {}), bar = h("span");
@@ -42,10 +45,10 @@ export function isosPage(S) {
     e.preventDefault();
     const f = e.dataTransfer.files[0];
     if (f && !pick.disabled && !pick.hidden) f.name.toLowerCase().endsWith(".iso") ? upload(f) : fail(new Error(`${f.name} is not an ISO file`));
-  } }, progress, list.el);
+  } }, progress, far.el, list.el);
   let first = true;
   return {
-    el: [head("Images", h("p", { class: "muted" }, "Installation discs (ISO) stored on this node"), input, pick), zone],
-    async update() { if (first) { first = false; await load(); } else list.set(isos); },
+    el: [head("Images", h("p", { class: "muted" }, "Installation discs (ISO) stored on this node"), input, far.pick, pick), zone],
+    async update() { await far.update(); if (first) { first = false; await load(); } else list.set(isos); },
   };
 }

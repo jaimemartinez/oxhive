@@ -155,7 +155,7 @@ pub(super) fn allocated(file: &Path) -> std::io::Result<u64> {
 }
 
 /// Makes sure that a file just created or renamed is still there after a power cut.
-pub(super) fn sync_folder(file: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_folder(file: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     File::open(file.parent().unwrap_or(Path::new("/")))?.sync_all()?;
     // Windows has no such thing; writing out the file also writes out the journal of the drive.
