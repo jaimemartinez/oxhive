@@ -396,6 +396,8 @@ pub(crate) mod fake {
         pub time: Option<i64>,
         /// It refuses to change it, as without `hwclock`.
         pub no_hwclock: bool,
+        /// What a script says in it, which then ends well. Until then it has no address.
+        pub renewed: Option<String>,
     }
 
     /// A guest agent as seen through the socket of QEMU: one client at a time.
@@ -483,6 +485,7 @@ pub(crate) mod fake {
                     "guest-ping" => Ok(json!({})),
                     "guest-get-osinfo" => Ok(json!({ "id": "fake", "pretty-name": "Fake\u{202e} Linux\n1.0", "kernel-release": "6.1" })),
                     "guest-get-host-name" => Ok(json!({ "host-name": "x".repeat(5000) })),
+                    "guest-network-get-interfaces" if s.renewed.is_some() => Ok(json!([])),
                     "guest-network-get-interfaces" => Ok(json!([
                         { "name": "lo", "hardware-address": "00:00:00:00:00:00", "ip-addresses": [{ "ip-address": "127.0.0.1" }] },
                         { "name": "eth0", "hardware-address": "52:54:00:00:00:64", "ip-addresses": [{ "ip-address": "fe80::1" }, { "ip-address": "fec0::1" }, { "ip-address": "2001:db8::5" }, { "ip-address": "192.0.2.5" }, { "ip-address": "<b>" }] },
@@ -499,6 +502,10 @@ pub(crate) mod fake {
                         Ok(json!({ "pid": 8 }))
                     }
                     "guest-exec" => Ok(json!({ "pid": 7 })),
+                    "guest-exec-status" if s.renewed.is_some() => {
+                        use base64::{Engine, engine::general_purpose::STANDARD};
+                        Ok(json!({ "exited": true, "exitcode": 0, "out-data": STANDARD.encode(s.renewed.as_deref().unwrap_or_default()) }))
+                    }
                     "guest-exec-status" => Ok(json!({ "exited": true, "exitcode": 1, "out-data": "ZGVncmFkZWQK" })),
                     // It answers nothing when it goes well.
                     "guest-shutdown" => continue,

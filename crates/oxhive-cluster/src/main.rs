@@ -1,10 +1,15 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use oxhive_cluster::identity::{self, Identity, Invite};
 use oxhive_cluster::model::{Capacity, NodeSpec};
 use oxhive_cluster::node::{Settings, Node};
 use oxhive_cluster::noise::{self, NoiseTransport};
-use oxhive_cluster::api;
+use oxhive_cluster::{api, later};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -161,7 +166,7 @@ async fn serve(dir: &Path, api_addr: SocketAddr, listen: Option<String>, supervi
 
     // For `invite`, which runs as a separate process.
     let api_addr = http.local_addr()?;
-    identity::write_private(&dir.join("api.addr"), api_addr.to_string().as_bytes())?;
+    later::write(dir.join("api.addr"), api_addr.to_string().into(), identity::write_private);
     println!("Node {} ({}). API on http://{api_addr}, nodes on {bind_addr}", me.id, me.data.name);
 
     let stop = Arc::new(tokio::sync::Notify::new());

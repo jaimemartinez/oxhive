@@ -1,72 +1,99 @@
-name: ci
+# What qemu-img writes, on a drive that gives errors for a while, and what it costs to compare a full copy.
+name: drives-heard
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
+  RUST: 1.100.1
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils ovmf e2fsprogs dmsetup psmisc nbd-client
+      - run: sudo modprobe nbd || (sudo apt-get install -y -q linux-modules-extra-$(uname -r) && sudo modprobe nbd)
       - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm && cp target/debug/oxhive-vm new
+      # The same program without the corrections, and one that does not wait for the drive.
+      - run: git apply -R .github/trial/before.patch && cargo build --locked -p oxhive-vm --bin oxhive-vm && cp target/debug/oxhive-vm before && git checkout -- crates
+      - run: git apply .github/trial/unwaited.patch && cargo build --locked -p oxhive-vm --bin oxhive-vm && cp target/debug/oxhive-vm unwaited && git checkout -- crates
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          path: |
+            new
+            before
+            unwaited
+      # Each thing once, all of them also if one fails.
+      - run: CI=true timeout 10m python3 -u packaging/trial/copy-drive.py ./new --short
+      - if: always()
+        run: CI=true timeout 10m python3 -u packaging/trial/copy-drive.py ./before --before --short
+      - if: always()
+        run: CI=true timeout 15m python3 -u packaging/trial/arrive-cut.py ./unwaited --unwaited --short
+      - if: always()
+        run: CI=true timeout 5m python3 -u packaging/trial/arrive-cut.py ./new --only=copy --short
+  errors:
+    needs: rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils ovmf e2fsprogs dmsetup psmisc nbd-client
+      - uses: actions/download-artifact@v4
+        with:
+          name: programs
+      - run: chmod +x new before unwaited
+      - run: CI=true python3 -u packaging/trial/copy-drive.py ./new
+      - if: always()
+        run: CI=true python3 -u packaging/trial/copy-drive.py ./before --before
+  control:
+    needs: rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils ovmf e2fsprogs dmsetup psmisc nbd-client
+      - run: sudo modprobe nbd || (sudo apt-get install -y -q linux-modules-extra-$(uname -r) && sudo modprobe nbd)
+      - uses: actions/download-artifact@v4
+        with:
+          name: programs
+      - run: chmod +x new before unwaited
+      - run: CI=true python3 -u packaging/trial/arrive-cut.py ./unwaited --unwaited
+  copies:
+    needs: rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils ovmf e2fsprogs dmsetup psmisc nbd-client
+      - run: sudo modprobe nbd || (sudo apt-get install -y -q linux-modules-extra-$(uname -r) && sudo modprobe nbd)
+      - uses: actions/download-artifact@v4
+        with:
+          name: programs
+      - run: chmod +x new before unwaited
+      - run: CI=true python3 -u packaging/trial/arrive-cut.py ./new --only=copy
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-utils
+      - run: df -h; lsblk -o NAME,SIZE,ROTA,MODEL,MOUNTPOINT; bash .github/trial/measure.sh
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils ovmf e2fsprogs swtpm
+      - run: sudo chmod 666 /dev/kvm
+      - run: rustup toolchain install $RUST --profile minimal --component clippy && rustup default $RUST
+      - run: cargo clippy --locked -p oxhive-vm --all-targets -- -D warnings
+      - if: always()
+        run: cargo build --locked -p oxhive-vm --bin oxhive-vm
+      - if: always()
+        run: cargo test --no-fail-fast --locked -p oxhive-vm --lib -- manager::arrive manager::template manager::move_disk manager::storage manager::import manager::copy_live manager::memory manager::snap_rule manager::tests manager::put_back

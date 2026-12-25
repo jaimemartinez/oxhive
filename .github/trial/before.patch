@@ -1,0 +1,216 @@
+diff --git a/crates/oxhive-vm/src/manager.rs b/crates/oxhive-vm/src/manager.rs
+index da274769..07fef2f1 100644
+--- a/crates/oxhive-vm/src/manager.rs
++++ b/crates/oxhive-vm/src/manager.rs
+@@ -1350,8 +1350,7 @@ impl Manager {
+         }
+         let path = self.drive(number, self.disk_file(&vm, index)?).await?.path;
+         let size = format!("{size_gib}G");
+-        qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()])
+-            .await?;
++        self.img_kept(&path, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
+         self.save(&e, vm)
+     }
+ 
+@@ -1775,8 +1774,7 @@ impl Manager {
+     async fn snapshot_cmd(&self, flag: &str, name: &str, path: &Path) -> Result<()> {
+         // Older ones do not have `-f` here.
+         let image = format!("driver=qcow2,file.driver={},file.filename={}", storage::driver_of(path), qemu::esc(path));
+-        qemu::img(&self.tools, ["snapshot", flag, name, "--image-opts", &image]).await?;
+-        Ok(())
++        self.img_kept(path, ["snapshot", flag, name, "--image-opts", &image]).await
+     }
+ 
+     /// Checks the state and returns, per disk, whether it already contains the snapshot.
+@@ -1867,7 +1865,8 @@ impl Manager {
+         }
+         for (i, (p, _)) in disks.iter().enumerate() {
+             if let Err(err) = self.snapshot_cmd("-c", name, p).await {
+-                for (p, _) in &disks[..i] {
++                // Also from this one: it may have it, if what failed was the drive.
++                for (p, _) in &disks[..=i] {
+                     let _ = self.snapshot_cmd("-d", name, p).await;
+                 }
+                 return Err(err);
+diff --git a/crates/oxhive-vm/src/manager/arrive.rs b/crates/oxhive-vm/src/manager/arrive.rs
+index 761eadd3..4bcbfa7e 100644
+--- a/crates/oxhive-vm/src/manager/arrive.rs
++++ b/crates/oxhive-vm/src/manager/arrive.rs
+@@ -290,9 +290,7 @@ impl Manager {
+             args.extend(["-F", "raw"].map(Into::into));
+         }
+         args.push(disk.into());
+-        qemu::img(&self.tools, args).await?;
+-        let disk = disk.to_path_buf();
+-        blocking(move || Ok(std::fs::OpenOptions::new().write(true).open(disk)?.sync_all()?)).await
++        self.img_kept(disk, args).await.map_err(|e| anyhow::anyhow!(e.message))
+     }
+ 
+     /// Creates a machine that runs from a backup, and starts it unless told otherwise. If it is to be
+@@ -738,6 +736,15 @@ impl Manager {
+                 // The node behind can only be removed once nobody uses it.
+                 None if note.whole.contains(&i) => {
+                     q.ask("blockdev-del", Some(json!({ "node-name": node(i) }))).await?;
++                    // QEMU does not say whether the drive refused it when the mark was taken away. Once this note goes nobody would try again.
++                    let file = live.watched.lock().unwrap().get(&i).cloned();
++                    if let Some(file) = file
++                        && let Err(err) = blocking(move || Ok(file.sync_all()?)).await
++                    {
++                        note.whole.retain(|w| *w != i);
++                        self.spoil(e, &mut note, i, &err);
++                        continue;
++                    }
+                     note.left.retain(|l| *l != i);
+                     live.watched.lock().unwrap().remove(&i);
+                     self.save_note(e, note.clone())?;
+diff --git a/crates/oxhive-vm/src/manager/import.rs b/crates/oxhive-vm/src/manager/import.rs
+index be6ba0ff..23dafdbd 100644
+--- a/crates/oxhive-vm/src/manager/import.rs
++++ b/crates/oxhive-vm/src/manager/import.rs
+@@ -776,7 +776,7 @@ impl Manager {
+                 continue;
+             }
+             let (path, size) = (now, format!("{}G", disk.size_gib));
+-            qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
++            self.img_kept(path, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
+         }
+         if let Some(vars) = plan.vars.filter(|_| settings.firmware == Firmware::Uefi && !arm) {
+             let mut new = qemu::template(&self.firmware(&settings)?.1)?;
+diff --git a/crates/oxhive-vm/src/manager/move_disk.rs b/crates/oxhive-vm/src/manager/move_disk.rs
+index c0ed61e9..5e91aa7e 100644
+--- a/crates/oxhive-vm/src/manager/move_disk.rs
++++ b/crates/oxhive-vm/src/manager/move_disk.rs
+@@ -9,7 +9,7 @@
+ 
+ use super::backup::{Busy, Job, Occupied};
+ use super::brake::Brake;
+-use super::storage::{aside, capital};
++use super::storage::capital;
+ use super::template::RESERVE;
+ use super::*;
+ use crate::model::Place;
+@@ -212,14 +212,13 @@ impl Manager {
+         // The path to the disk it is made from may be another one from here.
+         let Some(base) = storage::made_from(source).await? else { return Ok(()) };
+         let name = self.base_name(&base, target);
++        let held = storage::hear(target, false).await?;
+         let args = ["rebase", "-u", "-f", "qcow2", "-F", "qcow2", "-b", &name].map(AsRef::<std::ffi::OsStr>::as_ref);
+         qemu::img(&self.tools, args.into_iter().chain([target.as_os_str()])).await?;
+         if storage::made_from(target).await? != Some(base) {
+             return Err(anyhow::anyhow!("the copy does not find the disk of its template").into());
+         }
+-        let file = target.to_path_buf();
+-        aside(Duration::from_secs(30), move || storage::sync_folder(&file)).await.context("the storage location does not answer")??;
+-        Ok(())
++        storage::kept(held, target).await
+     }
+ 
+     // ---- Running machines ----
+diff --git a/crates/oxhive-vm/src/manager/storage.rs b/crates/oxhive-vm/src/manager/storage.rs
+index 007e7a03..4a5b0e44 100644
+--- a/crates/oxhive-vm/src/manager/storage.rs
++++ b/crates/oxhive-vm/src/manager/storage.rs
+@@ -260,6 +260,34 @@ pub(crate) fn sync_folder(file: &Path) -> std::io::Result<()> {
+     Ok(())
+ }
+ 
++/// A disk that another program is going to write, open since before it does: the system tells an error of the drive only to
++/// who has it open. qemu-img does not say it either: until 11.2 it ends well also if the drive refuses the last of what it wrote.
++pub(super) struct Heard(Option<File>);
++
++/// With `new` it makes the file.
++pub(super) async fn hear(disk: &Path, new: bool) -> Result<Heard> {
++    // On Windows an open file could stop the other program from opening it.
++    if cfg!(not(unix)) {
++        return Ok(Heard(None));
++    }
++    let path = disk.to_path_buf();
++    let open = move || File::options().write(true).create(new && !is_volume(&path)).truncate(false).open(path);
++    Ok(Heard(Some(aside(PATIENCE, open).await.context("the storage location does not answer")??)))
++}
++
++/// Whether the drive has all that was written to it since then, and its name.
++pub(super) async fn kept(held: Heard, disk: &Path) -> Result<()> {
++    let path = disk.to_path_buf();
++    let wait = move || {
++        match held.0 {
++            Some(f) => f.sync_all()?,
++            None => File::options().write(true).open(&path)?.sync_all()?,
++        }
++        if is_volume(&path) { Ok(()) } else { sync_folder(&path) }
++    };
++    Ok(aside(PATIENCE * 6, wait).await.context("the storage location does not answer")?.context("the drive did not keep what was written to it")?)
++}
++
+ /// Whether the file can be read past the cache of the host.
+ fn direct(file: &Path) -> bool {
+     #[cfg(target_os = "linux")]
+@@ -878,10 +906,23 @@ impl Manager {
+         }
+         args.push(path.into());
+         args.extend(bytes.map(|b| b.to_string().into()));
++        let held = hear(path, true).await?;
++        let made = match qemu::img(&self.tools, args).await {
++            Ok(_) => kept(held, path).await,
++            Err(e) => Err(e.into()),
++        };
++        if made.is_err() && !is_volume(path) {
++            let path = path.to_path_buf();
++            aside(Duration::from_secs(5), move || drop(std::fs::remove_file(path))).await;
++        }
++        made
++    }
++
++    /// What qemu-img changes in a disk that is there already, once the drive has it.
++    pub(super) async fn img_kept<S: AsRef<std::ffi::OsStr>>(&self, disk: &Path, args: impl IntoIterator<Item = S>) -> Result<()> {
++        let held = hear(disk, false).await?;
+         qemu::img(&self.tools, args).await?;
+-        let path = path.to_path_buf();
+-        aside(PATIENCE * 6, move || sync_folder(&path)).await.context("the storage location does not answer")??;
+-        Ok(())
++        kept(held, disk).await
+     }
+ 
+     /// Whether some disk of a machine is made from this file. Nothing if it cannot be known now.
+@@ -1745,6 +1786,20 @@ pub(super) mod tests {
+         m.delete(id).await.unwrap();
+     }
+ 
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_disk_that_cannot_be_made_or_changed_leaves_nothing() {
++        let lab = Lab::new().await;
++        let disk = lab.1.join("one.qcow2");
++        assert!(lab.0.create_image(&disk, None, Some("missing.qcow2")).await.is_err());
++        assert!(!disk.exists());
++        // One that is not there is not made in passing.
++        let args = ["resize".as_ref(), "-f".as_ref(), "qcow2".as_ref(), disk.as_os_str(), "2G".as_ref()];
++        assert!(lab.0.img_kept(&disk, args).await.is_err());
++        assert!(!disk.exists());
++        lab.0.create_image(&disk, Some(1 << 30), None).await.unwrap();
++        lab.0.img_kept(&disk, args).await.unwrap();
++    }
++
+     #[tokio::test(flavor = "multi_thread")]
+     async fn adds_and_removes_locations() {
+         let d = Drives::new().await;
+diff --git a/crates/oxhive-vm/src/manager/template.rs b/crates/oxhive-vm/src/manager/template.rs
+index 28f0dc9d..8fd7a914 100644
+--- a/crates/oxhive-vm/src/manager/template.rs
++++ b/crates/oxhive-vm/src/manager/template.rs
+@@ -438,6 +438,7 @@ impl Manager {
+     async fn copy_image(&self, copy: &Copy, dir: &Path, before: u64, busy: &Busy) -> Result<()> {
+         let Copy { to, source, size } = copy;
+         let (log, pid) = (dir.join("copy.log"), dir.join("copy.pid"));
++        let held = storage::hear(to, true).await?;
+         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
+         let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
+         let args: Vec<_> = args.into_iter().chain([to.as_os_str()]).collect();
+@@ -491,7 +492,7 @@ impl Manager {
+         if busy.cancelled() {
+             return Err(Error::conflict("Copy cancelled"));
+         }
+-        Ok(())
++        storage::kept(held, to).await
+     }
+ }
+ 

@@ -181,7 +181,7 @@ impl<H: Host> Engine<H> {
                 if let Some((mac, _)) = n.giver() {
                     owners.insert(mac, owner(None, Some(self.node.clone()), None));
                 }
-                if let Some((mac, _)) = n.door() {
+                for (mac, _) in n.own_cards() {
                     owners.insert(mac, owner(None, Some(self.node.clone()), None));
                 }
                 for p in n.shared().into_iter().flat_map(|s| &s.peers) {
