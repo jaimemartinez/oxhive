@@ -44,7 +44,7 @@ function machineList(vms, { all, empty }) {
       { id: "tags", label: "Tags", hide: "medium roomy of-tag", value: (v) => (v.settings.tags ?? []).join(", ") || "\uffff", cell: (v) => h("span", { class: "cut tags", title: (v.settings.tags ?? []).join(", ") }, (v.settings.tags ?? []).join(", ")) },
       ...(all ? [{ id: "node", label: "Node", hide: "narrow of-node", value: (v) => v.home.name ?? "", cell: (v) => h("a", { href: v.home.home }, v.home.name) }] : []),
       { id: "id", label: "ID", num: true, hide: "narrow slim", value: (v) => v.id },
-      { id: "status", label: "State", value: (v) => (reached(v.home) ? statusName(v.status) : "Not reachable"), sig: (v) => `${reached(v.home)} ${v.status} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${changes(v).length} ${leaving(v)} ${returning(v)} ${v.migration?.stage} ${v.migration?.decide} ${aside(v)}`, cell: (v) => [vmLabel(v), aside(v) && h("span", { class: "muted narrow" }, `, ${aside(v)}`)] },
+      { id: "status", label: "State", value: (v) => (reached(v.home) ? statusName(v.status) : "Not reachable"), sig: (v) => `${reached(v.home)} ${v.status} ${v.aside?.done} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${changes(v).length} ${leaving(v)} ${returning(v)} ${v.migration?.stage} ${v.migration?.decide} ${aside(v)}`, cell: (v) => [vmLabel(v), aside(v) && h("span", { class: "muted narrow" }, `, ${aside(v)}`)] },
       { id: "cpu", label: "Processor", value: (v) => (idle(v) ? -1 : v.cpu_percent), hide: "medium", sig: (v) => `${idle(v)} ${Math.round(v.cpu_percent)} ${v.settings.cores}`,
         cell: (v) => (idle(v) ? plural(v.settings.cores, "core") : using(v.cpu_percent, `${pct(v.cpu_percent)} of ${plural(v.settings.cores, "core")}`)) },
       { id: "memory", label: "Memory", hide: "narrow", value: (v) => v.settings.memory_mib, sig: (v) => `${idle(v)} ${Math.round(memoryShare(v))} ${v.settings.memory_mib}`,
@@ -130,6 +130,8 @@ export function verdict(signs, known) {
   return known ? "No problems found" : "Still looking";
 }
 
+const UNSEEN = ["Nothing to show here", "Your role does not include seeing this node nor its machines. What it includes is in the menu."];
+
 /** What is left of the node, in one line. */
 function room() {
   const el = h("dl", { class: "room" });
@@ -173,6 +175,8 @@ export function overviewPage() {
         vms.length > 0 && plural(vms.length, "machine")].filter(Boolean).join(", ") || S.node.hostname || "";
       make.hidden = !vms.length || !makers().length;
       if (!contain.firstChild) contain.append(...[boxButton()].filter(Boolean));
+      if (S.node.refused && !fleet.several()) [title.textContent, detail.textContent] = UNSEEN;
+      list.el.hidden = boxes.el.hidden = Boolean(S.node.refused && !fleet.several());
       signs.set(found);
       space.update(S);
       list.update();
@@ -191,10 +195,10 @@ export function nodePage(N) {
     update() {
       const n = N.node;
       title.textContent = N.base ? N.name : n.hostname ?? "This node";
-      detail.textContent = `${n.os ?? ""}, on for ${duration(n.uptime)}, Oxhive ${n.version}`;
+      detail.textContent = n.refused ? UNSEEN[1] : `${n.os ?? ""}, on for ${duration(n.uptime)}, Oxhive ${n.version}`;
       signs.set(signsOf(N) ?? []);
       // Limited users do not get the load of the node.
-      use.el.hidden = !everywhere() || !reached(N);
+      use.el.hidden = !everywhere() || !reached(N) || Boolean(n.refused);
       if (!use.el.hidden) use.update();
       if (!contain.firstChild) contain.append(...[boxButton(N)].filter(Boolean));
       list.update();

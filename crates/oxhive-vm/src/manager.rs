@@ -4,7 +4,7 @@
 //! While it exists, its disks are not touched even if QMP does not answer.
 
 use crate::error::{Error, Result};
-use crate::confine::{Level, Program, Report};
+use crate::confine::{Level, Program, Reach, Report};
 use crate::model::{Arch, Detached, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Shape, Vm, is_safe_name};
 use crate::tasks::now;
 use crate::nodes::Nodes;
@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -29,6 +29,8 @@ mod boxes;
 mod brake;
 mod busy;
 mod changes;
+mod devices;
+use devices::Cards;
 pub(crate) mod door;
 mod folders;
 mod guest;
@@ -43,6 +45,7 @@ mod migrate;
 mod move_disk;
 mod clean_room;
 mod files;
+mod patience;
 mod ports;
 mod arrive;
 pub mod feed;
@@ -172,6 +175,8 @@ struct Entry {
     text: crate::serial::Serial,
     /// The next start waits in the boot menu.
     menu: AtomicBool,
+    start: patience::Start,
+    devices: devices::Mine,
     share: Mutex<limits::Share>,
     /// Why its files cannot be read: then `vm` is only what could be known.
     unread: RwLock<Option<unread::Unread>>,
@@ -241,6 +246,13 @@ pub struct VmView {
     migration: Option<Value>,
     /// By high availability, which is the only one that starts it.
     protected: bool,
+    /// How each of its devices is, by its slot: `attached`, `ready` (plugged in, for when it starts),
+    /// `missing`, `refused` or `unknown`, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    device_states: Vec<Value>,
+    /// Bytes done and total of the memory that is set aside for its cards before it starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aside: Option<Value>,
     /// What each of its disks is called, in order. It does not change when another one goes.
     numbers: Vec<usize>,
     /// What will be different at its next start, in words.
@@ -355,19 +367,45 @@ pub struct Manager {
     lost: Vec<unread::Lost>,
     shares: limits::Shares,
     pub(crate) care: crate::care::Care,
+    pub(crate) devices: crate::devices::Service,
     pub(crate) downloads: crate::downloads::Downloads,
     pub(crate) rollouts: crate::rollout::Rollouts,
     folders: folders::Folders,
 }
 
+/// The temporary files being written now. No other process writes ours: see `lock` in main.rs.
+static WRITING: (Mutex<BTreeSet<PathBuf>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+/// The turn to write one of them. Those of other files do not wait for it.
+struct Writing(PathBuf);
+
+impl Writing {
+    fn new(tmp: PathBuf, most: Duration) -> anyhow::Result<Self> {
+        let (mut all, waited) = WRITING.1.wait_timeout_while(WRITING.0.lock().unwrap(), most, |all| all.contains(&tmp)).unwrap();
+        anyhow::ensure!(!waited.timed_out(), "could not write {}: its drive does not finish an earlier write", tmp.display());
+        all.insert(tmp.clone());
+        Ok(Self(tmp))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.0.lock().unwrap().remove(&self.0);
+        WRITING.1.notify_all();
+    }
+}
+
+/// Two at once on the same file go one after the other: with the same temporary file, one would put
+/// in place what the other has half written. Whoever changes what it read needs a lock of its own.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
+    let writing = Writing::new(path.with_extension("tmp"), Duration::from_secs(30))?;
+    let tmp = &writing.0;
+    let mut f = std::fs::File::create(tmp).with_context(|| format!("could not write {}", tmp.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)?;
+    std::fs::rename(tmp, path).with_context(|| format!("could not write {}", path.display()))?;
     // Files on other drives are deleted counting on what this one says.
     Ok(storage::sync_folder(path)?)
 }
@@ -382,7 +420,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), resumed: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), resumed: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), start: Default::default(), ha: Default::default(), devices: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -520,6 +558,7 @@ impl Manager {
             lost,
             shares: Default::default(),
             care: Default::default(),
+            devices: Default::default(),
             downloads,
             drives: Default::default(),
             rollouts: Default::default(),
@@ -619,6 +658,8 @@ impl Manager {
             ended: entry.ended_by_system(),
             migration: entry.migration(self),
             protected: entry.ha.is_marked(),
+            device_states: entry.device_states(&vm),
+            aside: entry.aside().map(|(done, total)| json!({ "done": done, "total": total })),
             numbers: (0..vm.disks.len()).map(|i| vm.number(i)).collect(),
             changes,
             unsettled: entry.hot.view(),
@@ -908,7 +949,7 @@ impl Manager {
                 files.push(self.create_disk(&dir, i, &settings.name, d).await?);
             }
             let disks = disks.iter().zip(&files).map(|(d, f)| d.at(f.place.clone())).collect();
-            let mut vm = Vm { id, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None };
+            let mut vm = Vm { id, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![] };
             vm.seat_new();
             vm.shape = self.shape_for(&vm.settings);
             let entry = Entry::new(vm.clone(), None);
@@ -1130,6 +1171,7 @@ impl Manager {
     async fn power_on(self: &Arc<Self>, id: u32, automatic: bool) -> Result<()> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
+        let _begun = e.start.begin();
         if e.runtime().is_some() {
             return if automatic { Ok(()) } else { Err(Error::conflict("The machine is already running")) };
         }
@@ -1146,6 +1188,7 @@ impl Manager {
     /// With `op` held. A protected machine comes with its deadline, and nobody else starts it.
     async fn bring_up(self: &Arc<Self>, e: &Arc<Entry>, until: Option<u64>) -> Result<()> {
         let id = e.vm().id;
+        e.ha.require_unstuck()?;
         e.require_idle_disks()?;
         self.settle_restore(e)?;
         self.release(e).await?;
@@ -1196,17 +1239,20 @@ impl Manager {
         if let Some(g) = &vm.guest {
             write_atomic(&qemu::seed_path(&dir), &g.disc(&vm))?;
         }
+        self.check_devices(e, &vm, until.is_some()).await?;
+        let cards = self.take_cards(e, &vm).await?;
         let _ports = self.plug(&mut vm).await?;
         for _ in 0..4 {
-            match self.launch(e, &vm, &dir, &drives, until).await {
+            match self.launch(e, &vm, &dir, &drives, &cards, until).await {
                 Err(err) if port_taken(&err.message) => {}
                 done => return done,
             }
         }
-        self.launch(e, &vm, &dir, &drives, until).await
+        self.launch(e, &vm, &dir, &drives, &cards, until).await
     }
 
-    async fn launch(self: &Arc<Self>, e: &Arc<Entry>, vm: &Vm, dir: &Path, drives: &[qemu::Drive], until: Option<u64>) -> Result<()> {
+    async fn launch(self: &Arc<Self>, e: &Arc<Entry>, vm: &Vm, dir: &Path, drives: &[qemu::Drive], cards: &Cards, until: Option<u64>) -> Result<()> {
+        e.start.require_wanted()?;
         let endpoint = Self::endpoint_in(dir, "qmp.sock")?;
         let log_path = dir.join("qemu.log");
         let log = std::fs::File::create(&log_path)?;
@@ -1214,7 +1260,7 @@ impl Manager {
         let accel = self.accel_of(&vm.settings);
         let (folders, more) = self.open_folders(vm).await?;
         let mut folders = folders::Open(self, folders);
-        let reach = reach::machine(vm, dir, drives, &self.iso_dir(), code, &accel)?;
+        let reach = Reach { cards: cards.groups(), ..reach::machine(vm, dir, drives, &self.iso_dir(), code, &accel)? };
         let nat = reach.nat.clone();
         let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach);
         cmd.current_dir(dir);
@@ -1222,13 +1268,15 @@ impl Manager {
         if e.menu.load(Ordering::SeqCst) {
             qemu::open_menu(&mut args);
         }
+        args.extend(cards.args());
         cmd.args(args)
             .args(more)
             .stdout(log.try_clone()?)
             .stderr(log)
             .seat(self.seat(vm));
-        if until.is_some() {
-            // Its guest does not run until it has a guard.
+        let devices = until.is_none() && !vm.devices.is_empty();
+        if until.is_some() || devices {
+            // Its guest does not run until it has a guard, or its devices: it may boot from one.
             cmd.arg("-S");
         }
         e.ha.expect(None);
@@ -1247,17 +1295,39 @@ impl Manager {
         *e.runtime.write().unwrap() = Some(rt);
         // From here on whoever clears it closes them.
         folders.1.clear();
+        e.devices.begin();
+        e.has_cards(cards);
         self.share_again();
 
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut patience = patience::Patience::new(pid, until.is_some());
+        e.start.set_aside(if cards.is_empty() { 0 } else { vm.settings.memory_mib });
         let failure = loop {
             if child.try_wait()?.is_some() {
                 let text = std::fs::read(&log_path).unwrap_or_default();
                 break format!("QEMU exited on startup: {}", String::from_utf8_lossy(&text).trim());
             }
             // By name: if its port was taken, whoever answers there may be another machine.
-            if e.qmp("query-name", None).await.is_ok_and(|v| v["name"] == process_name(vm.id)) {
-                if let Some(until) = until && let Err(err) = self.let_go(e, dir, pid, until).await {
+            let answers = {
+                let mut asked = std::pin::pin!(e.qmp("query-name", None));
+                loop {
+                    tokio::select! {
+                        r = &mut asked => break r.is_ok_and(|v| v["name"] == process_name(vm.id)),
+                        // It takes the question long before it can answer it.
+                        () = tokio::time::sleep(Duration::from_millis(200)) => if self.gives_up(e, &mut patience) {
+                            break false;
+                        }
+                    }
+                }
+            };
+            #[cfg(all(test, target_os = "linux"))]
+            let answers = answers && ha::tests::pretended(&self.data).is_none();
+            if answers && !e.start.is_called_off() {
+                e.start.set_aside(0);
+                if until.is_some() && let Err(err) = self.let_go(e, dir, pid).await {
+                    let _ = child.kill().await;
+                    break err.message;
+                }
+                if devices && let Err(err) = self.plug_devices(e, vm).await {
                     let _ = child.kill().await;
                     break err.message;
                 }
@@ -1275,9 +1345,34 @@ impl Manager {
                 self.refresh(e).await;
                 return Ok(());
             }
-            if Instant::now() > deadline {
-                let _ = child.kill().await;
-                break "QEMU did not answer after starting".to_string();
+            if self.gives_up(e, &mut patience) {
+                let (late, called_off) = (e.ha.is_late(), e.start.is_called_off());
+                if late || called_off {
+                    e.ha.expect(Some(if called_off { ha::Off::Asked } else { ha::Off::Ended }));
+                }
+                // Its guest has not run a single instruction. While its drive hangs not even the kernel can end it,
+                // but the order comes before anything else that it could do.
+                let _ = child.start_kill();
+                let ended = tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_ok();
+                #[cfg(all(test, target_os = "linux"))]
+                let ended = ended && ha::tests::pretended(&self.data) != Some(false);
+                if !ended {
+                    e.ha.stuck.store(pid, Ordering::SeqCst);
+                    let e2 = e.clone();
+                    #[cfg(all(test, target_os = "linux"))]
+                    let data = self.data.clone();
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                        #[cfg(all(test, target_os = "linux"))]
+                        while ha::tests::pretended(&data) == Some(false) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        e2.ha.stuck.store(0, Ordering::SeqCst);
+                    });
+                    self.clear_runtime(e, pid);
+                    return e.ha.require_unstuck();
+                }
+                break if called_off { patience::CALLED_OFF } else if late { ha::LATE } else { "QEMU did not answer after starting" }.to_string();
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
@@ -1290,11 +1385,12 @@ impl Manager {
         let e = self.entry(id)?;
         let was_waiting = self.cancel_autostart(id);
         e.guest.returning.store(false, Ordering::SeqCst);
+        let called_off = e.start.call_off();
         let _op = self.power_turn_of(&e).await?;
         e.require_not_handed()?;
         let rt = match e.runtime() {
             Some(rt) => rt,
-            None if was_waiting => return Ok(()),
+            None if was_waiting || called_off => return Ok(()),
             None => return Err(Error::conflict("The machine is already stopped")),
         };
         e.ha.expect(None);
@@ -1326,11 +1422,13 @@ impl Manager {
         let e = self.entry(id)?;
         let was_waiting = self.cancel_autostart(id);
         e.guest.returning.store(false, Ordering::SeqCst);
-        // An automatic start under way has to finish before we know whether it runs.
+        // A guest that has not run has nothing to close.
+        let called_off = e.start.call_off();
+        // A start under way has to finish before we know whether it runs.
         let runtime = { let _op = self.power_turn_of(&e).await?; e.runtime() };
         let pid = match runtime {
             Some(rt) => rt.pid,
-            None if was_waiting => return Ok(()),
+            None if was_waiting || called_off => return Ok(()),
             None => return Err(Error::conflict("The machine is already stopped")),
         };
         if self.leave(&e, pid, Duration::from_secs(60)).await? {

@@ -228,6 +228,9 @@ impl Manager {
             return Err(Error::bad("A machine without disks cannot be a template"));
         }
         self.require_unlinked(id)?;
+        if template {
+            vm.require_no_devices("Templates do not start")?;
+        }
         let mut vm = Vm { template, next: None, ..vm };
         if template {
             self.cancel_autostart(id);
@@ -281,7 +284,7 @@ impl Manager {
         door::whole_machine(&vm.settings)?;
         let _guard = self.create.lock().await;
         let id = self.pick_new_id(id)?;
-        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, detached: vec![], ..vm };
+        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, devices: vec![], detached: vec![], ..vm };
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;

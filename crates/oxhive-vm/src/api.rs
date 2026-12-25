@@ -3,6 +3,7 @@
 use crate::access_api;
 use crate::projects::{self, Bound, Size, Step};
 use crate::advice;
+use crate::balance;
 use crate::audit::note;
 use crate::audit_api;
 use crate::auth::{Auth, Login, SESSION_SECS, Second};
@@ -227,9 +228,11 @@ pub fn router(app: App) -> Router {
         .merge(crate::containers::router())
         .merge(watch::bridge())
         .merge(advice::bridge())
+        .merge(balance::bridge())
         .merge(ha_api::bridge())
         .merge(crate::folders_api::bridge())
         .merge(crate::care::bridge())
+        .merge(crate::devices::bridge())
         .merge(crate::downloads::bridge())
         .merge(crate::manager::shares::bridge())
         .merge(crate::logs::bridge())
@@ -317,9 +320,11 @@ pub fn router(app: App) -> Router {
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
         .route("/folders.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/folders.js"))))
+        .route("/balance.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/balance.js"))))
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
+        .route("/devices.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/devices.js"))))
         .route("/resources.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/resources.js"))))
         .route("/drives.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/drives.js"))))
         .route("/updates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/updates.js"))))
@@ -950,6 +955,7 @@ async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) 
         "start" if app.manager.is_protected(id) => ha_api::start(&app, id),
         "start" => app.run("start", vm, |m| async move { m.start(id).await }),
         "start-menu" => app.run("start", vm, |m| async move { m.start_with_menu(id).await }),
+        "start-without-devices" if !app.manager.is_protected(id) => app.run("start without its devices", vm, |m| async move { m.start_without_devices(id).await }),
         "stop" => app.run("force stop", vm, |m| async move { m.stop(id).await }),
         "shutdown" => app.run("shut down", vm, |m| async move { m.shutdown(id).await }),
         "reboot" => app.run("restart", vm, |m| async move { m.reboot(id).await }),

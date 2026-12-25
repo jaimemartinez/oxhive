@@ -36,7 +36,7 @@ Loopback only, `127.0.0.1:8701` by default, with `Authorization: Bearer <api.tok
 | Request | Body | Effect |
 |---|---|---|
 | `GET /healthz` | | `200` without a token; means the process is alive, not that there is quorum |
-| `GET /v1/cluster` | | Local status |
+| `GET /v1/cluster` | | Local status. `failures_tolerated` counts the nodes that answer this one now, `failures_tolerated_with_all` every one that votes, and `missing` names the difference |
 | `PUT /v1/nodes/{id}/maintenance` | `{"active":true}` | Changes maintenance |
 | `POST /v1/leases/{vm}` | `{"duration_ms":30000}` | Acquires the lease for this node |
 | `PUT /v1/leases/{vm}` | `{"epoch":12}` | Renews it |

@@ -41,8 +41,10 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /node/metrics", "The use of the node over a time: average and highest of each point, null if it was not measured"),
     ("GET /vms/{id}/metrics", "The use of the machine over a time: average and highest of each point, null if it was not measured"),
     ("GET /openapi.json", "This API, described in OpenAPI 3.1"),
-    ("GET /cluster", "The state of the cluster module"),
+    ("GET /cluster", "The state of the cluster module. `failures_tolerated` is how many more nodes may fail now, with the ones that answer; before, it was counted as if all of them did, which is now `failures_tolerated_with_all`. `missing` has the names of those that vote and do not answer"),
     ("GET /ha", "Which machines are protected, whether they could start on another node now and why not, and the state of the nodes"),
+    ("POST /ha/machines/{id}/places", "To which nodes a protected machine of this node could be moved now, and why not to the others. It changes nothing"),
+    ("POST /ha/machines/{id}/move", "Move a protected machine to another node, whichever node has it. It answers once it is written down: how it goes is the `wish` of the machine in `GET /ha`. The last one that failed stays in `failed_wish`, with its reason. It is not protected while it moves"),
     ("POST /ha/plan", "What emptying this node for maintenance would do, without doing it"),
     ("GET /networks", "The virtual networks and what they are waiting for. Only their names for whoever sees some machines"),
     ("POST /networks/preview", "What a change of the networks would do, without doing it"),
@@ -50,6 +52,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /networks/talks", "Who talks to whom, and how much. It is counted from the first question until a minute after the last one"),
     ("GET /modules", "The modules, as the supervisor sees them"),
     ("GET /drives", "The drives of the node and how they are, with the reason when it is not known"),
+    ("GET /devices", "The USB devices and the cards of the node: what each one is, where it is, the machine that has it, and why it cannot be given if it cannot"),
     ("GET /logs", "The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read"),
     ("GET /logs/report", "A text with the state and the logs of the node to send to somebody, without passwords, names or addresses"),
     ("GET /updates", "The installed version of Oxhive, the one that is ready and the last update, step by step"),
@@ -62,6 +65,13 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /https", "The HTTPS certificate of the node and, if an authority gives it, when it is asked for again and why it failed. Null without HTTPS"),
     ("POST /https/renew", "Ask the authority now, if the certificate is due"),
     ("GET /alerts", "The alerts under way, the silences and the destinations"),
+    ("GET /balance", "The rules between machines and whether each one is met, how busy each node is, and which move is worth it, with its reasons"),
+    ("PUT /balance/rules", "Replace all the rules between machines. It moves and stops nothing. Refused if they cannot be met at once; what they look like is in [their design](BALANCE.md)"),
+    ("POST /balance/rules/check", "What would happen with these rules: which ones are not met now, and what would stay off if a node failed. It changes nothing"),
+    ("PUT /balance/settings", "From how much work a move is advised"),
+    ("PUT /balance/way", "Whether the moves that are advised are only said, or also made by themselves, at any time or at certain hours"),
+    ("POST /balance/dismiss", "Put away an advised move for 30 days"),
+    ("POST /balance/restore", "Bring back every advised move that was put away"),
     ("GET /advice", "What will run out, what is wasted and what is not known yet, from the most important to the least"),
     ("GET /advice/costs", "What the node and each machine cost in a month, at the prices that were given"),
     ("GET /advice/report", "A table for a spreadsheet, in CSV"),
@@ -146,7 +156,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Other sites", &["/sites", "/plans"]),
     ("Images", &["/isos", "/imports", "/downloads"]),
     ("Storage and networks", &["/storage", "/shares", "/networks"]),
-    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
+    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/devices", "/logs", "/updates", "/https", "/cluster", "/ha", "/balance", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
     ("Capacity and costs", &["/advice"]),
     ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
@@ -374,7 +384,7 @@ impl Code {
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
         for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("folders_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+            ("advice.rs", "pub fn bridge()", "\n}"), ("balance.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("devices.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

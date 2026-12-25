@@ -610,7 +610,8 @@ impl Manager {
     #[allow(clippy::too_many_arguments)]
     async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, extra: Vec<(&'static str, Vec<u8>)>, rest: Option<&Rest>, since: Option<Arc<Since>>, kind: Kind, protect: Option<u64>, busy: Arc<Busy>) -> anyhow::Result<Backup> {
         let zeros = try_join_all((0..vm.disks.len()).map(|i| self.zeros(&address, i))).await?;
-        let mut config = serde_json::to_value(vm)?;
+        // Wherever it is restored, those may be of somebody else, or not there.
+        let mut config = serde_json::to_value(Vm { devices: vec![], ..vm.clone() })?;
         if let Some(r) = rest {
             config[AT_REST] = json!(r.is_ok());
         }
@@ -881,7 +882,7 @@ impl Manager {
             Some(id) => self.pick_id(Some(id))?,
             None => self.pick_id(Some(vm.id)).or_else(|_| self.pick_id(None))?,
         };
-        let mut vm = Vm { id, identity: None, address_of: vm.address_of.filter(|a| *a != id), next: None, detached: vec![], ..vm };
+        let mut vm = Vm { id, identity: None, address_of: vm.address_of.filter(|a| *a != id), next: None, devices: vec![], detached: vec![], ..vm };
         if id != original {
             // The machine it was copied from may still be here, and both would start with the node.
             vm.settings.autostart = None;

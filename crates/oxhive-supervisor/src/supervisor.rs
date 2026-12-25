@@ -1,6 +1,6 @@
 use crate::backoff::{Backoff, jitter};
 use crate::config::{Config, HealthUrl, Module, Policy};
-use crate::{http, logs::ModuleLog, note};
+use crate::{http, logs::ModuleLog, note, progress};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -33,6 +33,12 @@ pub struct ModuleStatus {
     pub pid: Option<u32>,
     /// Last healthz check; null if there is none or it has not run yet.
     pub healthy: Option<bool>,
+    /// Its last good answer (Unix seconds), or its start, if it does not answer but is seen to work.
+    #[serde(default)]
+    pub silent_since: Option<u64>,
+    /// With the above: one of its threads waits for a drive, so it could not end and is not restarted.
+    #[serde(default)]
+    pub waits_for_drive: bool,
     /// Starts after the first one.
     pub restarts: u64,
     /// Failures since the last healthy period.
@@ -106,6 +112,8 @@ impl Supervisor {
                 state: State::Starting,
                 pid: None,
                 healthy: None,
+                silent_since: None,
+                waits_for_drive: false,
                 restarts: 0,
                 failures: 0,
                 since: unix_now(),
@@ -184,7 +192,7 @@ impl Job {
                     update(&self.status, |s| s.pid = pid);
                     note(format_args!("[{name}] running (PID {})", pid.unwrap_or_default()));
                     let reason = self.watch(&mut child, &mut backoff, &mut stop).await;
-                    update(&self.status, |s| (s.pid, s.healthy) = (None, None));
+                    update(&self.status, |s| (s.pid, s.healthy, s.silent_since, s.waits_for_drive) = (None, None, None, false));
                     reason
                 }
                 Ok(Err(e)) => format!("could not start:{e:#}"),
@@ -244,11 +252,11 @@ impl Job {
     /// Watches the process until it ends, by itself or because we stop it.
     async fn watch(self: &Arc<Self>, child: &mut Child, backoff: &mut Backoff, stop: &mut watch::Receiver<bool>) -> String {
         // `Child::wait` would close stdin, which for the module is the order to stop.
-        let stdin = child.stdin.take();
+        let (stdin, pid) = (child.stdin.take(), child.id());
         let hung = tokio::select! {
             r = child.wait() => return ended(r),
             _ = stopped(stop) => None,
-            why = self.health(backoff) => Some(why),
+            why = self.health(pid, backoff) => Some(why),
             _ = self.rotate() => unreachable!("rotation never ends"),
         };
         update(&self.status, |s| s.state = State::Stopping);
@@ -276,7 +284,7 @@ impl Job {
     }
 
     /// Only returns if the module is hung.
-    async fn health(&self, backoff: &mut Backoff) -> String {
+    async fn health(&self, pid: Option<u32>, backoff: &mut Backoff) -> String {
         let p = &self.policy;
         let reset_after = Duration::from_secs_f64(p.reset_after_secs);
         let Some(HealthUrl { addr, path }) = &self.module.health_url else {
@@ -288,13 +296,15 @@ impl Job {
         let interval = Duration::from_secs_f64(p.health_interval_secs);
         let started = Instant::now();
         let (mut answered, mut failures, mut good_since) = (false, 0, None);
+        let (mut heard, mut heard_at, mut before) = (started, unix_now(), None);
         loop {
             // Checked more often at startup, to know soon that it is ready.
             sleep(if answered { interval } else { interval.min(Duration::from_millis(500)) }).await;
             match http::fetch(*addr, path, false, Duration::from_secs_f64(p.health_timeout_secs)).await {
                 Ok(_) => {
-                    (answered, failures) = (true, 0);
-                    update(&self.status, |s| (s.state, s.healthy) = (State::Running, Some(true)));
+                    (answered, failures, before) = (true, 0, None);
+                    (heard, heard_at) = (Instant::now(), unix_now());
+                    update(&self.status, |s| (s.state, s.healthy, s.silent_since, s.waits_for_drive) = (State::Running, Some(true), None, false));
                     if good_since.get_or_insert_with(Instant::now).elapsed() >= reset_after {
                         self.forget(backoff);
                     }
@@ -304,9 +314,25 @@ impl Job {
                     update(&self.status, |s| s.healthy = Some(false));
                     if answered || started.elapsed().as_secs_f64() > p.start_grace_secs {
                         failures += 1;
-                        if failures >= p.health_failures {
+                        // Asked by another thread: this one is of all of them.
+                        let now = tokio::task::spawn_blocking(move || pid.and_then(progress::of)).await.unwrap_or_default();
+                        let works = now.zip(before).is_some_and(|(n, b)| n.since(&b));
+                        before = now;
+                        if failures < p.health_failures {
+                            continue;
+                        }
+                        let silent = heard.elapsed().as_secs_f64();
+                        let waits = now.is_some_and(|n| n.waits);
+                        if !works || self.module.goes_first() {
                             return format!("healthz: {e:#}");
                         }
+                        if silent >= p.slow_secs && !waits {
+                            return format!("it was working, but it has not answered for {silent:.0} s; healthz: {e:#}");
+                        }
+                        if failures == p.health_failures {
+                            note(format_args!("[{}] slow: it has not answered for {silent:.0} s, but it is working", self.module.name));
+                        }
+                        update(&self.status, |s| (s.silent_since, s.waits_for_drive) = (Some(heard_at), waits));
                     }
                 }
             }

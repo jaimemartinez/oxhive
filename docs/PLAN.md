@@ -24,6 +24,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-shares` | Connects network drives (NFS, SMB, iSCSI, NVMe over TCP) for `oxhive-vm`, which has no privileges, and keeps them connected (Linux) | — |
 | `oxhive-folders` | Starts a confined `virtiofsd` for each folder of the node that a machine sees (Linux) | — |
 | `oxhive-node` | Reads what only root can for `oxhive-vm`: the health of the drives and the messages of the services (Linux). It changes nothing | — |
+| `oxhive-devices` | Gives USB devices and cards of the node to machines for `oxhive-vm`: takes them from the node, hands them over open and gives them back (Linux) ([design](DEVICES.md)) | — |
 | `oxhive-update` | Changes the version of the node module by module, and goes back by itself (Linux). It runs as root and only installs what a trusted key signed | — |
 | `oxhive-box` | Runs Linux containers for `oxhive-vm`, with images from registries, volumes, terminals and limits (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
@@ -31,6 +32,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-files` | Reads the files inside a disk without mounting it: ext2 to ext4, XFS, NTFS and FAT, in a process with nothing but a pipe | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
 | `oxhive-advice` | When things run out, what is wasted, what if and what each machine costs. It only reads ([design](ADVICE.md)) | `oxhive-placement` |
+| `oxhive-balance` | Rules between machines, and which move between nodes is worth it. It moves nothing by itself ([design](BALANCE.md)) | `oxhive-ha`, `oxhive-placement` |
 | `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
 
 ### Module contract
@@ -66,7 +68,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Done |
 | Compute | Guest agent | Shutdown, restart, addresses, clock after a pause, released space, and backups and snapshots with the file systems at rest. Nothing depends on it: what it says is limited, checked and shown as text | 4 | Done with Ubuntu 24.04 on KVM; not tested with Windows guests |
 | Compute | Changes while it runs | Disc, network cards, disks, more processors and memory, saying first what waits for the next start and why ([how](RUNNING.md)) | 5 | Done; processors and memory only on Linux nodes |
-| Compute | GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
+| Compute | USB devices and cards of the node | Chosen by name and by what they do; they come back alone after being unplugged, and a machine never starts in silence without one ([design](DEVICES.md)). Untested on real devices | 5 | In progress |
 | Compute | Confinement of each QEMU | Landlock and seccomp, with the level of each machine in sight ([how](CONFINEMENT.md)) | 4 | Done on Linux; tested on Ubuntu 24.04 with KVM |
 | Compute | Linux containers | Separate module (`oxhive-box`), always unprivileged, systems and OCI images. See [CONTAINERS.md](CONTAINERS.md) | 5 | Working, not yet tried in production |
 | Compute | Folders of the node inside a machine | [Only those that the node allows](FOLDERS.md), to be read unless said otherwise, each with a process that sees nothing else. What is lost with them is said where they are chosen. Not on ARM, not tried with Windows | 5 | In progress |
@@ -84,7 +86,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Network | Per-node and shared switches, VLANs | Intent-based networks. Machines use them from the web interface, on each node. Tried with two real machines. [Between paired nodes](NETWORKS.md), encrypted, with one definition; tried with namespaces, not yet with several real computers | 2 and 3 | In progress |
 | Network | Group-based firewall | Explains why something is allowed or blocked. Against false MACs, IPs and DHCP servers by default. On networks between nodes, groups span them | 2 and 3 | In progress |
 | Cluster | Membership and consensus | Losing quorum does not reboot machines | 2 | In progress |
-| Cluster | Placement and load balancing | Decides and explains; no flapping | 2 and 3 | In progress |
+| Cluster | Placement and load balancing | Decides and explains; no flapping ([how](BALANCE.md)) | 2 and 3 | In progress: rules between machines, and advice that a person accepts. It does not move by itself yet |
 | Cluster | Maintenance mode | A plan first, refused if unsafe; one machine at a time, and it can be cancelled ([how](HA.md#maintenance)) | 3 | Works through live migration between paired nodes, or shutting down and starting there. Tried with three real nodes on one computer; not between separate servers |
 | Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)). High availability leaves the disks where they are if both nodes see them | 4 | Done; tested with emulation on Windows and with KVM between two Linux servers. Without copying the disks, only between nodes on one computer |
 | Cluster | High availability | Leases with epochs and a deadline on each host, no double start ([how](HA.md)) | 4 | In progress: on Linux, for machines whose disks are all in a location that several nodes see, and without a TPM. Tried with real machines and three nodes on one computer: killing, freezing, upgrading and shutting down one, and cutting all of them at once; not with separate servers or a network drive |
@@ -131,7 +133,6 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 1 | Command line, and machines described in a file | One program for everything, with only the public API. The file says what must exist; it shows the difference first, and never deletes by surprise |
 | 2 | Change a running machine: processors, memory, disks, cards, ISO image. Remove a disk and attach it again | It says what applies now and what waits for a restart, with nothing lost in between |
 | 2 | Limits, guarantees and shares of processor, memory, disk and network; memory returned by the guest | By purpose (critical, normal, background) with numbers for whoever wants them. A guarantee that cannot be kept is refused |
-| 2 | GPU, PCI and USB devices | Chosen by name and by what they do, with what is lost (migration, snapshots) said before |
 | 2 | Processor level shared by several nodes | Found by itself, so that a machine can always move back |
 | 2 | Snapshots with memory, and suspending to disk | One action, with the disks at the same instant |
 | 2 | Snapshots on a schedule | With the same policy as backups, and never forgotten until the drive is full |

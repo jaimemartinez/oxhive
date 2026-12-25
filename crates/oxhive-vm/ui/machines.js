@@ -1,7 +1,7 @@
 // What a machine is called, how it is and what can be done with it. The same list of actions feeds
 // buttons, menus and the search.
 
-import { api, ask, attempt, date, duration, field, h, openDialog, plural, run, state, vmState } from "./lib.js";
+import { api, ask, attempt, bytes, date, duration, field, h, openDialog, pct, plural, run, state, vmState } from "./lib.js";
 import { why } from "./access.js";
 import { allow, can, everywhere, limitTo, me } from "./users.js";
 import { adopt, fleet, reached } from "./nodes.js";
@@ -10,6 +10,7 @@ import { menuWaits } from "./guest-tools.js";
 import { trimAction } from "./guest.js";
 import { templateActions } from "./templates.js";
 import { isArm } from "./arm.js";
+import { startWith } from "./devices.js";
 import { editSecurity } from "./security.js";
 import { backUp, ownBackups, unknownBackups } from "./backups.js";
 import { editVm, post } from "./settings.js";
@@ -63,7 +64,9 @@ export const leaving = (vm) => vm.status !== "stopped" && doing(vm, "shut down")
 export const returning = (vm) => doing(vm, "restart");
 /** Its automatic start has not come yet, or failed and will be tried again. */
 export const waiting = (vm) => vm.waiting && vm.status === "stopped";
-export const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (vm.unread ? state("failed", vm.status === "stopped" ? "Cannot be read" : "Running, but cannot be read") : vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
+/** With cards of the node, it does not start until all its memory is set aside. */
+const aside = (vm) => vm.status !== "stopped" && vm.aside && state("busy", `Setting ${bytes(vm.aside.total)} of memory aside, ${pct(100 * vm.aside.done / vm.aside.total)}`);
+export const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (aside(vm) || null) ?? (vm.unread ? state("failed", vm.status === "stopped" ? "Cannot be read" : "Running, but cannot be read") : vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
 
 /** Each one is { label, icon, run, danger, why }: `why` is what keeps it from being done now. */
 export function actions(vm) {
@@ -80,7 +83,7 @@ function actionsHere(vm) {
   const still = vm.template ? "It is a template" : live && "Shut it down first";
   return allow({
     ...(paused ? { start: { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) } }
-      : !live && { start: { label: "Start", icon: "play", why: vm.template && "Templates do not start: make a machine from it", run: () => attempt(power(vm, "start")) },
+      : !live && { start: { label: "Start", icon: "play", why: vm.template && "Templates do not start: make a machine from it", run: () => attempt(startWith(vm, () => power(vm, "start"))) },
         menu: { label: "Start in its boot menu", icon: "list", why: vm.template && "Templates do not start: make a machine from it", run: () => attempt((async () => { await power(vm, "start-menu"); menuWaits(vm); go(vm.href); })()) } }),
     ...(live && {
       ...(!paused && {

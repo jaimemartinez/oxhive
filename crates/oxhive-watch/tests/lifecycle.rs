@@ -135,7 +135,7 @@ fn what_was_asked_for_is_not_an_alert() {
 #[test]
 fn a_flapping_condition_makes_no_noise() {
     let mut l = Lab::new(vec![vm("running")]);
-    let module = |healthy, failures| Module { name: "net".into(), state: "running".into(), healthy: Some(healthy), restarts: 1, failures, last_exit: Some("code 1".into()) };
+    let module = |healthy, failures| Module { name: "net".into(), state: "running".into(), healthy: Some(healthy), restarts: 1, failures, silent_since: None, waits_for_drive: false, last_exit: Some("code 1".into()) };
     for i in 0..200 {
         l.obs.supervisor = Reading::Ok(vec![module(i % 3 != 0, 1)]);
         l.pass(15);
@@ -274,6 +274,42 @@ fn a_stop_can_be_accepted() {
 }
 
 #[test]
+fn a_machine_whose_disk_is_open_elsewhere_is_told() {
+    let mut l = Lab::new(vec![vm("stopped")]);
+    l.pass(60);
+    assert!(l.firing().is_empty());
+    l.status("disk-locked");
+    l.pass(90);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "started")]]);
+    assert!(l.engine.accept("vm_stopped:100", l.obs.at).is_err(), "nobody stopped it");
+    l.status("disk-silent");
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    l.status("running");
+    l.pass(60);
+    assert!(l.firing().is_empty());
+}
+
+#[test]
+fn a_machine_that_stops_again_and_again_is_told_although_it_runs() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.feed().vms[0].crashes = 2;
+    l.pass(60);
+    assert!(l.firing().is_empty());
+    l.feed().vms[0].crashes = 3;
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    // It goes on another node, and here nobody has asked for anything.
+    l.status("stopped");
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    l.feed().vms[0].crashes = 0;
+    l.pass(60);
+    assert!(l.firing().is_empty());
+}
+
+#[test]
 fn a_deleted_machine_ends_its_alert() {
     let mut l = Lab::new(vec![vm("running")]);
     l.status("stopped");
@@ -385,7 +421,7 @@ fn backups_missing_damaged_and_unreachable() {
 fn nodes() {
     let mut l = Lab::new(vec![]);
     let peer = |id, up, maintenance| Peer { id, name: format!("n{id}"), address: "a:1".into(), maintenance, up };
-    l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Default::default(), nodes: vec![peer(1, true, false), peer(2, false, false), peer(3, false, true)] });
+    l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Default::default(), nodes: vec![peer(1, true, false), peer(2, false, false), peer(3, false, true)], ..Default::default() });
     l.pass(300);
     assert_eq!(l.firing(), ["node:2"], "one in maintenance is expected to go away");
 }
@@ -394,7 +430,7 @@ fn nodes() {
 fn a_majority_that_does_not_save() {
     let mut l = Lab::new(vec![]);
     let say = |l: &mut Lab, quorum, saves: Option<bool>, secs| {
-        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum, consensus: Consensus { disk_ms: saves.map(|_| 100), saves }, nodes: vec![] });
+        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum, consensus: Consensus { disk_ms: saves.map(|_| 100), saves }, ..Default::default() });
         l.pass(secs);
         (l.firing().len(), render(&l.engine, Some(&l.obs), l.obs.at))
     };
@@ -408,12 +444,41 @@ fn a_majority_that_does_not_save() {
     assert!(firing == 0 && !page.contains("cluster_saves"), "an older module does not tell it");
 }
 
+#[test]
+fn a_cluster_that_stands_no_more_failures() {
+    let mut l = Lab::new(vec![]);
+    // (id, in maintenance, answers)
+    let pass = |l: &mut Lab, now, all, nodes: &[(u64, bool, bool)], secs| {
+        let peers: Vec<_> = nodes.iter().map(|(id, maintenance, _)| Peer { id: *id, name: format!("n{id}"), address: "a:1".into(), maintenance: *maintenance, up: true }).collect();
+        let missing = nodes.iter().filter(|n| !n.2).map(|n| format!("n{}", n.0)).collect();
+        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, failures_tolerated: now, failures_tolerated_with_all: all, missing, nodes: peers, ..Default::default() });
+        l.pass(secs);
+        l.firing()
+    };
+    let (well, off, planned) = ([(2, false, true), (3, false, true)], [(2, false, true), (3, false, false)], [(2, false, true), (3, true, false)]);
+    let margin = ["cluster_margin:nodes"];
+    assert!(pass(&mut l, 1, Some(1), &well, 300).is_empty());
+    assert!(pass(&mut l, 0, Some(1), &off, 30).is_empty(), "a node that restarts is no news");
+    assert_eq!(pass(&mut l, 0, Some(1), &off, 60), margin);
+    assert!(pass(&mut l, 1, Some(1), &well, 90).is_empty());
+    // An update, one by one.
+    for _ in 0..4 {
+        assert!(pass(&mut l, 0, Some(1), &planned, 1200).is_empty());
+        assert!(pass(&mut l, 0, Some(1), &[(2, true, false), (3, false, true)], 1200).is_empty());
+    }
+    assert_eq!(pass(&mut l, 0, Some(1), &planned, 2000), margin, "one that stays off is told");
+    assert!(pass(&mut l, 1, Some(1), &[(2, false, true), (3, true, true)], 90).is_empty(), "in maintenance, and it answers");
+    assert!(pass(&mut l, 1, Some(2), &off, 300).is_empty(), "of five, one more may fail");
+    assert!(pass(&mut l, 0, Some(0), &off, 300).is_empty(), "two nodes never stand any");
+    assert!(pass(&mut l, 0, None, &well, 300).is_empty(), "an older module does not tell it");
+}
+
 /// It is told while the machines are still safe, also when every change is saved in time.
 #[test]
 fn a_disk_that_is_too_slow_for_the_cluster() {
     let mut l = Lab::new(vec![]);
     let pass = |l: &mut Lab, disk_ms: Option<u64>, secs| {
-        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Consensus { disk_ms, saves: Some(true) }, nodes: vec![] });
+        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Consensus { disk_ms, saves: Some(true) }, ..Default::default() });
         l.pass(secs);
         l.firing()
     };
@@ -481,7 +546,7 @@ fn the_page_follows_the_format() {
     let mut l = Lab::new(vec![Vm { name: "a\"b\\c\nd".into(), started: Some(7), cpu_percent: 25.0, ..vm("running") }, Vm { id: 101, ..vm("unknown") }]);
     let at = l.obs.at;
     l.feed().backups.as_mut().unwrap().vms.insert(100, VmBackups { good: 2, damaged: 0, last_good: Some(at - 50), last_ok: true });
-    l.obs.supervisor = Reading::Ok(vec![Module { name: "vm".into(), state: "running".into(), healthy: Some(true), restarts: 3, failures: 0, last_exit: None }]);
+    l.obs.supervisor = Reading::Ok(vec![Module { name: "vm".into(), state: "running".into(), healthy: Some(true), restarts: 3, failures: 0, silent_since: None, waits_for_drive: false, last_exit: None }]);
     let page = render(&l.engine, Some(&l.obs), at);
     for line in [
         r#"oxhive_vm_info{vm="100",name="a\"b\\c\nd"} 1"#,

@@ -30,6 +30,7 @@ documents every option. Without destinations, alerts only show in the interface.
 | `drive_failing` | A drive says that it is failing, or that it has no spare space left, or only lets itself be read. See [DRIVES.md](../../docs/DRIVES.md) | At once |
 | `drive_worn` | A drive with sectors that it cannot read, errors that it could not correct, or 90% of its life used. It ends after an hour without it | 1 min |
 | `cluster_disk` | The disk of this node takes 0.25 s or more for each write of the cluster. Somewhere between 0.4 and 1 s, protected machines begin to be stopped when the leader of the cluster fails; see [`docs/HA.md`](../../docs/HA.md) | 1 min |
+| `cluster_margin` | A node that votes does not answer, and if one more fails there is no majority. If the only ones that are off are in maintenance it waits for 30 minutes, and says since when they are | 1 min |
 | `no_data` | `oxhive-vm`, the supervisor or the cluster do not answer | 2 min |
 
 - One message when it starts and one when it ends. What starts or ends within 30 seconds

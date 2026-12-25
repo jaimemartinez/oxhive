@@ -1,6 +1,7 @@
 pub mod access;
 pub mod access_api;
 pub mod advice;
+pub mod balance;
 pub mod agent;
 pub mod api;
 #[cfg(test)]
@@ -14,6 +15,7 @@ pub mod confine;
 pub mod containers;
 pub mod vpn;
 pub mod vpn_api;
+pub mod devices;
 pub mod disc;
 pub mod directory;
 pub mod directory_api;

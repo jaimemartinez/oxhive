@@ -6,6 +6,7 @@ mod pack;
 mod place;
 mod rebalance;
 pub mod reason;
+pub mod rules;
 mod state;
 
 pub use maintenance::{MaintenanceReply, MaintenanceRequest, maintenance};

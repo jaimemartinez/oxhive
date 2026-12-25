@@ -5,6 +5,13 @@ import { EDIT, RESTART, guide, off, onLinux } from "./steps.js";
 import { table } from "./widgets.js";
 import { everywhere } from "./users.js";
 
+/** What it can stand now and, if some are missing, with all of them. */
+const standing = (d) => {
+  const all = d.failures_tolerated_with_all ?? d.failures_tolerated;
+  return !d.quorum || all === d.failures_tolerated ? `tolerates ${plural(all, "failure")}${d.quorum ? "" : " when all its nodes answer"}`
+    : `${d.failures_tolerated ? `now tolerates ${plural(d.failures_tolerated, "failure")}` : "now tolerates no failure"}, and ${all} when all its nodes answer`;
+};
+
 export function clusterPage(S) {
   const title = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("div");
   let shown = "";
@@ -52,7 +59,7 @@ export function clusterPage(S) {
             "It is not needed to manage several nodes from one place, nor to move machines between them: pairing them is enough.", null, h("a", { class: "btn", href: "#/nodes" }, "Pair nodes"), everywhere("administrator") && btn("How to make a cluster…", form, "plain"))]
             : [off("The cluster service is not answering", c.message, "The machines on this node are not affected.")]));
       }
-      title.textContent = kind === "ok" ? `${d.quorum ? "Has quorum" : "No quorum"}, ${plural(d.nodes.length, "node")}, tolerates ${plural(d.failures_tolerated, "failure")}` : "";
+      title.textContent = kind === "ok" ? `${d.quorum ? "Has quorum" : "No quorum"}, ${plural(d.nodes.length, "node")}, ${standing(d)}` : "";
       const warnings = d?.warnings ?? [];
       if (notes.dataset.key !== warnings.join()) { notes.dataset.key = warnings.join(); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
       if (kind === "ok") { nodes.set(d.nodes); leases.set(d.leases); }
@@ -61,6 +68,9 @@ export function clusterPage(S) {
 }
 
 const MODULE = { running: ["running", "Running"], starting: ["busy", "Starting"], backoff: ["busy", "Restarting"], failed: ["failed", "Failed"], stopping: ["busy", "Stopping"], stopped: ["stopped", "Stopped"] };
+/** For how long it has not answered, although it is seen to work. */
+const silent = (m) => (m.silent_since ? Math.max(0, Math.round((Date.now() / 1000 - m.silent_since) / 5) * 5) : null);
+
 export function modulesPage(S) {
   const out = h("div");
   let shown = "";
@@ -68,7 +78,7 @@ export function modulesPage(S) {
     label: "Services", id: (m) => m.name, sort: "name",
     columns: [
       { id: "name", label: "Service", value: (m) => m.name },
-      { id: "state", label: "State", value: (m) => (MODULE[m.state] ?? ["", m.state])[1], sig: (m) => `${m.state} ${m.healthy}`, cell: (m) => (m.state === "running" && m.healthy === false ? state("warn", "Not answering") : state(...(MODULE[m.state] ?? ["busy", m.state]))) },
+      { id: "state", label: "State", value: (m) => (MODULE[m.state] ?? ["", m.state])[1], sig: (m) => `${m.state} ${m.healthy} ${silent(m)} ${m.waits_for_drive}`, cell: (m) => (silent(m) !== null ? state("warn", m.waits_for_drive ? `Waiting for a drive for ${silent(m)} s: it is not restarted, because it could not end. Look at the drives of this node` : `Slow: it has not answered for ${silent(m)} s`) : m.state === "running" && m.healthy === false ? state("warn", "Not answering") : state(...(MODULE[m.state] ?? ["busy", m.state]))) },
       { id: "restarts", label: "Restarts", num: true, value: (m) => m.restarts },
       { id: "since", label: "Since", hide: "narrow", value: (m) => m.since, cell: (m) => date(m.since) },
       { id: "pid", label: "Process", num: true, hide: "medium", value: (m) => m.pid ?? "–" },

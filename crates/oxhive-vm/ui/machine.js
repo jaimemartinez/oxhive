@@ -8,7 +8,8 @@ import { createConsole } from "./console.js";
 import { beyond, can, everywhere } from "./users.js";
 import { movePanel } from "./migrate.js";
 import { folderPanel } from "./folders.js";
-import { adopt, reached, whereItWent } from "./nodes.js";
+import { adopt, fleet, reached, whereItWent } from "./nodes.js";
+import { guarded, stoppedText } from "./ha.js";
 import { cardLines } from "./networks.js";
 import { systemLines } from "./guest.js";
 import { isWindows, preparedLines } from "./guest-tools.js";
@@ -18,6 +19,7 @@ import { confinementLines, securityLines } from "./security.js";
 import { snapshotsPanel } from "./snapshots.js";
 import { awayNote, awayText, editReplica, lagState } from "./replicas.js";
 import { backupMenu, checked, claim, earlierBackups, ownBackups, progress, unknownBackups } from "./backups.js";
+import { devicePanel, devicesKey } from "./devices.js";
 import { attachDisk, attachTo, deleteDetached, detachDisk, discDialog, diskNumber, takers, unsettledNotes } from "./change.js";
 import { isolatedNotes } from "./looks.js";
 import { restoredKey, restoredNotes } from "./putback.js";
@@ -92,11 +94,15 @@ export function vmPage(S, id, show) {
   const move = movePanel(), part = resourcePanel(() => find()), shared = folderPanel(() => find());
   const system = h("section", { class: "panel" });
   let systemKey = "";
-  const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = snapshotsPanel(S, id);
+  const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = snapshotsPanel(S, id), devices = h("section", { class: "panel" });
   let last = "", links = null, linkKey = "";
   const find = () => S.vms.find((v) => v.id === id);
   const panel = (title, action) => h("header", {}, h("h2", {}, title), action);
   const lines = (pairs) => h("dl", {}, pairs.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v))));
+
+  /** Any node of the cluster may be the one that saw it. */
+  const stoppedOf = (vm) => fleet.list().map((N) => reached(N) && stoppedText(guarded(N, vm.identity))).find(Boolean);
+  const stoppedNotes = (vm) => { const t = stoppedOf(vm); return t ? [h("li", { class: "plain" }, `${t}.`)] : []; };
 
   function draw(vm) {
     const s = vm.settings, off = vm.status === "stopped" && !vm.template, a = actions(vm);
@@ -107,7 +113,7 @@ export function vmPage(S, id, show) {
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm, false)));
     const fix = vm.problem && cure(vm), next = changes(vm), whys = [...(vm.problem ? [h("li", { class: "bad" }, vm.problem, fix && h("div", { class: "line" }, btn(fix.label, fix.run, "", { why: fix.why })))] : []), ...(vm.unread ? [h("li", { class: "bad" }, h("p", {}, `${vm.unread.why}.`), h("p", {}, `${vm.unread.cure}. Until then ${off ? "it does not start" : "it goes on running"}, and nothing of it is changed or deleted. It comes back by itself once its files can be read.`), h("p", {}, h("code", {}, vm.unread.file)), h("p", {}, "What is shown here is what could be known of it."))] : []), ...(next.length ? [h("li", { class: "plain" }, h("p", {}, `${off ? "It will start with" : "From its next start"}: ${next.join(", ")}.`),
       h("div", { class: "line" }, !off && btn("Restart now", () => ask(`Restart ${s.name}`, "Its system is asked to shut down, and it starts again with the new settings.", "Restart", a.reboot.run), "plain", { why: a.reboot?.why ?? (!a.reboot && "Resume it first") }), btn("Forget the change", () => attempt(dropNext(vm)), "plain", { why: a.edit.why })))] : []), ...unsettledNotes(vm)];
-    why.replaceChildren(...whys, ...isolatedNotes(vm), ...restoredNotes(vm));
+    why.replaceChildren(...whys, ...stoppedNotes(vm), ...isolatedNotes(vm), ...restoredNotes(vm));
     note.hidden = !s.note;
     note.replaceChildren(panel("Note"), h("p", { class: "note" }, s.note ?? ""));
     about.textContent = [`Machine ${id}${S.base ? ` on ${S.name}` : ""}`, ...(s.tags ?? [])].join(", ");
@@ -137,6 +143,9 @@ export function vmPage(S, id, show) {
       { label: "Attach to another…", icon: "open", why: diskBusy(vm) || (!takers(vm).length && "There is no other machine on this node whose disks you may change"), run: () => attachTo(vm, x) },
       { label: "Delete…", icon: "trash", danger: true, why: diskBusy(vm), run: () => deleteDetached(vm, x) },
     ];
+    const given = devicePanel(S, vm);
+    devices.hidden = !given;
+    devices.replaceChildren(...(given ?? []));
     const loose = vm.detached ?? [];
     disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { why: !can("administrator", "vm-configure", id) ? beyond("administrator") : vm.unread ? "Its files cannot be read" : vm.template ? "Turn it back into a machine first" : (!off && isArm(s) && "Shut it down first: machines for ARM only change this when they start") || older || vm.disks.length >= 5 && "It already has 5 disks, the most a machine can have" })),
       vm.disks.length ? h("ul", {}, vm.disks.map((d, i) => h("li", {}, h("span", { class: "grow" }, `Disk ${n(i)}`, h("small", {}, small(d))), h("span", { class: "num" }, `${d.size_gib} GiB`),
@@ -193,7 +202,7 @@ export function vmPage(S, id, show) {
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), about), tools), why,
-      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, part.el, shared.el, disks, snaps.el, copies))],
+      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, part.el, shared.el, disks, devices, snaps.el, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
@@ -212,7 +221,7 @@ export function vmPage(S, id, show) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`${url}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.unread, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, vm.numbers, vm.detached, vm.changes, vm.unsettled, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+      const key = JSON.stringify([restoredKey(vm), stoppedOf(vm), devicesKey(vm), vm.aside, vm.protected, vm.isolated, S.state, S.limit, vm.unread, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, vm.numbers, vm.detached, vm.changes, vm.unsettled, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawSystem(vm);
       part.update(vm, reached(S));

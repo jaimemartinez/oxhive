@@ -6,10 +6,11 @@
 use crate::clock::Ms;
 use crate::core::{Action, Core, Done, Reply, Weak};
 use crate::driver::{Ask, Failure, Got, Local, Off, State};
-use crate::model::{Answer, COORDINATOR, Left, Machine, Settings, Wanted, machine_key, node_key};
+use crate::model::{Answer, COORDINATOR, Ends, Left, Locked, Machine, Progress, Settings, Wanted, Wish, machine_key, node_key};
 use crate::shared::{Capacity, Consensus, Heard, LeaseView, NodeView, Record, Say, Snapshot};
 use crate::simulated::{Host, hand_over, machine};
 use oxhive_cluster::model::{Command, Data, NodeSpec, Outcome, PublicKey};
+use oxhive_placement::rules::{self, Book, Kind, Rule};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -43,6 +44,8 @@ enum Broken {
     SuspendedClock,
     /// The VM manager looks at the number of a machine and not at whose it is.
     Numbers,
+    /// Nodes go on with the first rules between machines, whatever is written later.
+    OldRules,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +86,8 @@ enum Ev {
     Person,
     Enter(usize),
     Autostart(usize),
+    Rules,
+    Wish,
     Calm,
 }
 
@@ -140,6 +145,16 @@ pub struct World {
     broken: Option<Broken>,
     weak: Option<Weak>,
     settings: Settings,
+    /// Its own chance, so that the stories without rules are the same as before there were any.
+    rules: Option<Rng>,
+    /// The same for the moves that people ask for.
+    wishes: Option<Rng>,
+    /// How many of them were done, and how many were not.
+    pub wished: (u64, u64),
+    /// When each record last changed.
+    changed: HashMap<String, u64>,
+    /// Machines that a rule kept off at some moment.
+    pub kept_off: u64,
     trace: Option<Vec<String>>,
     wrong: Option<String>,
     pub starts: u64,
@@ -191,6 +206,11 @@ impl World {
             broken,
             weak,
             settings,
+            rules: None,
+            wishes: None,
+            wished: (0, 0),
+            changed: HashMap::new(),
+            kept_off: 0,
             trace: trace.then(Vec::new),
             wrong: None,
             starts: 0,
@@ -334,7 +354,7 @@ impl World {
             self.wrong.get_or_insert(e);
         }
         if let Action::Shared(Say::Put { key, value: Some(v), expect }) = &action
-            && let Some(e) = self.gone_for_itself(n, key, v, *expect)
+            && let Some(e) = self.gone_for_itself(n, key, v, *expect).or_else(|| self.given_to_the_gone(n, key, v, *expect)).or_else(|| self.against_the_rules(n, key, v, *expect))
         {
             self.wrong.get_or_insert(e);
         }
@@ -386,7 +406,12 @@ impl World {
             voter: !self.silent.contains(&x.id),
         });
         let leases = node.data.leases.values().map(|l| LeaseView { vm: l.vm.clone(), node: l.node, epoch: l.epoch, renewed: l.renewed });
-        let records = node.data.records.iter().map(|(k, r)| (k.clone(), Record { value: r.value.clone(), version: r.version }));
+        let old = self.log.iter().filter(|_| self.broken == Some(Broken::OldRules)).find_map(|c| match c {
+            Command::Record { key, value, .. } if key == rules::RECORD => value.clone(),
+            _ => None,
+        });
+        let value = |k: &str, v: &String| old.clone().filter(|_| k == rules::RECORD).unwrap_or_else(|| v.clone());
+        let records = node.data.records.iter().map(|(k, r)| (k.clone(), Record { value: value(k, &r.value), version: r.version }));
         Snapshot {
             id: node.id,
             quorum: self.leader.is_some_and(|l| self.linked(n, l)),
@@ -485,6 +510,7 @@ impl World {
     fn append(&mut self, l: usize, command: Command) -> (u64, Outcome) {
         self.apply(l, self.log.len() as u64);
         self.check_delete(l, &command);
+        self.note_change(l, &command);
         let index = self.log.len() as u64 + 1;
         if !matches!(command, Command::Renew { .. }) {
             self.say(|| format!("{index}: {command:?}"));
@@ -496,6 +522,126 @@ impl World {
             self.at(wait, Ev::Applied(o, index));
         }
         (index, outcome)
+    }
+
+    fn book(data: &Data) -> Book {
+        data.records.get(rules::RECORD).map(|r| Book::read(&r.value).unwrap()).unwrap_or_default()
+    }
+
+    /// The rule that forbids `id` on `node`, with where each machine runs or is assigned by now. Only what has
+    /// been so for `settled` counts: whoever decides may not know the rest yet. It is worked out here on
+    /// purpose, without what the decisions use.
+    fn forbidden(&self, data: &Data, id: u32, node: u64, settled: u64) -> Option<String> {
+        let old = |key: &str| self.changed.get(key).is_none_or(|t| t + settled <= self.t);
+        if !old(rules::RECORD) {
+            return None;
+        }
+        let me = format!("uuid-{id}");
+        let there = |o: &str| {
+            let o: u32 = o.strip_prefix("uuid-").unwrap().parse().unwrap();
+            let Some(r) = data.records.get(&machine_key(o)) else {
+                // One that is not protected is only known by what its node tells, a while later: it counts
+                // to judge whether another could run, and not to call a move wrong.
+                return settled == 0 && self.copies(o) == [node];
+            };
+            if !old(&machine_key(o)) {
+                return false;
+            }
+            let m: Machine = serde_json::from_str(&r.value).unwrap();
+            // The node where it counts has to be there to be an obstacle.
+            m.wanted == Wanted::Running && !m.gave_up && !m.leaving && m.target == Some(node) && self.copies(o) == [node]
+        };
+        Self::book(data).rules.into_iter().find(|r| {
+            r.must && r.machines.contains_key(&me) && match r.kind {
+                Kind::Together => false,
+                Kind::Apart => r.machines.keys().any(|o| *o != me && there(o)),
+                Kind::Only => !r.nodes.contains(&node),
+                Kind::Never => r.nodes.contains(&node),
+            }
+        }).map(|r| r.name)
+    }
+
+    fn count_wishes(&mut self, l: usize, key: &str, value: Option<&str>) {
+        let how = |v: Option<&str>| v.filter(|_| key.starts_with("ha-vm-")).and_then(|v| serde_json::from_str::<Machine>(v).ok()?.wish).map(|w| w.state);
+        let before = how(self.nodes[l].data.records.get(key).map(|r| r.value.as_str()));
+        match how(value) {
+            Some(Progress::Done) if before != Some(Progress::Done) => self.wished.0 += 1,
+            Some(Progress::Failed) if before != Some(Progress::Failed) => self.wished.1 += 1,
+            _ => {}
+        }
+    }
+
+    /// Nobody but a person puts a machine where a rule that must be met says no. It is looked at when it is written.
+    /// A copy may be carried out 40 s later, against rules written meanwhile, and that is accepted: the record it changes
+    /// has to be the same, the lease still keeps it from running twice, and it is as if the rule had come after it.
+    fn against_the_rules(&self, who: usize, key: &str, value: &str, expect: u64) -> Option<String> {
+        self.rules.as_ref()?;
+        let data = &self.nodes.iter().max_by_key(|n| n.applied)?.data;
+        let before = data.records.get(key).filter(|r| r.version == expect)?;
+        let read = |v: &str| serde_json::from_str::<Machine>(v).ok().filter(|_| key.starts_with("ha-vm-"));
+        let (b, a) = (read(&before.value)?, read(value)?);
+        let id: u32 = key.rsplit('-').next()?.parse().ok()?;
+        // Where it was found running, or that it left some time ago for where it was allowed then, is no decision.
+        let left = |n: u64| self.hosts[&(who as u64 + 1)].machines.get(&id).is_some_and(|l| l.state == State::Moved { to: n });
+        let told = |n: u64| a.target == b.target || a.target == b.moving || runs(&self.hosts[&n], id) || left(n);
+        let n = a.moving.filter(|_| a.moving != b.moving).or(a.target.filter(|n| !told(*n)))?;
+        let rule = self.forbidden(data, id, n, 30_000)?;
+        Some(format!("machine {id} goes to node {n} against {rule}"))
+    }
+
+    fn note_change(&mut self, l: usize, command: &Command) {
+        let Command::Record { key, value, expect } = command else { return };
+        self.count_wishes(l, key, value.as_deref());
+        if self.rules.is_some() && self.nodes[l].data.records.get(key).map_or(0, |r| r.version) == *expect {
+            self.changed.insert(key.clone(), self.t);
+        }
+    }
+
+    /// Somebody asks any node to move a machine.
+    fn ask_a_move(&mut self) {
+        let Some(mut rng) = self.wishes.take() else { return };
+        let nodes = self.nodes.len() as u64;
+        let (n, id, to, restart) = (rng.range(0, nodes - 1) as usize, rng.range(1, MACHINES.into()) as u32, rng.range(1, nodes), rng.one_in(2));
+        let now = self.clock(n);
+        if !self.nodes[n].asleep && let Some(Ok(say)) = self.nodes[n].ha.as_ref().map(|c| c.move_to(id, to, restart, "ana", now)) {
+            self.say(|| format!("ana on n{} moves {id} to n{to}, restart {restart}", n + 1));
+            self.ask(n, Action::Shared(say));
+        }
+        if !self.calm {
+            let wait = rng.range(1_000, 12_000);
+            self.at(wait, Ev::Wish);
+        }
+        self.wishes = Some(rng);
+    }
+
+    /// Somebody writes other rules.
+    fn write_rules(&mut self) {
+        let Some(mut rng) = self.rules.take() else { return };
+        let nodes = self.nodes.len() as u64;
+        let list = (0..rng.range(0, 4)).map(|i| {
+            let kind = [Kind::Together, Kind::Apart, Kind::Only, Kind::Never][rng.range(0, 3) as usize];
+            let mut machines = BTreeSet::new();
+            while machines.len() < 2 {
+                machines.insert(rng.range(1, MACHINES.into()));
+            }
+            let places = matches!(kind, Kind::Only | Kind::Never);
+            Rule {
+                id: format!("r{i}"), name: format!("r{i}"), kind, must: !rng.one_in(3),
+                machines: machines.into_iter().map(|m| (format!("uuid-{m}"), format!("m{m}"))).collect(),
+                nodes: if places { [rng.range(1, nodes), rng.range(1, nodes)].into() } else { BTreeSet::new() },
+            }
+        });
+        let value = Some(Book { rules: list.collect() }.write().unwrap());
+        // Before writing them, or the check would not note when they changed.
+        let wait = rng.range(5_000, 60_000);
+        self.rules = Some(rng);
+        if let Some(l) = self.leader.filter(|l| self.majority(*l) && !self.stuck) {
+            let expect = self.nodes[l].data.records.get(rules::RECORD).map_or(0, |r| r.version);
+            self.append(l, Command::Record { key: rules::RECORD.into(), value, expect });
+        }
+        if !self.calm {
+            self.at(wait, Ev::Rules);
+        }
     }
 
     /// Whoever sees that the protection is gone may start it by hand wherever they like.
@@ -592,7 +738,9 @@ impl World {
             }
         }
         self.set_deadlines(n);
-        let wait = self.rng.range(1, 30);
+        // That one goes on is only said after a while.
+        let late = matches!(ask, Ask::Start { id, .. } if self.hosts[&(n as u64 + 1)].is_starting(*id, now));
+        let wait = self.rng.range(1, 30) + if late { 5_000 } else { 0 };
         self.at(wait, Ev::Answer(op.id, Reply::Driver(r)));
     }
 
@@ -705,6 +853,8 @@ impl World {
         self.dying.retain(|(h, _), _| *h != n);
         let forget = self.rng.one_in(2);
         let host = self.hosts.get_mut(&(n as u64 + 1)).unwrap();
+        // They ended with it, and its next clock is another one.
+        host.ready.clear();
         if forget {
             host.closed.clear();
         }
@@ -761,6 +911,9 @@ impl World {
                 let id = self.rng.range(1, EXTRA.into()) as u32;
                 if !self.nodes[n].asleep {
                     self.guest_off(n, id, 0, Off::Crashed);
+                    if long.is_multiple_of(3) && let Some(l) = self.hosts.get_mut(&(n as u64 + 1)).unwrap().machines.get_mut(&id) {
+                        l.starved = l.state == State::Off { why: Off::Crashed };
+                    }
                 }
             }
             _ => {
@@ -840,6 +993,7 @@ impl World {
         let host = self.hosts.get_mut(&(n as u64 + 1)).unwrap();
         if let Some(l) = host.machines.get_mut(&id).filter(|l| !l.identity.starts_with("mine-") && !l.marked && matches!(l.state, State::Off { .. })) {
             l.state = State::Running { until: None };
+            host.ready.remove(&id);
             self.say(|| format!("n{} machine {id} started by hand", n + 1));
         }
     }
@@ -933,6 +1087,19 @@ impl World {
         gone.then(|| format!("n{} takes itself for gone and gives away {key}: {had:?}, {value}", n + 1))
     }
 
+    /// What moves away because its node is gone cannot go to one that is gone too, for whoever decides it.
+    fn given_to_the_gone(&self, n: usize, key: &str, value: &str, expect: u64) -> Option<String> {
+        if !matches!(self.weak, None | Some(Weak::GiveToTheGone)) || !key.starts_with("ha-vm-") {
+            return None;
+        }
+        let had: Machine = serde_json::from_str(&self.nodes[n].data.records.get(key).filter(|r| r.version == expect)?.value).unwrap();
+        let new: Machine = serde_json::from_str(value).unwrap();
+        // Whoever changes something else keeps the note.
+        let to = new.target.filter(|_| new.note != had.note)?;
+        let given = new.note.starts_with(&format!("assigned to n{to}: ")) && !self.nodes[n].ha.as_ref()?.alive(to, self.clock(n));
+        given.then(|| format!("n{} gives {key} to n{to}, which is gone for it: {value}", n + 1))
+    }
+
     /// Of one that was taken or sent from this node, with what the node knew when it decided it: whether nothing
     /// kept it from going on here. Nothing if it is not one of those, or what a person accepted can still be done.
     fn for_nothing(&self, n: usize, id: u32) -> Option<bool> {
@@ -954,10 +1121,11 @@ impl World {
         if let Some(r) = self.for_nothing(n, id) {
             return r.then(|| format!("machine {id} is shut down on n{me} without asking, and nobody else starts it: {:?}", self.nodes[n].ha.as_ref().unwrap().known(id)));
         }
-        let m: Machine = serde_json::from_str(&records.get(&machine_key(id))?.value).unwrap();
+        // What it had read, as another node may have written since.
+        let m = self.nodes[n].ha.as_ref()?.known(id)?;
         let x: crate::model::Maintenance = serde_json::from_str(&records.get(&format!("ha-maint-{me}"))?.value).unwrap();
-        // Its node was gone, or the order to start it was given up and came late.
-        let excused = m.note.contains("stopped answering") || m.avoid.contains(&me);
+        // Its node was gone.
+        let excused = m.note.contains("stopped answering");
         let moved = m.note.starts_with("restarted on") || m.note.starts_with("assigned to") && !excused;
         let here = m.target == Some(me) && !m.armed;
         ((here || moved && m.target != Some(me)) && !m.leaving && !x.restart.contains(&id)).then(|| format!("machine {id} is shut down on n{me} without asking: {m:?}, {x:?}"))
@@ -1111,6 +1279,8 @@ impl World {
                 let leaving = std::mem::take(&mut self.hosts.get_mut(&(n as u64 + 1)).unwrap().leaving);
                 (1..=MACHINES).filter(|id| !leaving.contains(id)).for_each(|id| self.start_by_hand(n, id));
             }
+            Ev::Rules => self.write_rules(),
+            Ev::Wish => self.ask_a_move(),
             Ev::Calm => self.repair(),
         }
     }
@@ -1138,6 +1308,10 @@ impl World {
                 } else {
                     good = if self.settled().is_ok() { good + 1 } else { 0 };
                     if good == 4 {
+                        let data = &self.nodes[0].data;
+                        let off = (1..=MACHINES).filter(|id| data.records.contains_key(&machine_key(*id)) && self.copies(*id).is_empty() && !self.could(data, *id));
+                        let off = off.count() as u64;
+                        self.kept_off += if self.rules.is_some() { off } else { 0 };
                         return Ok(());
                     }
                     // A person puts back what gave up, was off or in maintenance, a few times.
@@ -1195,14 +1369,19 @@ impl World {
         !m.armed && m.target.is_some_and(without) && m.note.contains("no node may start it")
     }
 
+    /// Whether some node could have it, for all that this knows.
+    fn could(&self, data: &Data, id: u32) -> bool {
+        let may = |n: u64| !self.hosts[&n].cannot.contains_key(&id) && !taken(&self.hosts[&n], id) && self.forbidden(data, id, n, 0).is_none();
+        data.nodes.values().any(|n| !n.maintenance && !self.emptied(n.id) && may(n.id))
+    }
+
     /// A protected machine that should run and does not, although some node could have it.
     fn nobody_starts(&self) -> Option<String> {
         let data = &self.nodes[0].data;
         (1..=MACHINES).find_map(|id| {
             let m: Machine = serde_json::from_str(&data.records.get(&machine_key(id))?.value).unwrap();
             let on = self.copies(id);
-            let could = data.nodes.values().any(|n| !n.maintenance && !self.emptied(n.id) && !self.hosts[&n.id].cannot.contains_key(&id) && !taken(&self.hosts[&n.id], id));
-            let wanted = m.wanted == Wanted::Running && !m.gave_up && !m.leaving && could;
+            let wanted = m.wanted == Wanted::Running && !m.gave_up && !m.leaving && self.could(data, id);
             (wanted && !self.left_off(id, &m) && on.len() != 1).then(|| format!("nobody starts machine {id}: on {on:?}, {m:?}"))
         })
     }
@@ -1220,7 +1399,7 @@ impl World {
             let Some(r) = data.records.get(&machine_key(id)) else { continue };
             let m: Machine = serde_json::from_str(&r.value).unwrap();
             let on = self.copies(id);
-            if self.left_off(id, &m) {
+            if self.left_off(id, &m) || self.rules.is_some() && on.is_empty() && !self.could(data, id) {
                 continue;
             }
             if m.leaving || !m.armed || m.left.is_some() && m.running.is_some() || m.wanted == Wanted::Running && on.len() != 1 {
@@ -1232,13 +1411,47 @@ impl World {
 }
 
 fn story(seed: u64, broken: Option<Broken>, weak: Option<Weak>, trace: bool) -> (World, Result<(), String>) {
-    let mut w = World::new(seed, broken, weak, trace);
+    run(World::new(seed, broken, weak, trace))
+}
+
+/// The same with rules between machines, that change as it goes on.
+fn ruled(seed: u64, weak: Option<Weak>, trace: bool) -> (World, Result<(), String>) {
+    let mut w = World::new(seed, None, weak, trace);
+    w.rules = Some(Rng(seed ^ 0x5eed));
+    w.at(2_000, Ev::Rules);
+    run(w)
+}
+
+/// And with people who ask for moves all the time.
+fn wished(seed: u64, weak: Option<Weak>, trace: bool) -> (World, Result<(), String>) {
+    let mut w = World::new(seed, None, weak, trace);
+    (w.rules, w.wishes) = (Some(Rng(seed ^ 0x5eed)), Some(Rng(seed ^ 0xa11a)));
+    w.at(2_000, Ev::Rules);
+    w.at(26_000, Ev::Wish);
+    run(w)
+}
+
+/// The same, and some take up to two minutes to start.
+fn slowly(seed: u64) -> (World, Result<(), String>) {
+    let (mut w, mut rng) = (World::new(seed, None, None, false), Rng(seed ^ 0x510e));
+    for h in w.hosts.values_mut() {
+        h.slow = (1..=MACHINES).filter(|_| rng.one_in(2)).map(|m| (m, 0)).collect();
+        h.slow.values_mut().for_each(|t| *t = rng.range(5_000, 120_000));
+    }
+    run(w)
+}
+
+fn run(mut w: World) -> (World, Result<(), String>) {
     let r = w.run();
     (w, r)
 }
 
 /// Runs `count` seeds on all processors, until `stop` says so.
 fn many(count: u64, broken: Option<Broken>, weak: Option<Weak>, stop: impl Fn(u64, World, Result<(), String>) -> bool + Sync) {
+    each(count, |seed| story(seed, broken, weak, false), stop)
+}
+
+fn each(count: u64, story: impl Fn(u64) -> (World, Result<(), String>) + Sync, stop: impl Fn(u64, World, Result<(), String>) -> bool + Sync) {
     let next = AtomicU64::new(std::env::var("OXHIVE_HA_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1));
     let last = next.load(Ordering::Relaxed) + count;
     std::thread::scope(|s| {
@@ -1249,7 +1462,7 @@ fn many(count: u64, broken: Option<Broken>, weak: Option<Weak>, stop: impl Fn(u6
                     if seed >= last {
                         return;
                     }
-                    let (w, r) = story(seed, broken, weak, false);
+                    let (w, r) = story(seed);
                     if stop(seed, w, r) {
                         next.store(last, Ordering::Relaxed);
                     }
@@ -1257,6 +1470,16 @@ fn many(count: u64, broken: Option<Broken>, weak: Option<Weak>, stop: impl Fn(u6
             });
         }
     });
+}
+
+/// The lease of a node lapses between two readings.
+#[test]
+fn nothing_is_given_to_a_node_that_is_gone() {
+    let count = |weak| (0..300).filter(|s| story(*s, None, weak, false).1.is_err_and(|e| e.contains("gone for it"))).count();
+    let without = count(Some(Weak::GiveToTheGone));
+    println!("{without} of 300 without looking at its lease again");
+    assert!(without > 0, "it proves nothing");
+    assert_eq!(count(None), 0);
 }
 
 #[test]
@@ -1286,6 +1509,132 @@ fn never_two_and_always_one_in_the_end() {
     println!("{count} seeds, {starts:?} starts, {moves:?} moves");
     // A simulator in which nothing happens proves nothing.
     assert!(count < 100 || starts.into_inner() > count * 2 && moves.into_inner() > count / 20);
+}
+
+#[test]
+fn rules_are_kept_and_leave_nothing_off_without_need() {
+    let count = std::env::var("OXHIVE_HA_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1_000);
+    let failed = std::sync::Mutex::new(vec![]);
+    let (starts, off) = (AtomicU64::new(0), AtomicU64::new(0));
+    each(count, |seed| ruled(seed, None, false), |seed, w, r| {
+        starts.fetch_add(w.starts, Ordering::Relaxed);
+        off.fetch_add(w.kept_off, Ordering::Relaxed);
+        r.is_err_and(|e| {
+            failed.lock().unwrap().push((seed, e));
+            true
+        })
+    });
+    let mut failed = failed.into_inner().unwrap();
+    failed.sort();
+    if let Some((seed, e)) = failed.first() {
+        let trace = ruled(*seed, None, true).0.trace.unwrap();
+        panic!("seed {seed}: {e}\n{}\nseed {seed}: {e}", trace[trace.len().saturating_sub(150)..].join("\n"));
+    }
+    println!("{count} seeds, {starts:?} starts, {off:?} machines kept off by a rule at the end");
+    assert!(count < 100 || starts.into_inner() > count * 2 && off.into_inner() > 0);
+}
+
+/// The coordinator had just returned, and did not know the last rules.
+#[test]
+fn the_rules_of_before_a_cut_are_not_followed() {
+    let r = ruled(30_610, None, false).1;
+    assert!(r.is_ok(), "{r:?}");
+}
+
+#[test]
+fn slow_starts_cost_no_machine() {
+    let count = std::env::var("OXHIVE_HA_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1_000);
+    let failed = std::sync::Mutex::new(vec![]);
+    each(count, slowly, |seed, _, r| {
+        r.is_err_and(|e| {
+            failed.lock().unwrap().push((seed, e));
+            true
+        })
+    });
+    let mut failed = failed.into_inner().unwrap();
+    failed.sort();
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Whatever people ask for, a machine never runs twice, the rules are kept and all end up running once.
+#[test]
+fn moves_that_people_ask_for_cost_no_machine() {
+    let count = std::env::var("OXHIVE_HA_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1_000);
+    let failed = std::sync::Mutex::new(vec![]);
+    let (done, not) = (AtomicU64::new(0), AtomicU64::new(0));
+    each(count, |seed| wished(seed, None, false), |seed, w, r| {
+        done.fetch_add(w.wished.0, Ordering::Relaxed);
+        not.fetch_add(w.wished.1, Ordering::Relaxed);
+        r.is_err_and(|e| {
+            failed.lock().unwrap().push((seed, e));
+            true
+        })
+    });
+    let mut failed = failed.into_inner().unwrap();
+    failed.sort();
+    if let Some((seed, e)) = failed.first() {
+        let trace = wished(*seed, None, true).0.trace.unwrap();
+        panic!("seed {seed}: {e}\n{}\nseed {seed}: {e}", trace[trace.len().saturating_sub(150)..].join("\n"));
+    }
+    println!("{count} seeds, {done:?} moves done and {not:?} that were not");
+    assert!(count < 100 || done.into_inner() > count / 4 && not.into_inner() > count / 20);
+}
+
+#[test]
+fn a_move_that_is_asked_for_needs_it_unarmed() {
+    let found = std::sync::Mutex::new(None);
+    each(8_000, |seed| wished(seed, Some(Weak::MoveWhileArmed), false), |seed, _, r| {
+        let bad = r.is_err_and(|e| e.contains("runs at once") || e.contains("still runs"));
+        if bad {
+            found.lock().unwrap().get_or_insert(seed);
+        }
+        bad
+    });
+    println!("seed {}", found.into_inner().unwrap().expect("nothing goes wrong without it"));
+}
+
+#[test]
+fn without_looking_at_the_rules_they_are_broken() {
+    let found = std::sync::Mutex::new(None);
+    each(4_000, |seed| ruled(seed, Some(Weak::PlaceWithoutRules), false), |seed, _, r| {
+        let bad = r.is_err_and(|e| e.contains("against r"));
+        if bad {
+            found.lock().unwrap().get_or_insert(seed);
+        }
+        bad
+    });
+    println!("seed {}", found.into_inner().unwrap().expect("nothing goes wrong without them"));
+}
+
+/// The lease of a node lapses between two readings. In the first seed that also breaks a rule: the one that ran
+/// there is given to another node, and the one that may not be with it goes there.
+#[test]
+fn with_rules_nothing_is_given_to_a_node_that_is_gone() {
+    let story = |weak| std::iter::once(939).chain(0..300).filter(|s| ruled(*s, weak, false).1.is_err_and(|e| e.contains("gone for it") || e.contains("against r"))).count();
+    let without = story(Some(Weak::GiveToTheGone));
+    println!("{without} of 301 without looking at its lease again");
+    assert!(without > 0, "it proves nothing");
+    assert_eq!(story(None), 0);
+}
+
+/// What the check looks at when an order is written has to be the rules of then, and not those that the node had.
+#[test]
+fn with_the_rules_of_before_they_are_broken() {
+    let found = std::sync::Mutex::new(None);
+    let old = |seed| {
+        let mut w = World::new(seed, Some(Broken::OldRules), None, false);
+        w.rules = Some(Rng(seed ^ 0x5eed));
+        w.at(2_000, Ev::Rules);
+        run(w)
+    };
+    each(4_000, old, |seed, _, r| {
+        let bad = r.is_err_and(|e| e.contains("against r"));
+        if bad {
+            found.lock().unwrap().get_or_insert(seed);
+        }
+        bad
+    });
+    println!("seed {}", found.into_inner().unwrap().expect("nothing goes wrong with old rules"));
 }
 
 /// Without that rule, the simulator has to find two copies at once, or that somebody else's is touched.
@@ -1624,6 +1973,189 @@ fn what_a_person_asks_of_one_that_was_left_is_done() {
     }
 }
 
+/// What people read of it afterwards, with the notes that are really written.
+#[test]
+fn why_one_stopped_is_known_once_it_runs_again() {
+    let mut w = quiet();
+    let mut past = vec![crate::past::Past::default(); w.nodes.len()];
+    let mut run = |w: &mut World, ms: u64| {
+        let end = w.t + ms;
+        while w.t < end {
+            w.until(w.t + 1_000);
+            for (n, p) in past.iter_mut().enumerate().filter(|(n, _)| w.nodes[*n].ha.is_some()) {
+                p.look(w.nodes[n].ha.as_ref().unwrap().glance(w.clock(n)), w.t / 1_000);
+            }
+        }
+        past.iter().map(|p| p.last("uuid-1", w.t / 1_000)).collect::<Vec<_>>()
+    };
+    assert!(run(&mut w, 5_000).iter().all(Option::is_none));
+    // Nobody can have it meanwhile, so it starts again where it was.
+    for n in 2..=w.nodes.len() as u64 {
+        w.hosts.get_mut(&n).unwrap().cannot.insert(1, "its disk is not reachable".into());
+    }
+    let cut = w.t / 1_000;
+    w.sides[0] = 1;
+    run(&mut w, 40_000);
+    assert!(w.copies(1).is_empty());
+    w.sides[0] = 0;
+    for last in run(&mut w, 90_000) {
+        let last = last.expect("it is not told");
+        let again = last.stop.again.clone().unwrap();
+        assert!(last.times == 1 && last.stop.node == "n1" && again.node == "n1", "{:?}", last.stop.why);
+        assert!(["n1 could not renew its lease", "n1 stopped answering"].contains(&&last.stop.why[..]), "{}", last.stop.why);
+        assert!((cut + 10..cut + 30).contains(&last.stop.at) && again.at > cut + 39, "{cut} {} {}", last.stop.at, again.at);
+    }
+}
+
+/// The server keeps the locks of the node that died for longer than five failed starts take.
+#[test]
+fn a_disk_that_stays_locked_is_no_failed_start() {
+    let mut w = quiet();
+    let (died, ends) = (w.t, w.t + 400_000);
+    // By the clock of each node, which may be 1 % away.
+    for n in 0..w.nodes.len() {
+        let until = w.clock(n) + 400_000;
+        w.hosts.get_mut(&(n as u64 + 1)).unwrap().locked = [(1, until)].into();
+    }
+    w.crash(0);
+    let (mut tried, mut others) = (BTreeSet::new(), None);
+    while w.t < ends - 5_000 {
+        w.until(w.t + 100);
+        let m = w.record(1);
+        assert!(w.copies(1).is_empty() && !m.gave_up && m.attempts <= 1, "{m:?}");
+        tried.extend(m.claim);
+        if others.is_none() && (2..=MACHINES).all(|m| w.copies(m).len() == 1) {
+            others = Some(w.t - died);
+        }
+        let long = m.locked == Some(Locked::Long);
+        // From the first refusal, some 20 s after it died.
+        assert!(!long || w.t > died + 300_000, "too soon to call it long");
+        assert!(long || w.t < died + 380_000, "nobody is told: {m:?}");
+        let warned = w.nodes[1].ha.as_ref().unwrap().status(w.clock(1)).warnings.iter().any(|x| x.contains("m1 (1) does not start"));
+        assert!(!long || warned || w.t < died + 380_000);
+    }
+    assert!(others.is_some_and(|t| t < 60_000), "it holds up the others: {others:?}");
+    assert!(tried.len() > 25, "{}", tried.len());
+    // About as soon as it is free, and nothing is left of it.
+    w.until(ends + 20_000);
+    let m = w.record(1);
+    assert!(w.copies(1).len() == 1 && m.running.is_some() && m.locked.is_none(), "{m:?}");
+}
+
+/// It starts, but the answer comes when nobody waits for it: whoever started it learns that it has it.
+#[test]
+fn a_start_whose_answer_is_late_is_not_lost() {
+    let (mut w, id) = (quiet(), MACHINES);
+    w.crash(0);
+    let since = w.t;
+    let starts = |e: &Ev| matches!(e, Ev::AtManager(op, _) if matches!(&op.action, Action::Driver(Ask::Start { id: m, .. }) if *m == id));
+    while w.copies(id).is_empty() {
+        w.until(w.t + 1);
+        assert!(w.t < since + 100_000, "{:?}", w.record(id));
+        let Some((t, _)) = w.queue.iter().find(|(_, e)| starts(e)).map(|(k, _)| *k) else { continue };
+        w.until(t);
+        let before: BTreeSet<_> = w.queue.keys().copied().collect();
+        w.until(t + 1);
+        w.queue.retain(|key, e| before.contains(key) || !matches!(e, Ev::Answer(..)));
+    }
+    let on = w.copies(id);
+    for _ in 0..1_000 {
+        w.until(w.t + 100);
+        assert!(w.wrong.is_none() && w.copies(id) == on, "{:?} {:?}", w.wrong, w.copies(id));
+    }
+    let m = w.record(id);
+    // By now it has run for long enough for its attempts not to count.
+    assert!(on == [m.target.unwrap()] && m.running.is_some() && m.running == m.claim && m.armed && m.attempts == 0, "{on:?} {m:?}");
+}
+
+/// All its memory is set aside first. It outlives several of its deadlines, and it is started once.
+#[test]
+fn a_start_that_takes_a_minute_is_waited_for() {
+    let mut w = quiet();
+    w.hosts.values_mut().for_each(|h| h.slow = [(1, 60_000)].into());
+    w.crash(0);
+    let died = w.t;
+    while w.copies(1).is_empty() {
+        w.until(w.t + 10);
+        assert!(w.t < died + 60_000, "{:?}", w.record(1));
+    }
+    let (begun, on, claim) = (w.t, w.copies(1), w.record(1).claim);
+    let mut told = false;
+    // Later its attempts would not count.
+    while w.t < begun + 110_000 {
+        w.until(w.t + 100);
+        let (m, took) = (w.record(1), w.t - begun);
+        assert!(w.wrong.is_none() && w.copies(1) == on && m.claim == claim && m.attempts == 1, "{took}: {:?} {:?} {m:?}", w.wrong, w.copies(1));
+        assert!(m.running.is_none() || took > 59_000, "it is said to run too soon: {took}");
+        assert!(m.running.is_some() || took < 65_000, "{m:?}");
+        let n = on[0] as usize - 1;
+        told |= w.nodes[n].ha.as_ref().unwrap().status(w.clock(n)).machines.iter().any(|m| m.id == 1 && m.text.contains("it is starting"));
+        assert!(took < 30_000 || (2..=MACHINES).all(|m| w.copies(m).len() == 1), "it holds up the others");
+    }
+    assert!(told);
+}
+
+/// A person switches it off before it runs, whether or not it is known that it goes on: it stays off.
+#[test]
+fn a_slow_start_that_a_person_ends_stays_off() {
+    for after in [2_000, 30_000] {
+        let mut w = quiet();
+        w.hosts.values_mut().for_each(|h| h.slow = [(1, 60_000)].into());
+        w.crash(0);
+        while w.copies(1).is_empty() {
+            w.until(w.t + 10);
+        }
+        w.until(w.t + after);
+        let on = w.copies(1)[0] as usize - 1;
+        w.guest_off(on, 1, 0, Off::Asked);
+        for _ in 0..600 {
+            w.until(w.t + 100);
+            assert!(w.wrong.is_none() && w.copies(1).is_empty(), "{:?} {:?}", w.wrong, w.record(1));
+        }
+        let m = w.record(1);
+        assert!(m.wanted == Wanted::Stopped && m.claim.is_none() && !m.gave_up, "{m:?}");
+    }
+}
+
+/// Its node dies halfway, or is left alone: another one starts it, and only when it can no longer run on the first.
+#[test]
+fn a_slow_start_that_loses_its_node_goes_on_elsewhere() {
+    for dies in [true, false] {
+        let mut w = quiet();
+        w.hosts.values_mut().for_each(|h| h.slow = [(1, 60_000)].into());
+        w.crash(0);
+        while w.copies(1).is_empty() {
+            w.until(w.t + 10);
+        }
+        w.until(w.t + 30_000);
+        let on = w.copies(1)[0];
+        if dies { w.crash(on as usize - 1) } else { w.sides[on as usize - 1] = 1 }
+        let (since, mut off) = (w.t, None);
+        while w.record(1).running.is_none() {
+            w.until(w.t + 10);
+            let now = w.copies(1);
+            assert!(w.wrong.is_none() && now.len() <= 1 && w.t < since + 120_000, "{:?} {now:?} {:?}", w.wrong, w.record(1));
+            if now.is_empty() {
+                off.get_or_insert(w.t - since);
+            }
+        }
+        assert!(w.copies(1) != [on] && off.is_some_and(|t| t <= 20_000), "{:?} {off:?}", w.copies(1));
+    }
+}
+
+/// One node has its own copy, which nobody has open: it does not wait for the lock of the others.
+#[test]
+fn it_starts_where_the_disk_is_not_locked() {
+    for free in 2..=5 {
+        let mut w = quiet();
+        let never = u64::MAX / 2;
+        w.hosts.iter_mut().filter(|(n, _)| **n != free).for_each(|(_, h)| h.locked = [(1, never)].into());
+        w.crash(0);
+        w.until(w.t + 60_000);
+        assert_eq!(w.copies(1), [free], "{:?}", w.record(1));
+    }
+}
+
 /// Its node fails, and on the one that is to start it somebody has just made another with its number.
 #[test]
 fn if_its_number_is_taken_it_starts_on_another_node() {
@@ -1789,6 +2321,38 @@ fn a_majority_that_does_not_save_promises_nothing() {
 }
 
 #[test]
+fn says_where_a_protected_machine_could_be_moved() {
+    let mut w = quiet();
+    let ask = |w: &mut World| {
+        let now = w.clock(0);
+        w.nodes[0].ha.as_mut().unwrap().want_places(1, now);
+        w.until(w.t + 8_000);
+        w.nodes[0].ha.as_ref().unwrap().places(1, w.clock(0))
+    };
+    // Nobody has asked the VM manager yet.
+    assert!(w.nodes[0].ha.as_ref().unwrap().places(1, w.clock(0)).unwrap().is_none());
+    let places = ask(&mut w).unwrap().unwrap();
+    assert!(places.len() >= 2 && places.iter().all(|p| p.id != 1 && p.yes && p.warnings.is_empty()), "{places:?}");
+    assert_eq!(w.moves, 0, "it only asks");
+    assert!(w.nodes[1].ha.as_ref().unwrap().places(1, w.clock(1)).unwrap_err().contains("does not run on this node"));
+
+    let rule = |id: &str, must, node: u64| Rule { id: id.into(), name: id.into(), kind: Kind::Never, must, machines: [("uuid-1".to_string(), "m1".to_string())].into(), nodes: [node].into() };
+    let book = Book { rules: vec![rule("hard", true, 2), rule("soft", false, 3)] };
+    w.ask(0, Action::Shared(Say::Put { key: rules::RECORD.into(), value: Some(book.write().unwrap()), expect: 0 }));
+    w.until(w.t + 5_000);
+    let places = ask(&mut w).unwrap().unwrap();
+    let of = |n: u64| places.iter().find(|p| p.id == n).unwrap();
+    assert!(!of(2).yes && of(2).why.contains("“hard”"), "{places:?}");
+    assert!(of(3).yes && of(3).warnings[0].contains("“soft”"), "{places:?}");
+
+    // What the VM manager says counts.
+    w.hosts.get_mut(&1).unwrap().stays = true;
+    w.nodes[0].ha.as_mut().unwrap().forget_answers();
+    let places = ask(&mut w).unwrap().unwrap();
+    assert!(places.iter().all(|p| !p.yes), "{places:?}");
+}
+
+#[test]
 fn maintenance_can_be_cancelled_and_repeated() {
     let mut w = quiet();
     let enter = |w: &mut World| {
@@ -1823,6 +2387,26 @@ fn maintenance_can_be_cancelled_and_repeated() {
     assert!((1..=MACHINES).all(|m| w.copies(m).len() == 1 && w.copies(m) != [1] && w.record(m).armed));
     let status = w.nodes[1].ha.as_ref().unwrap().status(w.clock(1));
     assert_eq!(status.maintenance[&1].phase, crate::model::Phase::Ready, "{status:?}");
+}
+
+/// A node on its own does not say of itself that it does not answer, nor of the others more than it knows.
+#[test]
+fn a_node_without_a_majority_says_what_it_knows() {
+    let mut w = quiet();
+    w.leader = Some(1);
+    w.sides[0] = 1;
+    w.until(w.t + 60_000);
+    let s = w.nodes[0].ha.as_ref().unwrap().status(w.clock(0));
+    assert!(s.nodes[0].alive && s.nodes[0].text.contains("it answers") && s.nodes[0].text.contains("can decide nothing"), "{:?}", s.nodes[0]);
+    assert!(s.nodes[1..].iter().all(|n| !n.alive && n.text.contains("nothing is heard of it from n1")), "{:?}", s.nodes);
+    // The others do know that it is missing.
+    let s = w.nodes[1].ha.as_ref().unwrap().status(w.clock(1));
+    assert!(!s.nodes[0].alive && s.nodes[0].text.contains("does not answer") && s.nodes[1].alive, "{:?}", s.nodes);
+}
+
+#[test]
+fn what_is_counted_is_said_in_one_or_in_many() {
+    assert_eq!([0, 1, 2].map(|n| crate::core::counted(n, "machine")), ["0 machines", "1 machine", "2 machines"]);
 }
 
 /// With five nodes and only two votes, losing one that votes stops everything: it is not promised.
@@ -2125,6 +2709,39 @@ fn what_a_node_does_not_take_goes_to_another() {
     for reads in (110_000..150_000).step_by(970) {
         assert_eq!(story(Some(Weak::SayNothing), Some(reads)), 0, "{reads}");
     }
+}
+
+/// The others answer that they can start it from what they saw before, and it is no longer so on some of them.
+#[test]
+fn what_a_node_refuses_to_start_goes_to_another() {
+    let story = |cannot: &[u64]| {
+        let mut w = quiet();
+        for h in w.hosts.values_mut() {
+            h.remembers = true;
+            h.machines.values_mut().chain(h.reachable.values_mut()).for_each(|l| l.seen = "1".into());
+        }
+        w.until(w.t + 60_000);
+        for n in cannot {
+            w.hosts.get_mut(n).unwrap().cannot = (1..=MACHINES).map(|m| (m, "its disk is not reachable".into())).collect();
+        }
+        w.until(w.t + 60_000);
+        w.crash(0);
+        let (from, mut back, mut refused) = (w.t, BTreeMap::new(), 0);
+        while w.t < from + 300_000 {
+            w.until(w.t + 100);
+            refused = refused.max((1..=MACHINES).map(|m| w.record(m).attempts).max().unwrap());
+            assert!((1..=MACHINES).all(|m| w.copies(m).len() < 2) && w.wrong.is_none(), "{:?}", w.wrong);
+            for m in (1..=MACHINES).filter(|m| !w.copies(*m).is_empty()) {
+                back.entry(m).or_insert(w.t - from);
+            }
+        }
+        println!("{cannot:?} refuse: back after {back:?} ms, {refused} attempts at most");
+        assert!((1..=MACHINES).all(|m| w.copies(m).len() == 1), "{cannot:?} {back:?}");
+        refused
+    };
+    assert_eq!(story(&[]), 1);
+    assert!(story(&[2]).max(story(&[3])).max(story(&[4])) > 1, "it proves nothing");
+    assert!(story(&[2, 3, 4]) > 1, "it proves nothing");
 }
 
 /// A node has read nothing new for a while when another one dies.
@@ -2446,6 +3063,55 @@ fn a_start_that_arrives_late_starts_nothing() {
     assert_eq!(starts_that_arrive_late(None, Some(Weak::ReleaseWithoutStopping)).len(), 2, "it need not be stopped first");
 }
 
+/// The orders to start it are still on their way when the claim is withdrawn, because `oxhive-ha` began again or because
+/// nobody answered them. `again`: the VM manager has begun again too, and only knows what it had written. Where it runs
+/// then.
+fn starts_that_were_withdrawn(weak: Option<Weak>, forgets: bool, again: bool) -> Vec<u64> {
+    let (mut w, id) = (quiet(), MACHINES);
+    w.prompt = true;
+    w.weak = weak;
+    w.nodes.iter_mut().for_each(|n| n.ha.as_mut().unwrap().weak = weak);
+    w.crash(0);
+    let (mut late, mut first) = (vec![], None);
+    let since = w.t;
+    loop {
+        w.until(w.t + 1);
+        assert!(w.t < since + 100_000 && w.copies(id).is_empty(), "{:?}", w.record(id));
+        if first.is_some_and(|(_, c)| w.record(id).claim != Some(c)) {
+            break;
+        }
+        let starts = |e: &Ev| matches!(e, Ev::AtManager(op, _) if matches!(&op.action, Action::Driver(Ask::Start { id: m, .. }) if *m == id));
+        let Some(k) = w.queue.iter().find(|(_, e)| starts(e)).map(|(k, _)| *k) else { continue };
+        let Some(Ev::AtManager(op, _)) = w.queue.remove(&k) else { unreachable!() };
+        let Action::Driver(Ask::Start { epoch, .. }) = op.action else { unreachable!() };
+        assert!(*first.get_or_insert((op.node, epoch)) == (op.node, epoch));
+        if forgets && late.is_empty() {
+            w.nodes[op.node].ha = None;
+            w.nodes[op.node].ha_life += 1;
+            w.at(500, Ev::HaUp(op.node));
+        }
+        late.push(op);
+    }
+    assert!(late.len() == if forgets { 1 } else { 2 }, "{} orders", late.len());
+    let n = first.unwrap().0;
+    w.nodes[n].manager_life += u32::from(again);
+    let life = w.nodes[n].manager_life;
+    late.into_iter().for_each(|op| w.at(1, Ev::AtManager(op, life)));
+    w.until(w.t + 3);
+    let copies = w.copies(id);
+    w.until(w.t + 60_000);
+    assert!(w.wrong.is_none() && w.copies(id).len() == 1, "{:?} {:?}", w.wrong, w.record(id));
+    copies
+}
+
+#[test]
+fn a_start_that_was_withdrawn_does_not_happen() {
+    for (forgets, again) in [(true, false), (true, true), (false, false), (false, true)] {
+        assert!(starts_that_were_withdrawn(None, forgets, again).is_empty());
+        assert_eq!(starts_that_were_withdrawn(Some(Weak::WithdrawWithoutClosing), forgets, again).len(), 1, "it proves nothing");
+    }
+}
+
 /// The first node is being emptied, and dies with a machine on its way. Returns it.
 fn dies_while_it_is_emptied(memory: u32) -> (World, u32) {
     let mut w = quiet();
@@ -2724,6 +3390,364 @@ fn an_older_lease_of_another_node_does_not_start_it() {
     }
 }
 
+/// Asks the node `by`, and waits until it has ended. Returns how, and the longest without protection.
+fn moved_by_ana(w: &mut World, by: usize, id: u32, to: u64, restart: bool, mut meanwhile: impl FnMut(&mut World)) -> (Wish, u64) {
+    // That node may still see it as it was before the last move.
+    w.until(w.t + 2_500);
+    let asked = w.t;
+    let say = loop {
+        match w.nodes[by].ha.as_ref().unwrap().move_to(id, to, restart, "ana", w.clock(by)) {
+            Ok(say) => break say,
+            Err(e) => assert!(w.t < asked + 10_000, "{e}"),
+        }
+        w.until(w.t + 100);
+    };
+    // Until what was asked is written, the last one is still there.
+    let mut last = w.record(id).wish;
+    w.ask(by, Action::Shared(say));
+    let (since, mut bare, mut worst) = (w.t, None, 0);
+    loop {
+        w.until(w.t + 20);
+        meanwhile(w);
+        assert!(w.wrong.is_none() && w.copies(id).len() <= 1, "{:?}", w.wrong);
+        let m = w.record(id);
+        if m.armed { bare = None } else { worst = worst.max(w.t - *bare.get_or_insert(w.t)) }
+        if last.is_some() && m.wish != last {
+            last = None;
+        }
+        if last.is_none() && let Some(wish) = m.wish.filter(|x| !x.is_pending()) && m.armed {
+            assert_eq!((&wish.by[..], wish.to, wish.restart), ("ana", to, restart));
+            return (wish, worst);
+        }
+        assert!(w.t < since + 200_000, "{:?}", w.record(id));
+    }
+}
+
+#[test]
+fn a_machine_moves_when_a_person_asks_any_node() {
+    let mut w = quiet();
+    let moves = w.moves;
+    // Until it gets there: the network of the simulator cuts one of each four.
+    let mut left = 10;
+    loop {
+        let (wish, _) = moved_by_ana(&mut w, 3, 1, 2, false, |_| {});
+        if wish.state == Progress::Done {
+            break;
+        }
+        assert!(wish.state == Progress::Failed && wish.why.contains("network was cut") && w.copies(1) == [1], "{wish:?}");
+        left -= 1;
+        assert!(left > 0);
+    }
+    assert!(w.copies(1) == [2] && w.moves == moves + 1 && (2..=MACHINES).all(|m| w.copies(m) == [1]));
+    // It cannot leave while it runs: it goes on where it is, unless that was accepted.
+    w.hosts.get_mut(&1).unwrap().stays = true;
+    let (wish, bare) = moved_by_ana(&mut w, 1, 2, 3, false, |_| {});
+    assert!(wish.state == Progress::Failed && wish.why.contains("does not answer") && w.copies(2) == [1] && bare == 0, "{wish:?} {bare}");
+    let (wish, bare) = moved_by_ana(&mut w, 1, 2, 3, true, |_| {});
+    assert!(wish.state == Progress::Done && w.copies(2) == [3] && bare == 0, "{wish:?} {bare}");
+}
+
+impl World {
+    /// Lets `ms` pass. The system ends what has run for `life` on the nodes of `hungry`, and the proof comes `late`.
+    /// With `NO_PROOF` it stops by itself. Returns when each one ended, and where.
+    fn starve(&mut self, hungry: &[u64], ms: u64, life: u64, late: u64) -> Vec<(u64, u64)> {
+        let (end, mut since, mut ends, mut told) = (self.t + ms, None, vec![], None);
+        while self.t < end {
+            self.until(self.t + 100);
+            let on = self.copies(1);
+            assert!(on.len() < 2 && self.wrong.is_none(), "{on:?} {:?}", self.wrong);
+            if told.is_some_and(|(_, t)| self.t >= t) {
+                let (n, _) = told.take().unwrap();
+                let l = self.hosts.get_mut(&n).unwrap().machines.get_mut(&1).unwrap();
+                l.starved = l.state == State::Off { why: Off::Crashed };
+            }
+            let now = on.first().copied();
+            if since.is_none_or(|(n, _)| Some(n) != now) {
+                since = now.map(|n| (n, self.t));
+            }
+            if let Some((n, _)) = since.filter(|(n, t)| hungry.contains(n) && self.t >= t + life) {
+                self.guest_off(n as usize - 1, 1, 0, Off::Crashed);
+                ends.push((self.t, n));
+                (since, told) = (None, Some((n, self.t.saturating_add(late))));
+                if late == 0 {
+                    self.hosts.get_mut(&n).unwrap().machines.get_mut(&1).unwrap().starved = true;
+                    told = None;
+                }
+            }
+        }
+        ends
+    }
+
+    /// Only these can have machine 1.
+    fn only(&mut self, nodes: &[u64]) {
+        for (n, h) in &mut self.hosts {
+            if !nodes.contains(n) {
+                h.cannot.insert(1, "its disk is not reachable".into());
+            }
+        }
+        self.until(self.t + 60_000);
+    }
+}
+
+const TEN_MINUTES: u64 = 600_000;
+const NO_PROOF: u64 = u64::MAX;
+
+/// It runs for long enough to be settled, and then the system ends it.
+#[test]
+fn a_node_without_memory_does_not_get_back_what_it_ended() {
+    let story = |weak: Option<Weak>, late: u64| {
+        let mut w = quiet();
+        w.nodes.iter_mut().for_each(|n| n.ha.as_mut().unwrap().weak = weak);
+        let ends = w.starve(&[1], 9 * TEN_MINUTES, 2 * w.settings.settled, late);
+        assert_eq!(w.copies(1).len(), 1);
+        (ends, w.copies(1)[0], w.record(1))
+    };
+    let (ends, ..) = story(Some(Weak::ForgetStarved), 0);
+    assert!(ends.len() > 2, "it proves nothing: {ends:?}");
+    for late in [0, 500, 1_500] {
+        let (ends, on, m) = story(None, late);
+        assert!(ends.len() == 1 && on != 1 && m.attempts == 0 && !m.gave_up, "{late} {ends:?} {on} {m:?}");
+    }
+}
+
+/// None of those that can have it has memory: it does not go from one to the other faster than the waits.
+#[test]
+fn between_nodes_without_memory_the_waits_grow() {
+    for nodes in [&[1, 2][..], &[1]] {
+        let mut w = quiet();
+        w.only(nodes);
+        let life = 2 * w.settings.settled;
+        let ends = w.starve(nodes, 9 * TEN_MINUTES, life, 0);
+        let off: Vec<u64> = ends.windows(2).map(|e| e[1].0 - e[0].0 - life).collect();
+        println!("{nodes:?}: off for {off:?} ms");
+        assert!(off.len() > 8 && (30_000..45_000).contains(&off[0]) && off[8..].iter().all(|t| *t >= 250_000), "{off:?}");
+        assert!(nodes.iter().all(|n| ends.iter().any(|e| e.1 == *n)));
+        let m = w.record(1);
+        assert!(!m.gave_up && m.note.contains("no other node can have it now"), "{m:?}");
+    }
+}
+
+/// The others say no for a while, just when it is ended.
+#[test]
+fn a_short_no_of_the_others_does_not_send_it_back() {
+    for (no, back) in [(20_000, false), (60_000, true)] {
+        let mut w = quiet();
+        w.until(w.t + 60_000);
+        let busy = |w: &mut World| (2..=w.nodes.len() as u64).for_each(|n| drop(w.hosts.get_mut(&n).unwrap().cannot.insert(1, "its disk is not reachable".into())));
+        busy(&mut w);
+        // So that their noes are already known.
+        w.until(w.t + 60_000);
+        w.guest_off(0, 1, 0, Off::Crashed);
+        w.hosts.get_mut(&1).unwrap().machines.get_mut(&1).unwrap().starved = true;
+        w.until(w.t + no);
+        assert!(w.copies(1).is_empty() || back);
+        w.hosts.values_mut().for_each(|h| h.cannot.clear());
+        w.until(w.t + 60_000);
+        assert!(w.wrong.is_none() && w.copies(1).len() == 1 && (w.copies(1) == [1]) == back, "{no} {:?} {:?}", w.copies(1), w.record(1));
+    }
+}
+
+/// It always stops soon after it is settled, so its attempts never add up.
+#[test]
+fn a_machine_that_stops_again_and_again_tries_the_others_once() {
+    let story = |weak: Option<Weak>, nodes: &[u64]| {
+        let mut w = quiet();
+        w.nodes.iter_mut().for_each(|n| n.ha.as_mut().unwrap().weak = weak);
+        w.only(nodes);
+        let life = 2 * w.settings.settled;
+        let ends = w.starve(nodes, 9 * TEN_MINUTES, life, NO_PROOF);
+        let off: Vec<u64> = ends.windows(2).map(|e| e[1].0 - e[0].0 - life).collect();
+        let on: Vec<u64> = ends.iter().map(|e| e.1).collect();
+        println!("{nodes:?}: on {on:?}, off for {off:?} ms");
+        w.starve(&[], TEN_MINUTES, life, 0);
+        (on, off, w.record(1))
+    };
+    let (on, off, _) = story(Some(Weak::ForgetCrashes), &[1, 2]);
+    assert!(on.len() > 30 && on.iter().all(|n| *n == 1) && off.iter().all(|t| *t < 10_000), "it proves nothing: {on:?}");
+    let (on, off, m) = story(None, &[1, 2]);
+    // Three on each one, and it stays on the second, until the first has gone an hour without it.
+    assert!(on[..3] == [1; 3] && on[3..10].iter().all(|n| *n == 2), "{on:?}");
+    assert!(off[0] < 10_000 && off[8] >= 250_000 && on.windows(2).filter(|n| n[0] != n[1]).count() <= 2, "{off:?} {on:?}");
+    assert!(!m.gave_up, "{m:?}");
+    let (on, off, m) = story(None, &[1]);
+    assert!(on.len() > 10 && off[8..].iter().all(|t| *t >= 250_000) && !m.gave_up, "{off:?}");
+    assert!(m.note.contains("it has stopped by itself on n1") && m.note.contains("the fault may be in the machine"), "{}", m.note);
+}
+
+/// Once there is memory again it stays where it is, and after an hour that node is like the others.
+#[test]
+fn a_node_that_has_memory_again_is_forgiven() {
+    let mut w = quiet();
+    w.only(&[1]);
+    let life = 2 * w.settings.settled;
+    assert!(w.starve(&[1], TEN_MINUTES, life, 0).len() > 2);
+    assert!(w.starve(&[], 5 * TEN_MINUTES, life, 0).is_empty());
+    let m = w.record(1);
+    assert!(w.copies(1) == [1] && m.ends.len() == 1, "{m:?}");
+    w.starve(&[], 2 * TEN_MINUTES, life, 0);
+    assert!(w.copies(1) == [1] && w.record(1).ends.is_empty(), "{:?}", w.record(1));
+}
+
+/// An earlier version writes the record without what it does not know.
+#[test]
+fn the_record_of_what_ended_is_read_by_the_others() {
+    let mut m = Machine { identity: "uuid-1".into(), ..Default::default() };
+    let without = serde_json::to_string(&m).unwrap();
+    assert!(!without.contains("ends") && serde_json::from_str::<Machine>(&without).unwrap() == m);
+    m.ends = vec![Ends { node: 1, epoch: 7, starved: 2, crashed: 1, hungry: true }];
+    assert_eq!(serde_json::from_str::<Machine>(&serde_json::to_string(&m).unwrap()).unwrap(), m);
+}
+
+/// The VM manager says that it can be moved, and then refuses it.
+#[test]
+fn a_move_that_fails_leaves_its_reason_in_the_log() {
+    let mut w = quiet();
+    let say = w.nodes[1].ha.as_ref().unwrap().move_to(2, 3, false, "ana", w.clock(1)).unwrap();
+    w.ask(1, Action::Shared(say));
+    let end = w.t + 60_000;
+    while w.t < end && w.record(2).wish.is_none_or(|x| x.is_pending()) {
+        w.until(w.t + 1);
+        // It was asked already.
+        if w.record(2).moving.is_some() {
+            w.hosts.get_mut(&1).unwrap().stays = true;
+        }
+    }
+    let why = w.record(2).wish.unwrap().why;
+    let said = &w.nodes[0].ha.as_ref().unwrap().said;
+    assert!(!why.is_empty() && said.len() == 1 && said[0] == format!("machine 2 (m2) was not moved from n1 to n3: {why}"), "{why} {said:?}");
+    assert!(w.nodes[1..].iter().all(|n| n.ha.as_ref().unwrap().said.is_empty()));
+    // The next one goes well, and the record still tells why that one did not.
+    w.hosts.get_mut(&1).unwrap().stays = false;
+    w.until(w.t + 60_000);
+    let say = w.nodes[1].ha.as_ref().unwrap().move_to(2, 4, false, "ana", w.clock(1)).unwrap();
+    w.ask(1, Action::Shared(say));
+    w.until(w.t + 60_000);
+    let m = w.record(2);
+    assert!(m.wish.is_some_and(|x| x.state == Progress::Done) && m.failed_wish.is_some_and(|x| x.to == 3 && x.why == why));
+}
+
+#[test]
+fn a_move_is_refused_with_its_reason() {
+    let mut w = quiet();
+    let ask = |w: &World, by: usize, id: u32, to: u64| w.nodes[by].ha.as_ref().unwrap().move_to(id, to, false, "ana", w.clock(by)).map(drop).unwrap_err();
+    assert!(ask(&w, 1, 1, 1).contains("already runs on n1"));
+    assert!(ask(&w, 1, 1, 9).contains("no such node"));
+    assert!(ask(&w, 1, 9, 2).contains("not protected"));
+    let say = w.nodes[1].ha.as_ref().unwrap().move_to(1, 2, false, "ana", w.clock(1)).unwrap();
+    // The node that has it does nothing, so it goes on waiting until the third one has read it.
+    w.nodes[0].ha = None;
+    w.nodes[0].ha_life += 1;
+    w.ask(1, Action::Shared(say));
+    w.until(w.t + 3_000);
+    assert!(ask(&w, 2, 1, 3).contains("already being moved"));
+    let mut w = quiet();
+    empty(&mut w, 1);
+    w.until(w.t + 5_000);
+    assert!(ask(&w, 2, 1, 2).contains("in maintenance"));
+    let mut w = quiet();
+    empty(&mut w, 0);
+    // As soon as the third one reads it: later they are somewhere else.
+    let since = w.t;
+    while !w.nodes[2].ha.as_ref().unwrap().status(w.clock(2)).nodes[0].maintenance {
+        w.until(w.t + 20);
+        assert!(w.t < since + 5_000);
+    }
+    let why: Vec<_> = (1..=MACHINES).filter(|m| w.record(*m).target == Some(1)).map(|m| ask(&w, 2, m, 2)).collect();
+    assert!(why.iter().any(|e| e.contains("n1 is in maintenance")) && why.iter().all(|e| e.contains("in maintenance") || e.contains("already being moved")), "{why:?}");
+    let mut w = quiet();
+    w.old = [0].into();
+    w.ha_up(0);
+    w.until(w.t + 8_000);
+    assert!(ask(&w, 2, 1, 2).contains("earlier version"));
+}
+
+/// The VM manager does not answer when it is asked to move it. It may do it later, or never.
+#[test]
+fn a_move_without_an_answer_is_not_a_failed_one() {
+    let asked = |e: &Ev| matches!(e, Ev::AtManager(op, _) if matches!(op.action, Action::Driver(Ask::Migrate { id: 1, .. })));
+    for happens in [true, false] {
+        let mut w = quiet();
+        // Of some move of before.
+        w.hosts.get_mut(&1).unwrap().machines.get_mut(&1).unwrap().note = "an old reason".into();
+        let (mut held, mut due) = (0, None);
+        let (wish, _) = moved_by_ana(&mut w, 1, 1, 2, false, |w| {
+            if let Some(k) = w.queue.iter().find(|(_, e)| asked(e)).map(|(k, _)| *k).filter(|_| due.is_none()) {
+                let e = w.queue.remove(&k).unwrap();
+                held += 1;
+                if happens {
+                    due = Some(w.t + 9_000);
+                    w.at(9_000, e);
+                }
+            }
+            let failed = w.record(1).wish.is_some_and(|x| x.state == Progress::Failed);
+            assert!(!failed || due.is_none_or(|t| w.t > t), "it is said to have failed before it begins");
+        });
+        assert_eq!(held, 1);
+        if happens {
+            // The network of the simulator cuts one of each four.
+            let cut = wish.state == Progress::Failed && wish.why == "the network was cut";
+            assert!(wish.state == Progress::Done && w.copies(1) == [2] || cut && w.copies(1) == [1], "{wish:?} {:?}", w.copies(1));
+        } else {
+            assert!(wish.state == Progress::Failed && wish.why.contains("no answer") && w.copies(1) == [1], "{wish:?}");
+        }
+    }
+}
+
+#[test]
+fn what_leaves_the_protection_no_longer_waits_to_be_moved() {
+    let mut w = quiet();
+    let say = w.nodes[1].ha.as_ref().unwrap().move_to(2, 3, false, "ana", w.clock(1)).unwrap();
+    // Its node does nothing: both changes are still there to be seen.
+    w.nodes[0].ha = None;
+    w.nodes[0].ha_life += 1;
+    w.ask(1, Action::Shared(say));
+    w.until(w.t + 3_000);
+    assert!(w.record(2).wish.is_some_and(|x| x.is_pending()));
+    let say = w.nodes[1].ha.as_ref().unwrap().unprotect_request(2).unwrap();
+    w.ask(1, Action::Shared(say));
+    w.until(w.t + 1_000);
+    let m = w.record(2);
+    assert!(m.leaving && m.wish.as_ref().is_some_and(|x| x.state == Progress::Failed && x.why.contains("protection was removed")), "{m:?}");
+}
+
+/// High availability goes first.
+#[test]
+fn a_move_ends_if_its_node_dies_or_it_is_switched_off() {
+    // The target dies when it is about to start there.
+    let mut w = quiet();
+    w.hosts.get_mut(&1).unwrap().stays = true;
+    let mut dead = false;
+    let (wish, _) = moved_by_ana(&mut w, 1, 2, 3, true, |w| if !dead && w.record(2).target == Some(3) {
+        w.crash(2);
+        dead = true;
+    });
+    assert!(dead && wish.state == Progress::Failed && wish.why.contains("n3 stopped answering"), "{wish:?}");
+    w.until(w.t + 60_000);
+    assert!(w.copies(2).len() == 1 && w.record(2).running.is_some());
+    // Its node dies before it begins.
+    let mut w = quiet();
+    let say = w.nodes[1].ha.as_ref().unwrap().move_to(2, 3, false, "ana", w.clock(1)).unwrap();
+    w.nodes[0].ha = None;
+    w.nodes[0].ha_life += 1;
+    w.ask(1, Action::Shared(say));
+    w.until(w.t + 2_000);
+    w.crash(0);
+    w.until(w.t + 100_000);
+    assert!(w.record(2).wish.is_some_and(|x| x.state == Progress::Failed && x.why.contains("n1 stopped answering")) && w.copies(2).len() == 1);
+    // A person switches it off before it begins.
+    let mut w = quiet();
+    w.nodes[0].ha = None;
+    w.nodes[0].ha_life += 1;
+    for say in [|c: &Core, now| c.move_to(2, 3, false, "ana", now), |c: &Core, _| c.want(2, Wanted::Stopped)] {
+        let say = say(w.nodes[1].ha.as_ref().unwrap(), w.clock(1)).unwrap();
+        w.ask(1, Action::Shared(say));
+        w.until(w.t + 1_500);
+    }
+    w.ha_up(0);
+    w.until(w.t + 60_000);
+    assert!(w.record(2).wish.is_some_and(|x| x.state == Progress::Failed && x.why.contains("asked for it to be off")) && w.copies(2).is_empty());
+}
+
 /// A person asks to empty a node with what its plan says now.
 fn empty(w: &mut World, n: usize) {
     let now = w.clock(n);
@@ -2918,5 +3942,82 @@ fn it_can_be_ended_at_any_moment() {
         w.until(w.t + 60_000);
         assert!(w.wrong.is_none() && !w.is_flagged(1) && w.phase(1, 1).is_none(), "{k}: {:?} {:?}", w.wrong, w.phase(1, 1));
         assert!((1..=MACHINES).all(|m| w.copies(m).len() == 1 && w.record(m).armed && w.record(m).running.is_some()), "{k}");
+    }
+}
+
+const DAMAGED: &str = "protected/1.json is damaged";
+
+/// The first machine of the first node is off, and its files cannot be read.
+fn unread(w: &mut World) {
+    let l = w.hosts.get_mut(&1).unwrap().machines.get_mut(&1).unwrap();
+    (l.state, l.note) = (State::Moving, DAMAGED.into());
+}
+
+fn read_again(w: &mut World) {
+    let l = w.hosts.get_mut(&1).unwrap().machines.get_mut(&1).unwrap();
+    assert_eq!(l.state, State::Moving);
+    (l.state, l.note) = (State::Off { why: Off::Ended }, String::new());
+}
+
+#[test]
+fn one_that_cannot_be_read_waits_for_a_person() {
+    for dies in [false, true] {
+        let mut w = quiet();
+        unread(&mut w);
+        let end = w.t + 300_000;
+        while w.t < end {
+            w.until(w.t + 100);
+            // Here `copies` counts it, although it is off.
+            assert!(w.copies(1) == [1] && w.record(1).target == Some(1), "{:?} {:?}", w.copies(1), w.record(1));
+        }
+        for n in 0..w.nodes.len() {
+            let status = w.nodes[n].ha.as_ref().unwrap().status(w.clock(n));
+            let text = &status.machines.iter().find(|m| m.id == 1).unwrap().text;
+            assert!(text.contains("a person has to look at it on n1") && text.contains(DAMAGED), "n{}: {text}", n + 1);
+        }
+        let why = w.nodes[1].ha.as_ref().unwrap().move_to(1, 3, true, "ana", w.clock(1)).unwrap_err();
+        assert!(why.contains(DAMAGED), "{why}");
+        if dies {
+            w.crash(0);
+        } else {
+            read_again(&mut w);
+        }
+        w.until(w.t + 120_000);
+        let m = w.record(1);
+        assert!(w.wrong.is_none() && w.copies(1).len() == 1 && (w.copies(1) != [1]) == dies && m.armed && m.running.is_some(), "{dies}: {:?} {:?} {m:?}", w.wrong, w.copies(1));
+        assert!((2..=MACHINES).all(|m| w.copies(m).len() == 1));
+    }
+}
+
+/// The healthy ones leave, and the node is not ready while the other is there.
+#[test]
+fn one_that_cannot_be_read_does_not_hold_the_others() {
+    for ends in [false, true] {
+        let mut w = quiet();
+        unread(&mut w);
+        w.until(w.t + 5_000);
+        empty(&mut w, 0);
+        let plan = w.nodes[0].ha.as_ref().unwrap().plan(w.clock(0)).unwrap();
+        assert!(plan.summary.contains(DAMAGED) && plan.warnings.iter().any(|x| x.contains("m1 (1)")), "{plan:?}");
+        assert!(plan.blockers.is_empty() && plan.steps.iter().all(|s| s.id != 1), "{plan:?}");
+        let end_of_wait = w.t + 300_000;
+        while w.t < end_of_wait {
+            w.until(w.t + 100);
+            assert!(!w.is_flagged(1) && w.phase(1, 1) != Some(crate::model::Phase::Ready));
+        }
+        assert!((2..=MACHINES).all(|m| w.copies(m).len() == 1 && w.copies(m) != [1] && w.record(m).armed));
+        let note = w.nodes[1].ha.as_ref().unwrap().status(w.clock(1)).maintenance[&1].note.clone();
+        assert!(note.contains("m1 (1)") && note.contains(DAMAGED), "{note}");
+        if ends {
+            end(&mut w, 1, 1);
+            w.until(w.t + 60_000);
+            assert!(w.phase(1, 1).is_none() && !w.is_flagged(1) && w.copies(1) == [1]);
+        } else {
+            read_again(&mut w);
+            w.until(w.t + 120_000);
+            assert!(w.copies(1).len() == 1 && w.copies(1) != [1], "{:?} {:?}", w.copies(1), w.record(1));
+            assert!(w.is_flagged(1) && w.phase(1, 1) == Some(crate::model::Phase::Ready), "{:?}", w.phase(1, 1));
+        }
+        assert!(w.wrong.is_none(), "{:?}", w.wrong);
     }
 }

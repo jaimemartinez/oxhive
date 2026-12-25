@@ -106,7 +106,12 @@ pub struct Status {
     pub quorum: bool,
     pub leader: Option<u64>,
     pub voters: usize,
+    /// With the ones that answer now.
     pub failures_tolerated: usize,
+    /// The same if all the ones that vote answered.
+    pub failures_tolerated_with_all: usize,
+    /// Names of those that vote and do not answer this node.
+    pub missing: Vec<String>,
     pub consensus: Consensus,
     pub warnings: Vec<String>,
     pub nodes: Vec<NodeStatus>,
@@ -168,6 +173,9 @@ pub struct Node {
     /// Keys another member vouched for before they reached our own state.
     confirmed: Mutex<HashMap<[u8; 32], u64>>,
     last_rejection: Mutex<Option<Moment>>,
+    /// When each of the others last answered this node, and since when they are asked.
+    answered: Mutex<HashMap<u64, Moment>>,
+    began: Moment,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -213,15 +221,18 @@ impl Node {
             invites: Default::default(),
             confirmed: Default::default(),
             last_rejection: Default::default(),
+            answered: Default::default(),
+            began: now(),
             tasks: Default::default(),
         });
         let tasks = [
             Self::repeat(&node, |n| Box::pin(async move { n.watch_quorum().await })),
             Self::repeat(&node, |n| Box::pin(async move { n.maintain_members().await })),
         ];
+        let greet = tokio::spawn(Self::greet(Arc::downgrade(&node), node.greeting()));
         let (raft, pace) = (node.raft.clone(), node.pace.clone());
         let elections = tokio::spawn(async move { pace.follow(Box::new(move |yes| raft.runtime_config().elect(yes))).await });
-        node.tasks.lock().unwrap().extend(tasks.into_iter().chain([elections]));
+        node.tasks.lock().unwrap().extend(tasks.into_iter().chain([elections, greet]));
         Ok(node)
     }
 
@@ -233,6 +244,45 @@ impl Node {
                 tokio::time::sleep(wait).await;
             }
         })
+    }
+
+    fn greeting(&self) -> Duration {
+        self.settings.probe_interval * 4
+    }
+
+    /// Asks each of the others something small. Only the leader hears from all of them, and any node is asked for the
+    /// state of the cluster.
+    async fn greet(node: Weak<Self>, wait: Duration) {
+        let mut channels = HashMap::new();
+        loop {
+            let Some(n) = node.upgrade() else { return };
+            let peers: BTreeMap<u64, Peer> = n.metrics().membership_config.nodes().filter(|(id, _)| **id != n.identity.id).map(|(id, p)| (*id, p.clone())).collect();
+            channels.retain(|id, _| peers.contains_key(id));
+            let mut asked = tokio::task::JoinSet::new();
+            for (id, peer) in peers {
+                let mut channel = channels.remove(&id).unwrap_or_else(|| n.transport.channel(id, &peer));
+                let key = n.identity.public;
+                asked.spawn(async move {
+                    let r = channel.call(&Request::Knows(key), wait).await;
+                    (id, channel, r.is_ok())
+                });
+            }
+            while let Some(r) = asked.join_next().await {
+                let Ok((id, channel, ok)) = r else { continue };
+                if ok {
+                    n.answered.lock().unwrap().insert(id, now());
+                }
+                channels.insert(id, channel);
+            }
+            drop(n);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Of one that has just started, nobody is said to be missing yet.
+    fn answers(&self, id: u64) -> bool {
+        let last = self.answered.lock().unwrap().get(&id).copied().unwrap_or(self.began);
+        id == self.identity.id || last.until(now()) < self.greeting() * 3
     }
 
     pub fn identity(&self) -> &Identity {
@@ -394,7 +444,16 @@ impl Node {
         let (m, quorum) = (self.metrics(), self.has_quorum());
         let voting: Vec<u64> = m.membership_config.voter_ids().collect();
         let voters = voting.len();
+        let missing: Vec<String> = voting.iter().filter(|id| !self.answers(**id)).map(|id| data.nodes.get(id).map_or(format!("node {id}"), |n| n.data.name.clone())).collect();
+        let with_all = voters.saturating_sub(1) / 2;
+        let tolerated = if quorum { (voters - missing.len()).saturating_sub(voters / 2 + 1) } else { 0 };
         let mut warnings = vec![];
+        if quorum && !missing.is_empty() && with_all > 0 {
+            let then = if tolerated == 0 { "The next failure leaves no majority, and the protected machines stop".into() } else { format!("{tolerated} more may fail") };
+            let (planned, lost): (Vec<_>, Vec<_>) = missing.iter().cloned().partition(|name| data.nodes.values().any(|n| n.maintenance && n.data.name == *name));
+            let those = [(lost, "Not answering"), (planned, "Off for maintenance")].into_iter().filter(|(l, _)| !l.is_empty());
+            warnings.push(format!("{}{then}", those.map(|(l, what)| format!("{what}: {}. ", l.join(", "))).collect::<String>()));
+        }
         if !quorum {
             warnings.push(
                 "no quorum: writes are not possible and this data may be stale. The VMs keep running".into(),
@@ -427,7 +486,9 @@ impl Node {
             quorum,
             leader: if quorum { m.current_leader } else { None },
             voters,
-            failures_tolerated: voters.saturating_sub(1) / 2,
+            failures_tolerated: tolerated,
+            failures_tolerated_with_all: with_all,
+            missing,
             consensus: Consensus {
                 term: m.current_term,
                 state: format!("{:?}", m.state).to_lowercase(),

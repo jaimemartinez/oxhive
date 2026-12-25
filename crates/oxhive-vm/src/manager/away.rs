@@ -185,6 +185,7 @@ impl Manager {
         }
         e.require_ours()?;
         e.require_sole()?;
+        let _begun = e.start.begin();
         self.bring_up(&e, None).await
     }
 

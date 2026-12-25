@@ -125,6 +125,8 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/ha", Node(Viewer)),
     ("PUT", "/ha/machines/{id}", Node(Administrator)),
     ("DELETE", "/ha/machines/{id}", Node(Administrator)),
+    ("POST", "/ha/machines/{id}/places", Node(Administrator)),
+    ("POST", "/ha/machines/{id}/move", Node(Administrator)),
     ("POST", "/ha/plan", Node(Administrator)),
     ("POST", "/ha/maintenance", Node(Administrator)),
     ("DELETE", "/ha/maintenance/{node}", Node(Administrator)),
@@ -147,6 +149,10 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/networks/shared/{id}/resolve", Node(Administrator)),
     ("GET", "/modules", Node(Viewer)),
     ("GET", "/drives", Node(Viewer)),
+    ("GET", "/devices", Node(Administrator)),
+    ("POST", "/vms/{id}/devices", Vm(Administrator)),
+    ("PUT", "/vms/{id}/devices/{slot}", Vm(Administrator)),
+    ("DELETE", "/vms/{id}/devices/{slot}", Vm(Administrator)),
     // They name machines, people and addresses.
     ("GET", "/logs", Node(Administrator)),
     ("GET", "/logs/report", Node(Administrator)),
@@ -168,6 +174,13 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/alerts/{key}/accept", Node(Operator)),
     ("POST", "/alerts/destinations/{name}/test", Node(Administrator)),
     // They name any machine. Nothing here touches one.
+    ("GET", "/balance", Node(Viewer)),
+    ("PUT", "/balance/rules", Node(Administrator)),
+    ("POST", "/balance/rules/check", Node(Administrator)),
+    ("PUT", "/balance/settings", Node(Administrator)),
+    ("PUT", "/balance/way", Node(Administrator)),
+    ("POST", "/balance/dismiss", Node(Administrator)),
+    ("POST", "/balance/restore", Node(Administrator)),
     ("GET", "/advice", Node(Viewer)),
     ("GET", "/advice/costs", Node(Viewer)),
     ("GET", "/advice/report", Node(Viewer)),
@@ -413,6 +426,7 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
     let caller = req.extensions().get::<Caller>().map(|c| c.0.clone());
     let who = caller.or_else(|| identify(&app.auth, req.headers(), Secured::of(req.extensions(), req.headers())));
     let who = who.or_else(|| crate::advice::reader(&app, req.headers(), req.method().as_str(), path.as_str().strip_prefix("/api")?));
+    let who = who.or_else(|| crate::balance::reader(&app, req.headers(), req.method().as_str(), path.as_str().strip_prefix("/api")?));
     let Some(who) = who else {
         return Error { status: StatusCode::UNAUTHORIZED, message: "Log in first".into() }.into_response();
     };
@@ -685,14 +699,22 @@ pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
 pub async fn tasks(State(app): State<App>) -> Json<Vec<Task>> {
     let me = me();
     let seen = |t: &Task| me.access.everywhere() || t.vm.map_or(t.user == me.user, |id| me.access.sees(id));
-    Json(app.tasks.list().into_iter().filter(seen).collect())
+    Json(app.tasks.list().into_iter().filter(seen).map(|t| told(&app, t)).collect())
+}
+
+/// What one under way is doing, if it is known.
+fn told(app: &App, mut t: Task) -> Task {
+    if t.ended.is_none() && t.message.is_none() {
+        t.message = t.vm.and_then(|id| app.manager.starting_note(id));
+    }
+    t
 }
 
 /// Also whatever the user started: after deleting a machine it is no longer on their list.
 pub async fn task(State(app): State<App>, Path(id): Path<u64>) -> Result<Json<Task>> {
     let me = me();
     let seen = |t: &Task| me.access.everywhere() || t.user == me.user || t.vm.is_some_and(|id| me.access.sees(id));
-    app.tasks.get(id).filter(seen).map(Json).ok_or_else(|| Error::not_found("That task does not exist"))
+    app.tasks.get(id).filter(seen).map(|t| Json(told(&app, t))).ok_or_else(|| Error::not_found("That task does not exist"))
 }
 
 // ---- Users and my account ----
@@ -909,9 +931,11 @@ mod tests {
         let mut routes = self::routes(include_str!("api.rs"), "let private = Router::new()", ".route_layer(");
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("balance.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("folders_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("devices.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));

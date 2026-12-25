@@ -1849,6 +1849,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxhive-balance"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "getrandom 0.3.4",
+ "oxhive-ha",
+ "oxhive-placement",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+]
+
+[[package]]
 name = "oxhive-box"
 version = "0.1.0"
 dependencies = [
@@ -1886,6 +1902,17 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "oxhive-devices"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2081,10 +2108,13 @@ dependencies = [
  "miniz_oxide",
  "oxhive-advice",
  "oxhive-backup",
+ "oxhive-balance",
  "oxhive-box",
+ "oxhive-devices",
  "oxhive-far",
  "oxhive-files",
  "oxhive-folders",
+ "oxhive-ha",
  "oxhive-net",
  "oxhive-node",
  "oxhive-shares",

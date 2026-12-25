@@ -7,14 +7,17 @@
 
 mod ask;
 mod drain;
+mod wish;
 
 pub use ask::{MachineStatus, NodeStatus, Status};
+pub use drain::Place;
 
 use crate::clock::Ms;
 use crate::driver::{Ask, Failure, Got, Local, NodeRef, Off, State};
 use crate::model::*;
 use crate::plan::{Key, Load, Site, World};
 use crate::shared::{Heard, Say, Snapshot};
+use oxhive_placement::rules::{self, Book};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -90,6 +93,7 @@ pub enum Weak {
     ArmWithoutMark,
     MoveWhileArmed,
     DeleteWithoutLease,
+    PlaceWithoutRules,
     FlagBeforeEmpty,
     OpenUntilFlagged,
     FlagFromAnOldRecord,
@@ -97,11 +101,18 @@ pub enum Weak {
     CoordinatorForEver,
     WaitForEver,
     SayNothing,
+    GiveToTheGone,
+    ForgetStarved,
+    WithdrawWithoutClosing,
+    ForgetCrashes,
     /// Not a rule: it does as the first version did.
     EarlierVersion,
 }
 
 const RETRY: Ms = 1_000;
+/// Before a machine goes back to a node that had no memory left for it. A no of the others may be about something
+/// that ends soon.
+const BEFORE_BACK: Ms = 30_000;
 /// A lease granted or renewed within this says that the cluster saves without effort. A disk with 0.4 s for
 /// each write takes longer.
 const QUICK: Ms = 1_000;
@@ -111,8 +122,16 @@ const FRESH_ANSWER: Ms = 5_000;
 /// A failed move to a node is tried again after this, then after twice that, and so on. Each time the
 /// machine is without protection until it is known how it went.
 const MOVE_RETRY: Ms = 10_000;
+/// A move that the VM manager did not answer to may begin later: it is not taken for failed before.
+const MOVE_LATE: Ms = 12_000;
 const MAX_BACKOFF: Ms = 300_000;
 const HOUR: Ms = 3_600_000;
+/// Between two starts on the same node while another one has the disks locked.
+const LOCK_RETRY: Ms = 10_000;
+/// Servers usually give up the locks of a node that failed after 90 s.
+const LOCK_LONG: Ms = 300_000;
+/// Two refusals further apart than this are not the same wait.
+const LOCK_GAP: Ms = 120_000;
 /// Failures on the node where it runs before trying another one.
 const TRIES_HERE: u32 = 3;
 /// In the note of a machine that is off at a node that cannot leave it to the others.
@@ -130,6 +149,8 @@ pub struct Core {
     /// The last one known with each number, also once its record is gone.
     identities: BTreeMap<u32, String>,
     reports: BTreeMap<u64, (Report, u64)>,
+    /// The last known `seen` of each protected machine: the node that had it may say nothing more.
+    seen: BTreeMap<u32, String>,
     /// The cluster has taken a write of the maintenance of this node from this process, so it goes on.
     goes_on: bool,
     /// When the last order about its flag was answered, and until when one without an answer may still arrive.
@@ -138,6 +159,8 @@ pub struct Core {
     /// Who this node is for the server of each drive.
     drives: BTreeMap<String, String>,
     maintenance: BTreeMap<u64, (Maintenance, u64)>,
+    /// None if they cannot be read: a machine that is off is worse than a rule that is not met.
+    rules: Book,
     unreadable: BTreeSet<String>,
     /// Version of each record and when this node first saw it.
     versions: BTreeMap<String, (u64, Ms)>,
@@ -166,12 +189,26 @@ pub struct Core {
     /// Claims made by this process: those of an earlier one may have been used.
     claims: BTreeSet<(u32, u64)>,
     failed_start: BTreeMap<u32, (u64, String)>,
+    /// The ones that failed because the disks were locked or their drive did not answer, with their epoch.
+    locked_start: BTreeMap<u32, u64>,
+    /// First and last time in a row that this node was refused the disks.
+    locked: BTreeMap<u32, (Ms, Ms)>,
     /// Epoch of the last start of each machine that nobody answered.
     unanswered: BTreeMap<u32, u64>,
+    /// Epoch that is being closed to withdraw a claim, and how many times that was refused.
+    closing: BTreeMap<u32, (u64, u32)>,
+    /// Since when only nodes that had no memory left are left for each one.
+    cornered: BTreeMap<u32, Ms>,
     failed_order: BTreeMap<u32, String>,
     can_start: BTreeMap<u32, (Answer, Ms)>,
     can_move: BTreeMap<(u32, u64), (Answer, Ms)>,
     asked_move: BTreeMap<u32, u64>,
+    /// Those that nobody answered: until when to wait for them, the note that the machine already had, and the error.
+    late_move: BTreeMap<u32, (Ms, String, String)>,
+    /// When this node first saw that a person wants to move each one.
+    wishing: BTreeMap<u32, Ms>,
+    /// Epoch of the last of the `ends` of a machine on a node, and when it was read.
+    ended: BTreeMap<(u32, u64), (u64, Ms)>,
     /// When it failed last, how many times in a row, and why.
     failed_move: BTreeMap<(u32, u64), (Ms, u32, String)>,
     shutting: BTreeMap<u32, Ms>,
@@ -183,11 +220,15 @@ pub struct Core {
     why: BTreeMap<u32, String>,
     reported: Option<Ms>,
     plan_asked: Option<Ms>,
+    /// Machines about which somebody asks where they could be moved.
+    move_asked: BTreeMap<u32, Ms>,
     /// Machine sent to start elsewhere, which the next one waits for.
     stepping: Option<(u32, Ms)>,
     /// When an order about each machine was last refused.
     denied: BTreeMap<u32, Ms>,
     now: Ms,
+    /// For the log of this node: the next change of a record writes over its reason.
+    pub(crate) said: Vec<String>,
     out: Vec<Action>,
     #[cfg(test)]
     pub weak: Option<Weak>,
@@ -278,9 +319,16 @@ impl Core {
     /// Changes the record of a machine, unless somebody has done it since it was read.
     fn change(&mut self, id: u32, now: Ms, f: impl FnOnce(&mut Machine)) -> bool {
         let Some((mut m, version)) = self.machines.get(&id).cloned() else { return false };
+        let waited = m.wish.as_ref().is_some_and(Wish::is_pending);
+        let from = m.target;
         f(&mut m);
         m.note = clean(&m.note);
-        self.put(machine_key(id), Some(&m), version, now)
+        let sent = self.put(machine_key(id), Some(&m), version, now);
+        if sent && waited && let Some(w) = m.wish.as_ref().filter(|w| w.state == Progress::Failed) {
+            let from = from.map_or("no node".into(), |n| self.name(n));
+            self.said.push(format!("machine {id} ({}) was not moved from {from} to {}: {}", m.name, self.name(w.to), clean(&w.why)));
+        }
+        sent
     }
 
     /// What has just been refused is not asked again at once.
@@ -402,6 +450,11 @@ impl Core {
                 serde_json::from_str(&r.value).map(|m| drop(self.reports.insert(id, (m, r.version))))
             } else if let Some(id) = number("ha-maint-") {
                 serde_json::from_str(&r.value).map(|m| drop(self.maintenance.insert(id, (m, r.version))))
+            } else if key == rules::RECORD {
+                let read = Book::read(&r.value);
+                let ok = read.is_ok();
+                self.rules = read.unwrap_or_default();
+                if ok { Ok(()) } else { Err(serde::de::Error::custom("not valid")) }
             } else {
                 continue;
             };
@@ -415,8 +468,23 @@ impl Core {
         // What cannot be read is not acted upon: a newer version may have written it.
         let bad = &self.unreadable;
         let there = |k: String| s.records.contains_key(&k) && !bad.contains(&k);
+        if !there(rules::RECORD.into()) {
+            self.rules = Book::default();
+        }
         self.machines.retain(|id, _| there(machine_key(*id)));
         self.reports.retain(|id, _| there(node_key(*id)));
+        self.seen.retain(|id, _| self.machines.contains_key(id));
+        self.closing.retain(|id, _| self.machines.contains_key(id));
+        self.cornered.retain(|id, _| self.machines.get(id).is_some_and(|(m, _)| !m.ends.is_empty()));
+        self.ended.retain(|(id, n), _| self.machines.get(id).is_some_and(|(m, _)| m.ends.iter().any(|e| e.node == *n)));
+        for (id, (m, _)) in &self.machines {
+            for e in &m.ends {
+                let known = self.ended.entry((*id, e.node)).or_insert((e.epoch, now));
+                if known.0 != e.epoch {
+                    *known = (e.epoch, now);
+                }
+            }
+        }
         self.maintenance.retain(|id, _| there(maintenance_key(*id)));
 
         for l in &s.leases {
@@ -483,14 +551,26 @@ impl Core {
             // if it had started, the next list says so.
             (Ask::Start { epoch, .. }, Some(_)) if matches!(r, Err(Failure::Unknown(_))) && self.unanswered.insert(id, *epoch) != Some(*epoch) => {}
             (Ask::Start { epoch, .. }, Some(e)) => drop(self.failed_start.insert(id, (*epoch, e))),
+            (Ask::Start { epoch, .. }, None) if let Ok(Got::Locked(why)) = &r => {
+                self.failed_start.insert(id, (*epoch, clean(why)));
+                self.locked_start.insert(id, *epoch);
+            }
             // RULE: only the answer to these proves that a start still on its way will not happen.
             (Ask::Stop { epoch, .. } | Ask::Free { epoch, .. }, None) => {
                 let f = self.fenced.entry(id).or_default();
                 *f = (*f).max(*epoch);
             }
+            (Ask::Mark { epoch, .. } | Ask::Stop { epoch, .. }, Some(_)) if matches!(r, Err(Failure::Refused(_))) && self.closing.get(&id).is_some_and(|(e, _)| e == epoch) => {
+                self.closing.get_mut(&id).unwrap().1 += 1;
+            }
             (Ask::Migrate { to, .. }, Some(e)) if matches!(r, Err(Failure::Refused(_))) => {
                 self.asked_move.remove(&id);
                 self.move_failed(id, to.id, e, now);
+            }
+            // No answer is not a no: the list tells.
+            (Ask::Migrate { .. }, Some(e)) => {
+                let had = self.local.get(&id).map(|l| clean(&l.note)).unwrap_or_default();
+                self.late_move.insert(id, (now + MOVE_LATE, had, e));
             }
             (Ask::Extend { until, .. }, None) => {
                 self.failed_order.remove(&id);
@@ -584,7 +664,9 @@ impl Core {
         if node == self.me() && self.reads_nothing() || self.deaf_by_itself(node, now) {
             return Err("it does not read what the cluster writes: look at its disk".into());
         }
-        let Some(p) = self.presence.get(&node).filter(|p| p.up) else {
+        // It is noted when something is read, and its lease may have lapsed since.
+        let up = |p: &&Presence| p.up && (self.alive(node, now) || weak!(self, GiveToTheGone));
+        let Some(p) = self.presence.get(&node).filter(up) else {
             return Err(if self.answers(node, now) { "its own lease has lapsed, and it asks for it again" } else { "it does not answer" }.into());
         };
         let wait = self.s.node_stable << p.drops.len().min(5);
@@ -596,7 +678,7 @@ impl Core {
         Err(if p.drops.is_empty() {
             format!("it has been here for a short time and is given {left} s more")
         } else {
-            format!("it has gone {} time(s) in the last hour and is given {left} s more", p.drops.len())
+            format!("it has gone {} in the last hour and is given {left} s more", counted(p.drops.len(), "time"))
         })
     }
 
@@ -746,6 +828,35 @@ impl Core {
         self.fenced.get(&id).copied().unwrap_or(0).max(last)
     }
 
+    /// Whether to wait before saying that a claim is not used. `last` is the epoch that the VM manager tells, if it
+    /// has the machine.
+    fn withdraw(&mut self, id: u32, claim: u64, last: Option<u64>) -> bool {
+        // One that was refused, and never left without an answer, is not on its way.
+        let doubt = !self.claims.contains(&(id, claim)) || self.unanswered.get(&id) == Some(&claim) || self.busy.contains(&Lane::Machine(id));
+        if !doubt || self.closed(id, last.unwrap_or(0)) >= claim || weak!(self, WithdrawWithoutClosing) {
+            return false;
+        }
+        // Not the epoch of the claim itself, which would say that it was used.
+        let epoch = claim + 1;
+        let refused = match self.closing.get(&id) {
+            Some((e, n)) if *e == epoch => *n,
+            _ => {
+                self.closing.insert(id, (epoch, 0));
+                0
+            }
+        };
+        let identity = self.whose(id);
+        // RULE: an order to start it that is still on its way has to find its epoch closed.
+        match (refused, last) {
+            // Refused if it has just started: then it goes on.
+            (0, Some(_)) => self.order(Ask::Mark { id, identity, epoch }),
+            (0 | 1, _) => self.order(Ask::Stop { id, identity, epoch }),
+            // It cannot write what it is told, and it would have to in order to start it.
+            _ => return false,
+        };
+        true
+    }
+
     /// Gives back the lease of a machine that is not to run here.
     fn give_back(&mut self, id: u32, now: Ms) {
         let lease = machine_key(id);
@@ -792,18 +903,29 @@ impl Core {
 
     fn attend(&mut self, id: u32, now: Ms) {
         let Some(loc) = self.see(id, now) else { return };
-        if matches!(loc, Some(Local { state: State::Running { .. }, .. })) {
+        if matches!(loc, Some(Local { state: State::Running { .. }, starting: false, .. })) {
             self.up_since.entry(id).or_insert(now);
         } else {
             self.up_since.remove(&id);
         }
-        // The move ended without moving it.
+        if loc.as_ref().is_none_or(|l| l.state == State::Moving) {
+            self.late_move.remove(&id);
+        }
+        // The move ended without moving it, or has not begun.
         if let Some(to) = self.asked_move.get(&id).copied()
             && loc.as_ref().is_none_or(|l| l.state != State::Moving)
         {
+            let same = |had: &String| loc.as_ref().is_some_and(|l| clean(&l.note) == *had);
+            let runs = matches!(loc, Some(Local { state: State::Running { until: None }, .. }));
+            if runs && self.late_move.get(&id).is_some_and(|(until, had, _)| now < *until && same(had)) {
+                self.why.insert(id, format!("the VM manager did not answer when it was asked to move it to {}: waiting to see whether it does", self.name(to)));
+                return;
+            }
             self.asked_move.remove(&id);
+            // What it says of an earlier move is not the reason of this one.
+            let late = self.late_move.remove(&id).filter(|(_, had, _)| same(had));
             if let Some(l) = loc.as_ref().filter(|l| !matches!(l.state, State::Moved { .. })) {
-                let why = if l.note.is_empty() { "the move failed".into() } else { clean(&l.note) };
+                let why = late.map_or_else(|| if l.note.is_empty() { "the move failed".into() } else { clean(&l.note) }, |(.., e)| e);
                 self.move_failed(id, to, why, now);
             }
         }
@@ -826,6 +948,9 @@ impl Core {
         }
         if m.leaving {
             return self.unprotect(id, &m, loc, now);
+        }
+        if self.carry_out(id, &m, loc.as_ref(), now) {
+            return;
         }
         if let Some(to) = m.moving
             && (!m.armed || weak!(self, MoveWhileArmed))
@@ -856,6 +981,17 @@ impl Core {
             _ if l.marked && self.snap.quorum && self.snap.applied > l.epoch => drop(self.order(Ask::Free { id, identity: l.identity, epoch: l.epoch })),
             _ => {}
         }
+    }
+
+    /// If it does, it is told.
+    fn wait_for_a_person(&mut self, l: &Local) {
+        if let Some(why) = l.stuck().map(|w| self.for_a_person(w)) {
+            self.why.insert(l.id, why);
+        }
+    }
+
+    fn for_a_person(&self, why: &str) -> String {
+        format!("a person has to look at it on {}: {}", self.name(self.me()), clean(why))
     }
 
     /// Another node is to have it.
@@ -904,6 +1040,7 @@ impl Core {
         let because = gone.map_or_else(|| m.note.clone(), |to| format!("{} stopped answering", self.name(to)));
         let note = if sent { format!("it goes on running on {here}: {because}") } else { format!("it went on running on {here}, which answers again") };
         self.change(id, now, |m| {
+            m.end_wish(Err(note.clone()));
             (m.target, m.left, m.gave_up, m.note) = (Some(me), None, false, note);
         });
         true
@@ -964,6 +1101,7 @@ impl Core {
                     let there = self.name(to);
                     self.change(id, now, |m| {
                         m.moving = None;
+                        m.end_wish(Err(why.clone()));
                         m.note = format!("it could not be moved to {there}: {why}");
                     });
                 } else if self.holds(&machine_key(id), now).is_some() {
@@ -972,9 +1110,12 @@ impl Core {
                     self.asked_move.insert(id, to);
                 }
             }
-            State::Moving => {}
+            State::Moving => self.wait_for_a_person(&l),
             State::Moved { to } => self.moved(id, to, now),
-            State::Off { .. } => drop(self.change(id, now, |m| m.moving = None)),
+            State::Off { .. } => drop(self.change(id, now, |m| {
+                m.moving = None;
+                m.end_wish(Err("it stopped while it was being moved".into()));
+            })),
         }
     }
 
@@ -994,6 +1135,7 @@ impl Core {
         let (here, there) = (self.name(self.me()), self.name(to));
         self.change(id, now, |m| {
             (m.target, m.moving, m.claim, m.running, m.left) = (Some(to), None, None, None, None);
+            m.arrived(to);
             // Only one that runs well gets there.
             (m.attempts, m.proven) = (0, false);
             m.note = format!("it was moved from {here} to {there} without stopping it");
@@ -1010,7 +1152,7 @@ impl Core {
         };
         match l.state {
             State::Moved { to } => return self.moved(id, to, now),
-            State::Moving => return,
+            State::Moving => return self.wait_for_a_person(&l),
             // Its mark is enough, also with a lease: to mark it again it would need its storage.
             State::Off { .. } if l.marked && l.epoch > m.floor => return self.arm_off(id, m, &l, now),
             _ => {}
@@ -1090,6 +1232,9 @@ impl Core {
             Some((State::Moving | State::Moved { .. }, _)) => {}
             _ => {
                 self.shutting.remove(&id);
+                if m.claim.is_some_and(|c| self.withdraw(id, c, loc.as_ref().map(|l| l.epoch))) {
+                    return;
+                }
                 if m.claim.is_some() || m.running.is_some() {
                     self.change(id, now, |m| (m.claim, m.running) = (None, None));
                 }
@@ -1100,19 +1245,32 @@ impl Core {
 
     fn run(&mut self, id: u32, m: &Machine, loc: Option<Local>, now: Ms) {
         self.shutting.remove(&id);
+        let me = self.me();
         let own = self.holds(&machine_key(id), now);
-        let (state, last, note) = match loc {
-            Some(l) => (l.state, l.epoch, l.note),
-            None => (State::Off { why: Off::Idle }, 0, String::new()),
+        let here = loc.is_some();
+        let (state, last, note, starting, starved) = match loc {
+            Some(l) => (l.state, l.epoch, l.note, l.starting, l.starved),
+            None => (State::Off { why: Off::Idle }, 0, String::new(), false, false),
         };
         let why = match state {
+            // `keep` moves its deadline. Until it runs it is one of those that are starting, and an attempt.
+            State::Running { until: Some(_) } if starting => {
+                self.why.insert(id, "it is starting, and it takes long: it is waited for as long as it advances".into());
+                return;
+            }
             State::Running { until: Some(_) } => {
+                self.locked.remove(&id);
                 let up = |wait: Ms| self.up_since.get(&id).is_some_and(|t| now >= t + wait);
                 let settled = up(self.s.settled);
                 let proven = m.attempts > 0 && (m.proven || up(self.s.node_stable));
-                if m.running.is_none() || proven != m.proven || settled && (m.attempts > 0 || !m.avoid.is_empty()) {
+                // It is only forgotten where it runs: elsewhere the VM manager still says it of its last run there.
+                let over = |e: &Ends| settled && e.node == me && !self.lately(id, m, now).iter().any(|e| e.node == me);
+                let ends: Vec<Ends> = m.ends.iter().filter(|e| !over(e)).cloned().collect();
+                if m.running.is_none() || proven != m.proven || ends != m.ends || settled && (m.attempts > 0 || !m.avoid.is_empty()) {
                     self.change(id, now, |m| {
-                        (m.running, m.proven, m.left) = (Some(last), proven && !settled, None);
+                        (m.running, m.proven, m.locked, m.left) = (Some(last), proven && !settled, None, None);
+                        m.arrived(me);
+                        m.ends = ends;
                         if settled {
                             m.attempts = 0;
                             m.avoid.clear();
@@ -1130,18 +1288,23 @@ impl Core {
                 return;
             }
             State::Moving | State::Moved { .. } => {
-                self.why.insert(id, "the VM manager is moving it on its own: a person has to look at it".into());
+                let why = if state == State::Moving && !note.is_empty() { self.for_a_person(&note) } else { "the VM manager is moving it on its own: a person has to look at it".into() };
+                self.why.insert(id, why);
                 return;
             }
             State::Off { why } => why,
         };
-        if why == Off::Asked && m.running.is_some_and(|e| last >= e) {
+        // Also one that had not got to run.
+        if why == Off::Asked && (m.running.is_some_and(|e| last >= e) || m.running.is_none() && m.claim == Some(last)) {
             self.change(id, now, |m| {
                 (m.wanted, m.claim, m.running) = (Wanted::Stopped, None, None);
+                m.end_wish(Err("it was switched off".into()));
                 m.note = "it was switched off from inside or by a person, so it stays off".into();
             });
             return;
         }
+        let starved = starved && why == Off::Crashed && !weak!(self, ForgetStarved);
+        let ended = (why == Off::Crashed).then_some((last, starved));
         if let Some(c) = m.claim {
             let failed = self.failed_start.get(&id).filter(|(e, _)| *e == c).map(|(_, w)| w.clone());
             let unused = self.claims.contains(&(id, c)) && last < c && failed.is_none();
@@ -1152,43 +1315,137 @@ impl Core {
                 }
                 return;
             }
-            return self.over(id, m, why, failed, note, now);
+            if self.withdraw(id, c, here.then_some(last)) {
+                self.why.insert(id, "an order to start it had no answer: it is made sure that it is not carried out later".into());
+                return;
+            }
+            return self.over(id, m, why, failed, note, ended.filter(|_| last == c), now);
         }
         if m.running.is_some() {
-            return self.over(id, m, why, None, note, now);
+            return self.over(id, m, why, None, note, ended, now);
+        }
+        // The proof may come some seconds after it was seen off.
+        // One that was closed to withdraw a claim says nothing new.
+        let closed = self.closing.get(&id).is_some_and(|(e, _)| *e == last);
+        if starved && !closed && m.ends.iter().all(|e| e.node != me || e.epoch < last || e.epoch == last && !e.hungry) {
+            let note = format!("it was ended on {}: {}", self.name(me), said(&note));
+            let ends = self.ended_again(id, m, last, true, now);
+            self.change(id, now, |m| (m.target, m.ends, m.note) = (None, ends, note));
+            return;
         }
         self.begin(id, m, last, now);
     }
 
-    /// An attempt has ended: what now.
-    fn over(&mut self, id: u32, m: &Machine, off: Off, failed: Option<String>, note: String, now: Ms) {
+    /// Nodes that had no memory left for it less than an hour ago.
+    fn starving(&self, id: u32, m: &Machine, now: Ms) -> Vec<u64> {
+        if weak!(self, ForgetStarved) { vec![] } else { self.lately(id, m, now).into_iter().filter(|e| e.starved > 0).map(|e| e.node).collect() }
+    }
+
+    /// Nodes where it has stopped by itself so many times that another one is better.
+    fn crashing(&self, id: u32, m: &Machine, now: Ms) -> Vec<u64> {
+        if weak!(self, ForgetCrashes) { vec![] } else { self.lately(id, m, now).into_iter().filter(|e| e.crashed >= TRIES_HERE).map(|e| e.node).collect() }
+    }
+
+    /// Those of its ends that still count.
+    fn lately<'a>(&self, id: u32, m: &'a Machine, now: Ms) -> Vec<&'a Ends> {
+        m.ends.iter().filter(|e| self.ended.get(&(id, e.node)).is_none_or(|(epoch, t)| *epoch != e.epoch || now < t + HOUR)).collect()
+    }
+
+    fn ended_again(&self, id: u32, m: &Machine, epoch: u64, starved: bool, now: Ms) -> Vec<Ends> {
+        let me = self.me();
+        let mut e = self.lately(id, m, now).into_iter().find(|e| e.node == me).cloned().unwrap_or(Ends { node: me, ..Default::default() });
+        if e.epoch == epoch && !e.hungry {
+            // It counted as another thing until the proof came.
+            e.crashed = e.crashed.saturating_sub(1);
+        }
+        (e.epoch, e.hungry) = (epoch, starved);
+        let n = if starved { &mut e.starved } else { &mut e.crashed };
+        *n = n.saturating_add(1);
+        m.ends.iter().filter(|e| e.node != me).cloned().chain([e]).collect()
+    }
+
+    /// What the waits grow with: running for a while forgets the attempts, but not how it ended before. After the
+    /// first time that it stops by itself it does not wait.
+    fn tries(&self, id: u32, m: &Machine, now: Ms) -> u32 {
+        let sum = |of: fn(&Ends) -> u32| self.lately(id, m, now).into_iter().fold(0u32, |n, e| n.saturating_add(of(e)));
+        let starved = if weak!(self, ForgetStarved) { 0 } else { sum(|e| e.starved) };
+        let crashed = if weak!(self, ForgetCrashes) { 0 } else { sum(|e| e.crashed) };
+        m.attempts.max(starved.saturating_add(crashed.saturating_sub(1)))
+    }
+
+    /// An attempt has ended: what now. `ended` is its epoch if it stopped without anybody asking, and whether that was
+    /// because its node had no memory left.
+    #[allow(clippy::too_many_arguments)]
+    fn over(&mut self, id: u32, m: &Machine, off: Off, failed: Option<String>, note: String, ended: Option<(u64, bool)>, now: Ms) {
+        if let Some((epoch, why)) = failed.as_ref().zip(m.claim).map(|(w, c)| (c, w))
+            && self.locked_start.get(&id) == Some(&epoch)
+        {
+            return self.locked_out(id, why.clone(), now);
+        }
         let me = self.me();
         let here = self.name(me);
+        let ended = ended.filter(|_| failed.is_none());
+        let ends = ended.map(|(epoch, starved)| self.ended_again(id, m, epoch, starved, now));
+        let starved = ended.is_some_and(|(_, starved)| starved);
+        let times = ends.iter().flatten().find(|e| e.node == me).map_or(0, |e| e.crashed);
+        let crashes = !starved && times >= TRIES_HERE && !weak!(self, ForgetCrashes);
         let what = match (&failed, off) {
             (Some(e), _) => format!("it could not start on {here}: {e}"),
+            (None, Off::Crashed) if crashes => {
+                let why = if note.is_empty() { String::new() } else { format!(". The last time: {}", clean(&note)) };
+                format!("it has stopped by itself on {here} {times} times, with less than an hour between them{why}")
+            }
+            (None, Off::Crashed) if starved => format!("it was ended on {here}: {}", said(&note)),
             (None, Off::Crashed) if !note.is_empty() => format!("it stopped by itself on {here}: {}", clean(&note)),
             (None, Off::Crashed) => format!("it stopped by itself on {here}"),
+            (None, Off::Ended) if !note.is_empty() => format!("{here} gave up starting it: {}", clean(&note)),
             (None, Off::Ended) => format!("{here} stopped it because it could not renew its lease"),
             _ => format!("{here} started again or lost track of it"),
         };
         let max = self.s.max_attempts;
         self.change(id, now, |r| {
             (r.claim, r.running) = (None, None);
+            if let Some(ends) = ends {
+                r.ends = ends;
+            }
             if failed.is_none() && off != Off::Crashed {
                 r.excuse();
             }
-            r.proven = false;
+            (r.proven, r.locked) = (false, None);
             if r.attempts >= max {
                 r.gave_up = true;
-                r.note = format!("given up after {} attempts: {what}", r.attempts);
+                r.end_wish(Err(what.clone()));
+                r.note = format!("given up after {}: {what}", counted(r.attempts as usize, "attempt"));
                 return;
             }
             r.note = what;
-            if failed.is_some() || off == Off::Crashed && m.attempts >= TRIES_HERE {
+            // The others go first for an hour because of `ends`, and not only until it runs well elsewhere.
+            if starved || crashes {
+                r.target = None;
+            } else if failed.is_some() || off == Off::Crashed && m.attempts >= TRIES_HERE {
                 r.target = None;
                 r.avoid.retain(|n| *n != me);
                 r.avoid.push(me);
             }
+        });
+    }
+
+    /// Nothing is wrong with it, so it is not a failed attempt and has no end. Another node may have a copy that
+    /// nobody has open, so the others go first.
+    fn locked_out(&mut self, id: u32, why: String, now: Ms) {
+        let me = self.me();
+        let first = self.locked.get(&id).filter(|(_, last)| now < last + LOCK_GAP).map_or(now, |(first, _)| *first);
+        self.locked.insert(id, (first, now));
+        let long = now >= first + LOCK_LONG;
+        self.change(id, now, |r| {
+            (r.claim, r.running) = (None, None);
+            r.attempts = r.attempts.saturating_sub(1);
+            let long = long || r.locked == Some(Locked::Long);
+            r.locked = Some(if long { Locked::Long } else { Locked::Waiting });
+            r.note = if long { format!("{why}. It has been so for more than 5 minutes") } else { why };
+            r.target = None;
+            r.avoid.retain(|n| *n != me);
+            r.avoid.push(me);
         });
     }
 
@@ -1212,11 +1469,19 @@ impl Core {
         if m.attempts >= self.s.max_attempts {
             self.change(id, now, |m| {
                 m.gave_up = true;
-                m.note = format!("given up after {} attempts: {}", m.attempts, m.note);
+                m.note = format!("given up after {}: {}", counted(m.attempts as usize, "attempt"), m.note);
+                m.end_wish(Err(m.note.clone()));
             });
             return;
         }
-        let left = self.backoff(id, m.attempts, now);
+        if let Some((_, last)) = self.locked.get(&id)
+            && m.locked.is_some()
+            && now < last + LOCK_RETRY
+        {
+            self.why.insert(id, format!("{}. It is tried again in {} s", m.note, (last + LOCK_RETRY - now).div_ceil(1000)));
+            return;
+        }
+        let left = self.backoff(id, self.tries(id, m, now), now);
         if left > 0 {
             self.why.insert(id, format!("attempt {} of {} in {} s; {}", m.attempts + 1, self.s.max_attempts, left.div_ceil(1000), m.note));
             return;
@@ -1242,7 +1507,8 @@ impl Core {
                 return;
             }
             _ => {
-                self.order(Ask::CanStart { id, identity: m.identity.clone() });
+                let seen = self.seen_of(id);
+                self.order(Ask::CanStart { id, identity: m.identity.clone(), seen });
                 return;
             }
         }
@@ -1271,7 +1537,7 @@ impl Core {
     /// A machine with a lower order that is on its way for the first time: one that has failed has had its turn.
     fn ahead(&self, m: &Machine) -> Option<String> {
         let mut all = self.machines.values().map(|(o, _)| o);
-        let first = |o: &Machine| o.attempts == 0 || o.attempts == 1 && o.claim.is_some();
+        let first = |o: &Machine| o.locked.is_none() && (o.attempts == 0 || o.attempts == 1 && o.claim.is_some());
         let waits = |o: &Machine| o.order < m.order && first(o) && o.armed && !o.gave_up && o.wanted == Wanted::Running && o.running.is_none();
         all.find(|o| waits(o) && o.target.is_some()).map(|o| o.name.clone())
     }
@@ -1279,18 +1545,18 @@ impl Core {
     // ---- Decisions for the whole cluster ----
 
     fn world(&self, now: Ms) -> World {
-        let mut w = World::default();
+        let mut w = World { rules: if weak!(self, PlaceWithoutRules) { Book::default() } else { self.rules.clone() }, ..Default::default() };
         for n in &self.snap.nodes {
             let closed = if self.shut(n.id) { Some("it is in maintenance".to_string()) } else { self.stable(n.id, now).err() };
             w.nodes.insert(n.id, Site { name: n.name.clone(), cpu: n.capacity.cpus, memory_mib: n.capacity.memory_mib, closed });
         }
         for (id, (m, _)) in self.machines.iter().filter(|(_, (m, _))| m.wanted == Wanted::Running && !m.gave_up) {
-            w.machines.insert(Key::Protected(*id), Load { cpu: m.cpu, memory_mib: m.memory_mib, node: m.target });
+            w.machines.insert(Key::Protected(*id), Load { identity: m.identity.clone(), cpu: m.cpu, memory_mib: m.memory_mib, node: m.target, moving: m.moving });
         }
         for (node, (r, _)) in &self.reports {
             for l in r.machines.iter().filter(|l| l.running) {
                 if self.machines.get(&l.id).is_none_or(|(m, _)| m.identity != l.identity) {
-                    w.machines.insert(Key::Other(*node, l.id), Load { cpu: l.cpu, memory_mib: l.memory_mib, node: Some(*node) });
+                    w.machines.insert(Key::Other(*node, l.id), Load { identity: l.identity.clone(), cpu: l.cpu, memory_mib: l.memory_mib, node: Some(*node), moving: None });
                 }
             }
         }
@@ -1309,18 +1575,18 @@ impl Core {
     }
 
     /// Its node renews its own lease, but this one is off and it does nothing: it may not read what is written.
-    /// A slow start does not count, because its lease is held meanwhile. The time covers waiting for others and
-    /// for the lease of before.
+    /// A slow start does not count, because its lease is held meanwhile, nor one whose disks are locked. The
+    /// time covers waiting for others and for the lease of before.
     fn not_taken(&self, id: u32, m: &Machine, now: Ms) -> bool {
         let key = machine_key(id);
         let renewed = self.watches.get(&key).map_or(0, |w| w.at);
         let held = now < renewed + self.s.lease + self.s.lease / 10;
         // One that ran there has nobody to wait for, nor one whose node says that it reads nothing.
         let known = m.running.is_some() || m.target.is_some_and(|t| self.deaf_by_itself(t, now));
-        let begin = if known { 0 } else { self.s.order_patience + self.backoff(id, m.attempts, now) };
+        let begin = if known { 0 } else { self.s.order_patience + self.backoff(id, self.tries(id, m, now), now) };
         let wait = 2 * self.s.lease + begin;
         let since = self.versions.get(&key).map_or(now, |(_, t)| *t).max(renewed);
-        m.target != Some(self.me()) && !held && now >= since + wait && !weak!(self, WaitForEver)
+        m.target != Some(self.me()) && m.locked.is_none() && !held && now >= since + wait && !weak!(self, WaitForEver)
     }
 
     fn coordinate(&mut self, now: Ms) {
@@ -1372,34 +1638,77 @@ impl Core {
             // Even in maintenance: only its node knows whether it runs, and it leaves what does not.
             let not_taken = m.target.filter(|_| there && self.not_taken(id, &m, now));
             if there && not_taken.is_none() {
+                self.cornered.remove(&id);
                 continue;
             }
             self.deaf.extend(not_taken);
             let w = world.get_or_insert_with(|| self.world(now));
-            let place = |avoid: &[u64]| {
+            let (starving, crashing) = (self.starving(id, &m, now), self.crashing(id, &m, now));
+            // If it stops wherever it goes, the fault goes with it: it does not go round all of them.
+            let last = m.ends.iter().max_by_key(|e| e.epoch).map(|e| e.node).filter(|n| crashing.contains(n));
+            let place = |avoid: bool, hungry: bool, crashes: bool, stays: bool| {
                 w.place(Key::Protected(id), &self.s, &|n| {
-                    if avoid.contains(&n) {
+                    if avoid && m.avoid.contains(&n) {
                         return Err("it has just failed there".into());
+                    }
+                    if hungry && starving.contains(&n) {
+                        return Err("it had no memory left there less than an hour ago".into());
+                    }
+                    if crashes && crashing.contains(&n) || stays && last != Some(n) {
+                        return Err("it has stopped by itself there several times".into());
                     }
                     self.says_yes(id, n)?;
                     let queue = self.machines.iter().filter(|(o, (m, _))| {
-                        **o != id && m.target == Some(n) && m.wanted == Wanted::Running && !m.gave_up && m.running.is_none()
+                        // One whose disks are locked may wait for ever.
+                        **o != id && m.target == Some(n) && m.wanted == Wanted::Running && !m.gave_up && m.running.is_none() && m.locked.is_none()
                     });
                     if queue.count() >= self.s.starts { Err("it is already starting others".into()) } else { Ok(()) }
                 })
             };
             // If only the ones where it failed are left, there is nothing better to try.
-            let chosen = place(&m.avoid).or_else(|e| if m.avoid.is_empty() { Err(e) } else { place(&[]) });
+            let mut chosen = place(true, true, true, false);
+            let corner = chosen.is_err() && !(starving.is_empty() && crashing.is_empty());
+            let waits = corner && self.cornered.get(&id).is_none_or(|t| now < t + BEFORE_BACK);
+            let next = [
+                (last.is_some(), [true, true, false, true]),
+                (!crashing.is_empty(), [true, true, false, false]),
+                (!starving.is_empty(), [true, false, false, false]),
+                (!m.avoid.is_empty(), [false; 4]),
+            ];
+            for (_, [avoid, hungry, crashes, stays]) in next.into_iter().filter(|(there, _)| *there && !waits) {
+                if chosen.is_err() {
+                    chosen = place(avoid, hungry, crashes, stays);
+                }
+            }
+            if corner {
+                self.cornered.entry(id).or_insert(now);
+            } else {
+                self.cornered.remove(&id);
+            }
             match chosen {
                 Ok(n) => {
                     let what = if not_taken.is_some() { "has not taken it" } else { "stopped answering" };
                     let gone = m.target.map(|t| format!("{} {what}", self.name(t)));
                     let reason = gone.unwrap_or_else(|| if m.note.is_empty() { "it had no node".into() } else { m.note.clone() });
-                    let note = format!("assigned to {}: {reason}", self.name(n));
+                    let mut note = format!("assigned to {}: {reason}", self.name(n));
+                    if starving.contains(&n) {
+                        note = format!("{note}. It had no memory left there less than an hour ago, and no other node can have it now");
+                    }
+                    if crashing.contains(&n) {
+                        note = format!("{note}. No node where it has not done so can have it now: the fault may be in the machine");
+                    }
+                    let regrets = w.regrets(Key::Protected(id), n);
+                    if !regrets.is_empty() {
+                        note = format!("{note}. Also, {regrets}");
+                    }
+                    self.cornered.remove(&id);
                     w.put(Key::Protected(id), n);
                     let assign = |m: &mut Machine| (m.target, m.claim, m.running) = (Some(n), None, None);
                     let sent = self.change(id, now, |m| {
                         m.excuse();
+                        // It goes where it can run, and the move is not tried again. One that had ended is old.
+                        m.wish = m.wish.take().filter(Wish::is_pending);
+                        m.end_wish(Err(note.clone()));
                         m.left = m.left.or(m.target.map(|node| Left { node, to: None }));
                         assign(m);
                         m.note = note;
@@ -1438,6 +1747,20 @@ impl Core {
 
     // ---- What this node tells ----
 
+    fn seen_of(&mut self, id: u32) -> String {
+        let new = self.machines.get(&id).and_then(|(m, _)| {
+            let (r, _) = self.reports.get(&m.target?)?;
+            r.machines.iter().find(|l| l.identity == m.identity && !l.seen.is_empty()).map(|l| l.seen.clone())
+        });
+        match new {
+            Some(s) => {
+                self.seen.insert(id, s.clone());
+                s
+            }
+            None => self.seen.get(&id).cloned().unwrap_or_default(),
+        }
+    }
+
     fn report(&mut self, now: Ms) {
         if !self.healthy(now) || !self.snap.quorum {
             return;
@@ -1452,7 +1775,8 @@ impl Core {
                     continue;
                 }
             }
-            self.order(Ask::CanStart { id, identity });
+            let seen = self.seen_of(id);
+            self.order(Ask::CanStart { id, identity, seen });
         }
         let listed = |l: &Local| Listed {
             id: l.id,
@@ -1461,9 +1785,11 @@ impl Core {
             cpu: l.cpu,
             memory_mib: l.memory_mib,
             running: matches!(l.state, State::Running { .. } | State::Moving),
+            seen: l.seen.clone(),
         };
         let machines = self.local.values().filter(|l| !matches!(l.state, State::Moved { .. })).map(listed).collect();
-        let report = Report { machines, can_start: can, drives: self.drives.clone(), knows: if weak!(self, EarlierVersion) { 0 } else { KNOWS } };
+        let stuck = self.local.values().filter_map(|l| Some((l.id, self.for_a_person(l.stuck()?)))).collect();
+        let report = Report { machines, stuck, can_start: can, drives: self.drives.clone(), knows: if weak!(self, EarlierVersion) { 0 } else { KNOWS } };
         if self.reports.get(&me).is_some_and(|(r, _)| *r == report) {
             return;
         }
@@ -1473,6 +1799,11 @@ impl Core {
             self.reported = Some(now);
         }
     }
+}
+
+/// What the VM manager says of it, or what is known without that.
+fn said(note: &str) -> String {
+    if note.is_empty() { "the node had no memory left".into() } else { clean(note) }
 }
 
 fn lane(a: &Action) -> Lane {
@@ -1496,6 +1827,11 @@ fn answer(r: Result<Got, Failure>) -> Answer {
         Ok(_) => Answer::no("unexpected answer from the VM manager"),
         Err(Failure::Refused(e) | Failure::Unknown(e)) => Answer::no(clean(&e)),
     }
+}
+
+/// For people: 1 machine, 2 machines.
+pub(crate) fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Records admit no control characters, and nobody reads long ones.

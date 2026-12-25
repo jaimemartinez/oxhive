@@ -92,6 +92,8 @@ They have no tags, so they are not in projects: creating or copying one takes th
 - **[Updating](UPDATES.md) takes an administrator of everything**, also only to see the page. It is not in the catalogue, so no role of
   one's own can include it: a package is run as root, and whoever puts one can do anything on the node. Updating several
   nodes is only done at the browser or with a token of the node that begins it.
+- **[The devices of the node](DEVICES.md)** are given with a permission of their own, over everything: with a drive
+  goes what is in it, and the node loses it. Taking one away from a machine is changing that machine.
 - **[The drives](DRIVES.md) and their health** are seen with the node, by whoever sees its alerts.
 - **[Images from their address](IMAGES.md)** go with managing images. The places inside the network that they may come from do
   not: only an administrator of everything, at the browser of that node, writes that list.

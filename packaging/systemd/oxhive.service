@@ -24,6 +24,8 @@ ManagedOOMPreference=avoid
 # Every machine uses several threads and files, and all of them count here.
 TasksMax=infinity
 LimitNOFILE=65536
+# A machine with a card of the node keeps all its memory in its place. The others have their limit.
+LimitMEMLOCK=infinity
 # systemd hands over this control group, so that Oxhive makes one inside for each machine and shares
 # the processor and the memory out among them, without any privilege. Oxhive itself is in `manager`.
 # It takes systemd 254 or later; with an earlier one the machines run without limits, and it is said.
@@ -59,6 +61,9 @@ NoNewPrivileges=yes
 DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
 DeviceAllow=/dev/net/tun rw
+# Cards of the node. Only those whose group lets it open them.
+DeviceAllow=char-vfio rw
+DeviceAllow=/dev/vfio/vfio rw
 # For disks on volumes. This only lets through what the permissions of each device allow, and
 # those belong to root except the ones that oxhive-volumes gives to this user.
 DeviceAllow=block-device-mapper rw

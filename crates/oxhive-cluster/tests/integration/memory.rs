@@ -289,6 +289,30 @@ async fn two_voters_warn_and_tolerate_no_failures() {
     assert!(b.nodes.values().all(|n| n.status().nodes.len() == 2));
 }
 
+/// What it stands is counted with the ones that answer, whoever is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn says_what_it_stands_now() {
+    let mut b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let said = |n: &Node| {
+        let s = n.status();
+        (s.failures_tolerated, s.failures_tolerated_with_all, s.missing)
+    };
+    wait_until("all answer", 5 * S, || b.nodes.values().all(|n| said(n) == (1, 1, vec![]))).await;
+    // A follower, so that the leader and the other follower are asked.
+    let leader = b.leader();
+    let off = *ids.iter().rfind(|i| **i != leader).unwrap();
+    let name = b.ids[&off].data.name.clone();
+    b.stop(off).await;
+    wait_until("one is missing", 10 * S, || b.nodes.values().all(|n| said(n) == (0, 1, vec![name.clone()]))).await;
+    assert!(b.nodes.values().all(|n| n.status().warnings.iter().any(|w| w.contains(&name) && w.contains("The next failure"))));
+    b.start(off).await;
+    wait_until("it is back", 10 * S, || b.nodes.values().all(|n| said(n) == (1, 1, vec![]) && n.status().warnings.is_empty())).await;
+    b.links.isolate(off);
+    wait_until("alone it stands nothing", 10 * S, || said(&b.nodes[&off]).0 == 0 && said(&b.nodes[&off]).2.len() == 2).await;
+}
+
 /// Period during which a node believed it was the owner.
 #[derive(Debug)]
 struct Span {

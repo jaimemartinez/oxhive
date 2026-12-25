@@ -102,6 +102,11 @@ runs in a thread of its own, one at a time for each location, and nobody waits f
 there cannot be started or changed meanwhile. The others do not notice, not even at start: what a
 disk in a location was made from is also written in the configuration, so that it is not asked.
 
+The check also reads a piece of a disk that is in use, past the memory of the node, because the rest may be answered
+from there. It matters because QEMU does not say it: while its drive hangs, a machine is still "running" and without
+errors. *Storage* says which machines may be halted, and there is an alert after 5 minutes. Nothing is stopped or moved
+by itself for that.
+
 Mount NFS with `hard` (the default). With `soft`, a pause in the network becomes an error.
 With `hard` a cut may still end in one, because the server can forget the locks of the node: see [below](#when-it-fills-up-or-fails).
 

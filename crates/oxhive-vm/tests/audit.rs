@@ -235,7 +235,7 @@ async fn no_secret_reaches_it() {
         "settings": { "password": MARK, "name": { "x": MARK } }, "disks": [{ "password": MARK }], "networks": [{ "password": MARK, "forwards": [MARK] }], "access": { "secret": MARK },
     });
     for (method, path, _) in RULES.iter().filter(|r| r.1 != "/logout") {
-        let url = path.replace("{token}", &format!("oxh_{MARK}")).replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{place}", "first");
+        let url = path.replace("{token}", &format!("oxh_{MARK}")).replace("{id}", "100").replace("{index}", "0").replace("{slot}", "9").replace("{action}", "none").replace("{place}", "first");
         let url = url.replace(['{', '}'], "");
         for body in [everything.clone(), json!(MARK), json!([MARK]), json!({ "type": "key", "code": MARK, "down": true })] {
             let (status, _) = s.call(&s.admin, method, &format!("{url}?x={MARK}"), Some(body)).await;
@@ -251,6 +251,9 @@ async fn no_secret_reaches_it() {
     s.call(&s.admin, "PUT", "/ha/machines/100", Some(json!({ "order": 7 }))).await;
     let asked = s.log("action=ha.protect").await;
     assert!(asked.iter().any(|e| e["fields"]["order"] == 7), "{asked:?}");
+    s.call(&s.admin, "POST", "/ha/machines/100/move", Some(json!({ "to": 2, "restart": true }))).await;
+    let asked = s.log("action=ha.move").await;
+    assert!(asked.iter().any(|e| e["fields"]["to"] == 2 && e["fields"]["restart"] == true), "{asked:?}");
     // Asked for by its name: the calls above fill more than a page.
     let changed = Value::from(s.log("action=user.update&result=ok").await).to_string();
     assert!(changed.contains("\"password\":true"), "it does say that the password was changed");

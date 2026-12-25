@@ -1183,6 +1183,7 @@ impl Manager {
             no.push(e.message);
         }
         no.extend(self.site_objection(vm.id));
+        no.extend(vm.require_no_devices("They stay in this node").err().map(|e| e.message));
         if e.restored.read().unwrap().is_some() {
             no.push("It was restored from a backup and what it had before is still kept here: say first whether you keep the restored one or go back".into());
         }
@@ -2634,12 +2635,12 @@ impl Manager {
         args.extend(["-S", "-incoming", "defer"].map(String::from));
         let log = std::fs::File::create(dir.join("qemu.log"))?;
         let reach = reach::machine(&plugged, dir, &drives, &self.iso_dir(), code, std::slice::from_ref(&live.accel))?;
-        let nat = reach.nat.clone();
         // Its state arrives with the memory.
         let tpm = match &self.tools.swtpm {
             Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, dir, self.tools.confine).await?),
             _ => None,
         };
+        let nat = reach.nat.clone();
         let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach);
         cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm));
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;

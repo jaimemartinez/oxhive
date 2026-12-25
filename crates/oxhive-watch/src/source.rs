@@ -62,6 +62,9 @@ pub struct Vm {
     pub disks: u32,
     /// The last thing asked of its power was to stop.
     pub stop_asked: bool,
+    /// How many times it stopped by itself on this node in the last hour, if it is protected.
+    #[serde(default)]
+    pub crashes: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -147,6 +150,11 @@ pub struct Module {
     pub healthy: Option<bool>,
     pub restarts: u64,
     pub failures: u32,
+    /// It does not answer, but it is seen to work.
+    #[serde(default)]
+    pub silent_since: Option<u64>,
+    #[serde(default)]
+    pub waits_for_drive: bool,
     pub last_exit: Option<String>,
 }
 
@@ -169,12 +177,19 @@ pub struct Consensus {
     pub saves: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct Cluster {
     pub id: u64,
     pub quorum: bool,
     #[serde(default)]
     pub consensus: Consensus,
+    /// With the nodes that answer now, and with all of them. An older module only told the second, as the first.
+    #[serde(default)]
+    pub failures_tolerated: usize,
+    #[serde(default)]
+    pub failures_tolerated_with_all: Option<usize>,
+    #[serde(default)]
+    pub missing: Vec<String>,
     pub nodes: Vec<Peer>,
 }
 
