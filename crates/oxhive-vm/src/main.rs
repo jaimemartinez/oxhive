@@ -368,6 +368,8 @@ async fn serve(cli: Cli) -> Result<()> {
             tokio::spawn(manager.clone().follow_guests());
             tokio::spawn(manager.clone().follow_shared());
             tokio::spawn(manager.clone().follow_usage());
+            manager.share_node();
+            tokio::spawn(manager.clone().follow_shares());
             tokio::spawn(manager.clone().follow_boxes(tasks.clone()));
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             tokio::spawn(manager.clone().follow_arrivals());

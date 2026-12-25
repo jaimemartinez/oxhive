@@ -92,6 +92,11 @@ They have no tags, so they are not in projects: creating or copying one takes th
   everything. A line names machines, people and addresses, whoever it is about, so nobody with some machines reads them,
   not even those about their own. What a container writes is with its console.
 
+## What each machine gets of the node
+
+**[Its importance and its limits](RESOURCES.md)** are a permission of their own, only given over everything: what one machine gets
+the others do not. Whoever may change the settings of a machine can save them, and those stay as they were.
+
 ## A machine that could be running somewhere else
 
 *Start anyway*, for a machine that another site could have, is a permission of its own and does not come with the power of the

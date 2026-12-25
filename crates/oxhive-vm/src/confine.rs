@@ -25,6 +25,9 @@ pub mod relay;
 #[cfg(target_os = "linux")]
 pub(crate) mod sys;
 
+/// Where a program has to be before it starts: the list of processes of its control group, open to write.
+pub type Seat = std::fs::File;
+
 /// First argument of this executable when it is the launcher.
 pub const LAUNCHER: &str = "confine";
 /// The same when it stands between a QEMU and what serves it a disk.
@@ -139,6 +142,24 @@ impl Program {
 
     pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
         self.args([arg])
+    }
+
+    /// If it cannot be there, it starts all the same: whoever gave it looks at it afterwards.
+    pub fn seat(&mut self, seat: Option<Seat>) -> &mut Self {
+        #[cfg(target_os = "linux")]
+        if let Some(mut seat) = seat {
+            use std::io::Write;
+            // SAFETY: between `fork` and `exec` it only writes on a file that is already open.
+            unsafe {
+                self.cmd.pre_exec(move || {
+                    let _ = seat.write(b"0");
+                    Ok(())
+                })
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = seat;
+        self
     }
 
     pub fn stdout(&mut self, s: impl Into<Stdio>) -> &mut Self {

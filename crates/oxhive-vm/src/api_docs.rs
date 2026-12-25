@@ -100,7 +100,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /isos", "The ISO images"),
     ("GET /downloads", "The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem`"),
     ("POST /downloads", "Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true"),
-    ("POST /downloads/look", "What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`"),
+    ("POST /downloads/look", "What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself"),
     ("PUT /downloads/inside", "The places of the inner network, as `host:port`, from which images may be downloaded"),
     ("DELETE /downloads/{name}", "Cancel a download, or forget it. A file that is whole stays"),
     ("POST /downloads/{name}/resume", "Go on with a download that stopped"),

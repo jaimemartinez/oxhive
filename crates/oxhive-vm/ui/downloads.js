@@ -11,6 +11,8 @@ const isDisc = (name) => name.toLowerCase().endsWith(".iso");
 
 /** Whether what is inside was checked, for the lists of images. */
 export const checkedAs = (d) => (!d ? "" : d.sum ? "Published sum" : "Not checked");
+/** Where there is no room for that column, only the bad news. */
+export const unchecked = (d) => d && !d.sum && h("small", { class: "only-narrow muted" }, "Not checked");
 
 const STATES = {
   queued: () => "Waiting for its turn",
@@ -36,14 +38,14 @@ export function downloadDialog(S, after) {
     found.replaceChildren(h("p", { class: "muted" }, "Looking at what is there…"));
     let a;
     try { a = await api(`${S.base}/downloads/look`, { method: "POST", body: { url } }); } catch (e) { found.replaceChildren(); throw e; }
-    if (a.inside) { found.replaceChildren(...inside(a.inside, url)); return; }
+    if (a.inside) { found.replaceChildren(...inside(a.inside, a.never)); return; }
     seen = { ...a, url };
     draw();
   }
 
-  function inside(place) {
-    const never = allowed === place, able = everywhere("administrator") && !S.base;
-    return [h("p", {}, never ? `${place} is this node itself, or an address that is never asked.` : `${place} is not a public address: it is inside your network, or it is this node.`),
+  function inside(place, itself) {
+    const never = itself || allowed === place, able = everywhere("administrator") && !S.base;
+    return [h("p", {}, never ? `${place} is this node itself, or an address that is never asked.` : `${place} is not a public address: it is inside your network.`),
       !never && h("p", { class: "muted" }, able ? "Whoever manages images here could then ask that server for things through this node. Only that name and port are allowed, and it stays in the audit log."
         : S.base ? "An administrator can allow it on the page of that node." : "An administrator of everything can allow it."),
       !never && able && h("div", { class: "line" }, btn("Allow it and look again", async (e) => {
@@ -77,7 +79,7 @@ export function downloadDialog(S, after) {
     const short = s.size && s.size > s.free;
     found.replaceChildren(...[
       field("Name on this node", "name", { value: s.name, maxlength: 128, autocomplete: "off", title: "It ends in .iso for a disc, or in .qcow2, .img, .raw, .vmdk, .vdi, .vhd, .vhdx or .ova for a disk" }),
-      h("p", { class: short ? "error" : "muted" }, [s.size ? bytes(s.size) : "Its server does not say how large it is", `from ${s.host}`, `${bytes(s.free)} free here`, !s.resumes && "after a cut it would begin again"].filter(Boolean).join(", ")),
+      h("p", { class: short ? "error" : "muted" }, [s.size ? bytes(s.size) : "Its server does not say how large it is", `from ${s.host}`, short ? `it does not fit: ${bytes(s.free)} can be used here, and 1 GiB is always left free` : `${bytes(s.free)} can be used here`, !s.resumes && "after a cut it would begin again"].filter(Boolean).join(", ")),
       h("label", {}, h("span", {}, "Check it with"), h("span", { class: "control" }, way)), sum, why,
     ]);
     ok.textContent = "Download";
@@ -96,9 +98,9 @@ export function downloads(S, ready, mine) {
     columns: [
       { id: "name", label: "Downloading", value: (d) => d.name, cell: (d) => [h("span", { class: "name", title: d.name }, d.name), h("small", { class: "muted" }, ` from ${host(d.url)}`)] },
       { id: "state", label: "State", value: (d) => STATES[d.state]?.(d) ?? d.state, cell: (d) => (d.size && ["downloading", "checking"].includes(d.state)
-        ? h("span", { class: "use" }, STATES[d.state](d), meter((d.done / d.size) * 100, true)) : h("span", { class: d.state === "stopped" ? "error" : "" }, STATES[d.state]?.(d) ?? d.state)) },
-      { id: "act", label: "", value: () => 0, sig: (d) => d.state === "stopped", cell: (d) => [
-        d.state === "stopped" && btn("Go on", (e) => { const b = e.currentTarget; attempt(api(at(S, d.name, "/resume"), { method: "POST" }).then(update).then(() => say(b, "It goes on"))); }, "plain"),
+        ? h("span", { class: "use" }, STATES[d.state](d), meter((d.done / d.size) * 100, true)) : h("div", { class: `alert-text${d.state === "stopped" ? " error" : ""}` }, STATES[d.state]?.(d) ?? d.state)) },
+      { id: "act", label: "", value: () => 0, sig: (d) => `${d.state === "stopped"} ${d.done > 0}`, cell: (d) => [
+        d.state === "stopped" && btn(d.done ? "Go on" : "Try again", (e) => { const b = e.currentTarget; attempt(api(at(S, d.name, "/resume"), { method: "POST" }).then(update).then(() => say(b, d.done ? "It goes on" : "It begins again"))); }, "plain"),
         btn(d.state === "stopped" ? "Remove" : "Cancel", () => remove(items.find((x) => x.name === d.name) ?? d), "plain")] },
     ],
     empty: () => "",

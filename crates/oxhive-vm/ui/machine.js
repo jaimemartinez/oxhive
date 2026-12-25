@@ -18,6 +18,7 @@ import { awayNote, awayText, editReplica, lagState } from "./replicas.js";
 import { backupMenu, checked, claim, earlierBackups, ownBackups, progress, unknownBackups } from "./backups.js";
 import { isolatedNotes } from "./looks.js";
 import { restoredKey, restoredNotes } from "./putback.js";
+import { resourcePanel } from "./resources.js";
 import { NAME, changes, diskFields, dropNext, editVm, post, readDisk } from "./settings.js";
 import { actions, go, leaving, mainAction, nameOf, network, networks, returning, startRule, vmLabel, vmMenu, waiting } from "./machines.js";
 
@@ -35,6 +36,7 @@ function restPanel(S, url) {
     if (waiting(vm)) return ["It starts by itself soon", "Its turn in the automatic start has not come yet."];
     if (t?.state === "error" && ["start", "restart"].includes(t.action)) return ["It could not start", t.message];
     if (t?.action === "shut down") return ["Shut down", `Asked for ${by(t)}.`];
+    if (vm.ended) return ["The system ended it", vm.ended];
     if (t?.action === "force stop") return ["Stopped by force", `Asked for ${by(t)}. The system had no time to close its files.`];
     if (t && ["start", "restart", "resume"].includes(t.action)) return ["It stopped by itself", `Nobody asked for it here after it was started ${by(t)}. It was shut down from inside, or it failed.`];
     if (!vm.security_fixed && vm.settings.firmware === "uefi") return ["It has never been started", vm.settings.iso ? `It will boot from ${vm.settings.iso}.` : vm.guest ? "Its system configures itself the first time." : "There is no disc in its drive. Put one in with Edit, or it finds nothing to boot from."];
@@ -84,7 +86,7 @@ export function vmPage(S, id, show) {
   const copies = h("section", { class: "panel" });
   let copiesKey = "";
   const diskMove = h("div"), why = h("ul", { class: "notes" });
-  const move = movePanel();
+  const move = movePanel(), part = resourcePanel(() => find());
   const system = h("section", { class: "panel" });
   let systemKey = "";
   const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = h("section", { class: "panel" });
@@ -193,7 +195,7 @@ export function vmPage(S, id, show) {
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), about), tools), why,
-      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, disks, snaps, copies))],
+      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, part.el, disks, snaps, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
@@ -215,6 +217,7 @@ export function vmPage(S, id, show) {
       const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawSystem(vm);
+      part.update(vm, reached(S));
       drawCopies(vm);
       move.update(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;

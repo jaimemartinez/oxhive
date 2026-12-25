@@ -303,6 +303,7 @@ pub fn router(app: App) -> Router {
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
+        .route("/resources.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/resources.js"))))
         .route("/drives.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/drives.js"))))
         .route("/updates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/updates.js"))))
         .route("/logs.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/logs.js"))))
@@ -789,9 +790,10 @@ struct NewVm {
     guest: Option<NewGuest>,
 }
 
-async fn create_vm(State(app): State<App>, Json(b): Json<NewVm>) -> Result<Accepted> {
+async fn create_vm(State(app): State<App>, Json(mut b): Json<NewVm>) -> Result<Accepted> {
     b.settings.validate()?;
     users_api::check_networks(&[], &b.settings)?;
+    users_api::check_resources(None, &mut b.settings)?;
     users_api::check_disks(&b.disks)?;
     let (bound, step) = (Bound::new_machine(&app, b.id, &b.settings)?, Step::Create(Size::new(&b.settings, &b.disks)));
     bound.check(step)?;
@@ -867,11 +869,12 @@ enum UpdateAt {
     NextStart,
 }
 
-async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(s): Json<Settings>) -> Result<Accepted> {
+async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(mut s): Json<Settings>) -> Result<Accepted> {
     let now = app.manager.view(id)?;
     networks::check_protection(now.settings(), &s)?;
     s.validate()?;
     users_api::check_networks(&[now.settings()], &s)?;
+    users_api::check_resources(now.settings().resources, &mut s)?;
     let (bound, step) = (Bound::on(&app, id), Step::settings(&s));
     bound.check_tags(&s.tags)?;
     bound.check(step)?;

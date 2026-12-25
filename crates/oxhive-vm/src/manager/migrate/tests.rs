@@ -1005,13 +1005,13 @@ fn the_prior_check_gives_every_reason() {
     assert!(reasons(&lab.a, &node).contains("Another operation"));
 }
 
-/// Data folders of nodes from before machines could be for Windows.
+/// Data folders of nodes from before machines could be for Windows or have limits.
 static OLD: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 
 /// What such a node cannot read: it closes the connection.
 pub(super) fn too_new(data: &Path, q: &Ask) -> bool {
     let (Ask::Check { offer } | Ask::Prepare { offer, .. }) = q else { return false };
-    let new = std::iter::once(&offer.vm.settings).chain(&offer.vm.next).any(|s| !s.system.is_other());
+    let new = std::iter::once(&offer.vm.settings).chain(&offer.vm.next).any(|s| !s.system.is_other() || s.resources.is_some());
     new && OLD.lock().unwrap().iter().any(|d| d == data)
 }
 
@@ -1060,6 +1060,10 @@ fn a_machine_for_windows_is_the_same_on_the_other_side() {
     let err = lab.a.run(lab.a.m().migrate(VM, lab.trip())).unwrap_err().message;
     assert!(err.contains("older"), "{err}");
     assert_eq!(lab.a.unsettled() + lab.b.unsettled(), 0);
+    let critical = crate::resources::Resources { importance: crate::resources::Importance::Critical, cpu_share: None, cpu_limit: Some(150) };
+    lab.a.run(lab.a.m().update(VM, crate::model::Settings { resources: Some(critical), ..settings(&lab.a) }, false)).unwrap();
+    let why = reasons(&lab.a, &lab.b_print());
+    assert!(why.contains("machines for Windows, nor priorities nor limits"), "{why}");
     let before = lab.a.number();
     until("its guest goes on here", || lab.a.number() > before);
     OLD.lock().unwrap().retain(|d| *d != lab.b.data);
@@ -1068,6 +1072,7 @@ fn a_machine_for_windows_is_the_same_on_the_other_side() {
     let (state, text) = lab.result(lab.launch(lab.fast_trip()));
     assert!(state == State::Ok && std::ptr::eq(lab.settled(), &lab.b), "{text}");
     assert_eq!(helps(&lab.b), all);
+    assert_eq!(settings(&lab.b).resources, Some(critical), "what it is for goes with it");
     until("it goes on", || lab.b.number() > n);
 }
 

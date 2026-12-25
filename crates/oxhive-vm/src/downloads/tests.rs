@@ -350,7 +350,10 @@ async fn never_asks_this_node_nor_the_inside_unless_it_was_allowed() {
     for p in &inside {
         let (status, a) = look(format!("http://{p}/x.iso")).await;
         assert_eq!(status, 200, "{p}: {a}");
-        assert!(a["inside"].is_string() && a.as_object().unwrap().len() == 1, "{p}: {a}");
+        assert!(a["inside"].is_string() && a.as_object().unwrap().keys().all(|k| ["inside", "never"].contains(&k.as_str())), "{p}: {a}");
+        if let Ok(ip) = p.rsplit_once(':').unwrap().0.trim_matches(['[', ']']).parse() {
+            assert_eq!(a["never"] == true, net::is_self(ip), "{p}: {a}");
+        }
     }
     // Allowed or not, never this node nor where clouds keep their credentials.
     let places: Vec<String> = inside.iter().filter(|p| !p.contains("::ffff")).cloned().collect();
@@ -380,7 +383,7 @@ async fn a_redirect_is_looked_at_like_the_first_address() {
     assert_eq!(client.get(&url, &limits, &[]).await.ok().unwrap().url.path(), "/secret.iso");
     limits.only = Some(place(&url));
     let e = client.get(&url, &limits, &[]).await.err().unwrap();
-    assert!(matches!(&e, Fail::Inside(p) if *p == place(&Url::parse(&inner.url("/")).unwrap())), "{e:?}");
+    assert!(matches!(&e, Fail::Itself(p) if *p == place(&Url::parse(&inner.url("/")).unwrap())), "{e:?}");
     assert_eq!(inner.asked.lock().unwrap().len(), 1);
 }
 

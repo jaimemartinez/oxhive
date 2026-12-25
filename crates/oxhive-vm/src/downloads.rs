@@ -54,6 +54,8 @@ pub enum Fail {
     Again(String),
     /// That place, `host:port`, is not public and nobody allowed it.
     Inside(String),
+    /// This node, which nobody can allow.
+    Itself(String),
     Cancelled,
 }
 use Fail::{Again, Cancelled, Final};
@@ -62,6 +64,7 @@ impl Fail {
     fn text(self) -> String {
         match self {
             Final(m) | Again(m) => m,
+            Self::Itself(p) => format!("{p} is this node itself, which is never asked for an image"),
             Self::Inside(p) => format!("{p} is inside your network, or is this node itself. An administrator of everything can allow a place inside, never this node"),
             Cancelled => "Cancelled".into(),
         }
@@ -570,6 +573,7 @@ async fn look(Has(app): Has<App>, Json(b): Json<LookAt>) -> Result<Json<Value>> 
     let limits = d.limits(true);
     let mut a = match client.get(&url, &limits, &[(header::RANGE, format!("bytes=0-{}", HEAD - 1))]).await {
         Err(Fail::Inside(place)) => return Ok(Json(json!({ "inside": place }))),
+        Err(Fail::Itself(place)) => return Ok(Json(json!({ "inside": place, "never": true }))),
         r => r.map_err(|e| Error::bad(e.text()))?,
     };
     let size = match a.status {
@@ -585,7 +589,7 @@ async fn look(Has(app): Has<App>, Json(b): Json<LookAt>) -> Result<Json<Value>> 
     }
     let encrypted = url.scheme() == "https" && a.url.scheme() == "https";
     let host = a.url.host_str().unwrap_or_default().to_string();
-    let resumes = a.status == StatusCode::PARTIAL_CONTENT;
+    let resumes = a.status == StatusCode::PARTIAL_CONTENT || a.header(header::ACCEPT_RANGES).is_some_and(|r| r.eq_ignore_ascii_case("bytes"));
     drop(a);
     let found = sums::beside(client, &limits, &url).await;
     let free = free_space(&app.manager.iso_dir())?.saturating_sub(KEEP_FREE);

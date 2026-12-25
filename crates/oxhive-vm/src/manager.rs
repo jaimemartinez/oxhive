@@ -32,6 +32,7 @@ mod ha;
 mod host;
 mod identity;
 mod import;
+mod limits;
 mod measure;
 mod migrate;
 mod move_disk;
@@ -149,6 +150,7 @@ struct Entry {
     text: crate::serial::Serial,
     /// The next start waits in the boot menu.
     menu: AtomicBool,
+    share: Mutex<limits::Share>,
 }
 
 /// A disk as the running QEMU sees it.
@@ -199,6 +201,10 @@ pub struct VmView {
     tpm_lost: bool,
     /// How its QEMU is confined; null while stopped.
     confinement: Option<Report>,
+    /// What it gets of the node and what is not limited; null while stopped.
+    share: Option<limits::ShareView>,
+    /// Why it is off, if the system ended it for its memory.
+    ended: Option<&'static str>,
     /// The move to or from another node, until it is settled.
     migration: Option<Value>,
     /// By high availability, which is the only one that starts it.
@@ -299,6 +305,7 @@ pub struct Manager {
     on_release: std::sync::OnceLock<Release>,
     meter: measure::Meter,
     saving: measure::Saving,
+    shares: limits::Shares,
     pub(crate) care: crate::care::Care,
     pub(crate) downloads: crate::downloads::Downloads,
     pub(crate) rollouts: crate::rollout::Rollouts,
@@ -326,7 +333,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -457,6 +464,7 @@ impl Manager {
             on_release: Default::default(),
             meter: Default::default(),
             saving: Default::default(),
+            shares: Default::default(),
             care: Default::default(),
             downloads,
             rollouts: Default::default(),
@@ -533,6 +541,8 @@ impl Manager {
             security_fixed: self.security_fixed(vm.id),
             tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
             confinement: rt.map(|r| r.confinement.unwrap_or_else(|| Report::none("Started by a version of Oxhive without confinement: shut the machine down and start it"))),
+            share: entry.share_view(),
+            ended: entry.ended_by_system(),
             migration: entry.migration(self),
             protected: entry.ha.is_marked(),
             vm,
@@ -613,6 +623,7 @@ impl Manager {
             }
             *rt = None;
             self.has_ended(entry);
+            self.share_again();
             entry.forget_guest();
             entry.text.close();
             self.check_ports();
@@ -780,6 +791,7 @@ impl Manager {
         self.check_security(&settings)?;
         settings.arch = settings.arch.filter(|a| *a != Arch::X86_64);
         settings.check_secure_memory(None)?;
+        settings.settle_resources(None);
         if disks.len() > MAX_DISKS {
             return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
@@ -829,9 +841,10 @@ impl Manager {
             return Err(Error::conflict("This machine is isolated until somebody decides that it can be connected: do that first"));
         }
         settings.keep_arch_of(&vm.settings)?;
+        settings.settle_resources(vm.settings.resources);
         settings.number_cards(&vm.settings.networks);
         self.give_macs(vm.address_of.unwrap_or(id), &mut settings, &vm.settings.networks);
-        // The name, automatic start, tags and note do not concern QEMU, so they can be changed at any time.
+        // The name, automatic start, tags, note and resources do not concern QEMU, so they can be changed at any time.
         let labels = vm.settings.with_labels_of(&settings);
         let wait = wait && e.runtime().is_some();
         if settings != labels {
@@ -857,7 +870,9 @@ impl Manager {
             Some(n) if e.runtime().is_some() => Some(n.with_labels_of(&settings)),
             _ => None,
         };
-        self.save(&e, Vm { settings: if wait { labels } else { settings }, next, ..vm })
+        self.save(&e, Vm { settings: if wait { labels } else { settings }, next, ..vm })?;
+        self.share_out();
+        Ok(())
     }
 
     pub async fn delete(self: &Arc<Self>, id: u32) -> Result<()> {
@@ -1050,7 +1065,8 @@ impl Manager {
         }
         cmd.args(args)
             .stdout(log.try_clone()?)
-            .stderr(log);
+            .stderr(log)
+            .seat(self.seat(vm));
         if until.is_some() {
             // Its guest does not run until it has a guard.
             cmd.arg("-S");
@@ -1069,6 +1085,7 @@ impl Manager {
         }
         e.qmp.lock().await.close();
         *e.runtime.write().unwrap() = Some(rt);
+        self.share_again();
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let failure = loop {

@@ -37,7 +37,7 @@ const fn quiet(method: &'static str, path: &'static str) -> Action {
     a(method, path, Quiet, "", "", "", &[])
 }
 
-const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "arch", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?", "screen.card", "screen.pointer", "screen.tools", "screen.sound", "system"];
+const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "arch", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?", "screen.card", "screen.pointer", "screen.tools", "screen.sound", "system", "resources.importance", "resources.cpu_share", "resources.cpu_limit"];
 
 /// Each route that changes something needs its line, or it is refused. `{vm}` is the machine;
 /// the rest, parameters of the route and fields. A value in the place of `{action}` goes first.

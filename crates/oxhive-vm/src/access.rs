@@ -40,6 +40,7 @@ pub enum Permission {
     VmStartAnyway,
     VmClone,
     VmMigrate,
+    VmPriority,
     VmCreate,
     VmRestore,
     NetworkUse,
@@ -122,6 +123,8 @@ pub const CATALOGUE: &[About] = &[
     About { permission: VmMigrate, of: Of::Node, least: Administrator, text: "Move machines to other nodes", routes: &[
         ("POST", "/vms/{id}/migrate"), ("POST", "/vms/{id}/migrate/check"), ("POST", "/vms/{id}/migrate/cancel"), ("POST", "/moves/{id}/decide"),
     ] },
+    // What one machine gets, the others do not: it is not up to whoever has only that one.
+    About { permission: VmPriority, of: Of::Node, least: Administrator, text: "Decide what each machine gets of the node: its importance and its limits", routes: &[] },
     About { permission: VmCreate, of: Of::Node, least: Administrator, text: "Create machines and containers, and import machines", routes: &[("POST", "/vms"), ("POST", "/imports/{name}"), ("POST", "/containers")] },
     About { permission: VmRestore, of: Of::Node, least: Operator, text: "Restore backups as new machines, and test them", routes: &[
         ("POST", "/backups/{backup}/restore"), ("POST", "/backups/{backup}/run"), ("POST", "/backups/{backup}/trial"), ("POST", "/backups/{backup}/trial/cancel"), ("POST", "/backups/copy/{backup}/restore"),

@@ -49,10 +49,14 @@ process it had written down. systemd logs that it found "left-over processes": t
 expected. `OOMPolicy=continue` is there for the same reason: without it, a single machine
 killed for lack of memory would stop the unit.
 
-The alternative was a systemd scope for each machine, with its own limits. It is tidier, but an
-unprivileged user needs polkit rules to create them, and with those it could manage other units.
+systemd hands that group over to the service (`Delegate=`), which makes one inside for each machine and
+shares the processor and the memory out among them ([how](../docs/RESOURCES.md)). The alternative was a
+systemd scope for each machine. An unprivileged user needs polkit rules to create them, and with those it
+could manage other units.
 
 - `systemctl kill oxhive` does reach every process, machines included: do not use it.
+- A unit of another place (`Slice=`) needs its own `ReadWritePaths=` for its control group: the one there is for
+  `system.slice`. Without it the machines run without limits, and their pages say so.
 - The limits of the unit apply to Oxhive and all the machines together. So do its weights (`CPUWeight`,
   `IOWeight`), which only count against the other services of the node.
 - `Nice=-10` is for the consensus and the high availability. The supervisor starts the other modules, and

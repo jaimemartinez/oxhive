@@ -149,6 +149,10 @@ impl Client {
         let found: Vec<_> = tokio::net::lookup_host((bare, port)).await.map_err(|_| Again(format!("The name {host} does not exist, or cannot be looked up from this node")))?.collect();
         let most = if limits.inside.contains(&place(url)) { Reach::Private } else { Reach::Public };
         // Of its own addresses, not even the public ones.
+        if !found.is_empty() && !limits.here(&place(url)) && found.iter().all(|a| is_self(a.ip())) {
+            // Nobody can allow it, so it is not offered.
+            return Err(Fail::Itself(place(url)));
+        }
         let good: Vec<_> = found.into_iter().filter_map(|a| {
             let r = reach(a.ip())?;
             (limits.here(&place(url)) || r <= most && !is_self(a.ip())).then_some((a, r))

@@ -2,7 +2,7 @@
 
 import { api, ask, attempt, btn, bytes, fail, h, head, icon, pct } from "./lib.js";
 import { discFor } from "./arm.js";
-import { checkedAs, discs, downloads } from "./downloads.js";
+import { checkedAs, discs, downloads, unchecked } from "./downloads.js";
 import { sendFile } from "./upload.js";
 import { meter, table } from "./widgets.js";
 import { everywhere } from "./users.js";
@@ -17,7 +17,7 @@ export function isosPage(S) {
   const list = table({
     label: "Installation discs", id: (i) => i.name, sort: "name",
     columns: [
-      { id: "name", label: "Name", value: (i) => i.name, cell: (i) => h("span", { class: "name", title: i.name }, i.name) },
+      { id: "name", label: "Name", value: (i) => i.name, sig: (i) => `${i.name} ${checkedAs(far.of(i.name))}`, cell: (i) => [h("span", { class: "name", title: i.name }, i.name), unchecked(far.of(i.name))] },
       { id: "arch", label: "For", hide: "narrow", value: discFor },
       { id: "used", label: "Used by", hide: "narrow", value: (i) => used(i.name) },
       { id: "checked", label: "Checked", hide: "narrow", value: (i) => checkedAs(far.of(i.name)) },

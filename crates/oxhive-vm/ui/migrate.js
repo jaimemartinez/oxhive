@@ -172,11 +172,12 @@ const shutOut = () => ask("Stop letting other nodes in", "This node no longer an
 /** What there is of it, under the table. */
 function drawDoor(el, n, admin) {
   const d = n.listening, fixed = d.fixed && "The server was started with this port, so it is changed where it is started", used = n.nodes.length > 0 && `Unpair ${n.nodes.map((x) => x.name).join(", ")} first: ${n.nodes.length > 1 ? "they come" : "it comes"} in through here`;
-  el.replaceChildren(h("header", {}, h("h2", {}, "Other nodes coming in"), admin && (n.listen || d.problem && d.port ? btn("Turn it off…", shutOut, "plain", { why: fixed || used || undefined }) : null)),
-    n.listen ? h("p", {}, `Paired nodes reach this one at TCP port ${d.port} of its addresses. Nobody else gets in.`) : h("p", {}, "Other nodes cannot reach this one yet: it can send machines, but not receive them nor be managed from another."),
-    d.problem && h("p", { class: "bad" }, `${d.problem}.${d.port ? " It goes on trying." : ""}`),
-    n.listen && wall(n) && h("p", {}, `${wall(n)} No node has come in since the server started: if one does not arrive, allow port ${d.port} there.`),
-    !n.listen && admin && h("div", { class: "line" }, btn("Let other nodes reach this one…", () => letIn(fleet.own()))));
+  const notes = [d.problem && h("li", { class: "bad" }, `${d.problem}.${d.port ? " It goes on trying." : ""}`), fixed && h("li", {}, `${fixed}.`),
+    n.listen && wall(n) && h("li", {}, `${wall(n)} No node has come in since the server started: if one does not arrive, allow port ${d.port} there.`)].filter(Boolean);
+  el.replaceChildren(h("header", {}, h("h2", {}, "Other nodes coming in"), admin && (n.listen || d.problem && d.port) && btn("Turn it off…", shutOut, "plain", { why: fixed || used || undefined })),
+    h("p", {}, n.listen ? `Paired nodes reach this one at TCP port ${d.port} of its addresses. Nobody else gets in.` : "Other nodes cannot reach this one yet: it can send machines, but not receive them nor be managed from another."),
+    ...(notes.length ? [h("ul", { class: "notes" }, notes)] : []),
+    ...(!n.listen && admin ? [h("div", { class: "line" }, btn(d.problem && d.port ? "Choose another port…" : "Let other nodes reach this one…", () => letIn(fleet.own())))] : []));
 }
 
 export function nodesPage(S) {

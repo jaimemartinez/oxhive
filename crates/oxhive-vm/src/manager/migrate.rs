@@ -1441,8 +1441,8 @@ impl Manager {
         }
         let mut link = self.nodes.connect(peer).await?;
         let r = link.try_ask(&Ask::Check { offer: offer.clone() }, Duration::from_secs(60)).await;
-        if r.is_err() && self.is_older(peer, offer).await {
-            return Ok(vec!["Its Oxhive is older and does not know machines for Windows: update it, or take that from the settings of the machine".into()]);
+        if r.is_err() && let Some(what) = self.unknown_there(peer, offer).await {
+            return Ok(vec![format!("Its Oxhive is older and does not know {what}: update it, or take that from the settings of the machine")]);
         }
         let r = r.with_context(|| format!("{} did not accept the connection: is this node paired there too?", peer.name))?;
         Ok(serde_json::from_value(r.map_err(|e| anyhow::anyhow!(e))?)?)
@@ -1450,16 +1450,22 @@ impl Manager {
 
     /// One that does not understand a question closes without a word. It is asked again without
     /// what is new in it.
-    async fn is_older(&self, peer: &Peer, mut offer: Offer) -> bool {
+    async fn unknown_there(&self, peer: &Peer, mut offer: Offer) -> Option<String> {
         let whole = offer.clone();
-        let every = std::iter::once(&mut offer.vm.settings).chain(offer.vm.next.as_mut());
-        if every.map(|s| std::mem::take(&mut s.system)).filter(|s| !s.is_other()).count() == 0 {
-            return false;
+        let (mut windows, mut limits) = (false, false);
+        for s in std::iter::once(&mut offer.vm.settings).chain(offer.vm.next.as_mut()) {
+            windows |= !std::mem::take(&mut s.system).is_other();
+            limits |= s.resources.take().is_some();
         }
-        let Ok(mut link) = self.nodes.connect(peer).await else { return false };
+        let new: Vec<_> = [(windows, "machines for Windows"), (limits, "priorities nor limits")].into_iter().filter(|n| n.0).map(|n| n.1).collect();
+        if new.is_empty() {
+            return None;
+        }
+        let mut link = self.nodes.connect(peer).await.ok()?;
         let limit = Duration::from_secs(60);
         // The whole question once more: it may have been the network.
-        link.try_ask(&Ask::Check { offer }, limit).await.is_ok() && link.try_ask(&Ask::Check { offer: whole }, limit).await.is_err()
+        let older = link.try_ask(&Ask::Check { offer }, limit).await.is_ok() && link.try_ask(&Ask::Check { offer: whole }, limit).await.is_err();
+        older.then(|| new.join(", nor "))
     }
 
     // ---- Source ----
@@ -2574,7 +2580,7 @@ impl Manager {
             _ => None,
         };
         let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach);
-        cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log);
+        cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm));
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
         let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement) };

@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::model::{Network, NewDisk, Settings};
 use crate::passkeys::{Assertion, At, Origin};
 use crate::remote::{self, Caller};
+use crate::resources::Resources;
 use crate::screen::Visit;
 use crate::tasks::Task;
 use crate::tls::Secured;
@@ -478,6 +479,17 @@ pub(crate) fn check_networks(before: &[&Settings], after: &Settings) -> Result<(
         Some(n) => Err(Error { status: StatusCode::FORBIDDEN, message: format!("You may not use {}", n.describe()) }),
         None => Ok(()),
     }
+}
+
+/// What one gets the others do not, so it is decided by whoever has them all.
+pub(crate) fn check_resources(before: Option<Resources>, after: &mut Settings) -> Result<()> {
+    let same = after.resources.is_none_or(|r| r == before.unwrap_or_default());
+    if me().access.may(VmPriority, What::Node) {
+        return Ok(());
+    }
+    // Whatever they are when its turn comes: somebody may be changing them now.
+    after.resources = None;
+    if same { Ok(()) } else { Err(lacking(Some(VmPriority))) }
 }
 
 pub(crate) fn check_location(location: Option<&str>) -> Result<()> {

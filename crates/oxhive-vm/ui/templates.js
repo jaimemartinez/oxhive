@@ -4,7 +4,7 @@ import { api, ask, attempt, btn, bytes, fail, field, h, icon, openDialog, pct, r
 import { PROCESSORS, armNotice, fitTo, readArch } from "./arm.js";
 import { copyNote } from "./security.js";
 import { copiedField, locationField, readCopied, readLocation, readyStorage } from "./storage.js";
-import { checkedAs, disks, downloads } from "./downloads.js";
+import { checkedAs, disks, downloads, unchecked } from "./downloads.js";
 import { everywhere } from "./users.js";
 import { sendFile } from "./upload.js";
 import { meter, table } from "./widgets.js";
@@ -159,7 +159,7 @@ export function importsPage(S) {
   const list = table({
     label: "Images", id: (i) => i.name, sort: "name",
     columns: [
-      { id: "name", label: "Name", value: (i) => i.name },
+      { id: "name", label: "Name", value: (i) => i.name, sig: (i) => `${i.name} ${checkedAs(far.of(i.name))}`, cell: (i) => [h("span", { class: "name", title: i.name }, i.name), unchecked(far.of(i.name))] },
       { id: "checked", label: "Checked", hide: "narrow", value: (i) => checkedAs(far.of(i.name)) },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
       { id: "act", label: "", value: () => 0, sig: (i) => (i.progress ? Math.round(share(i.progress)) : ""), cell: (i) => (i.progress
