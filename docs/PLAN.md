@@ -21,6 +21,8 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-ha` | Decides where protected machines run, never in two places, and empties a node for maintenance. Linux only ([design](HA.md)) | `oxhive-cluster` |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
 | `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
+| `oxhive-node` | Reads what only root can for `oxhive-vm`: the health of the drives and the messages of the services (Linux). It changes nothing | — |
+| `oxhive-update` | Changes the version of the node module by module, and goes back by itself (Linux). It runs as root and only installs what a trusted key signed | — |
 | `oxhive-box` | Runs Linux containers for `oxhive-vm`, with images from registries, volumes, terminals and limits (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
 | `oxhive-far` | Keeps the encrypted backups of other servers, with keys that cannot delete ([README](../crates/oxhive-far/README.md)) | `oxhive-backup` |
@@ -102,7 +104,10 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Linux package | `.deb` with a user of its own, no privileges, and machines that outlive the service | 5 | Done; tried on Ubuntu 24.04 |
 | Administration | Several nodes from one web interface | Granted by the managed node, up to a role; checked there against its own permissions ([how](NODES.md)) | 3 | Done; tested with several nodes on one computer, not between real servers |
 | Administration | Import VMs from other platforms | From qcow2, VMDK, VDI, VHD, VHDX, raw or OVA; never opens other files that the image names | 5 | Done |
-| Administration | Updates without stopping VMs | Module by module, with rollback | 5 | Pending |
+| Administration | Updates without stopping VMs | [Module by module, going back by itself, and node by node](UPDATES.md). Missing: a key to publish packages with, and Windows | 5 | In progress |
+| Administration | Health of the drives of the node | [NVMe by itself, the others with smartctl](DRIVES.md); what was not read is never called good. Not on Windows. Untested on real drives | 5 | In progress |
+| Administration | Logs of everything in one place | [Search, by machine, and a report without private data](LOGS.md) | 5 | In progress |
+| Administration | An image that installs a node | [A first version, never on a real server](ISO.md) | 5 | Pending |
 | Administration | Module supervision | Isolated restarts | 2 | Done |
 | Administration | CLI and documented API | The web interface uses only the public API, whose [reference](API.md) is written from the code | 3 | API done; no command for it yet |
 

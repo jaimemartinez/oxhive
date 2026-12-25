@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Runs inside the test machine at each start. What it finds goes to the serial port as lines of `TRIAL`."""
+import glob, http.client, json, os, pwd, re, subprocess, sys, time, urllib.parse
+
+HERE, STATE = "/mnt/trial", "/var/lib/trial.json"
+NEW, BAD, BAD_DATA = "0.1.1", "0.1.2", "0.1.3"
+
+
+def say(*a):
+    line = "TRIAL " + " ".join(str(x) for x in a)
+    with open("/dev/ttyS0", "w") as f:
+        f.write(line + "\n")
+
+
+def sh(*a, **k):
+    return subprocess.run(a, capture_output=True, text=True, **k)
+
+
+class Api:
+    def __init__(self):
+        self.cookie = None
+        for _ in range(120):
+            try:
+                found = re.search(r"Password: (\S+)", open("/var/lib/oxhive/logs/vm.log").read())
+            except FileNotFoundError:
+                found = None
+            if found:
+                self.password = found.group(1)
+                return
+            time.sleep(1)
+        raise SystemExit("the first password does not appear: " + sh("tail", "-n", "3", "/var/lib/oxhive/logs/vm.log").stdout)
+
+    def call(self, method, path, body=None, raw=None):
+        c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=200)
+        head = {"x-oxhive": "1"}
+        if self.cookie:
+            head["cookie"] = self.cookie
+        if body is not None:
+            head["content-type"] = "application/json"
+            raw = json.dumps(body)
+        c.request(method, "/api" + path, raw, head)
+        r = c.getresponse()
+        text = r.read().decode()
+        if r.getheader("set-cookie"):
+            self.cookie = r.getheader("set-cookie").split(";")[0]
+        return r.status, (json.loads(text) if text[:1] in "[{" and text else text)
+
+    def login(self):
+        for _ in range(120):
+            try:
+                s, v = self.call("POST", "/login", {"user": "admin", "password": self.password})
+                if s < 300:
+                    return self
+                why = (s, v)
+            except OSError as e:
+                why = e
+            time.sleep(1)
+        raise SystemExit(f"cannot log in: {why}")
+
+
+def status():
+    return json.loads(sh("/usr/lib/oxhive/oxhive-update", "status").stdout)
+
+
+def put(api, version, change=lambda b: b):
+    f = f"{HERE}/oxhive_{version}_amd64.deb"
+    data, sig = open(f, "rb").read(), open(f + ".minisig").read()
+    q = urllib.parse.urlencode({"size": len(data), "signature": sig})
+    return api.call("PUT", "/updates/package?" + q, raw=change(data))
+
+
+def ended(limit=600):
+    start = time.time()
+    while time.time() - start < limit:
+        j = status()["job"]
+        if j["phase"] in ("done", "returned", "stuck", "idle"):
+            return j
+        time.sleep(0.5)
+    raise SystemExit(f"it does not end: {j}")
+
+
+def whole():
+    """The files are of one version and everything runs with them."""
+    bad = [l for l in sh("dpkg", "--verify", "oxhive").stdout.splitlines() if " c " not in l]
+    bad += sh("dpkg", "--audit").stdout.splitlines()
+    for p in glob.glob("/proc/[0-9]*/exe"):
+        try:
+            exe = os.readlink(p)
+        except OSError:
+            continue
+        # The service of the updates changes itself a moment after the end.
+        if exe.startswith("/usr/lib/oxhive/") and exe.endswith("(deleted)") and "oxhive-update" not in exe:
+            bad.append(exe)
+    m = json.loads(sh("/usr/lib/oxhive/oxhive", "status", "--json").stdout or '{"modules": []}')["modules"]
+    if len(m) < 2 or any(x["state"] != "running" or x["healthy"] is False for x in m):
+        bad.append(str(m))
+    return bad
+
+
+def check(name, good, *more):
+    say("ok" if good else "FAIL", name, *more)
+
+
+# In the place of smartctl, which is not in the image: it opens the drive as smartctl does, to read, and sends it
+# the same commands (ATA pass-through).
+READER = r"""#!/usr/bin/python3
+import array, fcntl, json, os, struct, sys
+def ask(fd, protocol, flags, feature, size):
+    cdb = array.array("B", [0x85, protocol << 1, flags, 0, feature, 0, 1 if size else 0, 0, 0, 0, 0x4F, 0, 0xC2, 0, 0xB0, 0])
+    data, sense = array.array("B", bytes(size or 1)), array.array("B", bytes(32))
+    at = lambda a: a.buffer_info()[0]
+    head = bytearray(struct.pack("iiBBHIQQQIIi4xQBBBBHHiII4x", 83, -3 if size else -1, 16, 32, 0, size, at(data), at(cdb), at(sense), 10000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    fcntl.ioctl(fd, 0x2285, head)
+    return bytes(data), bytes(sense), struct.unpack_from("HH", head, 68)
+def main(dev):
+    fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+    data, _, went = ask(fd, 4, 0x0E, 0xD0, 512)
+    if sum(data[:511]) % 256 != (256 - data[511]) % 256 or not any(data):
+        raise OSError(f"no attributes: {went}")
+    _, sense, went = ask(fd, 3, 0x20, 0xDA, 0)
+    if (sense[17], sense[19]) not in ((0x4F, 0xC2), (0xF4, 0x2C)):
+        raise OSError(f"no state: {went} {sense.hex()}")
+    rows = [data[i:i + 12] for i in range(2, 362, 12) if data[i]]
+    return {"smartctl": {"exit_status": 0}, "smart_support": {"available": True, "enabled": True}, "smart_status": {"passed": sense[17] == 0x4F},
+        "ata_smart_attributes": {"table": [{"id": r[0], "raw": {"string": str(int.from_bytes(r[5:11], "little"))}} for r in rows]}}
+try:
+    print(json.dumps(main(sys.argv[-1])))
+except Exception as e:
+    print(json.dumps({"smartctl": {"exit_status": 2, "messages": [{"string": f"{type(e).__name__}: {e}"}]}}))
+"""
+
+
+def drives(api, name, what):
+    v = {}
+    for _ in range(100):
+        v = {d["name"]: d for d in api.call("GET", "/drives")[1]["data"]["drives"]}
+        if all(v.get(n) and good(v[n]) for n, good in what.items()):
+            break
+        time.sleep(5)
+    check(name, all(v.get(n) and good(v[n]) for n, good in what.items()), json.dumps({n: [v.get(n, {}).get(k) for k in ("model", "kind", "health", "why", "read")] for n in what}))
+
+
+def first():
+    os.makedirs("/root/stubs", exist_ok=True)
+    # There is no network to bring QEMU. Oxhive only looks at whether it is there: no machine is started here.
+    for p, tool in (("qemu-system-x86", "qemu-system-x86_64"), ("qemu-utils", "qemu-img")):
+        d, bin = f"/root/stubs/{p}/DEBIAN", f"/root/stubs/{p}/usr/bin"
+        os.makedirs(d, exist_ok=True)
+        os.makedirs(bin, exist_ok=True)
+        open(f"{bin}/{tool}", "w").write("#!/bin/sh\necho QEMU emulator version 8.2.2\n")
+        os.chmod(f"{bin}/{tool}", 0o755)
+        open(d + "/control", "w").write(f"Package: {p}\nVersion: 99\nArchitecture: all\nMaintainer: x <x@example.com>\nDescription: only for this trial\n")
+        sh("dpkg-deb", "--build", f"/root/stubs/{p}", f"/root/{p}.deb")
+    r = sh("dpkg", "-i", "/root/qemu-system-x86.deb", "/root/qemu-utils.deb", f"{HERE}/oxhive_0.1.0_amd64.deb")
+    check("the package is installed", r.returncode == 0, r.stderr[-300:].replace("\n", " "))
+    api = Api().login()
+    s, v = put(api, NEW)
+    check("without a key nothing is taken", s == 409 and "no key" in str(v), s, v)
+    os.makedirs("/etc/oxhive/update-keys", exist_ok=True)
+    sh("cp", f"{HERE}/trial.pub", "/etc/oxhive/update-keys/")
+    # What stands for a machine: a process with its name and its user.
+    sh("cp", "/usr/bin/python3", "/opt/qemu-system-x86_64")
+    machine = subprocess.Popen(["/opt/qemu-system-x86_64", "-c", "import time; time.sleep(1e6)", "-name", "guest=web,x"], user=pwd.getpwnam("oxhive").pw_uid, start_new_session=True)
+
+    s, v = put(api, NEW, lambda b: b[:-1] + bytes([b[-1] ^ 1]))
+    check("a changed package is refused", s == 409 and "changed" in str(v), s, v)
+    s, v = put(api, NEW, lambda b: b[: len(b) // 2])
+    check("half a package is refused", s == 409 and "whole" in str(v), s, v)
+    s, v = put(api, "0.0.9")
+    check("an older one is refused", s == 409 and "older" in str(v), s, v)
+
+    def go(version, phase, installed, **more):
+        s, v = put(api, version)
+        check(f"{version} is taken", s == 200, s, v)
+        start = time.time()
+        s, v = api.call("POST", "/updates/start", {"version": version, **more})
+        check(f"{version} begins", s == 204, s, v)
+        time.sleep(1)
+        j = ended()
+        say("time", version, round(time.time() - start, 1), "s")
+        now = status()["installed"]
+        check(f"{version} ends {phase}", j["phase"] == phase and now["version"] == installed and not whole() and machine.poll() is None and not j["notes"], json.dumps(j), now, whole())
+        api.login()
+
+    go(NEW, "done", NEW)
+    s, v = api.call("GET", "/updates")
+    check("the version before is offered", v["data"]["previous"]["version"] == "0.1.0", v)
+    s, v = api.call("POST", "/updates/back", {"version": "0.1.0"})
+    time.sleep(1)
+    j = ended()
+    check("goes back by hand", s == 204 and j["phase"] == "done" and status()["installed"]["version"] == "0.1.0" and not whole(), j, whole())
+    api.login()
+    go(BAD, "returned", "0.1.0")
+    s, v = put(api, BAD_DATA)
+    s, v = api.call("POST", "/updates/start", {"version": BAD_DATA})
+    check("another format has to be accepted", s == 409 and "no way back" in str(v), s, v)
+    silent = lambda d: d["health"] == "unknown" and d["read"] is None and d["why"]
+    drives(api, "NVMe is read by the confined service", {"nvme0n1": lambda d: d["read"] is not None})
+    drives(api, "without smartctl a SATA drive is not known, and why", {"sda": lambda d: silent(d) and "not installed" in d["why"][0]})
+    open("/usr/sbin/smartctl", "w").write(READER)
+    os.chmod("/usr/sbin/smartctl", 0o755)
+    drives(api, "a SATA drive answers to the confined service", {"sda": lambda d: d["read"] is not None})
+    r = sh("/usr/bin/python3", f"{HERE}/drives.py", "--throwaway")
+    for l in r.stdout.splitlines():
+        if l.startswith(("ok", "FAIL")):
+            say("drives:", l[:300])
+    check("the drives, inside and outside the service", r.returncode == 0, r.stderr[-300:].replace("\n", " "))
+    os.remove("/usr/sbin/smartctl")
+    # Something for the activity. It can fail, because there is no real QEMU: that is told there too.
+    s, v = api.call("POST", "/vms", {"id": 9002, "settings": {"name": "noted", "cores": 1, "memory_mib": 64}, "disks": []})
+    check("a machine is asked for", s == 202, s, v)
+    for _ in range(30):
+        time.sleep(1)
+        if s != 202 or api.call("GET", f"/tasks/{v['task']}")[1].get("state") != "running":
+            break
+    logs = api.call("GET", "/logs?limit=1000")
+    seen = {l["source"] for l in logs[1]["lines"]}
+    check("logs of all parts, without the password", {"vm", "oxhive", "oxhive-update", "activity"} <= seen and api.password not in json.dumps(logs[1]), sorted(seen), logs[1]["missing"])
+    report = api.call("GET", "/logs/report")[1]
+    check("report", api.password not in report["text"] and sh("hostname").stdout.strip() not in report["text"], len(report["text"]), report["hidden"])
+
+
+def cut_begin(st):
+    api = Api().login()
+    if status()["installed"]["version"] != "0.1.0":
+        s, v = api.call("POST", "/updates/back", {"version": "0.1.0"})
+        time.sleep(1)
+        ended()
+        api.login()
+    s, v = put(api, NEW)
+    if s != 200:
+        say("FAIL put before a cut", s, v)
+    say("CUT-ME")
+    s, v = api.call("POST", "/updates/start", {"version": NEW})
+    # From here on, a cut is inside of this update and not before it.
+    for _ in range(200):
+        j = status()["job"]
+        if (j.get("to") or {}).get("version") == NEW and j["phase"] not in ("done", "returned", "idle"):
+            return say("RECORDED", j["phase"])
+        time.sleep(0.05)
+    say("FAIL it was not recorded", s, v)
+
+
+def main():
+    st = json.load(open(STATE)) if os.path.exists(STATE) else {"boot": 0}
+    st["boot"] += 1
+    json.dump(st, open(STATE, "w"))
+    os.sync()
+    if st["boot"] == 1:
+        first()
+        say("FIRST-ENDED")
+    else:
+        # `systemctl` waits for the recovery, which goes before.
+        sh("systemctl", "is-active", "--wait", "oxhive.service")
+        Api().login()
+        j = ended()
+        v = status()["installed"]
+        time.sleep(3)
+        bad = whole()
+        good = not bad and v and (j["phase"], v["version"]) in (("returned", "0.1.0"), ("done", NEW), ("done", "0.1.0"), ("idle", "0.1.0"))
+        check(f"after cut {st['boot'] - 1}", good, j["phase"], "to", (j.get("to") or {}).get("version"), v, [s["name"] + ":" + s["state"] for s in j["steps"]], bad, j["why"])
+    cut_begin(st)
+
+
+try:
+    main()
+except BaseException as e:
+    import traceback
+    say("FAIL", type(e).__name__, traceback.format_exc().replace("\n", " | "))

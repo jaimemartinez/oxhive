@@ -220,6 +220,9 @@ pub fn router(app: App) -> Router {
         .merge(watch::bridge())
         .merge(advice::bridge())
         .merge(ha_api::bridge())
+        .merge(crate::care::bridge())
+        .merge(crate::logs::bridge())
+        .merge(crate::updates::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), same_machine))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
 
@@ -297,6 +300,9 @@ pub fn router(app: App) -> Router {
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
+        .route("/drives.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/drives.js"))))
+        .route("/updates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/updates.js"))))
+        .route("/logs.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/logs.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)

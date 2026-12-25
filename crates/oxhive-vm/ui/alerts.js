@@ -6,6 +6,7 @@ import { everywhere } from "./users.js";
 import { menuButton, table } from "./widgets.js";
 import { actions } from "./machines.js";
 import { freeSpace } from "./storage.js";
+import { driveAct } from "./drives.js";
 import { RESTART, guide, off, onLinux } from "./steps.js";
 
 const SOURCE = { vm: "the machines", supervisor: "the services", cluster: "the cluster" };
@@ -20,9 +21,10 @@ function blind(a) {
   return lost.length ? `There is no data about ${lost.join(" and ")}` : "";
 }
 
-/** The place whose space an alert is about, as the storage page names it: "" is the data folder. */
+/** What an alert is about, as the sign of its page names it: a place of the storage, where "" is the data folder, or a drive. */
 export function placeOf(key) {
   const [rule, id] = [key.split(":")[0], key.split(":").at(-1)];
+  if (rule.startsWith("drive_")) return `drive:${id}`;
   return rule !== "disk_space" || id === "backups" ? null : id.startsWith("location-") ? id.slice(9) : "";
 }
 /** What can be done about an alert: what cures it, if there is something, and where to look. */
@@ -30,6 +32,7 @@ function answer(N, x, act) {
   const [rule, id] = [x.key.split(":")[0], x.key.split(":").at(-1)], vm = ["vm_stopped", "backup"].includes(rule) && N.vms.find((v) => String(v.id) === id), place = placeOf(x.key);
   const a = vm && actions(vm), cure = a && (rule === "backup" ? a.backup : vm.status === "stopped" && a.start), look = vm ? { label: "Open", href: vm.href } : act;
   if (cure && !cure.why) return { act: { label: cure.label, run: cure.run }, also: look };
+  if (place?.startsWith("drive:")) return driveAct(N, id, act);
   if (place !== null && !/not available$/.test(x.title)) return { act: { label: "Free space…", run: () => freeSpace(N, place || null) }, also: act };
   return { act: look };
 }

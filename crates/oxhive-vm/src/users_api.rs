@@ -138,6 +138,18 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/networks/shared/{id}/accept", Node(Administrator)),
     ("POST", "/networks/shared/{id}/resolve", Node(Administrator)),
     ("GET", "/modules", Node(Viewer)),
+    ("GET", "/drives", Node(Viewer)),
+    // They name machines, people and addresses.
+    ("GET", "/logs", Node(Administrator)),
+    ("GET", "/logs/report", Node(Administrator)),
+    ("GET", "/updates", Node(Administrator)),
+    ("PUT", "/updates/package", Node(Administrator)),
+    ("DELETE", "/updates/package", Node(Administrator)),
+    ("POST", "/updates/start", Node(Administrator)),
+    ("POST", "/updates/back", Node(Administrator)),
+    // They go to the other nodes in the name of a user of this one.
+    ("POST", "/updates/nodes", Need::Here(Administrator)),
+    ("DELETE", "/updates/nodes", Need::Here(Administrator)),
     // It tells what an authority answered, and asking uses up what it allows.
     ("GET", "/https", Node(Administrator)),
     ("POST", "/https/renew", Node(Administrator)),
@@ -833,6 +845,9 @@ mod tests {
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("containers.rs"), "pub fn router()", "\n}"));
         let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
         routes.sort();

@@ -80,6 +80,16 @@ They have no tags, so they are not in projects: creating or copying one takes th
   its published ports, takes every network. Giving it another volume or a fixed address takes changing every container of the node.
 - Downloading and deleting their images goes with the images of machines, and their volumes with the storage locations.
 
+## The node: updates, drives and logs
+
+- **[Updating](UPDATES.md) takes an administrator of everything**, also only to see the page. It is not in the catalogue, so no role of
+  one's own can include it: a package is run as root, and whoever puts one can do anything on the node. Updating several
+  nodes is only done at the browser or with a token of the node that begins it.
+- **[The drives](DRIVES.md) and their health** are seen with the node, by whoever sees its alerts.
+- **Reading the [logs](LOGS.md)** is a permission of its own, for the page and for the report, and is only given over
+  everything. A line names machines, people and addresses, whoever it is about, so nobody with some machines reads them,
+  not even those about their own. What a container writes is with its console.
+
 ## A machine that could be running somewhere else
 
 *Start anyway*, for a machine that another site could have, is a permission of its own and does not come with the power of the

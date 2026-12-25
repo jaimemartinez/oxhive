@@ -1657,6 +1657,30 @@
         ],
         "type": "object"
       },
+      "NewRollout": {
+        "properties": {
+          "maintenance": {
+            "description": "Empty each one first, where there is high availability.",
+            "type": "boolean"
+          },
+          "nodes": {
+            "description": "The fingerprints of the others, in order. This node is always the last one.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "nodes",
+          "maintenance"
+        ],
+        "type": "object"
+      },
       "NewShared": {
         "properties": {
           "cidr": {
@@ -1938,6 +1962,24 @@
         ],
         "type": "object"
       },
+      "Package": {
+        "properties": {
+          "signature": {
+            "description": "The text of its .minisig file.",
+            "type": "string"
+          },
+          "size": {
+            "description": "Its bytes, to know that it arrived whole.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "size",
+          "signature"
+        ],
+        "type": "object"
+      },
       "Password": {
         "properties": {
           "password": {
@@ -2002,6 +2044,7 @@
           "storage-manage",
           "networks-manage",
           "availability-manage",
+          "logs-view",
           "audit-view"
         ],
         "type": "string"
@@ -2429,6 +2472,17 @@
         },
         "type": "object"
       },
+      "ReturnTo": {
+        "properties": {
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "type": "object"
+      },
       "Role": {
         "description": "Each role includes the ones before it.",
         "enum": [
@@ -2521,6 +2575,61 @@
             "description": "Name for whoever downloads it.",
             "type": [
               "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Search": {
+        "properties": {
+          "after": {
+            "description": "Not older than this, to follow what is new.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "Older than this, in Unix milliseconds.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "How many, up to 1000.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "problems": {
+            "description": "Only warnings and errors.",
+            "type": "boolean"
+          },
+          "q": {
+            "description": "Every word has to be there, in any order.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "Only this one; without it, all.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vm": {
+            "description": "Only what is about this machine.",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -2815,6 +2924,21 @@
           "cidr(_string)"
         ],
         "type": "string"
+      },
+      "StartUpdate": {
+        "properties": {
+          "no_return": {
+            "description": "It is known that there is no way back, because the format of the data changes.",
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "type": "object"
       },
       "System": {
         "description": "What system it carries, as far as its virtual processor has to know.",
@@ -6741,6 +6865,28 @@
         ]
       }
     },
+    "/drives": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The drives of the node and how they are, with the reason when it is not known",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
     "/fleet": {
       "get": {
         "description": "Needs: Viewer of all. Not from another node",
@@ -7280,6 +7426,119 @@
         "summary": "Log out",
         "tags": [
           "Users and accounts"
+        ]
+      }
+    },
+    "/logs": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "description": "Only this one; without it, all.",
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only what is about this machine.",
+            "in": "query",
+            "name": "vm",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Every word has to be there, in any order.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only warnings and errors.",
+            "in": "query",
+            "name": "problems",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Older than this, in Unix milliseconds.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Not older than this, to follow what is new.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many, up to 1000.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/logs/report": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "A text with the state and the logs of the node to send to somebody, without passwords, names or addresses",
+        "tags": [
+          "The node"
         ]
       }
     },
@@ -8646,6 +8905,188 @@
           }
         },
         "summary": "A task: `state` is `running`, `ok` or `error`, and then `message` says why",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/updates": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The installed version of Oxhive, the one that is ready and the last update, step by step",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/updates/back": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReturnTo"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Return to the version before",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/updates/nodes": {
+      "delete": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stop after the node that is being updated",
+        "tags": [
+          "The node"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRollout"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Update several nodes to the version that was uploaded here, one after another and this one last. It stops at the first problem",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/updates/package": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Discard the package that was uploaded",
+        "tags": [
+          "The node"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "description": "Its bytes, to know that it arrived whole.",
+            "in": "query",
+            "name": "size",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The text of its .minisig file.",
+            "in": "query",
+            "name": "signature",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {}
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Upload a package (.deb) of Oxhive as the body. `size` is its bytes, and `signature` the text of its .minisig file",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/updates/start": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change to the version that was uploaded. It answers before it begins, and the server restarts meanwhile",
         "tags": [
           "The node"
         ]

@@ -168,8 +168,8 @@ async fn each_role_reaches_only_its_routes() {
     // viewer, operator, administrator of one machine, administrator
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
-        (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") => "nnny",
-        ("GET", "/cluster" | "/ha" | "/modules" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
+        (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p == "/updates" => "nnny",
+        ("GET", "/cluster" | "/ha" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
         (_, p) if p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") => "nnny",
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, "/advice/settings") => "nnny",
@@ -644,6 +644,12 @@ async fn an_installation_with_one_user_keeps_working() {
     // From the command line, with the server stopped.
     assert!(auth::set_password(&data, "nobody", PASSWORD, false).is_err());
     assert!(auth::set_password(&data, "admin", "short", false).is_err());
+    // By its hash too, as the installer does. Nothing else is taken for one, or nobody could enter.
+    let hash = auth::hash_password(PASSWORD).unwrap();
+    for bad in ["", PASSWORD, "$y$j9T$abc$def", &hash[..hash.rfind('$').unwrap()]] {
+        assert!(auth::set_hash(&data, "admin", bad, false).is_err(), "{bad}");
+    }
+    auth::set_hash(&data, "admin", &hash, false).unwrap();
     auth::set_password(&data, "admin", PASSWORD, true).unwrap();
     let (app, ..) = open(&data);
     assert_eq!(login(app.clone(), "admin", password).await.0, 401);

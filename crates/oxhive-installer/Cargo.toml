@@ -1,0 +1,16 @@
+[package]
+name = "oxhive-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Asks with graphics what the image needs to install a node. It decides nothing: packaging/iso/install.py does"
+publish.workspace = true
+
+[dependencies]
+fontdue = { version = "=0.9.3", default-features = false }
+qrcodegen = "=1.8.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+rqrr = { version = "=0.11.0", default-features = false }

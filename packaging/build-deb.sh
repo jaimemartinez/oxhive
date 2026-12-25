@@ -29,13 +29,16 @@ done
 for tool in dpkg-deb dpkg-shlibdeps dpkg; do
     command -v "$tool" >/dev/null || { echo "$tool is missing: apt install dpkg-dev" >&2; exit 1; }
 done
+for tool in cargo rustc python3; do
+    command -v "$tool" >/dev/null || { echo "$tool is missing: it is needed to gather the licences of the libraries" >&2; exit 1; }
+done
 if [ -z "$version" ]; then
     version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml")
 fi
 dpkg --validate-version "$version"
 
 # oxhive-store is experimental and nothing uses its program yet, so it is not installed.
-binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-placement oxhive-net oxhive-volumes oxhive-box oxhive-backup oxhive-far)
+binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-placement oxhive-net oxhive-node oxhive-update oxhive-volumes oxhive-box oxhive-backup oxhive-far)
 for b in "${binaries[@]}"; do
     [ -x "$bin_dir/$b" ] || { echo "$bin_dir/$b is missing: run cargo build --release first" >&2; exit 1; }
 done
@@ -51,12 +54,20 @@ for b in "${binaries[@]}"; do
 done
 # The supervisor looks for the modules next to its real file.
 ln -s ../lib/oxhive/oxhive "$root/usr/bin/oxhive"
-for unit in oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-box.service; do
+for unit in oxhive.service oxhive-acme.service oxhive-acme.socket oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-update.service oxhive-volumes.service oxhive-box.service; do
     install -D -m 0644 "$here/systemd/$unit" "$root/usr/lib/systemd/system/$unit"
 done
+install -m 0755 "$here/screen/oxhive-screen" "$root/usr/lib/oxhive/oxhive-screen"
+# Where every version of agetty looks: some read /run/issue.d always, others only without an /etc/issue, so there it could be
+# shown twice or never. If the service does not run, the link leads nowhere and nothing is shown.
+install -d "$root/etc/issue.d"
+ln -s /run/oxhive-screen/issue "$root/etc/issue.d/oxhive.issue"
 install -m 0644 "$here/etc/oxhive.toml" "$root/etc/oxhive/oxhive.toml"
 install -m 0644 "$here/README.md" "$doc/README.md"
 install -m 0644 "$repo/LICENSE" "$doc/copyright"
+# Of the libraries that the programs have inside: whoever gets the package has to get them too.
+"$here/licenses.py" text "$(rustc -vV | sed -n 's/^host: //p')" >"$work/notices"
+gzip -9n <"$work/notices" >"$doc/third-party-licenses.txt.gz"
 install -m 0644 "$repo/crates/oxhive-supervisor/oxhive.example.toml" "$repo/crates/oxhive-watch/watch.example.toml" "$here/etc/volumes.example.toml" "$doc/"
 for script in postinst prerm postrm; do
     install -m 0755 "$here/deb/$script" "$root/DEBIAN/$script"
@@ -69,7 +80,11 @@ printf 'Source: oxhive\n\nPackage: oxhive\nArchitecture: any\nDescription: oxhiv
 libs=$(cd "$work" && dpkg-shlibdeps -O "${binaries[@]/#/root/usr/lib/oxhive/}" | sed -n 's/^shlibs:Depends=//p')
 [ -n "$libs" ] || { echo "could not find out the libraries the binaries need" >&2; exit 1; }
 
-size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
+# Not with `du`: what a file takes on the drive is not the same in every computer.
+size=$(find "$root" -path "$root/DEBIAN" -prune -o -printf '%y %s\n' | awk '{ n += $1 == "f" ? int(($2 + 1023) / 1024) : 1 } END { print n }')
+# The format of everything that Oxhive keeps on a node. It goes up when the version before could not
+# read what this one writes, and then an update has no way back. docs/UPDATES.md says more.
+data=1
 cat >"$root/DEBIAN/control" <<EOF
 Package: oxhive
 Version: $version
@@ -77,9 +92,10 @@ Architecture: $(dpkg --print-architecture)
 Maintainer: Oxhive contributors <oxhive@localhost>
 Installed-Size: $size
 Depends: $libs, adduser, ca-certificates, init-system-helpers, qemu-system-x86, qemu-utils
-Recommends: ovmf, swtpm
+Recommends: ovmf, smartmontools, swtpm
 Suggests: qemu-system-arm, qemu-efi-aarch64, iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux, runc, dmsetup, xz-utils
 Section: admin
+Oxhive-Data: $data
 Priority: optional
 Description: Modular manager of QEMU virtual machines
  Creates, runs, backs up and watches virtual machines from a web interface.

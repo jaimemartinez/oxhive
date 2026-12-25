@@ -535,6 +535,15 @@ impl Other {
     }
 }
 
+impl Remote {
+    /// For what this node does on its own in the name of a user, who administers it.
+    pub(crate) async fn send(&self, nodes: &Nodes, node: &str, user: &str, req: Request) -> std::result::Result<Response, String> {
+        let peer = nodes.peer(node).map_err(|e| e.to_string())?;
+        let res = self.other(&peer.fingerprint).ask(nodes, &peer, (user, Role::Administrator), None, req).await.map_err(|f| f.message)?;
+        Ok(res.map(Body::new))
+    }
+}
+
 /// Passes a request on to another node, as whoever makes it.
 pub async fn proxy(State(app): State<App>, req: Request) -> Response {
     pass_on(&app, req).await.unwrap_or_else(IntoResponse::into_response)

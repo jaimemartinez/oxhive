@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""What the installer decides, without a drive: python3 packaging/iso/test_install.py"""
+import ast, errno, json, os, re, subprocess, sys, tempfile, time, unittest, unittest.mock
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import install as i
+import spanish
+import talk
+
+GB = 10**9
+HASH = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$aGFzaGhhc2hoYXNo"
+CARDS = [i.Card("eth0", "02:00:00:00:00:01", "", True), i.Card("eth1", "02:00:00:00:00:02", "", False)]
+
+
+def drive(serial="S1", holds=(), refused=""):
+    return i.Drive("/dev/x" + serial, 100 * GB, "EXAMPLE", serial, "sata", holds, refused)
+
+
+def text(**change):
+    v = {"name": '"node1"', "password_hash": f"'{HASH}'", "drives": '["S1"]', "erase": None, "network": 'address = "dhcp"', "top": ""} | change
+    top = "\n".join(f"{k} = {x}" for k, x in v.items() if x is not None and k not in ("network", "top"))
+    return f"{top}\n{v['top']}\n[network]\n{v['network']}\n"
+
+
+def disk(**more):
+    return {"path": "/dev/sda", "size": 100 * GB, "model": "EXAMPLE ", "serial": "S1", "type": "disk", "ro": False, "mountpoints": [None]} | more
+
+
+class Answers(unittest.TestCase):
+    def refused(self, why, t, drives=None):
+        with self.assertRaises(i.Stop) as e:
+            i.from_file(t, [drive()] if drives is None else drives, CARDS)
+        self.assertIn(why, str(e.exception))
+
+    def test_whole(self):
+        p = i.from_file(text(), [drive("S2"), drive()], CARDS)
+        self.assertEqual((p.name, p.drive.serial, p.mac, p.address, p.reboot), ("node1", "S1", "02:00:00:00:00:01", "dhcp", True))
+        fixed = 'mac = "02:00:00:00:00:02"\naddress = "192.0.2.10/24"\ngateway = "192.0.2.1"\ndns = ["192.0.2.53"]'
+        p = i.from_file(text(network=fixed), [drive()], CARDS)
+        self.assertIn("Address=192.0.2.10/24\nGateway=192.0.2.1\nDNS=192.0.2.53\n", i.network(p))
+        self.assertIn("PermanentMACAddress=02:00:00:00:00:02", i.network(p))
+        # Neither the summary nor an error can say what they are.
+        self.assertNotIn(HASH, p.text() + repr(p))
+
+    def test_drive(self):
+        self.refused("no drive with the serial number S1", text(), [drive("S2")])
+        self.refused("There are: none", text(), [])
+        self.refused("2 drives", text(), [drive(), drive()])
+        self.refused("cannot be used: it is in use", text(erase="true"), [drive(refused="it is in use")])
+        self.refused("is not empty: it has LVM", text(), [drive(holds=("LVM",))])
+        i.from_file(text(erase="true"), [drive(holds=("LVM",))], CARDS)
+        self.refused("mirror", text(drives='["S1", "S2"]'))
+        # Without a serial number an empty text would fit it.
+        self.refused("mirror", text(drives='[""]'), [drive("")])
+
+    def test_words(self):
+        self.refused("not known: colour", text(top='colour = "red"'))
+        self.refused("network.vlan", text(network='address = "dhcp"\nvlan = 3'))
+        self.refused("lacks 'password_hash'", text(password_hash=None))
+        self.refused("not the hash", text(password_hash='"in clear 123"'))
+        self.refused("not the hash", text(top='root_password_hash = "in clear 123"'))
+        i.from_file(text(top="root_password_hash = '$y$j9T$abcdefgh$" + "a" * 43 + "'"), [drive()], CARDS)
+        self.refused("has to be a", text(erase='"yes"'))
+        self.refused("language 'xx'", text(top='language = "xx"'))
+        self.refused("keyboard", text(top='keyboard = "xx"'))
+        self.refused("not understood", "name = ")
+        self.refused("lacks 'network'", "name = 'a'")
+        for bad in ("Node", "-a", "a b", "a" * 64, "", "a\\nb"):
+            self.refused("cannot be the name", text(name=f'"{bad}"'))
+
+    def test_spanish(self):
+        self.addCleanup(setattr, i, "LANG", "en")
+        i.from_file(text(top='language = "es"'), [drive()], CARDS)
+        with self.assertRaises(i.Stop) as e:
+            i.from_file(text(erase="true", drives='["S9"]', top='language = "es"'), [], CARDS)
+        self.assertEqual(i.t(e.exception.said), "No hay ningún disco con el número de serie S9. Hay: ninguno")
+        # What it carries is said in Spanish too, and is never a template.
+        said = i.Said("{what} called {label!r}", what=i.Said("a file system {kind}", kind="ext4"), label="{x}")
+        self.assertEqual(i.t(said), "un sistema de archivos ext4 con el nombre '{x}'")
+        self.assertEqual(i.t(i.Size(1.5e12)), "1,5 TB")
+
+    def test_every_text_is_translated(self):
+        used = set()
+        for f in ("install", "talk"):
+            with open(os.path.join(os.path.dirname(i.__file__), f + ".py"), encoding="utf8") as x:
+                tree = ast.parse(x.read())
+            for n in ast.walk(tree):
+                name = isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", ""))
+                if name in ("Said", "Stop", "bad") and n.args:
+                    if isinstance(n.args[0], ast.Constant):
+                        used.add(n.args[0].value)
+                    else:
+                        self.assertEqual(ast.unparse(n.args[0]), "template", "a text that is made while it runs cannot be translated")
+        self.assertEqual(used - set(spanish.ES), set())
+        self.assertEqual(set(spanish.ES) - used, set())
+        for a, b in spanish.ES.items():
+            self.assertEqual(sorted(re.findall(r"{[^}]*}", a)), sorted(re.findall(r"{[^}]*}", b)), a)
+            self.assertNotRegex(b, "[ÁÍÓÚ]", "the console does not have it")
+
+    def test_network(self):
+        for why, net in {
+            "lacks its prefix": 'address = "192.0.2.10"',
+            "whole network": 'address = "192.0.2.0/24"',
+            "gateway": 'address = "192.0.2.10/24"\ngateway = "198.51.100.1"',
+            "not right": 'address = "192.0.2.300/24"',
+            "with dhcp": 'address = "dhcp"\ngateway = "192.0.2.1"',
+            "no network card": 'address = "dhcp"\nmac = "02:00:00:00:00:09"',
+        }.items():
+            self.refused(why, text(network=net))
+        with self.assertRaises(i.Stop):
+            i.from_file(text(), [drive()], [CARDS[0], CARDS[0]])
+
+
+class Drives(unittest.TestCase):
+    def test_judge(self):
+        self.assertEqual((i.judge(disk(), set(), True).refused, i.judge(disk(), set(), True).holds), ("", ()))
+        self.assertIn("not known", i.judge(disk(), None, True).refused)
+        # The image on a USB drive: what is mounted can be the drive or a part of it.
+        part = {"path": "/dev/sda1", "size": GB, "fstype": "iso9660", "label": "OXHIVE_INSTALL", "mountpoints": [None]}
+        for at in ("/dev/sda", "/dev/sda1"):
+            self.assertIn("started from it", i.judge(disk(children=[part]), {at}, False).refused)
+        self.assertIn("in use", i.judge(disk(children=[part | {"mountpoints": ["/mnt"]}]), set(), False).refused)
+        self.assertIn("too small", i.judge(disk(size=GB), set(), True).refused)
+        self.assertIn("read", i.judge(disk(ro=True), set(), True).refused)
+
+    def test_holds(self):
+        lvm = {"path": "/dev/sda1", "size": GB, "fstype": "LVM2_member", "children": [{"path": "/dev/mapper/a", "size": GB, "fstype": "ext4", "label": "data"}]}
+        self.assertEqual(i.holds(disk(pttype="gpt", children=[lvm, {"path": "/dev/sda2", "size": GB}]), False), ("LVM", "a file system ext4 called 'data'", "a partition of 1 GB"))
+        self.assertEqual(i.holds(disk(pttype="dos"), False), ("an empty partition table",))
+        self.assertEqual(i.holds(disk(), False), ("something that is not recognised",))
+
+    def test_parts(self):
+        d = disk(children=[{"path": "/dev/sda1", "size": 480 * GB, "fstype": "ntfs", "label": "Windows"}, {"path": "/dev/sda2", "size": GB}])
+        self.assertEqual([(p.size, p.what) for p in i.parts(d)], [(480 * GB, "a file system of Windows called 'Windows'"), (GB, "not recognised")])
+        self.assertEqual([p.size for p in i.parts(disk(fstype="ext4"))], [100 * GB])
+        self.assertEqual(i.parts(disk()), ())
+
+    @unittest.skipUnless(sys.platform == "linux", "it needs links and permissions")
+    def test_compare(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b, heard = d + "/a", d + "/b", []
+            file, link = b + "/x/f", b + "/x/l"
+
+            def fill(at):
+                with open(at + "/x/f", "wb") as f:
+                    f.write(b"1" * (3 << 20))
+                os.symlink("f", at + "/x/l")
+
+            for at in (a, b):
+                os.makedirs(at + "/x")
+                fill(at)
+            same = lambda: i.compare(a, b, lambda *s: heard.append(s), forget=lambda: None)
+            same()
+            self.assertEqual(heard[-1], ("check", 3 << 20, 3 << 20))
+            with open(b + "/more", "w"):
+                pass
+            same()
+
+            def one_byte():
+                with open(file, "r+b") as f:
+                    f.seek(2 << 20)
+                    f.write(b"2")
+
+            def other_link():
+                os.remove(link)
+                os.symlink("g", link)
+
+            for harm in (one_byte, other_link, lambda: os.truncate(file, 5), lambda: os.chmod(file, 0o600), lambda: os.remove(file)):
+                harm()
+                with self.assertRaises(i.Stop):
+                    same()
+                for p in (file, link):
+                    if os.path.lexists(p):
+                        os.remove(p)
+                fill(b)
+                same()
+            # An image without capabilities answers so, and it is not a difference. If the drive has some, it is.
+            real = i.os.listxattr
+
+            def none_in(root):
+                def f(p, **k):
+                    if p.startswith(root):
+                        raise OSError(errno.ENOTSUP, "Operation not supported", p)
+                    return real(p, **k)
+                return f
+
+            with unittest.mock.patch.object(i.os, "listxattr", none_in(a)):
+                same()
+                os.setxattr(file, "user.x", b"1")
+                self.assertIn("is not the same", self.stops(same))
+                os.removexattr(file, "user.x")
+            os.setxattr(a + "/x/f", "user.x", b"1")
+            self.assertIn("is not the same", self.stops(same))
+            os.removexattr(a + "/x/f", "user.x")
+            # Which of the two cannot be read is told.
+            for root, words in ((a, "What this installer started from cannot be read: /x/f"), (b, "The drive did not keep what was written to it: /x/f")):
+                for call in ("listxattr", "lstat"):
+                    whole = getattr(i.os, call)
+
+                    def broken(p, *x, **k):
+                        if p == root + "/x/f":
+                            raise OSError(errno.EIO, "Input/output error", p)
+                        return whole(p, *x, **k)
+
+                    with unittest.mock.patch.object(i.os, call, broken):
+                        self.assertIn(words, self.stops(same))
+            # A folder that cannot be listed is not an empty one.
+            whole_ = i.os.scandir
+
+            def unlisted(p):
+                if p == a + "/x":
+                    raise OSError(errno.EIO, "Input/output error", p)
+                return whole_(p)
+
+            with unittest.mock.patch.object(i.os, "scandir", unlisted):
+                self.assertIn("What this installer started from cannot be read: /x:", self.stops(same))
+
+    def stops(self, what):
+        with self.assertRaises(i.Stop) as e:
+            what()
+        return str(e.exception)
+
+    def test_blank(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x")
+            n = 80 << 20
+            with open(p, "wb") as f:
+                f.truncate(n)
+            self.assertTrue(i.is_blank(p, n))
+            for at in (0, n // 2 + 5, n - 1):
+                with open(p, "r+b") as f:
+                    f.seek(at)
+                    f.write(b"x")
+                self.assertFalse(i.is_blank(p, n), at)
+                with open(p, "r+b") as f:
+                    f.seek(at)
+                    f.write(b"\0")
+            # One that cannot be read is never called empty.
+            self.assertFalse(i.is_blank(os.path.join(d, "missing"), n))
+
+    def test_names_of_parts(self):
+        self.assertEqual([i.part(d, 2) for d in ("/dev/sda", "/dev/nvme0n1", "/dev/mmcblk0")], ["/dev/sda2", "/dev/nvme0n1p2", "/dev/mmcblk0p2"])
+
+
+@unittest.skipUnless(sys.platform == "linux", "it is a program of the shell")
+class Console(unittest.TestCase):
+    """What the console of a node shows, with an `ip` that says what we want."""
+
+    def shows(self, *addresses):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in {"ip": "".join(f"echo '{n + 2}: {card} {kind} {a} scope global'\n" for n, (card, kind, a) in enumerate(addresses)), "agetty": "", "openssl": "echo sha256 Fingerprint=" + ":".join(["AB"] * 32)}.items():
+                with open(f"{d}/{name}", "w") as f:
+                    f.write("#!/bin/sh\n" + text)
+                os.chmod(f"{d}/{name}", 0o755)
+            p = subprocess.Popen(["sh", os.path.join(os.path.dirname(i.__file__), "../screen/oxhive-screen"), f"{d}/x/issue"], env={"PATH": f"{d}:/usr/bin:/bin"}, start_new_session=True)
+            try:
+                end = time.time() + 10
+                while not os.path.exists(f"{d}/x/issue") and time.time() < end:
+                    time.sleep(0.05)
+                with open(f"{d}/x/issue") as f:
+                    return f.read()
+            finally:
+                os.killpg(p.pid, 9)
+                p.wait()
+
+    def test_addresses(self):
+        text = self.shows(("eth0", "inet", "192.0.2.10/24"), ("eth0", "inet6", "2001:db8::1/64"), ("tap3", "inet", "198.51.100.1/24"))
+        self.assertIn("  https://192.0.2.10:8443\n  https://[2001:db8::1]:8443\n", text)
+        self.assertNotIn("198.51.100.1", text)
+        self.assertEqual(re.sub(r"\s", "", text).count("AB:"), 31)
+
+    def test_without_an_address(self):
+        self.assertIn("has no address on the network", self.shows())
+
+
+class Conversation(unittest.TestCase):
+    """With a program that asks, made of what it would write."""
+
+    full = i.Drive("/dev/sdb", 100 * GB, "EXAMPLE", "FULL1234", "sata", (i.Said("a file system {kind}", kind="ext4"),), "", (i.Part(60 * GB, i.Said("a file system {kind}", kind="ext4")),))
+    own = i.Drive("/dev/sdc", 100 * GB, "EXAMPLE", "USB", "usb", (), i.Said("it is in use"))
+    look = ({"ask": "drives"}, {"ask": "cards"})
+    go = staticmethod(lambda heard: {"ask": "install", "plan": heard[-1]["ok"]["plan"]})
+
+    def setUp(self):
+        self.keyboards, self.installed = [], []
+        now = [drive(), self.full, self.own]
+        cards = [CARDS[1], i.Card("eth0", "02:00:00:00:00:01", "", True, "192.0.2.57")]
+        for name, v in {"drives": lambda: list(now), "cards": lambda: cards, "use_keyboard": self.keyboards.append, "log": lambda text: None, "LANG": "en"}.items():
+            self.addCleanup(setattr, i, name, getattr(i, name))
+            setattr(i, name, v)
+
+    def talk(self, *said, dies=False):
+        """Each one is an object, a text as it is, or a function of what was heard until then."""
+        heard = []
+
+        def lines():
+            for s in said:
+                s = s(heard) if callable(s) else s
+                yield s if isinstance(s, (str, bytes)) else json.dumps(s)
+
+        def send(v):
+            json.dumps(v)
+            heard.append(v)
+            if dies and v.get("event"):
+                raise BrokenPipeError
+
+        def works(plan, step):
+            self.installed.append(plan)
+            step("prepare")
+            step("copy", 5, 10)
+        return talk.converse(lines(), send, works), heard
+
+    def plan(self, **change):
+        return {"ask": "plan", "name": "node1", "drive": "/dev/xS1", "words": "", "mac": "02:00:00:00:00:01", "address": "dhcp", "gateway": "", "dns": [], "password": "a long password", "again": "a long password"} | change
+
+    def test_shown(self):
+        """Only the program knows whether it drew. Until it says so, nobody is told that the questions are there."""
+        drawn, heard = [], []
+        talk.converse(iter(['{"ask": "begin"}']), heard.append, None, drawn.append)
+        self.assertEqual(drawn, [])
+        talk.converse(iter(['{"ask": "begin"}', '{"ask": "shown", "page": "Drive"}', '{"ask": "shown", "page": "any text"}']), heard.append, None, drawn.append)
+        self.assertEqual((drawn, heard[-2], list(heard[-1])), (["Drive"], {"ok": None}, ["error"]))
+
+    def test_keyboard_of_the_language(self):
+        ask = lambda what, v: {"ask": what, what: v}
+        shown = lambda *said: [v["ok"]["keyboard"] for v in self.talk(*said)[1] if v["ok"]]
+        self.assertEqual(shown({"ask": "begin"}, ask("language", "es"), ask("language", "en")), ["us", "es", "us"])
+        self.assertEqual(self.keyboards, ["es", "us"])
+        # The one that a person chose stays.
+        self.assertEqual(shown(ask("language", "es"), ask("keyboard", "latam"), ask("language", "en"), ask("language", "es")), ["es", "latam", "latam"])
+        self.assertEqual((set(i.USUAL), set(i.USUAL.values()) <= set(i.KEYBOARDS)), (set(i.LANGUAGES), True))
+        # In text, the same one is chosen when it is asked.
+        asked = []
+
+        def ask_(kind, text, *more, first=(), **k):
+            asked.append((i.t(text), list(first)))
+            if len(asked) == 2:
+                raise i.Stop("enough")
+            return True, "es"
+        with unittest.mock.patch.object(i, "ask", ask_), self.assertRaises(i.Stop):
+            i.from_person()
+        self.assertEqual(asked[1], ("Teclado", ["--nocancel", "--default-item", "es"]))
+
+    def test_whole(self):
+        how, heard = self.talk({"ask": "begin"}, {"ask": "language", "language": "es"}, {"ask": "keyboard", "keyboard": "latam"}, *self.look, self.plan(), self.go, {"ask": "leave", "how": "poweroff"})
+        self.assertEqual(how, "poweroff")
+        self.assertEqual((len(heard[0]["ok"]["keyboards"]), heard[1]["ok"]["keyboards"][2]), (9, ("es", "Español")))
+        d = heard[3]["ok"][1]
+        self.assertEqual((d["parts"], d["asks_for"]), ([{"size": 60 * GB, "size_text": "60 GB", "what": "un sistema de archivos ext4", "label": ""}], "serial"))
+        self.assertEqual(heard[3]["ok"][2]["refused"], "está en uso")
+        # The one with a cable goes first.
+        self.assertEqual([(c["cable"], c["now"]) for c in heard[4]["ok"]], [(True, "192.0.2.57"), (False, "")])
+        self.assertEqual([o["id"] for o in heard[5]["ok"]["others"]], ["/dev/sdb", "/dev/sdc"])
+        self.assertEqual(heard[7:10], [{"event": "step", "step": "prepare", "done": None, "of": None}, {"event": "step", "step": "copy", "done": 5, "of": 10}, {"event": "done", "address": "192.0.2.57", "may_change": True}])
+        self.assertEqual((self.keyboards, len(self.installed), self.installed[0].drive.serial), (["es", "latam"], 1, "S1"))
+        self.assertNotIn("a long password", json.dumps(heard))
+
+    def test_only_the_last_plan_that_was_shown(self):
+        first = []
+
+        def keep(then):
+            return lambda heard: first.append(heard[-1]["ok"]["plan"]) or then
+
+        old = lambda heard: {"ask": "install", "plan": first[0]}
+        for said in (
+            [{"ask": "install", "plan": ""}],
+            [*self.look, self.plan(), {"ask": "install", "plan": "0" * 16}],
+            # Another plan, one that is wrong, or looking again, leave the one before without effect.
+            [*self.look, self.plan(), keep(self.plan(name="node2")), old],
+            [*self.look, self.plan(), keep(self.plan(name="BAD")), old],
+            [*self.look, self.plan(), keep({"ask": "drives"}), old],
+            [{"ask": "leave", "how": "reboot"}],
+        ):
+            first.clear()
+            how, heard = self.talk(*said)
+            self.assertIs(how, False)
+            self.assertIn("error", heard[-1])
+        self.assertEqual(self.installed, [])
+
+    def test_all_is_checked_again(self):
+        for why, change in {
+            "cannot be the name": {"name": "BAD"}, "not there any more": {"drive": "/dev/other"}, "cannot be used: it is in use": {"drive": "/dev/sdc"}, "That is not it": {"drive": "/dev/sdb", "words": "4321"},
+            "no network card": {"mac": "02:00:00:00:00:09"}, "lacks its prefix": {"address": "192.0.2.10"}, "is not an address": {"address": "192.0.2.10/24", "dns": ["x"]},
+            "At least 10": {"password": "short", "again": "short"}, "not the same": {"again": "another password"},
+            # It would change the password of somebody else.
+            "cannot be written": {"password": "a long password\nroot:x", "again": "a long password\nroot:x"},
+            "not understood": {"dns": [1]},
+        }.items():
+            _, heard = self.talk(*self.look, self.plan(**change))
+            self.assertIn(why, heard[-1].get("error", heard[-1]))
+        self.talk(*self.look, self.plan(drive="/dev/sdb", words="1234"), self.go)
+        self.assertEqual([p.drive.serial for p in self.installed], ["FULL1234"])
+
+    def test_what_is_not_understood_does_not_end_it(self):
+        bad = ["", "x", "[]", "1", "null", "{}", '{"ask": "other"}', '{"ask": ["begin"]}', '{"ask": "on_begin"}', '{"ask": "begin", "more": 1}', '{"ask": "name"}', '{"ask": "name", "name": 1}', b"\xff\xfe", "[" * 60000, "x" * (talk.MOST + 1)]
+        how, heard = self.talk(*bad, {"ask": "begin"})
+        self.assertIs(how, False)
+        self.assertEqual([h for h in heard[:-1] if "not understood" not in h.get("error", "")], [])
+        self.assertIn("ok", heard[-1])
+
+    def test_the_program_ends(self):
+        # Before installing: the questions are asked in text.
+        self.assertIs(self.talk(*self.look, self.plan())[0], False)
+        # While it installs: what was accepted is done whole.
+        how, _ = self.talk(*self.look, self.plan(), self.go, dies=True)
+        self.assertEqual((how, len(self.installed)), ("reboot", 1))
+
+    def test_it_stops(self):
+        heard = []
+
+        def fails(plan, step):
+            raise i.Stop("{command} failed: {why}", command="sgdisk", why="x")
+
+        def lines():
+            yield from map(json.dumps, [*self.look, self.plan()])
+            yield json.dumps(self.go(heard))
+        with self.assertRaises(i.Stop):
+            talk.converse(lines(), heard.append, fails)
+        self.assertEqual(heard[-1], {"event": "stopped", "why": "sgdisk failed: x"})
+
+
+if __name__ == "__main__":
+    unittest.main()

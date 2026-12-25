@@ -110,6 +110,20 @@ pub struct Audit {
     pub failing: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Drive {
+    pub id: String,
+    pub name: String,
+    pub model: Option<String>,
+    /// `good`, `worn`, `failing` or `unknown`.
+    pub health: String,
+    pub why: Vec<String>,
+    pub mounts: Vec<String>,
+    /// Storage locations; `null` is the data folder.
+    pub locations: Vec<Option<String>>,
+}
+
 /// What `oxhive-vm` tells: see `src/watch.rs` there.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Feed {
@@ -121,6 +135,9 @@ pub struct Feed {
     pub tasks: Vec<Task>,
     #[serde(default)]
     pub audit: Option<Audit>,
+    /// `null` if nobody could read them.
+    #[serde(default)]
+    pub drives: Option<Vec<Drive>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

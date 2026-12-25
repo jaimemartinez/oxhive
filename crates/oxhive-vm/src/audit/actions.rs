@@ -222,12 +222,19 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/containers/volumes/{name}", Strict, "container.volume_delete", "delete the volume {name}", "deleted the volume {name}", &[]),
     a("PUT", "/isos/{name}", Normal, "iso.upload", "upload the ISO {name}", "uploaded the ISO {name}", &[]),
     a("DELETE", "/isos/{name}", Strict, "iso.delete", "delete the ISO {name}", "deleted the ISO {name}", &[]),
+    a("PUT", "/updates/package", Normal, "update.upload", "upload a version of Oxhive", "uploaded version {version} of Oxhive", &[]),
+    a("DELETE", "/updates/package", Strict, "update.drop", "discard the version that was uploaded", "discarded the version that was uploaded", &[]),
+    a("POST", "/updates/start", Strict, "update.start", "update this node to version {version}", "began to update this node to version {version}", &["version", "no_return"]),
+    a("POST", "/updates/back", Strict, "update.back", "return this node to version {version}", "began to return this node to version {version}", &["version"]),
+    a("POST", "/updates/nodes", Strict, "update.nodes", "update several nodes to version {version}", "began to update several nodes to version {version}", &["version", "nodes", "maintenance"]),
+    a("DELETE", "/updates/nodes", Normal, "update.nodes_stop", "stop updating the nodes that are left", "asked to stop updating the nodes that are left", &[]),
+    a("GET", "/logs/report", Normal, "log.report", "make a report with the logs", "made a report with the logs", &[]),
     a("GET", "/audit/export", Normal, "audit.export", "export the audit log", "exported the audit log", &[]),
 ];
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
+    "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
     "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
@@ -399,8 +406,9 @@ mod tests {
     #[test]
     fn what_destroys_or_gives_access_is_strict() {
         for a in ACTIONS.iter().filter(|a| a.method == "DELETE" || a.path.starts_with("/users") || a.path.starts_with("/access/") && a.class != Quiet || ["/oidc", "/directory"].contains(&a.path) || a.path.starts_with("/storage") || a.path.starts_with("/nodes")) {
+            // Stopping an update halfway has to be possible with a full disk too.
             // The last one closes a window: what runs in the container goes on.
-            let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss", "/containers/{id}/terminal/{term}"].contains(&a.path);
+            let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss", "/updates/nodes", "/containers/{id}/terminal/{term}"].contains(&a.path);
             assert_eq!(a.class == Strict, !harmless, "{} {}", a.method, a.path);
         }
     }

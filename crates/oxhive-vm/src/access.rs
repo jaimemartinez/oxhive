@@ -52,6 +52,7 @@ pub enum Permission {
     StorageManage,
     NetworksManage,
     AvailabilityManage,
+    LogsView,
     AuditView,
 }
 use Permission::*;
@@ -128,7 +129,7 @@ pub const CATALOGUE: &[About] = &[
     About { permission: NetworkUse, of: Of::Network, least: Administrator, text: "Connect machines to a network", routes: &[] },
     About { permission: StorageUse, of: Of::Location, least: Administrator, text: "Put disks in a storage location", routes: &[] },
     About { permission: NodeView, of: Of::Node, least: Viewer, text: "See the node, its alerts, its costs and every machine", routes: &[
-        ("GET", "/node/metrics"), ("GET", "/cluster"), ("GET", "/ha"), ("POST", "/networks/explain"), ("GET", "/networks/talks"), ("GET", "/networks/shared"), ("GET", "/modules"), ("GET", "/alerts"),
+        ("GET", "/node/metrics"), ("GET", "/cluster"), ("GET", "/ha"), ("POST", "/networks/explain"), ("GET", "/networks/talks"), ("GET", "/networks/shared"), ("GET", "/modules"), ("GET", "/drives"), ("GET", "/alerts"),
         ("GET", "/containers/status"), ("GET", "/containers/images"), ("GET", "/containers/volumes"), ("GET", "/nodes"), ("GET", "/backups/copy"), ("GET", "/advice"), ("GET", "/advice/costs"), ("GET", "/advice/report"), ("POST", "/advice/what-if"),
     ] },
     About { permission: AlertsHandle, of: Of::Node, least: Operator, text: "Accept and silence alerts, and put away advice", routes: &[
@@ -155,6 +156,8 @@ pub const CATALOGUE: &[About] = &[
         ("PUT", "/cluster/nodes/{id}/maintenance"), ("PUT", "/ha/machines/{id}"), ("DELETE", "/ha/machines/{id}"), ("POST", "/ha/plan"), ("POST", "/ha/maintenance"), ("DELETE", "/ha/maintenance/{node}"),
         ("POST", "/ha/maintenance/{node}/restart"),
     ] },
+    // Over everything only: a line names machines, people and addresses, whoever it is about.
+    About { permission: LogsView, of: Of::Node, least: Administrator, text: "Read the logs of the node, its services and every machine", routes: &[("GET", "/logs"), ("GET", "/logs/report")] },
     About { permission: AuditView, of: Of::Node, least: Administrator, text: "Read the audit log", routes: &[("GET", "/audit"), ("GET", "/audit/verify"), ("GET", "/audit/export")] },
 ];
 

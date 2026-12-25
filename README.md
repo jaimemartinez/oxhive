@@ -149,7 +149,8 @@ machines on NAT or on a bridge work all the same.
 - The TPM of a machine is a file in its folder, and it is also in its backups: whoever has them can
   open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. The
   TPM has no manufacturer certificate, so remote attestation does not work. If AppArmor confines
-  `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`.
+  `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`. The package
+  adds the one for `/var/lib/oxhive` and takes it away when it is removed.
 - On Windows machines are not confined: whoever broke out of QEMU would have the permissions of the
   user that runs Oxhive.
 - Windows has no driver for the network card: install it from the ISO of the VirtIO drivers.

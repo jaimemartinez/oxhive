@@ -122,6 +122,26 @@ fn a_role_of_ones_own_gives_only_what_it_says() {
     assert!(!few.may(AuditView, What::Node) && !few.everywhere() && few.sees(100));
 }
 
+/// A line of the logs may be about any machine, and a package is run as root.
+#[test]
+fn some_machines_do_not_give_the_logs_and_no_role_of_ones_own_updates() {
+    let mut t = Table::default();
+    t.set_role("reader", Some(set(&[LogsView]))).unwrap();
+    t.set_role("god", Some(CATALOGUE.iter().map(|a| a.permission).collect())).unwrap();
+    for path in ["/logs", "/logs/report"] {
+        assert_eq!(Permission::of("GET", path), Some(LogsView));
+    }
+    for over in [Over::Machines { machines: set(&[100]) }, Over::All {}] {
+        let r = one(&t, vec![grant("reader", over.clone())]);
+        assert_eq!((r.may(LogsView, What::Node), r.may(AuditView, What::Node)), (over == Over::All {}, false));
+    }
+    let god = one(&t, vec![grant("god", Over::All {})]);
+    for (method, path, _) in RULES.iter().filter(|(_, p, _)| p.starts_with("/updates")) {
+        assert_eq!(Permission::of(method, path), None, "{method} {path}");
+        assert!(!god.pass(Administrator, None, What::Node));
+    }
+}
+
 #[test]
 fn networks_and_locations_are_given_one_by_one() {
     let mut t = Table::default();

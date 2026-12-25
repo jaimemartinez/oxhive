@@ -264,7 +264,10 @@ impl Job {
         loop {
             sleep(Duration::from_secs(1)).await;
             let job = self.clone();
-            let Ok(r) = tokio::task::spawn_blocking(move || job.log.rotate_if_needed()).await else { continue };
+            let Ok(r) = tokio::task::spawn_blocking(move || {
+                let _ = job.log.mark();
+                job.log.rotate_if_needed()
+            }).await else { continue };
             if let Err(e) = &r && !warned {
                 note(format_args!("[{}] could not rotate the log: {e}", self.module.name));
             }

@@ -298,6 +298,8 @@ pub struct Manager {
     on_release: std::sync::OnceLock<Release>,
     meter: measure::Meter,
     saving: measure::Saving,
+    pub(crate) care: crate::care::Care,
+    pub(crate) rollouts: crate::rollout::Rollouts,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -451,6 +453,8 @@ impl Manager {
             on_release: Default::default(),
             meter: Default::default(),
             saving: Default::default(),
+            care: Default::default(),
+            rollouts: Default::default(),
         }))
     }
 
@@ -481,6 +485,10 @@ impl Manager {
 
     fn entries(&self) -> Vec<Arc<Entry>> {
         self.vms.read().unwrap().values().cloned().collect()
+    }
+
+    pub(crate) fn names(&self) -> Vec<(u32, String)> {
+        self.vms.read().unwrap().iter().map(|(id, e)| (*id, e.vm().settings.name)).collect()
     }
 
     fn save(&self, entry: &Entry, mut vm: Vm) -> Result<()> {

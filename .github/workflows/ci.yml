@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: No library with a licence that nobody has accepted
+        run: packaging/licenses.py check
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -234,6 +234,16 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /ha/maintenance/{node}` | End the maintenance of node `node` | Administrator of all |  | `204` |
 | `POST /ha/maintenance/{node}/restart` | Let machine `machine` be shut down to empty node `node` | Administrator of all | [Restart](#restart) | `204` |
 | `GET /modules` | The modules, as the supervisor sees them | Viewer of all |  | `200` |
+| `GET /drives` | The drives of the node and how they are, with the reason when it is not known | Viewer of all |  | `200` |
+| `GET /logs` | The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read | Administrator of all | `?` [Search](#search) | `200` |
+| `GET /logs/report` | A text with the state and the logs of the node to send to somebody, without passwords, names or addresses | Administrator of all |  | `200` |
+| `GET /updates` | The installed version of Oxhive, the one that is ready and the last update, step by step | Administrator of all |  | `200` |
+| `PUT /updates/package` | Upload a package (.deb) of Oxhive as the body. `size` is its bytes, and `signature` the text of its .minisig file | Administrator of all | `?` [Package](#package), the file | `200` |
+| `DELETE /updates/package` | Discard the package that was uploaded | Administrator of all |  | `204` |
+| `POST /updates/start` | Change to the version that was uploaded. It answers before it begins, and the server restarts meanwhile | Administrator of all | [StartUpdate](#startupdate) | `204` |
+| `POST /updates/back` | Return to the version before | Administrator of all | [ReturnTo](#returnto) | `204` |
+| `POST /updates/nodes` | Update several nodes to the version that was uploaded here, one after another and this one last. It stops at the first problem | Administrator of all. Not from another node | [NewRollout](#newrollout) | `204` |
+| `DELETE /updates/nodes` | Stop after the node that is being updated | Administrator of all. Not from another node |  | `204` |
 | `GET /https` | The HTTPS certificate of the node and, if an authority gives it, when it is asked for again and why it failed. Null without HTTPS | Administrator of all |  | `200` |
 | `POST /https/renew` | Ask the authority now, if the certificate is due | Administrator of all |  | `202`, a task |
 | `GET /tasks` | The last tasks, from new to old | Viewer, with what they see |  | `200` |
@@ -899,6 +909,14 @@ To create an encrypted repository where there is none. The recovery key is given
 | `permissions` | list of [Permission](#permission) | Required. |
 | `seen` | text or null | The one of `POST /access/preview`: if this no longer does the same, it is refused. |
 
+### NewRollout
+
+| Field | Type | |
+|---|---|---|
+| `version` | text | Required. |
+| `nodes` | list of text | Required. The fingerprints of the others, in order. This node is always the last one. |
+| `maintenance` | yes or no | Required. Empty each one first, where there is high availability. |
+
 ### NewShared
 
 | Field | Type | |
@@ -999,6 +1017,13 @@ What one machine does differently.
 | `keep` | [Keep](#keep) | Required. |
 | `protect_days` | number or null |  |
 
+### Package
+
+| Field | Type | |
+|---|---|---|
+| `size` | number | Required. Its bytes, to know that it arrived whole. |
+| `signature` | text | Required. The text of its .minisig file. |
+
 ### Password
 
 | Field | Type | |
@@ -1044,6 +1069,7 @@ One thing that a role may include.
 - `storage-manage`
 - `networks-manage`
 - `availability-manage`
+- `logs-view`
 - `audit-view`
 
 ### PersonChange
@@ -1210,6 +1236,12 @@ Over the machine that it was made from.
 | `new_address` | yes or no | Gives it a network address of its own instead of the one it had. |
 | `locations` | list of text or null | One for all the disks or one for each; if empty, where they were. |
 
+### ReturnTo
+
+| Field | Type | |
+|---|---|---|
+| `version` | text | Required. |
+
 ### Role
 
 Each role includes the ones before it.
@@ -1254,6 +1286,18 @@ Nothing is changed by asking.
 | Field | Type | |
 |---|---|---|
 | `name` | text or null | Name for whoever downloads it. |
+
+### Search
+
+| Field | Type | |
+|---|---|---|
+| `source` | text or null | Only this one; without it, all. |
+| `vm` | number or null | Only what is about this machine. |
+| `q` | text or null | Every word has to be there, in any order. |
+| `problems` | yes or no | Only warnings and errors. |
+| `before` | number or null | Older than this, in Unix milliseconds. |
+| `after` | number or null | Not older than this, to follow what is new. |
+| `limit` | number or null | How many, up to 1000. |
 
 ### Security
 
@@ -1352,6 +1396,13 @@ What a person may change.
 
 - `group(_string)`
 - `cidr(_string)`
+
+### StartUpdate
+
+| Field | Type | |
+|---|---|---|
+| `version` | text | Required. |
+| `no_return` | yes or no | It is known that there is no way back, because the format of the data changes. |
 
 ### System
 

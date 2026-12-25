@@ -47,6 +47,16 @@ const ABOUT: &[(&str, &str)] = &[
     ("POST /networks/explain", "Whether a machine may reach another one, and why"),
     ("GET /networks/talks", "Who talks to whom, and how much. It is counted from the first question until a minute after the last one"),
     ("GET /modules", "The modules, as the supervisor sees them"),
+    ("GET /drives", "The drives of the node and how they are, with the reason when it is not known"),
+    ("GET /logs", "The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read"),
+    ("GET /logs/report", "A text with the state and the logs of the node to send to somebody, without passwords, names or addresses"),
+    ("GET /updates", "The installed version of Oxhive, the one that is ready and the last update, step by step"),
+    ("PUT /updates/package", "Upload a package (.deb) of Oxhive as the body. `size` is its bytes, and `signature` the text of its .minisig file"),
+    ("DELETE /updates/package", "Discard the package that was uploaded"),
+    ("POST /updates/start", "Change to the version that was uploaded. It answers before it begins, and the server restarts meanwhile"),
+    ("POST /updates/back", "Return to the version before"),
+    ("POST /updates/nodes", "Update several nodes to the version that was uploaded here, one after another and this one last. It stops at the first problem"),
+    ("DELETE /updates/nodes", "Stop after the node that is being updated"),
     ("GET /https", "The HTTPS certificate of the node and, if an authority gives it, when it is asked for again and why it failed. Null without HTTPS"),
     ("POST /https/renew", "Ask the authority now, if the certificate is due"),
     ("GET /alerts", "The alerts under way, the silences and the destinations"),
@@ -114,7 +124,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Other sites", &["/sites", "/plans"]),
     ("Images", &["/isos", "/imports"]),
     ("Storage and networks", &["/storage", "/networks"]),
-    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/https", "/cluster", "/ha", "/openapi.json"]),
+    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
     ("Capacity and costs", &["/advice"]),
     ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
@@ -341,7 +351,8 @@ impl Code {
     /// The routes behind `authorize`, with what their handlers take and answer.
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
-        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("advice.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"),
+            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

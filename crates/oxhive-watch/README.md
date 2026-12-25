@@ -27,6 +27,8 @@ documents every option. Without destinations, alerts only show in the interface.
 | `node` | Another node of the cluster does not accept connections on its cluster port, and is not in maintenance | 2 min |
 | `cluster` | Most of the nodes of the cluster answer, but what this node asks is not saved in time. While it lasts no machine starts on another node | 1 min |
 | `audit` | The audit log of `oxhive-vm` cannot be written | 1 min |
+| `drive_failing` | A drive says that it is failing, or that it has no spare space left, or only lets itself be read. See [DRIVES.md](../../docs/DRIVES.md) | At once |
+| `drive_worn` | A drive with sectors that it cannot read, errors that it could not correct, or 90% of its life used. It ends after an hour without it | 1 min |
 | `cluster_disk` | The disk of this node takes 0.25 s or more for each write of the cluster. Somewhere between 0.4 and 1 s, protected machines begin to be stopped when the leader of the cluster fails; see [`docs/HA.md`](../../docs/HA.md) | 1 min |
 | `no_data` | `oxhive-vm`, the supervisor or the cluster do not answer | 2 min |
 

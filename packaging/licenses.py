@@ -139,6 +139,9 @@ def text(target):
     out = ["Oxhive is under the Apache License 2.0 (see the file copyright). Its programs have these libraries inside,", "each with the licence that it declares. Their notices follow, each text once.", ""]
     out += [f"  {called(p)}: {p['license']}" + (f" ({p['repository']})" if p["repository"] else "") for p in packages]
     out += ["", "They also have the standard library of Rust (https://github.com/rust-lang/rust), under MIT OR Apache-2.0."]
+    if any("IJG" in p["license"] for p in packages):
+        # Those words are a condition of that licence.
+        out += ["", "This software is based in part on the work of the Independent JPEG Group."]
     if silent:
         out += ["", "These bring no text of their own, and are used here under the Apache License 2.0:"]
         out += [f"  {called(p)}, by {', '.join(re.sub(r' *<[^>]*>', '', a) for a in p['authors']) or 'its contributors'}" for p in silent]
