@@ -262,6 +262,12 @@ impl Manager {
         futures_util::future::join_all(wait).await;
     }
 
+    /// What its agent answers, if there is one.
+    pub(super) async fn ask_guest(&self, e: &Entry, what: &str, args: Option<Value>) -> Option<Value> {
+        let (ep, mut c) = e.agent(&self.vm_dir(e.vm().id)).await.ok()?;
+        c.call(&ep, what, args, QUICK).await.ok()
+    }
+
     // ---- Shutting down ----
 
     /// Asks the guest to shut down: through its agent, which works even if it ignores the power

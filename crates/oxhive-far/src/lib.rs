@@ -15,24 +15,30 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use oxhive_backup::s3::{Signed, query as signed_query, sha256, sign, stamp, unstamp};
 use shelf::Refusal;
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The largest object that a repository has is a little over 1 MiB. There is some room.
 const MOST: usize = 65 << 20;
 const PAGE: usize = 1000;
+const PART: u64 = 256 << 10;
+const TURNS: u32 = 128;
 /// What S3 allows between the two clocks.
 const SKEW: u64 = 15 * 60;
 
 pub struct Far {
     pub keys: Keys,
-    /// Requests with a body at the same time, for the memory.
+    /// Of `PART` each, for the memory: a small chunk does not wait behind the large ones.
     pub turns: tokio::sync::Semaphore,
 }
 
 impl Far {
     pub fn new(keys: Keys) -> Arc<Self> {
-        Arc::new(Self { keys, turns: tokio::sync::Semaphore::new(32) })
+        if let Err(e) = keys.tidy() {
+            eprintln!("What was left halfway could not be deleted: {e:#}");
+        }
+        Arc::new(Self { keys, turns: tokio::sync::Semaphore::new(TURNS as usize) })
     }
 }
 
@@ -88,6 +94,7 @@ fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// Whose key signed the request, and the hash that the body must have.
 fn signer(far: &Far, method: &Method, path: &str, query: &[(String, String)], h: &HeaderMap) -> Result<(Key, String), Failure> {
+    let unknown = Cell::new(false);
     let find = || {
         let (mut credential, mut names, mut signature) = (None, None, None);
         for part in header(h, "authorization")?.strip_prefix("AWS4-HMAC-SHA256 ")?.split(',') {
@@ -104,12 +111,17 @@ fn signer(far: &Far, method: &Method, path: &str, query: &[(String, String)], h:
             return None;
         }
         let headers = names.iter().map(|n| Some((n.to_string(), header(h, n)?.to_string()))).collect::<Option<Vec<_>>>()?;
-        let k = far.keys.find(key)?;
+        let k = far.keys.find(key).inspect_err(|_| unknown.set(true)).ok()??;
         let pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (&**k, &**v)).collect();
         let good = sign(&k.secret, region, at, &Signed { method: method.as_str(), path, query: &signed_query(&pairs), headers: &headers, hash });
         same(&good, signature?).then(|| (k, hash.to_string(), unstamp(at)))
     };
-    let (key, hash, at) = find().ok_or(Failure(StatusCode::FORBIDDEN, "SignatureDoesNotMatch"))?;
+    let found = find();
+    if unknown.get() {
+        // With "bad key", a copy that is well set up would stop for a reason that is not true.
+        return Err(Failure(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"));
+    }
+    let (key, hash, at) = found.ok_or(Failure(StatusCode::FORBIDDEN, "SignatureDoesNotMatch"))?;
     if at.is_none_or(|t| t.abs_diff(now()) > SKEW) {
         return Err(Failure(StatusCode::FORBIDDEN, "RequestTimeTooSkewed"));
     }
@@ -127,7 +139,10 @@ async fn answer(far: &Far, req: Request) -> Result<Response, Failure> {
         .map(|p| { let (k, v) = p.split_once('=').unwrap_or((p, "")); Some((decode(k)?, decode(v)?)) }).collect::<Option<_>>().ok_or(BAD)?;
     // Before anything is read: without a key nobody takes our memory.
     let (key, hash) = signer(far, &parts.method, &path, &query, &parts.headers)?;
-    let _turn = far.turns.acquire().await.map_err(|_| BAD)?;
+    // One that does not say how much it brings counts as a whole chunk.
+    let size: u64 = header(&parts.headers, "content-length").map_or(1 << 20, |l| l.parse().unwrap_or(1 << 20));
+    let turns = if parts.method == Method::PUT { size.div_ceil(PART).clamp(1, u64::from(TURNS)) as u32 } else { 1 };
+    let _turn = far.turns.acquire_many(turns).await.map_err(|_| BAD)?;
     let body = tokio::time::timeout(Duration::from_secs(300), to_bytes(body, MOST)).await.map_err(|_| Failure(StatusCode::REQUEST_TIMEOUT, "RequestTimeout"))?.map_err(|_| BAD)?;
     if sha256(&body) != hash {
         return Err(Failure(StatusCode::BAD_REQUEST, "XAmzContentSHA256Mismatch"));

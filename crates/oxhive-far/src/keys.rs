@@ -4,6 +4,7 @@ use crate::shelf::Shelf;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -61,6 +62,8 @@ pub struct Keys {
     dir: PathBuf,
     /// With the contents that the file had, to read it again when it changes.
     read: Mutex<(Vec<u8>, Vec<Key>)>,
+    /// Why they cannot be known now, to say it once and not with each request.
+    trouble: Mutex<Option<String>>,
 }
 
 pub fn random(n: usize) -> Result<String> {
@@ -72,25 +75,54 @@ pub fn random(n: usize) -> Result<String> {
 impl Keys {
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        let k = Self { dir: dir.into(), read: Default::default() };
+        let k = Self { dir: dir.into(), read: Default::default(), trouble: Default::default() };
         k.all()?;
         Ok(k)
     }
 
+    /// Nobody else changes the keys meanwhile, of this process or of another: a key that was removed
+    /// would come back. Beside `keys.json`, which is another file after each change.
+    fn alone(&self) -> Result<File> {
+        let f = only_ours().create(true).truncate(false).write(true).open(self.dir.join("keys.lock"))?;
+        f.lock().context("cannot lock the list of keys")?;
+        Ok(f)
+    }
+
     fn all(&self) -> Result<Vec<Key>> {
-        let text = match std::fs::read(self.dir.join("keys.json")) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        let text = std::fs::read(self.dir.join("keys.json"));
+        let mut read = self.read.lock().unwrap();
+        let text = match text {
+            // Removing the last key leaves an empty list: what was there does not go by itself.
+            Err(e) if e.kind() == ErrorKind::NotFound && read.0.is_empty() => return Ok(vec![]),
             t => t.context("cannot read keys.json")?,
         };
-        let mut read = self.read.lock().unwrap();
         if read.0 != text {
             *read = (text.clone(), serde_json::from_slice(&text).context("keys.json is damaged")?);
         }
         Ok(read.1.clone())
     }
 
-    pub fn find(&self, key: &str) -> Option<Key> {
-        self.all().inspect_err(|e| eprintln!("Error: {e:#}")).ok()?.into_iter().find(|k| k.key == key)
+    /// What was arriving when another process of this program ended. Only one has the folder.
+    pub fn tidy(&self) -> Result<()> {
+        for k in self.all()? {
+            self.shelf(&k).tidy()?;
+        }
+        Ok(())
+    }
+
+    /// An error is not that there is no such key: it is that nobody knows now.
+    pub fn find(&self, key: &str) -> Result<Option<Key>> {
+        let all = self.all();
+        let now = all.as_ref().err().map(|e| format!("{e:#}"));
+        let mut before = self.trouble.lock().unwrap();
+        if *before != now {
+            match &now {
+                Some(e) => eprintln!("Error: nobody can come in, and they are told to try again: {e}"),
+                None => eprintln!("The keys can be read again"),
+            }
+            *before = now;
+        }
+        Ok(all?.into_iter().find(|k| k.key == key))
     }
 
     pub fn shelf(&self, k: &Key) -> Shelf {
@@ -101,6 +133,7 @@ impl Keys {
     pub fn add(&self, bucket: &str, may: May, most_gib: Option<u64>) -> Result<Key> {
         let good = (3..=63).contains(&bucket.len()) && bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !bucket.starts_with('-');
         ensure!(good, "Name that server with 3 to 63 lowercase letters without accents, digits and hyphens, and do not begin with a hyphen");
+        let _alone = self.alone()?;
         let mut all = self.all()?;
         let k = Key { key: format!("OX{}", random(9)?.to_uppercase()), secret: random(24)?, bucket: bucket.into(), may, most_gib };
         all.push(k.clone());
@@ -110,6 +143,7 @@ impl Keys {
     }
 
     pub fn remove(&self, key: &str) -> Result<()> {
+        let _alone = self.alone()?;
         let mut all = self.all()?;
         let before = all.len();
         all.retain(|k| k.key != key);
@@ -129,6 +163,7 @@ impl Keys {
 
     /// Makes the certificate too, and returns it.
     pub fn set_address(&self, a: &Address) -> Result<String> {
+        let _alone = self.alone()?;
         let pem = crate::tls::certificate(&self.dir, std::slice::from_ref(&a.name))?;
         private(&self.dir.join("address.json"), &serde_json::to_vec(a)?)?;
         Ok(pem)
@@ -143,19 +178,25 @@ impl Keys {
     }
 }
 
+fn only_ours() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
 /// Only for the user of this process, and whole or not at all.
 pub fn private(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("new");
     let _ = std::fs::remove_file(&tmp);
-    let mut o = std::fs::OpenOptions::new();
-    o.create_new(true).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(&tmp)?;
+    let mut f = only_ours().create_new(true).write(true).open(&tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)?;
+    // Until the folder is on the drive, a power cut brings back the one before.
+    #[cfg(unix)]
+    File::open(path.parent().context("no folder")?)?.sync_all()?;
     Ok(())
 }

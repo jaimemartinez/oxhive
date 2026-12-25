@@ -47,6 +47,7 @@ pub struct Restored {
     created: u64,
     /// When it was restored.
     at: u64,
+    /// Their numbers.
     disks: Vec<usize>,
     /// All of it, and not only some disks.
     whole: bool,
@@ -150,8 +151,12 @@ async fn marked(_: &Path) {}
 #[cfg(test)]
 use tests::marked;
 
-fn disk_name(index: usize) -> String {
-    format!("disk-{index}.qcow2")
+fn disk_name(number: usize) -> String {
+    format!("disk-{number}.qcow2")
+}
+
+fn numbers(vm: &Vm) -> impl Iterator<Item = usize> {
+    (0..vm.disks.len()).map(|i| vm.number(i))
 }
 
 impl Manager {
@@ -197,7 +202,7 @@ impl Manager {
         self.vm_dir(id).join(JOURNAL).exists()
     }
 
-    fn require_decided(&self, e: &Entry) -> Result<()> {
+    pub(super) fn require_decided(&self, e: &Entry) -> Result<()> {
         match *e.restored.read().unwrap() {
             Some(_) => Err(Error::conflict("This machine was restored and what it had before is still kept: say first whether you keep the restored one or go back")),
             None => Ok(()),
@@ -207,10 +212,12 @@ impl Manager {
     /// The machine that is in a backup, as it was.
     pub async fn machine_of(self: &Arc<Self>, backup: String) -> Result<Vm> {
         let b = self.repo(move |r| r.get(&backup)).await?;
-        Ok(serde_json::from_value(b.meta.config).context("the backup is from an incompatible version")?)
+        let vm: Vm = serde_json::from_value(b.meta.config).context("the backup is from an incompatible version")?;
+        // They were not in it.
+        Ok(Vm { detached: vec![], ..vm })
     }
 
-    /// `disks` empty restores everything. The machine has to be stopped. With `start` it runs from
+    /// `disks`, by their numbers, empty restores everything. The machine has to be stopped. With `start` it runs from
     /// the backup at once, and its disks arrive meanwhile; if not, it stays off.
     pub async fn put_back(self: &Arc<Self>, backup: String, disks: Vec<usize>, start: bool) -> Result<()> {
         let (repo, b, readers) = self.open_backup(backup).await?;
@@ -234,14 +241,25 @@ impl Manager {
         self.require_free(&e)?;
         self.require_decided(&e)?;
         self.release(&e).await?;
-        let vm = e.vm();
+        self.require_none_given(id)?;
+        let mut vm = e.vm();
+        if !vm.detached.is_empty() {
+            return Err(Error::conflict("This machine has detached disks, which are not in the backup and could be mixed up with the ones that are: attach them back or to another machine, or delete them first"));
+        }
+        // The ones of each keep their numbers, which are not always their positions.
+        vm.fix_numbers();
         let whole = disks.is_empty();
         let count = b.disks.iter().filter(|d| is_disk(&d.name)).count();
-        let mut which: Vec<usize> = if whole { (0..count).collect() } else { disks };
+        let mut which: Vec<usize> = if whole { numbers(&old).collect() } else { disks };
         which.sort();
         which.dedup();
-        if let Some(i) = which.iter().find(|i| **i >= count || !whole && **i >= vm.disks.len()) {
-            return Err(Error::bad(format!("There is no disk {i} in both the machine and the backup. Restore the whole machine, or make another one")));
+        if let Some(n) = which.iter().find(|n| !old.position(**n).is_ok_and(|i| i < count) || !whole && vm.position(**n).is_err()) {
+            return Err(Error::bad(format!("There is no disk {n} in both the machine and the backup. Restore the whole machine, or make another one")));
+        }
+        // Where each one is in the backup, and in the machine.
+        let places = which.iter().map(|n| Ok((old.position(*n)?, if whole { old.position(*n)? } else { vm.position(*n)? }))).collect::<Result<Vec<_>>>()?;
+        if start && places.iter().any(|(a, b)| a != b) {
+            return Err(Error::conflict("The machine has fewer or more disks than in the backup, so it cannot run from it with only some of them: restore them without starting it, or the whole machine"));
         }
         if !whole && !vm.disks.is_empty() && !self.disk_snapshots(&self.drive(0, self.disk_file(&vm, 0)?).await?.path).await?.is_empty() {
             return Err(Error::conflict("The machine has snapshots, which are of all its disks at once. Delete them first, or restore the whole machine: they are then set aside with it"));
@@ -256,33 +274,45 @@ impl Manager {
             after.settings.validate()?;
             self.check_security(&after.settings)?;
             after.disks = old.disks.clone();
+            after.fix_numbers();
         }
-        for i in &which {
-            let place = vm.disks.get(*i).map_or_else(|| old.disks[*i].place.clone(), |d| d.place.clone());
-            let bus = if whole { old.disks[*i].bus } else { vm.disks[*i].bus };
-            after.disks[*i] = Disk { size_gib: old.disks[*i].size_gib, bus, place };
+        // The disks to build, in the order of the backup.
+        let mut built = Vm { disks: old.disks.clone(), ..after.clone() };
+        built.fix_numbers();
+        for d in &mut built.disks {
+            // Those that the machine still has go where it has them.
+            if let Some(now) = vm.disks.iter().find(|x| x.number == d.number) {
+                d.place = now.place.clone();
+            }
         }
         let (_occupied, busy) = Occupied::new(&e, Job::Restore);
-        busy.total.store(b.disks.iter().enumerate().filter(|(i, d)| is_disk(&d.name) && which.contains(i)).map(|(_, d)| d.size).sum(), Ordering::Relaxed);
+        busy.total.store(b.disks.iter().enumerate().filter(|(i, d)| is_disk(&d.name) && places.iter().any(|(from, _)| from == i)).map(|(_, d)| d.size).sum(), Ordering::Relaxed);
         drop(op);
 
         let dir = self.building()?;
         let mut files = vec![];
-        let some: &[usize] = if whole { &[] } else { &which };
+        let from: Vec<usize> = places.iter().map(|(from, _)| *from).collect();
+        let some: &[usize] = if whole { &[] } else { &from };
         let filled = if start {
-            self.promise_disks(&dir.0, readers, repo, &b, &mut after, &[], some, &mut files).await
+            self.promise_disks(&dir.0, readers, repo, &b, &mut built, &[], some, &mut files).await
         } else {
             drop(readers);
-            self.fill(&dir.0, repo, &b, &mut after, &[], some, &mut files, busy.clone()).await
+            self.fill(&dir.0, repo, &b, &mut built, &[], some, &mut files, busy.clone()).await
         };
         if busy.cancelled() {
             return Err(Error::conflict("Restore cancelled. The machine is as it was"));
         }
         filled?;
+        for (from, to) in places {
+            let (new, d) = (&built.disks[from], &mut after.disks[to]);
+            (d.size_gib, d.place) = (new.size_gib, new.place.clone());
+        }
+        // The cards it has now stay where they are, and may be where one of those disks was.
+        after.part_seats();
         let op = self.turn_of(&e).await?;
         // Those of other locations stay where they are, and must not be cleaned meanwhile.
         let _both = (self.hold_disks(&vm)?, self.hold_disks(&after)?);
-        let mut names: Vec<String> = if whole { (0..count.max(vm.disks.len())).collect() } else { which.clone() }.into_iter().map(disk_name).collect();
+        let mut names: Vec<String> = if whole { numbers(&vm).chain(numbers(&after)).collect() } else { which.iter().copied().collect::<BTreeSet<_>>() }.into_iter().map(disk_name).collect();
         if whole {
             tpm::settle(&self.vm_dir(id)).await;
             names.extend(REST.map(String::from));
@@ -363,14 +393,16 @@ impl Manager {
             after.next = (next != after.settings).then_some(next);
             after.disks = before.disks.clone();
         } else {
-            for i in &about.disks {
-                after.disks[*i] = before.disks[*i].clone();
+            for n in &about.disks {
+                let (to, from) = (vm.position(*n)?, before.position(*n)?);
+                after.disks[to] = before.disks[from].clone();
             }
         }
+        after.part_seats();
         // It is not needed any more, wherever it had got to.
         self.end_arrival(&e).await?;
         let _both = (self.hold_disks(&vm)?, self.hold_disks(&before)?);
-        let mut names: Vec<String> = if about.whole { (0..vm.disks.len().max(before.disks.len())).collect() } else { about.disks }.into_iter().map(disk_name).collect();
+        let mut names: Vec<String> = if about.whole { numbers(&vm).chain(numbers(&before)).collect() } else { about.disks.into_iter().collect::<BTreeSet<_>>() }.into_iter().map(disk_name).collect();
         if about.whole {
             tpm::settle(&self.vm_dir(id)).await;
             names.extend(REST.map(String::from));
@@ -387,6 +419,7 @@ fn nothing() -> Error {
 #[cfg(test)]
 mod tests {
     use super::super::backup::tests::Lab;
+    use super::super::storage::tests::message;
     use super::*;
 
     type Gate = Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
@@ -523,6 +556,70 @@ mod tests {
         assert_eq!(m.snapshots(100).await.unwrap().len(), 1, "they come back too");
         holds(&m, [3, 2]).await;
         assert!(std::fs::read_dir(lab.1.join("vms")).unwrap().count() == 1, "nothing is left behind");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_that_lost_its_first_disk_is_restored_with_the_right_ones() {
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        write(&lab, 0, 1).await;
+        write(&lab, 1, 2).await;
+        let both = saved(&lab).await;
+        m.detach_disk(100, 0, false).await.unwrap();
+        assert!(m.put_back(both.clone(), vec![], false).await.unwrap_err().message.contains("detached disks"));
+        m.delete_detached(100, 0).await.unwrap();
+        let vm = || m.entry(100).unwrap().vm();
+        assert_eq!((vm().disks.len(), vm().number(0)), (1, 1));
+        let one = saved(&lab).await;
+        // The first MiB of the only disk.
+        let only = async |value: u8, when: &str| {
+            assert_eq!((vm().disks.len(), vm().number(0)), (1, 1), "{when}");
+            let io = m.tools.img.with_file_name(format!("qemu-io{}", std::env::consts::EXE_SUFFIX));
+            let out = std::process::Command::new(io).args(["-f", "qcow2", "-c", &format!("read -P {value} 0 1M")]).arg(m.disk_file(&vm(), 0).unwrap()).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success() && !text.contains("verification failed"), "{when} it should have {value}: {text}{}", String::from_utf8_lossy(&out.stderr));
+        };
+        // By its number, which is not its position.
+        write(&lab, 1, 7).await;
+        only(7, "written").await;
+        // From the backup with one disk, all of it and by its number.
+        for which in [vec![], vec![1]] {
+            m.put_back(one.clone(), which, false).await.unwrap();
+            only(2, "after restoring it").await;
+            assert!(message(m.add_disk(100, NewDisk { size_gib: 1, ..Default::default() })).await.contains("still kept"));
+            m.go_back(100).await.unwrap();
+            only(7, "after going back").await;
+        }
+        assert!(m.put_back(one.clone(), vec![0], false).await.is_err(), "there is none with that number");
+        // Only one of the backup with two, which is another one by its position.
+        assert!(m.put_back(both.clone(), vec![1], true).await.unwrap_err().message.contains("without starting"));
+        m.put_back(both.clone(), vec![1], false).await.unwrap();
+        only(2, "after restoring one of two").await;
+        m.go_back(100).await.unwrap();
+        only(7, "after going back from one of two").await;
+        // The other one comes back, and goes away again.
+        m.put_back(both, vec![], false).await.unwrap();
+        assert_eq!((vm().disks.len(), vm().number(0), vm().number(1)), (2, 0, 1));
+        holds(&m, [1, 2]).await;
+        m.go_back(100).await.unwrap();
+        only(7, "after going back from two").await;
+        assert!(!disk_path(&m.vm_dir(100), 0).exists());
+        // Running from the backup, until its disk has arrived.
+        m.put_back(one, vec![], true).await.unwrap();
+        for _ in 0..600 {
+            if m.entry(100).unwrap().arriving().is_none() {
+                break;
+            }
+            m.tend(&m.entry(100).unwrap()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(m.entry(100).unwrap().arriving().is_none(), "its disk did not arrive");
+        m.stop(100).await.unwrap();
+        only(2, "arrived").await;
+        m.keep_restored(100).await.unwrap();
+        m.start(100).await.unwrap();
+        m.stop(100).await.unwrap();
+        only(2, "kept and started").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

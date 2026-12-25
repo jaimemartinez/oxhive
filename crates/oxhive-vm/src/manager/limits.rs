@@ -80,7 +80,21 @@ impl Manager {
     fn rule(&self, vm: &Vm, weight: u32) -> Rule {
         let s = &vm.settings;
         let translated = self.accel_of(s).first().is_none_or(|a| a != "kvm") || !Path::new("/dev/kvm").exists();
-        Rule { weight, cpu_limit: s.resources.unwrap_or_default().cpu_limit, ceiling: Some(ceiling(s.memory_mib, translated)) }
+        // What it is about to be given counts before it takes it.
+        let memory = vm.next.as_ref().map_or(0, |n| n.memory_mib).max(s.memory_mib);
+        Rule { weight, cpu_limit: s.resources.unwrap_or_default().cpu_limit, ceiling: Some(ceiling(memory, translated)) }
+    }
+
+    /// Whether a machine that runs can take this much memory without being ended for it. Normally its ceiling
+    /// was raised already, when the change was written down.
+    pub(super) fn has_room(&self, vm: &Vm, memory_mib: u64) -> Result<()> {
+        let Some(now) = self.groups().and_then(|g| g.ceiling(vm.id)) else { return Ok(()) };
+        let with = Vm { settings: Settings { memory_mib, ..vm.settings.clone() }, next: None, ..vm.clone() };
+        // What the kernel has is rounded down to its pages.
+        if self.rule(&with, 1).ceiling.is_some_and(|c| c >> 20 > now.div_ceil(1 << 20)) {
+            return Err(Error::conflict("The limit of memory of its process could not be raised, and with more memory the system would end it. The page of the machine says why"));
+        }
+        Ok(())
     }
 
     /// The place where a machine about to start has to be from the beginning, so that all the memory that
@@ -145,11 +159,11 @@ impl Manager {
             if let Ok(g) = found {
                 let rule = self.rule(vm, each[&vm.id]);
                 match self.keep_in(g, vm.id, *pid, rule) {
-                    Ok(capped) => {
+                    Ok(ceiling) => {
                         let least = f64::from(rule.weight) / all * cores * 100.0;
                         s.least = Some(least.min(f64::from(vm.settings.cores) * 100.0).min(r.cpu_limit.map_or(f64::MAX, f64::from)).round() as u32);
-                        s.ceiling = rule.ceiling.filter(|_| capped);
-                        if !capped {
+                        s.ceiling = ceiling;
+                        if ceiling.is_none() {
                             s.missing.push("Its memory: it was already running when its limits came, so they count from its next start".into());
                         }
                     }
@@ -180,17 +194,16 @@ impl Manager {
         }
     }
 
-    /// Returns whether its memory is limited.
-    fn keep_in(&self, g: &Groups, id: u32, pid: u32, mut rule: Rule) -> std::io::Result<bool> {
+    /// Returns the ceiling of its memory, if it has one.
+    fn keep_in(&self, g: &Groups, id: u32, pid: u32, mut rule: Rule) -> std::io::Result<Option<u64>> {
         if !g.holds(id, pid) {
             g.bring(id, pid)?;
         }
-        let capped = g.is_capped(id);
-        if !capped {
-            rule.ceiling = None;
-        }
+        // It only goes up while it runs: a guest that was asked for memory back may take long to give it, and
+        // with less than what it still has it would be ended.
+        rule.ceiling = g.ceiling(id).map(|now| now.max(rule.ceiling.unwrap_or(0)));
         g.apply(id, &rule)?;
-        Ok(capped)
+        Ok(rule.ceiling)
     }
 
     pub async fn follow_shares(self: Arc<Self>) {
@@ -295,5 +308,58 @@ mod tests {
             assert_eq!(first(), least.max(0), "also back down");
         }
         m.stop(100).await.unwrap();
+    }
+
+    /// The guest here has no system, so it never takes what it is offered.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ceiling_is_there_before_the_memory_and_never_comes_down_on_a_running_machine() {
+        let lab = Lab::new().await;
+        let (m, dir) = (&lab.0, lab.1.with_extension("groups"));
+        m.start(100).await.unwrap();
+        let e = m.entry(100).unwrap();
+        let g = Groups::pretend(dir.clone());
+        let had = e.vm().settings.memory_mib;
+        let top = |mib: u64| m.rule(&Vm { settings: Settings { memory_mib: mib, ..e.vm().settings }, next: None, ..e.vm() }, 1).ceiling;
+        g.pretend_for(100, e.runtime().unwrap().pid);
+        g.apply(100, &Rule { weight: 1, cpu_limit: None, ceiling: top(had) }).unwrap();
+        m.shares.groups.set(Ok(g)).ok().unwrap();
+        let now = || m.groups().unwrap().ceiling(100);
+        m.share_out();
+        assert_eq!(now(), top(had));
+        assert!(m.has_room(&e.vm(), had).is_ok());
+
+        let more = had + 2048;
+        let to = |mib| Settings { memory_mib: mib, ..e.vm().settings };
+        assert!(top(more) > top(had));
+        let (did, seen) = tokio::join!(m.change(100, to(more)), async {
+            // While it is being offered, which is when a guest would be taking it.
+            let asked = Instant::now();
+            while e.more_memory().await.unwrap().0 == 0 {
+                assert!(asked.elapsed() < Duration::from_secs(20), "it was never offered");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            now()
+        });
+        assert!(did.unwrap_err().message.contains("does not take more memory"));
+        assert_eq!(seen, top(more), "with less, taking it would end the machine");
+        // It waits for its next start.
+        assert_eq!((e.vm().settings.memory_mib, e.vm().next.unwrap().memory_mib), (had, more));
+        // Whoever regrets it does not bring it down: a guest may have it still.
+        m.change(100, to(had)).await.unwrap();
+        m.share_out();
+        assert_eq!((now(), e.share_view().unwrap().memory_ceiling), (top(more), top(more)));
+
+        // If it cannot be raised, nothing is offered.
+        let file = dir.join("machine-100/memory.max");
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+        let err = m.change(100, to(more + 1024)).await.unwrap_err().message;
+        assert!(err.contains("could not be raised"), "{err}");
+        assert_eq!((e.more_memory().await.unwrap().0, e.vm().settings.memory_mib), (0, had));
+        assert!(e.share_view().unwrap().missing[0].contains("Its processor and memory"));
+        m.stop(100).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

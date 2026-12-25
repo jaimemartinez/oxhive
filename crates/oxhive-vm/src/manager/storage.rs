@@ -238,8 +238,8 @@ fn in_words(location: Option<&str>) -> String {
 
 /// Why QEMU paused a machine by itself, from its answer to `query-block`.
 pub(super) fn fault(vm: &Vm, blocks: &Value) -> Option<String> {
-    let status = |i: usize| blocks.as_array()?.iter().find(|b| b["device"] == format!("disk{i}"))?["io-status"].as_str();
-    let found = |wanted: &str| vm.disks.iter().enumerate().find(|(i, _)| status(*i) == Some(wanted));
+    let status = |i: usize| blocks.as_array()?.iter().find(|b| b["device"] == qemu::disk_name(vm, i))?["io-status"].as_str();
+    let found = |wanted: &str| vm.disks.iter().enumerate().find(|(i, _)| status(*i) == Some(wanted)).map(|(i, d)| (vm.number(i), d));
     let place = |d: &Disk| in_words(d.place.as_ref().map(|p| p.location.as_str()));
     Some(if let Some((i, d)) = found("nospace") {
         format!("Paused: there is no space left in {} for disk {i}. Nothing was lost. Free some space there, or move the disk to another location, and then resume the machine", place(d))
@@ -458,10 +458,15 @@ impl Manager {
 
     pub(super) fn disk_file(&self, vm: &Vm, index: usize) -> Result<PathBuf> {
         let disk = vm.disks.get(index).ok_or_else(|| Error::not_found("That disk does not exist"))?;
+        self.file_of(vm.id, vm.number(index), disk)
+    }
+
+    /// The same for one that may be detached.
+    pub(super) fn file_of(&self, id: u32, number: usize, disk: &Disk) -> Result<PathBuf> {
         match &disk.place {
-            None => Ok(disk_path(&self.vm_dir(vm.id), index)),
+            None => Ok(disk_path(&self.vm_dir(id), number)),
             Some(p) => {
-                let site = self.storage.site(Some(&p.location)).map_err(|_| Error::conflict(format!("Disk {index} is in location {}, which is not among those of this server", p.location)))?;
+                let site = self.storage.site(Some(&p.location)).map_err(|_| Error::conflict(format!("Disk {number} is in location {}, which is not among those of this server", p.location)))?;
                 Ok(site.file(&p.file))
             }
         }
@@ -475,7 +480,7 @@ impl Manager {
     }
 
     fn spots_of(vm: &Vm) -> impl Iterator<Item = Spot> {
-        vm.disks.iter().enumerate().map(|(i, d)| Self::spot(vm.id, i, &d.place))
+        vm.every_disk().map(|(n, d)| Self::spot(vm.id, n, &d.place))
     }
 
     /// The machine that a disk file belongs to.
@@ -484,7 +489,7 @@ impl Manager {
         if let Ok(rest) = file.strip_prefix(self.data.join("vms")) {
             return rest.components().next()?.as_os_str().to_str()?.parse().ok();
         }
-        let has = |v: &Vm| (0..v.disks.len()).any(|i| self.disk_file(v, i).is_ok_and(|f| f == file));
+        let has = |v: &Vm| v.every_disk().any(|(n, d)| self.file_of(v.id, n, d).is_ok_and(|f| f == file));
         self.entries().iter().map(|e| e.vm()).find(has).map(|v| v.id)
     }
 
@@ -559,7 +564,7 @@ impl Manager {
     pub(super) async fn drives_from(&self, vm: &Vm, behind: Vec<Option<Value>>) -> Result<Vec<Drive>> {
         let mut out = vec![];
         for (i, (path, behind)) in self.disk_files(vm)?.into_iter().zip(behind).enumerate() {
-            out.push(self.drive_from(i, path, behind).await?);
+            out.push(self.drive_from(vm.number(i), path, behind).await?);
         }
         Ok(out)
     }
@@ -601,7 +606,8 @@ impl Manager {
                         Some(b) => {
                             file = normal(&b);
                             // Any other is out of reach: whoever controls a QEMU can write any name in its disk.
-                            bases.extend(Some(file.clone()).filter(|f| self.is_of_template(f)));
+                            // Nor what is behind it: without it in between, that would be other data.
+                            bases.extend(Some(file.clone()).filter(|f| bases.len() == depth && self.is_of_template(f)));
                         }
                     }
                 }
@@ -703,7 +709,7 @@ impl Manager {
         let mut done = vec![];
         for spot in free {
             // QEMU may still have open either of the two files of a move that is not settled.
-            if self.entries().iter().any(|e| self.in_disk_move(e.vm().id, &spot)) || self.is_awaited(&spot) {
+            if self.entries().iter().any(|e| self.in_disk_move(e.vm().id, &spot)) || self.being_given().contains(&spot) || self.is_awaited(&spot) {
                 continue;
             }
             let has = |v: Vm| Self::spots_of(&v).any(|s| s == spot);
@@ -834,11 +840,11 @@ impl Manager {
 
     async fn describe_site(&self, site: &Arc<Site>, vms: &[Vm], mounts: &str) -> Value {
         let mine = |d: &Disk| d.place.as_ref().map(|p| p.location.as_str()) == site.name();
-        let disks: Vec<(&Vm, usize)> = vms.iter().flat_map(|v| v.disks.iter().enumerate().filter(|(_, d)| mine(d)).map(move |(i, _)| (v, i))).collect();
-        let files = disks.iter().filter_map(|(v, i)| self.disk_file(v, *i).ok()).collect();
+        let disks: Vec<(&Vm, usize, &Disk)> = vms.iter().flat_map(|v| v.every_disk().filter(|(_, d)| mine(d)).map(move |(n, d)| (v, n, d))).collect();
+        let files = disks.iter().filter_map(|(v, n, d)| self.file_of(v.id, *n, d).ok()).collect();
         let seen = site.probe(&self.storage.server, files).await;
-        let promised: u64 = disks.iter().map(|(v, i)| v.disks[*i].size_gib << 30).sum();
-        let mut machines: Vec<u32> = disks.iter().map(|(v, _)| v.id).collect();
+        let promised: u64 = disks.iter().map(|(_, _, d)| d.size_gib << 30).sum();
+        let mut machines: Vec<u32> = disks.iter().map(|(v, ..)| v.id).collect();
         machines.dedup();
         let (kind, options) = mount_of(mounts, &site.spec.path).filter(|_| site.spec.pool.is_none()).unzip();
         let mut out = json!({
@@ -863,8 +869,8 @@ impl Manager {
             warnings.push(format!("Only {} GiB are free. When it fills up, the machines that write there are paused until there is space", space.free >> 30));
             warnings.extend(self.no_room_in(&site.words()));
         }
-        for ((v, i), _) in disks.iter().zip(&space.files).filter(|(_, f)| f.is_none()) {
-            warnings.push(format!("Disk {i} of {} is missing: it was expected at {}", v.settings.name, self.disk_file(v, *i).unwrap_or_default().display()));
+        for ((v, i, d), _) in disks.iter().zip(&space.files).filter(|(_, f)| f.is_none()) {
+            warnings.push(format!("Disk {i} of {} is missing: it was expected at {}", v.settings.name, self.file_of(v.id, *i, d).unwrap_or_default().display()));
         }
         if site.loose.load(Ordering::Relaxed) || kind.zip(options).is_some_and(|(k, o)| private_locks(&k, &o)) {
             warnings.push("It is mounted without locks that other computers can see, so nothing stops two of them from using the same disk at once. Mount it without nolock".into());

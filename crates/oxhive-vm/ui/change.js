@@ -1,0 +1,117 @@
+// Changes of a machine while it runs: its settings, its disc and its disks.
+
+import { api, ask, attempt, btn, h, mib, openDialog, run, select } from "./lib.js";
+import { reached } from "./nodes.js";
+import { can } from "./users.js";
+
+/** What people and the node call a disk. It does not change when another one goes. */
+export const diskNumber = (vm, i) => vm.numbers?.[i] ?? i;
+
+// ---- Settings ----
+
+const list = (title, items) => items.length > 0 && h("div", {}, h("h3", {}, title), h("ul", { class: "plan" }, items.map((c) => h("li", {}, h("div", { class: "grow" }, c.text, c.why && h("small", {}, c.why))))));
+
+/** At the foot of the settings: what changes at once and what waits, before saving. */
+export function changePlan(vm, read) {
+  const el = h("div", { class: "next", role: "status" });
+  let turn = 0, timer = 0, old = false;
+  const later = "What you change is used when it is shut down and started from here. Restarting from inside its system is not enough.";
+  async function look(form) {
+    const mine = ++turn;
+    if (old || !form.checkValidity()) return;
+    try {
+      const { changes } = await api(`${vm.url}/changes/check`, { method: "POST", body: read(new FormData(form)) });
+      if (mine !== turn) return;
+      const wait = changes.filter((c) => !c.now);
+      el.replaceChildren(...[list("Now", changes.filter((c) => c.now)), list("From its next start", wait), wait.length > 0 && h("p", { class: "muted" }, "It has to be shut down and started from here. Restarting from inside its system is not enough.")].filter(Boolean));
+    } catch (e) {
+      if (mine !== turn) return;
+      // A node with an older version changes nothing while the machine runs.
+      old = e.status === 404 || e.status === 405;
+      el.replaceChildren(h("p", { class: old ? "" : "muted" }, old ? later : e.message));
+    }
+  }
+  return {
+    el,
+    follow(form) {
+      const soon = () => { clearTimeout(timer); timer = setTimeout(() => look(form), 300); };
+      for (const e of ["input", "change", "click"]) form.addEventListener(e, soon);
+      look(form);
+    },
+    async save(settings) {
+      try { await run(`${vm.url}?at=${old ? "next-start" : "now"}`, { method: "PUT", body: settings }); } catch (e) {
+        if (!e.message.startsWith("Not changed: ")) throw e;
+        // The rest is done, and this form does not know: saved again, it would add its new cards twice.
+        openDialog("Not everything changed", h("p", {}, e.message), "Close", async () => {}, { only: true });
+      }
+    },
+  };
+}
+
+// ---- Disc ----
+
+const putDisc = (vm, iso, force = false) => run(`${vm.url}/disc`, { method: "PUT", body: { iso, force } });
+
+export const discDialog = (vm) => attempt((async () => {
+  const isos = await api(`${vm.home.base}/isos`), now = vm.settings.iso;
+  const names = [...new Set([...isos.map((i) => i.name ?? i), now].filter(Boolean))];
+  let force = false;
+  const more = h("div");
+  const { form, ok } = openDialog(`Disc of ${vm.settings.name}`, [select("In the drive", "iso", [["", "No disc"], ...names.map((n) => [n, n])], now ?? ""), more], "Save", async (f) => {
+    const iso = f.get("iso") || null;
+    if (iso === now && !force) return;
+    try { await putDisc(vm, iso, force); } catch (e) {
+      // Only once it has refused: by force, what it was reading fails.
+      if (/by force/.test(e.message) && !force) {
+        more.replaceChildren(h("label", { class: "check" }, h("input", { type: "checkbox", onchange: (x) => { force = x.currentTarget.checked; } }), h("span", {}, "Take it out anyway. A program that is reading it will fail; the disks are not affected.")));
+      }
+      throw e;
+    }
+  });
+  form.addEventListener("change", () => { ok.disabled = false; });
+})());
+
+// ---- Disks ----
+
+export function detachDisk(vm, i) {
+  const n = diskNumber(vm, i), on = vm.status !== "stopped";
+  let sure = false;
+  const more = h("div");
+  openDialog(`Detach disk ${n}`, [
+    h("p", {}, `${vm.settings.name} stops seeing it, and nothing in it is deleted. It stays below, in Detached disks, to attach it again here or to another machine.`),
+    on && h("p", {}, "Unmount it inside the machine first: what its system has not written yet would be lost."), more], "Detach", async () => {
+    try { await run(`${vm.url}/disks/${n}/detach`, { method: "POST", body: { sure } }); } catch (e) {
+      if (/is using it in/.test(e.message)) {
+        more.replaceChildren(h("label", { class: "check" }, h("input", { type: "checkbox", onchange: (x) => { sure = x.currentTarget.checked; } }), h("span", {}, "Detach it anyway, and lose what is not written")));
+      }
+      throw e;
+    }
+  });
+}
+
+const attach = (vm, x, to) => run(`${vm.url}/detached/${x.disk.number}/attach`, { method: "POST", body: { to } });
+export const attachDisk = (vm, x) => attempt(attach(vm, x, null));
+
+/** The machines that can get one of its disks. */
+export const takers = (vm) => vm.home.vms.filter((v) => v.id !== vm.id && !v.template && can("administrator", "vm-configure", v.id));
+
+export function attachTo(vm, x) {
+  const others = takers(vm);
+  openDialog(`Attach disk ${x.disk.number} to another machine`, [
+    select("Machine", "to", others.map((v) => [v.id, `${v.settings.name} (${v.id})`]), others[0]?.id),
+    h("p", {}, `It becomes a disk of that machine, with what it has inside, and is no longer of ${vm.settings.name}.`)], "Attach", (f) => attach(vm, x, Number(f.get("to"))));
+}
+
+export const deleteDetached = (vm, x) => ask(`Delete disk ${x.disk.number}`, `Its ${x.disk.size_gib} GiB and everything in them are deleted. This cannot be undone. To keep it, leave it detached.`, "Delete permanently",
+  () => run(`${vm.url}/detached/${x.disk.number}`, { method: "DELETE" }));
+
+/** What was asked of the system inside and it has not done, or has undone by itself. */
+export function unsettledNotes(vm) {
+  const u = vm.unsettled;
+  if (!u || !reached(vm.home)) return [];
+  const name = (of) => (/^disk\d+$/.test(of) ? `disk ${of.slice(4)}` : `network card ${vm.settings.networks.findIndex((c) => `net${c.slot ?? 0}` === of) + 1 || ""}`);
+  const again = (of) => /^disk\d+$/.test(of) && btn("Try again", () => detachDisk(vm, Math.max(0, vm.numbers.indexOf(Number(of.slice(4))))), "plain");
+  const less = [u.cores && `Its system uses ${u.cores} of its ${vm.settings.cores} cores. Turn on the others inside it, or restart it.`, u.memory_mib && (u.memory_mib > vm.settings.memory_mib ? `Its system has not given back all the memory yet: it has ${mib(u.memory_mib)}, and it should have ${mib(vm.settings.memory_mib)}.` : `Its system has taken ${mib(u.memory_mib)} of the ${mib(vm.settings.memory_mib)} of memory that it was given.`)].filter(Boolean);
+  return [...less.map((t) => h("li", { class: "plain" }, h("p", {}, t))), ...u.leaving.map((of) => h("li", { class: "plain" }, h("p", {}, `Its system was asked to let go of ${name(of)} and has not done it, so it is still connected. Restarting it finishes it.`), again(of) && h("div", { class: "line" }, again(of)))),
+    ...u.absent.map((of) => h("li", { class: "plain" }, h("p", {}, `Its system took out ${name(of)}. It comes back when it is shut down and started from here.`)))];
+}

@@ -76,6 +76,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("PUT /vms/{id}/snapshot-rule", "Give the machine a rule of its own, or none to follow the general one"),
     ("POST /vms/{id}/snapshot-rule/preview", "The same for one machine"),
     ("GET /vms/{id}/screen", "What the machine has on screen, as a PNG image"),
+    ("POST /vms/{id}/changes/check", "What would change now with those settings, and what would wait for the next start and why"),
     ("POST /vms/{id}/migrate/check", "Whether the machine could move to another node, and what is against it"),
     ("GET /nodes", "The paired nodes and the migrations"),
     ("GET /fleet", "What is known now of the paired nodes, without waiting for them"),
