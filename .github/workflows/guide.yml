@@ -1,0 +1,56 @@
+# The guide as a reader follows it: the commands are taken from the chapters, and the page is pressed in a browser. Each trial is in a
+# computer that is thrown away. It downloads Debian, Ubuntu and what the chapters install.
+name: guide
+on:
+  push:
+    branches: ['test/guide-**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: guide-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RUST: 1.100.1
+jobs:
+  install:
+    name: 01 on ${{ matrix.system }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [debian-13, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils genisoimage libnss3-tools iptables && df -h /
+      - run: sudo HOME="$HOME" PATH="$PATH" python3 -u packaging/trial/guide/install.py ${{ matrix.system }}
+      - if: always()
+        run: sudo chown -R "$USER" /var/tmp/trial/shots || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'install-${{ matrix.system }}', path: /var/tmp/trial/shots, retention-days: 3 }
+  first-machine:
+    name: 02 with ${{ matrix.disc }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        disc: [ubuntu-26.04-live-server-amd64.iso, ubuntu-26.04.1-live-server-amd64.iso]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: cargo build --release --locked && packaging/build-deb.sh
+      - run: sudo apt-get update -q && sudo apt-get install -qy ./target/deb/oxhive_*.deb tesseract-ocr && sudo mkdir -p /var/tmp/trial && sudo chown "$USER" /var/tmp/trial && sleep 10 && oxhive status && df -h /
+      - run: python3 -u packaging/trial/guide/first-machine.py ${{ matrix.disc }}
+      - if: always()
+        run: sudo journalctl -u oxhive --no-pager | tail -40; sudo tail -40 /var/lib/oxhive/logs/vm.log | grep -v 'Password:'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: '${{ matrix.disc }}', path: /var/tmp/trial/shots, retention-days: 3 }
