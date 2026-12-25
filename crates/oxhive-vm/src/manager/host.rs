@@ -70,7 +70,7 @@ impl Manager {
             if status != "running" {
                 // A paused guest cannot shut down. If it was leaving for another node, it no longer is.
                 let _ = e.qmp("migrate_cancel", None).await;
-                e.qmp("cont", None).await?;
+                e.go_on().await?;
             }
             self.leave(&e, rt.pid, limit).await
         };

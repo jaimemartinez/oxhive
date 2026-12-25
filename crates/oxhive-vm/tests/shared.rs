@@ -43,7 +43,7 @@ impl Node {
         let token = net_api::load_token(&token_file).unwrap();
         let host: net_api::DynHost = Box::<Simulated>::default();
         let engine = Arc::new(Engine { host, dir: data.join("net"), node: "a".into() });
-        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, ..Limits::default() } });
+        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, ..Limits::default() }, front: std::path::Path::new("/nowhere").into() });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let module = tokio::spawn(async move { axum::serve(l, module).await.unwrap() });
@@ -214,6 +214,23 @@ async fn nothing_is_shared_until_both_accept_and_no_address_is_given_twice() {
     let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
     let all = a.call("GET", "/networks/shared", Value::Null).await.1.to_string() + &std::fs::read_to_string(a.data.join("shared-networks.json")).unwrap();
     assert!(key.len() == 64 && all.contains("\"key\"") && !all.contains(&key));
+}
+
+#[tokio::test]
+async fn a_group_only_has_cards_that_some_node_has() {
+    let (a, b, _) = two().await;
+    a.machine(100, json!({})).await;
+    b.machine(101, json!({})).await;
+    a.until("the card of the other one", |n| n["members"][1]["cards"][0]["ips"][0].is_string()).await;
+    let (mine, theirs) = (a.cards(&a).await[0].0.clone(), a.cards(&b).await[0].0.clone());
+    let group = |macs: &[&str]| json!([{ "name": "all", "macs": macs }]);
+    let e = a.edit(|c| c["groups"] = group(&[&mine, "52:54:00:00:02:2b"])).await.unwrap_err();
+    assert!(e.contains("Group all has 52:54:00:00:02:2b") && e.contains("make it first"), "{e}");
+    a.edit(|c| c["groups"] = group(&[&mine, &theirs])).await.unwrap();
+    // What is there already does not keep the rest from being changed.
+    b.until("the group arrives", |n| n["definition"]["groups"][0]["name"] == "all").await;
+    b.task("DELETE", "/vms/101", Value::Null).await.unwrap();
+    b.edit(|c| c["dns"] = json!(["192.0.2.53"])).await.unwrap();
 }
 
 #[tokio::test]

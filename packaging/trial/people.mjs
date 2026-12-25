@@ -335,7 +335,11 @@ try {
     await p.see("The log cannot be written", 30);
     await p.shot("people-audit-full.png");
     rmSync(join(log, "full"));
-    p.check("with room again, it goes on", (await call(p, "PUT", "/users/ana", { access: { role: "viewer", vms: [] }, disabled: false })).status < 300);
+    // The log looks at its drive again every two seconds, not at each request: four leave room for a slow server.
+    let back;
+    const freed = Date.now();
+    while ((back = await call(p, "PUT", "/users/ana", { access: { role: "viewer", vms: [] }, disabled: false })).status >= 300 && Date.now() - freed < 4000) await new Promise((r) => setTimeout(r, 250));
+    p.check(`with room again, it goes on (${Date.now() - freed} ms)`, back.status < 300, JSON.stringify(back));
     say("       and then:", verify().text);
   });
 

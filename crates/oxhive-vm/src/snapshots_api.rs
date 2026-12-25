@@ -1,4 +1,5 @@
-//! The routes of the rules of the snapshots. The snapshots themselves are in `api.rs`.
+//! The routes of the rules of the snapshots and of the memory of suspended machines. The snapshots
+//! themselves are in `api.rs`.
 
 use crate::api::{Accepted, App};
 use crate::error::Result;
@@ -19,6 +20,7 @@ pub fn bridge() -> Router<App> {
         .route("/snapshot-rule/preview", post(preview))
         .route("/vms/{id}/snapshot-rule", get(rule_of).put(set_rule_of))
         .route("/vms/{id}/snapshot-rule/preview", post(preview_of))
+        .route("/vms/{id}/memory", get(memory).delete(forget_memory))
 }
 
 /// Of the machines, only those that whoever asks can see.
@@ -57,4 +59,13 @@ async fn set_rule_of(State(app): State<App>, Path(id): Path<u32>, Json(b): Json<
 
 async fn preview_of(State(app): State<App>, Path(id): Path<u32>, Json(r): Json<SnapshotRule>) -> Result<Json<Value>> {
     Ok(Json(app.manager.preview_snapshot_rule(Some(id), r).await?))
+}
+
+async fn memory(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Value>> {
+    Ok(Json(app.manager.memory_check(id).await?))
+}
+
+async fn forget_memory(State(app): State<App>, Path(id): Path<u32>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    Ok(app.run("forget its memory", Some(id), move |m| async move { m.forget_memory(id).await }))
 }

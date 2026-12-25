@@ -136,7 +136,7 @@ pub(super) struct Sites {
 fn network_key(n: &Network) -> Option<String> {
     match n {
         Network::User { .. } => None,
-        Network::Bridge { bridge } => Some(format!("bridge:{bridge}")),
+        Network::Bridge { bridge, .. } => Some(format!("bridge:{bridge}")),
         Network::Named { network, .. } => Some(format!("network:{network}")),
     }
 }
@@ -152,7 +152,7 @@ fn translate(cards: Vec<crate::model::Card>, networks: &BTreeMap<String, String>
         let to = networks.get(&key).ok_or_else(|| Error::conflict(format!("The plan does not say which network is {key} here")))?;
         c.network = match (to.split_once(':'), c.network) {
             (None, _) if to.is_empty() => continue,
-            (Some(("bridge", b)), _) => Network::Bridge { bridge: b.into() },
+            (Some(("bridge", b)), _) => Network::Bridge { bridge: b.into(), tap: None },
             (Some(("network", n)), Network::Named { addresses, any_address, dhcp_server, .. }) => Network::Named { network: n.into(), addresses, any_address, dhcp_server, tap: None },
             (Some(("network", n)), _) => Network::Named { network: n.into(), addresses: vec![], any_address: false, dhcp_server: false, tap: None },
             _ => return Err(Error::bad(format!("{to} is not a network: write bridge:NAME or network:NAME"))),
@@ -504,7 +504,7 @@ impl Manager {
         if !rehearsal && let Some(id) = self.here(&plan.site, identity) {
             let e = self.entry(id)?;
             if e.runtime().is_none()
-                && let Err(err) = self.start(id).await
+                && let Err(err) = self.start_unseen(id).await
                 // Somebody else was starting it.
                 && e.runtime().is_none()
             {
@@ -533,7 +533,7 @@ impl Manager {
             Ok(write_atomic(&dir.join(CAME), &serde_json::to_vec(&note)?)?)
         }).await?;
         self.told_of(identity, |t| t.vm = Some(id))?;
-        self.start(id).await?;
+        self.start_unseen(id).await?;
         Ok(id)
     }
 
@@ -1640,11 +1640,11 @@ mod tests {
     #[test]
     fn a_network_that_the_plan_does_not_name_stops_it() {
         let card = |network| Card { slot: Some(0), mac: None, seat: None, network };
-        let cards = vec![card(Network::Bridge { bridge: "br0".into() }), card(Network::User { forwards: vec![] })];
+        let cards = vec![card(Network::Bridge { bridge: "br0".into(), tap: None }), card(Network::User { forwards: vec![] })];
         assert!(translate(cards.clone(), &BTreeMap::new()).unwrap_err().message.contains("bridge:br0"));
         let to = |s: &str| BTreeMap::from([("bridge:br0".to_string(), s.to_string())]);
         assert_eq!(translate(cards.clone(), &to("")).unwrap().len(), 1, "without network, if somebody wants it so");
-        assert_eq!(translate(cards.clone(), &to("bridge:lan")).unwrap()[0].network, Network::Bridge { bridge: "lan".into() });
+        assert_eq!(translate(cards.clone(), &to("bridge:lan")).unwrap()[0].network, Network::Bridge { bridge: "lan".into(), tap: None });
         assert_eq!(network_key(&translate(cards.clone(), &to("network:dmz")).unwrap()[0].network).unwrap(), "network:dmz");
         assert!(translate(cards, &to("dmz")).is_err());
     }

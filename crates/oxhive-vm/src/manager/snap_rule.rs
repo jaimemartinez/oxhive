@@ -5,7 +5,7 @@
 //! snapshot says so in its name, which nobody else can give: that way it is still known for what it
 //! is wherever its disks go, and one made by hand is never taken for one.
 
-use super::storage::{PATIENCE, aside};
+use super::storage::{PATIENCE, aside, size};
 use super::*;
 use crate::tasks::{Tasks, now};
 use oxhive_backup::retention::{Candidate, Fate, Keep, decide};
@@ -40,7 +40,7 @@ impl Default for SnapshotRule {
 }
 
 impl SnapshotRule {
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         if self.every_hours.is_some_and(|h| !(1..=8760).contains(&h)) {
             return Err(Error::bad("Snapshots are made every 1 to 8760 hours"));
         }
@@ -100,6 +100,7 @@ pub(super) enum Work {
 #[derive(Clone, Debug)]
 pub(super) struct Moment {
     pub(super) name: String,
+    /// That of the first disk, as in `Manager::snapshots`: the machine is stopped, but each disk writes its own date.
     pub(super) created: u64,
     pub(super) whole: bool,
 }
@@ -146,41 +147,80 @@ impl Manager {
         }
     }
 
-    fn change_snapshot_rules(&self, change: impl FnOnce(&mut Rules)) -> Result<()> {
+    fn change_snapshot_rules(&self, change: impl FnOnce(&mut Rules) -> Result<()>) -> Result<()> {
         let _one = self.snaps.turn.lock().unwrap();
         let mut r = self.snapshot_rules()?;
-        change(&mut r);
+        change(&mut r)?;
         Ok(write_atomic(&self.data.join(FILE), &serde_json::to_vec_pretty(&r)?)?)
     }
 
     pub fn set_snapshot_rule(&self, rule: SnapshotRule) -> Result<()> {
         rule.check()?;
-        self.change_snapshot_rules(|r| r.general = rule)
+        self.change_snapshot_rules(|r| {
+            r.general = rule;
+            Ok(())
+        })
     }
 
     /// `None` goes back to the general one.
-    pub fn set_own_snapshot_rule(&self, id: u32, rule: Option<SnapshotRule>) -> Result<()> {
+    pub fn set_own_snapshot_rule(self: &Arc<Self>, id: u32, rule: Option<SnapshotRule>) -> Result<()> {
         let e = self.entry(id)?;
         rule.iter().try_for_each(SnapshotRule::check)?;
         let uid = self.identify(&e).ok_or_else(|| Error::conflict("Something else is being done with this machine: try again when it ends"))?;
         self.change_snapshot_rules(|r| {
+            // As for its backups.
+            e.require_here()?;
             match rule {
                 Some(rule) => r.machines.insert(uid, rule),
                 None => r.machines.remove(&uid),
             };
+            Ok(())
+        })?;
+        self.share_rules(&e);
+        Ok(())
+    }
+
+    pub(super) fn general_snapshot_rule(&self) -> anyhow::Result<SnapshotRule> {
+        Ok(self.snapshot_rules()?.general)
+    }
+
+    pub(super) fn snapshot_rule_of(&self, uid: &str) -> anyhow::Result<Option<SnapshotRule>> {
+        let _one = self.snaps.turn.lock().unwrap();
+        Ok(self.snapshot_rules()?.machines.remove(uid))
+    }
+
+    /// Of a machine that arrives or leaves: what was known of its snapshots is no longer so.
+    pub(super) fn replace_snapshot_rule(&self, uid: &str, rule: Option<SnapshotRule>) -> Result<()> {
+        self.forget_snaps(uid);
+        if self.snapshot_rule_of(uid)? == rule {
+            return Ok(());
+        }
+        self.change_snapshot_rules(|r| {
+            match rule {
+                Some(rule) => r.machines.insert(uid.into(), rule),
+                None => r.machines.remove(uid),
+            };
+            Ok(())
         })
     }
 
-    /// The machine is going away.
-    pub(super) fn forget_snapshot_rule(&self, uid: &str) -> Result<()> {
+    fn forget_snaps(&self, uid: &str) {
         self.snaps.last.lock().unwrap().remove(uid);
         self.snaps.held.lock().unwrap().remove(uid);
         self.snaps.waiting.lock().unwrap().remove(uid);
         self.snaps.kept.lock().unwrap().remove(uid);
+    }
+
+    /// The machine is going away.
+    pub(super) fn forget_snapshot_rule(&self, uid: &str) -> Result<()> {
+        self.forget_snaps(uid);
         if self.snapshot_rules().is_ok_and(|r| !r.machines.contains_key(uid)) {
             return Ok(());
         }
-        self.change_snapshot_rules(|r| _ = r.machines.remove(uid))
+        self.change_snapshot_rules(|r| {
+            r.machines.remove(uid);
+            Ok(())
+        })
     }
 
     /// The general rule, the machines with one of their own and those that wait for room.
@@ -232,8 +272,7 @@ impl Manager {
         }
         let mut all: BTreeMap<String, (u64, usize)> = BTreeMap::new();
         for s in lists.into_iter().flatten() {
-            let m = all.entry(s.name).or_default();
-            *m = (m.0.max(s.created), m.1 + 1);
+            all.entry(s.name).or_insert((s.created, 0)).1 += 1;
         }
         Ok(all.into_iter().map(|(name, (created, on))| Moment { name, created, whole: on == vm.disks.len() }).collect())
     }
@@ -353,7 +392,7 @@ impl Manager {
         go.truncate(enough.map_or(go.len(), |n| n + 1));
         let freed = freed.map(|f| go.len().checked_sub(1).map_or(0, |n| f[n]));
         if old.is_none() {
-            eprintln!("Warning: no automatic snapshot of machine {} is made until there is room: only {} GiB are free in {place}", vm.id, free >> 30);
+            eprintln!("Warning: no automatic snapshot of machine {} is made until there is room: only {} are free in {place}", vm.id, size(free));
         }
         let w = Waiting { since: old.map_or_else(now, |o| o.0.since), place, free, go, freed, enough: enough.is_some(), by_hand };
         self.snaps.waiting.lock().unwrap().insert(uid.into(), (w, Instant::now()));
@@ -491,6 +530,25 @@ mod tests {
         let e = m.entry(100).unwrap();
         let uid = m.identify(&e).unwrap();
         (e, uid)
+    }
+
+    /// Its disks may get to it in different seconds, and everybody has to give it the same date.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_has_one_date_whatever_its_disks_say() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        let (e, uid) = entry(m).await;
+        let name = automatic_name(&uid, now());
+        for d in m.drives(&e.vm()).await.unwrap() {
+            m.snapshot_cmd("-c", &name, &d.path).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+        }
+        let shown = m.snapshots(100).await.unwrap()[0].created;
+        assert_eq!(m.moments(&e).await.unwrap().iter().map(|x| (x.created, x.whole)).collect::<Vec<_>>(), [(shown, true)]);
+        assert_eq!(m.last_automatic(&e).await.unwrap(), Some(shown));
+        m.start(100).await.unwrap();
+        assert_eq!((m.snapshots(100).await.unwrap()[0].created, m.moments(&e).await.unwrap()[0].created), (shown, shown));
+        lab.end().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
