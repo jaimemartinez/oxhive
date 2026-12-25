@@ -202,6 +202,22 @@ the slow part. No limit was exceeded by more than 1 %. On the way back, limits o
 per second were all reached; on the way there only that of 8: with 40 it went at 27 and 37, and with
 100 at 23 and 57.
 
+On a slow line, or one that is cut:
+
+- A backup goes in pieces of up to 1 MiB, with up to 8 MiB on their way at once. Each piece has five
+  minutes, with all its tries. The pieces share the line, so it has to carry about 30 KiB per second;
+  a limit lower than that has the same effect.
+- A piece that fails is sent again by itself, however long it had been going well until then. Only
+  when it has failed at least three times and for about 45 seconds is the copy given up.
+- What had arrived stays there. The next try is an hour later at most, or after the next backup, and
+  goes on from there.
+- If the storage refuses something, its reason is given, also when it answers and hangs up without
+  waiting for the whole piece. A storage that cannot say for a moment who may come in, such as
+  another Oxhive server whose list of keys cannot be read, is asked again and not taken for a refusal.
+
+This was tried with cuts on purpose on one machine and with 100 ms of delay each way, not on a real
+slow line. The 30 KiB per second are a calculation, not a measure.
+
 What it does not solve:
 
 - With a key that cannot delete, old copies pile up until somebody deletes them on the other side.

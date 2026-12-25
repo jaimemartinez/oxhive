@@ -142,8 +142,10 @@ impl Client {
     }
 
     pub(super) async fn send_with(&mut self, cmd: &str, args: Value, fd: &OwnedFd) -> Result<()> {
+        let mut question = self.question(cmd);
+        question["arguments"] = args;
         let control_socket = self.sockets.as_ref().context("no control socket")?;
-        let line = format!("{}\n", json!({ "execute": cmd, "arguments": args }));
+        let line = format!("{question}\n");
         let fds = [fd.as_fd()];
         loop {
             let sent = {

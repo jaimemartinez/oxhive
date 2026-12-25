@@ -1,10 +1,12 @@
 //! Minimal client for QMP, the QEMU control protocol (line-delimited JSON).
 //! One connection is kept per VM, because QEMU serves only one client at a time.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf};
 
 #[cfg(target_os = "linux")]
@@ -47,14 +49,28 @@ struct Client {
     off: bool,
     /// It said that a device is no longer there, or that its guest took or gave back memory.
     unplugged: bool,
+    /// Of what was asked last. QEMU gives whoever connects next the answer that somebody who left
+    /// was waiting for, and from then on each one would be taken for that of the next question.
+    asked: String,
+}
+
+/// Never the same, not even in another server.
+fn number() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static START: LazyLock<u128> = LazyLock::new(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    format!("{}-{:x}-{}", std::process::id(), *START, NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 impl Client {
     async fn new(stream: Box<dyn Stream>) -> Result<Self> {
         let (rx, tx) = tokio::io::split(stream);
-        let mut c = Self { lines: BufReader::new(rx).lines(), tx, #[cfg(target_os = "linux")] sockets: None, off: false, unplugged: false };
-        if c.read().await?.get("QMP").is_none() {
-            bail!("unexpected QMP greeting");
+        let mut c = Self { lines: BufReader::new(rx).lines(), tx, #[cfg(target_os = "linux")] sockets: None, off: false, unplugged: false, asked: String::new() };
+        loop {
+            let m = c.read().await?;
+            if m.get("QMP").is_some() {
+                break;
+            }
+            ensure!(m.get("id").is_some(), "unexpected QMP greeting");
         }
         if let Err(e) = c.execute("qmp_capabilities", None).await? {
             bail!("QMP refused the connection: {e}");
@@ -77,7 +93,7 @@ impl Client {
 
     /// Outer error: broken transport. Inner error: QEMU rejected the command.
     async fn execute(&mut self, cmd: &str, args: Option<Value>) -> Result<Result<Value, String>> {
-        let mut req = json!({ "execute": cmd });
+        let mut req = self.question(cmd);
         if let Some(a) = args {
             req["arguments"] = a;
         }
@@ -85,9 +101,17 @@ impl Client {
         self.reply().await
     }
 
+    fn question(&mut self, cmd: &str) -> Value {
+        self.asked = number();
+        json!({ "execute": cmd, "id": self.asked })
+    }
+
     async fn reply(&mut self) -> Result<Result<Value, String>> {
         loop {
             let mut msg = self.read().await?;
+            if msg.get("id").is_some_and(|id| *id != self.asked) {
+                continue;
+            }
             if let Some(e) = msg.get("error") {
                 return Ok(Err(e["desc"].as_str().unwrap_or("QEMU error").into()));
             }
@@ -207,6 +231,24 @@ mod tests {
     async fn skips_events_before_the_reply() {
         let r = fake("{\"event\":\"RESUME\"}\n{\"return\":{\"status\":\"running\"}}\n").await.unwrap().unwrap();
         assert_eq!(r["status"], "running");
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_somebody_who_left_is_not_ours() {
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (rx, mut tx) = tokio::io::split(server);
+            let mut rx = BufReader::new(rx).lines();
+            tx.write_all(b"{\"return\":1,\"id\":\"old\"}\n{\"QMP\":{}}\n{\"error\":{\"desc\":\"old\"},\"id\":\"old\"}\n").await.unwrap();
+            while let Ok(Some(line)) = rx.next_line().await {
+                let q: Value = serde_json::from_str(&line).unwrap();
+                tx.write_all(format!("{}\n", json!({ "return": q["execute"], "id": q["id"] })).as_bytes()).await.unwrap();
+            }
+        });
+        let mut c = Client::new(Box::new(client)).await.unwrap();
+        for cmd in ["query-status", "query-name"] {
+            assert_eq!(c.execute(cmd, None).await.unwrap().unwrap(), cmd);
+        }
     }
 
     #[cfg(unix)]

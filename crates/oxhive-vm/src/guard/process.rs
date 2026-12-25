@@ -121,36 +121,47 @@ fn send_with(s: &UnixStream, text: &[u8], fd: RawFd) -> Result<()> {
     Ok(())
 }
 
-/// The next answer of QEMU, leaving out the events.
-fn answer(r: &mut impl BufRead) -> Result<Value> {
+/// The next message of QEMU that is what is waited for. It also tells its events, and the answers to
+/// questions of somebody who left before having them.
+fn until(r: &mut impl BufRead, wanted: impl Fn(&Value) -> bool) -> Result<Value> {
     loop {
         let mut line = String::new();
         ensure!(r.read_line(&mut line)? > 0, "QEMU closed the connection");
-        let mut v: Value = serde_json::from_str(&line)?;
-        ensure!(v.get("error").is_none(), "QEMU: {}", v["error"]["desc"]);
-        if let Some(r) = v.get_mut("return") {
-            return Ok(r.take());
-        }
-        if v.get("QMP").is_some() {
+        let v: Value = serde_json::from_str(&line)?;
+        if wanted(&v) {
             return Ok(v);
         }
     }
 }
 
+/// With an open file, if there is one.
+fn ask_qemu(mut s: &UnixStream, r: &mut impl BufRead, cmd: &str, with: Option<(Value, RawFd)>) -> Result<Value> {
+    let mut b = [0; 8];
+    getrandom::fill(&mut b).ok().context("there are no random numbers")?;
+    let id = format!("guard-{:x}", u64::from_ne_bytes(b));
+    let mut order = json!({ "execute": cmd, "id": id });
+    match with {
+        Some((args, fd)) => {
+            order["arguments"] = args;
+            send_with(s, format!("{order}\n").as_bytes(), fd)?;
+        }
+        None => s.write_all(format!("{order}\n").as_bytes())?,
+    }
+    let mut v = until(r, |v| v["id"] == id)?;
+    ensure!(v.get("error").is_none(), "QEMU: {}", v["error"]["desc"]);
+    Ok(v["return"].take())
+}
+
 fn hand_over(name: &str, pid: u32, leash: &Leash) -> Result<()> {
-    let mut s = UnixStream::connect("qmp.sock").context("QEMU does not listen")?;
+    let s = UnixStream::connect("qmp.sock").context("QEMU does not listen")?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     ensure!(peer(&s)?.0 == pid, "another process answers in the place of QEMU");
     let mut r = BufReader::new(s.try_clone()?);
-    answer(&mut r)?;
-    s.write_all(b"{\"execute\":\"qmp_capabilities\"}\n")?;
-    answer(&mut r)?;
-    s.write_all(b"{\"execute\":\"query-name\"}\n")?;
-    ensure!(answer(&mut r)?["name"] == name, "that is another machine");
+    until(&mut r, |v| v.get("QMP").is_some())?;
+    ask_qemu(&s, &mut r, "qmp_capabilities", None)?;
+    ensure!(ask_qemu(&s, &mut r, "query-name", None)?["name"] == name, "that is another machine");
     // Kept by QEMU until it ends, or until another guard hands over its own.
-    let order = json!({ "execute": "getfd", "arguments": { "fdname": "oxhive-guard" } });
-    send_with(&s, format!("{order}\n").as_bytes(), leash.theirs.as_raw_fd())?;
-    answer(&mut r)?;
+    ask_qemu(&s, &mut r, "getfd", Some((json!({ "fdname": "oxhive-guard" }), leash.theirs.as_raw_fd())))?;
     Ok(())
 }
 

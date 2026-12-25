@@ -1,6 +1,7 @@
 //! With a real QEMU, without anything to boot, and the guard as it runs in production.
 
 use super::*;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ impl Lab {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("oxhive-guard-{}", crate::auth::random_hex(6).unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
-        let args = "-name oxhive-7 -machine q35 -accel tcg -m 64 -display none -nodefaults -qmp unix:qmp.sock,server=on,wait=off";
+        let args = "-name oxhive-7 -machine q35 -accel tcg -m 64 -display none -nodefaults -blockdev driver=null-co,node-name=d,size=1048576 -qmp unix:qmp.sock,server=on,wait=off";
         let qemu = Command::new("qemu-system-x86_64").args(args.split(' ')).current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
         let lab = Self { dir, qemu };
         while std::os::unix::net::UnixStream::connect(lab.dir.join("qmp.sock")).is_err() {
@@ -26,6 +27,18 @@ impl Lab {
         let lab = Self::new();
         attach(&lab.dir, "oxhive-7", lab.qemu.id(), until).await.unwrap();
         lab
+    }
+
+    /// Somebody asks QEMU for something long and leaves without the answer.
+    fn leave_a_question(&self) {
+        let mut s = std::os::unix::net::UnixStream::connect(self.dir.join("qmp.sock")).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = || r.read_line(&mut String::new()).unwrap();
+        line();
+        s.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").unwrap();
+        line();
+        s.write_all(b"{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"qemu-io d \\\"sleep 700\\\"\"}}\n").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
     }
 
     fn guard(&self) -> i32 {
@@ -102,6 +115,20 @@ async fn once_released_it_goes_on_and_can_be_guarded_again() {
     attach(&lab.dir, "oxhive-7", lab.qemu.id(), now() + 60_000).await.unwrap();
     signal(lab.guard(), libc::SIGKILL);
     lab.ends_in(3_000).await.expect("the second guard does not count");
+}
+
+#[tokio::test]
+async fn an_answer_for_somebody_who_left_does_not_mislead_it() {
+    let mut lab = Lab::new();
+    lab.leave_a_question();
+    let e = attach(&lab.dir, "oxhive-8", lab.qemu.id(), now() + 60_000).await.unwrap_err().to_string();
+    assert!(e.contains("another machine"), "{e}");
+    assert_eq!(lab.ends_in(500).await, None);
+    lab.leave_a_question();
+    attach(&lab.dir, "oxhive-7", lab.qemu.id(), now() + 60_000).await.unwrap();
+    // It is really tied to it.
+    signal(lab.guard(), libc::SIGKILL);
+    lab.ends_in(3_000).await.expect("QEMU outlives its guard");
 }
 
 #[tokio::test]

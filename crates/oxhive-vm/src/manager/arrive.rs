@@ -719,10 +719,37 @@ mod tests {
         let line = format!("qemu-io disk{disk} \"read -P {value} {at}M 1M\"");
         let log = m.vm_dir(id).join("qemu.log");
         let before = std::fs::read_to_string(&log).unwrap().len();
-        m.entry(id).unwrap().qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
+        let e = m.entry(id).unwrap();
+        let said = e.qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
         let text = std::fs::read_to_string(&log).unwrap()[before..].to_string();
         assert!(!text.contains("verification failed"), "wrong data: {text}");
-        text.contains("read 1048576")
+        let good = text.contains("read 1048576");
+        if !good {
+            let feed = Manager::feed_state(&m.vm_dir(id)).map(|s| (s.trouble, s.failures));
+            let runs = feed_pid(m, id).map(is_running);
+            let (now, disks) = (status(m, id).await, e.arriving().map(|a| (a.note.left, a.note.whole)));
+            println!("{line} did not read: it said {said} and wrote {text:?}; the machine is {now}, disks left and whole {disks:?}; who reads the backup runs {runs:?}, trouble and failures {feed:?}");
+        }
+        good
+    }
+
+    /// Somebody asks for something long and leaves. What QEMU answers to that is for nobody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_answer_to_somebody_who_left_is_not_for_the_next_one() {
+        let (lab, _) = made(1).await;
+        let m = lab.0.clone();
+        m.start(100).await.unwrap();
+        let e = m.entry(100).unwrap();
+        // This order never ends if it finds the firmware reading the disk (QEMU 8.2.2).
+        e.qmp("stop", None).await.unwrap();
+        for _ in 0..3 {
+            let long = e.qmp("human-monitor-command", Some(json!({ "command-line": "qemu-io disk0 \"sleep 700\"" })));
+            assert!(tokio::time::timeout(Duration::from_millis(200), long).await.is_err(), "it was still at it");
+            assert_eq!(status(&m, 100).await, "paused");
+            assert!(e.qmp("query-name", None).await.unwrap().get("status").is_none());
+            assert!(reads(&m, 100, 0, 2, 0).await);
+        }
+        lab.end().await;
     }
 
     fn feed_pid(m: &Manager, id: u32) -> Option<u32> {
