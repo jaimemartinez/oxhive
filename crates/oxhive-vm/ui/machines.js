@@ -63,13 +63,15 @@ export const leaving = (vm) => vm.status !== "stopped" && doing(vm, "shut down")
 export const returning = (vm) => doing(vm, "restart");
 /** Its automatic start has not come yet, or failed and will be tried again. */
 export const waiting = (vm) => vm.waiting && vm.status === "stopped";
-export const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
+export const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (vm.unread ? state("failed", vm.status === "stopped" ? "Cannot be read" : "Running, but cannot be read") : vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
 
 /** Each one is { label, icon, run, danger, why }: `why` is what keeps it from being done now. */
 export function actions(vm) {
   const all = limitTo(vm.home.limit, () => actionsHere(vm));
   // What was known of it is not enough to do anything.
   if (!reached(vm.home)) for (const a of Object.values(all)) a.why = `${vm.home.name} does not answer`;
+  // Without its settings, its process can still be switched off.
+  else if (vm.unread) for (const [k, a] of Object.entries(all)) if (!(["shutdown", "pause", "reset", "stop"].includes(k) || (k === "start" && vm.status === "paused"))) a.why = "Its files cannot be read";
   for (const a of Object.values(all)) a.enabled = !a.why && a.enabled !== false;
   return all;
 }

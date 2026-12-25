@@ -96,7 +96,15 @@ export function updatesPage(N) {
       h("dl", { class: "facts" }, r.nodes.map((n) => h("div", {}, h("dt", {}, n.name), h("dd", {}, state(...(STAGE[n.stage] ?? STAGE.waiting)), n.why && h("p", {}, `${n.why}.`))))),
       r.state === "running" && h("div", { class: "line" }, btn("Stop after this node", () => api("/updates/nodes", { method: "DELETE" }).then(again, (e) => openDialog("It could not be stopped", h("p", {}, e.message), "Close", () => {}, { only: true })))));
   }
-  const back = (d) => openDialog(`Return to ${d.previous.version}`, h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`), "Return", begin("back", { version: d.previous.version }));
+  /** What the version before would not read, if it can be known. */
+  function lost(version, u) {
+    if (!u) return null;
+    if (!u.known) return h("p", {}, `Version ${version} does not say which settings of a machine it understands, so it cannot be known here. If a machine has one that is newer than it, the page may not open there until a version that knows it is back. The machines would go on running.`);
+    if (!u.machines.length) return h("p", {}, `Version ${version} can read all the machines of this node.`);
+    return [h("p", {}, `Version ${version} would not read ${u.machines.length === 1 ? "this machine" : "these machines"}, because of settings that are newer than it. What runs goes on running, but it could not be changed, started or backed up there until a newer version is back:`),
+      h("ul", {}, u.machines.map((m) => h("li", {}, `${m.name} (${m.id})`)))];
+  }
+  const back = (d) => openDialog(`Return to ${d.previous.version}`, h("div", {}, lost(d.previous.version, N.updates.unread_by_previous), h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`)), "Return", begin("back", { version: d.previous.version }));
 
   function result(j) {
     const to = j.to?.version, from = j.from?.version;
@@ -133,6 +141,7 @@ export function updatesPage(N) {
       !busy && d.ready && h("div", {}, h("h2", {}, `Version ${d.ready.version} is ready`), h("p", { class: "muted" }, "It is signed by a key that this node trusts, and this system has what it needs."),
         h("div", { class: "line" }, btn("Update this node…", () => install(d), "primary"), others().length > 0 && d.ready.data === d.installed?.data && btn("Update several nodes…", () => installAll(d)), btn("Discard", () => api(`${N.base}/updates/package`, { method: "DELETE" }).then(again, (e) => openDialog("It could not be discarded", h("p", {}, e.message), "Close", () => {}, { only: true }))))),
       !busy && h("div", { class: "line" }, btn("Choose a new version…", choose, "", { disabled: d.keys === 0 }), d.previous && btn(`Return to ${d.previous.version}…`, () => back(d))),
+      !busy && d.no_return && h("p", { class: "muted" }, `There is no way back to ${d.job.from?.version}: ${d.no_return}.`),
       several(all), ...(job(d, v.silent) ?? [])].filter(Boolean));
   }
   return {

@@ -102,7 +102,7 @@ fn become_it(order: Order, server: &mut File) -> Result<std::convert::Infallible
     Err(e).with_context(|| format!("could not run {}", program.display()))
 }
 
-fn obtain(wanted: &Wanted) -> Result<OwnedFd> {
+pub(crate) fn obtain(wanted: &Wanted) -> Result<OwnedFd> {
     Ok(match wanted {
         Wanted::Listen(path) => {
             match std::fs::remove_file(path) {

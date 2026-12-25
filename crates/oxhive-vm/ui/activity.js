@@ -60,7 +60,7 @@ export function activity() {
 
   function row(t) {
     const w = t.state === "running" ? work(t) : null, redo = t.state === "error" && again(t), vm = machineOf(t);
-    const where = [fleet.several() && t.home.name, t.user, when(t.started), t.ended && t.ended - t.started > 1 && `took ${duration(t.ended - t.started)}`].filter(Boolean).join(", ");
+    const where = [fleet.several() && t.home.name, t.user, when(t.started), t.ended && t.ended - t.started > 1 && !t.message?.startsWith("Cut: ") && `took ${duration(t.ended - t.started)}`].filter(Boolean).join(", ");
     return h("li", { class: t.state }, state(TASK[t.state][0], ""), h("div", { class: "grow" },
       h("div", {}, h("span", { class: "sr" }, `${TASK[t.state][1]}: `), words(t)), t.message && h("p", { class: t.state === "error" ? "error" : "muted" }, t.message), h("small", {}, where),
       w && w.share !== null && h("div", { class: "use" }, meter(w.share, true), pct(w.share)),

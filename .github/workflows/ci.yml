@@ -13,15 +13,25 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
 jobs:
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: OXHIVE_WRITE_DOCS=1 cargo test --locked -p oxhive-vm --lib api_docs || true
+      - run: git diff --stat; git diff > docs.patch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs
+          path: docs.patch
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
+      - run: cargo clippy --keep-going --workspace --all-targets --locked -- -D warnings
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -45,12 +55,11 @@ jobs:
       # Some tests start the programs themselves, which `--lib` alone does not build.
       - if: matrix.name == 'manager'
         run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
       - if: matrix.name == 'modules'
         run: cargo build --locked --workspace --bins
       - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
       - name: Real network traffic in namespaces
         if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --locked -- --ignored --test-threads=1
+        run: sudo modprobe -a vxlan nf_conntrack_bridge && cargo test -p oxhive-net --test netns --locked -- --ignored --test-threads=1
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n

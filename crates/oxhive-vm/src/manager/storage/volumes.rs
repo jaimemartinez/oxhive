@@ -260,6 +260,9 @@ impl Manager {
             return Err(Error::conflict("That volume belongs to another Oxhive server. If it is no longer in use, delete it with the tools of the system"));
         }
         let _one = self.create.lock().await;
+        if let Some(why) = self.unsure_of_disks() {
+            return Err(Error::conflict(format!("{why}: it may be this volume")));
+        }
         if self.is_wanted(&spot) {
             return Err(Error::conflict("That volume is in use"));
         }

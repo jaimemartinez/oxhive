@@ -59,6 +59,8 @@ pub(super) struct Record {
 pub(super) struct Ha {
     folder: PathBuf,
     records: Mutex<BTreeMap<u32, Record>>,
+    /// The records that cannot be read. They are left as they are, and so are their machines.
+    lost: Mutex<BTreeMap<u32, unread::Unread>>,
     /// The machines that a previous server left have been looked at.
     pub(super) ready: AtomicBool,
     /// Orders about each machine, one at a time.
@@ -91,16 +93,42 @@ impl Ha {
     pub(super) fn load(data: &Path) -> anyhow::Result<Self> {
         let folder = data.join("protected");
         std::fs::create_dir_all(&folder)?;
-        let mut records = BTreeMap::new();
+        let (mut records, mut lost) = (BTreeMap::new(), BTreeMap::new());
         for f in std::fs::read_dir(&folder)? {
             let path = f?.path();
             let id = path.file_stem().and_then(|n| n.to_str()).and_then(|n| n.parse::<u32>().ok());
             let Some(id) = id.filter(|_| path.extension().is_some_and(|x| x == "json")) else { continue };
-            // Without it, a machine that may run elsewhere would start here.
-            let r = serde_json::from_slice(&std::fs::read(&path)?).with_context(|| format!("damaged record of a protected machine: {}", path.display()))?;
-            records.insert(id, r);
+            // Without it, a machine that may run elsewhere would start here: that one waits.
+            match serde_json::from_slice(&std::fs::read(&path)?) {
+                Ok(r) => _ = records.insert(id, r),
+                Err(e) => _ = lost.insert(id, unread::of_json(&path, &e, false)),
+            }
         }
-        Ok(Self { folder, records: Mutex::new(records), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default() })
+        Ok(Self { folder, records: Mutex::new(records), lost: Mutex::new(lost), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default() })
+    }
+
+    pub(super) fn lost(&self, id: u32) -> Option<unread::Unread> {
+        self.lost.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Somebody may have repaired it.
+    pub(super) fn read_again(&self, id: u32) {
+        if self.lost(id).is_none() {
+            return;
+        }
+        let r = match std::fs::read(self.folder.join(format!("{id}.json"))) {
+            Ok(b) => serde_json::from_slice(&b).ok(),
+            Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(Record::default),
+        };
+        if let Some(r) = r {
+            self.records.lock().unwrap().insert(id, r);
+            self.lost.lock().unwrap().remove(&id);
+        }
+    }
+
+    /// Of the machine that had this number when something was last written about it.
+    pub(super) fn identity(&self, id: u32) -> Option<String> {
+        self.records.lock().unwrap().get(&id).map(|r| r.identity.clone()).filter(|i| !i.is_empty())
     }
 
     pub(super) fn attach(&self, vms: &BTreeMap<u32, Arc<Entry>>) {
@@ -123,13 +151,19 @@ impl Ha {
 
     /// On disk before anything is done about it.
     pub(super) fn save(&self, id: u32, r: Record) -> Result<()> {
+        self.require_read(id)?;
         let mut all = self.records.lock().unwrap();
         write_atomic(&self.folder.join(format!("{id}.json")), &serde_json::to_vec_pretty(&r)?)?;
         all.insert(id, r);
         Ok(())
     }
 
+    fn require_read(&self, id: u32) -> Result<()> {
+        self.lost(id).map_or(Ok(()), |u| Err(Error::conflict(format!("What is known of machine {id} for high availability cannot be read. {u}"))))
+    }
+
     async fn turn(&self, id: u32) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.require_read(id)?;
         let turn = self.turns.lock().unwrap().entry(id).or_default().clone();
         // Nothing has been done yet, and nothing will.
         tokio::time::timeout(TURN, turn.lock_owned()).await.map_err(|_| Error::conflict("Something else asked about this machine is still being done"))
@@ -268,12 +302,15 @@ impl Manager {
                 json!({ "state": "moving" })
             } else if e.runtime().is_some() {
                 json!({ "state": "running", "until": *e.ha.until.lock().unwrap() })
+            } else if e.require_read().is_err() {
+                // Not off, or it would be started, here or on another node: a person has to look at it.
+                json!({ "state": "moving" })
             } else {
                 json!({ "state": "off", "why": r.why })
             };
             (v["id"], v["identity"], v["name"]) = (json!(vm.id), json!(identity), json!(vm.settings.name));
             (v["cpu"], v["memory_mib"]) = (json!(vm.settings.cores), json!(vm.settings.memory_mib));
-            (v["marked"], v["epoch"], v["note"]) = (json!(r.marked), json!(r.epoch), json!(r.note));
+            (v["marked"], v["epoch"], v["note"]) = (json!(r.marked), json!(r.epoch), json!(e.unread().map_or(r.note, |u| u.to_string())));
             out.push(v);
         }
         for (id, r) in self.ha.records.lock().unwrap().iter() {
@@ -423,6 +460,9 @@ impl Manager {
         if !guard::available() {
             return Err(Error::conflict(guard::MISSING));
         }
+        if self.ha.lost(id).is_some() {
+            return self.keep_alive(id, identity, until).await;
+        }
         let _turn = self.ha.turn(id).await?;
         let e = self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
         e.require_identity(identity)?;
@@ -470,6 +510,19 @@ impl Manager {
         }
         self.change_record(&e, |r| (r.marked, r.epoch, r.leaving, r.moved) = (true, epoch, None, None))?;
         self.cancel_autostart(id);
+        Ok(())
+    }
+
+    /// Its record cannot be read, but whoever asks knows that it is protected here and its guard says
+    /// so too: what runs goes on running.
+    async fn keep_alive(&self, id: u32, identity: Option<&str>, until: Option<u64>) -> Result<()> {
+        let e = self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
+        e.require_identity(identity)?;
+        let (Some(rt), Some(until)) = (e.runtime(), until) else { return self.ha.require_read(id) };
+        match guard::ask(&self.vm_dir(id), guard::Ask::Extend { until }).await?.filter(|t| t.pid == rt.pid) {
+            Some(told) => *e.ha.until.lock().unwrap() = Some(told.until),
+            None => return self.ha.require_read(id),
+        }
         Ok(())
     }
 

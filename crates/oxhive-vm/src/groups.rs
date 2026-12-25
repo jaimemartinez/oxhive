@@ -65,7 +65,7 @@ fn pressure(text: &str) -> Option<u64> {
 
 fn set(path: &Path, value: &str) -> std::io::Result<()> {
     // Everything at once: the kernel takes each write as a whole order.
-    OpenOptions::new().write(true).open(path)?.write_all(value.as_bytes())
+    OpenOptions::new().write(true).truncate(true).open(path)?.write_all(value.as_bytes())
 }
 
 fn get(path: &Path) -> std::io::Result<String> {
@@ -79,6 +79,22 @@ impl Groups {
     pub fn find() -> Result<Self, String> {
         let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         Self::given(Path::new("/sys/fs/cgroup"), &own)
+    }
+
+    /// In a folder with plain files, which limit nothing, to look at what is written.
+    #[cfg(test)]
+    pub fn pretend(root: PathBuf) -> Self {
+        std::fs::create_dir_all(root.join(OURS)).unwrap();
+        std::fs::write(root.join(OURS).join("cpu.weight"), "100").unwrap();
+        Self { root }
+    }
+
+    #[cfg(test)]
+    pub fn pretend_for(&self, id: u32, pid: u32) {
+        std::fs::create_dir_all(self.of(id)).unwrap();
+        for (f, v) in [("cpu.weight", "100".into()), ("cpu.max", "max 100000".into()), ("memory.max", "max".into()), ("memory.swap.max", "max".into()), ("cgroup.procs", pid.to_string())] {
+            std::fs::write(self.of(id).join(f), v).unwrap();
+        }
     }
 
     fn given(mount: &Path, own: &str) -> Result<Self, String> {
@@ -145,9 +161,9 @@ impl Groups {
         set(&self.of(id).join("cgroup.procs"), &pid.to_string())
     }
 
-    /// Whether its memory is counted, and so limited.
-    pub fn is_capped(&self, id: u32) -> bool {
-        get(&self.of(id).join("memory.max")).is_ok_and(|t| t != "max")
+    /// In bytes. None if its memory is not counted, and so not limited.
+    pub fn ceiling(&self, id: u32) -> Option<u64> {
+        get(&self.of(id).join("memory.max")).ok()?.parse().ok()
     }
 
     /// Only writes what is different.

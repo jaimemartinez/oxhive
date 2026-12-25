@@ -510,7 +510,9 @@ pub(super) mod tests {
         write(&lab, "write -P 7 0 3M").await;
         m.backup(100, false).await.unwrap();
         assert_eq!(lab.newest().await["copy"]["state"], "pending");
-        assert!(error(m.copy_backups()).await.contains("no encrypted repository"), "the second one is not created on its own");
+        assert!(error(m.copy_backups()).await.contains("has not been created yet"), "the second one is not created on its own");
+        let e = m.copies().await.unwrap_err();
+        assert_eq!((e.status, e.message.contains("has not been created yet"), e.message.contains("create it in")), (axum::http::StatusCode::CONFLICT, true, true));
         assert!(!lab.1.join("second").exists());
         create(&m, Place::Copy).await;
         m.copy_backups().await.unwrap();

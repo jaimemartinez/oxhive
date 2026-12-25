@@ -276,6 +276,7 @@ impl Entry {
     }
 
     pub(super) fn require_idle_disks(&self) -> Result<()> {
+        self.require_read()?;
         self.require_here()?;
         match self.busy.lock().unwrap().as_ref().map(|b| b.job) {
             None => Ok(()),
@@ -851,8 +852,8 @@ impl Manager {
         let was = || vm.disks[i].place.as_ref().map(|p| p.location.clone()).filter(|l| self.storage.site(Some(l)).is_ok());
         let location = storage::choice(locations, i).cloned().unwrap_or_else(was);
         let disk = NewDisk { size_gib: vm.disks[i].size_gib, bus: vm.disks[i].bus, location };
-        let new = self.create_disk(dir, i, &vm.settings.name, &disk).await.map_err(|e| anyhow::anyhow!(e.message))?;
-        vm.disks[i] = disk.at(new.place.clone());
+        let new = self.create_disk(dir, vm.number(i), &vm.settings.name, &disk).await.map_err(|e| anyhow::anyhow!(e.message))?;
+        vm.disks[i].place = new.place.clone();
         Ok(new)
     }
 
@@ -863,6 +864,8 @@ impl Manager {
         }
         let mut vm: Vm = serde_json::from_value(b.meta.config.clone()).context("the backup is from an incompatible version")?;
         vm.settings.validate()?;
+        // They were not in the backup.
+        vm.detached.clear();
         vm.address_of = (!new_address).then(|| vm.address_of.unwrap_or(vm.id));
         if self.check_iso(&vm.settings).is_err() {
             vm.settings.iso = None;
@@ -877,7 +880,7 @@ impl Manager {
             Some(id) => self.pick_id(Some(id))?,
             None => self.pick_id(Some(vm.id)).or_else(|_| self.pick_id(None))?,
         };
-        let mut vm = Vm { id, identity: None, address_of: vm.address_of.filter(|a| *a != id), next: None, ..vm };
+        let mut vm = Vm { id, identity: None, address_of: vm.address_of.filter(|a| *a != id), next: None, detached: vec![], ..vm };
         if id != original {
             // The machine it was copied from may still be here, and both would start with the node.
             vm.settings.autostart = None;
@@ -993,7 +996,9 @@ pub(super) mod tests {
         pub async fn guest(&self, disk: usize, io: &str) {
             let line = format!("qemu-io disk{disk} \"{io}\"");
             let e = self.0.entry(100).unwrap();
-            e.qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
+            let said = e.qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
+            // The one without disk 0 has no "disk0", and QEMU only says it here.
+            assert_eq!(said, "", "{line}");
         }
 
         /// Fills the first MiB of a disk, in pieces so that a busy computer answers in time.
@@ -1175,7 +1180,7 @@ pub(super) mod tests {
         copy.settings.networks[1].network = Network::Bridge { bridge: "br0".into() };
         e.vm.write().unwrap().settings.networks = copy.settings.networks.clone();
         let qmp = Endpoint::Tcp(1);
-        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None });
+        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None, nat: None });
         assert_eq!(lab.0.address_clash(&copy), Some((100, macs(&copy)[1].clone())), "both cannot run on a bridge");
         let mut alone = copy.clone();
         alone.settings.networks.swap_remove(1);

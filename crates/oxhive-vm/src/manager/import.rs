@@ -420,7 +420,9 @@ impl Manager {
             let (path, size) = (&file.path, format!("{}G", disk.size_gib));
             qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
         }
-        let vm = Vm { id: 0, identity: None, settings, disks, address_of: None, template: false, guest, next: None, isolated: None };
+        let mut vm = Vm { id: 0, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest, next: None, isolated: None };
+        vm.seat_new();
+        vm.shape = self.shape_for(&vm.settings);
         let id = self.adopt_new(dir, vm, new.id).await?;
         let _ = std::fs::remove_file(path);
         Ok(id)
@@ -555,7 +557,7 @@ mod tests {
             let id = lab.import(name, json!({})).await.unwrap_or_else(|e| panic!("{name}: {e}"));
             lab.check(id).await;
             let vm = lab.0.0.entry(id).unwrap().vm();
-            assert_eq!((vm.settings.name.as_str(), &vm.disks[0]), (name.rsplit_once('.').unwrap().0, &Disk { size_gib: 1, bus: Bus::Sata, place: None }));
+            assert_eq!((vm.settings.name.as_str(), &vm.disks[0]), (name.rsplit_once('.').unwrap().0, &Disk { size_gib: 1, bus: Bus::Sata, ..Default::default() }));
             assert!(!path.exists(), "the upload is no longer needed");
             lab.0.0.delete(id).await.unwrap();
         }

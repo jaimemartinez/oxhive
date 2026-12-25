@@ -221,6 +221,9 @@ struct Processor {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "ask", rename_all = "lowercase")]
 enum Ask {
+    /// Answered with what it understands of the machines of others. A node from before this closes
+    /// the connection.
+    Knows,
     Check { offer: Offer },
     /// Whether it knows how to receive the state of a TPM.
     Tpm,
@@ -446,6 +449,13 @@ impl Move {
 
 fn plain(e: Error) -> anyhow::Error {
     anyhow::anyhow!(e.message)
+}
+
+/// The places of the devices are recorded, so that they are the same everywhere.
+const PORTS: &str = "ports";
+
+fn needs_ports(vm: &Vm) -> bool {
+    vm.shape.is_some() || vm.disks.iter().any(|d| d.seat.is_some()) || (0..vm.disks.len()).any(|i| vm.number(i) != i) || vm.settings.networks.iter().any(|c| c.seat.is_some())
 }
 
 fn without_places(vm: &mut Vm) {
@@ -902,18 +912,36 @@ fn is_doubtful(dir: &Path, record: &Path, r: &Record) -> bool {
     !r.marked && !dir.join(MARK).exists() && !dir.join("runtime.json").exists() && when(&dir.join("config.json")).is_some_and(|t| when(record).is_none_or(|r| t <= r))
 }
 
+type Moves = BTreeMap<String, Arc<Move>>;
+
 /// Reads the records and finishes what does not need anybody else. Called before the machines are read.
-pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BTreeMap<String, Arc<Move>>> {
+/// One that cannot be read only leaves its machine waiting.
+pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<(Moves, Vec<unread::Lost>)> {
     let folder = data.join("moves");
     std::fs::create_dir_all(&folder)?;
-    let mut all = BTreeMap::new();
+    let (mut all, mut lost) = (BTreeMap::new(), vec![]);
     for f in std::fs::read_dir(&folder)? {
         let path = f?.path();
         if path.extension().is_none_or(|x| x != "json") {
             continue;
         }
         let damaged = || format!("damaged record of a migration: {}", path.display());
-        let mut r: Record = serde_json::from_slice(&std::fs::read(&path)?).with_context(damaged)?;
+        let bytes = std::fs::read(&path).with_context(damaged)?;
+        let mut r: Record = match serde_json::from_slice(&bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                // Without its number nobody knows which machine may be running on another node.
+                let v: Value = serde_json::from_slice(&bytes).with_context(damaged)?;
+                let vm: u32 = v["vm"]["id"].as_u64().and_then(|n| n.try_into().ok()).with_context(damaged)?;
+                let dir = data.join("vms").join(vm.to_string());
+                eprintln!("Warning: {e}: {}", damaged());
+                lost.push(unread::Lost {
+                    id: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), node: v["node"].as_str().map(String::from),
+                    vm: unread::guess(vm, &dir, Some(&v["vm"])).0, unread: unread::of_json(&path, &e, true).after("restart the service of Oxhive, which reads the migrations only when it starts"),
+                });
+                continue;
+            }
+        };
         let dir = data.join("vms").join(r.vm.id.to_string());
         // The number may be of another machine by now, or of this one after coming again.
         let clear = |r: &Record| {
@@ -986,7 +1014,7 @@ pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BT
         }
         all.insert(r.id, m);
     }
-    Ok(all)
+    Ok((all, lost))
 }
 
 /// Ties each unsettled move to its machine, so that nobody touches it until it is settled.
@@ -1113,6 +1141,9 @@ impl Manager {
         if let Some(m) = with.iter().find(|m| m.fences() && m.stage() != Gone || matches!(m.stage(), Arriving | Armed | Received | Owned) || self.unconfirmed(m)) {
             return Err(Error::conflict(format!("The migration of machine {} with that node is not settled", m.record().vm.id)));
         }
+        if let Some(l) = self.lost.iter().find(|l| l.node.as_deref().is_none_or(|n| n == fingerprint)) {
+            return Err(Error::conflict(format!("The record of the migration of machine {} with that node cannot be read, so it is not known whether it is settled", l.vm.id)));
+        }
         self.nodes.unpair(fingerprint)?;
         // On this side they are settled: only the other one was left to be told.
         Ok(with.iter().try_for_each(|m| self.drop_move(m))?)
@@ -1142,6 +1173,8 @@ impl Manager {
         if self.has_disk_move(vm.id) {
             no.push("A disk of it is being moved to another storage location".into());
         }
+        no.extend(e.why_not_leave());
+        no.extend(self.require_none_given(vm.id).err().map(|e| e.message));
         if let Err(e) = e.require_arrived() {
             no.push(e.message);
         }
@@ -1172,7 +1205,7 @@ impl Manager {
         if e.runtime().is_some() {
             let all = e.qmp("query-block", None).await?;
             for i in 0..vm.disks.len() {
-                let b = all.as_array().and_then(|l| l.iter().find(|b| b["device"] == format!("disk{i}")));
+                let b = all.as_array().and_then(|l| l.iter().find(|b| b["device"] == qemu::disk_name(&vm, i)));
                 images.push(b.map(|b| b["inserted"]["image"].clone()).unwrap_or_default());
             }
         } else {
@@ -1439,6 +1472,15 @@ impl Manager {
         if !cut.is_empty() {
             return Ok(cut);
         }
+        if needs_ports(&offer.vm) {
+            let mut link = self.nodes.connect(peer).await?;
+            let known = link.try_ask(&Ask::Knows, Duration::from_secs(20)).await;
+            if !known.is_ok_and(|k| k.is_ok_and(|k| k.as_array().is_some_and(|l| l.iter().any(|x| x == PORTS)))) {
+                // A connection that failed for another reason says so by itself.
+                self.nodes.connect(peer).await?;
+                return Ok(vec!["It has an older version of Oxhive, which would build the machine in another way: update it first".into()]);
+            }
+        }
         let mut link = self.nodes.connect(peer).await?;
         let r = link.try_ask(&Ask::Check { offer: offer.clone() }, Duration::from_secs(60)).await;
         if r.is_err() && let Some(what) = self.unknown_there(peer, offer).await {
@@ -1601,7 +1643,7 @@ impl Manager {
                 engine.exec("blockdev-add", json!({ "driver": "nbd", "node-name": format!("moved{i}"), "server": server, "export": format!("disk{i}") })).await?;
                 // None copies until all are there: see `is_fragile`.
                 engine.exec("blockdev-mirror", json!({
-                    "job-id": mirror(i), "device": if r.live { format!("disk{i}") } else { format!("image{i}") }, "target": format!("moved{i}"),
+                    "job-id": mirror(i), "device": if r.live { qemu::disk_name(&r.vm, i) } else { format!("image{i}") }, "target": format!("moved{i}"),
                     "sync": "full", "auto-dismiss": false, "speed": 1, "on-source-error": on_error, "on-target-error": on_error,
                 })).await?;
                 engine.exec("block-job-pause", json!({ "device": mirror(i) })).await?;
@@ -2343,6 +2385,11 @@ impl Manager {
             }
             let known = |id: &str| self.find_move(id).filter(|m| m.record().node == peer.fingerprint);
             let answer = match q {
+                // As if it did not answer: "unknown" would mean that it is settled.
+                Ask::Stream { ref id, .. } | Ask::Go { ref id } | Ask::Run { ref id } | Ask::Back { ref id } | Ask::Abort { ref id } | Ask::Forget { ref id } if self.is_lost(id) => {
+                    Err(anyhow::anyhow!("The record of that migration cannot be read on the other node: a person has to look at it there"))
+                }
+                Ask::Knows => Ok(json!([PORTS])),
                 Ask::Check { offer } => Ok(json!(self.objections(&offer).await)),
                 Ask::Tpm => Ok(Value::Null),
                 Ask::Prepare { id, offer, vars, tpm } => {
@@ -2496,7 +2543,7 @@ impl Manager {
         }
         for (i, size) in offer.disks.iter().enumerate().filter(|_| offer.stays.is_none()) {
             // Wherever they were. It waits if a file with that name is being cleaned.
-            let new = self.allot(&dir, i, &vm.settings.name, size.div_ceil(1 << 30), offer.location.as_deref()).await.map_err(plain)?;
+            let new = self.allot(&dir, vm.number(i), &vm.settings.name, size.div_ceil(1 << 30), offer.location.as_deref()).await.map_err(plain)?;
             vm.disks[i].place = new.place.clone();
             self.mark(&m, |r| r.vm.disks[i].place = new.place.clone())?;
             self.create_image(&new.path, Some(*size), None).await.map_err(plain)?;
@@ -2574,6 +2621,7 @@ impl Manager {
         args.extend(["-S", "-incoming", "defer"].map(String::from));
         let log = std::fs::File::create(dir.join("qemu.log"))?;
         let reach = reach::machine(&plugged, dir, &drives, &self.iso_dir(), code, std::slice::from_ref(&live.accel))?;
+        let nat = reach.nat.clone();
         // Its state arrives with the memory.
         let tpm = match &self.tools.swtpm {
             Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, dir, self.tools.confine).await?),
@@ -2583,7 +2631,7 @@ impl Manager {
         cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm));
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement) };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat };
         if let Err(e) = self.mark(m, |r| r.runtime = Some(rt.clone())) {
             let _ = child.kill().await;
             return Err(e);
@@ -2623,7 +2671,9 @@ impl Manager {
         let check = |mut vm: Vm| {
             let mut ours = r.vm.clone();
             without_places(&mut ours);
-            ensure!(vm.id == ours.id && vm.disks == ours.disks, "The machine changed during the migration");
+            // They are only written when they are not their positions.
+            [&mut vm, &mut ours].into_iter().for_each(Vm::fix_numbers);
+            ensure!(vm.id == ours.id && vm.disks == ours.disks && vm.shape == ours.shape, "The machine changed during the migration");
             vm.disks = r.vm.disks.clone();
             vm.settings.validate().map_err(plain)?;
             Ok(vm)

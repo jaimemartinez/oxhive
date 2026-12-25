@@ -384,10 +384,24 @@ export function copiesPage(S) {
     copied = c.items;
     draw();
   }
-  let first = true;
+  /** Until there is a repository that opens, there is no list: that is said, and not that it is empty. */
+  function waits(copy) {
+    const text = { new: "Its repository has not been created yet, so nothing has been copied.", absent: copy.message, error: copy.message, checking: "The place is being looked at." }[copy.state];
+    detail.textContent = `In ${copy.location}`;
+    notes.replaceChildren(h("li", {}, h("div", { class: "line" }, text, copy.state === "new" && me().rules && !S.base && btn("Create it…", () => create("copy", copy, false), "plain"))));
+  }
+  let was = null;
+  const about = h("p", { class: "muted" }, `${S.backups.repositories?.copy?.far ? "What is deleted here stays there, unless the place has a rule of its own." : SPACE} A copy is only read back when you verify it.`);
+  const inside = h("div", {}, about, points.el, list.el);
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Second copy of the backups"), detail), h("div", { class: "tools" }, h("a", { class: "btn", href: `${S.link}/backups` }, "Back"))),
-      notes, h("p", { class: "muted" }, `${S.backups.repositories?.copy?.far ? "What is deleted here stays there, unless the place has a rule of its own." : SPACE} A copy is only read back when you verify it.`), points.el, list.el],
-    async update() { if (first) { first = false; await load(); } },
+      notes, inside],
+    async update() {
+      const copy = S.backups.repositories?.copy, now = `${copy?.state} ${copy?.message}`, ready = !copy || copy.state === "ready";
+      inside.hidden = !ready;
+      if (now === was) return;
+      was = now;
+      if (ready) await load(); else waits(copy);
+    },
   };
 }

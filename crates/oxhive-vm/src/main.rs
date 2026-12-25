@@ -155,6 +155,9 @@ enum Cmd {
     /// Takes the limits off the disks of a machine when standard input closes
     #[command(hide = true)]
     ReleaseDisks { qmp: String },
+    /// Write what this version understands in the configuration of a machine, for its package
+    #[command(hide = true)]
+    Understands,
     /// Look at the audit log, also while the server runs
     Audit {
         #[command(subcommand)]
@@ -275,7 +278,11 @@ async fn serve(cli: Cli) -> Result<()> {
     if let Cmd::ReleaseDisks { qmp } = &cli.command {
         return manager::stand_guard(qmp).await;
     }
-    // It needs no data folder.
+    // They need no data folder.
+    if let Cmd::Understands = cli.command {
+        println!("{}", manager::unread::understood().into_iter().collect::<Vec<_>>().join(" "));
+        return Ok(());
+    }
     if let Cmd::HashPassword = cli.command {
         eprintln!("Password (it will be visible as you type):");
         let mut p = String::new();
@@ -296,7 +303,7 @@ async fn serve(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Cmd::ReadFiles { .. } | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } | Cmd::HashPassword => unreachable!("done before"),
+        Cmd::ReadFiles { .. } | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } | Cmd::HashPassword | Cmd::Understands => unreachable!("done before"),
         Cmd::LeaveWithNode { each, all, now } => {
             if !now && !node_is_leaving().await {
                 return Ok(());

@@ -28,6 +28,7 @@ const GIVEN_UP: &str = "Move cancelled";
 /// A move in a running machine that is not settled yet.
 #[derive(Serialize, Deserialize)]
 struct Moving {
+    /// Its number: others may come and go before this is settled.
     disk: usize,
     from: Option<Place>,
     to: Option<Place>,
@@ -123,7 +124,7 @@ impl Manager {
     }
 
     /// `location` is none for the data folder.
-    pub async fn move_disk(self: &Arc<Self>, id: u32, index: usize, location: Option<String>) -> Result<()> {
+    pub async fn move_disk(self: &Arc<Self>, id: u32, number: usize, location: Option<String>) -> Result<()> {
         // One full copy at a time, so as not to saturate the disks of the node.
         let _turn = self.copy_turn.lock().await;
         let e = self.entry(id)?;
@@ -133,11 +134,12 @@ impl Manager {
         self.require_unshared(&e)?;
         self.release(&e).await?;
         let vm = e.vm();
+        let index = vm.position(number)?;
         let source = self.disk_file(&vm, index)?;
         if vm.disks[index].place.as_ref().map(|p| &p.location) == location.as_ref() {
             return Err(Error::bad("The disk is already there"));
         }
-        self.drive(index, source.clone()).await?;
+        self.drive(number, source.clone()).await?;
         let base = match &vm.disks[index].place {
             Some(p) => p.base,
             None => match storage::made_from(&source).await? {
@@ -146,12 +148,12 @@ impl Manager {
             },
         };
         let (_occupied, busy) = Occupied::new(&e, Job::Move);
-        let mut new = self.allot(&self.vm_dir(id), index, &vm.settings.name, vm.disks[index].size_gib, location.as_deref()).await?;
+        let mut new = self.allot(&self.vm_dir(id), number, &vm.settings.name, vm.disks[index].size_gib, location.as_deref()).await?;
         if let Some(p) = &mut new.place {
             p.base = base;
         }
         // Whichever of the two is not the disk at the end is deleted.
-        let _old = self.hold(vec![Self::spot(id, index, &vm.disks[index].place)])?;
+        let _old = self.hold(vec![Self::spot(id, number, &vm.disks[index].place)])?;
         let size = self.stored(&source).await?;
         if self.free_beside(&new.path).await? < size.saturating_add(RESERVE) {
             return Err(Error::conflict(format!("Not enough free space there: {} MiB are needed", (size + RESERVE) >> 20)));
@@ -243,7 +245,7 @@ impl Manager {
     }
 
     async fn begin_mirror(&self, e: &Entry, index: usize, source: &Path, new: &storage::NewFile) -> Result<Moving> {
-        let id = e.vm().id;
+        let (id, number) = (e.vm().id, e.vm().number(index));
         let disk = e.block_devices(e.vm().disks.len()).await?.remove(index);
         if !disk.snapshots.is_empty() {
             return Err(Error::conflict("This disk has snapshots, which can only be moved with the machine stopped: shut it down or delete them"));
@@ -251,32 +253,32 @@ impl Manager {
         let base = storage::made_from(source).await?;
         let name = base.as_ref().map(|b| self.base_name(b, &new.path));
         self.create_image(&new.path, Some(disk.size), name.as_deref()).await?;
-        let direct = self.drive(index, new.path.clone()).await?.direct;
+        let drive = self.drive(number, new.path.clone()).await?;
         let m = Moving {
-            disk: index,
+            disk: number,
             from: e.vm().disks[index].place.clone(),
             to: new.place.clone(),
             old_node: disk.node,
-            new_node: format!("disk{index}-{}", crate::auth::random_hex(4)?),
+            new_node: format!("disk{number}-{}", crate::auth::random_hex(4)?),
         };
         write_atomic(&self.journal(id), &serde_json::to_vec(&m)?)?;
-        // A confined QEMU cannot open what was not there when it started.
-        let file = if cfg!(target_os = "linux") {
-            e.qmp("add-fd", Some(json!({ "opaque": m.new_node, "file": new.path, "direct": direct }))).await?["filename"].take()
-        } else {
-            json!(new.path)
-        };
-        let mut disk = json!({
-            "driver": "qcow2", "node-name": m.new_node, "discard": "unmap", "cache": { "direct": direct, "no-flush": false },
-            "file": { "driver": storage::driver_of(&new.path), "filename": file },
-        });
-        if let Some(b) = &base {
-            // The name it has inside starts from its folder, which QEMU is not told.
-            disk["backing"] = json!({ "driver": "qcow2", "file": { "driver": storage::driver_of(b), "filename": b } });
+        // A confined QEMU cannot open what was not there when it started. That may be also what the
+        // disk was made from, if it was attached later.
+        let files = e.give_disk(&m.new_node, &drive).await?;
+        let mut disk = json!({});
+        for (driver, name) in files.into_iter().rev() {
+            // The name that it has inside starts from its folder, which QEMU is not told.
+            let behind = std::mem::replace(&mut disk, json!({ "driver": "qcow2", "file": { "driver": driver, "filename": name } }));
+            if behind["driver"].is_string() {
+                disk["backing"] = behind;
+            }
         }
+        disk["node-name"] = json!(m.new_node);
+        disk["discard"] = json!("unmap");
+        disk["cache"] = json!({ "direct": drive.direct, "no-flush": false });
         e.qmp("blockdev-add", Some(disk)).await?;
         e.qmp("blockdev-mirror", Some(json!({
-            "job-id": m.job(), "device": format!("disk{index}"), "target": m.new_node, "sync": if base.is_some() { "top" } else { "full" },
+            "job-id": m.job(), "device": format!("disk{number}"), "target": m.new_node, "sync": if base.is_some() { "top" } else { "full" },
             // If the new drive fails, what ends is the move.
             "on-source-error": "report", "on-target-error": "report", "auto-finalize": false, "auto-dismiss": false,
         }))).await?;
@@ -292,7 +294,8 @@ impl Manager {
     async fn follow_mirror(&self, e: &Entry, m: &Moving, target: &Path, busy: &Busy) -> Result<()> {
         let mut looked = Instant::now();
         let mut wait = Duration::from_millis(200);
-        let mut brake = Brake::new(m.disk..m.disk + 1);
+        let at = e.vm().position(m.disk)?;
+        let mut brake = Brake::new(at..at + 1);
         loop {
             let j = self.job(e, &m.job()).await?.ok_or_else(|| Error::conflict("QEMU gave up the copy"))?;
             let number = |k: &str| j[k].as_u64().unwrap_or(0);
@@ -311,13 +314,13 @@ impl Manager {
                     // Never with "write-blocking", although a busy guest would let it end sooner: if
                     // that copy is interrupted, QEMU 8.2 can crash, and the guest with it. A guest
                     // that never lets it end is slowed down instead.
-                    brake.wait(e.written(m.disk..m.disk + 1).await?);
+                    brake.wait(e.written(at..at + 1).await?);
                     e.qmp("job-complete", Some(json!({ "id": m.job() }))).await?;
                     // The guest will be waiting for us.
                     wait = Duration::from_millis(20);
                 }
                 "ready" => {
-                    brake.press(e, e.written(m.disk..m.disk + 1).await?).await?;
+                    brake.press(e, e.written(at..at + 1).await?).await?;
                 }
                 _ => {}
             }
@@ -340,7 +343,8 @@ impl Manager {
         // Nor may others have been told meanwhile where its disks are.
         self.require_unshared(e)?;
         let mut vm = e.vm();
-        vm.disks[m.disk].place = m.to;
+        let at = vm.position(m.disk)?;
+        vm.disks[at].place = m.to;
         self.save(e, vm)
     }
 
@@ -368,10 +372,11 @@ impl Manager {
     async fn settle_in_qemu(&self, e: &Entry, m: &Moving) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(60);
         let id = json!({ "id": m.job() });
+        let at = e.vm().position(m.disk)?;
         while let Some(j) = self.job(e, &m.job()).await? {
             let order = match j["status"].as_str().unwrap_or_default() {
                 "concluded" => "job-dismiss",
-                "pending" if e.vm().disks[m.disk].place == m.to => "job-finalize",
+                "pending" if e.vm().disks[at].place == m.to => "job-finalize",
                 "aborting" | "waiting" | "null" => "",
                 _ => "job-cancel",
             };
@@ -386,10 +391,10 @@ impl Manager {
         }
         // What QEMU has open is what counts, whatever we meant to do.
         let mut vm = e.vm();
-        let moved = e.block_devices(vm.disks.len()).await?.get(m.disk).is_some_and(|d| d.node == m.new_node);
+        let moved = e.block_devices(vm.disks.len()).await?.get(at).is_some_and(|d| d.node == m.new_node);
         let (place, unused) = if moved { (&m.to, &m.old_node) } else { (&m.from, &m.new_node) };
-        if vm.disks[m.disk].place != *place {
-            vm.disks[m.disk].place = place.clone();
+        if vm.disks[at].place != *place {
+            vm.disks[at].place = place.clone();
             self.save(e, vm)?;
         }
         // The one the machine started with goes away by itself, and then this fails.

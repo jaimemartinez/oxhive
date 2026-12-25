@@ -19,6 +19,8 @@ use tokio::process::{Child, Command};
 #[cfg(any(target_os = "linux", test))]
 mod options;
 #[cfg(target_os = "linux")]
+pub(crate) use options::Wanted;
+#[cfg(target_os = "linux")]
 pub mod launcher;
 #[cfg(target_os = "linux")]
 pub mod relay;

@@ -28,6 +28,10 @@ tenth of the processor, because the page and the high availability depend on it.
 A healthy one never gets there. One that does has something wrong, or somebody has taken control of it, and the
 system ends only that one (first it goes on into the swap of the node, if there is any, with the same ceiling). The page says so instead of "it stopped by itself".
 
+Memory [given to a machine that runs](RUNNING.md) raises its ceiling before it is offered. If the guest never takes it, the change waits
+for the next start and the ceiling stays raised. If memory is taken back, the ceiling stays where it was, because the guest may be slow to
+give it, or never do it. So a ceiling only comes down at the next start.
+
 **Who may change it.** What one machine gets the others do not, so it takes a permission over the whole node, *Decide what
 each machine gets of the node*, and not only over the machine.
 

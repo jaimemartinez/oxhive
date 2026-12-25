@@ -1,0 +1,136 @@
+//! A machine that changed while it ran, with a Linux inside that takes and lets go of things when
+//! it wants to, and that then goes to another node. The disc comes from `tests/tools/small-guest.sh`.
+
+use super::*;
+use std::io::{Read, Write};
+
+/// Runs something inside, through a published port.
+fn inside(port: u16, line: &str) -> String {
+    for _ in 0..600 {
+        let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let _ = s.write_all(format!("({line}) 2>&1; echo E''ND; exit\n").as_bytes());
+        let (mut all, mut buf) = (String::new(), [0; 4096]);
+        while let Ok(n) = s.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all += &String::from_utf8_lossy(&buf[..n]);
+            if let Some((said, _)) = all.split_once("END") {
+                return said.trim().to_string();
+            }
+        }
+        // QEMU accepts before anybody listens inside.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the guest does not answer to {line}");
+}
+
+fn port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn memory(port: u16) -> u64 {
+    inside(port, "grep MemTotal /proc/meminfo | tr -dc 0-9").parse::<u64>().unwrap() / 1024
+}
+
+#[test]
+#[ignore = "needs KVM and a disc made with tests/tools/small-guest.sh, in OXHIVE_TEST_GUEST"]
+fn a_real_guest_changes_while_it_runs_and_moves() {
+    let disc = std::env::var("OXHIVE_TEST_GUEST").expect("OXHIVE_TEST_GUEST says where the disc is");
+    let lab = Lab::new();
+    let m = lab.a.m().clone();
+    for s in [&lab.a, &lab.b] {
+        std::fs::copy(&disc, s.data.join("iso/guest.iso")).unwrap();
+        std::fs::write(s.data.join("iso/one.iso"), vec![b'1'; 2 << 20]).unwrap();
+        std::fs::write(s.data.join("iso/two.iso"), vec![b'2'; 4 << 20]).unwrap();
+    }
+    let p = port();
+    let e = m.entry(VM).unwrap();
+    let mut s = e.vm().settings;
+    (s.memory_mib, s.iso, s.boot) = (512, Some("guest.iso".into()), crate::model::Boot::Cdrom);
+    s.networks[0].network = serde_json::from_value(json!({ "mode": "user", "forwards": [{ "host": p, "guest": 7000 }] })).unwrap();
+    lab.a.run(m.update(VM, s, false)).unwrap();
+    lab.a.run(m.start(VM)).unwrap();
+    println!("inside: {}", inside(p, "uname -r; ls /sys/class/net /sys/block; cat /sys/devices/system/cpu/online"));
+    let took = |what: &str, t: Instant| println!("{what}: {} ms", t.elapsed().as_millis());
+
+    // A disk comes, is written, goes and comes back.
+    let t = Instant::now();
+    lab.a.run(m.add_disk(VM, NewDisk { size_gib: 1, ..Default::default() })).unwrap();
+    until("the disk is seen", || inside(p, "ls /sys/block").contains("vdb"));
+    took("disk added and seen", t);
+    assert_eq!(inside(p, "cat /sys/block/vdb/serial"), "disk2");
+    inside(p, "echo still here | dd of=/dev/vdb bs=512 seek=9 conv=sync; sync");
+    let t = Instant::now();
+    lab.a.run(m.detach_disk(VM, 2, false)).unwrap();
+    took("disk detached", t);
+    assert!(!inside(p, "ls /sys/block").contains("vdb"));
+    lab.a.run(m.attach_disk(VM, 2, None)).unwrap();
+    until("the disk is seen again", || inside(p, "ls /sys/block").contains("vdb"));
+    assert!(inside(p, "dd if=/dev/vdb bs=512 skip=9 count=1").contains("still here"));
+
+    // A card, more processors and more memory, at once.
+    let mut s = e.vm().settings;
+    (s.cores, s.memory_mib) = (3, 1024);
+    s.networks.push(serde_json::from_value(json!({ "mode": "user" })).unwrap());
+    let (t, before) = (Instant::now(), memory(p));
+    println!("{:?}", lab.a.run(m.change(VM, s)).unwrap());
+    took("processors, memory and card", t);
+    assert!(memory(p) >= before + 400, "{before} {}", memory(p));
+    assert_eq!(inside(p, "cat /sys/devices/system/cpu/present"), "0-2");
+    assert!(inside(p, "ls /sys/class/net").contains("eth1"));
+    inside(p, "for c in 1 2; do echo 1 > /sys/devices/system/cpu/cpu$c/online; done");
+    assert!(e.vm().next.is_none());
+    // Some goes back, never what it started with.
+    let less = Settings { memory_mib: 640, ..e.vm().settings };
+    lab.a.run(m.change(VM, less)).unwrap();
+    assert!(memory(p) < before + 200);
+
+    // Discs, and one that is not let go of.
+    lab.a.run(m.set_disc(VM, Some("one.iso".into()), false)).unwrap();
+    until("the first disc is read", || inside(p, "head -c 3 /dev/sr0") == "111");
+    inside(p, "eject -i on /dev/sr0");
+    let said = lab.a.run(m.set_disc(VM, Some("two.iso".into()), false)).unwrap_err().message;
+    println!("{said}");
+    assert!(said.contains("by force"));
+    assert_eq!((e.vm().settings.iso.as_deref(), inside(p, "head -c 3 /dev/sr0").as_str()), (Some("one.iso"), "111"), "nothing changed");
+    lab.a.run(m.set_disc(VM, Some("two.iso".into()), true)).unwrap();
+    until("the second disc is read", || inside(p, "head -c 3 /dev/sr0") == "222");
+    lab.a.run(m.set_disc(VM, None, true)).unwrap();
+
+    // It goes to the other node as it is now, and goes on changing there. Both nodes are this
+    // computer, so its port is opened again afterwards.
+    let ports = |m: &Manager, to: Option<u16>| {
+        let mut s = m.entry(VM).unwrap().vm().settings;
+        let list: Vec<_> = to.iter().map(|h| json!({ "host": h, "guest": 7000 })).collect();
+        s.networks[0].network = serde_json::from_value(json!({ "mode": "user", "forwards": list })).unwrap();
+        s
+    };
+    inside(p, "echo kept > /proof");
+    lab.a.run(m.change(VM, ports(&m, None))).unwrap();
+    println!("{}", lab.a.run(m.migrate(VM, lab.fast_trip())).unwrap());
+    let (m, p) = (lab.b.m().clone(), port());
+    lab.b.run(m.change(VM, ports(&m, Some(p)))).unwrap();
+    assert_eq!(inside(p, "cat /proof; cat /sys/devices/system/cpu/online; ls /sys/class/net | tr '\\n' ' '"), "kept\n0-2\neth0 eth1 lo");
+    assert!(inside(p, "dd if=/dev/vdb bs=512 skip=9 count=1").contains("still here"));
+    lab.b.run(m.detach_disk(VM, 2, false)).unwrap();
+    let e = m.entry(VM).unwrap();
+    let mut s = e.vm().settings;
+    (s.cores, s.memory_mib) = (4, 1024);
+    s.networks.pop();
+    println!("{:?}", lab.b.run(m.change(VM, s)).unwrap());
+    assert_eq!((inside(p, "cat /sys/devices/system/cpu/present"), e.vm().settings.networks.len()), ("0-3".into(), 1));
+    assert!(memory(p) >= before + 400 && !inside(p, "ls /sys/class/net").contains("eth1"));
+    // And off and on, everything is where it was.
+    lab.b.run(m.stop(VM)).unwrap();
+    lab.b.run(m.attach_disk(VM, 2, None)).unwrap();
+    std::fs::copy(&disc, lab.b.data.join("iso/guest.iso")).unwrap();
+    lab.b.run(m.set_disc(VM, Some("guest.iso".into()), false)).unwrap();
+    lab.b.run(m.start(VM)).unwrap();
+    assert!(inside(p, "dd if=/dev/vdb bs=512 skip=9 count=1").contains("still here"));
+    lab.b.run(m.stop(VM)).unwrap();
+}

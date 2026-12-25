@@ -106,6 +106,21 @@ impl Shelf {
         Ok(dir.join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))))
     }
 
+    pub fn tidy(&self) -> io::Result<()> {
+        let own = format!("{}-", std::process::id());
+        let all = match fs::read_dir(self.dir.join(".tmp")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            all => all?,
+        };
+        for f in all {
+            let f = f?;
+            if !f.file_name().to_string_lossy().starts_with(&own) {
+                fs::remove_file(f.path())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn has(&self, name: &str) -> Result<(), Refusal> {
         kind(name).ok_or(Refusal::Name)?;
         if self.dir.join(name).is_file() { Ok(()) } else { Err(Refusal::Missing) }
@@ -133,7 +148,7 @@ impl Shelf {
             f.sync_all()
         })();
         let done = written.map_err(Refusal::from).and_then(|()| {
-            let _one = CHANGE.lock().unwrap();
+            let one = CHANGE.lock().unwrap();
             let parent = path.parent().expect("inside the bucket");
             if !parent.exists() {
                 fs::create_dir_all(parent)?;
@@ -148,6 +163,8 @@ impl Shelf {
                 }
             }
             fs::rename(&tmp, &path)?;
+            // Each one waits for its own, not for those of the others.
+            drop(one);
             Ok(sync(parent)?)
         });
         if done.is_err() {

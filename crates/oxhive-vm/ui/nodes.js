@@ -15,7 +15,8 @@ export function adopt(N) {
   const put = (x, more) => Object.defineProperties(x, Object.fromEntries(Object.entries({ home: N, ...more }).map(([k, value]) => [k, { value, configurable: true }])));
   const key = (id) => (N.base ? `${N.name}/${id}` : id);
   for (const v of N.vms) put(v, { url: `${N.base}/vms/${v.id}`, href: `${N.link}/vm/${v.id}`, key: key(v.id) });
-  for (const t of N.tasks) put(t, { key: key(t.id) });
+  // Older versions gave some numbers twice.
+  for (const t of N.tasks) put(t, { key: `${key(t.id)} ${t.started}` });
   for (const b of N.backups.items) put(b, { url: `${N.base}/backups/${b.id}` });
 }
 

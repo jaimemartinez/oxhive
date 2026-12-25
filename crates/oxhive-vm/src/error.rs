@@ -4,6 +4,19 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+/// It cannot be done as things are now, which is not a fault of the server. Inside an `anyhow`
+/// error, whoever asked gets its text and a 409.
+#[derive(Debug)]
+pub struct NotNow(pub String);
+
+impl std::fmt::Display for NotNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotNow {}
+
 /// Error with its matching HTTP status code.
 #[derive(Debug)]
 pub struct Error {
@@ -33,7 +46,9 @@ impl std::fmt::Display for Error {
 
 impl<E: Into<anyhow::Error>> From<E> for Error {
     fn from(e: E) -> Self {
-        Self { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("{:#}", e.into()) }
+        let e = e.into();
+        let status = if e.chain().any(|c| c.is::<NotNow>()) { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR };
+        Self { status, message: format!("{e:#}") }
     }
 }
 
