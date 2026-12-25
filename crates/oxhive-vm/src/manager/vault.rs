@@ -3,6 +3,7 @@
 
 use super::*;
 use super::far_place;
+use crate::error::NotNow;
 use anyhow::{bail, ensure};
 use oxhive_backup::{Cost, RecoveryKey, Repo, Secret};
 
@@ -131,6 +132,10 @@ impl Vault {
         self.far.is_some()
     }
 
+    fn unreachable(&self, e: &std::io::Error) -> NotNow {
+        NotNow(format!("{} cannot be used now: {e}", self.location().display()))
+    }
+
     fn header(&self) -> std::io::Result<Vec<u8>> {
         if self.far.is_none() {
             return std::fs::read(self.dir.join(FORMAT));
@@ -155,7 +160,7 @@ impl Vault {
         match self.header() {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => bail!("{} cannot be used now: {e}", self.location().display()),
+            Err(e) => bail!(self.unreachable(&e)),
         }
     }
 
@@ -197,15 +202,15 @@ impl Vault {
             && self.is_far()
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            bail!("{} cannot be used now: {e}", self.location().display());
+            bail!(self.unreachable(e));
         }
         *open = None;
         let (at, far) = (self.location(), self.is_far());
         let at = at.display();
         if !self.has_repo()? {
-            ensure!(!self.known() || !far, "The backups are no longer in {at}: somebody deleted them, or the storage lost them");
-            ensure!(!self.known(), "The backups are not in {at}: is that drive connected?");
-            ensure!(self.key_file.is_none(), "There is no encrypted repository in {at} yet: create it in \"Backups\"");
+            ensure!(!self.known() || !far, NotNow(format!("The backups are no longer in {at}: somebody deleted them, or the storage lost them")));
+            ensure!(!self.known(), NotNow(format!("The backups are not in {at}: is that drive connected?")));
+            ensure!(self.key_file.is_none(), NotNow(format!("The encrypted repository in {at} has not been created yet, so there is nothing in it: create it in \"Backups\"")));
         }
         let repo = match self.secret()? {
             None => Repo::open(&self.dir)?,

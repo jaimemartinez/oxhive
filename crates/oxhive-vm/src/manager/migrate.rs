@@ -200,7 +200,7 @@ struct Offer {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Live {
+pub(super) struct Live {
     version: (u64, u64),
     machine: String,
     accel: String,
@@ -209,7 +209,7 @@ struct Live {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     helps: Vec<String>,
     processor: Processor,
-    running: bool,
+    pub(super) running: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -221,6 +221,9 @@ struct Processor {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "ask", rename_all = "lowercase")]
 enum Ask {
+    /// Answered with what it understands of the machines of others. A node from before this closes
+    /// the connection.
+    Knows,
     Check { offer: Offer },
     /// Whether it knows how to receive the state of a TPM.
     Tpm,
@@ -314,6 +317,33 @@ enum Outcome {
 enum Engine {
     Vm(Arc<Entry>),
     Helper(Box<tokio::sync::Mutex<Helper>>),
+}
+
+impl Live {
+    /// Those of a QEMU that waits for the memory of this machine, equal to the one where it ran.
+    pub(super) fn args(&self, vm: &Vm, build: impl FnOnce(&Vm, &[String]) -> Vec<String>) -> anyhow::Result<Vec<String>> {
+        // What it has for Windows is what is said here, and not what its settings would give now.
+        let mut vm = vm.clone();
+        vm.settings.system = Default::default();
+        let mut args = build(&vm, std::slice::from_ref(&self.accel));
+        // Values from another node: they must not carry more options with them.
+        let helps: Vec<&str> = qemu::WINDOWS_HELPS.into_iter().filter(|h| self.helps.iter().any(|l| l == h)).collect();
+        ensure!(helps.len() == self.helps.len(), "invalid processor from the source");
+        for (option, value) in [("-machine", &self.machine), ("-cpu", &self.cpu)] {
+            ensure!(crate::model::is_safe_name(value, 64), "invalid {option} from the source");
+            let value = if option == "-cpu" { qemu::processor(value, &helps) } else { value.clone() };
+            match args.iter().position(|a| a == option) {
+                // What we say about it after its name stays.
+                Some(i) => {
+                    let rest = args[i + 1].find(',').map_or("", |at| &args[i + 1][at..]);
+                    args[i + 1] = format!("{value}{rest}");
+                }
+                None => args.extend([option.into(), value]),
+            }
+        }
+        args.extend(["-S", "-incoming", "defer"].map(String::from));
+        Ok(args)
+    }
 }
 
 impl Engine {
@@ -448,6 +478,13 @@ fn plain(e: Error) -> anyhow::Error {
     anyhow::anyhow!(e.message)
 }
 
+/// The places of the devices are recorded, so that they are the same everywhere.
+const PORTS: &str = "ports";
+
+fn needs_ports(vm: &Vm) -> bool {
+    vm.shape.is_some() || vm.disks.iter().any(|d| d.seat.is_some()) || (0..vm.disks.len()).any(|i| vm.number(i) != i) || vm.settings.networks.iter().any(|c| c.seat.is_some())
+}
+
 fn without_places(vm: &mut Vm) {
     vm.disks.iter_mut().for_each(|d| d.place = None);
 }
@@ -559,7 +596,7 @@ fn is_known(name: &str) -> bool {
         || numbered("efi-vars.old-", ".fd")
 }
 
-fn processor() -> Processor {
+pub(super) fn processor() -> Processor {
     let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let find = |key: &str| info.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_once(':')).map_or(String::new(), |(_, v)| v.trim().into());
     Processor { model: find("model name"), features: find("flags") }
@@ -638,7 +675,7 @@ impl<P: Pipe> AsyncWrite for Far<P> {
 }
 
 /// Where a QEMU of this machine can reach us or wait for us, never from outside.
-fn local_address(dir: &Path, name: &str) -> anyhow::Result<nbd::Address> {
+pub(super) fn local_address(dir: &Path, name: &str) -> anyhow::Result<nbd::Address> {
     Ok(match Manager::endpoint_in(dir, name)? {
         Endpoint::Tcp(port) => nbd::Address::Tcp(port),
         Endpoint::Unix(path) => {
@@ -648,7 +685,7 @@ fn local_address(dir: &Path, name: &str) -> anyhow::Result<nbd::Address> {
     })
 }
 
-fn migration_uri(address: &nbd::Address) -> String {
+pub(super) fn migration_uri(address: &nbd::Address) -> String {
     match address {
         nbd::Address::Tcp(port) => format!("tcp:127.0.0.1:{port}"),
         nbd::Address::Unix(path) => format!("unix:{}", path.display()),
@@ -1120,7 +1157,7 @@ impl Manager {
 
     // ---- Prior check ----
 
-    async fn versions(&self, arch: Arch) -> anyhow::Result<((u64, u64), Vec<String>)> {
+    pub(super) async fn versions(&self, arch: Arch) -> anyhow::Result<((u64, u64), Vec<String>)> {
         let run = async |args: &[&str]| {
             let mut cmd = Program::qemu(&self.tools.of(arch), Default::default());
             cmd.args(args).kill_on_drop(true);
@@ -1142,10 +1179,19 @@ impl Manager {
         if self.has_disk_move(vm.id) {
             no.push("A disk of it is being moved to another storage location".into());
         }
+        no.extend(e.why_not_leave());
+        no.extend(self.require_none_given(vm.id).err().map(|e| e.message));
         if let Err(e) = e.require_arrived() {
             no.push(e.message);
         }
+        if e.is_suspended() {
+            no.push("It is suspended, and its memory only goes on in this node: start it, or forget its memory first".into());
+        }
+        if self.has_moments(vm.id) {
+            no.push("It has snapshots with memory, which only this node can use: delete them first".into());
+        }
         no.extend(self.site_objection(vm.id));
+        no.extend(vm.require_no_devices("They stay in this node").err().map(|e| e.message));
         if e.restored.read().unwrap().is_some() {
             no.push("It was restored from a backup and what it had before is still kept here: say first whether you keep the restored one or go back".into());
         }
@@ -1164,7 +1210,7 @@ impl Manager {
         }
         for f in std::fs::read_dir(&dir)? {
             let name = f?.file_name().to_string_lossy().into_owned();
-            if !is_known(&name) && !["before", "tpm-snapshots"].contains(&name.as_str()) {
+            if !is_known(&name) && !["before", "moments", "tpm-snapshots"].contains(&name.as_str()) && !(name == "memory" && e.is_suspended()) {
                 no.push(format!("The folder of the machine contains {name}, which a migration does not know how to move"));
             }
         }
@@ -1172,7 +1218,7 @@ impl Manager {
         if e.runtime().is_some() {
             let all = e.qmp("query-block", None).await?;
             for i in 0..vm.disks.len() {
-                let b = all.as_array().and_then(|l| l.iter().find(|b| b["device"] == format!("disk{i}")));
+                let b = all.as_array().and_then(|l| l.iter().find(|b| b["device"] == qemu::disk_name(&vm, i)));
                 images.push(b.map(|b| b["inserted"]["image"].clone()).unwrap_or_default());
             }
         } else {
@@ -1225,7 +1271,7 @@ impl Manager {
         Ok((offer, no))
     }
 
-    async fn describe(&self, e: &Entry, no: &mut Vec<String>) -> Result<Live> {
+    pub(super) async fn describe(&self, e: &Entry, no: &mut Vec<String>) -> Result<Live> {
         let status = e.qmp("query-status", None).await?["status"].as_str().unwrap_or_default().to_string();
         if status != "running" && status != "paused" {
             no.push(format!("The machine must be running, paused or stopped, and QEMU says it is {status}"));
@@ -1342,21 +1388,23 @@ impl Manager {
         }
         if let Some(live) = &o.live {
             match self.versions(s.arch()).await {
-                Ok((version, machines)) => no.extend(self.incompatible(live, &self.accel_of(s), version, &machines)),
+                Ok((version, machines)) => no.extend(self.incompatible(live, &self.accel_of(s), version, &machines, false)),
                 Err(e) => no.push(format!("Cannot check QEMU: {e:#}")),
             }
         }
         no
     }
 
-    fn incompatible(&self, live: &Live, accel: &[String], version: (u64, u64), machines: &[String]) -> Vec<String> {
+    pub(super) fn incompatible(&self, live: &Live, accel: &[String], version: (u64, u64), machines: &[String], kept: bool) -> Vec<String> {
         let mut no = vec![];
         let text = |v: (u64, u64)| format!("{}.{}", v.0, v.1);
         // `max` is whatever that QEMU offers on that processor: nothing else guarantees the same.
         let exact = ["max", "host"].contains(&live.cpu.as_str());
         if version < live.version || exact && version != live.version {
             let need = if exact { "the same version" } else { "the same version or a later one" };
-            no.push(format!("It has QEMU {} and the machine runs on {}: a running machine needs {need}", text(version), text(live.version)));
+            no.push(if kept { format!("This node has QEMU {} now and its memory was written by {}: it needs {need}", text(version), text(live.version)) } else {
+                format!("It has QEMU {} and the machine runs on {}: a running machine needs {need}", text(version), text(live.version))
+            });
         }
         if !machines.contains(&live.machine) {
             no.push(format!("Its QEMU does not support machine type {}", live.machine));
@@ -1365,13 +1413,13 @@ impl Manager {
             no.push("Its Oxhive does not know all that this machine for Windows was started with: update it, or move the machine stopped".into());
         }
         if !accel.contains(&live.accel) || live.accel == "kvm" && std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_err() {
-            no.push(format!("A running machine that uses {} needs it on both nodes", live.accel));
+            no.push(if kept { format!("Its memory needs {}, which this node does not offer now", live.accel) } else { format!("A running machine that uses {} needs it on both nodes", live.accel) });
         }
         if live.accel != "tcg" {
             let here = processor();
             if here != live.processor {
                 no.push(if here.model == live.processor.model { format!("The processors, {}, do not offer the same features", here.model) } else {
-                    format!("The processors are different: {} here and {} at the source", here.model, live.processor.model)
+                    format!("The processors are different: {} here and {} {}", here.model, live.processor.model, if kept { "when its memory was written" } else { "at the source" })
                 });
             }
         }
@@ -1438,6 +1486,15 @@ impl Manager {
         let cut = self.cut_off_at(&peer.fingerprint, &offer.vm);
         if !cut.is_empty() {
             return Ok(cut);
+        }
+        if needs_ports(&offer.vm) {
+            let mut link = self.nodes.connect(peer).await?;
+            let known = link.try_ask(&Ask::Knows, Duration::from_secs(20)).await;
+            if !known.is_ok_and(|k| k.is_ok_and(|k| k.as_array().is_some_and(|l| l.iter().any(|x| x == PORTS)))) {
+                // A connection that failed for another reason says so by itself.
+                self.nodes.connect(peer).await?;
+                return Ok(vec!["It has an older version of Oxhive, which would build the machine in another way: update it first".into()]);
+            }
         }
         let mut link = self.nodes.connect(peer).await?;
         let r = link.try_ask(&Ask::Check { offer: offer.clone() }, Duration::from_secs(60)).await;
@@ -1601,7 +1658,7 @@ impl Manager {
                 engine.exec("blockdev-add", json!({ "driver": "nbd", "node-name": format!("moved{i}"), "server": server, "export": format!("disk{i}") })).await?;
                 // None copies until all are there: see `is_fragile`.
                 engine.exec("blockdev-mirror", json!({
-                    "job-id": mirror(i), "device": if r.live { format!("disk{i}") } else { format!("image{i}") }, "target": format!("moved{i}"),
+                    "job-id": mirror(i), "device": if r.live { qemu::disk_name(&r.vm, i) } else { format!("image{i}") }, "target": format!("moved{i}"),
                     "sync": "full", "auto-dismiss": false, "speed": 1, "on-source-error": on_error, "on-target-error": on_error,
                 })).await?;
                 engine.exec("block-job-pause", json!({ "device": mirror(i) })).await?;
@@ -2343,6 +2400,7 @@ impl Manager {
             }
             let known = |id: &str| self.find_move(id).filter(|m| m.record().node == peer.fingerprint);
             let answer = match q {
+                Ask::Knows => Ok(json!([PORTS])),
                 Ask::Check { offer } => Ok(json!(self.objections(&offer).await)),
                 Ask::Tpm => Ok(Value::Null),
                 Ask::Prepare { id, offer, vars, tpm } => {
@@ -2496,7 +2554,7 @@ impl Manager {
         }
         for (i, size) in offer.disks.iter().enumerate().filter(|_| offer.stays.is_none()) {
             // Wherever they were. It waits if a file with that name is being cleaned.
-            let new = self.allot(&dir, i, &vm.settings.name, size.div_ceil(1 << 30), offer.location.as_deref()).await.map_err(plain)?;
+            let new = self.allot(&dir, vm.number(i), &vm.settings.name, size.div_ceil(1 << 30), offer.location.as_deref()).await.map_err(plain)?;
             vm.disks[i].place = new.place.clone();
             self.mark(&m, |r| r.vm.disks[i].place = new.place.clone())?;
             self.create_image(&new.path, Some(*size), None).await.map_err(plain)?;
@@ -2553,25 +2611,7 @@ impl Manager {
         let mut plugged = vm.clone();
         let _ports = self.plug(&mut plugged).await.map_err(plain)?;
         let drives = self.drives(vm).await.map_err(plain)?;
-        // What it has for Windows is what the source says, and not what its settings would give now.
-        plugged.settings.system = Default::default();
-        let mut args = build_args(&plugged, dir, &drives, &self.iso_dir(), &endpoint, std::slice::from_ref(&live.accel), code);
-        // Values from another node: they must not carry more options with them.
-        let helps: Vec<&str> = qemu::WINDOWS_HELPS.into_iter().filter(|h| live.helps.iter().any(|l| l == h)).collect();
-        ensure!(helps.len() == live.helps.len(), "invalid processor from the source");
-        for (option, value) in [("-machine", &live.machine), ("-cpu", &live.cpu)] {
-            ensure!(crate::model::is_safe_name(value, 64), "invalid {option} from the source");
-            let value = if option == "-cpu" { qemu::processor(value, &helps) } else { value.clone() };
-            match args.iter().position(|a| a == option) {
-                // What we say about it after its name stays.
-                Some(i) => {
-                    let rest = args[i + 1].find(',').map_or("", |at| &args[i + 1][at..]);
-                    args[i + 1] = format!("{value}{rest}");
-                }
-                None => args.extend([option.into(), value]),
-            }
-        }
-        args.extend(["-S", "-incoming", "defer"].map(String::from));
+        let args = live.args(&plugged, |vm, accel| build_args(vm, dir, &drives, &self.iso_dir(), &endpoint, accel, code))?;
         let log = std::fs::File::create(dir.join("qemu.log"))?;
         let reach = reach::machine(&plugged, dir, &drives, &self.iso_dir(), code, std::slice::from_ref(&live.accel))?;
         // Its state arrives with the memory.
@@ -2579,11 +2619,12 @@ impl Manager {
             Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, dir, self.tools.confine).await?),
             _ => None,
         };
+        let nat = reach.nat.clone();
         let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach);
         cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm));
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement) };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat };
         if let Err(e) = self.mark(m, |r| r.runtime = Some(rt.clone())) {
             let _ = child.kill().await;
             return Err(e);
@@ -2623,7 +2664,9 @@ impl Manager {
         let check = |mut vm: Vm| {
             let mut ours = r.vm.clone();
             without_places(&mut ours);
-            ensure!(vm.id == ours.id && vm.disks == ours.disks, "The machine changed during the migration");
+            // They are only written when they are not their positions.
+            [&mut vm, &mut ours].into_iter().for_each(Vm::fix_numbers);
+            ensure!(vm.id == ours.id && vm.disks == ours.disks && vm.shape == ours.shape, "The machine changed during the migration");
             vm.disks = r.vm.disks.clone();
             vm.settings.validate().map_err(plain)?;
             Ok(vm)
@@ -2834,7 +2877,11 @@ impl Manager {
         if r.resume {
             // Its clock stopped with it. Not waited for: there may be nobody inside to ask.
             let this = self.clone();
-            tokio::spawn(async move { this.set_clock(&e).await });
+            tokio::spawn(async move {
+                if let Err(why) = this.set_clock(&e).await {
+                    eprintln!("The clock of machine {} was not put right: {why}", e.vm().id);
+                }
+            });
         }
         Ok("started")
     }

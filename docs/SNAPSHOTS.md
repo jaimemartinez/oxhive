@@ -64,3 +64,69 @@ one per hour.
 | Containers | Not yet: the rule is for machines |
 
 If the file with the rules is damaged none are made or deleted, and it is not written over.
+
+## Suspending a machine
+
+The machine stops, its memory goes to a file of the node and it goes off. When it is started it goes
+on where it was, also if the node was restarted in the meantime.
+
+| Usual problem | Here |
+|---|---|
+| The memory is written inside one of the disks, which grows and never shrinks | It is a file of its own, which goes as soon as the machine runs |
+| A cut while it is written or read leaves a machine that neither runs nor starts | One small file says whether the machine is its memory or its process, and it changes in one step |
+| After an update of QEMU it no longer goes on, and that is found out when starting it | It is looked at before anything is started, the reason is said, and it can start from its disks |
+| The disks are changed meanwhile, and the memory of before destroys them | Whatever would change them is refused. If they changed all the same, that memory is not used |
+| Anybody who reads the folder has the passwords of the guest | Only the account of Oxhive can read the file, and QEMU never opens it: it gets its contents through a private socket, so its confinement does not change |
+
+**One side or the other.** The memory is in `memory/ram` of the folder of the machine. While
+`memory/state.json` is there, the machine is that file, and a QEMU that is still alive has nothing that
+is not in it: after a cut it is ended. Without it the machine is its QEMU: after a cut its guest goes on
+and what was written is deleted. When it goes on, `state.json` is deleted after its memory was read
+whole and its SHA-256 is right, and before its guest runs. So the same memory is never used twice, which
+would damage the file systems.
+
+**When its memory is of no use.** If the version of QEMU, the processor or the way of running it are not the
+same. Then it can only start from its disks, as after a power cut, or wait until what changed is put back.
+
+**The clock.** The one of the guest stopped with it. If its agent answers it is put right when it goes on,
+and read again to see that it is. Without an agent nobody can: it is late by as long as it was suspended
+until its own system asks the time, and meanwhile logins with tickets, certificates and databases may fail.
+It is said before suspending, and after going on the page of the machine says how late it was left.
+
+## Snapshots with memory
+
+One action keeps the memory and all the disks of the same instant, with the TPM and the variables of the
+firmware. Returning leaves the machine running from there.
+
+The machine goes on while its memory is written. What it changes meanwhile is written again, and when
+little is left QEMU stops it: there the snapshot of its disks is taken and the rest is written. If it
+changes its memory faster than the drive takes it in, it is not left to go on for ever: once as much as
+its memory has been written, it stops for as long as the rest takes. The task says for how long it
+stopped.
+
+QEMU has another way, which stops the machine at the beginning and writes each page before it is
+changed. It needs `userfaultfd` for faults of the kernel, and with the usual settings of Ubuntu 24.04 only
+root has it. Giving it to every QEMU makes attacks on the kernel easier, so it is not used. This way
+works the same with 8.2 and 10.0.
+
+Returning turns the machine into a suspended one, with the disks and the memory of the snapshot, and
+starts it. The file of the memory is read whole first, and if it is damaged nothing is changed. What is
+to be done is noted before touching anything, so after a cut it is finished, and the
+machine stays suspended at that instant until somebody starts it. Restoring only the disks is noted in the
+same way. The settings go back too, because the memory only fits in the same machine: those it had
+wait for the next time that it starts from zero.
+
+## What happens with both
+
+| | |
+|---|---|
+| Settings | Those of the hardware wait until the machine starts from zero |
+| Moving to another node | Refused, with the reason: the memory is on this node |
+| High availability | A protected machine cannot be suspended, nor return to a memory: it would be only on this node. A suspended one cannot be protected. A snapshot with memory can be taken, and on another node it only has its disks |
+| Backup | Of the disks, and it says that they are as after a power cut. The memory is not in it |
+| Clone | Of the disks, as after a power cut |
+| Restoring over it, snapshots, new disks | Refused while it is suspended |
+| Automatic start | A suspended machine goes on where it was. If it cannot, it stays suspended and says why |
+| Devices of the node | A machine that has one cannot be suspended, nor keep its memory in a snapshot or return to one, and it says which. Nobody can put a real device back as it was. Snapshots of the disks go on working. A suspended machine is given none |
+| Deleting | The memory goes with the machine, and with its snapshot |
+| Room | It is asked for before beginning: the memory of the machine, and twice as much for a snapshot |

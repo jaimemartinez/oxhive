@@ -140,6 +140,10 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/networks/shared/{id}/resolve", Node(Administrator)),
     ("GET", "/modules", Node(Viewer)),
     ("GET", "/drives", Node(Viewer)),
+    ("GET", "/devices", Node(Administrator)),
+    ("POST", "/vms/{id}/devices", Vm(Administrator)),
+    ("PUT", "/vms/{id}/devices/{slot}", Vm(Administrator)),
+    ("DELETE", "/vms/{id}/devices/{slot}", Vm(Administrator)),
     // They name machines, people and addresses.
     ("GET", "/logs", Node(Administrator)),
     ("GET", "/logs/report", Node(Administrator)),
@@ -210,6 +214,11 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
+    ("POST", "/vms/{id}/disks/{index}/detach", Vm(Administrator)),
+    ("POST", "/vms/{id}/detached/{index}/attach", Vm(Administrator)),
+    ("DELETE", "/vms/{id}/detached/{index}", Vm(Administrator)),
+    ("POST", "/vms/{id}/changes/check", Vm(Administrator)),
+    ("PUT", "/vms/{id}/disc", Vm(Administrator)),
     ("POST", "/vms/{id}/move/cancel", Vm(Administrator)),
     ("GET", "/storage", Need::Some(Viewer)),
     ("POST", "/storage", Node(Administrator)),
@@ -223,6 +232,8 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/vms/{id}/snapshot-rule", Vm(Viewer)),
     ("PUT", "/vms/{id}/snapshot-rule", Vm(Administrator)),
     ("POST", "/vms/{id}/snapshot-rule/preview", Vm(Administrator)),
+    ("GET", "/vms/{id}/memory", Vm(Viewer)),
+    ("DELETE", "/vms/{id}/memory", Vm(Operator)),
     ("POST", "/vms/{id}/snapshots", Vm(Operator)),
     ("DELETE", "/vms/{id}/snapshots/{name}", Vm(Operator)),
     ("POST", "/vms/{id}/snapshots/{name}/rollback", Vm(Operator)),
@@ -874,6 +885,7 @@ mod tests {
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("devices.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));

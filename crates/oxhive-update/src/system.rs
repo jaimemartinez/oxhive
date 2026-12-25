@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROGRAMS: &str = "/usr/lib/oxhive/";
 /// Of their own, with root. They come first: the modules use them.
-const UNITS: [&str; 4] = ["oxhive-node", "oxhive-volumes", "oxhive-box", "oxhive-net"];
+const UNITS: [&str; 5] = ["oxhive-node", "oxhive-devices", "oxhive-volumes", "oxhive-box", "oxhive-net"];
 const SUPERVISOR: &str = "oxhive";
 /// Told to the scripts of the package: whoever restarts here is us.
 pub const GUIDED: (&str, &str) = ("OXHIVE_GUIDED_UPDATE", "1");

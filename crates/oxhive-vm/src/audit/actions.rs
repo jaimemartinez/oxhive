@@ -113,10 +113,13 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/vms/{id}", Strict, "vm.delete", "delete machine {vm}", "deleted machine {vm}", &[]),
     a("POST", "/vms/{id}/power/start", Normal, "vm.start", "start machine {vm}", "started machine {vm}", &[]),
     a("POST", "/vms/{id}/power/start-menu", Normal, "vm.start_menu", "start machine {vm} in its boot menu", "started machine {vm} in its boot menu", &[]),
+    a("POST", "/vms/{id}/power/start-without-devices", Normal, "vm.start_without_devices", "start machine {vm} without the devices that are missing", "started machine {vm} without the devices that were missing", &[]),
     a("POST", "/vms/{id}/power/stop", Normal, "vm.stop", "force machine {vm} to stop", "forced machine {vm} to stop", &[]),
     a("POST", "/vms/{id}/power/shutdown", Normal, "vm.shutdown", "shut down machine {vm}", "shut down machine {vm}", &[]),
     a("POST", "/vms/{id}/power/reset", Normal, "vm.reset", "reset machine {vm}", "reset machine {vm}", &[]),
     a("POST", "/vms/{id}/power/pause", Normal, "vm.pause", "pause machine {vm}", "paused machine {vm}", &[]),
+    a("POST", "/vms/{id}/power/suspend", Normal, "vm.suspend", "suspend machine {vm}", "suspended machine {vm}", &[]),
+    a("DELETE", "/vms/{id}/memory", Strict, "vm.forget_memory", "forget the memory of suspended machine {vm}", "forgot the memory of suspended machine {vm}", &[]),
     a("POST", "/vms/{id}/power/resume", Normal, "vm.resume", "resume machine {vm}", "resumed machine {vm}", &[]),
     a("POST", "/vms/{id}/power/{action}", Normal, "vm.power", "send “{action}” to machine {vm}", "sent “{action}” to machine {vm}", &[]),
     a("POST", "/vms/{id}/clone", Normal, "vm.clone", "copy machine {vm} to {name}", "copied machine {vm} to {new} {name}", &["id", "name", "linked", "locations"]),
@@ -139,9 +142,17 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/imports/{name}", Normal, "image.import", "import the image {name}", "imported the image {name} as machine {new}", &["id", "cores", "memory_mib", "location"]),
     a("DELETE", "/imports/{name}", Strict, "image.delete", "delete the image {name}", "deleted the image {name}", &[]),
     a("POST", "/imports/{name}/cancel", Normal, "image.cancel", "cancel the import of {name}", "cancelled the import of {name}", &[]),
+    a("POST", "/vms/{id}/devices", Normal, "device.give", "give {device} to machine {vm}", "gave {device} to machine {vm}", &["device", "optional"]),
+    a("PUT", "/vms/{id}/devices/{slot}", Normal, "device.change", "change whether machine {vm} starts without its device {slot}", "changed whether machine {vm} starts without its device {slot}", &["optional"]),
+    a("DELETE", "/vms/{id}/devices/{slot}", Strict, "device.take", "take device {slot} away from machine {vm}", "took device {slot} away from machine {vm}", &[]),
     a("POST", "/vms/{id}/disks", Normal, "disk.add", "add a disk to machine {vm}", "added a disk of {size_gib} GiB to machine {vm}", &["size_gib", "bus", "location"]),
     a("POST", "/vms/{id}/disks/{index}/resize", Normal, "disk.resize", "grow disk {index} of machine {vm}", "grew disk {index} of machine {vm} to {size_gib} GiB", &["size_gib"]),
     a("POST", "/vms/{id}/disks/{index}/move", Normal, "disk.move", "move disk {index} of machine {vm} to another location", "moved disk {index} of machine {vm} to another location", &["location"]),
+    a("POST", "/vms/{id}/disks/{index}/detach", Normal, "disk.detach", "detach disk {index} of machine {vm}", "detached disk {index} of machine {vm}", &["sure"]),
+    a("POST", "/vms/{id}/detached/{index}/attach", Normal, "disk.attach", "attach the detached disk {index} of machine {vm}", "attached the detached disk {index} of machine {vm}", &[]),
+    a("DELETE", "/vms/{id}/detached/{index}", Strict, "disk.delete", "delete the detached disk {index} of machine {vm}", "deleted the detached disk {index} of machine {vm}", &[]),
+    quiet("POST", "/vms/{id}/changes/check"),
+    a("PUT", "/vms/{id}/disc", Normal, "vm.disc", "change the disc of machine {vm}", "changed the disc of machine {vm}", &["iso", "force"]),
     a("POST", "/vms/{id}/move/cancel", Normal, "disk.move_cancel", "cancel moving a disk of machine {vm}", "cancelled moving a disk of machine {vm}", &[]),
     a("POST", "/vms/{id}/snapshots", Normal, "snapshot.create", "create snapshot {name} of machine {vm}", "created snapshot {name} of machine {vm}", &["name"]),
     a("DELETE", "/vms/{id}/snapshots/{name}", Strict, "snapshot.delete", "delete snapshot {name} of machine {vm}", "deleted snapshot {name} of machine {vm}", &[]),
@@ -246,8 +257,8 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
-    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
+    "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/devices", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
+    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/vms/{id}/memory", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
 

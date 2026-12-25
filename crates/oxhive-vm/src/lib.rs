@@ -12,6 +12,7 @@ pub mod auth;
 mod care;
 pub mod confine;
 pub mod containers;
+pub mod devices;
 pub mod disc;
 pub mod directory;
 pub mod directory_api;

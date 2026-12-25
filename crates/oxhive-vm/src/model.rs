@@ -3,9 +3,9 @@
 use crate::error::{Error, Result};
 use crate::resources::Resources;
 use crate::seed::Guest;
-use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv4Addr;
 
 pub const MIN_ID: u32 = 100;
@@ -69,12 +69,78 @@ impl Arch {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Where a device is plugged. Recorded, because its guest names things after it, and another node
+/// has to build the same machine.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Seat {
+    /// On the root bus, where nothing can be plugged or unplugged while the machine runs.
+    Fixed(u8),
+    /// Alone in one of its ports.
+    Port(u8),
+}
+
+impl Seat {
+    pub fn is_port(seat: Option<Self>) -> bool {
+        matches!(seat, Some(Self::Port(_)))
+    }
+}
+
+/// More than disks and cards a machine can have, so that one can be replaced by another.
+pub const PORTS: u8 = 16;
+/// Disks that a machine can have, counting those that are detached.
+const DISK_NUMBERS: u8 = 16;
+/// The CD drive has the last one of the controller.
+const SATA_NUMBERS: u8 = 5;
+/// First place that QEMU gives by itself.
+const FIRST_FIXED: u8 = 3;
+
+/// What its QEMU was started with, beyond what the settings say. Without it, by an older version.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shape {
+    pub ports: u8,
+    /// A CD drive even without a disc.
+    pub drive: bool,
+    /// The most processors it can have while it runs; 0 if they cannot change.
+    pub cores: u32,
+    /// Queues of each VirtIO disk: the processors it started with. QEMU would give more on a node
+    /// that starts it after it was given others, and it would not be the same disk. 0 if they
+    /// cannot change.
+    pub queues: u32,
+    /// What it started with, which its guest never gives back.
+    pub memory_mib: u64,
+    /// How much more it can be given while it runs; 0 if it cannot.
+    pub more_mib: u64,
+}
+
+impl Shape {
+    pub fn new() -> Self {
+        Self { ports: PORTS, drive: true, ..Self::default() }
+    }
+
+    /// With room to grow: four times what it has, or a little more if that is not much, and never
+    /// more than the node has.
+    pub fn with_room(s: &Settings, cores: u32, memory_mib: u64) -> Self {
+        let most = memory_mib.min((s.memory_mib * 4).max(s.memory_mib + (8 << 10)));
+        // In the pieces that Linux handles: 128 MiB.
+        let more_mib = most.saturating_sub(s.memory_mib) / 128 * 128;
+        Self { cores: cores.min((s.cores * 4).max(8)).max(s.cores), queues: s.cores, memory_mib: s.memory_mib, more_mib, ..Self::new() }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Disk {
     pub size_gib: u64,
     #[serde(default)]
     pub bus: Bus,
+    /// Its number, if it is not its position: the others keep theirs when one is detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u8>,
+    /// Written in `Seats`.
+    #[serde(skip)]
+    pub seat: Option<Seat>,
     /// None while it is in the folder of its machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Place>,
@@ -109,7 +175,7 @@ pub struct NewDisk {
 
 impl NewDisk {
     pub fn at(&self, place: Option<Place>) -> Disk {
-        Disk { size_gib: self.size_gib, bus: self.bus, place }
+        Disk { size_gib: self.size_gib, bus: self.bus, place, ..Default::default() }
     }
 }
 
@@ -183,6 +249,10 @@ pub struct Card {
     /// a request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<CardMac>,
+    /// Never taken from a request either. Without one, it has the place of its slot.
+    /// Written in `Seats`.
+    #[serde(skip)]
+    pub seat: Option<Seat>,
     #[serde(flatten)]
     pub network: Network,
 }
@@ -204,7 +274,7 @@ impl CardMac {
 }
 
 fn one_card() -> Vec<Card> {
-    vec![Card { slot: Some(0), mac: None, network: Network::default() }]
+    vec![Card { slot: Some(0), mac: None, seat: None, network: Network::default() }]
 }
 
 /// Accepts a list of cards or, as before there could be several, a single network.
@@ -217,7 +287,7 @@ fn cards<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Card>, D::E
         return serde_json::from_value(v).map_err(D::Error::custom);
     }
     let network = serde_json::from_value(v).map_err(D::Error::custom)?;
-    Ok(vec![Card { slot: Some(0), mac: None, network }])
+    Ok(vec![Card { slot: Some(0), mac: None, seat: None, network }])
 }
 
 /// Start together with the node.
@@ -337,7 +407,73 @@ pub struct Settings {
     pub resources: Option<Resources>,
 }
 
+/// A disk that was taken out of its machine. It keeps its file and its number until somebody
+/// attaches it again or deletes it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Detached {
+    pub disk: Disk,
+    /// Unix seconds.
+    pub since: u64,
+}
+
+/// The place of each device: of the disks by their number, of the cards by their slot. An earlier
+/// version refuses a machine with something it does not know inside a disk or a card, and it has to
+/// be possible to go back to one. Beside them it ignores it. The numbers are text, because inside a
+/// question between nodes nothing else can be a key.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Seats {
+    disks: BTreeMap<String, Seat>,
+    cards: BTreeMap<String, Seat>,
+}
+
+impl Seats {
+    fn is_empty(&self) -> bool {
+        self.disks.is_empty() && self.cards.is_empty()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Written {
+    #[serde(flatten, with = "Vm")]
+    vm: Vm,
+    #[serde(default, skip_serializing_if = "Seats::is_empty")]
+    seats: Seats,
+}
+
+impl Serialize for Vm {
+    fn serialize<S: Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut vm = self.clone();
+        let seats = Seats {
+            disks: self.every_disk().filter_map(|(n, d)| Some((n.to_string(), d.seat?))).collect(),
+            cards: self.all_cards().filter_map(|c| Some((c.slot?.to_string(), c.seat?))).collect(),
+        };
+        // With one that is not its position, an earlier version would use the file of another disk:
+        // that machine it has to refuse.
+        for (i, d) in vm.disks.iter_mut().enumerate() {
+            d.number = d.number.filter(|n| usize::from(*n) != i);
+        }
+        Written { vm, seats }.serialize(to)
+    }
+}
+
+impl<'de> Deserialize<'de> for Vm {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        let Written { mut vm, seats } = Written::deserialize(from)?;
+        for i in 0..vm.disks.len() {
+            vm.disks[i].seat = seats.disks.get(&vm.number(i).to_string()).copied();
+        }
+        for d in &mut vm.detached {
+            d.disk.seat = d.disk.number.and_then(|n| seats.disks.get(&n.to_string()).copied());
+        }
+        let cards = vm.settings.networks.iter_mut().chain(vm.next.iter_mut().flat_map(|n| &mut n.networks)).chain(vm.isolated.iter_mut().flatten());
+        cards.for_each(|c| c.seat = c.slot.and_then(|s| seats.cards.get(&s.to_string()).copied()));
+        Ok(vm)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Vm {
     pub id: u32,
     /// Random, and the same wherever the machine goes; a copy of it gets its own. Its number is
@@ -349,6 +485,11 @@ pub struct Vm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Settings>,
     pub disks: Vec<Disk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached: Vec<Detached>,
+    /// Of the QEMU it has, or will have if it is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Shape>,
     /// Id its network addresses come from, when it is not its own: a restored machine keeps the
     /// ones it had, because many systems tie their network settings to them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,9 +502,132 @@ pub struct Vm {
     /// The network cards that were taken away from it until somebody says that it can have them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated: Option<Vec<Card>>,
+    /// Those of this node that it has. They do not go with it to any other place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<crate::devices::Held>,
 }
 
 impl Vm {
+    /// What the disk in this position is called: its file, inside QEMU and for people.
+    pub fn number(&self, position: usize) -> usize {
+        self.disks.get(position).and_then(|d| d.number).map_or(position, usize::from)
+    }
+
+    pub fn position(&self, number: usize) -> Result<usize> {
+        (0..self.disks.len()).find(|i| self.number(*i) == number).ok_or_else(|| Error::not_found("That disk does not exist"))
+    }
+
+    /// Also the detached ones, with their numbers.
+    pub fn every_disk(&self) -> impl Iterator<Item = (usize, &Disk)> {
+        let here = self.disks.iter().enumerate().map(|(i, d)| (self.number(i), d));
+        here.chain(self.detached.iter().map(|d| (d.disk.number.unwrap_or(0).into(), &d.disk)))
+    }
+
+    /// From here on their numbers do not depend on how many there are.
+    pub fn fix_numbers(&mut self) {
+        for i in 0..self.disks.len() {
+            self.disks[i].number = Some(self.number(i) as u8);
+        }
+    }
+
+    pub fn free_number(&self, bus: Bus) -> Result<u8> {
+        let last = if bus == Bus::Sata { SATA_NUMBERS } else { DISK_NUMBERS };
+        let free = (0..last).find(|n| self.every_disk().all(|(used, _)| used != usize::from(*n)));
+        free.ok_or_else(|| Error::conflict("There is no number left for another disk: attach or delete some of the detached ones"))
+    }
+
+    /// Without what only matters to QEMU, for whoever looks at the machine.
+    pub fn hide_places(&mut self) {
+        self.shape = None;
+        self.disks.iter_mut().chain(self.detached.iter_mut().map(|d| &mut d.disk)).for_each(|d| d.seat = None);
+        self.settings.networks.iter_mut().chain(self.next.iter_mut().flat_map(|n| &mut n.networks)).chain(self.isolated.iter_mut().flatten()).for_each(|c| c.seat = None);
+    }
+
+    /// Puts a disk in its place among the others: they are always in the order of their numbers.
+    pub fn insert_disk(&mut self, disk: Disk) -> usize {
+        self.fix_numbers();
+        let at = self.disks.iter().take_while(|d| d.number < disk.number).count();
+        self.disks.insert(at, disk);
+        at
+    }
+
+    /// The cards it has and those it will have.
+    fn all_cards(&self) -> impl Iterator<Item = &Card> {
+        self.settings.networks.iter().chain(self.next.iter().flat_map(|n| &n.networks)).chain(self.isolated.iter().flatten())
+    }
+
+    /// Those for ARM have none yet: what they have only changes when they start.
+    pub fn free_port(&self) -> Option<Seat> {
+        if self.settings.arch() == Arch::Aarch64 {
+            return None;
+        }
+        let used: HashSet<u8> = self.every_disk().filter_map(|(_, d)| d.seat).chain(self.all_cards().filter_map(|c| c.seat))
+            .filter_map(|s| if let Seat::Port(n) = s { Some(n) } else { None }).collect();
+        (0..PORTS).find(|n| !used.contains(n)).map(Seat::Port)
+    }
+
+    /// Writes down where QEMU was putting by itself what has no place yet, in the same order, so
+    /// that it stays there when something else is removed.
+    pub fn settle_seats(&mut self) -> bool {
+        if self.settings.arch() == Arch::Aarch64 {
+            return false;
+        }
+        let mut changed = false;
+        let mut used: HashSet<u8> = self.disks.iter().filter_map(|d| d.seat).chain(self.settings.networks.iter().filter_map(|c| c.seat))
+            .filter_map(|s| if let Seat::Fixed(n) = s { Some(n) } else { None }).collect();
+        let disks = self.disks.iter_mut().filter(|d| d.bus == Bus::Virtio).map(|d| &mut d.seat);
+        let first = self.settings.networks.iter_mut().filter(|c| c.slot == Some(0)).map(|c| &mut c.seat);
+        for seat in disks.chain(first).filter(|s| s.is_none()) {
+            let free = (FIRST_FIXED..).find(|n| !used.contains(n)).unwrap_or(FIRST_FIXED);
+            used.insert(free);
+            *seat = Some(Seat::Fixed(free));
+            changed = true;
+        }
+        changed
+    }
+
+    /// Moves the disks that would be in the place of a card, when they come from another moment.
+    pub fn part_seats(&mut self) {
+        let mut used: Vec<Seat> = self.all_cards().filter_map(|c| c.seat).collect();
+        for i in 0..self.disks.len() {
+            let Some(seat) = self.disks[i].seat else { continue };
+            if used.contains(&seat) {
+                self.disks[i].seat = None;
+                // Without a free port it gets a fixed place when it starts.
+                self.disks[i].seat = Some(seat).filter(|s| matches!(s, Seat::Port(_))).and_then(|_| self.free_port());
+            }
+            used.extend(self.disks[i].seat);
+        }
+    }
+
+    /// For a new machine: everything in a port, except the first disk, which is where the oldest
+    /// systems can also start from and what nobody takes out while the machine runs.
+    pub fn seat_new(&mut self) {
+        for i in 1..self.disks.len() {
+            if self.disks[i].bus == Bus::Virtio {
+                self.disks[i].seat = self.free_port();
+            }
+        }
+        let mut settings = self.settings.clone();
+        self.settings.networks.clear();
+        self.seat_cards(&mut settings);
+        self.settings = settings;
+        self.settle_seats();
+    }
+
+    /// Gives a port to the cards of `new` that were not there before.
+    pub fn seat_cards(&self, new: &mut Settings) {
+        let mut taken = self.clone();
+        for c in &mut new.networks {
+            c.seat = match self.all_cards().find(|b| b.slot == c.slot) {
+                Some(old) => old.seat,
+                None => taken.free_port(),
+            };
+            // So that the next one does not get the same.
+            taken.settings.networks.push(c.clone());
+        }
+    }
+
     /// In QEMU's locally administered range. Ids fit in 20 bits: the other 4 hold the slot.
     pub fn mac(&self, card: &Card) -> String {
         let of = self.address_of.unwrap_or(self.id);
@@ -671,7 +935,7 @@ mod tests {
     /// Everything filled in and written out: a new field does not compile until somebody thinks of this.
     #[test]
     fn the_published_version_reads_what_this_one_writes() {
-        let card = |slot, network| Card { slot: Some(slot), mac: None, network };
+        let card = |slot, network| Card { slot: Some(slot), mac: None, seat: Some(Seat::Port(slot)), network };
         let settings = Settings {
             name: "web-1".into(),
             cores: 2,
@@ -701,14 +965,28 @@ mod tests {
             identity: Some("0123".into()),
             settings: settings.clone(),
             next: Some(settings),
-            disks: vec![Disk { size_gib: 8, bus: Bus::Sata, place: Some(place) }, Disk { size_gib: 1, bus: Bus::Virtio, place: None }],
+            disks: vec![
+                Disk { size_gib: 8, bus: Bus::Sata, number: Some(0), seat: None, place: Some(place) },
+                Disk { size_gib: 1, bus: Bus::Virtio, number: Some(1), seat: Some(Seat::Fixed(3)), place: None },
+            ],
+            detached: vec![Detached { disk: Disk { size_gib: 1, bus: Bus::Virtio, number: Some(2), seat: None, place: None }, since: 1 }],
+            shape: Some(Shape::new()),
             address_of: Some(101),
             template: true,
             guest: None,
             isolated: None,
+            devices: vec![],
         };
         let read: published::Vm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
         assert_eq!((read.settings.name.as_str(), read.settings.networks.len(), read.disks.len(), read.next.is_some()), ("web-1", 3, 2, true));
+        let again: Vm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
+        let seats = |v: &Vm| (v.disks.iter().map(|d| d.seat).collect::<Vec<_>>(), v.all_cards().map(|c| c.seat).collect::<Vec<_>>());
+        assert_eq!((seats(&again), again.shape, &again.detached), (seats(&vm), vm.shape, &vm.detached));
+        // It would take disk 1 for the one that was detached.
+        let mut gone = vm.clone();
+        gone.disks.remove(0);
+        assert!(serde_json::from_value::<published::Vm>(json!(gone)).is_err());
+        assert_eq!(serde_json::from_value::<Vm>(json!(gone)).unwrap().disks[0], gone.disks[0]);
         // It would notice.
         let mut more = serde_json::to_value(&vm).unwrap();
         more["disks"][0]["new"] = json!(1);
@@ -750,7 +1028,7 @@ mod tests {
         assert!(of(true, 64).check_secure_memory(Some(&of(true, 64))).is_ok());
         assert!(of(true, 96).check_secure_memory(Some(&of(true, 64))).is_err() && of(true, 64).check_secure_memory(Some(&of(false, 64))).is_err());
         let f = Forward { host: 2222, guest: 22 };
-        let nat = |forwards| Card { slot: None, mac: None, network: Network::User { forwards } };
+        let nat = |forwards| Card { slot: None, mac: None, seat: None, network: Network::User { forwards } };
         assert!(Settings { networks: vec![nat(vec![f.clone(), f.clone()])], ..settings() }.validate().is_err());
         let e = Settings { networks: vec![nat(vec![f.clone()]), nat(vec![f])], ..settings() }.validate().unwrap_err();
         assert!(e.message.contains("2222"), "also across cards: {}", e.message);
@@ -801,7 +1079,7 @@ mod tests {
 
         assert_eq!(with(r#""network":{"mode":"none"}"#).unwrap().networks, []);
         let bridge = with(r#""network":{"mode":"bridge","bridge":"br0"}"#).unwrap().networks;
-        assert_eq!(bridge, [Card { slot: Some(0), mac: None, network: Network::Bridge { bridge: "br0".into() } }]);
+        assert_eq!(bridge, [Card { slot: Some(0), mac: None, seat: None, network: Network::Bridge { bridge: "br0".into() } }]);
         for bad in [
             r#""network":{"mode":"none"},"networks":[]"#,
             r#""networks":[{"mode":"none"}]"#,
@@ -835,7 +1113,7 @@ mod tests {
         let mut s = with(r#""networks":[{"mode":"user"},{"mode":"user"},{"mode":"user"}]"#).unwrap();
         s.number_cards(&[]);
         s.validate().unwrap();
-        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], address_of: None, template: false, guest: None, next: None, isolated: None };
+        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![] };
         let macs = |vm: &Vm| vm.settings.networks.iter().map(|c| vm.mac(c)).collect::<Vec<_>>();
         let before = macs(&vm);
         assert_eq!(before, ["52:54:00:0f:42:3f", "52:54:00:1f:42:3f", "52:54:00:2f:42:3f"]);
@@ -843,14 +1121,14 @@ mod tests {
         // One is removed and another added in the same change.
         let old = vm.settings.networks.clone();
         vm.settings.networks.remove(0);
-        vm.settings.networks.push(Card { slot: None, mac: None, network: Network::default() });
+        vm.settings.networks.push(Card { slot: None, mac: None, seat: None, network: Network::default() });
         vm.settings.number_cards(&old);
         let after = macs(&vm);
         assert_eq!(after[..2], before[1..]);
         assert!(!before.contains(&after[2]));
 
         // Even replacing all of them there are enough slots.
-        let new = Card { slot: None, mac: None, network: Network::default() };
+        let new = Card { slot: None, mac: None, seat: None, network: Network::default() };
         let mut s = Settings { networks: vec![new.clone(); MAX_CARDS], ..settings() };
         s.number_cards(&[]);
         let old = std::mem::replace(&mut s.networks, vec![new.clone(); MAX_CARDS]);
@@ -864,5 +1142,44 @@ mod tests {
         assert!(s.validate().is_err(), "too many");
         assert!(with(r#""networks":[{"mode":"user","slot":1},{"mode":"user","slot":1}]"#).unwrap().validate().is_err());
         assert!(with(r#""networks":[{"mode":"user","slot":16}]"#).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn what_goes_leaves_the_rest_where_it_was() {
+        let mut vm: Vm = serde_json::from_str(r#"{"id":100,"disks":[{"size_gib":1},{"size_gib":1,"bus":"sata"},{"size_gib":1}],
+            "settings":{"name":"a","cores":1,"memory_mib":64,"networks":[{"slot":0,"mode":"user"},{"slot":1,"mode":"user"}]}}"#).unwrap();
+        // As QEMU was doing it: the disks, and then the first card. The others have the place of their slot.
+        assert!(vm.settle_seats() && !vm.settle_seats());
+        assert_eq!(vm.disks.iter().map(|d| d.seat).collect::<Vec<_>>(), [Some(Seat::Fixed(3)), None, Some(Seat::Fixed(4))]);
+        assert_eq!(vm.settings.networks.iter().map(|c| c.seat).collect::<Vec<_>>(), [Some(Seat::Fixed(5)), None]);
+
+        vm.fix_numbers();
+        let disk = vm.disks.remove(1);
+        assert_eq!((vm.number(1), vm.position(2).unwrap(), vm.free_number(Bus::Virtio).unwrap()), (2, 1, 1));
+        assert!(vm.position(1).is_err());
+        vm.detached.push(Detached { disk: disk.clone(), since: 0 });
+        assert_eq!(vm.free_number(Bus::Virtio).unwrap(), 3, "a detached one keeps its number");
+        vm.detached.clear();
+        assert_eq!((vm.insert_disk(disk), vm.number(2)), (1, 2));
+
+        // New cards go to ports, each one to its own, and what a request says of them does not count.
+        let mut new = vm.settings.clone();
+        new.networks[0].seat = Some(Seat::Port(9));
+        new.networks.push(Card { slot: Some(2), mac: None, seat: Some(Seat::Fixed(1)), network: Network::default() });
+        new.networks.push(Card { slot: Some(3), mac: None, seat: None, network: Network::default() });
+        vm.seat_cards(&mut new);
+        assert_eq!(new.networks.iter().map(|c| c.seat).collect::<Vec<_>>(), [Some(Seat::Fixed(5)), None, Some(Seat::Port(0)), Some(Seat::Port(1))]);
+        // Also those that wait for the next start.
+        vm.next = Some(new);
+        assert_eq!(vm.free_port(), Some(Seat::Port(2)));
+        // Written and read again, it is the same, also inside what one node asks another.
+        #[derive(Serialize, Deserialize)]
+        #[serde(tag = "ask")]
+        enum Asked {
+            Vm { vm: Vm },
+        }
+        let Asked::Vm { vm: mut again } = serde_json::from_str(&serde_json::to_string(&Asked::Vm { vm: vm.clone() }).unwrap()).unwrap();
+        again.fix_numbers();
+        assert_eq!((again.disks, again.next), (vm.disks, vm.next));
     }
 }

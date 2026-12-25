@@ -455,6 +455,7 @@ impl Manager {
         if until.is_none() && e.runtime().is_some() {
             return Err(Error::conflict("It is running"));
         }
+        e.require_awake()?;
         // The other nodes would be told of the place that it is about to leave.
         if e.busy.lock().unwrap().as_ref().is_some_and(|b| b.job == backup::Job::Move) {
             return Err(Error::conflict("A disk of this machine is being moved: it is protected as soon as it ends"));
@@ -462,6 +463,7 @@ impl Manager {
         if let Some(why) = self.site_objection(id) {
             return Err(Error::conflict(why));
         }
+        e.vm().require_no_devices("Another node could not start it")?;
         let _told = self.announce(&e, epoch).await;
         // What other nodes read has to be right before any of them may use it.
         self.publish(&e, epoch).await.map_err(|e| Error::conflict(e.message))?;

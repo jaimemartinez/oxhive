@@ -8,6 +8,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf};
 
 #[cfg(target_os = "linux")]
+mod devices;
+#[cfg(target_os = "linux")]
 mod sockets;
 mod screen;
 
@@ -45,12 +47,14 @@ struct Client {
     sockets: Option<sockets::Sockets>,
     /// It said that its guest or a person switched it off.
     off: bool,
+    /// It said that a device is no longer there, or that its guest took or gave back memory.
+    unplugged: bool,
 }
 
 impl Client {
     async fn new(stream: Box<dyn Stream>) -> Result<Self> {
         let (rx, tx) = tokio::io::split(stream);
-        let mut c = Self { lines: BufReader::new(rx).lines(), tx, #[cfg(target_os = "linux")] sockets: None, off: false };
+        let mut c = Self { lines: BufReader::new(rx).lines(), tx, #[cfg(target_os = "linux")] sockets: None, off: false, unplugged: false };
         if c.read().await?.get("QMP").is_none() {
             bail!("unexpected QMP greeting");
         }
@@ -64,6 +68,7 @@ impl Client {
         let line = self.lines.next_line().await.map_err(gone)?.context(CLOSED)?;
         let msg: Value = serde_json::from_str(&line)?;
         self.off |= msg["event"] == "SHUTDOWN" && msg["data"]["reason"] != "guest-panic" && msg["data"]["reason"] != "host-error";
+        self.unplugged |= msg["event"] == "DEVICE_DELETED" && msg["data"]["device"].is_string() || msg["event"] == "MEMORY_DEVICE_SIZE_CHANGE";
         Ok(msg)
     }
 
@@ -127,7 +132,7 @@ async fn connect(ep: &Endpoint) -> Result<Client> {
 
 /// Reusable connection. After a transport failure it is dropped and the next command reconnects.
 #[derive(Default)]
-pub struct Connection(Option<Client>, bool);
+pub struct Connection(Option<Client>, bool, bool);
 
 impl Connection {
     pub async fn execute(&mut self, ep: &Endpoint, cmd: &str, args: Option<Value>) -> Result<Value> {
@@ -157,9 +162,15 @@ impl Connection {
             c.drain().await;
         }
         self.1 |= client.as_ref().is_some_and(|c| c.off);
+        self.2 |= client.as_mut().is_some_and(|c| std::mem::take(&mut c.unplugged));
         let reply = reply.map_err(|_| anyhow::anyhow!("QEMU did not answer {cmd} in time"))??;
         self.0 = client;
         reply.map_err(|e| anyhow::anyhow!("{cmd}: {e}"))
+    }
+
+    /// Whether a device has gone, or its memory has changed, since the last time this was asked.
+    pub fn unplugged(&mut self) -> bool {
+        std::mem::take(&mut self.2)
     }
 
     /// Of a QEMU that has ended: whether it said that it was being switched off.

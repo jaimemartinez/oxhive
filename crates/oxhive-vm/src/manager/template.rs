@@ -159,7 +159,7 @@ impl Manager {
         let vms: Vec<Vm> = self.entries().iter().map(|e| e.vm()).collect();
         let files = vms.iter().find(|v| v.id == id).and_then(|v| self.disk_files(v).ok()).unwrap_or_default();
         // Those in other locations are not looked at, because they may be absent.
-        let recorded = |v: &&Vm| v.id != id && v.disks.iter().any(|d| d.place.as_ref().is_some_and(|p| p.base == Some(id)));
+        let recorded = |v: &&Vm| v.id != id && v.every_disk().any(|(_, d)| d.place.as_ref().is_some_and(|p| p.base == Some(id)));
         let mut out: Vec<u32> = vms.iter().filter(recorded).map(|v| v.id).collect();
         // Both forms are understood, relative and absolute. If it is gone, it is nobody's.
         let is_ours = |base: &PathBuf| {
@@ -224,6 +224,9 @@ impl Manager {
             return Err(Error::bad("A machine without disks cannot be a template"));
         }
         self.require_unlinked(id)?;
+        if template {
+            vm.require_no_devices("Templates do not start")?;
+        }
         let mut vm = Vm { template, next: None, ..vm };
         if template {
             self.cancel_autostart(id);
@@ -276,7 +279,7 @@ impl Manager {
     pub(super) async fn adopt_new(self: &Arc<Self>, dir: Building, vm: Vm, id: Option<u32>) -> Result<u32> {
         let _guard = self.create.lock().await;
         let id = self.pick_new_id(id)?;
-        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, ..vm };
+        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, devices: vec![], detached: vec![], ..vm };
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;
@@ -326,7 +329,7 @@ impl Manager {
         for (i, d) in disks.iter_mut().enumerate() {
             let same = d.place.as_ref().map(|p| p.location.clone());
             let location = storage::choice(&new.locations, i).cloned().unwrap_or(same);
-            let mut file = self.allot(&dir.0, i, &settings.name, d.size_gib, location.as_deref()).await?;
+            let mut file = self.allot(&dir.0, old.number(i), &settings.name, d.size_gib, location.as_deref()).await?;
             if new.linked && let Some(p) = &mut file.place {
                 p.base = Some(id);
             }

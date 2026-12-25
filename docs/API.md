@@ -58,7 +58,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /vms/{id}` | A machine: settings, state and use | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}` | Configure machine `id` | Administrator of the machine | `?` [UpdateWhen](#updatewhen), [Settings](#settings) | `202`, a task |
 | `DELETE /vms/{id}` | Delete machine `id` | Administrator of the machine |  | `202`, a task |
-| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `suspend`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/trim` | Release the unused space of machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/clone` | Copy machine `id` to `name` | Administrator of all | [NewClone](#newclone) | `202`, a task |
 | `POST /vms/{id}/clone/cancel` | Cancel the copy of machine `id` | Administrator of the machine |  | `204` |
@@ -72,6 +72,11 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/disks` | Add a disk to machine `id` | Administrator of the machine | [NewDisk](#newdisk) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/resize` | Grow disk `index` of machine `id` | Administrator of the machine | [Resize](#resize) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/move` | Move disk `index` of machine `id` to another location | Administrator of the machine | [Move](#move) | `202`, a task |
+| `POST /vms/{id}/disks/{index}/detach` | Detach disk `index` of machine `id` | Administrator of the machine | [Detach](#detach) | `202`, a task |
+| `POST /vms/{id}/detached/{index}/attach` | Attach the detached disk `index` of machine `id` | Administrator of the machine | [Attach](#attach) | `202`, a task |
+| `DELETE /vms/{id}/detached/{index}` | Delete the detached disk `index` of machine `id` | Administrator of the machine |  | `202`, a task |
+| `POST /vms/{id}/changes/check` | What would change now with those settings, and what would wait for the next start and why | Administrator of the machine | [Settings](#settings) | `200` |
+| `PUT /vms/{id}/disc` | Change the disc of machine `id` | Administrator of the machine | [Disc](#disc) | `202`, a task |
 | `POST /vms/{id}/move/cancel` | Cancel moving a disk of machine `id` | Administrator of the machine |  | `204` |
 | `GET /vms/{id}/snapshots` | The snapshots of a machine. `automatic` are those made by a rule, which deletes them | Viewer of the machine |  | `200` |
 | `GET /snapshot-rule` | When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted | Viewer, with what they see |  | `200` |
@@ -80,9 +85,11 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /vms/{id}/snapshot-rule` | The same for one machine, and when its last one was made and its next one will be | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}/snapshot-rule` | Give the machine a rule of its own, or none to follow the general one | Administrator of the machine | [OwnSnapshotRule](#ownsnapshotrule) | `202`, a task |
 | `POST /vms/{id}/snapshot-rule/preview` | The same for one machine | Administrator of the machine | [SnapshotRule](#snapshotrule) | `200` |
+| `GET /vms/{id}/memory` | Of a machine that runs, why it cannot be suspended. Of a suspended one, since when, what its memory takes up and why it cannot go on with it | Viewer of the machine |  | `200` |
+| `DELETE /vms/{id}/memory` | Forget the memory of a suspended machine: it will start from its disks, as after a power cut | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/snapshots` | Create snapshot `name` of machine `id` | Operator of the machine | [NewSnapshot](#newsnapshot) | `202`, a task |
 | `DELETE /vms/{id}/snapshots/{name}` | Delete snapshot `name` of machine `id` | Operator of the machine |  | `202`, a task |
-| `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine | `?` [Return](#return) | `202`, a task |
 | `POST /vms/{id}/backups` | Back up machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/backups/cancel` | Cancel the backup of machine `id` | Operator of the machine |  | `204` |
 | `PUT /vms/{id}/backups/policy` | Change how long the backups of machine `id` stay | Administrator of the machine | [OneRule](#onerule) | `202`, a task |
@@ -407,6 +414,12 @@ What the browser gives when a passkey is used. Everything in base64url.
 | `signature` | text | Required. |
 | `user_handle` | text or null | What the device calls the user, if it says it. |
 
+### Attach
+
+| Field | Type | |
+|---|---|---|
+| `to` | number or null | Another machine of this node. Without it, the one it was in. |
+
 ### Autostart
 
 Start together with the node.
@@ -568,6 +581,12 @@ Where to copy the backups, as somebody writes it.
 | `opens` | text or null | Passphrase or recovery key of the repository that is already there. |
 | `keep` | [Keep](#keep) or null | How many copies stay of what is deleted here; null keeps all of them. |
 
+### Detach
+
+| Field | Type | |
+|---|---|---|
+| `sure` | yes or no | Even if the system of the machine says that it is using it. |
+
 ### DirectoryKind
 
 - `active`: Active Directory, or Samba in its place.
@@ -600,6 +619,13 @@ What to try, before saving it.
 |---|---|---|
 | `settings` | [DirectorySettings](#directorysettings) | Required. |
 | `person` | text | Somebody to look for, without their password. |
+
+### Disc
+
+| Field | Type | |
+|---|---|---|
+| `iso` | text or null | Required. Null to leave the drive empty. |
+| `force` | yes or no | Take out the one there is even if the system of the machine is using it. |
 
 ### Disks
 
@@ -980,6 +1006,7 @@ To create an encrypted repository where there is none. The recovery key is given
 | Field | Type | |
 |---|---|---|
 | `name` | text | Required. |
+| `memory` | yes or no | With its memory too, to return to it running. Only of a running machine. |
 
 ### NewToken
 
@@ -1305,6 +1332,12 @@ What a machine gets of its node when others want the same. It changes at any tim
 | `new_address` | yes or no | Gives it a network address of its own instead of the one it had. |
 | `locations` | list of text or null | One for all the disks or one for each; if empty, where they were. |
 
+### Return
+
+| Field | Type | |
+|---|---|---|
+| `memory` | yes or no | To the memory that it had too: it goes on running from that moment. |
+
 ### ReturnTo
 
 | Field | Type | |
@@ -1542,12 +1575,13 @@ What system it carries, as far as its virtual processor has to know.
 ### UpdateAt
 
 - `next-start`
+- `now`
 
 ### UpdateWhen
 
 | Field | Type | |
 |---|---|---|
-| `at` | [UpdateAt](#updateat) or null | `next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. |
+| `at` | [UpdateAt](#updateat) or null | `next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. `now` changes at once what can be, and only what is left waits: `POST /vms/{id}/changes/check` says which is which. |
 
 ### UsageRange
 

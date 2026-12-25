@@ -353,7 +353,7 @@ impl Manager {
         go.truncate(enough.map_or(go.len(), |n| n + 1));
         let freed = freed.map(|f| go.len().checked_sub(1).map_or(0, |n| f[n]));
         if old.is_none() {
-            eprintln!("Warning: no automatic snapshot of machine {} is made until there is room: only {} GiB are free in {place}", vm.id, free >> 30);
+            eprintln!("Warning: no automatic snapshot of machine {} is made until there is room: only {:.1} GiB are free in {place}", vm.id, free as f64 / (1u64 << 30) as f64);
         }
         let w = Waiting { since: old.map_or_else(now, |o| o.0.since), place, free, go, freed, enough: enough.is_some(), by_hand };
         self.snaps.waiting.lock().unwrap().insert(uid.into(), (w, Instant::now()));
@@ -371,7 +371,7 @@ impl Manager {
 
     /// Whether one can be made now. If it does not fit, what the rule does not want goes first, which
     /// is nothing that was not going to go; and if that is not enough, it is said and nothing is made.
-    async fn has_room(&self, e: &Entry, uid: &str, keep: &Keep) -> Result<bool> {
+    async fn room_for_one(&self, e: &Entry, uid: &str, keep: &Keep) -> Result<bool> {
         if self.no_room(&e.vm()).await?.is_none() {
             self.snaps.waiting.lock().unwrap().remove(uid);
             return Ok(true);
@@ -440,7 +440,7 @@ impl Manager {
                     continue;
                 }
                 let id = e.vm().id;
-                match self.has_room(&e, &uid, &keep).await {
+                match self.room_for_one(&e, &uid, &keep).await {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(err) => {
@@ -588,7 +588,7 @@ mod tests {
         let full = |short: u64| *m.snaps.pretend.lock().unwrap() = Some(("the data folder".into(), 1 << 30, short));
         // The oldest one keeps 8 MiB that the ones after it do not have.
         full(12 << 20);
-        assert!(!m.has_room(&e, &uid, &Keep::last(3)).await.unwrap());
+        assert!(!m.room_for_one(&e, &uid, &Keep::last(3)).await.unwrap());
         assert_eq!(names(m).await, ["mine".to_string(), name(2), name(3), name(4)], "its rule did not want the first one");
         let w = m.snapshot_rule_view(100).await.unwrap()["waiting"].clone();
         assert_eq!((&w["go"], &w["enough"], &w["by_hand"]), (&json!([name(2), name(3)]), &json!(true), &json!(1)), "{w}");
@@ -599,12 +599,12 @@ mod tests {
         // Not everything can be solved by deleting them, and the newest one is never offered.
         m.snaps.waiting.lock().unwrap().clear();
         full(1 << 40);
-        assert!(!m.has_room(&e, &uid, &Keep::last(3)).await.unwrap());
+        assert!(!m.room_for_one(&e, &uid, &Keep::last(3)).await.unwrap());
         let w = m.snapshot_rules_view().unwrap()["waiting"]["100"].clone();
         assert_eq!((&w["go"], &w["enough"]), (&json!([name(2), name(3)]), &json!(false)));
         // With room again, nobody has to say anything.
         *m.snaps.pretend.lock().unwrap() = None;
-        m.has_room(&e, &uid, &Keep::last(3)).await.unwrap();
+        m.room_for_one(&e, &uid, &Keep::last(3)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

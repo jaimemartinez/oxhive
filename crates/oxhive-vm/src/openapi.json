@@ -143,6 +143,19 @@
         ],
         "type": "object"
       },
+      "Attach": {
+        "properties": {
+          "to": {
+            "description": "Another machine of this node. Without it, the one it was in.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Autostart": {
         "description": "Start together with the node.",
         "properties": {
@@ -630,6 +643,15 @@
         ],
         "type": "object"
       },
+      "Detach": {
+        "properties": {
+          "sure": {
+            "description": "Even if the system of the machine says that it is using it.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "DirectoryKind": {
         "enum": [
           "active",
@@ -729,6 +751,25 @@
         },
         "required": [
           "settings"
+        ],
+        "type": "object"
+      },
+      "Disc": {
+        "properties": {
+          "force": {
+            "description": "Take out the one there is even if the system of the machine is using it.",
+            "type": "boolean"
+          },
+          "iso": {
+            "description": "Null to leave the drive empty.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "iso"
         ],
         "type": "object"
       },
@@ -1803,6 +1844,10 @@
       },
       "NewSnapshot": {
         "properties": {
+          "memory": {
+            "description": "With its memory too, to return to it running. Only of a running machine.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           }
@@ -2598,6 +2643,15 @@
         },
         "type": "object"
       },
+      "Return": {
+        "properties": {
+          "memory": {
+            "description": "To the memory that it had too: it goes on running from that moment.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "ReturnTo": {
         "properties": {
           "version": {
@@ -3269,7 +3323,8 @@
       },
       "UpdateAt": {
         "enum": [
-          "next-start"
+          "next-start",
+          "now"
         ],
         "type": "string"
       },
@@ -3284,7 +3339,7 @@
                 "type": "null"
               }
             ],
-            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting."
+            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. `now` changes at once what can be, and only what is left waits: `POST /vms/{id}/changes/check` says which is which."
           }
         },
         "type": "object"
@@ -6561,6 +6616,7 @@
                 "shutdown",
                 "reset",
                 "pause",
+                "suspend",
                 "resume",
                 "reboot"
               ],
@@ -9843,7 +9899,7 @@
             }
           },
           {
-            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting.",
+            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. `now` changes at once what can be, and only what is left waits: `POST /vms/{id}/changes/check` says which is which.",
             "in": "query",
             "name": "at",
             "required": false,
@@ -10057,6 +10113,48 @@
         ]
       }
     },
+    "/vms/{id}/changes/check": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Settings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What would change now with those settings, and what would wait for the next start and why",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/clone": {
       "post": {
         "description": "Needs: Administrator of all",
@@ -10187,6 +10285,144 @@
         ]
       }
     },
+    "/vms/{id}/detached/{index}": {
+      "delete": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete the detached disk `index` of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/detached/{index}/attach": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Attach"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Attach the detached disk `index` of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/disc": {
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Disc"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the disc of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/disks": {
       "post": {
         "description": "Needs: Administrator of the machine",
@@ -10226,6 +10462,58 @@
           }
         },
         "summary": "Add a disk to machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/disks/{index}/detach": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Detach"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Detach disk `index` of machine `id`",
         "tags": [
           "Machines"
         ]
@@ -10549,6 +10837,70 @@
         ]
       }
     },
+    "/vms/{id}/memory": {
+      "delete": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Forget the memory of a suspended machine: it will start from its disks, as after a power cut",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Of a machine that runs, why it cannot be suspended. Of a suspended one, since when, what its memory takes up and why it cannot go on with it",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/metrics": {
       "get": {
         "description": "Needs: Viewer of the machine",
@@ -10754,6 +11106,7 @@
                 "shutdown",
                 "reset",
                 "pause",
+                "suspend",
                 "resume",
                 "reboot"
               ],
@@ -10776,7 +11129,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot`",
+        "summary": "Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `suspend`, `resume`, `reboot`",
         "tags": [
           "Machines"
         ]
@@ -11284,6 +11637,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "To the memory that it had too: it goes on running from that moment.",
+            "in": "query",
+            "name": "memory",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

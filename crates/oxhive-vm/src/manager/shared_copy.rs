@@ -148,6 +148,9 @@ impl Manager {
         if vm.template {
             return Some("It is a template".into());
         }
+        if !vm.detached.is_empty() {
+            return Some("It has detached disks, which would stay on this node: attach them or delete them".into());
+        }
         if vm.disks.is_empty() {
             return Some("It has no disks in a shared storage location".into());
         }

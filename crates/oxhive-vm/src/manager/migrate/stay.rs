@@ -101,7 +101,7 @@ impl Manager {
 
     /// QEMU has written everything and closed them. On a network drive, also what this computer
     /// had not sent yet.
-    pub(super) async fn sync_shared(&self, vm: &Vm) -> anyhow::Result<()> {
+    pub(in crate::manager) async fn sync_shared(&self, vm: &Vm) -> anyhow::Result<()> {
         let files = self.disk_files(vm).map_err(plain)?;
         blocking(move || files.iter().try_for_each(|f| sync_file(f))).await
     }

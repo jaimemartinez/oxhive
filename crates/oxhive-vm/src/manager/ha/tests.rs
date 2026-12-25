@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::manager::backup::tests::Lab;
+use crate::devices::with_a_device;
 use crate::manager::backup::{Job, Occupied};
 use crate::model::{Bus, NewDisk};
 
@@ -120,6 +121,11 @@ async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     assert!(state(m)["until"].is_null() && state(m)["marked"] == false && m.entry(VM).unwrap().runtime().is_some());
     m.stop(VM).await.unwrap();
     assert!(said(m.ha_mark(VM, None, 3).await).contains("closed"));
+    // Another node does not have its devices.
+    let without = m.entry(VM).unwrap().vm();
+    m.save(&m.entry(VM).unwrap(), with_a_device(&without)).unwrap();
+    assert!(said(m.ha_mark(VM, None, 4).await).contains("DataTraveler (drive)"));
+    m.save(&m.entry(VM).unwrap(), without).unwrap();
     m.ha_mark(VM, None, 4).await.unwrap();
     assert!(state(m)["marked"] == true && state(m)["epoch"] == 4 && state(m)["state"] == "off", "{}", state(m));
 

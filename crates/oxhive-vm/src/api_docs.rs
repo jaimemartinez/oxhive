@@ -48,6 +48,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /networks/talks", "Who talks to whom, and how much. It is counted from the first question until a minute after the last one"),
     ("GET /modules", "The modules, as the supervisor sees them"),
     ("GET /drives", "The drives of the node and how they are, with the reason when it is not known"),
+    ("GET /devices", "The USB devices and the cards of the node: what each one is, where it is, the machine that has it, and why it cannot be given if it cannot"),
     ("GET /logs", "The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read"),
     ("GET /logs/report", "A text with the state and the logs of the node to send to somebody, without passwords, names or addresses"),
     ("GET /updates", "The installed version of Oxhive, the one that is ready and the last update, step by step"),
@@ -75,7 +76,10 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /vms/{id}/snapshot-rule", "The same for one machine, and when its last one was made and its next one will be"),
     ("PUT /vms/{id}/snapshot-rule", "Give the machine a rule of its own, or none to follow the general one"),
     ("POST /vms/{id}/snapshot-rule/preview", "The same for one machine"),
+    ("GET /vms/{id}/memory", "Of a machine that runs, why it cannot be suspended. Of a suspended one, since when, what its memory takes up and why it cannot go on with it"),
+    ("DELETE /vms/{id}/memory", "Forget the memory of a suspended machine: it will start from its disks, as after a power cut"),
     ("GET /vms/{id}/screen", "What the machine has on screen, as a PNG image"),
+    ("POST /vms/{id}/changes/check", "What would change now with those settings, and what would wait for the next start and why"),
     ("POST /vms/{id}/migrate/check", "Whether the machine could move to another node, and what is against it"),
     ("GET /nodes", "The paired nodes and the migrations"),
     ("GET /fleet", "What is known now of the paired nodes, without waiting for them"),
@@ -136,7 +140,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Other sites", &["/sites", "/plans"]),
     ("Images", &["/isos", "/imports", "/downloads"]),
     ("Storage and networks", &["/storage", "/networks"]),
-    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
+    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/devices", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
     ("Capacity and costs", &["/advice"]),
     ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
@@ -364,7 +368,7 @@ impl Code {
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
         for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("devices.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

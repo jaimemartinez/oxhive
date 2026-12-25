@@ -1889,6 +1889,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxhive-devices"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "oxhive-far"
 version = "0.1.0"
 dependencies = [
@@ -2056,6 +2067,7 @@ dependencies = [
  "oxhive-advice",
  "oxhive-backup",
  "oxhive-box",
+ "oxhive-devices",
  "oxhive-far",
  "oxhive-files",
  "oxhive-net",

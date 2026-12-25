@@ -9,7 +9,7 @@ use oxhive_far::{Far, Keys, May, tls};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,13 @@ struct Cable {
     breaks: AtomicU64,
     down: AtomicBool,
     passed: AtomicU64,
+    /// Of those, what came from the storage.
+    came: AtomicU64,
     broken: AtomicU64,
+    /// One byte of each so many that go there changes on the way. 0 is none.
+    flips: AtomicU64,
+    /// Milliseconds that everything takes in each direction.
+    delay: AtomicU64,
 }
 
 fn cable(to: SocketAddr) -> (SocketAddr, Arc<Cable>) {
@@ -36,8 +42,20 @@ fn cable(to: SocketAddr) -> (SocketAddr, Arc<Cable>) {
             // Not always at the same point, and also inside an answer.
             let luck = blake3::hash(&(n as u64).to_le_bytes()).as_bytes()[..8].iter().fold(0u64, |a, b| a << 8 | u64::from(*b));
             let count = Arc::new(AtomicU64::new(0));
-            for (mut a, mut b) in [(near.try_clone().unwrap(), far.try_clone().unwrap()), (far, near)] {
+            for (back, (mut a, b)) in [(near.try_clone().unwrap(), far.try_clone().unwrap()), (far, near)].into_iter().enumerate() {
                 let (state, count) = (state.clone(), count.clone());
+                let _ = b.set_nodelay(true);
+                let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+                let mut out = b.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    for (at, part) in rx {
+                        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                        if out.write_all(&part).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = out.shutdown(Shutdown::Write);
+                });
                 std::thread::spawn(move || {
                     // Also those that were open before.
                     let breaks = |sum: u64| match state.breaks.load(SeqCst) { 0 => false, most => sum > luck % most };
@@ -45,16 +63,20 @@ fn cable(to: SocketAddr) -> (SocketAddr, Arc<Cable>) {
                     while let Ok(n @ 1..) = a.read(&mut buf) {
                         let sum = count.fetch_add(n as u64, SeqCst) + n as u64;
                         state.passed.fetch_add(n as u64, SeqCst);
+                        let flips = state.flips.load(SeqCst);
+                        if flips > 0 && back == 0 && (sum - n as u64) / flips != sum / flips {
+                            buf[n / 2] ^= 4;
+                        }
+                        state.came.fetch_add(n as u64 * back as u64, SeqCst);
                         if state.down.load(SeqCst) || breaks(sum) {
                             state.broken.fetch_add(1, SeqCst);
                             let _ = (a.shutdown(Shutdown::Both), b.shutdown(Shutdown::Both));
                             return;
                         }
-                        if b.write_all(&buf[..n]).is_err() {
+                        if tx.send((Instant::now() + Duration::from_millis(state.delay.load(SeqCst)), buf[..n].to_vec())).is_err() {
                             break;
                         }
                     }
-                    let _ = b.shutdown(Shutdown::Write);
                 });
             }
         }
@@ -220,6 +242,57 @@ fn with_a_key_that_adds_nobody_deletes() {
     assert!(try_key(&adds).is_err());
 }
 
+/// As some storages behave: one looks for what must not be there and says that it is missing, and
+/// one ignores the condition without a word.
+#[test]
+fn storages_without_conditional_writes_serve_too() {
+    use axum::{Router, extract::Request, http::{Method, StatusCode}, middleware::{Next, from_fn}, response::IntoResponse};
+    for ignores in [false, true] {
+        let d = Dir::new("far-odd");
+        std::fs::create_dir_all(&d.0).unwrap();
+        let keys = Keys::open(&d.0.join("far")).unwrap();
+        let k = keys.add("copies", May::All, None).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let (port, root) = (l.local_addr().unwrap().port(), d.0.join("far"));
+        let odd = from_fn(move |req: Request, next: Next| {
+            let file = root.join(req.uri().path().trim_start_matches('/'));
+            async move {
+                if req.method() == Method::PUT && req.headers().contains_key("if-none-match") {
+                    assert!(req.headers().contains_key("x-amz-checksum-sha256"));
+                    if ignores {
+                        let _ = std::fs::remove_file(&file);
+                    } else if !file.exists() {
+                        return (StatusCode::NOT_FOUND, "<Error><Code>NoSuchKey</Code></Error>").into_response();
+                    }
+                }
+                next.run(req).await
+            }
+        });
+        let app = Router::new().fallback(oxhive_far::handle).with_state(Far::new(keys)).layer(odd);
+        rt.spawn(async move { axum::serve(l, app).await });
+        let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, ca: None };
+        assert!(try_key(&bucket).unwrap().deletes);
+        let place = d.0.join("place.json");
+        std::fs::write(&place, serde_json::to_vec(&bucket).unwrap()).unwrap();
+        // Two at once: at most one believes that it made it, and what is there is of that one.
+        let one = |name: &'static str| {
+            let place = place.clone();
+            std::thread::spawn(move || Repo::create_encrypted(&place, &secret(name), &recovery().0, CHEAP).is_ok())
+        };
+        let (x, y) = (one("x"), one("y"));
+        let made = [("x", x.join().unwrap()), ("y", y.join().unwrap())];
+        assert!(made.iter().filter(|m| m.1).count() <= 1, "{ignores}: {made:?}");
+        let who = made.iter().find(|m| m.1).map_or_else(|| ["x", "y"].into_iter().find(|n| Repo::open_existing(&place, Some(&secret(n))).is_ok()).unwrap(), |m| m.0);
+        let (a, b) = (encrypted(&d.0.join("here"), "a"), Repo::open_existing(&place, Some(&secret(who))).unwrap());
+        let data = noise(5, 15);
+        save_as(&a, "100", &data);
+        let copy = sync(&a, &b).unwrap().copied.remove(0);
+        assert!(verify(&b, &copy.id) == 0 && b.read_all(&copy.disks[0]).unwrap() == data);
+        assert_eq!(sync(&a, &b).unwrap().already, 1);
+    }
+}
+
 /// Connections that break everywhere, many times: in the end everything is there, and at no moment
 /// was there a backup that is not whole.
 #[test]
@@ -266,24 +339,221 @@ fn it_goes_on_from_where_it_was() {
     let before = lab.cable.passed.load(SeqCst);
     let s = sync(&a, &b).unwrap();
     let passed = lab.cable.passed.load(SeqCst) - before;
+    // 40 chunks and their index. None that is there goes again: only those that were halfway, which
+    // are not counted as being there. The rest is the list of what there is.
     println!("{there} chunks were there, and {} MiB more went", passed >> 20);
     assert!(passed < (41 - there as u64 + 3) << 20, "{passed}");
     assert_eq!(b.read_all(&s.copied[0].disks[0]).unwrap(), data);
 }
 
+/// The program itself, which can be killed, at a port that it keeps.
+struct Server(std::process::Child);
+
+impl Server {
+    fn new(dir: &Path, port: u16) -> Self {
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_oxhive-far")).arg("--dir").arg(dir).args(["serve", "--plain-http", "--listen", &format!("127.0.0.1:{port}")])
+            .stdout(std::process::Stdio::null()).spawn().unwrap();
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it does not listen");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Self(child)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = (self.0.kill(), self.0.wait());
+    }
+}
+
+/// Not a test: the process that the next one kills. It sends what is missing, and ends.
 #[test]
-fn it_never_goes_faster_than_it_was_told() {
-    let lab = Lab::new("slow");
-    let here = Dir::new("far-slow-here");
+#[ignore = "only run by the one that kills it"]
+fn child_that_sends() {
+    let Some(dir) = std::env::var_os("OXHIVE_TEST_SENDS").map(PathBuf::from) else { return };
+    let to = Repo::open_existing(&dir.join("place.json"), Some(&secret("b"))).unwrap();
+    sync(&encrypted(&dir, "a"), &to).unwrap();
+}
+
+/// Both sides, by turns, with `kill -9`. At no moment is there a backup that is not whole.
+#[test]
+fn killed_at_any_moment_on_either_side_it_loses_nothing() {
+    let d = Dir::new("far-killed");
+    let (here, there) = (d.0.join("here"), d.0.join("there"));
+    std::fs::create_dir_all(&here).unwrap();
+    let k = Keys::open(&there).unwrap().add("copies", May::Add, None).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut server = Server::new(&there, port);
+    let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: Some(20 << 10), ca: None };
+    std::fs::write(here.join("place.json"), serde_json::to_vec(&bucket).unwrap()).unwrap();
+    drop(Repo::create_encrypted(&here.join("place.json"), &secret("b"), &recovery().0, CHEAP).unwrap());
+    let a = encrypted(&here, "a");
+    let far = there.join("copies/node");
+    let mut all = vec![];
+    let (mut client, mut storage, mut late) = (0, 0, 0);
+    for turn in 0..30u64 {
+        let data = noise(8, 900 + turn);
+        all.push((save_as(&a, &format!("{}", 100 + turn), &data).id, data));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).args(["child_that_sends", "--exact", "--ignored"]).env("OXHIVE_TEST_SENDS", &here)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let (before, start) = (chunks_in(&far), Instant::now());
+        while chunks_in(&far) == before && child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(turn * 13));
+        late += u32::from(child.try_wait().unwrap().is_some());
+        if turn % 2 == 0 {
+            client += 1;
+            let _ = (child.kill(), child.wait());
+        } else {
+            storage += 1;
+            drop(server);
+            std::thread::sleep(Duration::from_millis(turn * 20));
+            server = Server::new(&there, port);
+            // It waited for it, and ends by itself.
+            assert!(child.wait().unwrap().success(), "turn {turn}");
+            assert_eq!(std::fs::read_dir(there.join("copies/.tmp")).unwrap().count(), 0, "turn {turn}: what was arriving is deleted");
+        }
+        let direct = Repo::open_existing(&far, Some(&secret("b"))).unwrap();
+        let (list, bad) = direct.list().unwrap();
+        assert!(bad.is_empty(), "turn {turn}: {bad:?}");
+        for l in list.iter().rev().take(3) {
+            assert_eq!(verify(&direct, &l.backup.id), 0, "turn {turn}: one that is not whole was listed");
+        }
+    }
+    println!("{client} deaths of who sends, {storage} of who keeps, {late} when all was sent");
+    assert!(late < 10, "nearly always in the middle");
+    let to = Repo::open_existing(&here.join("place.json"), Some(&secret("b"))).unwrap();
+    sync(&a, &to).unwrap();
+    let list = to.list().unwrap().0;
+    assert_eq!(list.len(), all.len());
+    for (id, data) in &all {
+        let owner = &a.get(id).unwrap().meta.owner;
+        let copy = list.iter().find(|l| l.backup.meta.owner == *owner).unwrap();
+        assert_eq!(&to.read_all(&copy.backup.disks[0]).unwrap(), data, "{owner}");
+    }
+}
+
+/// Without HTTPS, what a bad cable changes is noticed on the other side and sent again.
+#[test]
+fn what_changes_on_the_way_is_not_kept() {
+    let lab = Lab::new("flips");
+    let here = Dir::new("far-flips-here");
+    let (a, b) = (encrypted(&here.0, "a"), Repo::create_encrypted(&lab.place(May::Add), &secret("b"), &recovery().0, CHEAP).unwrap());
+    let data = noise(40, 12);
+    save_as(&a, "100", &data);
+    lab.cable.flips.store(3_000_017, SeqCst);
+    let mut tries = 0;
+    while let Err(e) = sync(&a, &b) {
+        tries += 1;
+        println!("{e:#}");
+        assert!(tries < 40);
+    }
+    lab.cable.flips.store(0, SeqCst);
+    println!("{tries} failed tries");
+    let l = b.list().unwrap().0.remove(0).backup;
+    assert_eq!((verify(&b, &l.id), b.read_all(&l.disks[0]).unwrap() == data), (0, true));
+    assert!(!lab.there().join("damaged").exists());
+}
+
+/// Its space ends halfway. That is said, nothing is half there, and it goes on when there is more.
+#[test]
+fn a_full_storage_says_so_and_goes_on_later() {
+    let lab = Lab::new("full");
+    let here = Dir::new("far-full-here");
+    let (a, b) = (encrypted(&here.0, "a"), Repo::create_encrypted(&lab.place(May::Add), &secret("b"), &recovery().0, CHEAP).unwrap());
+    let data = noise(40, 13);
+    save_as(&a, "100", &data);
+    let file = lab.d.0.join("far/keys.json");
+    let good = std::fs::read(&file).unwrap();
+    let mut keys: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    keys.as_array_mut().unwrap().iter_mut().for_each(|k| k["most_gib"] = 0.into());
+    let e = a.sync(&b, &Selection::default(), &mut |s| { if s.done == 20 << 20 { std::fs::write(&file, keys.to_string()).unwrap(); } Ok(()) }).unwrap_err();
+    assert!(format!("{e:#}").contains("no space left"), "{e:#}");
+    let direct = Repo::open_existing(&lab.there(), Some(&secret("b"))).unwrap();
+    let there = chunks_in(&lab.there());
+    assert!(direct.list().unwrap().0.is_empty() && there >= 8, "{there}");
+    std::fs::write(&file, good).unwrap();
+    let s = sync(&a, &b).unwrap();
+    assert!(b.read_all(&s.copied[0].disks[0]).unwrap() == data);
+}
+
+/// The first header arrives and the last step does not.
+#[test]
+fn a_repository_that_was_being_created_is_finished_by_whoever_opens_it() {
+    let lab = Lab::new("created");
+    let place = lab.place(May::Add);
+    drop(Repo::create_encrypted(&place, &secret("b"), &recovery().0, CHEAP).unwrap());
+    std::fs::remove_file(lab.there().join("format.json")).unwrap();
+    assert!(Repo::open_existing(&place, Some(&secret("other"))).is_err() && !lab.there().join("format.json").exists());
+    let b = Repo::open_existing(&place, Some(&secret("b"))).unwrap();
+    save_as(&b, "100", &noise(2, 14));
+    let direct = Repo::open_existing(&lab.there(), Some(&secret("b"))).unwrap();
+    assert_eq!(verify(&direct, &direct.list().unwrap().0[0].backup.id), 0);
+}
+
+/// What passes through the cable, against what was asked for: in both directions, near and with
+/// 100 ms each way, with whole chunks and with some that compress to a few KiB.
+#[test]
+fn the_network_is_used_as_much_as_it_was_told() {
+    let mut bad = vec![];
+    for (name, limit, delay, small, chunks) in [("large, near", 2048, 0, false, 20), ("large, far", 2048, 100, false, 20), ("small, near", 512, 0, true, 450), ("small, far", 512, 100, true, 450)] {
+        // A computer that is busy with other things is not the limit's fault: the best of three.
+        let mut tries = 0;
+        let (there, back) = loop {
+            let s = speed_of(limit, delay, small, chunks);
+            println!("{name}: {:.0} % there and {:.0} % back of a limit of {limit} KiB/s", s.0, s.1);
+            tries += 1;
+            if s.0 > 105.0 || s.1 > 105.0 || s.0 >= 85.0 && s.1 >= 85.0 || tries == 3 {
+                break s;
+            }
+        };
+        bad.extend([there, back].into_iter().filter(|s| !(85.0..=105.0).contains(s)).map(|s| format!("{name}: {s:.0} %")));
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// In hundredths of the limit, there and back.
+fn speed_of(limit: u32, delay: u64, small: bool, chunks: usize) -> (f64, f64) {
+    let lab = Lab::new("speed");
+    let here = Dir::new("far-speed-here");
     let file = lab.d.0.join("slow.json");
-    std::fs::write(&file, serde_json::to_vec(&Bucket { limit: Some(4096), ..lab.bucket(May::All) }).unwrap()).unwrap();
+    std::fs::write(&file, serde_json::to_vec(&Bucket { limit: Some(limit), ..lab.bucket(May::All) }).unwrap()).unwrap();
     let (a, b) = (encrypted(&here.0, "a"), Repo::create_encrypted(&file, &secret("b"), &recovery().0, CHEAP).unwrap());
-    save_as(&a, "100", &noise(24, 7));
-    let start = Instant::now();
-    sync(&a, &b).unwrap();
-    let speed = 24.0 / start.elapsed().as_secs_f64();
-    println!("{speed:.2} MiB/s with a limit of 4");
-    assert!(speed < 4.4, "{speed}");
+    let mut data = noise(if small { 3 } else { chunks }, 7);
+    if small {
+        // 8 KiB of noise and the rest zeros.
+        data = data.chunks(8 << 10).take(chunks).flat_map(|c| [c, &[0; CHUNK - (8 << 10)][..]].concat()).collect();
+    }
+    save_as(&a, "100", &data);
+    lab.cable.delay.store(delay, SeqCst);
+    // Without the first moments, of locks and lists.
+    let counts = || (Instant::now(), lab.cable.passed.load(SeqCst), lab.cable.came.load(SeqCst));
+    let speed = |(from, all, came): (Instant, u64, u64), up: bool| {
+        let (now, all2, came2) = counts();
+        let bytes = if up { all2 - all - (came2 - came) } else { came2 - came };
+        bytes as f64 / 1024.0 / (now - from).as_secs_f64() / f64::from(limit) * 100.0
+    };
+    let (mut first, mut last) = (None, 0.0);
+    let copy = a.sync(&b, &Selection::default(), &mut |s| {
+        if s.total > 1 && s.done * 4 >= s.total {
+            last = speed(*first.get_or_insert_with(counts), true);
+        }
+        Ok(())
+    }).unwrap().copied.remove(0);
+    // What waits at the door of whoever is slow has passed the cable already, so only the whole is
+    // a true figure: until the last byte is taken.
+    let (first, mut got, mut same) = (counts(), 0, true);
+    b.restore(&copy.disks[0], &mut |at, part| {
+        same &= part == &data[at as usize..at as usize + part.len()];
+        got += part.len();
+        Ok(())
+    }).unwrap();
+    let back = speed(first, false);
+    assert!(same && got == data.len());
+    (last, back)
 }
 
 /// Two servers write and another cleans, all the time, on the same storage.
@@ -384,4 +654,50 @@ fn another_storage_understands_us() {
     b.delete(&copy.id).unwrap();
     std::thread::sleep(Duration::from_secs(2));
     println!("{:?} freed", b.clean().unwrap());
+}
+
+/// Only measures, and only says something with `--release` on a computer that does nothing else.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "only measures"]
+fn what_it_costs() {
+    const MIB: usize = 1024;
+    let used = || {
+        let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let f: Vec<&str> = s.rsplit_once(") ").unwrap().1.split(' ').collect();
+        (f[11].parse::<f64>().unwrap() + f[12].parse::<f64>().unwrap()) / 100.0
+    };
+    let time = |what: &str, f: &mut dyn FnMut()| {
+        let (start, cpu) = (Instant::now(), used());
+        f();
+        let (t, cpu) = (start.elapsed().as_secs_f64(), used() - cpu);
+        println!("{what}: {:.0} MiB/s, {:.2} s of processor for each GiB", MIB as f64 / t, cpu * 1024.0 / MIB as f64);
+    };
+    println!("load {}", std::fs::read_to_string("/proc/loadavg").unwrap().trim());
+    let d = Dir::new("far-costs");
+    let there = d.0.join("there");
+    let data = noise(MIB, 21);
+    let plain = Repo::open(&d.0.join("plain")).unwrap();
+    time("into a folder, without encrypting", &mut || _ = save_as(&plain, "100", &data));
+    let a = encrypted(&d.0.join("here"), "a");
+    time("into a folder, encrypted", &mut || _ = save_as(&a, "100", &data));
+    for (r, what) in [(&plain, "read back, not encrypted"), (&a, "read back, encrypted")] {
+        let b = r.list().unwrap().0.remove(0).backup;
+        time(what, &mut || r.restore(&b.disks[0], &mut |_, _| Ok(())).unwrap());
+    }
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let keys = Keys::open(&there).unwrap();
+    for limit in [None, Some(8), Some(40), Some(100)] {
+        let k = keys.add(&format!("copies{}", limit.unwrap_or(0)), May::All, None).unwrap();
+        let _server = Server::new(&there, port);
+        let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: limit.map(|l| l << 10), ca: None };
+        let file = d.0.join("place.json");
+        std::fs::write(&file, serde_json::to_vec(&bucket).unwrap()).unwrap();
+        let b = Repo::create_encrypted(&file, &secret("b"), &recovery().0, CHEAP).unwrap();
+        let name = limit.map_or("without limit".to_string(), |l| format!("with a limit of {l} MiB/s"));
+        let mut copy = None;
+        time(&format!("to the other server, {name}"), &mut || copy = sync(&a, &b).unwrap().copied.pop());
+        let copy = copy.unwrap();
+        time(&format!("and back, {name}"), &mut || b.restore(&copy.disks[0], &mut |_, _| Ok(())).unwrap());
+    }
 }

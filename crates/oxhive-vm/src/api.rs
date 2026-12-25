@@ -114,6 +114,11 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/disks", post(add_disk))
         .route("/vms/{id}/disks/{index}/resize", post(resize_disk))
         .route("/vms/{id}/disks/{index}/move", post(move_disk))
+        .route("/vms/{id}/disks/{index}/detach", post(detach_disk))
+        .route("/vms/{id}/detached/{index}/attach", post(attach_disk))
+        .route("/vms/{id}/detached/{index}", delete(delete_detached))
+        .route("/vms/{id}/changes/check", post(check_changes))
+        .route("/vms/{id}/disc", put(set_disc))
         .route("/vms/{id}/move/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_disk_move(id).map(|_| StatusCode::NO_CONTENT)))
         .route("/storage", get(users_api::storage).post(add_location))
         .route("/storage/pools", get(async |State(a): State<App>| a.manager.pools().await.map(Json)))
@@ -222,6 +227,7 @@ pub fn router(app: App) -> Router {
         .merge(advice::bridge())
         .merge(ha_api::bridge())
         .merge(crate::care::bridge())
+        .merge(crate::devices::bridge())
         .merge(crate::downloads::bridge())
         .merge(crate::logs::bridge())
         .merge(crate::updates::bridge())
@@ -253,6 +259,7 @@ pub fn router(app: App) -> Router {
         .route("/overview.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/overview.js"))))
         .route("/machines.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/machines.js"))))
         .route("/machine.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/machine.js"))))
+        .route("/change.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/change.js"))))
         .route("/settings.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/settings.js"))))
         .route("/arm.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/arm.js"))))
         .route("/downloads.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/downloads.js"))))
@@ -305,6 +312,7 @@ pub fn router(app: App) -> Router {
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
+        .route("/devices.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/devices.js"))))
         .route("/resources.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/resources.js"))))
         .route("/drives.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/drives.js"))))
         .route("/updates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/updates.js"))))
@@ -483,9 +491,9 @@ async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): J
     };
     let old = app.manager.machine_of(backup.clone()).await?;
     let (now, largest) = (app.manager.view(id)?, app.manager.largest_disks(id)?);
-    let wanted = || old.disks.iter().enumerate().filter(|(i, _)| p.disks.is_empty() || p.disks.contains(i));
+    let wanted = || old.every_disk().filter(|(n, _)| p.disks.is_empty() || p.disks.contains(n));
     // Those that the machine no longer has go back to where they were; the others stay where they are.
-    for (_, d) in wanted().filter(|(i, _)| *i >= now.disks()) {
+    for (_, d) in wanted().filter(|(n, _)| !now.has_disk(*n)) {
         users_api::check_location(d.place.as_ref().map(|p| p.location.as_str()))?;
     }
     let more = wanted().fold(0u64, |n, (i, d)| n.saturating_add(d.size_gib.saturating_sub(largest.get(i).copied().unwrap_or(0))));
@@ -861,7 +869,8 @@ async fn set_security(State(app): State<App>, Path(id): Path<u32>, Json(s): Json
 struct UpdateWhen {
     /// `next-start` keeps for the next start what cannot change while the machine runs. It has to be
     /// shut down and started from here: restarting from inside is not enough. The same settings it
-    /// has now forget what was waiting.
+    /// has now forget what was waiting. `now` changes at once what can be, and only what is left
+    /// waits: `POST /vms/{id}/changes/check` says which is which.
     at: Option<UpdateAt>,
 }
 
@@ -869,6 +878,7 @@ struct UpdateWhen {
 #[serde(rename_all = "kebab-case")]
 enum UpdateAt {
     NextStart,
+    Now,
 }
 
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(mut s): Json<Settings>) -> Result<Accepted> {
@@ -880,7 +890,6 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
     let (bound, step) = (Bound::on(&app, id), Step::settings(&s));
     bound.check_tags(&s.tags)?;
     bound.check(step)?;
-    let wait = matches!(q.at, Some(UpdateAt::NextStart));
     // Only those that whoever asks has just put: the others may be there without anybody accepting them.
     let new: Vec<_> = s.tags.iter().filter(|t| users_api::gives_access() && !now.settings().tags.contains(t)).cloned().collect();
     let auth = app.auth.clone();
@@ -890,7 +899,10 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
         bound.check_tags(&s.tags)?;
         let (left, before) = (s.tags.clone(), auth.clone());
         tokio::task::spawn_blocking(move || before.untag(id, &left)).await??;
-        let done = m.update(id, s, wait).await;
+        let done = match q.at {
+            Some(UpdateAt::Now) => m.change(id, s).await,
+            at => m.update(id, s, at.is_some()).await.map(|_| None),
+        };
         // The tags it has now decide, whoever else was changing them.
         let tags = m.view(id).map(|v| v.settings().tags.clone()).unwrap_or_default();
         let good = done.is_ok();
@@ -902,6 +914,30 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
         }).await??;
         done
     }))
+}
+
+async fn check_changes(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Json<Value>> {
+    let now = app.manager.view(id)?;
+    networks::check_protection(now.settings(), &s)?;
+    users_api::check_networks(&[now.settings()], &s)?;
+    app.manager.preview(id, s).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Disc {
+    /// Null to leave the drive empty.
+    #[serde(deserialize_with = "Option::deserialize")]
+    iso: Option<String>,
+    /// Take out the one there is even if the system of the machine is using it.
+    #[serde(default)]
+    force: bool,
+}
+
+async fn set_disc(State(app): State<App>, Path(id): Path<u32>, Json(d): Json<Disc>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    let action = if d.iso.is_some() { "change disc" } else { "eject disc" };
+    Ok(app.run(action, Some(id), |m| async move { m.set_disc(id, d.iso, d.force).await }))
 }
 
 async fn delete_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Accepted> {
@@ -916,11 +952,13 @@ async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) 
         "start" if app.manager.is_protected(id) => ha_api::start(&app, id),
         "start" => app.run("start", vm, |m| async move { m.start(id).await }),
         "start-menu" => app.run("start", vm, |m| async move { m.start_with_menu(id).await }),
+        "start-without-devices" if !app.manager.is_protected(id) => app.run("start without its devices", vm, |m| async move { m.start_without_devices(id).await }),
         "stop" => app.run("force stop", vm, |m| async move { m.stop(id).await }),
         "shutdown" => app.run("shut down", vm, |m| async move { m.shutdown(id).await }),
         "reboot" => app.run("restart", vm, |m| async move { m.reboot(id).await }),
         "reset" => app.run("reset", vm, |m| async move { m.command(id, "system_reset").await }),
         "pause" => app.run("pause", vm, |m| async move { m.command(id, "stop").await }),
+        "suspend" => app.run("suspend", vm, |m| async move { m.suspend(id).await }),
         "resume" => app.run("resume", vm, |m| async move { m.command(id, "cont").await }),
         _ => return Err(Error::not_found("Unknown action")),
     })
@@ -959,6 +997,56 @@ async fn resize_disk(
         let _turn = bound.turn(step).await?;
         m.resize_disk(id, index, b.size_gib).await
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Detach {
+    /// Even if the system of the machine says that it is using it.
+    #[serde(default)]
+    sure: bool,
+}
+
+async fn detach_disk(State(app): State<App>, Path((id, index)): Path<(u32, usize)>, Json(d): Json<Detach>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    Ok(app.run(&format!("detach disk {index}"), Some(id), |m| async move { m.detach_disk(id, index, d.sure).await }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attach {
+    /// Another machine of this node. Without it, the one it was in.
+    #[serde(default)]
+    to: Option<u32>,
+}
+
+async fn attach_disk(State(app): State<App>, Path((id, index)): Path<(u32, usize)>, Json(a): Json<Attach>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    let Some(to) = a.to.filter(|t| *t != id) else {
+        return Ok(app.run(&format!("attach disk {index}"), Some(id), |m| async move { m.attach_disk(id, index, None).await }));
+    };
+    let (me, gone) = (me(), || Error::not_found("That machine does not exist"));
+    // The same answer as if it were not there.
+    if !me.access.sees(to) || app.manager.view(to).is_err() {
+        return Err(gone());
+    }
+    if !me.access.may(crate::access::Permission::VmConfigure, crate::access::What::Machine(to)) {
+        return Err(Error { status: StatusCode::FORBIDDEN, message: format!("You may not change the disks of machine {to}") });
+    }
+    note("to", to);
+    // It is taken from what one project has and counted in that of the other.
+    let size = app.manager.largest_disks(id)?.get(index).copied().unwrap_or(0);
+    let (bound, step) = (Bound::on(&app, to), Step::AddDisk(size));
+    bound.check(step)?;
+    Ok(app.run(&format!("attach disk {index}"), Some(id), move |m| async move {
+        let _turn = bound.turn(step).await?;
+        m.attach_disk(id, index, Some(to)).await
+    }))
+}
+
+async fn delete_detached(State(app): State<App>, Path((id, index)): Path<(u32, usize)>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    Ok(app.run(&format!("delete detached disk {index}"), Some(id), |m| async move { m.delete_detached(id, index).await }))
 }
 
 // ---- Storage locations ----
@@ -1012,6 +1100,16 @@ async fn delete_unused(State(app): State<App>, Path((name, volume)): Path<(Strin
 #[derive(Deserialize)]
 struct NewSnapshot {
     name: String,
+    /// With its memory too, to return to it running. Only of a running machine.
+    #[serde(default)]
+    memory: bool,
+}
+
+#[derive(Deserialize)]
+struct Return {
+    /// To the memory that it had too: it goes on running from that moment.
+    #[serde(default)]
+    memory: bool,
 }
 
 async fn list_snapshots(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Vec<Snapshot>>> {
@@ -1024,12 +1122,12 @@ async fn create_snapshot(
     Json(b): Json<NewSnapshot>,
 ) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("create snapshot", Some(id), |m| async move { m.snapshot_create(id, &b.name).await }))
+    Ok(app.run("create snapshot", Some(id), |m| async move { if b.memory { m.snapshot_with_memory(id, &b.name).await } else { m.snapshot_create(id, &b.name).await } }))
 }
 
-async fn rollback_snapshot(State(app): State<App>, Path((id, name)): Path<(u32, String)>) -> Result<Accepted> {
+async fn rollback_snapshot(State(app): State<App>, Path((id, name)): Path<(u32, String)>, Query(q): Query<Return>) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("restore snapshot", Some(id), |m| async move { m.snapshot_rollback(id, &name).await }))
+    Ok(app.run("restore snapshot", Some(id), |m| async move { if q.memory { m.snapshot_return(id, &name).await } else { m.snapshot_rollback(id, &name).await } }))
 }
 
 async fn delete_snapshot(State(app): State<App>, Path((id, name)): Path<(u32, String)>) -> Result<Accepted> {

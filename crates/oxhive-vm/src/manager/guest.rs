@@ -30,6 +30,8 @@ pub(super) struct Guest {
     frozen: Arc<AtomicBool>,
     /// It is restarting: when it switches off, it is started again.
     pub(super) returning: AtomicBool,
+    /// Its clock stopped with it, and nobody has seen it right since.
+    late: Mutex<Option<Late>>,
     #[cfg(test)]
     pub(super) fake: Mutex<Option<Line>>,
 }
@@ -42,6 +44,16 @@ struct Seen {
     info: Info,
     /// When it said it.
     at: Option<Instant>,
+}
+
+#[derive(Clone, Serialize)]
+struct Late {
+    #[serde(skip)]
+    pid: u32,
+    /// Seconds that it was stopped.
+    seconds: u64,
+    /// When it went on.
+    at: u64,
 }
 
 /// A guest with its file systems at rest. It goes on when this is dropped, or after `HOLD`.
@@ -135,6 +147,9 @@ impl Entry {
         }
         let mut v = json!(s.info);
         v["state"] = json!(s.state);
+        if let Some(l) = self.guest.late.lock().unwrap().as_ref().filter(|l| l.pid == pid) {
+            v["late"] = json!(l);
+        }
         Some(v)
     }
 
@@ -189,7 +204,7 @@ impl Manager {
     // ---- Following every guest ----
 
     /// Looks at one guest. Bounded, whatever is inside.
-    async fn look(&self, e: &Entry) {
+    pub(super) async fn look(&self, e: &Entry) {
         // Its connection moves with it: nobody else should speak now.
         if e.require_here().is_err() {
             return;
@@ -260,6 +275,12 @@ impl Manager {
             }
         });
         futures_util::future::join_all(wait).await;
+    }
+
+    /// What its agent answers, if there is one.
+    pub(super) async fn ask_guest(&self, e: &Entry, what: &str, args: Option<Value>) -> Option<Value> {
+        let (ep, mut c) = e.agent(&self.vm_dir(e.vm().id)).await.ok()?;
+        c.call(&ep, what, args, QUICK).await.ok()
     }
 
     // ---- Shutting down ----
@@ -342,16 +363,46 @@ impl Manager {
 
     // ---- Small favours ----
 
-    /// The clock of a guest stops with it. One that was already right is left alone.
-    pub(super) async fn set_clock(&self, e: &Entry) {
+    /// The clock of a guest stops with it. One that was already right is left alone, and one that is
+    /// changed is read again.
+    pub(super) async fn set_clock(&self, e: &Entry) -> std::result::Result<(), String> {
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let Ok((ep, mut c)) = e.agent(&self.vm_dir(e.vm().id)).await else { return };
-        let Ok(there) = c.call(&ep, "guest-get-time", None, QUICK).await else { return };
-        if there.as_i64().is_some_and(|t| t.abs_diff(now().as_nanos() as i64) > 1_000_000_000)
-            && let Err(why) = agent::set_time(&mut c, &ep, now).await
-        {
-            eprintln!("The clock of machine {} could not be put right: {why}", e.vm().id);
+        let (ep, mut c) = e.agent(&self.vm_dir(e.vm().id)).await?;
+        for again in [true, true, false] {
+            let there = c.call(&ep, "guest-get-time", None, QUICK).await.map_err(|e| e.to_string())?;
+            if there.as_i64().is_some_and(|t| t.abs_diff(now().as_nanos() as i64) <= 1_000_000_000) {
+                return Ok(());
+            }
+            if again {
+                agent::set_time(&mut c, &ep, now).await.map_err(|e| e.to_string())?;
+                // Where `date` does it, nobody says when it has finished.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
         }
+        Err("its guest agent says that it did, and it is still wrong".into())
+    }
+
+    /// It has just gone on after `seconds` without running. Until its clock is known to be right it is
+    /// tried again, and the machine says so.
+    pub(super) fn follow_late_clock(self: &Arc<Self>, e: &Arc<Entry>, seconds: u64) {
+        let Some(pid) = e.runtime().map(|r| r.pid) else { return };
+        *e.guest.late.lock().unwrap() = Some(Late { pid, seconds, at: crate::tasks::now() });
+        let (this, e) = (self.clone(), e.clone());
+        tokio::spawn(async move {
+            let mut tries = 0;
+            while e.runtime().is_some_and(|r| r.pid == pid) {
+                match this.set_clock(&e).await {
+                    Ok(()) => {
+                        e.guest.late.lock().unwrap().take_if(|l| l.pid == pid);
+                        return;
+                    }
+                    Err(why) if tries == 5 => eprintln!("Warning: the clock of machine {} may be {seconds} s late, and it could not be put right: {why}", e.vm().id),
+                    Err(_) => {}
+                }
+                tries += 1;
+                tokio::time::sleep(if tries < 6 { SOON } else { Duration::from_secs(60) }).await;
+            }
+        });
     }
 
     /// The guest says which blocks it no longer uses, so that the disks here shrink. Of use after

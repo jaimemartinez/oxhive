@@ -3,6 +3,7 @@
 //! which then says its name.
 
 use super::Client;
+use crate::confine::Wanted;
 use anyhow::{Context, Result, anyhow};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use serde_json::{Value, json};
@@ -93,6 +94,18 @@ impl Client {
                 a["uri"] = json!(format!("fd:{NAME}"));
                 if cmd == "migrate" { connect(&path)? } else { connected_later(Path::new(&path))? }
             }
+            // The interface of a network, which it has no permission to open.
+            "netdev_add" if a["type"] == "tap" || a["type"] == "bridge" => {
+                let name = |k: &str| a[k].as_str().map(String::from);
+                let wanted = match (name("ifname"), name("br")) {
+                    (Some(n), _) => Wanted::Tap(n),
+                    (_, Some(b)) => Wanted::Bridge(b),
+                    _ => return Ok(Some(a)),
+                };
+                a = json!({ "type": "tap", "id": a["id"], "fd": NAME });
+                let opened = crate::manager::apart(Duration::from_secs(15), move || crate::confine::launcher::obtain(&wanted)).await;
+                opened.context("the network does not answer")?.context("cannot open the interface of the network")?
+            }
             _ => return Ok(Some(a)),
         };
         self.send_with("getfd", json!({ "fdname": NAME }), &fd).await?;
@@ -106,7 +119,8 @@ impl Client {
         let path = PathBuf::from(args["file"].as_str().context("no file")?);
         let flags = if args["direct"] == true { rustix::fs::OFlags::DIRECT.bits() } else { 0 };
         // One to read and write and another only to read: QEMU takes the one it needs.
-        let open = move || [true, false].into_iter().map(|w| {
+        let read_only = args["read-only"] == true;
+        let open = move || [true, false].into_iter().filter(|w| !(*w && read_only)).map(|w| {
             let mut o = std::fs::File::options();
             o.read(true).write(w).custom_flags(flags as i32);
             if crate::manager::is_volume(&path) { crate::confine::sys::open_volume(&path, &o) } else { Ok(o.open(&path)?) }
