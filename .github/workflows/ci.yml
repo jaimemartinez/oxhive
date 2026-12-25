@@ -22,6 +22,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: The browser would take the scripts of the page
         run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
+      - name: The page opens with each permission alone
+        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
       - name: No library with a licence that nobody has accepted
         run: packaging/licenses.py check
   linux:
