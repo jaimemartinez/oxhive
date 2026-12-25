@@ -935,7 +935,7 @@ impl World {
         let (me, core) = (n as u64 + 1, self.nodes[n].ha.as_ref()?);
         let m = core.known(id).filter(|m| m.target != Some(me) && m.wanted == Wanted::Running && m.armed)?;
         let to = m.left.filter(|l| l.node == me)?.to;
-        if to.is_some() && to == m.target && !m.gave_up && !m.leaving {
+        if to.is_some_and(|to| m.target == Some(to) && core.alive(to, self.clock(n))) && !m.gave_up && !m.leaving {
             return None;
         }
         let held = core.holding(self.clock(n));
@@ -1498,7 +1498,37 @@ fn one_that_nobody_else_starts_goes_on_where_it_runs() {
     }
 }
 
-/// The same, and a person takes its protection away, or switches it off, before its node has taken it back.
+/// A person accepted that they are shut down to start on another node, to empty theirs. That node is silent since
+/// a moment before, and is taken for gone at every instant around the decision.
+#[test]
+fn nothing_is_shut_down_for_a_node_that_is_found_gone_as_this_one_is_emptied() {
+    let mut kept = 0;
+    for step in 0..60 {
+        let mut w = quiet();
+        (w.prompt, w.hosts.get_mut(&1).unwrap().stays) = (true, true);
+        for n in (1..=w.nodes.len() as u64).filter(|n| ![1, 3].contains(n)) {
+            w.hosts.get_mut(&n).unwrap().cannot = (1..=MACHINES).map(|m| (m, "its disk is not reachable".into())).collect();
+        }
+        w.until(w.t + 60_000);
+        w.sides[2] = 1;
+        w.until(w.t + 5_000 + step * 200);
+        let now = w.clock(0);
+        w.nodes[0].ha.as_mut().unwrap().want_plan(now);
+        w.until(w.t + 8_000);
+        let (core, now) = (w.nodes[0].ha.as_ref().unwrap(), w.clock(0));
+        // From here on it is already known to be gone.
+        let Ok(say) = core.start_maintenance(&core.plan(now).unwrap().id, true, now) else { break };
+        w.ask(0, Action::Shared(say));
+        w.until(w.t + 40_000);
+        assert!(w.wrong.is_none(), "{step}: {:?}", w.wrong);
+        let back = |m: u32| w.record(m).note.contains("goes on running on n1: n3 stopped answering") && w.copies(m) == [1];
+        kept += (1..=MACHINES).filter(|m| back(*m)).count();
+    }
+    assert!(kept > 0, "it never happened");
+}
+
+/// It could not start where it was sent, and a person takes its protection away, or switches it off, before its
+/// node has taken it back.
 #[test]
 fn what_a_person_asks_of_one_that_was_left_is_done() {
     for (target, wanted) in [(None, Wanted::Running), (Some(2), Wanted::Running), (None, Wanted::Stopped)] {

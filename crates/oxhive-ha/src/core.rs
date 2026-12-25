@@ -826,8 +826,9 @@ impl Core {
     /// with its lease: to start it anywhere else would switch it off for nothing.
     fn keep_what_was_left(&mut self, id: u32, m: &Machine, now: Ms) -> bool {
         let me = self.me();
-        // What a person accepted goes on while it can be done.
-        let still = |l: Left| l.to.is_some() && l.to == m.target && !m.gave_up && !m.leaving;
+        // What a person accepted goes on while it can be done, and not to a node that has just gone.
+        let gone = m.left.and_then(|l| l.to).filter(|to| m.target == Some(*to) && !self.alive(*to, now));
+        let still = |l: Left| l.to.is_some() && l.to == m.target && gone.is_none() && !m.gave_up && !m.leaving;
         let left = m.left.is_some_and(|l| l.node == me && !still(l));
         // RULE: whoever starts it needs the lease that is held here, and its claim would be seen in the record.
         let mine = m.claim.is_none() && m.running.is_none() && self.holds(&machine_key(id), now).is_some_and(|o| o.epoch > m.floor);
@@ -837,7 +838,8 @@ impl Core {
         }
         let here = self.name(me);
         let sent = m.left.is_some_and(|l| l.to.is_some());
-        let note = if sent { format!("it goes on running on {here}: {}", m.note) } else { format!("it went on running on {here}, which answers again") };
+        let because = gone.map_or_else(|| m.note.clone(), |to| format!("{} stopped answering", self.name(to)));
+        let note = if sent { format!("it goes on running on {here}: {because}") } else { format!("it went on running on {here}, which answers again") };
         self.change(id, now, |m| {
             (m.target, m.left, m.gave_up, m.note) = (Some(me), None, false, note);
         });
