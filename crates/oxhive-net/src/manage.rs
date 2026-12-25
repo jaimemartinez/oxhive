@@ -156,7 +156,8 @@ pub struct Card {
     pub cable: bool,
 }
 
-/// Every machine there is and every card they have. If two clash, the first one wins.
+/// Every machine there is and every card they have. If two clash, the one that is already using it wins,
+/// then the one that runs, and otherwise the first one.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Machines {
@@ -397,6 +398,18 @@ impl<H: Host> Engine<H> {
         next.ports.extend(gone.into_iter().filter(|p| env.in_use.contains(&p.tap())));
         next.ports.iter().for_each(|p| drop(taken.add(p)));
 
+        // Whoever is using an address goes first: another one that is given it now does not take it away. Then those
+        // that run or are about to, so that one that is off keeps nobody from starting.
+        let uses = |c: &Card| {
+            let mut had = old.iter().filter(|p| p.mac == c.mac && p.network == c.network && c.ips.iter().all(|ip| p.ips.contains(ip)));
+            // It may have been given its interface a moment ago and not have it open yet.
+            !c.ips.is_empty() && had.any(|p| env.in_use.contains(&p.tap()) || c.running && p.plug.is_some())
+        };
+        let mut order: Vec<usize> = (0..m.cards.len()).collect();
+        order.sort_by_key(|i| { let c = &m.cards[*i]; (!uses(c), !c.running) });
+        let mut used: BTreeSet<Ipv4Addr> = m.cards.iter().filter(|c| uses(c)).flat_map(|c| c.ips.iter().copied()).collect();
+        used.extend(next.ports.iter().flat_map(|p| p.ips.iter().copied()));
+
         // The addresses that the node gives stay with their card, also while it is off.
         fn gives<'a>(d: &'a Desired, c: &Card) -> Option<&'a Network> {
             d.network(&c.network).filter(|n| n.dhcp.is_some() && c.ips.is_empty() && !c.any_address)
@@ -416,7 +429,8 @@ impl<H: Host> Engine<H> {
 
         let mut out = Vec::new();
         let mut running = BTreeSet::new();
-        for c in &m.cards {
+        let mut written = Vec::new();
+        for (i, c) in order.iter().map(|i| (*i, &m.cards[*i])) {
             let mut ips = c.ips.clone();
             let mut errors = vec![];
             if let Some(n) = gives(&next, c) {
@@ -459,6 +473,9 @@ impl<H: Host> Engine<H> {
             }
             if errors.is_empty() {
                 errors = taken.add(&p);
+                if !errors.is_empty() && p.ips.iter().any(|ip| used.contains(ip)) {
+                    errors.push("Another one that is running has that address: choose another one, or stop it first".into());
+                }
             }
             let mtu = net.map_or(0, |n| next.mtu(n));
             let ok = errors.is_empty();
@@ -473,15 +490,22 @@ impl<H: Host> Engine<H> {
             }
             out.push(Plugged { vm: c.vm, network: c.network.clone(), tap, mtu, error: (!ok).then(|| errors.join(". ")), given: None });
             if ok {
-                next.ports.push(p);
+                written.push((i, p));
             }
         }
+        // In the order of the question, so that starting or stopping one does not change what is written of the others.
+        written.sort_by_key(|(i, _)| *i);
+        next.ports.extend(written.into_iter().map(|(_, p)| p));
         // Its card is wrong now, but the machine started when it was not.
         next.ports.extend(old.into_iter().filter(|p| env.in_use.contains(&p.tap()) && !running.contains(&p.tap()) && taken.add(p).is_empty()));
-        for (o, c) in out.iter_mut().zip(&m.cards).filter(|(o, c)| c.cable && o.error.is_none()) {
+        for (o, c) in out.iter_mut().zip(order.iter().map(|i| &m.cards[*i])).filter(|(o, c)| c.cable && o.error.is_none()) {
             let p = next.ports.iter().find(|p| p.mac == c.mac && p.network == c.network);
             o.given = p.zip(next.network(&c.network)).map(|(p, n)| Given::of(&next, n, p));
         }
+        // The answer goes in the order of the question.
+        let mut back: Vec<_> = order.into_iter().zip(out).collect();
+        back.sort_by_key(|(i, _)| *i);
+        let out: Vec<_> = back.into_iter().map(|(_, p)| p).collect();
         if fresh && next.ports.is_empty() {
             return Ok(out);
         }

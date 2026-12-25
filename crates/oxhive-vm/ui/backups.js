@@ -5,7 +5,7 @@ import { editOwnRule, editPolicy, keepText, protect, protectText } from "./retai
 export { editPolicy };
 import { replicasText } from "./replicas.js";
 import { chooseKind, choosePlace, leavePlace, placeText, received } from "./far.js";
-import { heldNotes, isolate } from "./looks.js";
+import { comesProtected, heldNotes, isolate } from "./looks.js";
 import { putBack } from "./putback.js";
 import { generalSnapshots } from "./snapshots.js";
 import { restoreNote } from "./security.js";
@@ -125,6 +125,7 @@ const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} d
 const restoreBox = (b, url) => openDialog(`Restore ${b.name}`, [
   h("p", {}, `A new container is created as it was on ${date(b.created)}, with its volumes. No existing one is changed.`),
   h("p", { class: "muted" }, "Backups do not have the values of its secrets: write them again before starting it. If a volume with the same name is still here, nothing is restored and this says so."),
+  comesProtected(),
 ], "Restore", () => post(`${url}/restore`, {}));
 
 const restore = (b, url, N) => b.container ? restoreBox(b, url) : attempt(readyStorage(N).then(() => openDialog(`Restore ${b.name}`, [
@@ -133,6 +134,7 @@ const restore = (b, url, N) => b.container ? restoreBox(b, url) : attempt(readyS
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
   h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
   copiedField(N, "Where they were"),
+  comesProtected(),
   restoreNote(b),
   b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
 ], "Restore", (f) => post(`${url}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }))));
@@ -143,6 +145,7 @@ const runIt = (b, N) => attempt(readyStorage(N).then(() => openDialog(`Start ${b
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
   h("p", { class: "muted" }, "With the same address, the copy and the original cannot run at once on a bridge."),
   copiedField(N, "Where they were"),
+  comesProtected(),
   h("p", { class: "muted" }, "Until its disks have arrived it is slower, it cannot be backed up nor moved, and this backup cannot be deleted. If the backups cannot be reached, the machine pauses and goes on when they return."),
   b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
 ], "Start", (f) => post(`${b.url}/run`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }))));

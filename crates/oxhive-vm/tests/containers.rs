@@ -386,6 +386,41 @@ async fn a_role_of_ones_own_does_only_what_it_says() {
     }
 }
 
+/// It would be refused when it starts, and it is better to know it before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_of_one_that_runs_is_refused_when_it_is_written() {
+    let s = Server::new().await;
+    s.two().await;
+    let at = |id: u32| format!("/containers/{id}");
+    let with = |name: &str, ip: &str| {
+        let mut x = json!(settings(name));
+        x["networks"] = json!([{ "mode": "named", "network": "lan", "address": ip }]);
+        x
+    };
+    let machine = |ip: &str| Some(json!({ "id": 100, "settings": { "name": "m100", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "named", "network": "lan", "addresses": [ip] }] } }));
+    assert_eq!(s.task("PUT", &at(A), Some(with("one", "10.1.0.5"))).await, None);
+    s.fake.lock().unwrap().all.get_mut(&A).unwrap().state = State::Running;
+    assert_eq!(s.call(&s.admin, "GET", &at(A), None).await.1["state"], "running");
+    let refused = |(status, body, _): (u16, Value, String)| {
+        let e = body["error"].as_str().unwrap_or_default();
+        assert!(status == 409 && e.contains(&format!("the address of one ({A}), which is running")), "{status} {body}");
+    };
+    refused(s.call(&s.admin, "PUT", &at(B), Some(with("two", "10.1.0.5"))).await);
+    refused(s.call(&s.admin, "POST", "/containers", Some(json!({ "settings": with("three", "10.1.0.5"), "image": "sha256:00" }))).await);
+    refused(s.call(&s.admin, "POST", "/vms", machine("10.1.0.5")).await);
+    // Its own, and one that nobody has.
+    assert_eq!(s.task("PUT", &at(A), Some(with("one", "10.1.0.5"))).await, None);
+    assert_eq!(s.task("PUT", &at(B), Some(with("two", "10.1.0.6"))).await, None);
+    assert_eq!(s.task("POST", "/vms", machine("10.1.0.7")).await, None);
+    let change = machine("10.1.0.5").unwrap()["settings"].take();
+    refused(s.call(&s.admin, "PUT", "/vms/100", Some(change.clone())).await);
+    // Two may take turns: with the other one off it can be written.
+    s.fake.lock().unwrap().all.get_mut(&A).unwrap().state = State::Stopped;
+    assert_eq!(s.call(&s.admin, "GET", &at(A), None).await.1["state"], "stopped");
+    assert_eq!(s.task("PUT", "/vms/100", Some(change)).await, None);
+    assert_eq!(s.task("PUT", &at(B), Some(with("two", "10.1.0.5"))).await, None);
+}
+
 /// Whoever could use one that is gone gets nothing with the next one, even if the module counts again from the beginning.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permission_does_not_outlive_its_container() {

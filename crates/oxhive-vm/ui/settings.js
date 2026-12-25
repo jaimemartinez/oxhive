@@ -174,5 +174,5 @@ export const editVm = (vm) => attempt((async () => {
   ], "Save", (f) => (plan ? plan.save(readSettings(f, s)) : saveVm(vm, readSettings(f, s))), { wide: true });
   if (isArm(now)) fitTo(form, true);
   needMemory(form, s);
-  plan?.follow(form);
+  if (plan) plan.follow(form);
 })());

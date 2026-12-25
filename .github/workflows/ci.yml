@@ -24,6 +24,8 @@ jobs:
         run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
       - name: The page opens with each permission alone
         run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
+      - name: What a new machine proposes for each disc
+        run: node crates/oxhive-vm/tests/tools/discs.mjs
       - name: No library with a licence that nobody has accepted
         run: packaging/licenses.py check
   linux:

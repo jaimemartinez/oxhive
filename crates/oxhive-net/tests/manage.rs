@@ -219,6 +219,51 @@ fn a_bad_card_does_not_spoil_the_others() {
 }
 
 #[test]
+fn an_address_in_use_is_not_taken_by_another_that_is_given_it() {
+    // Told by its open interface, and also before its program has opened it.
+    for open in [true, false] {
+        let lab = Lab::with_networks();
+        let at = |vm: u32, ip: &str, running| {
+            let mut c = card(vm, "lan", running);
+            c["ips"] = json!([ip]);
+            c
+        };
+        let sync = |cards: Value| lab.sync(&[1, 2], cards).unwrap();
+        let ips = || {
+            let all = lab.engine().current().unwrap().unwrap().desired.ports;
+            all.iter().map(|p| (p.vm.clone(), p.ips[0].to_string())).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let are = |l: &[(&str, &str)]| l.iter().map(|(v, i)| (v.to_string(), i.to_string())).collect::<std::collections::BTreeMap<_, _>>();
+        let refused = |p: &Plugged| p.tap.is_none() && p.error.as_ref().is_some_and(|e| e.contains("Duplicate IP: 10.1.0.20") && e.contains("is running has that address"));
+
+        // One that is off has it written, and it is the first of the list: the one that starts gets it.
+        let out = sync(json!([at(1, "10.1.0.20", false), at(2, "10.1.0.20", true)]));
+        assert_eq!((out[0].vm, out[1].vm), (1, 2), "in the order of the question");
+        assert!(out[0].error.as_ref().unwrap().contains("Duplicate IP: 10.1.0.20") && out[1].tap.is_some(), "{out:?}");
+        let tap = out[1].tap.clone().unwrap();
+        if open {
+            lab.state(|_, env| env.in_use.insert(tap.clone()));
+        }
+        // It starts later, and is refused with the reason. The other one goes on as it was.
+        let before = lab.state(|s, _| s.links[&tap].clone());
+        let out = sync(json!([at(1, "10.1.0.20", true), at(2, "10.1.0.20", true)]));
+        assert!(refused(&out[0]) && out[1].error.is_none() && out[1].tap.as_ref() == Some(&tap), "{out:?}");
+        assert_eq!((ips(), lab.state(|s, _| s.links[&tap].clone())), (are(&[("vm-2", "10.1.0.20")]), before));
+
+        // With another address both run, and one that changes to the address of the other keeps what it had.
+        let out = sync(json!([at(1, "10.1.0.10", true), at(2, "10.1.0.20", true)]));
+        let first = out[0].tap.clone().unwrap();
+        lab.state(|_, env| env.in_use.extend([first.clone(), tap.clone()]));
+        let out = sync(json!([at(1, "10.1.0.20", true), at(2, "10.1.0.20", true)]));
+        assert!(refused(&out[0]) && out[1].error.is_none(), "{out:?}");
+        assert_eq!(ips(), are(&[("vm-1", "10.1.0.10"), ("vm-2", "10.1.0.20")]));
+        // One that is free is given, also while it runs.
+        sync(json!([at(1, "10.1.0.30", true), at(2, "10.1.0.20", true)]));
+        assert_eq!(ips(), are(&[("vm-1", "10.1.0.30"), ("vm-2", "10.1.0.20")]));
+    }
+}
+
+#[test]
 fn permissions_are_not_inherited_by_number_and_manual_ports_are_left_alone() {
     let lab = Lab::with_networks();
     lab.sync(&[100, 101], json!([card(100, "lan", true)])).unwrap();

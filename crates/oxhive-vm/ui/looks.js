@@ -6,12 +6,17 @@ import { copiedField, readCopied, readyStorage } from "./storage.js";
 import { can, everywhere } from "./users.js";
 
 const SIGNS = { strong: ["failed", "Looks like an attack"], some: ["busy", "Something unusual"], none: ["", "No signs in what was looked at"] };
+
+/** For whoever cannot take the protections off: what a new machine or container loses. */
+export const comesProtected = () => !everywhere("administrator", "vm-configure") && h("p", { class: "muted" }, "Its network cards come protected and without fixed addresses. Somebody who may configure the whole node can change that.");
+
 const post = (path, body) => run(path, { method: "POST", body });
 
 export const isolate = (b, N) => attempt(readyStorage(N).then(() => openDialog(`Start ${b.name ?? "it"} without network`, [
   h("p", {}, `A new machine runs from the backup of ${date(b.created)}, with no network card. Look at it from its console. No existing machine is changed.`),
   field("Machine ID", "id", { type: "number", min: 100, max: 999999, required: false, placeholder: "Automatic" }),
   copiedField(N, "Where they were"),
+  comesProtected(),
   h("p", { class: "muted" }, "When you are sure of it, shut it down and choose “Connect to its networks” on its page. Nothing connects it before that."),
 ], "Start", (f) => post(`${N.base}/backups/${encodeURIComponent(b.id)}/run`, { id: f.get("id") ? Number(f.get("id")) : null, isolated: true, locations: readCopied(f) }))));
 

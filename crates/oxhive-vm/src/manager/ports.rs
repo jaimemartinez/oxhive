@@ -38,7 +38,37 @@ fn named(vm: &Vm) -> impl Iterator<Item = &crate::model::Card> {
     vm.settings.networks.iter().filter(|c| matches!(c.network, Network::Named { .. }))
 }
 
+/// The addresses that a machine has written, each with its network.
+pub(crate) fn written(s: &crate::model::Settings) -> Vec<(String, std::net::Ipv4Addr)> {
+    let of = |c: &crate::model::Card| match &c.network {
+        Network::Named { network, addresses, .. } => addresses.iter().map(|a| (network.clone(), *a)).collect(),
+        _ => vec![],
+    };
+    s.networks.iter().flat_map(of).collect()
+}
+
 impl Manager {
+    /// Refuses at once what would be refused when it starts: an address that another one that is running has. One
+    /// that is off does not count, because two may take turns. `before` is what it had, which it may keep.
+    /// Who the other one is, is only told to whoever sees it.
+    pub(crate) fn check_addresses(&self, id: Option<u32>, before: &[(String, std::net::Ipv4Addr)], after: &[(String, std::net::Ipv4Addr)]) -> Result<()> {
+        let new: Vec<_> = after.iter().filter(|a| !before.contains(a)).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let machines = self.entries().into_iter().filter(|e| e.runtime().is_some()).map(|e| { let v = e.vm(); (v.id, v.settings.name.clone(), written(&v.settings)) });
+        for (other, name, has) in machines.chain(self.running_box_addresses()).filter(|(other, ..)| Some(*other) != id) {
+            if let Some((network, ip)) = new.iter().find(|a| has.contains(a)) {
+                return Err(Error::conflict(if crate::users_api::me().access.sees(other) {
+                    format!("{ip} on the network {network} is the address of {name} ({other}), which is running: choose another one, or stop it first")
+                } else {
+                    format!("{ip} is already in use on the network {network}: choose another one")
+                }));
+            }
+        }
+        Ok(())
+    }
+
     /// Only once, before anything starts.
     pub fn use_net(&self, net: Net) {
         let _ = self.ports.net.set(net);
