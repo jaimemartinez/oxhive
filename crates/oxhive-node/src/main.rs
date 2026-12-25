@@ -1,3 +1,8 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use clap::{Parser, Subcommand};
 
 /// Oxhive: reads the health of the drives and the messages of the services for the VM manager.

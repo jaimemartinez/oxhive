@@ -33,6 +33,8 @@ pub const CALLBACK: &str = "/api/login/company/callback";
 pub const FLOW_SECS: u64 = 600;
 /// What the provider publishes is asked for again after this: a key it withdrew must stop working.
 const FRESH_SECS: u64 = 3600;
+/// Before sending a browser there it has to have answered this recently, or people would end in a page of the browser that says nothing of what they can do.
+const THERE_SECS: u64 = 10;
 /// After a failure, so that many attempts to sign in are not as many requests.
 const PAUSE_SECS: u64 = 10;
 /// Times that an unknown key makes us ask again, in each window.
@@ -393,7 +395,7 @@ impl Oidc {
     /// Returns where to send the browser, and what it has to bring back in a cookie.
     pub async fn begin(&self, from: IpAddr, purpose: Purpose, to: &str) -> Result<(String, String)> {
         let (config, revision) = self.enabled()?;
-        let live = self.live(&config, revision, None).await.map_err(|e| {
+        let live = self.live(&config, revision, THERE_SECS, None).await.map_err(|e| {
             self.note(&e);
             Error { status: StatusCode::SERVICE_UNAVAILABLE, message: format!("{} is not available now. An administrator can see why in the settings of the company account", config.name) }
         })?;
@@ -443,7 +445,7 @@ impl Oidc {
         if let Some(e) = &answer.error {
             bail!("the provider refused: {}", clip(e, 100));
         }
-        let mut live = self.live(&config, flow.revision, None).await?;
+        let mut live = self.live(&config, flow.revision, FRESH_SECS, None).await?;
         match &answer.iss {
             Some(iss) => ensure!(*iss == config.issuer, "the answer comes from another provider: {}", clip(iss, 200)),
             None => ensure!(!live.doc.names_itself, "the answer does not say which provider it comes from"),
@@ -458,7 +460,7 @@ impl Oidc {
         let token = reply["id_token"].as_str().context("the provider did not send a proof of who it is (an ID token)")?;
         let mut verdict = token::open(token, &live.keys)?;
         if matches!(verdict, Verdict::UnknownKey) {
-            live = self.live(&config, flow.revision, Some(live.at)).await?;
+            live = self.live(&config, flow.revision, FRESH_SECS, Some(live.at)).await?;
             verdict = token::open(token, &live.keys)?;
         }
         let Verdict::Good(claims) = verdict else { bail!("the proof is signed with a key that the provider does not publish") };
@@ -473,12 +475,12 @@ impl Oidc {
         Ok(Proven { by: By::Company, who, name: text(&["preferred_username", "email"]).into(), groups, order: 0 })
     }
 
-    /// What the provider publishes, asked for by one at a time. `unknown` is when the list
+    /// What the provider publishes, asked for by one at a time if it is older than `fresh`. `unknown` is when the list
     /// without the key was obtained.
-    async fn live(&self, config: &Arc<Config>, revision: u64, unknown: Option<u64>) -> anyhow::Result<Arc<Live>> {
+    async fn live(&self, config: &Arc<Config>, revision: u64, fresh: u64, unknown: Option<u64>) -> anyhow::Result<Arc<Live>> {
         let mut c = self.cache.lock().await;
         let clock = now();
-        if let Some(l) = c.live.clone().filter(|l| l.revision == revision && clock < l.at + FRESH_SECS) {
+        if let Some(l) = c.live.clone().filter(|l| l.revision == revision && clock < l.at + fresh) {
             let (max, window) = KEY_RETRIES;
             if clock >= c.retries.1 + window {
                 c.retries = (0, clock);

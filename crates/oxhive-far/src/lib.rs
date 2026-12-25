@@ -2,6 +2,11 @@
 //! servers do the same with this as with any storage, and each key may have the right to add
 //! without that of deleting. What arrives is encrypted: here nobody can read it.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 mod keys;
 mod shelf;
 pub mod tls;

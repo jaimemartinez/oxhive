@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::cards::Facts;
 use crate::crossing::Crossing;
 use crate::door::{Door, Seen};
-use crate::model::{BOND, BRIDGE, BondMode, DOOR, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
+use crate::model::{BOND, BRIDGE, BondMode, DOOR, FRONT, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
 use crate::plan::{ALIAS, Filter, Joined, Link, LinkKind, Mesh, NodeState, Step};
 use crate::rules::{MARK, RESET, TABLE};
 use serde_json::Value;
@@ -71,6 +71,18 @@ pub trait Host: Send + Sync {
     fn door(&self, _want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
         Err(Error::Unsupported("Remote access only works on Linux".into()))
     }
+    /// Puts the cards of the services, who gets to them and nothing else. Returns what is not right.
+    fn fronts(&self, _want: &[crate::front::Place]) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+    /// The same as `door`, without doing anything, if it was left like this a moment ago and still looks so.
+    fn door_as_left(&self, _want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+        None
+    }
+    /// Leaves an interface for each of these cards, joined to its bridge, and no other.
+    fn outside(&self, _want: &[crate::outside::Card], _owner: u32) -> Result<crate::outside::Settled> {
+        Err(Error::Unsupported("Machines can only be on a bridge of the node on Linux".into()))
+    }
 }
 
 /// Raw JSON output of the programs.
@@ -124,7 +136,7 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         if let Some(below) = text(l, "link").filter(|_| l["linkinfo"]["info_kind"] != "veth") {
             env.uppers.entry(below).or_default().push(name.clone());
         }
-        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND, DOOR].iter().any(|p| name.starts_with(p));
+        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND, DOOR, FRONT].iter().any(|p| name.starts_with(p));
         let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
         match owned.then(|| link_kind(l, raw.owners.get(&name))).flatten() {
             Some(kind) => {
@@ -211,6 +223,7 @@ fn link_kind(l: &Value, owner: Option<&u32>) -> Option<LinkKind> {
         "tun" => Some(LinkKind::Tap { owner: *owner? }),
         "veth" if l["ifname"].as_str()?.starts_with(TAP) => Some(LinkKind::Cable),
         "veth" if l["ifname"].as_str()?.starts_with(DOOR) => Some(LinkKind::Door),
+        "veth" if l["ifname"].as_str()?.starts_with(FRONT) => Some(LinkKind::Front),
         _ => None,
     }
 }
@@ -335,6 +348,15 @@ impl Host for Box<dyn Host> {
     fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
         (**self).door(want)
     }
+    fn fronts(&self, want: &[crate::front::Place]) -> Result<Vec<String>> {
+        (**self).fronts(want)
+    }
+    fn door_as_left(&self, want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+        (**self).door_as_left(want)
+    }
+    fn outside(&self, want: &[crate::outside::Card], owner: u32) -> Result<crate::outside::Settled> {
+        (**self).outside(want, owner)
+    }
 }
 
 /// A node that only exists in memory, with three network cards, to try everything without
@@ -383,6 +405,20 @@ impl Host for Simulated {
         let seen = |d: &crate::door::Entry| Seen { key: d.key, address: Some(d.address), from: None, last: None, received: 0, sent: 0 };
         Ok((want.into_iter().flat_map(|w| &w.devices).map(seen).collect(), vec![]))
     }
+    /// Its bridges are the interfaces that are not cards and are called `br` something.
+    fn outside(&self, want: &[crate::outside::Card], _: u32) -> Result<crate::outside::Settled> {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let env = &mut s.1;
+        let (names, open): (Vec<_>, _) = (want.iter().map(|c| c.tap()).collect(), env.in_use.clone());
+        env.ifaces.retain(|n, _| !n.starts_with(crate::model::OUTSIDE) || names.contains(n) || open.contains(n));
+        let left = env.ifaces.keys().filter(|n| n.starts_with(crate::model::OUTSIDE) && !names.contains(n)).count();
+        let done = want.iter().map(|c| {
+            let mtu = env.ifaces.get(&c.bridge).filter(|i| !i.physical && c.bridge.starts_with("br")).map(|i| i.mtu).ok_or(crate::outside::MISSING)?;
+            env.ifaces.insert(c.tap(), Iface { mtu, master: Some(c.bridge.clone()), up: true, carrier: false, physical: false });
+            Ok(mtu)
+        }).collect();
+        Ok((done, left))
+    }
 }
 
 /// The real node.
@@ -391,6 +427,19 @@ pub struct SystemHost {
     pub key: PathBuf,
     /// The last time that the firewalls were read.
     pub crossed: std::sync::Mutex<Option<crate::crossing::Known>>,
+    #[cfg(target_os = "linux")]
+    left: std::sync::Mutex<Option<crate::door::linux::Left>>,
+}
+
+impl SystemHost {
+    pub fn new(key: PathBuf) -> Self {
+        Self {
+            key,
+            crossed: Default::default(),
+            #[cfg(target_os = "linux")]
+            left: Default::default(),
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -598,7 +647,23 @@ pub(crate) mod linux {
         }
 
         fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
-            crate::door::linux::settle(want, &self.key.with_file_name(crate::door::KEY))
+            // Forgotten first: if it is only half done, it is not as it was left.
+            *self.left.lock().unwrap() = None;
+            let (devices, problems) = crate::door::linux::settle(want, &self.key.with_file_name(crate::door::KEY))?;
+            *self.left.lock().unwrap() = want.map(|w| crate::door::linux::Left::now(w, &problems));
+            Ok((devices, problems))
+        }
+
+        fn fronts(&self, want: &[crate::front::Place]) -> Result<Vec<String>> {
+            crate::front::linux::settle(want)
+        }
+
+        fn door_as_left(&self, want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+            self.left.lock().unwrap().as_ref()?.still(want)
+        }
+
+        fn outside(&self, want: &[crate::outside::Card], owner: u32) -> Result<crate::outside::Settled> {
+            crate::outside::linux::settle(want, owner)
         }
     }
 }

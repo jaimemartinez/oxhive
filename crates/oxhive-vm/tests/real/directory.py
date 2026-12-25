@@ -93,7 +93,7 @@ def certificates():
     """An authority and a certificate for 127.0.0.1."""
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Trial authority", "-keyout", f"{ROOT}/ca.key", "-out", f"{ROOT}/ca.pem")
     run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=dc1.example.com", "-keyout", f"{ROOT}/server.key", "-out", f"{ROOT}/server.csr")
-    ext = write(f"{ROOT}/ext", "subjectAltName=IP:127.0.0.1,DNS:dc1.example.com\nextendedKeyUsage=serverAuth\n")
+    ext = write(f"{ROOT}/ext", "subjectAltName=IP:127.0.0.1,DNS:dc1.example.com,DNS:login.example.com,DNS:oxhive.example.com\nextendedKeyUsage=serverAuth\n")
     run("openssl", "x509", "-req", "-days", "2", "-in", f"{ROOT}/server.csr", "-CA", f"{ROOT}/ca.pem", "-CAkey", f"{ROOT}/ca.key", "-CAcreateserial", "-extfile", ext, "-out", f"{ROOT}/server.pem")
 
 
@@ -103,11 +103,11 @@ def ldap(tool, url, dn, secret, text=None, *more):
 
 
 class Oxhive:
-    def __init__(self, name, port):
+    def __init__(self, name, port, *more):
         self.port, self.config, self.logins = port, None, 0
         self.data, self.secret = f"{ROOT}/{name}", password()
         run(BIN, "--data", self.data, "passwd", input=self.secret + "\n")
-        start(name, BIN, "--data", self.data, "serve", "--listen", f"127.0.0.1:{port}", "--accel", "tcg")
+        start(name, BIN, "--data", self.data, "serve", "--listen", f"127.0.0.1:{port}", "--accel", "tcg", *more)
         until(f"{name} answers", lambda: self.call("GET", "/login/directory")[0] == 200)
         self.admin = self.login("admin", self.secret, False)[2]
 
@@ -353,7 +353,7 @@ def rename(d):
     return f"{dn}\nchangetype: modify\nreplace: sAMAccountName\nsAMAccountName: anna\n"
 
 
-def main():
+def install():
     sudo("apt-get", "update")
     env = "DEBIAN_FRONTEND=noninteractive"
     sudo("env", env, "apt-get", "install", "-y", "--no-install-recommends", "slapd", "ldap-utils", "samba", "openssl", "qemu-system-x86", "qemu-utils")
@@ -363,6 +363,10 @@ def main():
     for s in ("slapd", "smbd", "nmbd", "winbind", "samba-ad-dc"):
         subprocess.run(["sudo", "-n", "systemctl", "stop", s], stderr=subprocess.DEVNULL)
     certificates()
+
+
+def main():
+    install()
     parts = []
     for part in (openldap, domain):
         parts.append(case(part.__name__, part))
@@ -385,20 +389,26 @@ def main():
             case("the end", silence)
 
 
-try:
-    main()
-except SystemExit as e:
-    check("to the end", False, e)
-finally:
-    for p in reversed(started):
-        try:
-            stop(p)
-        except (SystemExit, OSError, subprocess.TimeoutExpired) as e:
-            say("could not stop", p.args[0], e)
-    if failures:
-        for f in sorted(os.listdir(ROOT)):
-            if f.endswith(".log"):
-                print(f"==== {f}\n" + open(f"{ROOT}/{f}", errors="replace").read()[-4000:])
-    subprocess.run(["sudo", "-n", "rm", "-rf", ROOT, "/etc/ldap/trial", "/var/lib/ldap/trial"])
-say("FAILED: " + "; ".join(failures) if failures else "Everything good")
-sys.exit(bool(failures))
+def trial(main):
+    """Runs it, stops what it started, and ends the program."""
+    try:
+        main()
+    except SystemExit as e:
+        check("to the end", False, e)
+    finally:
+        for p in reversed(started):
+            try:
+                stop(p)
+            except (SystemExit, OSError, subprocess.TimeoutExpired) as e:
+                say("could not stop", p.args[0], e)
+        if failures:
+            for f in sorted(os.listdir(ROOT)):
+                if f.endswith(".log"):
+                    print(f"==== {f}\n" + open(f"{ROOT}/{f}", errors="replace").read()[-4000:])
+        subprocess.run(["sudo", "-n", "rm", "-rf", ROOT, "/etc/ldap/trial", "/var/lib/ldap/trial"])
+    say("FAILED: " + "; ".join(failures) if failures else "Everything good")
+    sys.exit(bool(failures))
+
+
+if __name__ == "__main__":
+    trial(main)

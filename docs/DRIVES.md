@@ -34,8 +34,9 @@ here, one that was replaced and one that died look the same. The storage that wa
 
 ## How it is read
 
-`oxhive-vm` has no privileges, so a small service with root, `oxhive-node`, does it. It has two questions,
-without names of devices or files: the drives, and the messages of the services of Oxhive.
+`oxhive-vm` has no privileges, so a small service with root, `oxhive-node`, does it. It has three questions,
+without names of devices or files: the drives, the messages of the services of Oxhive, and whether the kernel ended a process
+[for lack of memory](RESOURCES.md).
 
 - **NVMe**: the health page of the standard, asked to the kernel. Nothing has to be installed. That is the only
   command that the code can make.
