@@ -185,6 +185,50 @@ async fn restarts_a_hung_module_without_killing_its_children() {
     assert_eq!(knock(&d.read("grandchild")), "alive");
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_works_without_answering_is_waited_for() {
+    let d = Dir::new();
+    let mut c = config(vec![with_health(module("a", &["busy".into(), d.arg("hang", "hang")]))]);
+    c.policy.slow_secs = 4.0;
+    let s = Supervisor::start(c, &d.0).unwrap();
+    until("running", || get(&s, "a").state == State::Running).await;
+    let pid = get(&s, "a").pid;
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("slow", || get(&s, "a").silent_since.is_some()).await;
+    // Well after it would have been taken for hung.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let m = get(&s, "a");
+    assert!(m.pid == pid && m.healthy == Some(false) && m.last_exit.is_none(), "{m:?}");
+    std::fs::remove_file(d.0.join("hang")).unwrap();
+    until("back", || get(&s, "a").healthy == Some(true)).await;
+    let m = get(&s, "a");
+    assert!(m.pid == pid && m.restarts == 0 && m.silent_since.is_none(), "{m:?}");
+    // But not for ever.
+    let t = Instant::now();
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("restarted", || get(&s, "a").last_exit.is_some()).await;
+    let why = get(&s, "a").last_exit.unwrap();
+    assert!(why.contains("hung (it was working, but it has not answered for") && t.elapsed() > Duration::from_millis(3500), "{why} {:?}", t.elapsed());
+    s.shutdown().await;
+}
+
+/// The leases of the machines do not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_availability_is_not_waited_for() {
+    let d = Dir::new();
+    let mut m = with_health(module("ha", &["busy".into(), d.arg("hang", "hang")]));
+    m.command = d.0.join(format!("oxhive-ha{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(fake(), &m.command).unwrap();
+    let mut c = config(vec![m]);
+    c.policy.slow_secs = 1000.0;
+    let s = Supervisor::start(c, &d.0).unwrap();
+    until("running", || get(&s, "ha").state == State::Running).await;
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("restarted", || get(&s, "ha").last_exit.is_some()).await;
+    s.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn clean_and_forced_stop() {
     let d = Dir::new();

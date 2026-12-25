@@ -2,6 +2,7 @@
 
 import { api, ask, attempt, btn, bytes, changed, field, h, icon, openDialog, pct, run, select, state } from "./lib.js";
 import { copyButton, copyText } from "./steps.js";
+import { guarded, moveDialog } from "./ha.js";
 import { everywhere } from "./users.js";
 import { editManager, fleet, namesakes, nameWarning, nodesTable } from "./nodes.js";
 import { locationField } from "./storage.js";
@@ -26,6 +27,9 @@ export const migrateAction = (vm) => (vm.migration?.stage === "copying" ? { labe
   : { label: "Migrate…", icon: "exit", why: vm.migration && "It is already being moved", run: () => attempt(migrate(vm)) });
 
 async function migrate(vm) {
+  // Only high availability may move what it protects.
+  const m = guarded(vm.home, vm.identity);
+  if (m) return moveDialog(vm.home, m);
   const nodes = (await api(`${vm.home.base}/nodes`)).nodes.filter((n) => n.address);
   if (!nodes.length) {
     if (vm.home.base) throw new Error(`${vm.home.name} is not paired with any node it could be moved to. Pair them from the web interface of ${vm.home.name}`);

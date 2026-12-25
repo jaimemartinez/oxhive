@@ -1,10 +1,11 @@
 //! A machine whose files cannot be read: written by a later version, damaged, or of another machine.
 //!
 //! It stays on the list with its reason, and only it waits. What can be known of it still counts: its
-//! number, its disks, its cards and who it is. Nothing of it is written, deleted, started nor copied, what
+//! number, its disks, its devices, its cards and who it is. Nothing of it is written, deleted, started nor copied, what
 //! runs goes on running and can be switched off, and it comes back by itself once its files can be read.
 
 use super::*;
+use crate::devices::Held;
 use crate::model::{Card, Forward, Place};
 use crate::resources::Resources;
 use serde::de::DeserializeOwned;
@@ -16,7 +17,7 @@ pub struct Unread {
     why: String,
     /// What can be done.
     cure: String,
-    /// It may have disks in other places that nobody can name now.
+    /// It may have disks in other places, or devices of the node, that nobody can name now.
     #[serde(skip)]
     pub(super) unsure: bool,
 }
@@ -110,7 +111,16 @@ fn settings(id: u32, v: &Value) -> Settings {
     s
 }
 
-/// What can be known of it, and whether that is all of its disks.
+/// With the device it is enough to know that nobody else may have it.
+fn device(v: &Value) -> Option<Held> {
+    known(v).or_else(|| {
+        let device = serde_json::from_value(v["device"].clone()).ok()?;
+        let text = |k: &str| v[k].as_str().unwrap_or("Unknown").to_string();
+        Some(Held { slot: v["slot"].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(0), device, name: text("name"), what: text("what"), optional: false })
+    })
+}
+
+/// What can be known of it, and whether that is all of its disks and devices.
 pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
     let v = v.unwrap_or(&Value::Null);
     let mut sure = v["disks"].is_array();
@@ -123,6 +133,9 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
     };
     let disks: Vec<Disk> = v["disks"].as_array().into_iter().flatten().map(&mut one).collect();
     let detached: Vec<Detached> = v["detached"].as_array().into_iter().flatten().map(|d| Detached { disk: one(&d["disk"]), since: d["since"].as_u64().unwrap_or(0) }).collect();
+    let held = v["devices"].as_array();
+    let devices: Vec<Held> = held.into_iter().flatten().filter_map(device).collect();
+    let all = held.map_or(v["devices"].is_null(), |l| l.len() == devices.len());
     let mut vm = Vm {
         id,
         identity: v["identity"].as_str().filter(|i| !i.is_empty()).map(String::from),
@@ -135,6 +148,7 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
         template: v["template"] == true,
         guest: None,
         isolated: v["isolated"].as_array().map(|l| l.iter().filter_map(known::<Card>).collect()),
+        devices,
     };
     if !sure {
         // Those that are in its folder, at least.
@@ -143,7 +157,7 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
         files.sort_unstable();
         vm.disks.extend(files.into_iter().map(|n| Disk { number: Some(n), ..Default::default() }));
     }
-    (vm, sure)
+    (vm, sure && all)
 }
 
 fn config(id: u32, dir: &Path) -> (Vm, Option<Unread>) {
@@ -228,10 +242,18 @@ impl Entry {
 }
 
 impl Manager {
+    fn unsure(&self) -> Option<Vm> {
+        self.entries().iter().find(|e| e.unread().is_some_and(|u| u.unsure)).map(|e| e.vm())
+    }
+
+    /// Why any device of the node may be of a machine without anybody being able to tell.
+    pub(super) fn unsure_of_devices(&self) -> Option<String> {
+        self.unsure().map(|vm| format!("It is not known which devices machine {} ({}) has, because its files cannot be read", vm.id, vm.settings.name))
+    }
+
     /// Why there may be disks in use that nobody can name.
     pub(super) fn unsure_of_disks(&self) -> Option<String> {
-        let one = self.entries().iter().find(|e| e.unread().is_some_and(|u| u.unsure)).map(|e| e.vm());
-        let one = one.or_else(|| self.lost.iter().find(|l| self.entry(l.vm.id).is_err()).map(|l| l.vm.clone()))?;
+        let one = self.unsure().or_else(|| self.lost.iter().find(|l| self.entry(l.vm.id).is_err()).map(|l| l.vm.clone()))?;
         Some(format!("It is not known which disks machine {} ({}) has, because its files cannot be read", one.id, one.settings.name))
     }
 

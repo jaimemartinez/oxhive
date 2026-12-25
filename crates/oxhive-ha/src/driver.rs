@@ -33,7 +33,8 @@ pub enum State {
     /// Without `until` it has no deadline: nobody would stop it if this module died.
     Running { until: Option<Ms> },
     Off { why: Off },
-    /// Leaving for another node; until it says otherwise, nobody knows where it is.
+    /// Leaving for another node; until it says otherwise, nobody knows where it is. With a note, a person has to
+    /// look at it: that move cannot go on, or the files of a machine that does not run cannot be read.
     Moving,
     /// It belongs to another node. Told until `free`.
     Moved { to: u64 },
@@ -57,8 +58,24 @@ pub struct Local {
     /// The drives of NFS with its disks, by the mark of their location.
     #[serde(default)]
     pub drives: BTreeSet<String>,
+    /// It is as if it ran, deadline included, but its guest does not run yet.
+    #[serde(default)]
+    pub starting: bool,
+    /// Changes when the shared copy of its files does. Empty if it is not known.
+    #[serde(default)]
+    pub seen: String,
+    /// It was the system that ended it, because this node had no memory left. Goes with `crashed`.
+    #[serde(default)]
+    pub starved: bool,
     #[serde(flatten)]
     pub state: State,
+}
+
+impl Local {
+    /// Why it waits for a person. A move that goes well has no note.
+    pub fn stuck(&self) -> Option<&str> {
+        (self.state == State::Moving && !self.note.is_empty()).then_some(&self.note)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +88,8 @@ pub struct NodeRef {
 pub enum Ask {
     List,
     /// The number may belong to another machine of the host, made meanwhile: every order says whose it is.
-    CanStart { id: u32, identity: String },
+    /// `seen` is what the node that has it says of its shared copy: with the same one there is nothing new to look at.
+    CanStart { id: u32, identity: String, seen: String },
     CanMove { id: u32, to: NodeRef },
     /// Starts it with a deadline that holds even if the manager and this module die.
     Start { id: u32, identity: String, epoch: u64, until: Ms },
@@ -97,6 +115,9 @@ pub enum Got {
     /// And who this node is for the server of each drive of NFS that it has.
     Machines(Vec<Local>, BTreeMap<String, String>),
     Answer(Answer),
+    /// It did not start, but nothing is wrong with it: another one still has its disks locked, maybe a node that
+    /// failed, or their drive does not answer.
+    Locked(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,10 +130,14 @@ pub enum Failure {
 
 pub trait Driver: Send + Sync + 'static {
     fn call<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Got, Failure>>;
+    /// The same, and it leaves written why for people.
+    fn call_because<'a>(&'a self, ask: &'a Ask, _why: &'a str) -> BoxFut<'a, Result<Got, Failure>> {
+        self.call(ask)
+    }
 }
 
 /// Minimal HTTP on loopback. `Err` means that it is not known what happened.
-pub(crate) async fn http(addr: SocketAddr, method: &str, path: &str, token: &str, body: Option<Value>, limit: Duration) -> Result<(u16, Vec<u8>), String> {
+pub async fn http(addr: SocketAddr, method: &str, path: &str, token: &str, body: Option<Value>, limit: Duration) -> Result<(u16, Vec<u8>), String> {
     if !addr.ip().is_loopback() {
         return Err(format!("{addr} is not on this machine"));
     }
@@ -160,7 +185,7 @@ pub struct Machines {
 const CLOCK_TOLERANCE: Ms = 100;
 
 impl HttpDriver {
-    async fn ask(&self, ask: &Ask) -> Result<Got, Failure> {
+    async fn ask(&self, ask: &Ask, why: &str) -> Result<Got, Failure> {
         let (id, what, body) = match ask {
             Ask::List => {
                 let before = clock::now();
@@ -172,38 +197,49 @@ impl HttpDriver {
                     Ok(Got::Machines(m.machines, m.drives))
                 };
             }
-            Ask::CanStart { id, identity } => (id, "can-start", json!({ "identity": identity })),
+            Ask::CanStart { id, identity, seen } => (id, "can-start", json!({ "identity": identity, "seen": seen })),
             Ask::CanMove { id, to } => (id, "can-move", json!({ "to": to })),
             Ask::Start { id, identity, epoch, until } => (id, "start", json!({ "identity": identity, "epoch": epoch, "until": until })),
             Ask::Extend { id, identity, epoch, until } => (id, "extend", json!({ "identity": identity, "epoch": epoch, "until": until })),
             Ask::Mark { id, identity, epoch } => (id, "mark", json!({ "identity": identity, "epoch": epoch })),
             Ask::Shutdown { id, identity } => (id, "shutdown", json!({ "identity": identity })),
-            Ask::Stop { id, identity, epoch } => (id, "stop", json!({ "identity": identity, "epoch": epoch })),
+            Ask::Stop { id, identity, epoch } => (id, "stop", json!({ "identity": identity, "epoch": epoch, "why": why })),
             Ask::Free { id, identity, epoch } => (id, "free", json!({ "identity": identity, "epoch": epoch })),
             Ask::Migrate { id, identity, to } => (id, "migrate", json!({ "identity": identity, "to": to })),
         };
         let path = format!("/ha/machines/{id}/{what}");
         match ask {
             Ask::CanStart { .. } | Ask::CanMove { .. } => self.send("POST", &path, Some(body)).await.map(Got::Answer),
+            Ask::Start { .. } => {
+                // Its disks may be on a network drive, and nothing else about it can be asked meanwhile.
+                let (status, body) = http(self.addr, "POST", &path, &self.token, Some(body), self.limit * 3).await.map_err(Failure::Unknown)?;
+                if status == 423 { Ok(Got::Locked(message(&body))) } else { read::<Value>(status, &body).map(|_| Got::Done) }
+            }
             _ => self.send::<Value>("POST", &path, Some(body)).await.map(|_| Got::Done),
         }
     }
 
     async fn send<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<Value>) -> Result<T, Failure> {
-        // Its disks may be on a network drive, and nothing else about it can be asked meanwhile.
-        let limit = if path.ends_with("/start") { self.limit * 3 } else { self.limit };
-        let (status, body) = http(self.addr, method, path, &self.token, body, limit).await.map_err(Failure::Unknown)?;
-        match status {
-            200 => serde_json::from_slice(&body).map_err(|e| Failure::Unknown(format!("unexpected answer: {e}"))),
-            400..500 => Err(Failure::Refused(message(&body))),
-            _ => Err(Failure::Unknown(format!("the VM manager answered with code {status}: {}", message(&body)))),
-        }
+        let (status, body) = http(self.addr, method, path, &self.token, body, self.limit).await.map_err(Failure::Unknown)?;
+        read(status, &body)
+    }
+}
+
+fn read<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, Failure> {
+    match status {
+        200 => serde_json::from_slice(body).map_err(|e| Failure::Unknown(format!("unexpected answer: {e}"))),
+        400..500 => Err(Failure::Refused(message(body))),
+        _ => Err(Failure::Unknown(format!("the VM manager answered with code {status}: {}", message(body)))),
     }
 }
 
 impl Driver for HttpDriver {
     fn call<'a>(&'a self, ask: &'a Ask) -> BoxFut<'a, Result<Got, Failure>> {
-        Box::pin(self.ask(ask))
+        self.call_because(ask, "")
+    }
+
+    fn call_because<'a>(&'a self, ask: &'a Ask, why: &'a str) -> BoxFut<'a, Result<Got, Failure>> {
+        Box::pin(self.ask(ask, why))
     }
 }
 

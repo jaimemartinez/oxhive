@@ -3,12 +3,14 @@
 use crate::access_api;
 use crate::projects::{self, Bound, Size, Step};
 use crate::advice;
+use crate::balance;
 use crate::audit::note;
 use crate::audit_api;
 use crate::auth::{Auth, Login, SESSION_SECS, Second};
 use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
+use crate::manager::door;
 use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
@@ -226,9 +228,11 @@ pub fn router(app: App) -> Router {
         .merge(crate::containers::router())
         .merge(watch::bridge())
         .merge(advice::bridge())
+        .merge(balance::bridge())
         .merge(ha_api::bridge())
         .merge(crate::folders_api::bridge())
         .merge(crate::care::bridge())
+        .merge(crate::devices::bridge())
         .merge(crate::downloads::bridge())
         .merge(crate::manager::shares::bridge())
         .merge(crate::logs::bridge())
@@ -316,9 +320,11 @@ pub fn router(app: App) -> Router {
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
         .route("/folders.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/folders.js"))))
+        .route("/balance.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/balance.js"))))
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
+        .route("/devices.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/devices.js"))))
         .route("/resources.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/resources.js"))))
         .route("/drives.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/drives.js"))))
         .route("/updates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/updates.js"))))
@@ -516,13 +522,7 @@ async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): J
 
 /// It gets back the cards that it had, so whoever asks has to be able to use those networks.
 async fn connect(State(app): State<App>, Path(id): Path<u32>) -> Result<StatusCode> {
-    let now = app.manager.view(id)?;
-    if let Some(cards) = now.isolated() {
-        let mut then = now.settings().clone();
-        then.networks = cards.clone();
-        networks::check_protection(now.settings(), &then)?;
-        users_api::check_networks(&[now.settings()], &then)?;
-    }
+    app.manager.view(id)?;
     app.manager.connect_isolated(id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -808,11 +808,7 @@ struct NewVm {
 
 async fn create_vm(State(app): State<App>, Json(mut b): Json<NewVm>) -> Result<Accepted> {
     b.settings.validate()?;
-    users_api::check_networks(&[], &b.settings)?;
-    users_api::check_resources(None, &mut b.settings)?;
-    if b.settings.folders.is_some() {
-        return Err(Error::bad("Create the machine first, and then give it folders of the node"));
-    }
+    door::settings(None, &mut b.settings)?;
     users_api::check_disks(&b.disks)?;
     let (bound, step) = (Bound::new_machine(&app, b.id, &b.settings)?, Step::Create(Size::new(&b.settings, &b.disks)));
     bound.check(step)?;
@@ -892,11 +888,9 @@ enum UpdateAt {
 
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(mut s): Json<Settings>) -> Result<Accepted> {
     let now = app.manager.view(id)?;
-    networks::check_protection(now.settings(), &s)?;
+    door::settings(Some(now.settings()), &mut s)?;
     s.validate()?;
     app.manager.check_same_folders(id, &s)?;
-    users_api::check_networks(&[now.settings()], &s)?;
-    users_api::check_resources(now.settings().resources, &mut s)?;
     let (bound, step) = (Bound::on(&app, id), Step::settings(&s));
     bound.check_tags(&s.tags)?;
     bound.check(step)?;
@@ -926,10 +920,9 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
     }))
 }
 
-async fn check_changes(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Json<Value>> {
+async fn check_changes(State(app): State<App>, Path(id): Path<u32>, Json(mut s): Json<Settings>) -> Result<Json<Value>> {
     let now = app.manager.view(id)?;
-    networks::check_protection(now.settings(), &s)?;
-    users_api::check_networks(&[now.settings()], &s)?;
+    door::settings(Some(now.settings()), &mut s)?;
     app.manager.preview(id, s).await.map(Json)
 }
 
@@ -962,6 +955,7 @@ async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) 
         "start" if app.manager.is_protected(id) => ha_api::start(&app, id),
         "start" => app.run("start", vm, |m| async move { m.start(id).await }),
         "start-menu" => app.run("start", vm, |m| async move { m.start_with_menu(id).await }),
+        "start-without-devices" if !app.manager.is_protected(id) => app.run("start without its devices", vm, |m| async move { m.start_without_devices(id).await }),
         "stop" => app.run("force stop", vm, |m| async move { m.stop(id).await }),
         "shutdown" => app.run("shut down", vm, |m| async move { m.shutdown(id).await }),
         "reboot" => app.run("restart", vm, |m| async move { m.reboot(id).await }),

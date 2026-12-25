@@ -1,11 +1,11 @@
 //! Local HTTP API. Everything except `/healthz` needs the token of this module.
 
 use crate::clock;
-use crate::core::{Core, Status};
+use crate::core::{Core, Place, Status};
 use crate::driver::Failure;
 use crate::model::Wanted;
 use crate::plan::Plan;
-use crate::runner::Ha;
+use crate::runner::{Ha, unix};
 use crate::shared::Say;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{StatusCode, header};
@@ -36,9 +36,11 @@ fn conflict(message: String) -> Error {
 pub fn router(ha: Arc<Ha>, token: &str) -> Router {
     let protected = Router::new()
         .route("/readyz", get(ready))
-        .route("/v1/ha", get(async |State(h): App| -> Json<Status> { Json(h.core().status(clock::now())) }))
+        .route("/v1/ha", get(status))
         .route("/v1/machines/{id}", put(protect).delete(unprotect))
         .route("/v1/machines/{id}/wanted", put(want))
+        .route("/v1/machines/{id}/places", post(places))
+        .route("/v1/machines/{id}/move", post(move_to))
         .route("/v1/maintenance/plan", post(plan))
         .route("/v1/maintenance", post(start))
         .route("/v1/maintenance/{node}", delete(end))
@@ -55,6 +57,15 @@ async fn require_token(State(token): State<Arc<str>>, r: Request, next: Next) ->
         return Error(StatusCode::UNAUTHORIZED, "missing or wrong token (see api.token)".into()).into_response();
     }
     next.run(r).await
+}
+
+async fn status(State(h): App) -> Json<Status> {
+    let mut s = h.core().status(clock::now());
+    let past = h.past.lock().unwrap_or_else(|e| e.into_inner());
+    for m in &mut s.machines {
+        m.stopped = past.last(&m.record.identity, unix());
+    }
+    Json(s)
 }
 
 async fn ready(State(h): App) -> Response {
@@ -105,6 +116,37 @@ struct Want {
 
 async fn want(State(h): App, Path(id): Path<u32>, Json(w): Json<Want>) -> Result<StatusCode, Error> {
     send(&h, |c| c.want(id, if w.running { Wanted::Running } else { Wanted::Stopped })).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Move {
+    to: u64,
+    #[serde(default)]
+    restart: bool,
+    /// Who asks.
+    by: String,
+}
+
+/// Of any machine: its node does it. How it goes is in the status, as the `wish` of the machine.
+async fn move_to(State(h): App, Path(id): Path<u32>, Json(m): Json<Move>) -> Result<StatusCode, Error> {
+    send(&h, |c| c.move_to(id, m.to, m.restart, &m.by, clock::now())).await
+}
+
+/// Where a protected machine of this node could be moved. It changes nothing.
+async fn places(State(h): App, Path(id): Path<u32>) -> Result<Json<Vec<Place>>, Error> {
+    for _ in 0..100 {
+        let places = {
+            let mut core = h.core();
+            core.want_places(id, clock::now());
+            core.places(id, clock::now()).map_err(conflict)?
+        };
+        if let Some(p) = places {
+            return Ok(Json(p));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err(Error(StatusCode::SERVICE_UNAVAILABLE, "the VM manager has not answered whether it can be moved".into()))
 }
 
 /// Of this node: only it can ask its VM manager.

@@ -62,6 +62,9 @@ pub struct Vm {
     pub disks: u32,
     /// The last thing asked of its power was to stop.
     pub stop_asked: bool,
+    /// How many times it stopped by itself on this node in the last hour, if it is protected.
+    #[serde(default)]
+    pub crashes: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -147,6 +150,9 @@ pub struct Module {
     pub healthy: Option<bool>,
     pub restarts: u64,
     pub failures: u32,
+    /// It does not answer, but it is seen to work.
+    #[serde(default)]
+    pub silent_since: Option<u64>,
     pub last_exit: Option<String>,
 }
 

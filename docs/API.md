@@ -53,12 +53,15 @@ What a read answers is described in words: it is built by hand, and has no type 
 | Route | | Needs | Sends | Answers |
 |---|---|---|---|---|
 | `GET /vms/{id}/metrics` | The use of the machine over a time: average and highest of each point, null if it was not measured | Viewer of the machine | `?` [Range](#range) | `200` |
+| `POST /vms/{id}/devices` | Give `device` to machine `id` | Administrator of the machine | [DeviceToGive](#devicetogive) | `202`, a task |
+| `PUT /vms/{id}/devices/{slot}` | Change whether machine `id` starts without its device `slot` | Administrator of the machine | [DeviceChange](#devicechange) | `204` |
+| `DELETE /vms/{id}/devices/{slot}` | Take device `slot` away from machine `id` | Administrator of the machine |  | `202`, a task |
 | `GET /vms` | The machines: settings, state and use | Viewer, with what they see |  | `200` |
 | `POST /vms` | Create machine `settings.name` | Administrator of all, or whoever may create machines in a project | [NewVm](#newvm) | `202`, a task |
 | `GET /vms/{id}` | A machine: settings, state and use | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}` | Configure machine `id` | Administrator of the machine | `?` [UpdateWhen](#updatewhen), [Settings](#settings) | `202`, a task |
 | `DELETE /vms/{id}` | Delete machine `id` | Administrator of the machine |  | `202`, a task |
-| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `start-menu`, `start-without-devices`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/trim` | Release the unused space of machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/clone` | Copy machine `id` to `name` | Administrator of all | [NewClone](#newclone) | `202`, a task |
 | `POST /vms/{id}/clone/cancel` | Cancel the copy of machine `id` | Administrator of the machine |  | `204` |
@@ -253,12 +256,15 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /ha` | Which machines are protected, whether they could start on another node now and why not, and the state of the nodes | Viewer of all |  | `200` |
 | `PUT /ha/machines/{id}` | Protect machine `id` with high availability | Administrator of all | [Protect](#protect) | `204` |
 | `DELETE /ha/machines/{id}` | Remove the high availability of machine `id` | Administrator of all |  | `204` |
+| `POST /ha/machines/{id}/places` | To which nodes a protected machine of this node could be moved now, and why not to the others. It changes nothing | Administrator of all |  | `200` |
+| `POST /ha/machines/{id}/move` | Move a protected machine to another node, whichever node has it. It answers once it is written down: how it goes is the `wish` of the machine in `GET /ha`. The last one that failed stays in `failed_wish`, with its reason. It is not protected while it moves | Administrator of all | [MoveProtected](#moveprotected) | `204` |
 | `POST /ha/plan` | What emptying this node for maintenance would do, without doing it | Administrator of all |  | `200` |
 | `POST /ha/maintenance` | Empty this node for maintenance | Administrator of all | [Maintain](#maintain) | `204` |
 | `DELETE /ha/maintenance/{node}` | End the maintenance of node `node` | Administrator of all |  | `204` |
 | `POST /ha/maintenance/{node}/restart` | Let machine `machine` be shut down to empty node `node` | Administrator of all | [Restart](#restart) | `204` |
 | `GET /modules` | The modules, as the supervisor sees them | Viewer of all |  | `200` |
 | `GET /drives` | The drives of the node and how they are, with the reason when it is not known | Viewer of all |  | `200` |
+| `GET /devices` | The USB devices and the cards of the node: what each one is, where it is, the machine that has it, and why it cannot be given if it cannot | Administrator of all |  | `200` |
 | `GET /logs` | The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read | Administrator of all | `?` [Search](#search) | `200` |
 | `GET /logs/report` | A text with the state and the logs of the node to send to somebody, without passwords, names or addresses | Administrator of all |  | `200` |
 | `GET /updates` | The installed version of Oxhive, the one that is ready and the last update, step by step | Administrator of all |  | `200` |
@@ -270,6 +276,13 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /updates/nodes` | Stop after the node that is being updated | Administrator of all. Not from another node |  | `204` |
 | `GET /https` | The HTTPS certificate of the node and, if an authority gives it, when it is asked for again and why it failed. Null without HTTPS | Administrator of all |  | `200` |
 | `POST /https/renew` | Ask the authority now, if the certificate is due | Administrator of all |  | `202`, a task |
+| `GET /balance` | The rules between machines and whether each one is met, how busy each node is, and which move is worth it, with its reasons | Viewer of all |  | `200` |
+| `PUT /balance/rules` | Replace all the rules between machines. It moves and stops nothing. Refused if they cannot be met at once; what they look like is in [their design](BALANCE.md) | Administrator of all | [WriteRules](#writerules) | `204` |
+| `POST /balance/rules/check` | What would happen with these rules: which ones are not met now, and what would stay off if a node failed. It changes nothing | Administrator of all | [DraftRules](#draftrules) | `200` |
+| `PUT /balance/settings` | From how much work a move is advised | Administrator of all | [WorkLimit](#worklimit) | `204` |
+| `PUT /balance/way` | Whether the moves that are advised are only said, or also made by themselves, at any time or at certain hours | Administrator of all | [BalanceWay](#balanceway) | `204` |
+| `POST /balance/dismiss` | Put away an advised move for 30 days | Administrator of all | [MoveAdvice](#moveadvice) | `204` |
+| `POST /balance/restore` | Bring back every advised move that was put away | Administrator of all |  | `204` |
 | `GET /tasks` | The last tasks, from new to old | Viewer, with what they see |  | `200` |
 | `GET /tasks/{id}` | A task: `state` is `running`, `ok` or `error`, and then `message` says why | Viewer, with what they see |  | `200` |
 
@@ -440,6 +453,16 @@ Start together with the node.
 | `order` | number | Lowest first; on a tie, by id. |
 | `delay_secs` | number | Wait before starting the next one. |
 
+### BalanceWay
+
+| Field | Type | |
+|---|---|---|
+| `itself` | yes or no | Required. What is advised is also done. Otherwise, it is only said. |
+| `from` | number or null | Only between these minutes of the day, in UTC. At any time without them. |
+| `to` | number or null |  |
+| `protected` | yes or no | Also the machines that high availability protects, which are without protection while they move. |
+| `pause` | number or null | A machine that its last move stopped for longer than these milliseconds is only moved for a rule that must be met. 1000 by default. |
+
 ### Boot
 
 - `disk`: Disk first; if it is empty, the firmware moves on to the CD.
@@ -598,6 +621,19 @@ Where to copy the backups, as somebody writes it.
 |---|---|---|
 | `sure` | yes or no | Even if the system of the machine says that it is using it. |
 
+### DeviceChange
+
+| Field | Type | |
+|---|---|---|
+| `optional` | yes or no | Required. Start the machine also when it is not there. |
+
+### DeviceToGive
+
+| Field | Type | |
+|---|---|---|
+| `device` | text | Required. The `serial` of `GET /devices`, to know it in any port, or the `port`, to know it by where it is. |
+| `optional` | yes or no | Start the machine also when it is not there. Otherwise the start says that it is missing. |
+
 ### DirectoryKind
 
 - `active`: Active Directory, or Samba in its place.
@@ -642,6 +678,12 @@ What to try, before saving it.
 
 - `stay`: Without copying them, or it does not move.
 - `copy`
+
+### DraftRules
+
+| Field | Type | |
+|---|---|---|
+| `rules` | anything | Required. All of them, as they would be. |
 
 ### Edit
 
@@ -824,6 +866,19 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | Field | Type | |
 |---|---|---|
 | `location` | text or null | Required. Null for the data folder. It must be said: by mistake a disk would move there. |
+
+### MoveAdvice
+
+| Field | Type | |
+|---|---|---|
+| `proposal` | text | Required. The `key` of a proposal. |
+
+### MoveProtected
+
+| Field | Type | |
+|---|---|---|
+| `to` | number | Required. The number of a node of the cluster. |
+| `restart` | yes or no | If it cannot move while it runs, shut it down and start it there. |
 
 ### Network
 
@@ -1198,6 +1253,7 @@ One thing that a role may include.
 - `vm-restore`
 - `network-use`
 - `storage-use`
+- `devices-use`
 - `node-view`
 - `alerts-handle`
 - `backups-copy`
@@ -1706,3 +1762,16 @@ About what: a machine, a network, a storage location, new machines of a project 
 | `location` | text or null |  |
 | `data_folder` | yes or no | Instead of `location`, for the folder where disks go by default. |
 | `project` | text or null |  |
+
+### WorkLimit
+
+| Field | Type | |
+|---|---|---|
+| `limit` | number | Required. Percent of its processor from which a node has too much work: 50 to 95. |
+
+### WriteRules
+
+| Field | Type | |
+|---|---|---|
+| `rules` | anything | Required. All of them: the ones that are missing are deleted. |
+| `version` | number | Required. The `version` that was read with them. If somebody has changed them since, it is refused. |

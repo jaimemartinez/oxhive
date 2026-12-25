@@ -2,10 +2,11 @@
 //! asked sends it and learns whether it was accepted.
 
 use super::*;
+use crate::past::{Glance, LastStop};
 use crate::plan::How;
 
 impl Core {
-    fn writable(&self) -> Result<(), String> {
+    pub(super) fn writable(&self) -> Result<(), String> {
         if self.snap_at.is_none() || !self.snap.quorum { Err("there is no quorum: nothing shared can be changed now".into()) } else { Ok(()) }
     }
 
@@ -52,7 +53,7 @@ impl Core {
         Ok(write(machine_key(id), &m, self.version(&machine_key(id))))
     }
 
-    fn edit(&self, id: u32, f: impl FnOnce(&mut Machine)) -> Result<Say, String> {
+    pub(super) fn edit(&self, id: u32, f: impl FnOnce(&mut Machine)) -> Result<Say, String> {
         self.writable()?;
         let (mut m, version) = self.machines.get(&id).cloned().ok_or("that machine is not protected")?;
         f(&mut m);
@@ -60,14 +61,20 @@ impl Core {
     }
 
     pub fn unprotect_request(&self, id: u32) -> Result<Say, String> {
-        self.edit(id, |m| m.leaving = true)
+        self.edit(id, |m| {
+            m.leaving = true;
+            m.end_wish(Err("its protection was removed first".into()));
+        })
     }
 
     /// Also clears previous failures.
     pub fn want(&self, id: u32, wanted: Wanted) -> Result<Say, String> {
         self.edit(id, |m| {
             m.wanted = wanted;
-            (m.gave_up, m.attempts) = (false, 0);
+            if wanted == Wanted::Stopped {
+                m.end_wish(Err("a person asked for it to be off".into()));
+            }
+            (m.gave_up, m.attempts, m.locked) = (false, 0, None);
             m.avoid.clear();
             m.note = if wanted == Wanted::Running { "a person asked for it to run" } else { "a person asked for it to be off" }.into();
         })
@@ -139,7 +146,10 @@ impl Core {
             v.push(format!("the VM manager does not answer: {}", self.local_error.as_deref().unwrap_or("not asked yet")));
         }
         v.extend(self.write_error.iter().map(|e| format!("the cluster refuses to write: {e}")));
-        v.extend(self.unreadable.iter().map(|k| format!("the shared record {k} cannot be read, so nothing is done about it")));
+        if self.unreadable.contains(oxhive_placement::rules::RECORD) {
+            v.push("the rules between machines cannot be read, so machines start as if there were none".into());
+        }
+        v.extend(self.unreadable.iter().filter(|k| *k != oxhive_placement::rules::RECORD).map(|k| format!("the shared record {k} cannot be read, so nothing is done about it")));
         v
     }
 
@@ -153,6 +163,9 @@ impl Core {
     fn warnings(&self, now: Ms) -> Vec<String> {
         let mut v: Vec<_> = self.abstainers().map(|n| format!("{n} is in the cluster but does not vote yet: start it, or wait for it to catch up")).collect();
         v.extend(self.no_node_to_spare(now));
+        for (id, (m, _)) in self.machines.iter().filter(|(_, (m, _))| m.locked == Some(Locked::Long)) {
+            v.push(format!("{} ({id}) does not start. {}", m.name, m.note));
+        }
         v
     }
 
@@ -193,29 +206,34 @@ impl Core {
     }
 
     pub fn status(&self, now: Ms) -> Status {
+        // What the others do is only known through the majority.
+        let alone = !self.snap.quorum;
         let node = |n: &crate::shared::NodeView| NodeStatus {
             id: n.id,
             name: n.name.clone(),
-            alive: self.answers(n.id, now),
+            alive: self.answers(n.id, now) || alone && n.id == self.me() && self.healthy(now),
             maintenance: self.shut(n.id),
             text: match (self.shut(n.id), self.stable(n.id, now)) {
                 (true, _) => self.maintenance.get(&n.id).map_or("in maintenance, set from outside this module: it receives nothing until somebody ends it".into(), |(m, _)| m.note.clone()),
+                _ if alone && n.id == self.me() => "it answers, but it does not reach a majority of the nodes, so it can decide nothing".into(),
+                _ if alone => format!("nothing is heard of it from {}, which does not reach a majority of the nodes", self.name(self.me())),
                 (_, Ok(())) => "it can receive machines".into(),
                 (_, Err(e)) => format!("it receives no machines: {e}"),
             },
         };
+        let world = self.world(now);
         let machine = |(id, (m, _)): (&u32, &(Machine, u64))| {
             let (mut could_start_on, mut cannot) = (vec![], BTreeMap::new());
             let undecided = self.unsaved().or_else(|| m.target.and_then(|t| self.no_majority_without(t, now)));
             for n in self.snap.nodes.iter().filter(|n| m.target != Some(n.id)) {
-                let yes = if self.shut(n.id) { Err("it is in maintenance".into()) } else if let Some(e) = &undecided { Err(e.clone()) } else { self.says_yes(*id, n.id) };
+                let yes = if self.shut(n.id) { Err("it is in maintenance".into()) } else if let Some(e) = &undecided { Err(e.clone()) } else { self.says_yes(*id, n.id).and_then(|()| world.forbids(Key::Protected(*id), n.id)) };
                 match yes {
                     Ok(()) => could_start_on.push(n.name.clone()),
                     Err(e) => drop(cannot.insert(n.name.clone(), e)),
                 }
             }
             let undecided = undecided.is_some();
-            MachineStatus { id: *id, record: m.clone(), text: self.explain(*id, m, could_start_on.is_empty() && !undecided, now), could_start_on, cannot, undecided }
+            MachineStatus { id: *id, stopped: None, record: m.clone(), text: self.explain(*id, m, could_start_on.is_empty() && !undecided, now), could_start_on, cannot, undecided }
         };
         Status {
             node: self.me(),
@@ -228,6 +246,30 @@ impl Core {
         }
     }
 
+    /// For the memory of when they stopped.
+    pub fn glance(&self, now: Ms) -> Vec<Glance> {
+        let me = self.me();
+        let doubt = |id: &u32, t: u64| if t == me { self.local.get(id).is_some_and(|l| matches!(l.state, State::Off { .. })) } else { !self.alive(t, now) };
+        let one = |(id, (m, _)): (&u32, &(Machine, u64))| Glance {
+            record: m.clone(),
+            node: m.target.map(|t| self.name(t)).unwrap_or_default(),
+            doubt: m.target.is_some_and(|t| doubt(id, t)),
+        };
+        self.machines.iter().map(one).collect()
+    }
+
+    /// For people: why this node ends one now. The order itself does not depend on it.
+    pub fn why_it_ends(&self, id: u32, now: Ms) -> String {
+        let here = self.name(self.me());
+        let kept = self.holds(&machine_key(id), now).is_some_and(|o| now < self.run_until(o));
+        match self.machines.get(&id).map(|(m, _)| m) {
+            _ if !kept => format!("{here} could not renew its lease"),
+            _ if self.shutting.contains_key(&id) => format!("it did not shut down within {} s", self.s.shutdown / 1000),
+            Some(m) if m.target != Some(self.me()) => m.note.clone(),
+            _ => String::new(),
+        }
+    }
+
     fn explain(&self, id: u32, m: &Machine, alone: bool, now: Ms) -> String {
         let place = m.target.map_or_else(|| "no node".into(), |t| self.name(t));
         let homeless = m.armed && m.wanted == Wanted::Running && !m.target.is_some_and(|t| self.answers(t, now));
@@ -237,8 +279,13 @@ impl Core {
             format!("{}. It will not be tried again until a person asks for it", m.note)
         } else if let Some(w) = self.why.get(&id) {
             w.clone()
+        } else if let Some(w) = m.target.filter(|t| self.answers(*t, now)).and_then(|t| self.reports.get(&t)?.0.stuck.get(&id)) {
+            // Its node knows it, and it may not run there.
+            w.clone()
         } else if m.wanted == Wanted::Stopped {
             if m.note.is_empty() { "it is off, as asked".into() } else { m.note.clone() }
+        } else if m.locked.is_some() {
+            m.note.clone()
         } else if homeless {
             match self.world(now).place(Key::Protected(id), &self.s, &|n| self.says_yes(id, n)) {
                 Ok(_) => format!("waiting to be assigned to a node: {}", m.note),
@@ -297,4 +344,7 @@ pub struct MachineStatus {
     /// If its node failed, too few would be left to decide anything: `warnings` says it once for all.
     pub undecided: bool,
     pub cannot: BTreeMap<String, String>,
+    /// The core does not know it: it comes from `past`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<LastStop>,
 }

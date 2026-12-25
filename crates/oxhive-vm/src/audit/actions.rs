@@ -93,6 +93,8 @@ pub const ACTIONS: &[Action] = &[
     a("PUT", "/cluster/nodes/{id}/maintenance", Normal, "node.maintenance", "change the maintenance of node {id}", "changed the maintenance of node {id}", &["active"]),
     a("PUT", "/ha/machines/{id}", Normal, "ha.protect", "protect machine {id} with high availability", "protected machine {id} with high availability", &["order#"]),
     a("DELETE", "/ha/machines/{id}", Strict, "ha.unprotect", "remove the high availability of machine {id}", "removed the high availability of machine {id}", &[]),
+    quiet("POST", "/ha/machines/{id}/places"),
+    a("POST", "/ha/machines/{id}/move", Normal, "ha.move", "move protected machine {id} to another node", "asked to move protected machine {id} to another node", &["to#", "restart#"]),
     quiet("POST", "/ha/plan"),
     a("POST", "/ha/maintenance", Strict, "ha.maintenance", "empty this node for maintenance", "began to empty this node for maintenance", &["accept_risk#"]),
     a("DELETE", "/ha/maintenance/{node}", Strict, "ha.maintenance_end", "end the maintenance of node {node}", "ended the maintenance of node {node}", &[]),
@@ -112,6 +114,12 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/alerts/silences/{id}", Normal, "alert.unsilence", "end silence {id}", "ended silence {id}", &[]),
     a("POST", "/alerts/{key}/accept", Normal, "alert.accept", "accept the alert {key}", "accepted the alert {key}", &[]),
     a("POST", "/alerts/destinations/{name}/test", Normal, "alert.test", "send a test alert to {name}", "sent a test alert to {name}", &[]),
+    a("PUT", "/balance/rules", Normal, "balance.rules", "change the rules between machines", "changed the rules between machines", &[]),
+    quiet("POST", "/balance/rules/check"),
+    a("PUT", "/balance/settings", Normal, "balance.settings", "change from when a node has too much work", "changed from when a node has too much work", &["limit#"]),
+    a("PUT", "/balance/way", Normal, "balance.way", "change whether machines move between nodes by themselves", "changed whether machines move between nodes by themselves", &["itself#", "from#", "to#", "protected#", "pause#"]),
+    a("POST", "/balance/dismiss", Normal, "balance.dismiss", "put away the advice to move a machine", "put away the advice to move a machine", &[]),
+    a("POST", "/balance/restore", Normal, "balance.restore", "bring back the advice to move machines", "brought back the advice to move machines", &[]),
     quiet("POST", "/advice/what-if"),
     quiet("POST", "/advice/refresh"),
     a("POST", "/advice/{key}/dismiss", Normal, "advice.dismiss", "put away the advice {key}", "put away the advice {key}", &[]),
@@ -122,6 +130,7 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/vms/{id}", Strict, "vm.delete", "delete machine {vm}", "deleted machine {vm}", &[]),
     a("POST", "/vms/{id}/power/start", Normal, "vm.start", "start machine {vm}", "started machine {vm}", &[]),
     a("POST", "/vms/{id}/power/start-menu", Normal, "vm.start_menu", "start machine {vm} in its boot menu", "started machine {vm} in its boot menu", &[]),
+    a("POST", "/vms/{id}/power/start-without-devices", Normal, "vm.start_without_devices", "start machine {vm} without the devices that are missing", "started machine {vm} without the devices that were missing", &[]),
     a("POST", "/vms/{id}/power/stop", Normal, "vm.stop", "force machine {vm} to stop", "forced machine {vm} to stop", &[]),
     a("POST", "/vms/{id}/power/shutdown", Normal, "vm.shutdown", "shut down machine {vm}", "shut down machine {vm}", &[]),
     a("POST", "/vms/{id}/power/reset", Normal, "vm.reset", "reset machine {vm}", "reset machine {vm}", &[]),
@@ -149,6 +158,9 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/imports/{name}", Normal, "image.import", "import the image {name}", "imported the image {name} as machine {new}", &["id", "cores", "memory_mib", "location"]),
     a("DELETE", "/imports/{name}", Strict, "image.delete", "delete the image {name}", "deleted the image {name}", &[]),
     a("POST", "/imports/{name}/cancel", Normal, "image.cancel", "cancel the import of {name}", "cancelled the import of {name}", &[]),
+    a("POST", "/vms/{id}/devices", Normal, "device.give", "give {device} to machine {vm}", "gave {device} to machine {vm}", &["device", "optional"]),
+    a("PUT", "/vms/{id}/devices/{slot}", Normal, "device.change", "change whether machine {vm} starts without its device {slot}", "changed whether machine {vm} starts without its device {slot}", &["optional"]),
+    a("DELETE", "/vms/{id}/devices/{slot}", Strict, "device.take", "take device {slot} away from machine {vm}", "took device {slot} away from machine {vm}", &[]),
     a("POST", "/vms/{id}/disks", Normal, "disk.add", "add a disk to machine {vm}", "added a disk of {size_gib} GiB to machine {vm}", &["size_gib", "bus", "location"]),
     a("POST", "/vms/{id}/disks/{index}/resize", Normal, "disk.resize", "grow disk {index} of machine {vm}", "grew disk {index} of machine {vm} to {size_gib} GiB", &["size_gib"]),
     a("POST", "/vms/{id}/disks/{index}/move", Normal, "disk.move", "move disk {index} of machine {vm} to another location", "moved disk {index} of machine {vm} to another location", &["location"]),
@@ -261,7 +273,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/passkeys", "/account/devices", "/vpn", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/vms/{id}/folders", "/nodes",
+    "/me", "/account/passkeys", "/account/devices", "/vpn", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/balance", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/devices", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/vms/{id}/folders", "/nodes",
     "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/shares", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
@@ -321,6 +333,8 @@ const TASKS: &[(&str, &str, &str)] = &[
     ("start by high availability", "start machine {vm}", "started machine {vm}"),
     ("stop by high availability", "stop machine {vm}", "stopped machine {vm}"),
     ("shut down by high availability", "shut down machine {vm}", "asked machine {vm} to shut down"),
+    ("move by high availability", "move machine {vm} to another node", "moved machine {vm} to another node"),
+    // As earlier versions called it.
     ("move for maintenance", "move machine {vm} to empty this node", "moved machine {vm} to empty this node"),
     ("shut down with the node", "shut down machine {vm} with the node", "shut down machine {vm} with the node"),
     ("settle migration", "finish the migration of machine {vm}", "finished the migration of machine {vm}"),

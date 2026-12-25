@@ -18,8 +18,10 @@ import { activityPage } from "./activity.js";
 import { advicePage, adviceSigns, loadAdvice } from "./advice.js";
 import { alertsPage, tell } from "./alerts.js";
 import { auditPage } from "./audit.js";
+import { balancePage, balanceSign, loadBalance } from "./balance.js";
 import { backupsPage, copiesPage, editPolicy } from "./backups.js";
 import { clusterPage, modulesPage } from "./cluster.js";
+import { devicesPage } from "./devices.js";
 import { drivesPage, driveSigns, loadDrives } from "./drives.js";
 import { haPage, haSign, loadHa } from "./ha.js";
 import { isosPage } from "./images.js";
@@ -33,7 +35,7 @@ import { nameOf } from "./machines.js";
 import { nodesPage, pair } from "./migrate.js";
 import { networksPage } from "./networks.js";
 import { certificatePage } from "./certificate.js";
-import { devicesPage } from "./vpn.js";
+import { devicesPage as remotePage } from "./vpn.js";
 import { directoryPage } from "./directory.js";
 import { companyPage } from "./oidc.js";
 import { overviewPage } from "./overview.js";
@@ -54,6 +56,7 @@ export const PAGES = [
   { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space",
     acts: (N) => acts("storage-manage", { label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
   { path: "/drives", label: "Drives", under: "/storage", needs: all, make: drivesPage, sign: driveSigns, load: loadDrives, every: 120, find: "smart nvme ssd hard disk health failing temperature" },
+  { path: "/devices", label: "Devices", under: "/nodes", needs: may("devices-use"), make: devicesPage, find: "usb passthrough stick key printer serial port hardware" },
   { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, find: "firewall vlan bridge rules groups switch" },
   { path: "/isos", label: "Images", tab: "Installation discs", icon: "iso", group: 1, needs: anyone, make: isosPage, find: "iso upload cd dvd" },
   { path: "/containers/images", label: "Container images", under: "/isos", needs: (N) => all() && N.containers.state !== "absent", make: containerImagesPage, find: "docker oci registry volumes" },
@@ -73,6 +76,7 @@ export const PAGES = [
   { path: "/nodes", label: "Nodes", icon: "node", group: 3, needs: here(all), fleet: true, make: nodesPage, find: "pair servers hosts",
     acts: acts(undefined, { label: "Pair with a node…", find: "add server host", run: () => pair() }) },
   { path: "/advice", label: "Capacity", under: "/nodes", needs: all, make: advicePage, sign: adviceSigns, load: loadAdvice, every: 60, find: "advice forecast waste what if costs" },
+  { path: "/placement", label: "Placement", under: "/nodes", needs: all, make: balancePage, sign: balanceSign, load: loadBalance, every: 60, find: "rules together apart affinity balance move load" },
   { path: "/cluster", label: "Cluster", under: "/nodes", needs: all, make: clusterPage, find: "quorum maintenance leader" },
   { path: "/modules", label: "Services", under: "/nodes", needs: all, make: modulesPage, find: "modules supervisor processes" },
   { path: "/updates", label: "Updates", under: "/nodes", needs: admin, make: updatesPage, load: loadUpdates, every: 60, sign: updateSigns, find: "version upgrade package return" },
@@ -83,7 +87,7 @@ export const PAGES = [
   { path: "/users/roles", label: "Roles and groups", under: "/users", needs: here(admin), fleet: true, make: rolesPage, find: "permissions tags why access teams" },
   { path: "/users/company", label: "Company account", under: "/users", needs: here(admin), fleet: true, make: companyPage, find: "sso oidc single sign-on" },
   { path: "/users/directory", label: "Directory", under: "/users", needs: here(admin), fleet: true, make: directoryPage, find: "ldap active directory ad domain" },
-  { path: "/users/vpn", label: "Remote access", under: "/users", needs: here(admin), fleet: true, make: devicesPage, find: "vpn wireguard phone laptop devices" },
+  { path: "/users/vpn", label: "Remote access", under: "/users", needs: here(admin), fleet: true, make: remotePage, find: "vpn wireguard phone laptop devices" },
   { path: "/audit", label: "Audit", under: "/users", needs: may("audit-view"), make: auditPage, find: "log who did history" },
 
   { path: "/screen", match: /^\/screen\/(\d+)$/, label: "Screen", hidden: true, needs: () => can("operator", "vm-console"), make: screenPage },

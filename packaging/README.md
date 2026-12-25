@@ -151,6 +151,11 @@ is enabled on install and does nothing until there is one. It runs as root, beca
 it mounts is seen by the whole node, in `/var/lib/oxhive-shares/at`. Passwords of SMB are in `private/shares.json` beside it, only for
 root and not encrypted. `sudo systemctl disable --now oxhive-shares` turns it off; what was connected stays until the next restart.
 
+`oxhive-devices` gives [USB devices of the node](../docs/DEVICES.md) to machines. It is enabled on install, runs as
+root without network, and does nothing until somebody gives a device. It refuses those that the node uses.
+`sudo systemctl disable --now oxhive-devices` turns it off: the machines keep the ones they have until they stop, and
+get no more. `sudo /usr/lib/oxhive/oxhive-devices list` shows them in a terminal.
+
 `oxhive-update` changes the version when it is asked from the [page of updates](../docs/UPDATES.md). It installs
 packages, so it is root without limits, and it only takes what was signed by a key in
 `/etc/oxhive/update-keys` or in the package, which brings none yet. `sudo systemctl disable --now oxhive-update` turns it off.
@@ -182,7 +187,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service oxhive-devices.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

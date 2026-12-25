@@ -148,7 +148,7 @@ async fn nothing_answers_without_logging_in() {
     let s = Server::new().await;
     for who in ["", "oxhive_session=", "oxhive_session=fake", "oxh_fake"] {
         for (method, path, _) in RULES {
-            let path = path.replace("{id}", "100").replace("{index}", "0");
+            let path = path.replace("{id}", "100").replace("{index}", "0").replace("{slot}", "9");
             assert_eq!(s.status(who, method, &path, None).await, 401, "{method} {path} as {who:?}");
         }
     }
@@ -169,7 +169,7 @@ async fn each_role_reaches_only_its_routes() {
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
         (_, p) if p.starts_with("/users") || p.starts_with("/vpn") || p.starts_with("/shares") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p == "/updates" || p == "/downloads" => "nnny",
-        ("GET", "/cluster" | "/ha" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
+        ("GET", "/cluster" | "/ha" | "/balance" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
         (_, p) if p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") => "nnny",
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, "/advice/settings") => "nnny",
@@ -187,12 +187,12 @@ async fn each_role_reaches_only_its_routes() {
         (_, "/vms/{id}/backups/claim") => "nnny",
         (_, "/vms/{id}/looks") => "nyyy",
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/connect" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nnyy",
-        ("GET", "/imports" | "/storage/pools") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
+        ("GET", "/imports" | "/storage/pools" | "/devices") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
         (_, "/vms/{id}/folders") => "nnny",
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial") | ("POST", "/vms/{id}/trim") => "nyyy",
         ("GET", _) => "yyyy",
-        ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nnyy",
+        ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/devices" | "/vms/{id}/devices/{slot}" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nnyy",
         (_, p) if p.starts_with("/vms/{id}/snapshot-rule") || p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nnyy",
         (_, p) if p.starts_with("/vms/") => "nyyy",
         ("POST", p) if p == "/backups/{backup}/restore" || p == "/backups/{backup}/run" || p.starts_with("/backups/{backup}/trial") || p.starts_with("/backups/copy") => "nynn+",
@@ -208,7 +208,7 @@ async fn each_role_reaches_only_its_routes() {
             want = format!("{}y", &want[..3]);
         }
         // An unknown power action and an unreadable body keep the machine as it is.
-        let url = path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none").replace("{volume}", "none");
+        let url = path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none").replace("{volume}", "none");
         if *method == "DELETE" && (*path == "/vms/{id}") {
             continue;
         }
@@ -264,7 +264,7 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
     // The hidden one and one that does not exist answer the same, whatever is asked.
     for (method, path, _) in RULES.iter().filter(|(_, p, _)| p.starts_with("/vms/{id}")) {
         let ask = |id: &'static str| {
-            let path = path.replace("{id}", id).replace("{action}", "start").replace("{index}", "0");
+            let path = path.replace("{id}", id).replace("{action}", "start").replace("{index}", "0").replace("{slot}", "9");
             let (s, ana) = (&s, &ana);
             async move {
                 let (status, body) = s.call(ana, method, &path, None).await;

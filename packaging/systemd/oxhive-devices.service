@@ -1,0 +1,56 @@
+# Gives devices of the node to machines: it takes one from the node, hands it over open to the VM
+# manager, and gives it back when no machine has it. It refuses those that the node uses. While no
+# machine has any, it does nothing.
+[Unit]
+Description=Oxhive devices for machines
+Documentation=file:///usr/share/doc/oxhive/README.md
+After=local-fs.target modprobe@vfio_pci.service
+# Cards are given through this driver, which does nothing until it has one.
+Wants=modprobe@vfio_pci.service
+Before=oxhive.service
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/oxhive/oxhive-devices serve
+Restart=on-failure
+RestartSec=5
+
+# The socket, and what has to be given back, which this may not forget by restarting.
+RuntimeDirectory=oxhive-devices
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+# /sys can be written, because that is where a device is taken from its driver.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Not PrivateNetwork: then it would not see which network cards the node uses.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+# To see which program has a device open, and to let the VM manager open one card.
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER
+NoNewPrivileges=yes
+# The disks are only opened to read, so that nobody mounts them while they are being taken.
+DevicePolicy=closed
+DeviceAllow=char-usb_device rw
+DeviceAllow=char-vfio rw
+DeviceAllow=block-sd r
+DeviceAllow=block-sr r
+DeviceAllow=block-blkext r
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+TasksMax=64
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

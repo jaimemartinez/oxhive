@@ -1,7 +1,7 @@
 // High availability: which machines would start on another node if theirs failed right now, and
 // emptying a node for maintenance. What is not protected goes first, because nobody would guess it.
 
-import { api, ask, attempt, btn, field, h, openDialog, plural, state } from "./lib.js";
+import { api, ask, attempt, btn, date, field, h, openDialog, plural, select, sleep, state } from "./lib.js";
 import { everywhere } from "./users.js";
 import { table } from "./widgets.js";
 import { fleet, reached } from "./nodes.js";
@@ -85,6 +85,70 @@ export async function maintenanceDialog(S, done) {
   }, { wide: true });
 }
 
+/** What high availability knows of a machine that it protects, and the node that has it if it is managed from here. */
+export const guarded = (N, identity) => (N.ha?.ha.state === "ok" ? N.ha.ha.data.machines.find((m) => m.identity === identity) : undefined);
+/** When it last stopped without anybody asking for it, in the last day, or nothing. `m` is what high availability says of it. */
+export function stoppedText(m) {
+  const s = m?.stopped;
+  if (!s?.again) return "";
+  const today = new Date().toDateString(), when = (t) => { const d = new Date(t * 1000); return d.toDateString() === today ? `at ${d.toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}` : `on ${date(t)}`; };
+  return `Stopped ${when(s.at)}${s.why ? ` because ${s.why}` : ""}; started again${s.again.node === s.node ? "" : ` on ${s.again.node}`} ${when(s.again.at)}${s.times > 1 ? `. It has stopped ${s.times} times in the last day` : ""}`;
+}
+/** What to say of the disks that may not keep up with the cluster. Each node only knows its own. */
+const SLOW_MS = 250;
+const slowDisks = async () => (await Promise.all(fleet.list().filter(reached).map(async (N) => {
+  const ms = await api(`${N.base}/cluster`).then((c) => c.data?.consensus?.disk_ms, () => 0);
+  return ms >= SLOW_MS && `The disk of ${N.name} takes ${(ms / 1000).toFixed(2)} s for each write of the cluster. Somewhere between 0.4 and 1 s, machines that start elsewhere begin to be stopped.`;
+}))).filter(Boolean);
+const holder = (m) => fleet.list().find((N) => reached(N) && N.ha?.here[m.id]?.identity === m.identity && N.ha.here[m.id].running);
+
+/** Asks for it and waits until it ends. `S` may be any node of the cluster. */
+export async function moveGuarded(S, m, to, restart = false) {
+  const wish = (d) => d.data.machines.find((x) => x.identity === m.identity)?.wish, before = JSON.stringify(wish((await api(`${S.base}/ha`)).ha));
+  await api(`${S.base}/ha/machines/${m.id}/move`, { method: "POST", body: { to, restart } });
+  const since = Date.now();
+  for (let quiet = 0; ;) {
+    await sleep(2000);
+    let d;
+    try { d = (await api(`${S.base}/ha`)).ha; } catch { /* It is said below. */ }
+    if (d?.state !== "ok") {
+      if (++quiet > 30) throw new Error(`It is not known how the move of ${m.name} ended: high availability does not answer. Look at Availability`);
+      continue;
+    }
+    quiet = 0;
+    const now = d.data.machines.find((x) => x.identity === m.identity), w = now?.wish;
+    // This node may not have heard of it yet, and this would be how the one before ended.
+    if (now && JSON.stringify(w) === before && Date.now() - since < 15000) continue;
+    if (!now) throw new Error(`${m.name} is no longer protected, so it is not known how its move ended`);
+    if (w?.to !== to) throw new Error(`${m.name} was not moved: it was asked to do something else`);
+    if (w.state === "failed") throw new Error(`${m.name} was not moved: ${w.why}`);
+    if (w.state === "done") return;
+  }
+}
+
+/** Only its node can ask where it could go. */
+export async function moveDialog(N, m, done) {
+  const places = await api(`${N.base}/ha/machines/${m.id}/places`, { method: "POST" });
+  if (!places.length) throw new Error("There is no other node in the cluster");
+  const first = places.find((p) => p.yes && !p.warnings.length) ?? places.find((p) => p.yes) ?? places[0];
+  const choice = select("Move to", "to", places.map((p) => [String(p.id), p.yes ? p.name : `${p.name}: not while it runs`]), String(first.id));
+  const out = h("div", { class: "fields inner", role: "status" });
+  const again = h("label", { class: "check" }, h("input", { type: "checkbox", name: "restart" }), h("span", {}, "Shut it down and start it there"));
+  const { form, ok } = openDialog(`Move ${m.name}`, [choice, out, again,
+    h("p", { class: "muted" }, "It has no protection while it moves: if its node failed then, it would stay off until that node is back. If the move fails, it goes on where it is.")], "Move", (f) => {
+    attempt(moveGuarded(N, m, Number(f.get("to")), f.get("restart") === "on").finally(() => done?.()));
+  });
+  const show = () => {
+    const f = new FormData(form), p = places.find((x) => String(x.id) === f.get("to")), other = !p.yes && m.could_start_on.includes(p.name);
+    again.hidden = !other;
+    if (!other) again.querySelector("input").checked = false;
+    out.replaceChildren(p.yes ? p.warnings.length ? h("ul", { class: "notes named" }, p.warnings.map((w) => h("li", {}, w))) : h("p", {}, "It goes on running, with a pause of less than a second at the end.") : h("p", { class: "error" }, `${p.why}.`));
+    ok.disabled = !p.yes && !again.querySelector("input").checked;
+  };
+  form.addEventListener("input", show);
+  show();
+}
+
 const howTo = () => guide("Turn on high availability", ["Do it on every node of the cluster. Nothing changes for the machines until you choose which ones start elsewhere.",
   "From then on, a protected machine is ended here within 20 seconds if this service is closed, because another node may be starting it."], [], () => [
   ["Open the configuration and add the service.", EDIT, `[[modules]]\nname = "ha"\ncommand = "oxhive-ha"\nargs = ["serve", "--cluster-dir", "/var/lib/oxhive/cluster"]\nhealth_url = "http://127.0.0.1:8095/healthz"`], RESTART]);
@@ -99,7 +163,7 @@ function start(S) {
 
 export function haPage(S) {
   const title = h("p", { class: "muted" }), notes = h("ul", { class: "notes named" }), out = h("div");
-  let d = null, read = 0, shown = "";
+  let d = null, read = 0, shown = "", slow = [], disks = 0;
   const change = async (path, options) => { try { await api(`${S.base}${path}`, options); } finally { read = 0; } };
   const reload = (work) => attempt(work.then(() => draw(true)));
   /** Machines of this node, with what is known only here. */
@@ -120,16 +184,23 @@ export function haPage(S) {
     async () => { await change(`/ha/machines/${m.id}`, { method: "DELETE" }); draw(true); });
 
   const keep = (m) => everywhere("administrator", "availability-manage") && btn("Keep it off instead…", () => release(m), "plain");
-  const choose = (m) => everywhere("administrator", "availability-manage") && !d.missing && d.ha.state === "ok" && (m.running ? btn("Start it elsewhere…", () => protect(m), "plain") : h("span", { class: "muted" }, "It has to be running to choose it"));
+  // Only the node that has it can ask where it could go.
+  const from = (m) => (d.here[m.id]?.identity === m.identity && d.here[m.id].running ? S : holder(m));
+  const go = (m) => {
+    const N = everywhere("administrator", "availability-manage") && from(m);
+    const b = N && btn("Move…", async () => { b.disabled = true; await attempt(moveDialog(N, m, () => { read = 0; draw(true); })); b.disabled = false; }, "plain");
+    return b;
+  };
+  const acts = (m) => h("div", { class: "tools" }, go(m), keep(m)), actsSig = (m) => String(from(m)?.name);
   const covered = table({
     label: "Machines that start elsewhere", id: (m) => m.id, sort: "elsewhere",
     columns: [
       { id: "name", label: "Machine", value: (m) => m.name, cell: (m) => (d.here[m.id]?.identity === m.identity ? h("a", { href: `${S.link}/vm/${m.id}` }, m.name) : m.name) },
-      { id: "elsewhere", label: "If its node failed now", value: (m) => (why(m) ? 0 : 1), sig: (m) => `${why(m)} ${m.could_start_on}`,
-        cell: (m) => h("div", { class: "alert-text" }, why(m) ? [state("failed", "It would stay off"), !m.undecided && h("small", {}, why(m))] : state("running", `It would start on ${and(m.could_start_on)}`), h("div", { class: "only-narrow" }, keep(m))) },
-      { id: "text", label: "Now", hide: "narrow", value: (m) => m.text, cell: (m) => h("div", { class: "alert-text" }, m.text) },
+      { id: "elsewhere", label: "If its node failed now", value: (m) => (why(m) ? 0 : 1), sig: (m) => `${why(m)} ${m.could_start_on} ${actsSig(m)} ${stoppedText(m)}`,
+        cell: (m) => h("div", { class: "alert-text" }, why(m) ? [state("failed", "It would stay off"), !m.undecided && h("small", {}, why(m))] : state("running", `It would start on ${and(m.could_start_on)}`), h("div", { class: "only-narrow" }, stoppedText(m) && h("small", {}, `${stoppedText(m)}.`), acts(m))) },
+      { id: "text", label: "Now", hide: "narrow", value: (m) => m.text, sig: (m) => `${m.text} ${stoppedText(m)}`, cell: (m) => h("div", { class: "alert-text" }, m.text, stoppedText(m) && h("small", {}, `${stoppedText(m)}.`)) },
       { id: "order", label: "Order", num: true, hide: "medium", value: (m) => m.order },
-      { id: "act", label: "", hide: "narrow", value: () => 0, cell: (m) => keep(m) },
+      { id: "act", label: "", hide: "narrow", value: () => 0, sig: actsSig, cell: (m) => acts(m) },
     ],
     empty: () => h("p", {}, "No machine starts elsewhere if its node fails. Choose it above, for each machine."),
   });
@@ -187,6 +258,7 @@ export function haPage(S) {
     list.push(...waiting(d.ha.data).map((w) => w.text));
     const alone = known().filter((m) => why(m) && !m.undecided);
     if (alone.length) list.push(`Set to start elsewhere, but with nowhere to do it now: ${names(alone)}.`);
+    list.push(...slow);
     return [...list, ...[...d.ha.data.problems, ...(d.ha.data.warnings ?? [])].map((p) => `${p}.`)];
   }
 
@@ -212,6 +284,11 @@ export function haPage(S) {
     try {
       d = await api(`${S.base}/ha`);
       draw();
+      if (d.ha.state === "ok" && Date.now() - disks > 15000) {
+        disks = Date.now();
+        slow = await slowDisks();
+        draw();
+      }
     } catch (e) {
       title.textContent = "It is not known what would happen if a node failed";
       if (!d) notes.replaceChildren(h("li", {}, e.message));

@@ -12,6 +12,18 @@ const CAN_MOVE_AT_ONCE: usize = 4;
 /// How long the next step waits for a machine to start on its new node.
 const STEP_PATIENCE: Ms = 120_000;
 
+/// A node as somewhere to move a machine.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Place {
+    pub id: u64,
+    pub name: String,
+    pub yes: bool,
+    /// Why not.
+    pub why: String,
+    /// What would be worse than now. It can be done all the same.
+    pub warnings: Vec<String>,
+}
+
 impl Core {
     /// What emptying this node would take. `None` while the VM manager has not answered everything.
     pub fn plan(&self, now: Ms) -> Option<Plan> {
@@ -22,7 +34,7 @@ impl Core {
         let w = self.world(now);
         let others: Vec<u64> = w.nodes.iter().filter(|(n, s)| **n != me && s.closed.is_none()).map(|(n, _)| *n).collect();
         let mut movers = vec![];
-        for l in self.running_here() {
+        for l in self.running_here().filter(|l| l.stuck().is_none()) {
             let mut live = BTreeMap::new();
             for n in &others {
                 let (a, _) = self.can_move.get(&(l.id, *n)).filter(|(_, t)| now < t + MOVE_ANSWER)?;
@@ -64,16 +76,20 @@ impl Core {
             let (name, node) = (&self.machines[&id].0.name, self.name(node));
             plan.warnings.push(format!("while {here} is out, {name} ({id}) would have nowhere to start if {node} failed"));
         }
+        let stuck = self.stuck_here();
+        plan.warnings.extend(stuck.clone());
         plan.accepted = plan.blockers.is_empty() && plan.risks.is_empty();
         plan.id = plan::fingerprint(&(&plan.steps, &plan.blockers, &plan.risks));
         plan.summary = if !plan.blockers.is_empty() {
             format!("{here} cannot be emptied: {}", plan.blockers.join(". "))
         } else if !plan.risks.is_empty() {
             format!("Emptying {here} is not safe: {}", plan.risks.join(". "))
+        } else if let Some(stuck) = stuck {
+            format!("{} can leave {here}. {stuck}", counted(plan.steps.len(), "other machine"))
         } else if plan.steps.is_empty() {
             format!("Nothing runs on {here}: it can enter maintenance now")
         } else {
-            format!("{here} can enter maintenance after moving {} machine(s)", plan.steps.len())
+            format!("{here} can enter maintenance after moving {}", counted(plan.steps.len(), "machine"))
         };
         Some(plan)
     }
@@ -82,11 +98,88 @@ impl Core {
         self.local.values().filter(|l| matches!(l.state, State::Running { .. } | State::Moving))
     }
 
-    /// Asks the VM manager what the plan needs to know.
-    fn ask_moves(&mut self, now: Ms) {
+    /// The machines that wait for a person: the others leave, but the node is not ready while they are here.
+    fn stuck_here(&self) -> Option<String> {
+        let all: Vec<_> = self.local.values().filter_map(|l| Some(format!("{} ({}) stays until a person looks at it: {}", l.name, l.id, clean(l.stuck()?)))).collect();
+        (!all.is_empty()).then(|| format!("{} is not ready to be switched off meanwhile. {}", self.name(self.me()), all.join(". ")))
+    }
+
+    /// Whether some move is under way. One that waits for a person holds nothing back.
+    pub(super) fn is_moving(&self) -> bool {
+        let me = Some(self.me());
+        let goes = |id: &u32| self.local.get(id).is_none_or(|l| l.stuck().is_none());
+        self.asked_move.keys().any(goes)
+            || self.machines.iter().any(|(id, (m, _))| m.target == me && m.moving.is_some() && goes(id))
+            || self.local.values().any(|l| l.state == State::Moving && l.stuck().is_none())
+    }
+
+    /// Somebody wants to know where a machine could be moved: the questions begin to be asked.
+    pub fn want_places(&mut self, id: u32, now: Ms) {
+        self.move_asked.insert(id, now);
+    }
+
+    /// Where a protected machine of this node could be moved while it runs, node by node. `None` while the
+    /// VM manager has not answered everything. It changes nothing and promises nothing: it is looked at again
+    /// when it moves.
+    pub fn places(&self, id: u32, now: Ms) -> Result<Option<Vec<Place>>, String> {
+        let me = self.me();
+        let (m, _) = self.machines.get(&id).ok_or("it is not protected")?;
+        if self.shut(me) {
+            return Err(format!("{} is in maintenance, which already moves what runs there", self.name(me)));
+        }
+        if !self.healthy(now) || self.snap_at.is_none() {
+            return Ok(None);
+        }
+        let runs = self.local.get(&id).is_some_and(|l| l.identity == m.identity && matches!(l.state, State::Running { .. }));
+        if self.local.get(&id).is_some_and(|l| l.starting) {
+            return Err("it is starting: ask again once it runs".into());
+        }
+        if m.target != Some(me) || !runs {
+            return Err("it does not run on this node now".into());
+        }
+        if m.leaving || m.wanted != Wanted::Running || !m.armed || m.moving.is_some() {
+            return Err("its protection is changing at the moment, or it is already being moved".into());
+        }
+        let (w, key) = (self.world(now), Key::Protected(id));
+        // Where it is now it could start again: nobody asks that about a machine that runs.
+        let can = |i: u32, n: u64| if (i, n) == (id, me) { Ok(()) } else { self.says_yes(i, n) };
+        let protected: Vec<u32> = self.machines.iter().filter(|(_, (m, _))| m.wanted == Wanted::Running && !m.gave_up).map(|(id, _)| *id).collect();
+        let homeless = |w: &World| plan::exposed(w, &protected, &self.s, &can).into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>();
+        let before = homeless(&w);
+        let mut out = vec![];
+        for (n, site) in w.nodes.iter().filter(|(n, _)| **n != me) {
+            let mut place = Place { id: *n, name: site.name.clone(), ..Default::default() };
+            let known = match &site.closed {
+                Some(c) => Err(c.clone()),
+                None => w.forbids(key, *n).and_then(|()| w.fits(key, *n, &self.s)).and_then(|()| self.not_yet(id, *n, now).map_or(Ok(()), Err)),
+            };
+            place.why = match known {
+                Err(e) => e,
+                Ok(()) => {
+                    let Some((a, _)) = self.can_move.get(&(id, *n)).filter(|(_, t)| now < t + MOVE_ANSWER) else { return Ok(None) };
+                    if a.yes { String::new() } else { a.why.clone() }
+                }
+            };
+            place.yes = place.why.is_empty();
+            if place.yes {
+                let regrets = w.regrets(key, *n);
+                place.warnings.extend(Some(regrets).filter(|r| !r.is_empty()));
+                let mut after = w.clone();
+                after.put(key, *n);
+                for id in homeless(&after).difference(&before) {
+                    place.warnings.push(format!("then {} ({id}) would have nowhere to start if its node failed", self.machines[id].0.name));
+                }
+            }
+            out.push(place);
+        }
+        Ok(Some(out))
+    }
+
+    /// Asks the VM manager what the plan, or a person, needs to know. `all` is about every machine here.
+    fn ask_moves(&mut self, all: bool, now: Ms) {
         let (w, me) = (self.world(now), self.me());
         let mut asking = self.busy.iter().filter(|l| matches!(l, Lane::CanMove(..))).count();
-        for id in self.running_here().map(|l| l.id).collect::<Vec<_>>() {
+        for id in self.running_here().filter(|l| l.stuck().is_none()).map(|l| l.id).filter(|id| all || self.move_asked.contains_key(id)).collect::<Vec<_>>() {
             // One at a time: the VM manager refuses the second as another operation on the same machine.
             if asking >= CAN_MOVE_AT_ONCE || self.busy.iter().any(|l| matches!(l, Lane::CanMove(m, _) if *m == id)) {
                 continue;
@@ -116,8 +209,10 @@ impl Core {
     pub(super) fn maintain(&mut self, now: Ms) {
         let me = self.me();
         let active = self.maintenance.get(&me).is_some_and(|(m, _)| m.phase == Phase::Draining);
-        if active || self.plan_asked.is_some_and(|t| now < t + 30_000) {
-            self.ask_moves(now);
+        self.move_asked.retain(|_, t| now < *t + 30_000);
+        let all = active || self.plan_asked.is_some_and(|t| now < t + 30_000);
+        if all || !self.move_asked.is_empty() {
+            self.ask_moves(all, now);
         }
         // A node that is gone cannot end its own maintenance.
         if self.coordinates(now) {
@@ -136,9 +231,7 @@ impl Core {
         if !self.read_since_written(&maintenance_key(me)) || !self.healthy(now) {
             return;
         }
-        let moving = !self.asked_move.is_empty()
-            || self.machines.values().any(|(m, _)| m.target == Some(me) && m.moving.is_some())
-            || self.local.values().any(|l| l.state == State::Moving);
+        let moving = self.is_moving();
         if m.phase == Phase::Ending {
             // What was on its way is not cut in half, and its flag would stay there without a record.
             let flag = self.busy.contains(&Lane::Flag) || self.flag_told > self.snap_at || self.flag_late.is_some_and(|t| now < t);
@@ -199,7 +292,9 @@ impl Core {
         // RULE: what the person accepted is the limit. The plan of now may be worse.
         let allowed = |s: &&plan::Step| s.how == How::Live || m.restart.contains(&s.id);
         let Some(step) = plan.steps.iter().find(allowed) else {
-            let Some(s) = plan.steps.first() else { return };
+            let Some(s) = plan.steps.first() else {
+                return if let Some(stuck) = self.stuck_here() { note(self, Phase::Draining, stuck) };
+            };
             let name = self.local.get(&s.id).map_or("it", |l| &l.name);
             let text = format!("{name} ({}) cannot leave without stopping it, and the plan that was accepted did not say so. It goes on running here, and this is tried again. {}", s.id, s.why);
             let new = Maintenance { waits: Some(s.id), note: clean(&text), ..m.clone() };
@@ -253,18 +348,11 @@ impl Core {
         let own = self.holds(&machine_key(id), now).map(|o| o.epoch);
         let me = self.me();
         let (here, there) = (self.name(me), self.name(to));
-        let still_armed = weak!(self, MoveWhileArmed);
         match step.how {
             How::Live => {
                 let armed = self.machines[&id].0.armed;
-                // RULE: from here on nobody else may start it, so it can lose its deadline.
                 let Some(epoch) = own.or((!armed).then_some(0)) else { return };
-                self.change(id, now, |m| {
-                    m.moving = Some(to);
-                    m.armed = still_armed;
-                    m.floor = m.floor.max(epoch).max(l.epoch);
-                    m.note = format!("being moved from {here} to {there}: not protected meanwhile");
-                });
+                self.send_live(id, to, epoch, l.epoch, now);
             }
             // A move that failed left it without a deadline. Once it is off, it is left to the others.
             How::Restart if !self.machines[&id].0.armed => {

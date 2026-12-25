@@ -92,6 +92,8 @@ They have no tags, so they are not in projects: creating or copying one takes th
 - **[Updating](UPDATES.md) takes an administrator of everything**, also only to see the page. It is not in the catalogue, so no role of
   one's own can include it: a package is run as root, and whoever puts one can do anything on the node. Updating several
   nodes is only done at the browser or with a token of the node that begins it.
+- **[The devices of the node](DEVICES.md)** are given with a permission of their own, over everything: with a drive
+  goes what is in it, and the node loses it. Taking one away from a machine is changing that machine.
 - **[The drives](DRIVES.md) and their health** are seen with the node, by whoever sees its alerts.
 - **[Images from their address](IMAGES.md)** go with managing images. The places inside the network that they may come from do
   not: only an administrator of everything, at the browser of that node, writes that list.
@@ -141,6 +143,8 @@ node. A tag without limits does not let anybody create, so nothing is open by an
   do the same to every machine is not limited, and nobody else takes the tag off.
 - **Networks and storage locations are given apart**, as always. A project does not include uploading images, importing,
   copying nor restoring: those take the whole node.
+- **A new machine gets only what a change could give it.** Both, and also copies, backups and containers, go through the same check
+  (`manager/door.rs`), and it is made again when the turn of the task comes.
 - The number of the machine is not chosen by whoever creates it there, because a number that is taken would tell
   of a machine they do not see. The numbers of a project are told only to those who have something over its tag.
 - Limits are of this node. The same tag on another node has nothing to do with them.

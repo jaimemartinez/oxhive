@@ -46,9 +46,19 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
     }
     let tasks = app.tasks.list();
     let vms = serde_json::to_value(app.manager.list())?;
-    let vms: Vec<Value> = vms.as_array().into_iter().flatten().map(|v| machine(v, &tasks)).collect();
-    let mut stores: Vec<Value> = space("machines", app.manager.data.clone()).into_iter().collect();
-    stores.extend(app.manager.storage_seen().iter().filter_map(location));
+    let vms: Vec<Value> = vms.as_array().into_iter().flatten().map(|v| {
+        let mut m = machine(v, &tasks);
+        if let Some(why) = v["id"].as_u64().and_then(|id| app.manager.locked_out(id as u32)) {
+            m["status"] = json!(why);
+        }
+        m["crashes"] = json!(v["id"].as_u64().map_or(0, |id| app.manager.crashes(id as u32)));
+        m
+    }).collect();
+    let seen = app.manager.storage_seen();
+    // The space may still be known from before, but nobody can read there.
+    let silent = seen.iter().find(|l| l["name"].is_null() && !l["problem"].is_null()).map(|l| json!({ "name": "machines", "total": 0, "free": 0, "problem": l["problem"] }));
+    let mut stores: Vec<Value> = silent.or_else(|| space("machines", app.manager.data.clone())).into_iter().collect();
+    stores.extend(seen.iter().filter_map(location));
     let (backups, error) = match backups(&app, &pending).await {
         Ok((b, drive)) => {
             stores.extend(drive);
@@ -84,7 +94,7 @@ fn machine(v: &Value, tasks: &[Task]) -> Value {
 /// Whether the last thing asked of its power was to stop. `tasks` go from new to old.
 fn stop_asked(id: u32, tasks: &[Task], now: u64) -> bool {
     let of = |t: &&Task| t.vm == Some(id);
-    let stops = |t: &Task| matches!(t.action.as_str(), "force stop" | "shut down" | "stop by high availability" | "move for maintenance") || t.action.contains("migrat");
+    let stops = |t: &Task| matches!(t.action.as_str(), "force stop" | "shut down" | "stop by high availability" | "move by high availability") || t.action.contains("migrat");
     let starts = |t: &Task| matches!(t.action.as_str(), "start" | "automatic start" | "start by high availability");
     let last = tasks.iter().filter(of).find(|t| stops(t) || starts(t));
     // A guest that took too long may still obey for a while; much later, it would be another matter.

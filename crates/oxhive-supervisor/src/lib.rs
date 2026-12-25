@@ -4,6 +4,7 @@ pub mod backoff;
 pub mod config;
 pub mod http;
 pub mod logs;
+pub mod progress;
 pub mod supervisor;
 
 /// Writes a notice to stderr. Unlike `eprintln!`, it does not panic if stderr is closed.

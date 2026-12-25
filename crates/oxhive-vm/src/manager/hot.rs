@@ -238,7 +238,7 @@ impl Entry {
     }
 
     /// Those that were handed for the nodes whose name starts like this, which are closed already.
-    async fn take_files(&self, node: &str) -> Result<()> {
+    pub(super) async fn take_files(&self, node: &str) -> Result<()> {
         if !cfg!(target_os = "linux") {
             return Ok(());
         }
@@ -251,7 +251,7 @@ impl Entry {
     }
 
     /// Names of the devices that have one.
-    async fn devices(&self) -> Result<Vec<String>> {
+    pub(super) async fn devices(&self) -> Result<Vec<String>> {
         let all = self.qmp("qom-list", Some(json!({ "path": "/machine/peripheral" }))).await?;
         Ok(all.as_array().into_iter().flatten().filter_map(|d| d["name"].as_str().map(Into::into)).collect())
     }

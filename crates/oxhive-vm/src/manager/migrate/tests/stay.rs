@@ -313,6 +313,11 @@ fn two_nodes_that_an_nfs_server_takes_for_one_do_not_share_disks() {
     assert!(v["stay"].is_null() && v["reasons"] == json!([]) && v["why_copied"].as_str().is_some_and(|w| w.contains("both are called one")), "{v}");
     let v = ask(&name("one"), &name("one"), Some(Disks::Stay));
     assert!(v["reasons"].to_string().contains("both are called one"), "{v}");
+    // Maintenance asks this.
+    let m = s.lab.a.m();
+    let peer = m.nodes.peer(&s.lab.b_print()).unwrap().name;
+    let v = s.lab.a.run(m.ha_can_move(VM, &peer));
+    assert!(v["yes"] == false && v["why"].as_str().unwrap().contains("both are called one"), "{v}");
     // Nor if nobody looked before.
     s.lab.start();
     let e = s.lab.a.run(s.lab.a.m().migrate(VM, s.trip())).unwrap_err();

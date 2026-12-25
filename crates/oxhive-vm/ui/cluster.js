@@ -61,6 +61,9 @@ export function clusterPage(S) {
 }
 
 const MODULE = { running: ["running", "Running"], starting: ["busy", "Starting"], backoff: ["busy", "Restarting"], failed: ["failed", "Failed"], stopping: ["busy", "Stopping"], stopped: ["stopped", "Stopped"] };
+/** For how long it has not answered, although it is seen to work. */
+const silent = (m) => (m.silent_since ? Math.max(0, Math.round((Date.now() / 1000 - m.silent_since) / 5) * 5) : null);
+
 export function modulesPage(S) {
   const out = h("div");
   let shown = "";
@@ -68,7 +71,7 @@ export function modulesPage(S) {
     label: "Services", id: (m) => m.name, sort: "name",
     columns: [
       { id: "name", label: "Service", value: (m) => m.name },
-      { id: "state", label: "State", value: (m) => (MODULE[m.state] ?? ["", m.state])[1], sig: (m) => `${m.state} ${m.healthy}`, cell: (m) => (m.state === "running" && m.healthy === false ? state("warn", "Not answering") : state(...(MODULE[m.state] ?? ["busy", m.state]))) },
+      { id: "state", label: "State", value: (m) => (MODULE[m.state] ?? ["", m.state])[1], sig: (m) => `${m.state} ${m.healthy} ${silent(m)}`, cell: (m) => (silent(m) !== null ? state("warn", `Slow: it has not answered for ${silent(m)} s`) : m.state === "running" && m.healthy === false ? state("warn", "Not answering") : state(...(MODULE[m.state] ?? ["busy", m.state]))) },
       { id: "restarts", label: "Restarts", num: true, value: (m) => m.restarts },
       { id: "since", label: "Since", hide: "narrow", value: (m) => m.since, cell: (m) => date(m.since) },
       { id: "pid", label: "Process", num: true, hide: "medium", value: (m) => m.pid ?? "–" },

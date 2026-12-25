@@ -2,6 +2,7 @@
 
 use crate::model::{Answer, Settings};
 use oxhive_placement as engine;
+use oxhive_placement::rules::{Book, Kind, Rule};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +12,7 @@ pub struct World {
     pub nodes: BTreeMap<u64, Site>,
     /// Those that run, or are about to, and where.
     pub machines: BTreeMap<Key, Load>,
+    pub rules: Book,
 }
 
 /// Protected machines have the same number everywhere. The others only mean something on their node.
@@ -31,14 +33,91 @@ pub struct Site {
 
 #[derive(Clone, Debug)]
 pub struct Load {
+    /// The rules name it by this.
+    pub identity: String,
     pub cpu: u64,
     pub memory_mib: u64,
     pub node: Option<u64>,
+    /// Where it is going: until it is known, it may be on either.
+    pub moving: Option<u64>,
 }
 
 impl World {
-    /// Node for `key` among those `allowed` accepts, or why there is none.
+    /// Where each machine counts for the rules. One whose node receives nothing, because it is gone or being
+    /// emptied, is still to be placed: it is no obstacle, and whoever comes later looks at it.
+    fn at(&self, identity: &str) -> Option<u64> {
+        let on = self.machines.values().find(|m| m.identity == identity)?.node?;
+        self.nodes.get(&on).is_some_and(|n| n.closed.is_none()).then_some(on)
+    }
+
+    /// The rules that `key` on `node` would go against.
+    pub fn against(&self, key: Key, node: u64) -> Vec<&Rule> {
+        let Some(m) = self.machines.get(&key) else { return vec![] };
+        let soon = |i: &str| self.machines.values().find(|m| m.identity == i).and_then(|m| m.moving);
+        let clash = |r: &&Rule| r.against(&m.identity, node, &|i| self.at(i)) || r.kind == Kind::Apart && r.against(&m.identity, node, &soon);
+        self.rules.rules.iter().filter(clash).collect()
+    }
+
+    /// Why it may not be there, although that leaves it off.
+    pub fn forbids(&self, key: Key, node: u64) -> Result<(), String> {
+        let rule = self.against(key, node).into_iter().find(|r| r.must && r.kind != Kind::Together);
+        rule.map_or(Ok(()), |r| Err(format!("the rule “{}” does not allow it", r.name)))
+    }
+
+    /// Whether those that go together with it, and are still to be placed, would not fit there too.
+    fn cramped(&self, key: Key, node: u64, s: &Settings) -> bool {
+        let Some(m) = self.machines.get(&key) else { return false };
+        let company = self.rules.company(&m.identity, true);
+        if company.len() < 2 {
+            return false;
+        }
+        let (mut cpu, mut memory) = (0u64, 0u64);
+        for o in self.machines.values().filter(|o| o.node == Some(node) || company.contains(&o.identity[..]) && self.at(&o.identity).is_none()) {
+            (cpu, memory) = (cpu.saturating_add(o.cpu), memory.saturating_add(o.memory_mib));
+        }
+        self.nodes.get(&node).is_none_or(|n| cpu > n.cpu.saturating_mul(s.cpu_overcommit) || memory > n.memory_mib)
+    }
+
+    /// Node for `key` among those `allowed` accepts, or why there is none. What must be is met or there is
+    /// none, except being together, which is never worth a machine that is off. Then, the one that goes
+    /// against the fewest rules.
     pub fn place(&self, key: Key, s: &Settings, allowed: &dyn Fn(u64) -> Result<(), String>) -> Result<u64, String> {
+        if self.rules.rules.is_empty() {
+            return self.fit(key, s, allowed);
+        }
+        let cost = |n: u64| {
+            let (must, rest): (Vec<_>, Vec<_>) = self.against(key, n).into_iter().partition(|r| r.must);
+            (must.len() + usize::from(self.cramped(key, n, s)), rest.len())
+        };
+        let costs: BTreeMap<u64, (usize, usize)> = self.nodes.keys().map(|n| (*n, cost(*n))).collect();
+        let may = |n: u64| allowed(n).and_then(|()| self.forbids(key, n));
+        // The engine says how it fits; which of them is better for the rules is tried from the best.
+        for most in costs.values().collect::<BTreeSet<_>>() {
+            if let Ok(n) = self.fit(key, s, &|n| if costs[&n] <= *most { may(n) } else { Err(String::new()) }) {
+                return Ok(n);
+            }
+        }
+        self.fit(key, s, &may)
+    }
+
+    /// Whether it would fit on that node with what is there, and why not. The rules are not looked at.
+    pub fn fits(&self, key: Key, node: u64, s: &Settings) -> Result<(), String> {
+        let mut w = self.clone();
+        w.nodes.retain(|n, _| *n == node);
+        w.fit(key, s, &|_| Ok(())).map(drop).map_err(|e| e.strip_prefix(&format!("{}: ", self.name(node))).map(Into::into).unwrap_or(e))
+    }
+
+    /// What to tell of a machine that goes to a node against some rule, or nothing.
+    pub fn regrets(&self, key: Key, node: u64) -> String {
+        let names: Vec<_> = self.against(key, node).iter().map(|r| format!("“{}”", r.name)).collect();
+        match names.len() {
+            0 => String::new(),
+            1 => format!("the rule {} is not met there", names[0]),
+            _ => format!("the rules {} are not met there", names.join(", ")),
+        }
+    }
+
+    fn fit(&self, key: Key, s: &Settings, allowed: &dyn Fn(u64) -> Result<(), String>) -> Result<u64, String> {
         let mut why = vec![];
         let mut nodes = vec![];
         for (id, n) in &self.nodes {
@@ -95,7 +174,7 @@ impl World {
 
     pub fn put(&mut self, key: Key, node: u64) {
         if let Some(m) = self.machines.get_mut(&key) {
-            m.node = Some(node);
+            (m.node, m.moving) = (Some(node), None);
         }
     }
 
@@ -180,6 +259,10 @@ pub fn drain(mut world: World, node: u64, mut movers: Vec<Mover>, s: &Settings) 
         let choice = if protected { first.or_else(|e| world.place(m.key, s, &any).map(|n| (n, How::Restart, e))) } else { first };
         match choice {
             Ok((to, how, why)) => {
+                let regrets = world.regrets(m.key, to);
+                if !regrets.is_empty() {
+                    plan.warnings.push(format!("{} ({}) would go to {}: {regrets}", m.name, m.id, world.name(to)));
+                }
                 world.put(m.key, to);
                 let there = world.name(to);
                 let text = match how {
@@ -225,10 +308,11 @@ mod tests {
 
     fn world() -> World {
         let site = |n: &str| Site { name: n.into(), cpu: 4, memory_mib: 100, closed: None };
-        let load = |m, n| Load { cpu: 1, memory_mib: m, node: Some(n) };
+        let load = |i: &str, m, n| Load { identity: i.into(), cpu: 1, memory_mib: m, node: Some(n), moving: None };
         World {
+            rules: Default::default(),
             nodes: [(1, site("a")), (2, site("b")), (3, site("c"))].into(),
-            machines: [(Key::Protected(1), load(60, 1)), (Key::Protected(2), load(50, 1)), (Key::Other(2, 1), load(45, 2))].into(),
+            machines: [(Key::Protected(1), load("p1", 60, 1)), (Key::Protected(2), load("p2", 50, 1)), (Key::Other(2, 1), load("o1", 45, 2))].into(),
         }
     }
 
@@ -260,6 +344,90 @@ mod tests {
             p.blockers,
             ["m2 (2) cannot leave a: b: it cannot be moved running (it has not answered yet) nor started there (it has not answered yet); c: 10 MiB of memory short"]
         );
+    }
+
+    fn rule(kind: Kind, must: bool, machines: &[&str], nodes: &[u64]) -> Rule {
+        let machines = machines.iter().map(|m| (m.to_string(), m.to_string())).collect();
+        Rule { id: "r".into(), name: "R".into(), kind, must, machines, nodes: nodes.iter().copied().collect() }
+    }
+
+    #[test]
+    fn rules_choose_and_forbid() {
+        let s = Settings::default();
+        // From a node that is gone, with nothing else anywhere.
+        let place = |rules: Vec<Rule>, id: u32, put: Option<(u32, u64)>, only: &[u64]| {
+            let mut w = world();
+            w.rules.rules = rules;
+            w.machines.remove(&Key::Other(2, 1));
+            w.nodes.get_mut(&1).unwrap().closed = Some("it does not answer".into());
+            if let Some((o, n)) = put {
+                w.put(Key::Protected(o), n);
+            }
+            w.place(Key::Protected(id), &s, &|n| if only.contains(&n) { Ok(()) } else { Err("no disk".into()) })
+        };
+        let apart = |must| vec![rule(Kind::Apart, must, &["p1", "p2"], &[])];
+        for must in [true, false] {
+            for there in [2, 3] {
+                // The one that was placed just before counts, and the dead node does not.
+                assert_eq!(place(apart(must), 1, Some((2, there)), &[2, 3]), Ok(5 - there));
+            }
+        }
+        // 60 and 50 do not fit together in 100: here they do.
+        let small = |rules| {
+            let mut w = world();
+            w.rules.rules = rules;
+            w.machines.clear();
+            for (i, n) in [(1, 1), (2, 2)] {
+                w.machines.insert(Key::Protected(i), Load { identity: format!("p{i}"), cpu: 1, memory_mib: 10, node: Some(n), moving: None });
+            }
+            w.nodes.get_mut(&1).unwrap().closed = Some("it does not answer".into());
+            w.place(Key::Protected(1), &s, &|n| if n == 2 { Ok(()) } else { Err("no disk".into()) })
+        };
+        assert_eq!(small(apart(false)), Ok(2), "a preference leaves nothing off");
+        // While the other one moves, it counts on both nodes.
+        let mut w = world();
+        w.rules.rules = apart(true);
+        w.machines.get_mut(&Key::Protected(2)).unwrap().moving = Some(3);
+        assert_eq!([1, 2, 3].map(|n| w.forbids(Key::Protected(1), n).is_ok()), [false, true, false]);
+        let e = small(apart(true)).unwrap_err();
+        assert!(e.contains("b: the rule “R” does not allow it"), "{e}");
+        assert_eq!(place(vec![rule(Kind::Only, true, &["p1"], &[3])], 1, None, &[2, 3]), Ok(3));
+        assert_eq!(place(vec![rule(Kind::Never, false, &["p1"], &[2])], 1, None, &[2, 3]), Ok(3));
+        assert!(place(vec![rule(Kind::Never, true, &["p1"], &[2])], 1, None, &[2]).is_err());
+        // Together even with "must", they start apart if both do not fit in one.
+        assert_eq!(place(vec![rule(Kind::Together, true, &["p1", "p2"], &[])], 1, Some((2, 2)), &[2, 3]), Ok(3));
+    }
+
+    #[test]
+    fn those_that_go_together_look_for_room_for_all() {
+        let s = Settings::default();
+        let mut w = world();
+        w.nodes.get_mut(&1).unwrap().closed = Some("it does not answer".into());
+        w.nodes.get_mut(&3).unwrap().memory_mib = 120;
+        w.machines.insert(Key::Other(2, 1), Load { identity: "o1".into(), cpu: 1, memory_mib: 0, node: Some(2), moving: None });
+        w.machines.insert(Key::Other(3, 1), Load { identity: "o2".into(), cpu: 1, memory_mib: 5, node: Some(3), moving: None });
+        w.rules.rules = vec![rule(Kind::Together, true, &["p1", "p2"], &[])];
+        for first in [1, 2] {
+            let mut w = w.clone();
+            assert_eq!(w.place(Key::Protected(first), &s, &|_| Ok(())), Ok(3), "in b there is no room for both");
+            w.put(Key::Protected(first), 3);
+            assert_eq!(w.place(Key::Protected(3 - first), &s, &|_| Ok(())), Ok(3));
+        }
+    }
+
+    #[test]
+    fn maintenance_does_not_go_against_what_must_be() {
+        let s = Settings::default();
+        let yes = [(2, true), (3, true)];
+        let plan = |must| {
+            let mut w = world();
+            w.rules.rules = vec![rule(Kind::Only, must, &["p1"], &[1])];
+            drain(w, 1, vec![mover(1, &yes, &yes)], &s)
+        };
+        let p = plan(true);
+        assert!(p.steps.is_empty() && p.blockers[0].contains("the rule “R” does not allow it"), "{p:?}");
+        let p = plan(false);
+        assert!(p.steps.len() == 1 && p.blockers.is_empty() && p.warnings[0].contains("the rule “R” is not met there"), "{p:?}");
     }
 
     #[test]

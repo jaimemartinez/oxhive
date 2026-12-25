@@ -7,6 +7,7 @@ pub mod clock;
 pub mod core;
 pub mod driver;
 pub mod model;
+pub mod past;
 pub mod plan;
 pub mod runner;
 pub mod shared;

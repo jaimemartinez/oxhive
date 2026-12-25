@@ -204,10 +204,11 @@ pub fn evaluate(cfg: &Rules, m: &mut Memory, supervised: bool, obs: &Observation
             // The supervisor forgets the failures after a while of good health.
             if x.state == "failed" || x.failures >= 3 || x.healthy == Some(false) {
                 let why = match &x.last_exit {
+                    _ if x.silent_since.is_some() => "It is working, but so slowly that it does not answer. The node may be short of memory or of processor, or its drive may be slow.".into(),
                     Some(e) => format!("It failed {} times in a row. Last exit: {e}", x.failures),
                     None => "It is running but does not answer".into(),
                 };
-                f.problems.push(Problem { rule: Rule::Module, subject: x.name.clone(), title: format!("Module {} keeps failing", x.name), detail: why, acceptable: false });
+                f.problems.push(Problem { rule: Rule::Module, subject: x.name.clone(), title: if x.silent_since.is_some() { format!("Module {} does not answer", x.name) } else { format!("Module {} keeps failing", x.name) }, detail: why, acceptable: false });
             }
         }
     }
@@ -245,6 +246,12 @@ fn machines(f: &mut Findings, m: &mut Memory, now: u64, feed: &Feed) {
         let mut problem = |title: String, detail: &str| {
             f.problems.push(Problem { rule: Rule::VmStopped, subject: v.id.to_string(), title, detail: detail.into(), acceptable: v.status == "stopped" });
         };
+        if v.crashes >= 3 && matches!(v.status.as_str(), "running" | "starting" | "stopped") {
+            // Here or on another node, it is started each time: without this nobody would know.
+            problem(format!("Machine {} stops by itself again and again", v.name), "It has done so 3 times or more in the last hour on this node. High availability starts it each time, and prefers another node from then on: see Availability for where it is. If it also stops there, the fault is probably in the machine: look at its screen and at its log.");
+            seen.running = v.status == "running";
+            continue;
+        }
         match v.status.as_str() {
             "stopped" if v.waiting => {
                 f.unknown.insert(key(Rule::VmStopped, v.id));
@@ -256,6 +263,8 @@ fn machines(f: &mut Findings, m: &mut Memory, now: u64, feed: &Feed) {
                 }
             }
             "io-error" => problem(format!("Machine {} is halted by a disk error", v.name), "QEMU paused it because it could not read or write its disks, often for lack of space."),
+            "disk-locked" => problem(format!("Machine {} does not start: its disk is open somewhere else", v.name), "Its network drive has refused it for more than 5 minutes, so it does not look like the lock of a node that failed. Another program may have the disk open: look for it on the nodes that use that drive. It is tried again every 10 seconds."),
+            "disk-silent" => problem(format!("Machine {} does not start: its drive does not answer", v.name), "It has been so for more than 5 minutes. Look at the drive of its disks and at its connection. It is tried again every 10 seconds."),
             "guest-panicked" | "internal-error" => problem(format!("Machine {} is halted", v.name), "Its system failed and it no longer runs."),
             // Still unknown whether it will really run.
             "starting" => {}

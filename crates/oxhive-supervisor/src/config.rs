@@ -45,6 +45,8 @@ pub struct Policy {
     pub health_timeout_secs: f64,
     /// Consecutive failed checks to consider it hung.
     pub health_failures: u32,
+    /// Without one good answer, for one that is seen to advance. The consensus and the availability do not have it.
+    pub slow_secs: f64,
     /// Time allowed for the first answer after starting.
     pub start_grace_secs: f64,
     /// Time for a clean shutdown before killing the process.
@@ -91,6 +93,7 @@ impl Default for Policy {
             health_interval_secs: 5.0,
             health_timeout_secs: 3.0,
             health_failures: 3,
+            slow_secs: 120.0,
             start_grace_secs: 30.0,
             stop_grace_secs: 15.0,
         }
@@ -179,6 +182,7 @@ impl Config {
             ("reset_after_secs", p.reset_after_secs),
             ("health_interval_secs", p.health_interval_secs),
             ("health_timeout_secs", p.health_timeout_secs),
+            ("slow_secs", p.slow_secs),
             ("start_grace_secs", p.start_grace_secs),
             ("stop_grace_secs", p.stop_grace_secs),
         ] {

@@ -172,6 +172,45 @@
         },
         "type": "object"
       },
+      "BalanceWay": {
+        "properties": {
+          "from": {
+            "description": "Only between these minutes of the day, in UTC. At any time without them.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "itself": {
+            "description": "What is advised is also done. Otherwise, it is only said.",
+            "type": "boolean"
+          },
+          "pause": {
+            "description": "A machine that its last move stopped for longer than these milliseconds is only moved for a rule that must be met. 1000 by default.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "protected": {
+            "description": "Also the machines that high availability protects, which are without protection while they move.",
+            "type": "boolean"
+          },
+          "to": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "itself"
+        ],
+        "type": "object"
+      },
       "Boot": {
         "enum": [
           "disk",
@@ -652,6 +691,34 @@
         },
         "type": "object"
       },
+      "DeviceChange": {
+        "properties": {
+          "optional": {
+            "description": "Start the machine also when it is not there.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "optional"
+        ],
+        "type": "object"
+      },
+      "DeviceToGive": {
+        "properties": {
+          "device": {
+            "description": "The `serial` of `GET /devices`, to know it in any port, or the `port`, to know it by where it is.",
+            "type": "string"
+          },
+          "optional": {
+            "description": "Start the machine also when it is not there. Otherwise the start says that it is missing.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "device"
+        ],
+        "type": "object"
+      },
       "DirectoryKind": {
         "enum": [
           "active",
@@ -779,6 +846,17 @@
           "copy"
         ],
         "type": "string"
+      },
+      "DraftRules": {
+        "properties": {
+          "rules": {
+            "description": "All of them, as they would be."
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
       },
       "Edit": {
         "properties": {
@@ -1249,6 +1327,35 @@
         },
         "required": [
           "location"
+        ],
+        "type": "object"
+      },
+      "MoveAdvice": {
+        "properties": {
+          "proposal": {
+            "description": "The `key` of a proposal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal"
+        ],
+        "type": "object"
+      },
+      "MoveProtected": {
+        "properties": {
+          "restart": {
+            "description": "If it cannot move while it runs, shut it down and start it there.",
+            "type": "boolean"
+          },
+          "to": {
+            "description": "The number of a node of the cluster.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "to"
         ],
         "type": "object"
       },
@@ -2303,6 +2410,7 @@
           "vm-restore",
           "network-use",
           "storage-use",
+          "devices-use",
           "node-view",
           "alerts-handle",
           "backups-copy",
@@ -3629,6 +3737,36 @@
         },
         "required": [
           "user"
+        ],
+        "type": "object"
+      },
+      "WorkLimit": {
+        "properties": {
+          "limit": {
+            "description": "Percent of its processor from which a node has too much work: 50 to 95.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "limit"
+        ],
+        "type": "object"
+      },
+      "WriteRules": {
+        "properties": {
+          "rules": {
+            "description": "All of them: the ones that are missing are deleted."
+          },
+          "version": {
+            "description": "The `version` that was read with them. If somebody has changed them since, it is refused.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rules",
+          "version"
         ],
         "type": "object"
       }
@@ -6223,6 +6361,185 @@
         ]
       }
     },
+    "/balance": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The rules between machines and whether each one is met, how busy each node is, and which move is worth it, with its reasons",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/balance/dismiss": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveAdvice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put away an advised move for 30 days",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/balance/restore": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Bring back every advised move that was put away",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/balance/rules": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteRules"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Replace all the rules between machines. It moves and stops nothing. Refused if they cannot be met at once; what they look like is in [their design](BALANCE.md)",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/balance/rules/check": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftRules"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What would happen with these rules: which ones are not met now, and what would stay off if a node failed. It changes nothing",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/balance/settings": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkLimit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "From how much work a move is advised",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/balance/way": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BalanceWay"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Whether the moves that are advised are only said, or also made by themselves, at any time or at certain hours",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
     "/cluster": {
       "get": {
         "description": "Needs: Viewer of all",
@@ -6894,6 +7211,7 @@
               "enum": [
                 "start",
                 "start-menu",
+                "start-without-devices",
                 "stop",
                 "shutdown",
                 "reset",
@@ -7262,6 +7580,28 @@
         "summary": "Tell the size of the page to a terminal",
         "tags": [
           "Containers"
+        ]
+      }
+    },
+    "/devices": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The USB devices and the cards of the node: what each one is, where it is, the machine that has it, and why it cannot be given if it cannot",
+        "tags": [
+          "The node"
         ]
       }
     },
@@ -7656,6 +7996,75 @@
           }
         },
         "summary": "Protect machine `id` with high availability",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/ha/machines/{id}/move": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveProtected"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Move a protected machine to another node, whichever node has it. It answers once it is written down: how it goes is the `wish` of the machine in `GET /ha`. It is not protected while it moves",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/ha/machines/{id}/places": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "To which nodes a protected machine of this node could be moved now, and why not to the others. It changes nothing",
         "tags": [
           "The node"
         ]
@@ -10826,6 +11235,135 @@
         ]
       }
     },
+    "/vms/{id}/devices": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceToGive"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Give `device` to machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/devices/{slot}": {
+      "delete": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slot",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Take device `slot` away from machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slot",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change whether machine `id` starts without its device `slot`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/disc": {
       "put": {
         "description": "Needs: Administrator of the machine",
@@ -11559,6 +12097,7 @@
               "enum": [
                 "start",
                 "start-menu",
+                "start-without-devices",
                 "stop",
                 "shutdown",
                 "reset",
@@ -11585,7 +12124,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot`",
+        "summary": "Change the power of machine `id`: `start`, `start-menu`, `start-without-devices`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot`",
         "tags": [
           "Machines"
         ]

@@ -228,6 +228,9 @@ impl Manager {
             return Err(Error::bad("A machine without disks cannot be a template"));
         }
         self.require_unlinked(id)?;
+        if template {
+            vm.require_no_devices("Templates do not start")?;
+        }
         let mut vm = Vm { template, next: None, ..vm };
         if template {
             self.cancel_autostart(id);
@@ -278,9 +281,10 @@ impl Manager {
 
     /// Turns what was built into a machine, in a single step.
     pub(super) async fn adopt_new(self: &Arc<Self>, dir: Building, vm: Vm, id: Option<u32>) -> Result<u32> {
+        door::whole_machine(&vm.settings)?;
         let _guard = self.create.lock().await;
         let id = self.pick_new_id(id)?;
-        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, detached: vec![], ..vm };
+        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, devices: vec![], detached: vec![], ..vm };
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;
@@ -303,6 +307,7 @@ impl Manager {
             self.pick_new_id(new.id)?;
         }
         let settings = settings_for_copy(&old.settings, new.name);
+        door::whole_machine(&settings)?;
         settings.validate()?;
         storage::check_choice(&new.locations, old.disks.len())?;
         let guest = match (new.guest, old.guest.clone()) {

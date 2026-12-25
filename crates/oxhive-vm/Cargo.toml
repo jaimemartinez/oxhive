@@ -23,6 +23,7 @@ oxhive-box = { path = "../oxhive-box" }
 oxhive-far = { path = "../oxhive-far" }
 oxhive-files = { path = "../oxhive-files" }
 oxhive-folders = { path = "../oxhive-folders" }
+oxhive-devices = { path = "../oxhive-devices" }
 oxhive-node = { path = "../oxhive-node" }
 oxhive-store = { path = "../oxhive-store" }
 oxhive-update = { path = "../oxhive-update" }
@@ -65,6 +66,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [dev-dependencies]
 oxhive-advice = { path = "../oxhive-advice" }
+oxhive-balance = { path = "../oxhive-balance" }
+oxhive-ha = { path = "../oxhive-ha" }
 oxhive-net = { path = "../oxhive-net" }
 oxhive-watch = { path = "../oxhive-watch" }
 tokio = { version = "1", features = ["test-util"] }

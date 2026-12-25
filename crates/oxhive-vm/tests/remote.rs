@@ -173,7 +173,7 @@ async fn two(role: Option<Role>) -> (Node, Node, String) {
 
 fn url(path: &str) -> String {
     // Nothing that exists, but with the shape of the route.
-    path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{volume}", "0").replace("{action}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
+    path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{volume}", "0").replace("{action}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
 }
 
 /// What each role granted to a node lets through, over the whole table.
@@ -194,12 +194,12 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, "/vms/{id}/looks") => "nyy",
         (_, "/vms/{id}/folders") => "nny",
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",
-        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/updates" | "/downloads" | "/shares") => "nny",
+        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/updates" | "/downloads" | "/shares" | "/devices") => "nny",
         ("GET", _) | (_, "/networks/explain" | "/advice/what-if") => "yyy",
         (_, "/alerts/destinations/{name}/test") => "nny",
         (_, "/advice/settings") => "nny",
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nyy",
-        (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nny",
+        (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/devices" | "/vms/{id}/devices/{slot}" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nny",
         (_, p) if p.starts_with("/vms/{id}/migrate") => "nny",
         (_, p) if p.starts_with("/vms/{id}/snapshot-rule") || p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nny",
         (_, p) if p.starts_with("/vms/{id}/") => "nyy",

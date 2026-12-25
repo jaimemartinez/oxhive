@@ -135,7 +135,7 @@ fn what_was_asked_for_is_not_an_alert() {
 #[test]
 fn a_flapping_condition_makes_no_noise() {
     let mut l = Lab::new(vec![vm("running")]);
-    let module = |healthy, failures| Module { name: "net".into(), state: "running".into(), healthy: Some(healthy), restarts: 1, failures, last_exit: Some("code 1".into()) };
+    let module = |healthy, failures| Module { name: "net".into(), state: "running".into(), healthy: Some(healthy), restarts: 1, failures, silent_since: None, last_exit: Some("code 1".into()) };
     for i in 0..200 {
         l.obs.supervisor = Reading::Ok(vec![module(i % 3 != 0, 1)]);
         l.pass(15);
@@ -271,6 +271,42 @@ fn a_stop_can_be_accepted() {
     l.pass(60);
     assert_eq!(l.firing(), ["vm_stopped:100"]);
     assert!(l.engine.accept("vm_stopped:100", l.obs.at).is_err(), "a halted machine is not a stopped one");
+}
+
+#[test]
+fn a_machine_whose_disk_is_open_elsewhere_is_told() {
+    let mut l = Lab::new(vec![vm("stopped")]);
+    l.pass(60);
+    assert!(l.firing().is_empty());
+    l.status("disk-locked");
+    l.pass(90);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "started")]]);
+    assert!(l.engine.accept("vm_stopped:100", l.obs.at).is_err(), "nobody stopped it");
+    l.status("disk-silent");
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    l.status("running");
+    l.pass(60);
+    assert!(l.firing().is_empty());
+}
+
+#[test]
+fn a_machine_that_stops_again_and_again_is_told_although_it_runs() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.feed().vms[0].crashes = 2;
+    l.pass(60);
+    assert!(l.firing().is_empty());
+    l.feed().vms[0].crashes = 3;
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    // It goes on another node, and here nobody has asked for anything.
+    l.status("stopped");
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    l.feed().vms[0].crashes = 0;
+    l.pass(60);
+    assert!(l.firing().is_empty());
 }
 
 #[test]
@@ -481,7 +517,7 @@ fn the_page_follows_the_format() {
     let mut l = Lab::new(vec![Vm { name: "a\"b\\c\nd".into(), started: Some(7), cpu_percent: 25.0, ..vm("running") }, Vm { id: 101, ..vm("unknown") }]);
     let at = l.obs.at;
     l.feed().backups.as_mut().unwrap().vms.insert(100, VmBackups { good: 2, damaged: 0, last_good: Some(at - 50), last_ok: true });
-    l.obs.supervisor = Reading::Ok(vec![Module { name: "vm".into(), state: "running".into(), healthy: Some(true), restarts: 3, failures: 0, last_exit: None }]);
+    l.obs.supervisor = Reading::Ok(vec![Module { name: "vm".into(), state: "running".into(), healthy: Some(true), restarts: 3, failures: 0, silent_since: None, last_exit: None }]);
     let page = render(&l.engine, Some(&l.obs), at);
     for line in [
         r#"oxhive_vm_info{vm="100",name="a\"b\\c\nd"} 1"#,

@@ -79,6 +79,8 @@ struct HaOrder {
     epoch: Option<u64>,
     until: Option<u64>,
     to: Option<HaNode>,
+    /// For the list of tasks.
+    why: String,
 }
 
 #[derive(Deserialize)]
@@ -104,13 +106,18 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
         "start" => {
             let (epoch, until) = (epoch?, o.until.ok_or_else(missing)?);
             let (tx, rx) = tokio::sync::oneshot::channel();
+            let (said, heard) = tokio::sync::oneshot::channel();
             let manager = m.clone();
             app.tasks.spawn("start by high availability", Some(id), "oxhive", async move {
-                let r = manager.ha_start(id, &o.identity, epoch, until).await;
+                let r = manager.ha_begin(id, &o.identity, epoch, until, Some(said)).await;
                 let _ = tx.send(r.as_ref().map(|_| ()).map_err(|e| No(e.status, e.message.clone())));
                 r
             });
-            rx.await.map_err(|_| No(StatusCode::INTERNAL_SERVER_ERROR, "it failed halfway".into()))??;
+            tokio::select! {
+                biased;
+                r = rx => r.map_err(|_| No(StatusCode::INTERNAL_SERVER_ERROR, "it failed halfway".into()))??,
+                Ok(()) = heard => return Ok(json!({ "starting": true })),
+            }
         }
         "extend" => m.ha_extend(id, whose, epoch?, o.until.ok_or_else(missing)?).await?,
         "mark" => m.ha_mark(id, whose, epoch?).await?,
@@ -120,7 +127,8 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
         }
         "stop" => {
             if m.ha_stop(id, whose, epoch?).await? {
-                app.tasks.spawn("stop by high availability", Some(id), "oxhive", async { Ok::<_, Error>(()) });
+                let why = Some(o.why.trim()).filter(|w| !w.is_empty()).map(|w| format!("Because {}", w.chars().filter(|c| !c.is_control()).take(300).collect::<String>()));
+                app.tasks.spawn("stop by high availability", Some(id), "oxhive", async move { Ok::<_, Error>(why) });
             }
         }
         "free" => {
@@ -141,6 +149,8 @@ pub fn bridge() -> Router<App> {
     Router::new()
         .route("/ha", get(status))
         .route("/ha/machines/{id}", put(protect).delete(unprotect))
+        .route("/ha/machines/{id}/places", post(places))
+        .route("/ha/machines/{id}/move", post(move_to))
         .route("/ha/plan", post(plan))
         .route("/ha/maintenance", post(maintain))
         .route("/ha/maintenance/{node}", delete(async |State(a): State<App>, Path(node): Path<u64>| {
@@ -232,6 +242,25 @@ async fn protect(State(app): State<App>, Path(id): Path<u32>, Json(p): Json<Prot
 
 async fn unprotect(State(app): State<App>, Path(id): Path<u32>) -> Result<StatusCode> {
     ask(&app, "DELETE", &format!("/v1/machines/{id}"), None).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn places(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Value>> {
+    ask(&app, "POST", &format!("/v1/machines/{id}/places"), None).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveProtected {
+    /// The number of a node of the cluster.
+    to: u64,
+    /// If it cannot move while it runs, shut it down and start it there.
+    #[serde(default)]
+    restart: bool,
+}
+
+async fn move_to(State(app): State<App>, Path(id): Path<u32>, Json(m): Json<MoveProtected>) -> Result<StatusCode> {
+    let by = crate::users_api::me().user.clone();
+    ask(&app, "POST", &format!("/v1/machines/{id}/move"), Some(json!({ "to": m.to, "restart": m.restart, "by": by }))).await.map(|_| StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
