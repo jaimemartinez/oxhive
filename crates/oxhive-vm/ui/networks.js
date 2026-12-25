@@ -380,12 +380,17 @@ export function networksPage(S) {
 
   function drawNotes() {
     const wrong = [...N.networks.flatMap((n) => (n.here ? n.problems.map((p) => `${n.name}: ${p}`) : [])), ...N.problems];
-    const key = JSON.stringify([wrong, N.warnings, S.vms.map((v) => v.settings.name)]);
+    // Of any machine, also one that waits for its next start.
+    const open = admin ? S.vms.flatMap((v) => [...new Set([v.settings, v.next].flatMap((s) => s?.networks ?? []).filter((c) => c.any_address || c.dhcp_server).map((c) => `${c.network}: ${[c.any_address && "spoofing protection off", c.dhcp_server && "may serve DHCP"].filter(Boolean).join(", ")}`))].map((what) => ({ v, what }))) : [];
+    const key = JSON.stringify([wrong, N.warnings, S.vms.map((v) => v.settings.name), open.map((o) => o.what)]);
     if (key !== noteKey) {
       noteKey = key;
       notes.replaceChildren(...(wrong.length ? [h("li", {}, h("div", { class: "line" }, h("b", { class: "grow" }, "The node is not as it was decided"),
         admin && btn("Repair", () => attempt(propose("Repair the networks", () => {})), "plain")), h("ul", { class: "steps" }, wrong.map((p) => h("li", {}, named(p)))))] : []),
-      ...N.warnings.map((w) => h("li", {}, named(w))));
+      ...N.warnings.map((w) => h("li", {}, named(w))),
+      ...(open.length ? [h("li", { class: "plain" }, h("b", {}, "Cards that can affect the other machines of their network"),
+        h("p", {}, "It is what a router or a DHCP server needs. If one of these is neither, turn it off in its settings."),
+        h("ul", { class: "steps names" }, open.map((o) => h("li", {}, h("a", { href: o.v.href }, o.v.settings.name), ` on ${o.what}`))))] : []));
     }
     const p = N.pending, at = JSON.stringify([p, keeping]);
     if (at === pendingKey) return;

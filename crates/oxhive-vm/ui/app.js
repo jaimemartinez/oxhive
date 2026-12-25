@@ -3,7 +3,7 @@
 import { passkeyLogin, passkeySecond, possible } from "./passkeys.js";
 import { api, attempt, btn, clock, field, h, icon, sleep, statusName, whenChanged, whenExpired } from "./lib.js";
 import { menuButton, palette } from "./widgets.js";
-import { everywhere, limitTo, loadMe, me } from "./users.js";
+import { everywhere, limitTo, loadMe, me, sees } from "./users.js";
 import { directoryChoice } from "./directory.js";
 import { companyLogin, sayEnding } from "./oidc.js";
 import { adopt, fleet, reached, waitingPage, whereabouts } from "./nodes.js";
@@ -48,6 +48,10 @@ let shell = null, page = null, busy = false, again = false, slow = 0, listing = 
 /** What the banner calls each thing that does not answer. */
 const SLOW = { tasks: "activity", history: "usage", cluster: "the cluster", modules: "the modules", nodes: "the nodes", alerts: "alerts", fleet: "the other nodes" };
 
+/** What there is for somebody whose role does not include that part: the rest of the page goes on. */
+const WITHOUT = { ...blank(), node: { refused: true, memory_used: null, memory_total: Infinity, security: {} }, fleet: { nodes: [] } };
+const without = (key) => (e) => { if (e.status !== 403) throw e; return WITHOUT[key]; };
+
 /** One refresh at a time; if asked during one, it runs again when that ends. */
 async function refresh() {
   if (!shell) return;
@@ -71,17 +75,19 @@ async function refresh() {
   const get = (path) => api(path, { signal: AbortSignal.timeout(20000) });
   // Not only on the node of this page.
   S.whole = limitTo(null, everywhere);
+  // Those of the other nodes only go to whoever has a built-in role here.
+  const others = limitTo("viewer", everywhere), some = limitTo(null, sees);
   try {
     const side = Date.now() - slow > 6000;
     if (side) slow = Date.now();
-    const keys = ["node", "vms", "tasks", "containers", ...(side && S.whole ? ["cluster", "modules", "nodes", "alerts"] : []), ...(S.whole ? ["fleet"] : [])];
+    const keys = [...(some ? ["node", "vms", "tasks", "containers"] : []), ...(side && S.whole ? ["cluster", "modules", "nodes", "alerts"] : []), ...(others ? ["fleet"] : [])];
     // Without the drive of the backups everything else keeps working.
-    if (side && !listing) {
+    if (side && some && !listing) {
       const read = get("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })).then((b) => { if (listing === read) { listing = null; S.backups = b; } });
       listing = read;
     }
     const extra = listing;
-    const got = await Promise.all(keys.map((k) => { waiting.add(k); return get(`/${k}`).finally(() => waiting.delete(k)); }));
+    const got = await Promise.all(keys.map((k) => { waiting.add(k); return get(`/${k}`).catch(without(k)).finally(() => waiting.delete(k)); }));
     clearTimeout(late);
     // A disk that is slow to list them does not hold up the machines: they come when they come.
     if (extra && !await Promise.race([extra.then(() => true), sleep(1000)])) {
@@ -89,8 +95,9 @@ async function refresh() {
       extra.then(() => { if (mine === shell && S.node) return redraw(); }).catch(console.error);
     }
     // Not waited for: a drive that does not answer must not hold up the page.
-    if (side) loadStorage(S).catch(() => {}).then(() => { if (mine === shell && S.node) { S.known = true; return redraw(); } }).catch(console.error);
+    if (side) (some ? loadStorage(S).catch(() => {}) : Promise.resolve()).then(() => { if (mine === shell && S.node) { S.known = true; return redraw(); } }).catch(console.error);
     if (mine === shell) {
+      if (!some) S.node = WITHOUT.node;
       keys.forEach((k, i) => { S[k] = got[i]; });
       adopt(S);
       const other = fleet.update(S.fleet?.nodes ?? []);

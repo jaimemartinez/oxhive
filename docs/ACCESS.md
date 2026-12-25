@@ -141,6 +141,8 @@ node. A tag without limits does not let anybody create, so nothing is open by an
   do the same to every machine is not limited, and nobody else takes the tag off.
 - **Networks and storage locations are given apart**, as always. A project does not include uploading images, importing,
   copying nor restoring: those take the whole node.
+- **A new machine gets only what a change could give it.** Both, and also copies, backups and containers, go through the same check
+  (`manager/door.rs`), and it is made again when the turn of the task comes.
 - The number of the machine is not chosen by whoever creates it there, because a number that is taken would tell
   of a machine they do not see. The numbers of a project are told only to those who have something over its tag.
 - Limits are of this node. The same tag on another node has nothing to do with them.

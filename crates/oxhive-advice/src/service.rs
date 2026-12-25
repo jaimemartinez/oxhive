@@ -302,8 +302,8 @@ impl Service {
 
     pub fn set(&self, s: Settings) -> Result<(), String> {
         s.check()?;
-        Files::save(&self.files.settings, &s).map_err(|e| format!("{e:#}"))?;
         let mut i = self.inner();
+        Files::save(&self.files.settings, &s).map_err(|e| format!("{e:#}"))?;
         if s.weekly && !i.settings.weekly {
             i.state.told = Some(week(now()));
         }
