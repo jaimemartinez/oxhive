@@ -64,6 +64,15 @@ Collecting never holds up the rest. It is a task apart, each machine is asked on
 thread waits for each drive that does not answer. If the history cannot be written, the page says so
 and it stays in memory: the last hour of 10 s and more of the rest.
 
+## The processor of the node
+
+It is everything that is not idle or waiting for a drive, with the time that the machines run, from `/proc/stat`. If the
+node is itself a machine, what its host took for others counts as used too, because nobody here can have it.
+
+Versions before this one left out the time of the machines, so the history of the node from then shows far too little, and
+is not corrected. That of each machine was right. The step up on the day of the update is a single change, which
+the advice does not count as growth.
+
 ## When a machine is deleted, copied or moved
 
 The history is in the folder of the machine, `vms/ID/metrics.bin`, so it goes away with it, however

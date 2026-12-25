@@ -578,6 +578,8 @@ impl Repo {
             });
             match found {
                 Ok(disks) => disks.into_iter().for_each(|(a, b)| set.extend(a.into_iter().chain(b))),
+                // Deleted since they were listed: it needs nothing any more.
+                Err(_) if !self.has(&id)? => {}
                 Err(e) if strict => return Err(e.context(format!("backup {id} cannot be read, so nothing is cleaned up"))),
                 Err(_) => {}
             }

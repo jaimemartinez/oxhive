@@ -304,7 +304,9 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
 
     let mut seen = String::new();
     for path in ["/vms", "/history", "/tasks", "/backups", "/node", "/isos", "/me", "/storage"] {
-        let v = s.get(&ana, path).await;
+        let mut v = s.get(&ana, path).await;
+        // The computer of the tests may be called ip-10-0-135-101.
+        v.as_object_mut().map(|o| o.remove("hostname"));
         assert!(!names(&v, 101), "{path}: {v}");
         seen += &v.to_string();
     }

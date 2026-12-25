@@ -134,6 +134,19 @@ fn an_unreadable_backup_stops_the_cleaning() {
     assert_eq!(good[0].backup.id, b.id);
 }
 
+/// A link to nothing is listed and is not there, as a backup that another deletes meanwhile.
+#[cfg(unix)]
+#[test]
+fn a_backup_deleted_meanwhile_does_not_stop_the_cleaning() {
+    let d = Dir::new("meanwhile");
+    let r = open(&d.0);
+    let (a, b) = (save(&r, &noise(2, 9)), save(&r, &noise(2, 10)));
+    r.delete(&a.id).unwrap();
+    std::os::unix::fs::symlink("nothing", d.0.join("backups").join(format!("{}.json", a.id))).unwrap();
+    assert!(clean(&r) >= 2 * CHUNK as u64);
+    assert_eq!(verify(&r, &b.id), 0);
+}
+
 #[test]
 fn does_not_clean_while_in_use() {
     let (d, data) = (Dir::new("busy"), noise(2, 9));

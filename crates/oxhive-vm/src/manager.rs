@@ -27,6 +27,7 @@ mod away;
 mod backup;
 mod boxes;
 mod brake;
+mod busy;
 mod changes;
 mod guest;
 mod ha;
@@ -318,6 +319,8 @@ pub struct Manager {
     vms: RwLock<BTreeMap<u32, Arc<Entry>>>,
     create: tokio::sync::Mutex<()>,
     sys: Mutex<System>,
+    /// Taken after `sys`.
+    busy: Mutex<busy::Busy>,
     /// While a disk goes from one machine to another.
     giving: tokio::sync::Mutex<()>,
     usage: Mutex<Usage>,
@@ -485,6 +488,7 @@ impl Manager {
             vms: RwLock::new(vms),
             create: Default::default(),
             sys: Mutex::new(System::new()),
+            busy: Mutex::default(),
             giving: Default::default(),
             usage: Default::default(),
             autostart: Default::default(),
@@ -616,7 +620,7 @@ impl Manager {
             "os": System::long_os_version(),
             "uptime": System::uptime(),
             "cores": sys.cpus().len(),
-            "cpu_percent": sys.global_cpu_usage(),
+            "cpu_percent": self.busy.lock().unwrap().percent(),
             "memory_total": sys.total_memory(),
             "memory_used": sys.used_memory(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -639,7 +643,7 @@ impl Manager {
     fn sample(&self) {
         let (cpu, memory) = {
             let sys = self.sys.lock().unwrap();
-            (sys.global_cpu_usage(), sys.used_memory() as f32 / sys.total_memory().max(1) as f32 * 100.0)
+            (self.busy.lock().unwrap().percent(), sys.used_memory() as f32 / sys.total_memory().max(1) as f32 * 100.0)
         };
         self.usage.lock().unwrap().push(cpu, memory);
         for e in self.entries() {
@@ -774,7 +778,7 @@ impl Manager {
         loop {
             {
                 let mut sys = self.sys.lock().unwrap();
-                sys.refresh_cpu_usage();
+                self.busy.lock().unwrap().look(&mut sys);
                 sys.refresh_memory();
             }
             join_all(self.entries().iter().map(|e| self.refresh(e))).await;
