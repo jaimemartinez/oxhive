@@ -29,6 +29,7 @@ mod boxes;
 mod brake;
 mod busy;
 mod changes;
+pub(crate) mod door;
 mod folders;
 mod guest;
 mod ha;
@@ -881,6 +882,7 @@ impl Manager {
     }
 
     pub async fn create(self: &Arc<Self>, id: Option<u32>, mut settings: Settings, disks: Vec<NewDisk>) -> Result<u32> {
+        door::settings(None, &mut settings)?;
         settings.validate()?;
         self.check_iso(&settings)?;
         self.check_security(&settings)?;
@@ -956,6 +958,8 @@ impl Manager {
 
     /// The same, with the folders that come.
     async fn update_with(&self, e: &Entry, mut settings: Settings, wait: bool) -> Result<()> {
+        // Against what it has now that nobody else is changing it, and not when it was asked for.
+        door::settings(Some(&e.vm().settings), &mut settings)?;
         settings.validate()?;
         let id = e.vm().id;
         e.require_not_handed()?;

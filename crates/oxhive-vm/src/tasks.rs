@@ -206,7 +206,7 @@ impl Tasks {
         let this = self.clone();
         // Nested task so that a panic is also recorded as an error.
         let job = Job::new(&self.audit, action, vm);
-        let work = tokio::spawn(job.clone().run(work));
+        let work = tokio::spawn(job.clone().run(crate::users_api::still_asking(work)));
         tokio::spawn(async move {
             let (state, message, result, code) = match work.await {
                 Ok(Ok(done)) => (State::Ok, done.text(), Outcome::Ok, None),

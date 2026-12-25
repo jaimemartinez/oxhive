@@ -390,7 +390,9 @@ impl Manager {
         if e.runtime().is_some() {
             return Err(Error::conflict("Shut the machine down first: its network cards are given back while it is off"));
         }
-        vm.settings.networks = cards;
+        let mut settings = Settings { networks: cards, ..vm.settings.clone() };
+        door::settings(Some(&vm.settings), &mut settings)?;
+        vm.settings.networks = settings.networks;
         vm.settings.validate()?;
         self.save(&e, vm)
     }

@@ -9,6 +9,7 @@ use crate::auth::{Auth, Login, SESSION_SECS, Second};
 use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
+use crate::manager::door;
 use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
@@ -516,13 +517,7 @@ async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): J
 
 /// It gets back the cards that it had, so whoever asks has to be able to use those networks.
 async fn connect(State(app): State<App>, Path(id): Path<u32>) -> Result<StatusCode> {
-    let now = app.manager.view(id)?;
-    if let Some(cards) = now.isolated() {
-        let mut then = now.settings().clone();
-        then.networks = cards.clone();
-        networks::check_protection(now.settings(), &then)?;
-        users_api::check_networks(&[now.settings()], &then)?;
-    }
+    app.manager.view(id)?;
     app.manager.connect_isolated(id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -808,11 +803,7 @@ struct NewVm {
 
 async fn create_vm(State(app): State<App>, Json(mut b): Json<NewVm>) -> Result<Accepted> {
     b.settings.validate()?;
-    users_api::check_networks(&[], &b.settings)?;
-    users_api::check_resources(None, &mut b.settings)?;
-    if b.settings.folders.is_some() {
-        return Err(Error::bad("Create the machine first, and then give it folders of the node"));
-    }
+    door::settings(None, &mut b.settings)?;
     users_api::check_disks(&b.disks)?;
     let (bound, step) = (Bound::new_machine(&app, b.id, &b.settings)?, Step::Create(Size::new(&b.settings, &b.disks)));
     bound.check(step)?;
@@ -892,11 +883,9 @@ enum UpdateAt {
 
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(mut s): Json<Settings>) -> Result<Accepted> {
     let now = app.manager.view(id)?;
-    networks::check_protection(now.settings(), &s)?;
+    door::settings(Some(now.settings()), &mut s)?;
     s.validate()?;
     app.manager.check_same_folders(id, &s)?;
-    users_api::check_networks(&[now.settings()], &s)?;
-    users_api::check_resources(now.settings().resources, &mut s)?;
     let (bound, step) = (Bound::on(&app, id), Step::settings(&s));
     bound.check_tags(&s.tags)?;
     bound.check(step)?;
@@ -926,10 +915,9 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
     }))
 }
 
-async fn check_changes(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Json<Value>> {
+async fn check_changes(State(app): State<App>, Path(id): Path<u32>, Json(mut s): Json<Settings>) -> Result<Json<Value>> {
     let now = app.manager.view(id)?;
-    networks::check_protection(now.settings(), &s)?;
-    users_api::check_networks(&[now.settings()], &s)?;
+    door::settings(Some(now.settings()), &mut s)?;
     app.manager.preview(id, s).await.map(Json)
 }
 
