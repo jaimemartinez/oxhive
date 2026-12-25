@@ -87,6 +87,8 @@ use guest::{Resting, describe_rest};
 use vault::Vault;
 
 const SAMPLE_SECS: u64 = 5;
+/// An error of a drive this soon after resuming is the one of before.
+const AGAIN: Duration = Duration::from_secs(60);
 const SAMPLES: usize = 120;
 
 /// Beside the configuration of a machine that went back to a snapshot: the largest that each disk has been.
@@ -148,7 +150,9 @@ struct Entry {
     /// Set while a backup or a copy uses the disks.
     busy: Mutex<Option<Arc<backup::Busy>>>,
     /// Why QEMU paused it, if nobody else did.
-    problem: Mutex<Option<String>>,
+    problem: Mutex<Option<storage::Fault>>,
+    /// When it was resumed after an error of a drive, and its process.
+    resumed: Mutex<Option<(u32, Instant)>>,
     /// It is running, but the process of its TPM is not.
     tpm_lost: AtomicBool,
     folders: Mutex<folders::Seen>,
@@ -213,6 +217,8 @@ pub struct VmView {
     arriving: Option<Value>,
     /// Why it is paused, when it was not the user who paused it.
     problem: Option<String>,
+    /// Resuming did not cure it: only stopping it and starting it again can.
+    problem_stays: bool,
     /// Its files cannot be read, so the rest is only what could be known and nothing is changed in it.
     unread: Option<unread::Unread>,
     /// Initial guest configuration, without secrets.
@@ -375,7 +381,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), resumed: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -600,7 +606,8 @@ impl Manager {
             arriving: entry.arriving_view(),
             restored: entry.restored.read().unwrap().as_ref().map(|r| r.0.clone()),
             unread: entry.unread(),
-            problem: rt.as_ref().and_then(|_| entry.problem.lock().unwrap().clone()),
+            problem: rt.as_ref().and_then(|_| entry.problem.lock().unwrap().as_ref().map(|p| p.text.clone())),
+            problem_stays: rt.is_some() && entry.problem.lock().unwrap().as_ref().is_some_and(|p| p.again),
             guest,
             agent: entry.guest_view(),
             security_fixed: self.security_fixed(vm.id),
@@ -731,11 +738,17 @@ impl Manager {
                     entry.hot.look();
                 }
                 let paused_itself = status == "io-error";
-                *entry.problem.lock().unwrap() = if paused_itself {
-                    entry.arriving_problem().or(storage::fault(&entry.vm(), &c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default()))
+                let problem = if paused_itself {
+                    let blocks = c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default();
+                    // Once it stopped, it is known whether that was because of the resume, and it stays so.
+                    let known = entry.problem.lock().unwrap().as_ref().map(|p| p.again);
+                    let again = known.unwrap_or_else(|| entry.resumed.lock().unwrap().take().is_some_and(|(pid, at)| pid == rt.pid && at.elapsed() < AGAIN));
+                    let arriving = entry.arriving_problem().map(|text| storage::Fault { text, failed: false, again: false });
+                    arriving.or(storage::fault(&entry.vm(), &blocks, again))
                 } else {
                     None
                 };
+                *entry.problem.lock().unwrap() = problem;
                 if paused_itself { "paused".into() } else { status }
             }
         };
@@ -1332,6 +1345,9 @@ impl Manager {
             return Err(Error::conflict("This protected machine has no guard, so it cannot go on"));
         }
         e.qmp(cmd, None).await?;
+        if cmd == "cont" && e.problem.lock().unwrap().take().is_some_and(|p| p.failed) {
+            *e.resumed.lock().unwrap() = e.runtime().map(|rt| (rt.pid, Instant::now()));
+        }
         self.refresh(&e).await;
         if cmd == "cont" {
             let (this, e) = (self.clone(), e.clone());

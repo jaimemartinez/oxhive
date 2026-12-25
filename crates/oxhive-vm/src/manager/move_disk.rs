@@ -857,4 +857,47 @@ mod tests {
         m.stop(100).await.unwrap();
         check_guest(&d).await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_fails_again_after_resuming_asks_for_a_new_start() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        install_guest(&d).await;
+        m.start(100).await.unwrap();
+        let e = m.entry(100).unwrap();
+        e.qmp("stop", None).await.unwrap();
+        // What QEMU has open gives errors for ever from the sector 1000 of the guest, and the file is well: a lost lock of NFS.
+        let device = e.block_devices(1).await.unwrap().remove(0);
+        e.qmp("blockdev-add", Some(json!({ "driver": "blkdebug", "node-name": "lost", "image": device.node,
+            "inject-error": [{ "event": "none", "iotype": "write", "errno": 5, "sector": 1000, "once": false, "immediately": false }] }))).await.unwrap();
+        e.qmp("qom-set", Some(json!({ "path": device.qdev, "property": "drive", "value": "lost" }))).await.unwrap();
+        e.qmp("cont", None).await.unwrap();
+        let view = || serde_json::to_value(m.view(100).unwrap()).unwrap();
+        let paused = async || {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while view()["problem"].is_null() {
+                assert!(Instant::now() < deadline, "it never fails: {}", view());
+                m.refresh(&e).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // Looking at it again changes nothing.
+            m.refresh(&e).await;
+            (view()["problem"].as_str().unwrap().to_string(), view()["problem_stays"].as_bool().unwrap())
+        };
+        let (first, stays) = paused().await;
+        assert!(!stays && first.contains("disk 0, in the data folder, returned an error. ") && first.contains("it tries again"), "{first}");
+        for _ in 0..2 {
+            m.command(100, "cont").await.unwrap();
+            let (again, stays) = paused().await;
+            assert!(stays && again.contains("again after resuming") && again.contains("stopped by force and started"), "{again}");
+        }
+        // As the message says. What was written before is there, and the guest goes on to the end.
+        m.stop(100).await.unwrap();
+        m.start(100).await.unwrap();
+        until_written(&m, SECTORS).await;
+        m.refresh(&e).await;
+        assert_eq!((view()["status"].as_str(), &view()["problem"], view()["problem_stays"].as_bool()), (Some("running"), &Value::Null, Some(false)));
+        m.stop(100).await.unwrap();
+        check_guest(&d).await;
+    }
 }

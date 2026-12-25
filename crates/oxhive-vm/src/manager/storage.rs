@@ -267,17 +267,31 @@ fn in_words(location: Option<&str>) -> String {
 }
 
 /// Why QEMU paused a machine by itself, from its answer to `query-block`.
-pub(super) fn fault(vm: &Vm, blocks: &Value) -> Option<String> {
+pub(super) struct Fault {
+    pub(super) text: String,
+    /// The drive gave an error. If not, there is no space in it.
+    pub(super) failed: bool,
+    /// It did the same right after resuming: QEMU has to open the disk again, and that is a new start.
+    pub(super) again: bool,
+}
+
+/// `again`: it was resumed a moment ago after an error like this one.
+pub(super) fn fault(vm: &Vm, blocks: &Value, again: bool) -> Option<Fault> {
     let status = |i: usize| blocks.as_array()?.iter().find(|b| b["device"] == qemu::disk_name(vm, i))?["io-status"].as_str();
     let found = |wanted: &str| vm.disks.iter().enumerate().find(|(i, _)| status(*i) == Some(wanted)).map(|(i, d)| (vm.number(i), d));
     let place = |d: &Disk| in_words(d.place.as_ref().map(|p| p.location.as_str()));
-    Some(if let Some((i, d)) = found("nospace") {
-        format!("Paused: there is no space left in {} for disk {i}. Nothing was lost. Free some space there, or move the disk to another location, and then resume the machine", place(d))
-    } else if let Some((i, d)) = found("failed") {
-        format!("Paused: the drive of disk {i}, in {}, returned an error. Nothing was lost. Check that drive and its connection, and then resume the machine: it tries again", place(d))
+    if let Some((i, d)) = found("nospace") {
+        let text = format!("Paused: there is no space left in {} for disk {i}. Nothing was lost. Free some space there, or move the disk to another location, and then resume the machine", place(d));
+        return Some(Fault { text, failed: false, again: false });
+    }
+    let which = found("failed").map_or("one of its drives".into(), |(i, d)| format!("the drive of disk {i}, in {},", place(d)));
+    // An NFS server that forgot the locks of an open file gives an error for ever, also when it is back.
+    let text = if again {
+        format!("Paused: {which} returned an error again after resuming. Check that drive and its connection. If it works, this machine can no longer use its disk as it had it open: it has to be stopped by force and started. What its system had not written yet is lost with that, and what is already on the drive stays")
     } else {
-        "Paused: one of its drives returned an error. Check them and then resume the machine: it tries again".into()
-    })
+        format!("Paused: {which} returned an error. Nothing is lost while it is paused. Check that drive and its connection, and then resume the machine: it tries again. If the drive forgot this machine meanwhile, that does not work, and it has to be stopped and started")
+    };
+    Some(Fault { text, failed: true, again })
 }
 
 impl Site {
@@ -1180,10 +1194,15 @@ pub(super) mod tests {
         let vm: Vm = serde_json::from_value(json!({ "id": 100, "settings": { "name": "a", "cores": 1, "memory_mib": 64 },
             "disks": [{ "size_gib": 1 }, { "size_gib": 1, "place": { "location": "nas", "file": "x/y.qcow2" } }] })).unwrap();
         let blocks = |a: &str, b: &str| json!([{ "device": "cd" }, { "device": "disk1", "io-status": b }, { "device": "disk0", "io-status": a }]);
-        let full = fault(&vm, &blocks("ok", "nospace")).unwrap();
+        let fault = |blocks: &Value, again| fault(&vm, blocks, again).map(|f| (f.text, f.failed, f.again)).unwrap();
+        let (full, failed, again) = fault(&blocks("ok", "nospace"), true);
+        assert!(!failed && !again, "more space cures it, however many times it was resumed");
         assert!(full.contains("no space left in location nas for disk 1") && full.contains("resume"), "{full}");
-        assert!(fault(&vm, &blocks("failed", "ok")).unwrap().contains("disk 0, in the data folder"));
-        assert!(fault(&vm, &Value::Null).unwrap().contains("one of its drives"));
+        let (first, failed, again) = fault(&blocks("failed", "ok"), false);
+        assert!(failed && !again && first.contains("disk 0, in the data folder") && first.contains("it tries again"), "{first}");
+        let (second, failed, again) = fault(&blocks("failed", "ok"), true);
+        assert!(failed && again && second.contains("stopped by force and started") && second.contains("not written yet is lost") && !second.contains("tries again"), "{second}");
+        assert!(fault(&Value::Null, false).0.contains("one of its drives"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -940,7 +940,7 @@ mod tests {
         assert!(start.elapsed() > Duration::from_secs(15), "it waits before it gives up");
         let e = m.entry(id).unwrap();
         m.refresh(&e).await;
-        let said = e.problem.lock().unwrap().clone().unwrap();
+        let said = e.problem.lock().unwrap().as_ref().unwrap().text.clone();
         println!("{said}");
         assert!(said.contains("still running from its backup, which cannot be read now") && said.contains("goes on by itself"), "{said}");
 
