@@ -36,6 +36,8 @@ const _: () = assert!(SURE.as_secs() + PATIENCE.as_secs() < DEAD);
 #[derive(Default)]
 struct Sending {
     going: usize,
+    /// Those that did not arrive the first time.
+    again: usize,
     failed: Option<String>,
 }
 
@@ -96,10 +98,10 @@ pub(crate) struct Far {
 }
 
 /// One that is there already arrived whole, from us or from another server.
-fn send(s3: &S3, seen: &Mutex<Option<Seen>>, bad: &Mutex<HashSet<[u8; 32]>>, name: &str, data: &[u8]) -> io::Result<()> {
+fn send(s3: &S3, seen: &Mutex<Option<Seen>>, bad: &Mutex<HashSet<[u8; 32]>>, name: &str, data: &[u8], again: &mut u32) -> io::Result<()> {
     let id = chunk(name);
     let replace = id.is_none_or(|id| bad.lock().unwrap().contains(&id));
-    let at = if replace { s3.put(name, data)? } else { s3.add(name, data)? };
+    let at = if replace { s3.replace(name, data, again)? } else { s3.add(name, data, again)? };
     if let (Some(id), Some(s)) = (id, &mut *seen.lock().unwrap()) {
         s.chunks.insert(id, (data.len() as u32, at));
     }
@@ -110,7 +112,8 @@ fn send(s3: &S3, seen: &Mutex<Option<Seen>>, bad: &Mutex<HashSet<[u8; 32]>>, nam
 fn hand((s3, seen, bad): (&S3, &Mutex<Option<Seen>>, &Mutex<HashSet<[u8; 32]>>), sending: &Shared, jobs: &Mutex<Receiver<Job>>) {
     loop {
         let Ok((batch, name, data)) = jobs.lock().unwrap().recv() else { return };
-        let done = send(s3, seen, bad, &name, &data);
+        let mut again = 0;
+        let done = send(s3, seen, bad, &name, &data, &mut again);
         if done.is_err() {
             // It may have arrived although its answer did not: the next copy looks at what there is.
             *seen.lock().unwrap() = None;
@@ -119,6 +122,7 @@ fn hand((s3, seen, bad): (&S3, &Mutex<Option<Seen>>, &Mutex<HashSet<[u8; 32]>>),
         (all.chunks, all.bytes) = (all.chunks - 1, all.bytes - data.len());
         if let Some(s) = all.of.get_mut(&batch) {
             s.going -= 1;
+            s.again += usize::from(again > 0);
             if let Err(e) = done {
                 s.failed.get_or_insert(format!("{name} could not be stored: {e}"));
             }
@@ -258,7 +262,7 @@ impl Place for Far {
                 if all.of.get(&batch).is_some_and(|s| s.failed.is_some()) {
                     drop(all);
                     // The others may still arrive: whoever tries again has to see them there.
-                    return self.settle(batch, &[]);
+                    return self.settle(batch, &[]).map(drop);
                 }
                 if all.chunks == 0 || all.chunks < LANES && all.bytes + data.len() <= FLYING {
                     break;
@@ -271,12 +275,13 @@ impl Place for Far {
         tx.send((batch, name.into(), data)).context("nobody is sending")
     }
 
-    fn settle(&self, batch: u64, _: &[String]) -> Result<()> {
+    fn settle(&self, batch: u64, _: &[String]) -> Result<usize> {
         let mut all = self.sending.0.lock().unwrap();
         while all.of.get(&batch).is_some_and(|s| s.going > 0) {
             all = self.sending.1.wait(all).unwrap();
         }
-        all.of.remove(&batch).and_then(|s| s.failed).map_or(Ok(()), |e| bail!(e))
+        let done = all.of.remove(&batch).unwrap_or_default();
+        done.failed.map_or(Ok(done.again), |e| bail!(e))
     }
 
     fn list(&self, folder: &str) -> Result<Vec<(String, u64)>> {

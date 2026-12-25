@@ -44,8 +44,8 @@ pub(crate) trait Place: Send + Sync {
     fn write_new(&self, name: &str, data: &[u8]) -> Result<bool>;
     /// Not durable until `settle`, and it may fail there. `batch` tells apart those who write.
     fn store(&self, batch: u64, name: &str, data: Vec<u8>) -> Result<()>;
-    /// All that was stored is durable, `names` too.
-    fn settle(&self, batch: u64, names: &[String]) -> Result<()>;
+    /// All that was stored is durable, `names` too. Says how many had to be sent more than once.
+    fn settle(&self, batch: u64, names: &[String]) -> Result<usize>;
     /// The last part of each name, and its size. All the chunks at once.
     fn list(&self, folder: &str) -> Result<Vec<(String, u64)>>;
     fn remove(&self, name: &str) -> io::Result<()>;
@@ -207,7 +207,7 @@ impl Place for Folder {
     }
 
     /// All together, which is much faster than one by one.
-    fn settle(&self, _: u64, names: &[String]) -> Result<()> {
+    fn settle(&self, _: u64, names: &[String]) -> Result<usize> {
         std::thread::scope(|s| {
             let sync = |part: &[String]| part.iter().try_for_each(|n| OpenOptions::new().write(true).open(self.at(n))?.sync_all());
             let jobs: Vec<_> = names.chunks(names.len().div_ceil(8).max(1)).map(|part| s.spawn(move || sync(part))).collect();
@@ -217,7 +217,8 @@ impl Place for Folder {
         let paths: Vec<PathBuf> = names.iter().map(|n| self.at(n)).collect();
         let dirs: HashSet<&Path> = paths.iter().map(|p| parent(p)).collect();
         dirs.into_iter().try_for_each(sync_dir)?;
-        sync_dir(&self.0.join(CHUNKS))
+        sync_dir(&self.0.join(CHUNKS))?;
+        Ok(0)
     }
 
     fn list(&self, folder: &str) -> Result<Vec<(String, u64)>> {

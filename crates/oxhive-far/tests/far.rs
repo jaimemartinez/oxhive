@@ -293,6 +293,44 @@ fn storages_without_conditional_writes_serve_too() {
     }
 }
 
+/// Somebody has to know that it is the storage that is slow.
+#[test]
+fn what_had_to_go_again_is_counted() {
+    use axum::{Router, extract::Request, http::{Method, StatusCode}, middleware::{Next, from_fn}, response::IntoResponse};
+    let d = Dir::new("far-again");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let keys = Keys::open(&d.0.join("far")).unwrap();
+    let k = keys.add("copies", May::All, None).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = l.local_addr().unwrap().port();
+    // Three chunks, once each.
+    let refused = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let busy = from_fn(move |req: Request, next: Next| {
+        let refused = refused.clone();
+        async move {
+            let path = req.uri().path().to_string();
+            if req.method() == Method::PUT && path.contains("/chunks/") && { let mut r = refused.lock().unwrap(); r.len() < 3 && r.insert(path) } {
+                let _ = axum::body::to_bytes(req.into_body(), 64 << 20).await;
+                return (StatusCode::SERVICE_UNAVAILABLE, "<Error><Code>SlowDown</Code></Error>").into_response();
+            }
+            next.run(req).await
+        }
+    });
+    let app = Router::new().fallback(oxhive_far::handle).with_state(Far::new(keys)).layer(busy);
+    rt.spawn(async move { axum::serve(l, app).await });
+    let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, ca: None };
+    let place = d.0.join("place.json");
+    std::fs::write(&place, serde_json::to_vec(&bucket).unwrap()).unwrap();
+    let (a, b) = (encrypted(&d.0.join("here"), "a"), Repo::create_encrypted(&place, &secret("b"), &recovery().0, CHEAP).unwrap());
+    save_as(&a, "100", &noise(8, 16));
+    let s = sync(&a, &b).unwrap();
+    assert_eq!((s.again, s.resent().unwrap().split(':').next().unwrap()), (3, "3 pieces were sent again"));
+    save_as(&a, "100", &noise(8, 17));
+    let s = sync(&a, &b).unwrap();
+    assert!(s.added > 0 && s.again == 0 && s.resent().is_none());
+}
+
 /// Connections that break everywhere, many times: in the end everything is there, and at no moment
 /// was there a backup that is not whole.
 #[test]

@@ -9,13 +9,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, ErrorKind, Read};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::http::{Request, Response};
 use ureq::{Agent, Body, SendBody, tls};
 
 /// For one operation with all its retries. The locks count on it.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(300);
+/// For whoever is asked before the body is sent, which gets it then anyway: some never answer this.
+const BEFORE_BODY: Duration = Duration::from_secs(1);
+/// The same if it is lost that time too. One that is busy takes a while to refuse it, and what is sent without
+/// waiting makes its answer be lost.
+const BUSY: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 10 });
+/// So many of those in a row for nothing, and there are no more: a line that always fails would add one to each
+/// chunk. Until it answers one, those of one second are left.
+const VAIN: u64 = 12;
 const PIECE: usize = 16 << 10;
 /// What was not used for this long can still be: whoever sleeps always wakes up a little late.
 const SPARE: Duration = Duration::from_millis(150);
@@ -211,6 +219,16 @@ impl<R: Read> Read for Slow<'_, R> {
     }
 }
 
+/// Remembers when it was first read.
+struct Seen<R>(R, Option<Instant>);
+
+impl<R: Read> Read for Seen<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.1.get_or_insert_with(Instant::now);
+        self.0.read(buf)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Object {
     /// Without the folder of the repository.
@@ -225,6 +243,10 @@ pub(crate) struct S3 {
     agent: Agent,
     up: Tap,
     down: Tap,
+    /// It cannot write only what is not there. Asking each time would cost a try and a pause for each chunk.
+    plain: AtomicBool,
+    /// Long waits in a row that nobody answered.
+    vain: AtomicU64,
 }
 
 struct Answer {
@@ -260,10 +282,10 @@ impl S3 {
             .into();
         let speed = u64::from(bucket.limit.unwrap_or(0)) << 10;
         let tap = || Tap { speed: speed.into(), next: Mutex::new(Instant::now()) };
-        Ok(Self { bucket, agent, up: tap(), down: tap() })
+        Ok(Self { bucket, agent, up: tap(), down: tap(), plain: AtomicBool::new(false), vain: AtomicU64::new(0) })
     }
 
-    fn once(&self, method: &str, path: &str, query: &str, new: bool, body: &[u8], (left, asks): (Duration, bool)) -> Result<Answer, ureq::Error> {
+    fn once(&self, method: &str, path: &str, query: &str, new: bool, body: &[u8], (left, asks): (Duration, Option<Duration>)) -> Result<Answer, ureq::Error> {
         let b = &self.bucket;
         let host = b.url.split_once("://").map_or("", |u| u.1);
         let (at, hash) = (stamp(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())), sha256(body));
@@ -287,12 +309,20 @@ impl S3 {
             req = req.header(k, v);
         }
         let mut res: Response<Body> = if method == "PUT" {
-            let mut slow = Slow(body, &self.up);
-            if asks {
+            let (begun, mut slow) = (Instant::now(), Seen(Slow(body, &self.up), None));
+            if asks.is_some() {
                 req = req.header("expect", "100-continue");
             }
             let req = req.header("content-length", body.len()).body(SendBody::from_reader(&mut slow))?;
-            self.agent.run(self.agent.configure_request(req).timeout_global(Some(left)).build())?
+            let res = self.agent.run(self.agent.configure_request(req).timeout_global(Some(left)).timeout_await_100(asks).build());
+            match (asks, slow.1) {
+                (Some(wait), Some(at)) if at - begun >= wait => _ = self.vain.fetch_add(u64::from(wait == BUSY), Ordering::Relaxed),
+                // It said yes, or no without the body.
+                (Some(_), Some(_)) => self.vain.store(0, Ordering::Relaxed),
+                (Some(_), None) if res.is_ok() => self.vain.store(0, Ordering::Relaxed),
+                _ => {}
+            }
+            res?
         } else {
             self.agent.run(self.agent.configure_request(req.body(SendBody::none())?).timeout_global(Some(left)).build())?
         };
@@ -305,8 +335,12 @@ impl S3 {
         Ok(Answer { status: res.status().as_u16(), body: out, now })
     }
 
-    /// Until there is an answer that means something, or the patience ends.
     fn ask(&self, method: &str, name: &str, query: &str, new: bool, body: &[u8]) -> io::Result<Answer> {
+        self.insist(method, name, query, new, body, &mut 0)
+    }
+
+    /// Until there is an answer that means something, or the patience ends. `again`: how many times more.
+    fn insist(&self, method: &str, name: &str, query: &str, new: bool, body: &[u8], again: &mut u32) -> io::Result<Answer> {
         let folder = &self.bucket.folder;
         let mut path = format!("/{}", self.bucket.bucket);
         if !name.is_empty() {
@@ -314,9 +348,15 @@ impl S3 {
         }
         let start = Instant::now();
         let mut pause = Duration::from_millis(400);
-        let (mut asks, mut tries, mut failing) = (false, 0, None);
+        let (mut lost, mut tries, mut failing) = (0, 0, None);
         loop {
             let left = PATIENCE.saturating_sub(start.elapsed());
+            let asks = match lost {
+                0 => None,
+                1 => Some(BEFORE_BODY),
+                _ if self.vain.load(Ordering::Relaxed) >= VAIN => Some(BEFORE_BODY),
+                _ => Some(BUSY),
+            };
             let why = match self.once(method, &path, query, new, body, (left.max(Duration::from_secs(1)), asks)) {
                 Ok(a) if a.status < 300 => return Ok(a),
                 Ok(a) => {
@@ -340,7 +380,7 @@ impl S3 {
                 Err(e) => {
                     // Perhaps it answered without waiting for the whole body and hung up, and that
                     // answer was lost. From now on it is asked before the body is sent.
-                    asks = true;
+                    lost += 1;
                     format!("the storage cannot be reached: {e}")
                 }
             };
@@ -351,6 +391,7 @@ impl S3 {
                 return Err(io::Error::new(ErrorKind::TimedOut, why));
             }
             std::thread::sleep(pause);
+            *again += 1;
             pause = (pause * 2).min(Duration::from_secs(15));
         }
     }
@@ -373,15 +414,26 @@ impl S3 {
 
     /// When it was, by the clock of the server.
     pub fn put(&self, name: &str, data: &[u8]) -> io::Result<u64> {
-        self.ask("PUT", name, "", false, data).map(|a| a.now.unwrap_or(0))
+        self.replace(name, data, &mut 0)
+    }
+
+    /// The same, for whoever counts the times that it is sent again.
+    pub fn replace(&self, name: &str, data: &[u8], again: &mut u32) -> io::Result<u64> {
+        self.insist("PUT", name, "", false, data, again).map(|a| a.now.unwrap_or(0))
     }
 
     /// Unless there is one already, whatever it has.
-    pub fn add(&self, name: &str, data: &[u8]) -> io::Result<u64> {
-        match self.ask("PUT", name, "", true, data) {
+    pub fn add(&self, name: &str, data: &[u8], again: &mut u32) -> io::Result<u64> {
+        if self.plain.load(Ordering::Relaxed) {
+            return self.replace(name, data, again);
+        }
+        match self.insist("PUT", name, "", true, data, again) {
             Ok(a) => Ok(a.now.unwrap_or(0)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(u64::MAX),
-            Err(e) if e.kind() == ErrorKind::Unsupported => self.put(name, data),
+            Err(e) if e.kind() == ErrorKind::Unsupported => {
+                self.plain.store(true, Ordering::Relaxed);
+                self.replace(name, data, again)
+            }
             Err(e) => Err(e),
         }
     }
@@ -451,6 +503,12 @@ mod tests {
         /// Says no without reading the body, and hangs up. The answer only arrives if nobody is
         /// sending: otherwise the system throws it away with what was not read.
         Refuses,
+        /// The same, but busy: it takes so many milliseconds to say it.
+        RefusesLate(u64),
+        /// As a storage that cannot write only what is not there: says so without reading the body.
+        KnowsNoConditions,
+        /// Hangs up on who does not ask, and to who asks says nothing until it has the body.
+        Mute,
     }
 
     /// One for each request, and the last one for all the others. Counts them.
@@ -477,9 +535,14 @@ mod tests {
         }
         let head = String::from_utf8(head).unwrap().to_lowercase();
         let asks = head.contains("expect: 100-continue");
-        match does[(n.fetch_add(1, Ordering::SeqCst) as usize).min(does.len() - 1)] {
-            Does::Takes => {
-                if asks {
+        let what = match does[(n.fetch_add(1, Ordering::SeqCst) as usize).min(does.len() - 1)] {
+            Does::KnowsNoConditions if !head.contains("if-none-match") => Does::Takes,
+            other => other,
+        };
+        match what {
+            Does::Mute if !asks => None,
+            Does::Takes | Does::Mute => {
+                if asks && what == Does::Takes {
                     c.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
                 }
                 let size = head.split("content-length: ").nth(1)?.split("\r\n").next()?.parse().ok()?;
@@ -490,7 +553,16 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(after));
                 None
             }
-            Does::Refuses => {
+            Does::KnowsNoConditions => {
+                if asks {
+                    let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 37\r\nconnection: close\r\n\r\n<Error><Code>NoSuchKey</Code></Error>");
+                }
+                None
+            }
+            Does::Refuses | Does::RefusesLate(_) => {
+                if let Does::RefusesLate(ms) = what {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
                 if asks {
                     let _ = c.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 40\r\nconnection: close\r\n\r\n<Error><Code>AccessDenied</Code></Error>");
                 }
@@ -523,6 +595,61 @@ mod tests {
         let e = s.put("a", &vec![7; 8 << 20]).unwrap_err();
         assert!(e.kind() == ErrorKind::PermissionDenied && e.to_string().contains("403 AccessDenied"), "{e}");
         assert_eq!(n.load(Ordering::SeqCst), 2, "the second time");
+    }
+
+    /// Whoever sends the body without having heard anything loses the answer, every time.
+    #[test]
+    fn an_answer_that_takes_long_is_waited_for() {
+        let (s, n) = storage(&[Does::RefusesLate(2500)]);
+        let e = s.put("a", &vec![7; 8 << 20]).unwrap_err();
+        assert!(e.kind() == ErrorKind::PermissionDenied && e.to_string().contains("403 AccessDenied"), "{e}");
+        assert_eq!(n.load(Ordering::SeqCst), 3, "the third time");
+    }
+
+    /// All that go at once, and none of them waits as for a busy one.
+    #[test]
+    fn a_storage_that_never_says_whether_it_wants_it_takes_little_more() {
+        let (s, n) = storage(&[Does::Mute]);
+        let took: Vec<_> = std::thread::scope(|t| {
+            let all: Vec<_> = (0..LANES).map(|i| { let s = &s; t.spawn(move || {
+                let (begun, mut again) = (Instant::now(), 0);
+                s.add(&i.to_string(), &[7; 64 << 10], &mut again).unwrap();
+                (begun.elapsed(), again)
+            }) }).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(took.iter().all(|(t, again)| *t >= BEFORE_BODY && *t < BUSY && *again == 1), "{took:?}");
+        assert_eq!((n.load(Ordering::SeqCst) as usize, s.vain.load(Ordering::Relaxed)), (LANES * 2, 0));
+    }
+
+    /// It never said whether it wanted anything, and even so it is heard when it refuses something, late.
+    #[test]
+    fn a_late_no_is_heard_after_much_silence() {
+        let (s, n) = storage(&[Does::HangsUp(0), Does::Mute, Does::RefusesLate(2500)]);
+        s.put("a", &vec![7; 1 << 20]).unwrap();
+        let e = s.put("b", &vec![7; 8 << 20]).unwrap_err();
+        assert!(e.kind() == ErrorKind::PermissionDenied && n.load(Ordering::SeqCst) == 2 + 3, "{e}");
+    }
+
+    #[test]
+    fn long_waits_for_nothing_have_an_end() {
+        let (s, _) = storage(&[Does::HangsUp(0), Does::HangsUp(0), Does::Mute, Does::HangsUp(0), Does::HangsUp(0), Does::Mute, Does::HangsUp(0), Does::Takes]);
+        let took = |vain| { s.vain.store(vain, Ordering::Relaxed); let t = Instant::now(); s.put("a", &vec![7; 1 << 20]).unwrap(); t.elapsed() };
+        assert!(took(VAIN - 1) >= BUSY);
+        assert_eq!(s.vain.load(Ordering::Relaxed), VAIN);
+        assert!(took(VAIN) < BUSY);
+        assert_eq!(s.vain.load(Ordering::Relaxed), VAIN);
+        took(VAIN);
+        assert_eq!(s.vain.load(Ordering::Relaxed), 0, "it answers");
+    }
+
+    #[test]
+    fn what_a_storage_does_not_know_is_asked_once() {
+        let (s, n) = storage(&[Does::KnowsNoConditions]);
+        for name in ["a", "b", "c"] {
+            s.add(name, &vec![7; 8 << 20], &mut 0).unwrap();
+        }
+        assert_eq!(n.load(Ordering::SeqCst), 2 + 3);
     }
 
     #[test]

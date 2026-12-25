@@ -236,6 +236,9 @@ What it does not solve:
 | Versions of each object | No | With versions, what is deleted still takes space until the storage forgets the old ones: give the bucket a rule for that, or the figure of what was freed is not true there |
 | A lock of the bucket (object lock) with a default time | No | It is one more protection. Each object goes with its SHA-256, which those buckets ask for |
 
+A piece that does not arrive is sent again, for some minutes. The task of the copy says at the end how many
+needed it: with many, the storage or the network to it is what makes the copies slow.
+
 SeaweedFS, Garage and MinIO (built from its latest source) were tried on throwaway servers: a
 backup is sent, read back, deleted and cleaned. **No provider on the internet was tried**, Amazon
 included, nor these three with a real network in between. The table also says what their makers and
