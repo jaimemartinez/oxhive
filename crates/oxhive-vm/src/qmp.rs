@@ -16,6 +16,9 @@ const QUICK: Duration = Duration::from_secs(5);
 const QUICK_COMMANDS: [&str; 7] = ["query-status", "query-name", "query-blockstats", "query-chardev", "screendump", "input-send-event", "quit"];
 /// Anything else may have to wait for the disks, which on a busy node take their time.
 const PATIENT: Duration = Duration::from_secs(60);
+/// They go over the tables of the whole disk: some seconds for each 100 GiB that it has.
+const LONG: Duration = Duration::from_secs(900);
+const LONG_COMMANDS: [&str; 2] = ["transaction", "blockdev-snapshot-delete-internal-sync"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -131,7 +134,7 @@ impl Connection {
         // Taken out of `self` while in use: if the request is cancelled halfway, the connection
         // is closed instead of being left with a pending reply.
         let mut client = self.0.take();
-        let limit = if QUICK_COMMANDS.contains(&cmd) { QUICK } else { PATIENT };
+        let limit = if QUICK_COMMANDS.contains(&cmd) { QUICK } else if LONG_COMMANDS.contains(&cmd) { LONG } else { PATIENT };
         let reply = tokio::time::timeout(limit, async {
             let c = match &mut client {
                 Some(c) => c,

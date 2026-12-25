@@ -10,6 +10,7 @@ use super::*;
 use crate::audit::{Actor, Audit, Draft, Outcome, actions};
 use crate::guard;
 use crate::tasks::Tasks;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 /// For who has to wait for something else about the same machine.
 const TURN: Duration = Duration::from_secs(4);
@@ -66,6 +67,10 @@ pub(super) struct Ha {
     /// Epochs of machines that are about to be protected: the other nodes hear of them before.
     announced: Mutex<BTreeMap<u32, u64>>,
     audit: std::sync::OnceLock<Arc<Audit>>,
+    /// This server is leaving: another one may be using the same folder.
+    pub(super) closed: AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub(super) watch: std::sync::OnceLock<Option<super::shared_copy::watch::Watch>>,
 }
 
 /// The part of a machine that concerns this.
@@ -82,6 +87,12 @@ pub(super) struct Mine {
     departing: AtomicBool,
     /// What its shared copy was made from the last time.
     pub(super) copied: tokio::sync::Mutex<Option<String>>,
+    /// Last epoch in which this server had it, or 0.
+    pub(super) own: AtomicU64,
+    /// Whether somebody is bringing the copy up to date (1), and has to look once more (more than 1).
+    pub(super) sharing: AtomicU32,
+    /// Since when it is old, and why.
+    pub(super) behind: Mutex<Option<(u64, String)>>,
 }
 
 const PROTECTED: &str = "This machine is protected by high availability, and another node may start it at any moment while it is off here. Remove its protection first";
@@ -100,7 +111,7 @@ impl Ha {
             let r = serde_json::from_slice(&std::fs::read(&path)?).with_context(|| format!("damaged record of a protected machine: {}", path.display()))?;
             records.insert(id, r);
         }
-        Ok(Self { folder, records: Mutex::new(records), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default() })
+        Ok(Self { folder, records: Mutex::new(records), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default(), closed: Default::default(), #[cfg(target_os = "linux")] watch: Default::default() })
     }
 
     pub(super) fn attach(&self, vms: &BTreeMap<u32, Arc<Entry>>) {
@@ -372,6 +383,7 @@ impl Manager {
         drop(one);
         let _late = if _op.is_none() { Some(e.op.lock().await) } else { None };
         e.ha.follow(&self.record_of(&e));
+        e.ha.own.store(epoch, Ordering::SeqCst);
         if guard::now() >= until {
             return Err(Error::conflict("Its deadline has already passed"));
         }
@@ -443,6 +455,7 @@ impl Manager {
             if r.epoch != epoch {
                 self.change_record(&e, |r| r.epoch = epoch)?;
             }
+            e.ha.own.store(epoch, Ordering::SeqCst);
             self.share_soon(&e);
             return Ok(());
         }
@@ -470,6 +483,7 @@ impl Manager {
         }
         self.change_record(&e, |r| (r.marked, r.epoch, r.leaving, r.moved) = (true, epoch, None, None))?;
         self.cancel_autostart(id);
+        self.share_soon(&e);
         Ok(())
     }
 
@@ -545,6 +559,8 @@ impl Manager {
             if let Ok(_op) = tokio::time::timeout(TURN, e.op.lock()).await
                 && e.runtime().is_none()
             {
+                // Whoever starts it next reads this.
+                self.share_last(&e).await;
                 return Ok(ended);
             }
         }

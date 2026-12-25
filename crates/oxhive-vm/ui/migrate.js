@@ -3,7 +3,7 @@
 import { api, ask, attempt, btn, bytes, changed, field, h, icon, openDialog, pct, run, select, state } from "./lib.js";
 import { copyButton, copyText } from "./steps.js";
 import { everywhere } from "./users.js";
-import { editManager, fleet, nodesTable } from "./nodes.js";
+import { editManager, fleet, namesakes, nameWarning, nodesTable } from "./nodes.js";
 import { locationField } from "./storage.js";
 import { meter } from "./widgets.js";
 
@@ -80,6 +80,7 @@ async function migrate(vm) {
       : [h("p", {}, `It can be moved. ${r.stay ? `Its disks are not copied, because both nodes use the same storage for them: ${r.stay.join(", ")}. ${r.live ? "Only its memory is" : "Only its settings go to the other node"}` : `${bytes(r.used)} of disks${r.live ? " and its memory are" : " are copied"}`}${
           r.live ? " copied while it goes on running." : "."}`),
         r.live && h("p", {}, terms ? "It stops for an instant at the end, and only if that is expected to take less than the longest pause. If not, it stays on this node." : "It stops for a moment at the end."),
+        r.note && h("p", {}, `${r.note}.`),
         r.why_copied && h("p", { class: "muted" }, `Its disks have to be copied, because the other node cannot use them where they are. ${r.why_copied}.`),
         h("p", { class: "muted" }, `If anything fails before the end, it stays on this node as it was. When it is on ${there()}, ${r.stay ? "it is no longer on this one, and its disks are not touched." : "its disks on this one are deleted."} Its backups stay here.`)].filter(Boolean)));
   }
@@ -130,8 +131,14 @@ export function movePanel() {
 
 // ---- Nodes ----
 
-export const pair = (n) => openDialog(n ? `Change ${n.name}` : "Pair with a node", [
-  field("Name", "name", { maxlength: 63, ...NAME, value: n?.name ?? "", autocomplete: "off" }),
+const nameNote = (value) => {
+  const note = h("p", { class: "error", role: "status", hidden: true });
+  const draw = (text) => { note.textContent = nameWarning(text); note.hidden = !note.textContent; };
+  draw(value);
+  return { note, draw };
+};
+export const pair = (n, twin = nameNote(n?.name ?? "")) => openDialog(n ? `Change ${n.name}` : "Pair with a node", [
+  field("Name", "name", { maxlength: 63, ...NAME, value: n?.name ?? "", autocomplete: "off", oninput: (e) => twin.draw(e.target.value) }), twin.note,
   field("Address", "address", { required: false, value: n?.address ?? "", placeholder: "host:8445", autocomplete: "off" }),
   !n && field("Fingerprint", "fingerprint", { autocomplete: "off", spellcheck: "false" }),
   h("p", { class: "muted" }, n ? "Without an address it can send machines here, but not receive them."
@@ -181,7 +188,7 @@ function drawDoor(el, n, admin) {
 }
 
 export function nodesPage(S) {
-  const admin = everywhere("administrator"), pending = h("ul", { class: "notes" }), hint = h("section", { class: "missing", hidden: true }), door = h("section", { class: "panel" });
+  const admin = everywhere("administrator"), pending = h("ul", { class: "notes" }), alike = h("ul", { class: "notes" }), hint = h("section", { class: "missing", hidden: true }), door = h("section", { class: "panel" });
   let key = "", keyMoves = "", keyDoor = "";
   const add = h("div", { class: "tools" }, admin && [btn("Show this node's key…", () => identity(S)), btn([icon("plus"), "Pair with a node"], () => pair(), "primary")]);
   const unpair = (n) => ask(`Unpair ${n.name}`, "Machines can no longer be moved between the two nodes, nor one be managed from the other. Do it on the other node too.", "Unpair", () => run(`/nodes/${n.fingerprint}`, { method: "DELETE" }));
@@ -189,7 +196,7 @@ export function nodesPage(S) {
     { label: "What it may do here…", icon: "user", run: () => editManager(n) }, { label: "Name and address…", icon: "edit", run: () => pair(n) },
     { label: "Copy its fingerprint", icon: "copy", run: () => copyText(n.fingerprint) }, { label: "Unpair…", icon: "trash", danger: true, run: () => unpair(n) }].map((x) => ({ ...x, why: !admin && "It needs an administrator" })));
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Nodes"), h("p", { class: "muted" }, "The servers where machines run")), add), pending, list.el, hint, door],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Nodes"), h("p", { class: "muted" }, "The servers where machines run")), add), pending, alike, list.el, hint, door],
     update() {
       const n = S.nodes, alone = !n.nodes.length;
       const now = JSON.stringify([n.listen, n.listening, n.nodes.map((x) => x.name)]);
@@ -205,6 +212,8 @@ export function nodesPage(S) {
         keyMoves = JSON.stringify(moves);
         pending.replaceChildren(...moves.map((m) => h("li", { class: "bad" }, `Machine ${m.vm}, ${m.name}, ${m.stage === "handed-over" ? "to" : "from"} ${m.node}. ${m.note ?? ""}`, h("div", { class: "line" }, decision(m)))));
       }
+      const same = namesakes();
+      if (alike.dataset.key !== same.join()) { alike.dataset.key = same.join(); alike.replaceChildren(...same.map((t) => h("li", {}, t))); }
       list.update(S.nodes);
     },
   };

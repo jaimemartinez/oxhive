@@ -372,6 +372,7 @@ async fn serve(cli: Cli) -> Result<()> {
             tokio::spawn(manager.clone().follow_shares());
             tokio::spawn(manager.clone().follow_boxes(tasks.clone()));
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
+            tokio::spawn(manager.clone().schedule_snapshots(tasks.clone()));
             tokio::spawn(manager.clone().follow_arrivals());
             let watch = tokio::spawn(manager.clone().watch_storage());
             manager.follow_downloads(&tasks);

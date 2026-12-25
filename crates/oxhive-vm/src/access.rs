@@ -83,7 +83,7 @@ pub struct About {
 pub const CATALOGUE: &[About] = &[
     About { permission: VmView, of: Of::Machine, least: Viewer, text: "See machines, containers and their backups", routes: &[
         ("GET", "/node"), ("GET", "/history"), ("GET", "/metrics"), ("GET", "/vms"), ("GET", "/vms/{id}"), ("GET", "/vms/{id}/metrics"), ("GET", "/vms/{id}/links"),
-        ("GET", "/vms/{id}/snapshots"), ("GET", "/backups"), ("GET", "/storage"), ("GET", "/networks"), ("GET", "/isos"), ("GET", "/containers"), ("GET", "/containers/{id}"), ("GET", "/containers/{id}/metrics"), ("GET", "/tasks"), ("GET", "/tasks/{id}"), ("GET", "/projects"),
+        ("GET", "/vms/{id}/snapshots"), ("GET", "/vms/{id}/snapshot-rule"), ("GET", "/snapshot-rule"), ("GET", "/backups"), ("GET", "/storage"), ("GET", "/networks"), ("GET", "/isos"), ("GET", "/containers"), ("GET", "/containers/{id}"), ("GET", "/containers/{id}/metrics"), ("GET", "/tasks"), ("GET", "/tasks/{id}"), ("GET", "/projects"),
     ] },
     About { permission: VmConsole, of: Of::Machine, least: Operator, text: "Use the console, and read what containers write", routes: &[
         ("GET", "/vms/{id}/screen"), ("GET", "/vms/{id}/console"), ("GET", "/vms/{id}/serial"), ("POST", "/vms/{id}/input"), ("GET", "/backups/{backup}/trial/screen"), ("GET", "/containers/{id}/logs"),
@@ -106,7 +106,7 @@ pub const CATALOGUE: &[About] = &[
         ("GET", "/backups/{backup}/files"), ("GET", "/backups/{backup}/files/{volume}"), ("GET", "/backups/{backup}/files/{volume}/{node}"), ("GET", "/backups/{backup}/files/{volume}/zip"),
     ] },
     About { permission: VmConfigure, of: Of::Machine, least: Administrator, text: "Change settings and disks", routes: &[
-        ("PUT", "/vms/{id}"), ("PUT", "/vms/{id}/template"), ("PUT", "/vms/{id}/guest"), ("PUT", "/vms/{id}/security"), ("POST", "/vms/{id}/disks"),
+        ("PUT", "/vms/{id}"), ("PUT", "/vms/{id}/template"), ("PUT", "/vms/{id}/guest"), ("PUT", "/vms/{id}/security"), ("POST", "/vms/{id}/disks"), ("PUT", "/vms/{id}/snapshot-rule"), ("POST", "/vms/{id}/snapshot-rule/preview"),
         ("POST", "/vms/{id}/disks/{index}/resize"), ("POST", "/vms/{id}/disks/{index}/move"), ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/connect"), ("PUT", "/containers/{id}"),
     ] },
     About { permission: VmDelete, of: Of::Machine, least: Administrator, text: "Delete machines and containers", routes: &[("DELETE", "/vms/{id}"), ("DELETE", "/containers/{id}")] },
@@ -140,8 +140,8 @@ pub const CATALOGUE: &[About] = &[
         ("DELETE", "/advice/{key}/dismiss"),
     ] },
     About { permission: BackupsCopy, of: Of::Node, least: Operator, text: "Make and verify second copies", routes: &[("POST", "/backups/copy"), ("POST", "/backups/copy/cancel"), ("POST", "/backups/copy/{backup}/verify")] },
-    About { permission: BackupsManage, of: Of::Node, least: Administrator, text: "Decide when backups are made and how long they are kept", routes: &[
-        ("PUT", "/backups/policy"), ("POST", "/backups/policy/preview"), ("POST", "/vms/{id}/backups/claim"), ("PUT", "/backups/trials"), ("POST", "/backups/previous"), ("DELETE", "/backups/previous"), ("DELETE", "/backups/copy/{backup}"),
+    About { permission: BackupsManage, of: Of::Node, least: Administrator, text: "Decide when backups and snapshots are made and how long they are kept", routes: &[
+        ("PUT", "/snapshot-rule"), ("POST", "/snapshot-rule/preview"), ("PUT", "/backups/policy"), ("POST", "/backups/policy/preview"), ("POST", "/vms/{id}/backups/claim"), ("PUT", "/backups/trials"), ("POST", "/backups/previous"), ("DELETE", "/backups/previous"), ("DELETE", "/backups/copy/{backup}"),
     ] },
     About { permission: ImagesManage, of: Of::Node, least: Administrator, text: "Upload, download and delete images", routes: &[
         ("PUT", "/isos/{name}"), ("DELETE", "/isos/{name}"), ("GET", "/imports"), ("PUT", "/imports/{name}"), ("DELETE", "/imports/{name}"), ("POST", "/imports/{name}/cancel"),

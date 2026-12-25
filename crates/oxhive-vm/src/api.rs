@@ -225,6 +225,7 @@ pub fn router(app: App) -> Router {
         .merge(crate::downloads::bridge())
         .merge(crate::logs::bridge())
         .merge(crate::updates::bridge())
+        .merge(crate::snapshots_api::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), same_machine))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
 
@@ -285,6 +286,7 @@ pub fn router(app: App) -> Router {
         .route("/sites.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/sites.js"))))
         .route("/replicas.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/replicas.js"))))
         .route("/far.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/far.js"))))
+        .route("/snapshots.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/snapshots.js"))))
         .route("/retain.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/retain.js"))))
         .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))

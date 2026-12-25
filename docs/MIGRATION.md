@@ -49,7 +49,12 @@ moves. No disk is copied or flushed at the target, and:
   told to run (`late-block-activate`), after the hand-over. The source writes everything and lets go of them
   before it sends the end of the memory, so whoever has all of the memory also has complete disks.
 - If the target does not start it, the source takes the disks back and goes on.
-- The locks of QEMU are the second barrier, as in [high availability](HA.md#two-nodes-with-the-same-disk).
+- The locks of QEMU are the second barrier, as in [high availability](HA.md#two-nodes-with-the-same-disk). Two nodes with
+  the same host name do not have it on NFS 4, and the first one stops writing as soon as the second one mounts the drive: see
+  [the storage page](STORAGE.md). The source asks the other node who it is for the server, and if it is the same one the disks
+  do not stay. If one of the two does not know, as when the
+  target has an earlier version, the page says so and the move is possible. Only the source asks: one of an earlier version
+  moves the machine without comparing anything, whatever version the target has.
 - There is only one copy, so **neither side deletes the disks**, however it ends.
 - The disks do not tell whose the machine is. Only the records and the seals do, as below, with these differences:
   - **The memory that the source still has is worth nothing once the machine may have run at the target**, because the

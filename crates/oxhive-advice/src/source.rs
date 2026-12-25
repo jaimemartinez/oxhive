@@ -195,9 +195,12 @@ impl Source {
         struct Kept {
             name: String,
             created: u64,
+            #[serde(default)]
+            automatic: bool,
         }
+        // Those of a rule go when it says.
         let all: Vec<Kept> = self.get(&format!("/vms/{vm}/snapshots")).await?;
-        Ok(all.into_iter().map(|s| Snapshot { name: s.name, created: s.created }).collect())
+        Ok(all.into_iter().filter(|s| !s.automatic).map(|s| Snapshot { name: s.name, created: s.created }).collect())
     }
 }
 

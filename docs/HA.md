@@ -145,6 +145,7 @@ pending writes, and when it is resumed nobody knows whether another copy has alr
 | `oxhive-ha` dies | They go on. If it is back in less than about 15 s, it continues with the same epochs | Otherwise, as if the node were gone |
 | `oxhive-cluster` dies on one node | As with `oxhive-ha` | The same |
 | The VM manager dies | The same: without it nobody can extend deadlines | The same |
+| The shared drive does not take the UEFI variables | The machine goes on. Its page says since when the copy is old | If the node dies then, it starts with the last ones that could be copied |
 | Very slow disk | Renewals arrive late. The limits for elections and for writes grow with what the disk takes, up to about 8 s. If they do not arrive in time, as with a cut. The status of the cluster says that the disk is slow, and whether there is a majority that answers but does not save. While that lasts no machine is said to be able to start elsewhere, and no maintenance begins; what was under way goes on trying | The same |
 | The guest hangs | Nothing: it is running, and this module does not look inside | |
 | The guest or a person switches it off | It is respected: it stays off until a person asks | |
@@ -259,7 +260,22 @@ Next to the disks, in `oxhive-machines/ID-IDENTITY/`, there is a file for each e
 configuration, who owns it, and the UEFI variables. An epoch belongs to a single node, so nobody writes
 over what another one wrote: the highest counts, and a node that wakes up late writes in a file that
 nobody reads any more. It is written before the machine is armed, and brought up to date when
-something changes: up to 5 seconds of changes of UEFI variables may be lost.
+something changes.
+
+QEMU writes the UEFI variables on the node, and the kernel tells the server when it does. The server waits until nothing
+has been written for a tenth of a second, or for one second if it does not stop, and copies the whole file. It is on disk
+under a name of its own before the file of the epoch names it, and the one before is not deleted until then. This does
+not depend on QEMU: a drive that does not answer cannot stop the guest when it changes a variable. The server also copies
+what is pending when it starts, before it ends, as in an update, and before it says that a machine is off.
+
+- **What a node that dies may lose** are the changes of the last instants: that tenth of a second, or up to
+  one second while the firmware keeps writing, and what the copy takes.
+- A firmware changes its variables in several steps, and a silence does not prove that it has finished. A copy made halfway is what
+  a power cut would have left, and the firmware is made to recover from that.
+- If the server dies and does not come back, the machine goes on until its deadline, and what it changes meanwhile
+  stays on that node.
+- If the copy is late for more than 10 seconds, because the drive is full or does not answer, the page of
+  the machine says since when and why.
 
 When a node that lost a machine sees there a higher epoch of another, it removes its own old
 description of it, without touching the disks. Until it can read it, it lets nobody start that machine

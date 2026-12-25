@@ -73,7 +73,13 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/disks/{index}/resize` | Grow disk `index` of machine `id` | Administrator of the machine | [Resize](#resize) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/move` | Move disk `index` of machine `id` to another location | Administrator of the machine | [Move](#move) | `202`, a task |
 | `POST /vms/{id}/move/cancel` | Cancel moving a disk of machine `id` | Administrator of the machine |  | `204` |
-| `GET /vms/{id}/snapshots` | The snapshots of a machine | Viewer of the machine |  | `200` |
+| `GET /vms/{id}/snapshots` | The snapshots of a machine. `automatic` are those made by a rule, which deletes them | Viewer of the machine |  | `200` |
+| `GET /snapshot-rule` | When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted | Viewer, with what they see |  | `200` |
+| `PUT /snapshot-rule` | Change the rule of every machine without one of its own | Administrator of all | [SnapshotRule](#snapshotrule) | `202`, a task |
+| `POST /snapshot-rule/preview` | Which snapshots a rule would delete, what that would free and what there would be in time, without changing anything | Administrator of all | [SnapshotRule](#snapshotrule) | `200` |
+| `GET /vms/{id}/snapshot-rule` | The same for one machine, and when its last one was made and its next one will be | Viewer of the machine |  | `200` |
+| `PUT /vms/{id}/snapshot-rule` | Give the machine a rule of its own, or none to follow the general one | Administrator of the machine | [OwnSnapshotRule](#ownsnapshotrule) | `202`, a task |
+| `POST /vms/{id}/snapshot-rule/preview` | The same for one machine | Administrator of the machine | [SnapshotRule](#snapshotrule) | `200` |
 | `POST /vms/{id}/snapshots` | Create snapshot `name` of machine `id` | Operator of the machine | [NewSnapshot](#newsnapshot) | `202`, a task |
 | `DELETE /vms/{id}/snapshots/{name}` | Delete snapshot `name` of machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine |  | `202`, a task |
@@ -225,7 +231,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 
 | Route | | Needs | Sends | Answers |
 |---|---|---|---|---|
-| `GET /node` | The node: system, load, memory and what it supports | Viewer, with what they see |  | `200` |
+| `GET /node` | The node: system, load, memory and what it supports. `nfs` is who it is for NFS servers: its host name and, in `own`, another name if it has one. It is null if it has not used NFS | Viewer, with what they see |  | `200` |
 | `GET /history` | Processor and memory of the node and of each machine in the last 10 minutes, in percent | Viewer, with what they see |  | `200` |
 | `GET /metrics` | What is known now of the node and the machines, in the text format of Prometheus | Viewer, with what they see |  | `200`, text |
 | `GET /node/metrics` | The use of the node over a time: average and highest of each point, null if it was not measured | Viewer of all | `?` [Range](#range) | `200` |
@@ -1061,6 +1067,14 @@ What one machine does differently.
 | `keep` | [Keep](#keep) | Required. |
 | `protect_days` | number or null |  |
 
+### OwnSnapshotRule
+
+Its own rule, or null to follow the general one.
+
+| Field | Type | |
+|---|---|---|
+| `rule` | [SnapshotRule](#snapshotrule) or null |  |
+
 ### Package
 
 | Field | Type | |
@@ -1447,6 +1461,13 @@ What a person may change.
 | Field | Type | |
 |---|---|---|
 | `secret` | text | Required. The recovery key or the passphrase of its copies. |
+
+### SnapshotRule
+
+| Field | Type | |
+|---|---|---|
+| `every_hours` | number or null | Hours between automatic snapshots; null for none. |
+| `keep` | [Keep](#keep) | Required. How many stay: the newest, and one for each of the last days, weeks, months and years. |
 
 ### Source
 

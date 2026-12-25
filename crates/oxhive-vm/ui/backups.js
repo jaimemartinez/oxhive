@@ -7,6 +7,7 @@ import { replicasText } from "./replicas.js";
 import { chooseKind, choosePlace, leavePlace, placeText, received } from "./far.js";
 import { heldNotes, isolate } from "./looks.js";
 import { putBack } from "./putback.js";
+import { generalSnapshots } from "./snapshots.js";
 import { restoreNote } from "./security.js";
 import { copiedField, readCopied, readyStorage } from "./storage.js";
 import { beyond, can, everywhere, me } from "./users.js";
@@ -333,6 +334,7 @@ export function backupsPage(S, nameOf) {
         notes.replaceChildren(...heldNotes(S, nameOf), ...warnings.map((w) => h("li", {}, h("div", { class: "line" }, w))));
         rules.replaceChildren(...[
           row("Automatic", b.policy.every_hours ? `Every machine${S.containers.data?.length ? " and container" : ""}, ${every(b.policy.every_hours)}, keeping ${keepText(b.policy.keep)}${protectText(b.policy.protect_days)}${own ? `. ${plural(own, "machine")} with a rule of ${own === 1 ? "its" : "their"} own` : ""}` : "Off", admin && btn("Change", edit, "plain")),
+          row("Automatic snapshots", ...generalSnapshots(S, nameOf, admin)),
           r && encryption(r.first), r && previous(r.first), r && second(copy, b.items), replicasText(S, nameOf) && row("The other site", replicasText(S, nameOf)), others?.el,
           staying().length > 0 && unruled(staying(), doubtful()),
           b.trials && row("Test restores", b.trials.every_days ? `Each machine, ${every(b.trials.every_days * 24)}` : "Only by hand", admin && btn("Change", editTrials, "plain")),

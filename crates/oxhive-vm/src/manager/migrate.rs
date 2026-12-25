@@ -224,6 +224,8 @@ enum Ask {
     Check { offer: Offer },
     /// Whether it knows how to receive the state of a TPM.
     Tpm,
+    /// Who it is for an NFS server.
+    Nfs,
     /// Followed by `vars` bytes with the UEFI variables and `tpm` with the state of the TPM.
     Prepare {
         id: String,
@@ -299,6 +301,8 @@ struct Terrain {
     reasons: Vec<String>,
     /// Why its disks have to be copied, if they could have stayed.
     why: Option<String>,
+    /// What could not be checked, and does not prevent it.
+    note: Option<String>,
     _proof: Option<stay::Proof>,
 }
 
@@ -1385,14 +1389,14 @@ impl Manager {
         let Ok(_op) = e.op.try_lock() else {
             return Ok(json!({ "live": e.runtime().is_some(), "reasons": ["Another operation on this machine is under way"] }));
         };
-        let Terrain { offer, mut reasons, why, .. } = self.survey(&e, &peer, location, disks).await?;
+        let Terrain { offer, mut reasons, why, note, .. } = self.survey(&e, &peer, location, disks).await?;
         if let Err(busy) = e.require_idle() {
             reasons.insert(0, busy.message);
         }
         let live = offer.live.as_ref().is_some_and(|l| l.running);
         let stay = offer.stays.as_ref().map(|s| s.keys().collect::<Vec<_>>());
         let used = if stay.is_some() { 0 } else { offer.used };
-        Ok(json!({ "live": live, "used": used, "stay": stay, "why_copied": why, "pause_ms": SHORT, "reasons": reasons }))
+        Ok(json!({ "live": live, "used": used, "stay": stay, "why_copied": why, "note": note, "pause_ms": SHORT, "reasons": reasons }))
     }
 
     /// Asks both sides, first without copying the disks if nobody chose. It only copies them by itself if
@@ -1408,6 +1412,13 @@ impl Manager {
                 Ok(p) => p,
                 Err(e) => { reasons.push(e.message); None }
             };
+            let mut note = None;
+            if offer.stays.is_some() {
+                match self.apart_on_nfs(peer, &offer.vm).await {
+                    Ok(n) => note = n,
+                    Err(e) => reasons.push(e.message),
+                }
+            }
             // Only what was asked for without its disks is told as such.
             if !stay || offer.stays.is_some() {
                 match self.objections_of(peer, offer.clone()).await {
@@ -1415,7 +1426,7 @@ impl Manager {
                     Err(e) => reasons.push(format!("{e:#}")),
                 }
             }
-            Ok::<_, Error>(Terrain { offer, reasons, why: None, _proof: proof })
+            Ok::<_, Error>(Terrain { offer, reasons, why: None, note, _proof: proof })
         };
         if disks == Some(Disks::Copy) || location.is_some() {
             return both(false).await;
@@ -2345,6 +2356,7 @@ impl Manager {
             let answer = match q {
                 Ask::Check { offer } => Ok(json!(self.objections(&offer).await)),
                 Ask::Tpm => Ok(Value::Null),
+                Ask::Nfs => Ok(json!(self.name_on_nfs())),
                 Ask::Prepare { id, offer, vars, tpm } => {
                     let (mut bytes, mut keys) = (vec![0; vars.min(MAX_VARS) as usize], vec![0; tpm.min(tpm::LARGEST) as usize]);
                     let read = async {

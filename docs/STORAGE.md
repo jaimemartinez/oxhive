@@ -48,6 +48,20 @@ are seen by other computers with NFS 4, and with NFS 3 if its lock service works
 disks: there the only protection is the lock of the folder, which does not cover the machines that
 go on running after their server has closed.
 
+**Each node needs a host name of its own.** An NFS 4 server knows a computer by its host name, and
+nodes installed from the same image often have the same one. Then they are one computer for the
+server, and each takes away the locks of the other. In a trial with two kernels (6.8, NFS 4.2), a
+machine was running in the first node, and it stopped writing as soon as the second node mounted the
+drive, before opening anything; then the second node could open the disk of that machine. With two
+different names, the first one went on writing and the second one was refused.
+
+So give each node its name **before the first mount**. Changing it with the drive mounted does not
+help until the drive is mounted again: shut down the machines there, change the name, restart the
+node, and look at the machines that were running, which may have lost what they wrote. The "Nodes"
+page says when two servers are called the same, before any of them has a drive. The "Storage" page
+says, next to a drive, when its server knows the node only by its host name (nothing else in
+`/sys/fs/nfs/net/nfs_client/identifier`), and warns when two nodes managed from here are the same one.
+
 ## Settings of the disks
 
 | Setting | Value | Why |
