@@ -4,6 +4,7 @@
 use crate::model::{Data, Outcome, Types};
 use crate::clock::{Moment, now};
 use crate::pace::Pace;
+use crate::truth::{self, Watch};
 use futures_util::{Stream, StreamExt};
 use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
@@ -40,9 +41,23 @@ fn write_meta<T: Serialize>(tx: &WriteTransaction, key: &str, value: &T) -> io::
     Ok(())
 }
 
+/// In this order: what is written when the database is closed is also heard.
+struct Watched {
+    db: Database,
+    watch: Watch,
+}
+
+impl std::ops::Deref for Watched {
+    type Target = Database;
+
+    fn deref(&self) -> &Database {
+        &self.db
+    }
+}
+
 #[derive(Clone)]
 struct Disk {
-    db: Arc<Database>,
+    db: Arc<Watched>,
     pace: Arc<Pace>,
 }
 
@@ -59,11 +74,23 @@ where
             tx.commit().map_err(err)
         });
         pace.write_ends(id);
+        if let Err(e) = &r && of_the_drive(e) {
+            db.watch.failed(e);
+        }
         r
     })
     .await
     .map_err(io::Error::other)?
 }
+
+fn of_the_drive(e: &io::Error) -> bool {
+    matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(redb::Error::Io(_) | redb::Error::PreviousIo))
+}
+
+const DAMAGED: &str = "the cluster database of this node is damaged, and going back further would forget what this node has \
+promised to the others. The running machines go on. If the cluster has other nodes, keep this folder somewhere else and join again with \
+an invite, with another name and another address: the old one stays in the list and counts as a vote that is missing. If this node is alone, \
+only a copy of this folder brings back what the cluster knew. Do not put an old copy back if there are other nodes: it could split the cluster";
 
 /// Creates the empty database; fails if it already exists.
 pub fn create(path: &Path) -> io::Result<()> {
@@ -79,8 +106,20 @@ pub fn create(path: &Path) -> io::Result<()> {
 
 /// Opens an existing database. Never creates it: a voter that forgets its vote can split the cluster.
 pub fn open(path: &Path) -> io::Result<(LogStore, StateMachine)> {
-    let disk = Disk { db: Arc::new(Database::open(path).map_err(err)?), pace: Default::default() };
-    let machine: OnDisk = read_meta(&disk.db.begin_read().map_err(err)?, MACHINE)?.unwrap_or_default();
+    let watch = truth::check(path)?;
+    // A damaged one may also make redb panic.
+    let read = std::panic::catch_unwind(|| {
+        let db = Database::open(path).map_err(err)?;
+        let machine: OnDisk = read_meta(&db.begin_read().map_err(err)?, MACHINE)?.unwrap_or_default();
+        Ok((db, machine))
+    });
+    let (db, machine) = match read {
+        Ok(Ok(all)) => all,
+        Ok(Err(e)) if of_the_drive(&e) || matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(redb::Error::DatabaseAlreadyOpen)) => return Err(e),
+        Ok(Err(e)) => return Err(io::Error::other(format!("{DAMAGED} ({e})"))),
+        Err(_) => return Err(io::Error::other(DAMAGED)),
+    };
+    let disk = Disk { db: Arc::new(Watched { db, watch }), pace: Default::default() };
     let mut inner = Inner { disk: machine, seen: HashMap::new() };
     inner.note_seen();
     let view = View(Arc::new(Mutex::new(inner)));
@@ -386,6 +425,46 @@ mod tests {
             capacity: Capacity { cpus: 1, memory_mib: 2 },
         };
         NodeInfo { id: 1, data, key: PublicKey([1; 32]), maintenance: false }
+    }
+
+    /// Puts back the pieces of the first copy in the second, except the first one, where it says which commits there are.
+    fn undo(before: &[u8], after: &[u8]) -> Vec<u8> {
+        let mut v = after.to_vec();
+        for at in (4096..v.len()).step_by(4096) {
+            match before.get(at..at + 4096) {
+                Some(old) => v[at..at + 4096].copy_from_slice(old),
+                None => v[at..].fill(0),
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn it_goes_back_to_the_last_one_said_and_no_further() {
+        let d = TempDir::new().unwrap();
+        let (path, copy) = (d.path().join("r"), d.path().join("copy"));
+        create(&path).unwrap();
+        let (log, machine) = open(&path).unwrap();
+        // As a power cut would leave it, with the database open.
+        let mut cuts = vec![];
+        for i in 0..6u64 {
+            let tx = log.disk.db.begin_write().unwrap();
+            write_meta(&tx, VOTE, &i).unwrap();
+            tx.commit().unwrap();
+            cuts.push(std::fs::read(&path).unwrap());
+        }
+        drop((log, machine));
+        let vote = |bytes: &[u8]| {
+            std::fs::write(&copy, bytes).unwrap();
+            let (log, _) = open(&copy)?;
+            read_meta::<u64>(&log.disk.db.begin_read().map_err(err)?, VOTE)
+        };
+        assert_eq!(vote(&cuts[5]).unwrap(), Some(5));
+        // The last one did not reach the drive whole: it was never said.
+        assert_eq!(vote(&undo(&cuts[4], &cuts[5])).unwrap(), Some(4));
+        let e = vote(&undo(&cuts[3], &cuts[5])).unwrap_err().to_string();
+        assert!(e.contains("is damaged") && e.contains("machines go on"), "{e}");
+        assert!(vote(&cuts[5][..4096]).is_err());
     }
 
     fn lease(renewed: u64) -> Lease {
