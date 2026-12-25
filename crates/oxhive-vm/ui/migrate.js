@@ -34,20 +34,30 @@ async function migrate(vm) {
   }
   const choice = select("Move to", "node", nodes.map((n) => [n.fingerprint, fleet.find(n.fingerprint)?.name ?? n.name]), nodes[0].fingerprint);
   const place = h("div", { class: "fields inner" }), to = () => choice.querySelector("select").value;
+  const there = () => choice.querySelector("select").selectedOptions[0].textContent;
   /** The locations of a node are only known if it is managed from here. */
   const places = () => {
     const N = fleet.find(to()), known = N?.storage.length > 0;
-    const el = known ? locationField(N, "", { label: "Store disks in" }) : field("Location on that node", "location", { required: false, maxlength: 32, ...NAME, placeholder: "Data folder", autocomplete: "off" });
+    const el = known ? locationField(N, "", { label: "Storage for its disks" }) : field("Storage for its disks", "location", { required: false, maxlength: 32, ...NAME, placeholder: "Data folder", autocomplete: "off" });
     el.addEventListener("change", check);
-    place.replaceChildren(el);
-    place.hidden = el.hidden;
+    place.replaceChildren(el, ...(known ? [] : [h("p", { class: "muted" }, `A name from the Storage page of ${there()}. If empty, they go to its data folder, which every node has.`)]));
+    hide();
   };
-  const out = h("div", { role: "status" });
-  let turn = 0, live = false;
-  openDialog(`Migrate ${vm.settings.name}`, [choice, place, out,
-    field("Speed limit", "limit", { type: "number", min: 1, max: 1048576, required: false, placeholder: "None" }, "MiB per second")], "Migrate", (f) => {
+  const travel = select("Its disks", "disks", [["", "Leave them where they are"], ["copy", "Copy them to the other node"]], "");
+  travel.hidden = true;
+  const copied = () => travel.querySelector("select").value === "copy";
+  /** Nobody asks where they go if they do not go anywhere. */
+  const hide = () => { place.hidden = place.firstChild.hidden || !travel.hidden && !copied(); };
+  const out = h("div", { class: "fields inner", role: "status" });
+  const speed = field("Speed limit", "limit", { type: "number", min: 1, max: 1048576, required: false, placeholder: "None" }, "MiB per second");
+  const only = h("div", { class: "fields inner", hidden: true }, field("Longest pause", "pause", { type: "number", min: 200, max: 10000, value: 300 }, "ms, and 1000 is one second"),
+    select("If its memory changes faster than it is copied", "never", [["", "Slow it down for a while to finish"], ["1", "Never slow it down: it stays here"]], ""));
+  let turn = 0, terms = false, disks;
+  openDialog(`Migrate ${vm.settings.name}`, [choice, travel, place, out, only, speed], "Migrate", (f) => {
     // It may take long: the progress is on the page of the machine.
-    attempt(post(`${vm.url}/migrate`, { node: f.get("node"), location: f.get("location") || null, limit_mib: f.get("limit") ? Number(f.get("limit")) : null }));
+    attempt(post(`${vm.url}/migrate`, { node: f.get("node"), location: disks !== "stay" && f.get("location") || null, limit_mib: f.get("limit") ? Number(f.get("limit")) : null,
+      // What the page said is what is done, or it does not move.
+      ...(disks && { disks }), ...(terms && { pause_ms: Number(f.get("pause")), never_slow: f.get("never") === "1" }) }));
   }, { wide: true });
   const go = out.closest("form").querySelector(".btn.primary");
   async function check() {
@@ -55,15 +65,26 @@ async function migrate(vm) {
     go.disabled = true;
     out.replaceChildren(h("p", { class: "muted" }, "Checking both nodes. Nothing is changed."));
     let r;
-    try { r = await api(`${vm.url}/migrate/check`, { method: "POST", body: { node: to(), location: place.querySelector("[name=location]").value || null } }); } catch (e) { r = { reasons: [e.message] }; }
+    try { r = await api(`${vm.url}/migrate/check`, { method: "POST", body: { node: to(), location: !place.hidden && place.querySelector("[name=location]").value || null, ...(copied() && { disks: "copy" }) } }); } catch (e) { r = { reasons: [e.message] }; }
     if (mine !== turn) return;
-    live = r.live;
+    // An earlier version does not know these.
+    terms = Boolean(r.live && r.pause_ms);
+    disks = "stay" in r ? (r.stay ? "stay" : "copy") : undefined;
+    if (r.stay) travel.hidden = false;
+    hide();
+    only.hidden = !terms || r.reasons.length > 0;
+    // There is nothing to send but its settings.
+    speed.hidden = Boolean(r.stay && !r.live);
     go.disabled = r.reasons.length > 0;
     out.replaceChildren(...(r.reasons.length ? [h("p", {}, "It cannot be moved now:"), h("ul", { class: "notes" }, r.reasons.map((x) => h("li", {}, x)))]
-      : [h("p", {}, `It can be moved. ${bytes(r.used)} of disks${live ? " and its memory are copied while it runs, and it stops for a moment at the end" : " are copied"}.`),
-        h("p", { class: "muted" }, "If anything fails before the end, it stays where it is. Afterwards its disks on that node are deleted. Its backups stay there.")]));
+      : [h("p", {}, `It can be moved. ${r.stay ? `Its disks are not copied, because both nodes use the same storage for them: ${r.stay.join(", ")}. ${r.live ? "Only its memory is" : "Only its settings go to the other node"}` : `${bytes(r.used)} of disks${r.live ? " and its memory are" : " are copied"}`}${
+          r.live ? " copied while it goes on running." : "."}`),
+        r.live && h("p", {}, terms ? "It stops for an instant at the end, and only if that is expected to take less than the longest pause. If not, it stays on this node." : "It stops for a moment at the end."),
+        r.why_copied && h("p", { class: "muted" }, `Its disks have to be copied, because the other node cannot use them where they are. ${r.why_copied}.`),
+        h("p", { class: "muted" }, `If anything fails before the end, it stays on this node as it was. When it is on ${there()}, ${r.stay ? "it is no longer on this one, and its disks are not touched." : "its disks on this one are deleted."} Its backups stay here.`)].filter(Boolean)));
   }
-  choice.querySelector("select").addEventListener("change", () => { places(); check(); });
+  choice.querySelector("select").addEventListener("change", () => { travel.hidden = true; travel.querySelector("select").value = ""; places(); check(); });
+  travel.addEventListener("change", () => { hide(); check(); });
   places();
   check();
 }
@@ -102,7 +123,7 @@ export function movePanel() {
     if (!m) return;
     el.replaceChildren(h("header", {}, h("h2", {}, "Migration"), m.stage === "copying" && everywhere("administrator", "vm-migrate") && btn("Cancel", () => cancel(vm), "plain")),
       ...(m.decide ? [h("p", {}, m.note ?? "The other node does not answer"), h("p", { class: "muted" }, "It goes on trying by itself. If the other node is not coming back, an administrator can decide."), h("div", { class: "line" }, decision(m, vm.home.base))]
-        : [h("p", { class: "use" }, h("span", {}, `${PHASE[m.phase] ?? "Finishing"}${m.phase === "disks" || m.phase === "memory" ? `, ${bytes(m.done)} of ${bytes(m.total)}` : ""}`), m.total > 0 && meter(share(m), true))]));
+        : [h("p", { class: "use" }, h("span", {}, `${PHASE[m.phase] ?? "Finishing"}${m.phase === "disks" || m.phase === "memory" ? `, ${bytes(m.done)} of ${bytes(m.total)}` : ""}`), m.total > 0 && meter(share(m), true)), m.stage === "copying" && m.note && h("p", { class: "muted" }, m.note)]));
     if (focused) el.querySelector("button")?.focus();
   } };
 }

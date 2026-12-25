@@ -23,7 +23,7 @@ impl Shared {
     }
 
     fn trip(&self) -> Trip {
-        Trip { stay: true, ..self.lab.trip() }
+        Trip { disks: Some(Disks::Stay), ..self.lab.trip() }
     }
 
     /// By name, with what tells one file from another.
@@ -87,10 +87,13 @@ fn a_running_machine_moves_and_its_disks_stay() {
 #[test]
 fn it_does_not_go_where_its_disks_cannot_be_seen() {
     let s = Shared::new();
-    let ask = || s.lab.a.run(s.lab.a.m().check_migration(VM, &s.lab.b_print(), None, true)).unwrap()["reasons"].to_string();
-    assert!(ask().contains("running"), "{}", ask());
+    let ask = || s.lab.a.run(s.lab.a.m().check_migration(VM, &s.lab.b_print(), None, Some(Disks::Stay))).unwrap()["reasons"].to_string();
+    assert_eq!(ask(), "[]");
     s.lab.start();
     assert_eq!(ask(), "[]");
+    s.lab.a.run(s.lab.a.m().command(VM, "stop")).unwrap();
+    assert!(ask().contains("paused"), "{}", ask());
+    s.lab.a.run(s.lab.a.m().command(VM, "cont")).unwrap();
     s.lab.b.run(s.lab.b.m().remove_location("store")).unwrap();
     assert!(ask().contains("does not have the storage location"), "{}", ask());
     // Neither does it go without them.
@@ -164,8 +167,8 @@ fn nodes_without_power_need_nobody_to_decide() {
 fn target_goes_down(lab: &mut Lab, trip: Trip, point: &'static str) {
     lab.start();
     let gate = lab.b.gate(point);
-    lab.launch(trip);
-    until(point, || *gate.here.borrow());
+    let id = lab.launch(trip);
+    lab.reaches(&gate, id);
     lab.b.kill();
     gate.open.send_replace(true);
     if let Some(rt) = lab.b.qemu() {
@@ -212,8 +215,8 @@ fn a_target_that_returns_waits_until_the_source_knows() {
         let trip = s.trip();
         s.lab.start();
         let gate = s.lab.b.gate("target started");
-        s.lab.launch(trip);
-        until("it runs there", || *gate.here.borrow());
+        let id = s.lab.launch(trip);
+        s.lab.reaches(&gate, id);
         s.lab.a.kill();
         // Just there: the gate is not opened.
         s.lab.b.lose_power();
@@ -255,8 +258,8 @@ fn a_node_does_not_say_that_what_is_arriving_is_off() {
     let s = Shared::new();
     s.lab.start();
     let gate = s.lab.b.gate("target armed");
-    s.lab.launch(s.trip());
-    until("it is arriving", || *gate.here.borrow());
+    let id = s.lab.launch(s.trip());
+    s.lab.reaches(&gate, id);
     let e = s.lab.b.run(s.lab.b.m().ha_stop(VM, None, 9)).unwrap_err();
     assert!(e.message.contains("being moved"), "{}", e.message);
     gate.open.send_replace(true);
@@ -274,7 +277,7 @@ fn a_change_that_waits_goes_with_the_machine() {
         let now = s.lab.a.m().view(VM).unwrap().vm.settings;
         let later = Settings { cores: now.cores + 1, ..now.clone() };
         s.lab.a.run(s.lab.a.m().update(VM, later.clone(), true)).unwrap();
-        let (state, text) = s.lab.result(s.lab.launch(Trip { stay, ..s.trip() }));
+        let (state, text) = s.lab.result(s.lab.launch(Trip { disks: Some(if stay { Disks::Stay } else { Disks::Copy }), ..s.trip() }));
         assert_eq!(state, State::Ok, "{text}");
         assert!(std::ptr::eq(s.lab.settled(), &s.lab.b));
         let b = &s.lab.b;
@@ -285,5 +288,115 @@ fn a_change_that_waits_goes_with_the_machine() {
             b.m().start(VM).await.unwrap();
         });
         assert!(vm().settings == later && vm().next.is_none());
+    }
+}
+
+#[test]
+fn without_choosing_the_disks_only_travel_if_they_have_to() {
+    let s = Shared::new();
+    let files = s.files();
+    let ask = |disks| s.lab.a.run(s.lab.a.m().check_migration(VM, &s.lab.b_print(), None, disks)).unwrap();
+    let v = ask(None);
+    assert_eq!((&v["stay"], &v["used"], &v["reasons"], &v["why_copied"]), (&json!(["nas"]), &json!(0), &json!([]), &Value::Null), "{v}");
+    let v = ask(Some(Disks::Copy));
+    assert!(v["stay"].is_null() && v["used"].as_u64() > Some(0) && v["reasons"] == json!([]), "{v}");
+    // The same folder with the same mark, but it is a copy: what is written in one is not in the other.
+    let copy = s.folder.with_extension("copy");
+    fn duplicate(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for f in std::fs::read_dir(from).unwrap().flatten() {
+            let to = to.join(f.file_name());
+            if f.path().is_dir() { duplicate(&f.path(), &to) } else if f.file_name() != "lock" { std::fs::copy(f.path(), to).map(drop).unwrap() }
+        }
+    }
+    duplicate(&s.folder, &copy);
+    s.lab.b.run(s.lab.b.m().remove_location("store")).unwrap();
+    s.lab.b.run(s.lab.b.m().add_location("store", copy.to_str().unwrap())).unwrap();
+    let v = ask(Some(Disks::Stay));
+    assert!(v["reasons"].to_string().contains("it is a copy"), "{v}");
+    let v = ask(None);
+    assert!(v["stay"].is_null() && v["reasons"] == json!([]) && v["why_copied"].as_str().is_some_and(|w| w.contains("it is a copy")), "{v}");
+    s.lab.b.run(s.lab.b.m().remove_location("store")).unwrap();
+    std::fs::remove_dir_all(&copy).unwrap();
+    s.lab.b.run(s.lab.b.m().add_location("store", s.folder.to_str().unwrap())).unwrap();
+
+    let trip = || Trip { disks: None, ..s.lab.trip() };
+    s.lab.start();
+    let before = s.lab.a.number();
+    let (state, text) = s.lab.result(s.lab.launch(trip()));
+    assert_eq!(state, State::Ok, "{text}");
+    assert!(std::ptr::eq(s.lab.settled(), &s.lab.b));
+    s.lab.check_numbers(&s.lab.b, before);
+    assert_eq!(s.files(), files);
+    until("nothing is left of the proof", || {
+        let servers = std::fs::read_dir(s.folder.join("oxhive-disks")).unwrap().flatten();
+        servers.flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten()).all(|f| !f.file_name().to_string_lossy().starts_with("move-"))
+    });
+}
+
+/// Nothing of it runs, so whoever has it at the end has to be able to start it with what its disks had.
+fn fault_while_off(point: &'static str, fault: Fault, target: bool) {
+    let Some(point) = chosen(point) else { return };
+    let name = format!("{fault:?} at {point:?}, off");
+    println!("{name}");
+    let mut s = Shared::new();
+    s.lab.start();
+    s.lab.a.run(s.lab.a.m().stop(VM)).unwrap();
+    let files = s.files();
+    let gate = if point.starts_with("source") { s.lab.a.gate(point) } else { s.lab.b.gate(point) };
+    let id = s.lab.launch(s.trip());
+    s.lab.reaches(&gate, id);
+    // Whoever is moving it has its turn, and would make this wait for as long as the gate is closed.
+    let starts = |x: &Side| x.m().entry(VM).is_ok() && x.run(async { tokio::time::timeout(Duration::from_secs(2), x.m().start(VM)).await }).is_ok_and(|r| r.is_ok());
+    let owners = [&s.lab.a, &s.lab.b].into_iter().filter(|x| starts(x)).count();
+    assert_eq!(owners, 0, "{name}: nobody starts it halfway");
+    match fault {
+        KillSource => s.lab.a.kill(),
+        KillTarget => s.lab.b.kill(),
+        PowerSource => s.lab.a.lose_power(),
+        PowerTarget => s.lab.b.lose_power(),
+        PowerBoth => { s.lab.a.lose_power(); s.lab.b.lose_power(); }
+        Cut => { s.lab.wire.send_replace(Wire::Cut); }
+        _ => unreachable!(),
+    }
+    gate.open.send_replace(true);
+    for x in [&s.lab.a, &s.lab.b] {
+        GATES.lock().unwrap().remove(&x.data);
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    match fault {
+        KillSource | PowerSource => s.lab.a.open(),
+        KillTarget | PowerTarget => s.lab.b.open(),
+        PowerBoth => { s.lab.a.open(); s.lab.b.open(); }
+        _ => { s.lab.wire.send_replace(Wire::Up); }
+    }
+    assert_eq!(std::ptr::eq(s.lab.settled(), &s.lab.b), target, "{name}");
+    assert_eq!(s.lab.running(), 0, "{name}");
+    s.restart_and_clean();
+    assert_eq!(s.files(), files, "{name}");
+    let has = if target { &s.lab.b } else { &s.lab.a };
+    has.run(has.m().start(VM)).unwrap();
+    until("the guest writes", || has.number() > 50);
+}
+
+#[test]
+fn a_machine_that_is_off_moves_without_its_disks() {
+    let s = Shared::new();
+    let files = s.files();
+    let (state, text) = s.lab.result(s.lab.launch(s.trip()));
+    assert_eq!(state, State::Ok, "{text}");
+    assert!(std::ptr::eq(s.lab.settled(), &s.lab.b));
+    assert_eq!((s.files(), s.lab.running()), (files, 0));
+    s.lab.b.run(s.lab.b.m().start(VM)).unwrap();
+    until("the guest writes", || s.lab.b.number() > 50);
+}
+
+#[test]
+fn a_fault_while_it_is_off_leaves_one_owner() {
+    for (p, f) in [("source prepared", KillSource), ("source copied*", PowerSource), ("source ready", PowerSource), ("target arriving*", KillTarget), ("target complete", PowerTarget), ("target received", PowerTarget), ("target received*", KillTarget), ("source copied", Cut), ("source ready*", PowerBoth)] {
+        fault_while_off(p, f, false);
+    }
+    for (p, f) in [("source handed", PowerSource), ("source handed*", KillSource), ("source handed*", Cut), ("target owned", PowerTarget), ("target owned*", KillTarget), ("target started", PowerBoth), ("source moved", PowerSource), ("source gone*", KillSource)] {
+        fault_while_off(p, f, true);
     }
 }

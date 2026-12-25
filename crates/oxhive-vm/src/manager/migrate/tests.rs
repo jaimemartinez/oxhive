@@ -45,6 +45,8 @@ pub(super) async fn reached(data: &Path, point: &str) {
 #[derive(Clone, Copy, PartialEq)]
 enum Wire {
     Up,
+    /// Everything arrives, a moment later.
+    Slow,
     /// Cut, and both ends notice.
     Cut,
     /// Nothing arrives and nobody is told.
@@ -59,23 +61,29 @@ struct Side {
     m: Option<Arc<Manager>>,
     tasks: Arc<Tasks>,
     port: u16,
+    /// Instead of the qemu-img of this computer, from the next time that it opens.
+    img: Option<PathBuf>,
 }
 
 impl Side {
     fn new(name: &str) -> Self {
         let data = std::env::temp_dir().join(format!("oxhive-move-{name}-{}", crate::auth::random_hex(6).unwrap()));
         std::fs::create_dir_all(&data).unwrap();
-        let mut s = Self { released: data.join("released"), tasks: Arc::new(Tasks::load(data.join("tasks.jsonl"))), data, rt: None, m: None, port: 0 };
+        let mut s = Self { released: data.join("released"), tasks: Arc::new(Tasks::load(data.join("tasks.jsonl"))), data, rt: None, m: None, port: 0, img: None };
         s.open();
         s
     }
 
     fn open(&mut self) {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().unwrap();
-        let (data, port, tasks) = (self.data.clone(), self.port, self.tasks.clone());
+        let (data, port, tasks, img) = (self.data.clone(), self.port, self.tasks.clone(), self.img.clone());
         let (m, port) = rt.block_on(async move {
             let accel = std::env::var("OXHIVE_TEST_ACCEL").unwrap_or("tcg".into());
-            let m = Manager::new(data.clone(), data.join("backups"), Tools::find(None).unwrap(), vec![accel]).unwrap();
+            let mut tools = Tools::find(None).unwrap();
+            if let Some(img) = img {
+                (tools.img, tools.confine) = (img, crate::confine::Mode::Off);
+            }
+            let m = Manager::new(data.clone(), data.join("backups"), tools, vec![accel]).unwrap();
             if let Ok(socket) = std::env::var("OXHIVE_TEST_VOLUMES") {
                 m.use_volumes(socket.into());
             }
@@ -167,6 +175,50 @@ impl Side {
             None => qmp::Connection::default().execute(&rt.qmp, "query-status", None).await.ok()?,
         };
         v["status"].as_str().map(Into::into)
+    }
+
+    /// What it is doing with the machine, for a test that fails: nothing here waits for long.
+    fn account(&self) -> String {
+        let Some(m) = &self.m else { return "its server is dead".into() };
+        let mut all = vec![];
+        let held = |what: &str, taken: bool| format!("{what} {}", if taken { "taken" } else { "free" });
+        all.push(held("turn to create", m.create.try_lock().is_err()));
+        let mut entries: Vec<_> = m.entry(VM).ok().into_iter().collect();
+        for x in m.all_moves() {
+            let step = serde_json::to_string(&*x.progress.lock().unwrap()).unwrap();
+            all.push(format!("move {}: {step}, {}", serde_json::to_string(&x.stage()).unwrap(), held("its turn", x.turn.try_lock().is_err())));
+            if let Some(a) = x.arrival() {
+                entries.push(a.entry.clone());
+                let asked = async {
+                    match &mut *a.helper.lock().await {
+                        Some(h) => format!("{:?}", h.exec("query-block-jobs", None).await),
+                        None => "none".into(),
+                    }
+                };
+                all.push(format!("auxiliary QEMU: {}", self.run(async { tokio::time::timeout(Duration::from_secs(6), asked).await }).unwrap_or("does not answer".into())));
+            }
+        }
+        for e in entries {
+            all.push(held("turn of the machine", e.op.try_lock().is_err()));
+            for q in ["query-status", "query-migrate", "query-jobs", "query-block-jobs"].into_iter().filter(|_| e.runtime().is_some()) {
+                let r = self.run(async { tokio::time::timeout(Duration::from_secs(6), e.qmp(q, None)).await });
+                all.push(format!("{q}: {}", r.map_or("no answer".into(), |r| r.map_or_else(|e| e.message, |v| v.to_string()))));
+            }
+        }
+        // The auxiliary one of the source only listens to the move, but it can be seen here, as a qemu-img that hangs.
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always));
+        let ours = self.data.to_string_lossy();
+        for p in sys.processes().values().filter(|p| p.thread_kind().is_none() && p.cmd().iter().any(|a| a.to_string_lossy().contains(&*ours))) {
+            let args: Vec<_> = p.cmd().iter().take(8).map(|a| a.to_string_lossy()).collect();
+            all.push(format!("process {} for {} s, {}: {}", p.pid(), p.run_time(), p.status(), args.join(" ")));
+        }
+        for dir in [self.dir(), self.data.join("moves")] {
+            let names: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+            all.push(format!("{}: {}", dir.display(), names.join(" ")));
+        }
+        all.push(std::fs::read_to_string(self.dir().join("helper.log")).unwrap_or_default());
+        all.join("\n  ")
     }
 
     fn has_machine(&self) -> bool {
@@ -280,7 +332,7 @@ impl Lab {
     }
 
     fn trip(&self) -> Trip {
-        Trip { node: self.b_print(), limit_mib: None, patience_secs: None, location: None, stay: false }
+        Trip { node: self.b_print(), limit_mib: None, patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(Disks::Copy) }
     }
 
     fn b_print(&self) -> String {
@@ -296,6 +348,24 @@ impl Lab {
     fn launch(&self, trip: Trip) -> u64 {
         let (m, tasks) = (self.a.m().clone(), self.a.tasks.clone());
         self.a.run(async move { tasks.spawn("migrate", Some(VM), "test", async move { m.migrate(VM, trip).await }) })
+    }
+
+    /// Waits until a move gets to a gate. If it ends before, or never gets there, it says all that is known of it.
+    #[track_caller]
+    fn reaches(&self, gate: &Gate, id: u64) {
+        let since = Instant::now();
+        loop {
+            let t = self.a.tasks.get(id).unwrap();
+            if *gate.here.borrow() {
+                return;
+            }
+            if t.ended.is_some() || since.elapsed() > LONGEST {
+                let how = if t.ended.is_some() { "ended" } else { "goes on" };
+                let (state, text, secs) = (t.state, t.message.unwrap_or_default(), since.elapsed().as_secs_f32());
+                panic!("the move {how} without getting to {:?}, after {secs:.1} s: {state:?} {text:?}\nsource: {}\ntarget: {}", gate.point, self.a.account(), self.b.account());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn result(&self, id: u64) -> (State, String) {
@@ -388,6 +458,7 @@ async fn carry_wire(mut a: tokio::net::TcpStream, to: u16, mut state: watch::Rec
                     Wire::Silent => std::future::pending::<()>().await,
                     // Nothing sent after the cut arrives, even if this task hears of both at once.
                     Wire::Cut => return,
+                    Wire::Slow => tokio::time::sleep(Duration::from_millis(40)).await,
                     Wire::Up => {}
                 }
                 if w.write_all(&buf[..n]).await.is_err() {
@@ -404,12 +475,14 @@ async fn carry_wire(mut a: tokio::net::TcpStream, to: u16, mut state: watch::Rec
     }
 }
 
+/// Longer than any limit of a move, so that one that gets stuck fails with its own message.
+const LONGEST: Duration = Duration::from_secs(240);
+
 #[track_caller]
-// Longer than any limit of a move, so that one that gets stuck fails with its own message.
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let since = Instant::now();
     while !f() {
-        assert!(since.elapsed() < Duration::from_secs(240), "waited too long until {what}");
+        assert!(since.elapsed() < LONGEST, "waited too long until {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -418,7 +491,7 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 fn moves_a_running_machine_that_never_stops_writing() {
     let lab = Lab::new();
     lab.start();
-    let check = lab.a.run(lab.a.m().check_migration(VM, &lab.b_print(), None, false)).unwrap();
+    let check = lab.a.run(lab.a.m().check_migration(VM, &lab.b_print(), None, Some(Disks::Copy))).unwrap();
     assert_eq!((&check["reasons"], &check["live"]), (&json!([]), &json!(true)), "{check}");
     let macs = lab.a.m().view(VM).unwrap().macs;
     let before = lab.a.number();
@@ -489,7 +562,7 @@ fn from_another_location(live: bool, dies: Option<&'static str>) {
     let gate = dies.map(|point| lab.a.gate(point));
     let task = lab.launch(lab.trip());
     if let Some(g) = gate {
-        until("the source gets there", || *g.here.borrow());
+        lab.reaches(&g, task);
         lab.a.kill();
         assert_eq!(drive.disks(), 1, "it is not deleted before the machine is gone from the list");
         lab.a.open();
@@ -545,8 +618,8 @@ fn a_promised_machine_keeps_its_disks_and_its_people() {
         lab.a.run(lab.a.m().move_disk(VM, 1, Some("fast".into()))).unwrap();
         lab.start();
         let gate = lab.a.gate(point);
-        lab.launch(lab.trip());
-        until(point, || *gate.here.borrow());
+        let id = lab.launch(lab.trip());
+        lab.reaches(&gate, id);
         // Nobody takes its disks there for something left over, although it is not on the list yet.
         assert!(!lab.b.has_machine() && lab.b.m().arriving().iter().any(|v| v.id == VM && v.disks.iter().all(|d| d.place.is_none())));
         lab.b.run(lab.b.m().clean_leftovers());
@@ -574,7 +647,7 @@ fn the_clock_is_put_right_after_arriving() {
     lab.start();
     let gate = lab.a.gate("source promised");
     let id = lab.launch(lab.trip());
-    until("promised", || *gate.here.borrow());
+    lab.reaches(&gate, id);
     let agent = lab.b.run(Agent::new(Mood::Good));
     let there = lab.b.m().all_moves()[0].arrival().unwrap().entry.clone();
     *there.guest.fake.lock().unwrap() = Some(Line::Open(agent.endpoint()));
@@ -590,13 +663,143 @@ fn an_arrival_is_told_once_whoever_finishes_it() {
     lab.start();
     let gate = lab.a.gate("source told");
     let id = lab.launch(lab.trip());
-    until("told", || *gate.here.borrow());
+    lab.reaches(&gate, id);
     let told = || lab.b.tasks.list().iter().filter(|t| t.action == "receive machine").count();
     until("the target finishes by itself", || told() == 1);
     gate.open.send_replace(true);
     assert_eq!(lab.result(id).0, State::Ok);
     lab.settled();
     assert_eq!(told(), 1);
+}
+
+/// The drive stops answering when qemu-img reads the disk: it waits for ever, and nobody can cancel the move yet.
+#[cfg(unix)]
+#[test]
+fn a_drive_that_does_not_answer_does_not_keep_the_machine() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut lab = Lab::new();
+    let img = lab.a.data.join("silent-img");
+    std::fs::write(&img, "#!/bin/sh\nexec tail -f \"$0\"\n").unwrap();
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o755)).unwrap();
+    lab.a.kill();
+    lab.a.img = Some(img.clone());
+    lab.a.open();
+    let waits = || {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always));
+        sys.processes().values().any(|p| p.cmd().iter().any(|a| *a == *img.as_os_str()))
+    };
+    let since = Instant::now();
+    let id = lab.launch(lab.trip());
+    until("it reads the disk", waits);
+    assert!(lab.a.m().entry(VM).unwrap().op.try_lock().is_err());
+    let (state, text) = lab.result(id);
+    assert!(state == State::Error && text.contains("disk-0.qcow2 does not answer"), "{text}");
+    assert!((LOOK..LOOK * 3).contains(&since.elapsed()), "{:?}", since.elapsed());
+    until("nothing of it is left", || !waits());
+    assert_eq!((lab.a.unsettled(), lab.b.unsettled(), lab.b.has_machine()), (0, 0, false));
+    // It is as free as before.
+    lab.start();
+}
+
+/// A busy node may need long to open its auxiliary QEMU and the disks of the other side.
+#[test]
+fn a_source_that_takes_long_to_prepare_is_waited_for() {
+    for live in [false, true] {
+        let lab = Lab::new();
+        if live {
+            lab.start();
+        }
+        let gate = lab.a.gate("source prepared");
+        let id = lab.launch(lab.trip());
+        lab.reaches(&gate, id);
+        std::thread::sleep(SILENCE + Duration::from_secs(3));
+        gate.open.send_replace(true);
+        let (state, text) = lab.result(id);
+        assert_eq!(state, State::Ok, "running: {live}. {text}");
+        assert!(std::ptr::eq(lab.settled(), &lab.b));
+    }
+}
+
+/// One that says nothing more is still given up in the same time, and the machine stays.
+#[test]
+fn a_source_that_goes_silent_while_it_prepares_is_not_waited_for() {
+    let lab = Lab::new();
+    let gate = lab.a.gate("source prepared");
+    let id = lab.launch(lab.trip());
+    lab.reaches(&gate, id);
+    assert_eq!(lab.b.m().all_moves().len(), 1);
+    let since = Instant::now();
+    lab.wire.send_replace(Wire::Silent);
+    until("the target gives it up", || lab.b.m().all_moves().is_empty());
+    assert!(since.elapsed() < SILENCE + BEAT + Duration::from_secs(4), "{:?}", since.elapsed());
+    gate.open.send_replace(true);
+    lab.wire.send_replace(Wire::Up);
+    assert_eq!(lab.result(id).0, State::Error);
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    lab.start();
+}
+
+/// QEMU 8.2.2 hung when a mirror began or ended while another one copied what the guest wrote.
+#[test]
+fn a_machine_that_writes_to_several_disks_stays_whole_when_its_move_is_undone() {
+    let lab = Lab::new();
+    lab.start();
+    let e = lab.a.m().entry(VM).unwrap();
+    lab.a.run(async { e.qmp("human-monitor-command", Some(json!({ "command-line": "qemu-io disk1 \"write -P 7 0 50M\"" }))).await.unwrap() });
+    let (qemu, mut halted) = (lab.a.qemu().unwrap().pid, 0);
+    for turn in 0..12u64 {
+        lab.wire.send_replace(Wire::Slow);
+        let id = lab.launch(lab.trip());
+        until("the disks are copied", || {
+            let ended = lab.a.tasks.get(id).unwrap();
+            assert!(ended.ended.is_none(), "{:?}", ended.message);
+            let m = lab.a.m().entry(VM).unwrap().moving.lock().unwrap().clone();
+            m.is_some_and(|m| m.progress.lock().unwrap().phase == "disks")
+        });
+        std::thread::sleep(Duration::from_millis(turn * 70));
+        match turn % 3 {
+            0 => drop(lab.wire.send_replace(Wire::Cut)),
+            1 => drop(lab.wire.send_replace(Wire::Silent)),
+            _ => lab.a.m().cancel_migration(VM).unwrap(),
+        }
+        let (state, text) = lab.result(id);
+        println!("{turn}: {text}");
+        assert!(state == State::Error && text.contains("as it was"), "{text}");
+        halted += text.contains("It was stopped for") as u32;
+        lab.wire.send_replace(Wire::Up);
+        assert!(std::ptr::eq(lab.settled(), &lab.a));
+        lab.check_clean(&lab.a);
+        assert_eq!(lab.a.qemu().map(|q| q.pid), Some(qemu), "the same process goes on");
+        let n = lab.a.number();
+        until("the guest goes on", || lab.a.number() > n + 5);
+    }
+    let version = lab.a.run(async { e.qmp("query-version", None).await.unwrap() });
+    assert_eq!(halted > 0, is_fragile(&version), "{halted} times with {version}");
+    let (n, (state, text)) = (lab.a.number(), lab.result(lab.launch(lab.trip())));
+    assert_eq!(state, State::Ok, "{text}");
+    lab.check_numbers(&lab.b, n);
+}
+
+/// Nothing can be undone in a QEMU that hangs: whoever has it is told the way out, and it works.
+#[cfg(unix)]
+#[test]
+fn a_qemu_that_hangs_can_be_stopped_by_force() {
+    let lab = Lab::new();
+    lab.start();
+    let gate = lab.a.gate("source copying");
+    let id = lab.launch(lab.trip());
+    lab.reaches(&gate, id);
+    let n = lab.a.number();
+    let pid = lab.a.qemu().unwrap().pid;
+    assert!(std::process::Command::new("kill").args(["-STOP", &pid.to_string()]).status().unwrap().success());
+    gate.open.send_replace(true);
+    let (state, text) = lab.result(id);
+    assert!(state == State::Error && text.contains("stop it by force") && !text.contains("as it was yet"), "{text}");
+    lab.a.run(lab.a.m().stop(VM)).unwrap();
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    lab.check_disk(&lab.a, n);
+    lab.start();
 }
 
 #[test]
@@ -608,16 +811,12 @@ fn a_move_at_a_time() {
     {
         let _busy = super::super::backup::Occupied::new(&e, super::super::backup::Job::Move);
         assert!(lab.a.run(m.migrate(VM, lab.trip())).unwrap_err().message.contains("A disk of this machine is being moved"));
-        let check = lab.a.run(m.check_migration(VM, &lab.b_print(), None, false)).unwrap();
+        let check = lab.a.run(m.check_migration(VM, &lab.b_print(), None, Some(Disks::Copy))).unwrap();
         assert!(check["reasons"][0].as_str().unwrap().contains("being moved"), "{check}");
     }
     let gate = lab.a.gate("source copying");
     let task = lab.launch(lab.trip());
-    until("the copy begins", || {
-        let t = lab.a.tasks.get(task).unwrap();
-        assert!(t.ended.is_none(), "it ended before: {:?}", t.message);
-        *gate.here.borrow()
-    });
+    lab.reaches(&gate, task);
     assert!(lab.a.run(m.move_disk(VM, 0, there())).unwrap_err().message.contains("to another node"));
     gate.open.send_replace(true);
     assert_eq!(lab.result(task).0, State::Ok);
@@ -641,7 +840,7 @@ fn moves_stopped_and_paused_machines() {
     let address = Some(format!("127.0.0.1:{}", lab.a.port));
     lab.b.m().nodes.pair(Peer { name: "a".into(), fingerprint: lab.a.m().nodes.fingerprint.clone(), address }).unwrap();
     let node = lab.a.m().nodes.fingerprint.clone();
-    let text = lab.b.run(lab.b.m().migrate(VM, Trip { node, limit_mib: Some(500), patience_secs: None, location: None, stay: false })).unwrap();
+    let text = lab.b.run(lab.b.m().migrate(VM, Trip { node, limit_mib: Some(500), patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(Disks::Copy) })).unwrap();
     assert_eq!(text, "Now on a");
     assert!(std::ptr::eq(lab.settled(), &lab.a));
     assert!(lab.a.qemu().is_none(), "a stopped machine stays stopped");
@@ -696,7 +895,7 @@ fn a_machine_that_fails_while_it_is_copied_stays_and_can_be_started() {
         let e = lab.a.m().entry(VM).unwrap();
         let gate = lab.a.gate(point);
         let id = lab.launch(lab.trip());
-        until(point, || *gate.here.borrow());
+        lab.reaches(&gate, id);
         let status = lab.a.run(e.qmp("query-status", None)).unwrap()["status"].take();
         println!("{point}: {status}");
         if status != "running" && point == "source promised" {
@@ -742,7 +941,7 @@ fn secure_boot_arrives_as_strict_as_it_was() {
 }
 
 fn reasons(side: &Side, node: &str) -> String {
-    side.run(side.m().check_migration(VM, node, None, false)).unwrap()["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string() + "\n").collect()
+    side.run(side.m().check_migration(VM, node, None, Some(Disks::Copy))).unwrap()["reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string() + "\n").collect()
 }
 
 #[test]
@@ -865,7 +1064,7 @@ fn can_be_cancelled_and_gives_up_if_it_does_not_converge() {
     for point in ["source prepared", "source copying", "source promised", "source stopped"] {
         let gate = lab.a.gate(point);
         let id = lab.launch(lab.trip());
-        until(point, || *gate.here.borrow());
+        lab.reaches(&gate, id);
         // Once stopped nothing else has its turn, and waiting for it would end the move.
         if point != "source stopped" {
             let busy = lab.a.run(lab.a.m().snapshot_create(VM, "x")).unwrap_err().message;
@@ -888,10 +1087,14 @@ fn can_be_cancelled_and_gives_up_if_it_does_not_converge() {
         until("it goes on", || lab.a.number() > n + 5);
     }
     assert!(lab.a.run(async { lab.a.m().cancel_migration(VM) }).is_err());
+    for pause in [0, 199, 10_001] {
+        let trip = Trip { pause_ms: Some(pause), ..lab.trip() };
+        assert!(lab.a.run(lab.a.m().migrate(VM, trip)).unwrap_err().message.contains("longest pause"));
+    }
     // Much faster than 1 MiB per second.
     let e = lab.a.m().entry(VM).unwrap();
     lab.a.run(async { e.qmp("human-monitor-command", Some(json!({ "command-line": "qemu-io disk1 \"write -P 7 0 50M\"" }))).await.unwrap() });
-    let trip = Trip { limit_mib: Some(1), patience_secs: Some(0), ..lab.trip() };
+    let trip = Trip { limit_mib: Some(1), patience_secs: Some(0), never_slow: true, ..lab.trip() };
     let (state, text) = lab.result(lab.launch(trip));
     assert!(state == State::Error && text.contains("faster than the network"), "{text}");
     assert!(std::ptr::eq(lab.settled(), &lab.a));
@@ -939,7 +1142,7 @@ fn a_limit_on_the_disks_never_stays() {
     // A migration that is given up, too.
     let gate = lab.a.gate("source promised");
     let id = lab.launch(lab.trip());
-    until("it gets there", || *gate.here.borrow());
+    lab.reaches(&gate, id);
     drop(press(&lab.a));
     lab.a.m().cancel_migration(VM).unwrap();
     gate.open.send_replace(true);
@@ -997,7 +1200,7 @@ fn a_connection_that_ends_late_does_not_delete_what_came_after() {
     lab.start();
     let (late, stopped) = (lab.b.gate("target hung up"), lab.a.gate("source stopped"));
     let id = lab.launch(lab.trip());
-    until("it gets there", || *stopped.here.borrow());
+    lab.reaches(&stopped, id);
     lab.a.m().cancel_migration(VM).unwrap();
     stopped.open.send_replace(true);
     assert_eq!(lab.result(id).0, State::Error);
@@ -1021,7 +1224,7 @@ fn a_restart_does_not_delete_what_came_after() {
     lab.start();
     let gate = lab.b.gate("target received");
     let id = lab.launch(lab.trip());
-    until("everything is there", || *gate.here.borrow());
+    lab.reaches(&gate, id);
     let folder = lab.b.data.join("moves");
     let file = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "json")).unwrap();
     let record: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
@@ -1196,12 +1399,8 @@ fn fault_in(lab: &mut Lab, stay: bool, point: &'static str, fault: Fault, expect
     let before = lab.a.number();
     let at_source = point.starts_with("source");
     let gate = if at_source { lab.a.gate(point) } else { lab.b.gate(point) };
-    let id = lab.launch(Trip { stay, ..if at_source { lab.trip() } else { lab.fast_trip() } });
-    until(&name, || {
-        let done = lab.a.tasks.get(id).filter(|t| t.ended.is_some() && !*gate.here.borrow());
-        assert!(done.is_none(), "{name}: it ended before getting there: {:?}", done.unwrap().message);
-        *gate.here.borrow()
-    });
+    let id = lab.launch(Trip { disks: Some(if stay { Disks::Stay } else { Disks::Copy }), ..if at_source { lab.trip() } else { lab.fast_trip() } });
+    lab.reaches(&gate, id);
     assert!(lab.running() <= 1, "{name}: both run");
     match fault {
         KillSource => lab.a.kill(),
@@ -1419,6 +1618,8 @@ fn waits_for_a_short_pause_and_then_for_a_reasonable_one() {
     p.see(20 << 20, ms(700));
     assert!((30.0..40.0).contains(&p.expect(0)));
     assert!(p.expect(20 << 20) > 400.0, "{}", p.expect(20 << 20));
+    assert!(aim(ms(0), 300.0) < 200.0 && aim(ms(0), 300.0) < aim(ms(2000), 300.0));
+    assert_eq!([aim(ms(5000), 300.0), aim(PATIENCE, 300.0), aim(ms(0), 170.0)], [300.0, 300.0, 170.0]);
     // A disk that QEMU has not counted yet is not a disk that was copied.
     let job = |now: u64, all: u64| json!({ "current-progress": now, "total-progress": all });
     let mut watch = Watch::new(Duration::from_secs(60));
@@ -1426,9 +1627,30 @@ fn waits_for_a_short_pause_and_then_for_a_reasonable_one() {
         watch.see(left(&jobs), "disks").unwrap();
         assert_eq!(watch.least, least);
     }
-    assert_eq!(allowed(ms(0), PATIENCE), SHORT.0);
-    assert_eq!(allowed(PATIENCE / 2, PATIENCE), SHORT.1);
-    assert_eq!(allowed(PATIENCE * 2, PATIENCE), SHORT.1);
+}
+
+#[test]
+fn counts_with_the_speed_of_now() {
+    let (t, ms, mib) = (Instant::now(), Duration::from_millis, 1048576.0);
+    let mut s = Speed::new();
+    let (mut sent, mut left) = (0.0, 900.0 * mib);
+    let mut go = |s: &mut Speed, at: u64, each: f64| {
+        (sent, left) = (sent + each * mib, left - each * mib);
+        s.see(t + ms(at), [sent, left, 2.0], true);
+        (sent, left)
+    };
+    (0..10).for_each(|i| { go(&mut s, i * 100, 40.0); });
+    assert!((s.now() * 100.0 / mib - 40.0).abs() < 0.1);
+    let (sent, left) = (10..16).map(|i| go(&mut s, i * 100, 9.0)).last().unwrap();
+    assert!((s.now() * 100.0 / mib - 9.0).abs() < 0.1, "the best is forgotten");
+    // Held back, with nothing left, during another look or with empty memory it says nothing.
+    let was = s.now();
+    s.see(t + ms(1600), [sent + 1.0, left, 2.0], false);
+    s.see(t + ms(1700), [sent + 2.0, left, 2.0], true);
+    s.see(t + ms(1800), [sent + 3.0, 0.0, 2.0], true);
+    s.see(t + ms(1900), [sent + 4.0, left, 3.0], true);
+    s.see(t + ms(2000), [sent + mib, left - 300.0 * mib, 3.0], true);
+    assert_eq!(s.now(), was);
 }
 
 #[test]
@@ -1444,8 +1666,8 @@ fn a_stopped_machine_survives_dead_servers() {
         let last = lab.a.number();
         lab.a.run(lab.a.m().stop(VM)).unwrap();
         let gate = if point.starts_with("source") { lab.a.gate(point) } else { lab.b.gate(point) };
-        lab.launch(lab.trip());
-        until(point, || *gate.here.borrow());
+        let id = lab.launch(lab.trip());
+        lab.reaches(&gate, id);
         let side = if dies == KillSource { &mut lab.a } else { &mut lab.b };
         side.kill();
         std::thread::sleep(Duration::from_secs(1));
@@ -1466,7 +1688,7 @@ fn a_person_decides_if_the_other_node_never_answers() {
     lab.start();
     let gate = lab.a.gate("source handed");
     let id = lab.launch(lab.trip());
-    until("handed", || *gate.here.borrow());
+    lab.reaches(&gate, id);
     let before = lab.net.block_on(async { lab.a.status().await });
     assert_eq!(before.as_deref(), Some("postmigrate"));
     lab.wire.send_replace(Wire::Cut);
@@ -1512,7 +1734,7 @@ fn arrives_on_volumes_and_goes_back() {
         lab.b.run(lab.b.m().add_pool("p", &pool)).unwrap();
         lab.start();
         let node = lab.b_print();
-        let reasons = |l: &str| lab.a.run(lab.a.m().check_migration(VM, &node, Some(l.into()), false)).unwrap()["reasons"].to_string();
+        let reasons = |l: &str| lab.a.run(lab.a.m().check_migration(VM, &node, Some(l.into()), Some(Disks::Copy))).unwrap()["reasons"].to_string();
         assert!(reasons("none").contains("none"), "{}", reasons("none"));
         assert_eq!(reasons("p"), "[]");
         let trip = || Trip { location: Some("p".into()), ..lab.trip() };
@@ -1521,7 +1743,7 @@ fn arrives_on_volumes_and_goes_back() {
         let slow = Trip { limit_mib: Some(1), ..trip() };
         let gate = lab.a.gate("source copying");
         let id = lab.launch(slow);
-        until("it copies", || *gate.here.borrow() || lab.a.tasks.get(id).unwrap().ended.is_some());
+        lab.reaches(&gate, id);
         lab.a.m().cancel_migration(VM).unwrap();
         gate.open.send_replace(true);
         assert_eq!(lab.result(id).0, State::Error);
@@ -1544,4 +1766,16 @@ fn arrives_on_volumes_and_goes_back() {
         lab.b.run(lab.b.m().delete(VM)).unwrap();
         assert_eq!(volumes(&lab.b), 0);
     }
+}
+
+/// The other nodes do not know about the other site, and both could run the machine.
+#[test]
+fn one_that_the_other_site_may_have_does_not_move() {
+    let lab = Lab::new();
+    let ask = || lab.a.run(lab.a.m().check_migration(VM, &lab.b_print(), None, None)).unwrap()["reasons"].to_string();
+    assert_eq!(ask(), "[]");
+    std::fs::write(lab.a.data.join(super::super::replicas::FILE), b"{").unwrap();
+    assert!(ask().contains("It is not known whether the other site"), "{}", ask());
+    let e = lab.a.run(lab.a.m().migrate(VM, lab.trip())).unwrap_err();
+    assert!(e.message.contains("other site") && lab.a.has_machine() && !lab.b.has_machine(), "{}", e.message);
 }

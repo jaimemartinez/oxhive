@@ -98,7 +98,7 @@ lost, but the link has to be corrected by hand (`qemu-img rebase -u`).
 ## Together with the rest
 
 - **Another node**: the locations of a node mean nothing in another one. A machine that is
-  [migrated](MIGRATION.md) arrives whole in the data folder of its new node, linked disks included, or in the
+  [migrated](MIGRATION.md) leaves its disks where they are if the other node sees the same locations. Otherwise it arrives whole in the data folder of its new node, linked disks included, or in the
   location of that node that is written when migrating it. Its disks in the locations of the source are deleted when the
   machine is no longer there, or when their drive comes back. While a disk is being moved, the machine
   cannot be migrated, and the other way round.

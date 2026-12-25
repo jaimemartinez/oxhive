@@ -1,6 +1,6 @@
 # Moving a machine between nodes
 
-A machine can be moved to another node while it runs, or stopped, without shared storage. The
+A machine can be moved to another node while it runs, or stopped, with or without shared storage. The
 code is in `crates/oxhive-vm/src/manager/migrate.rs` and the channel in `src/nodes.rs`.
 
 ## The rule
@@ -15,6 +15,7 @@ unknown, neither side starts it by itself: a person decides.
 1. **Check.** Each side lists every reason why it cannot be done. Nothing is changed.
 2. **Prepare.** The target creates the disks and, for a running machine, a QEMU that waits for its
    memory with the same machine type and processor. It is started with `-S`: it never runs by itself.
+   The source keeps in touch from here on, however long it takes to open its side.
 3. **Disks.** The QEMU of the source mirrors them over NBD while the guest goes on writing.
 4. **Memory.** QEMU copies it while the guest changes it. If the guest is faster than the network,
    QEMU slows it down (`auto-converge`).
@@ -36,11 +37,14 @@ target `received`, the source `handed-over`, the target `owned`.
 
 ## Without copying the disks
 
-High availability moves a machine this way when all its disks are in a [location](STORAGE.md) that both
-nodes see. No disk is copied or flushed at the target, and:
+When all its disks are in a [location](STORAGE.md) that both nodes see, they stay where they are, whether a person
+or high availability moves the machine. The page says before starting whether they stay or are copied and, if they have
+to be, why; whoever moves it can still ask for a copy. What the page said is what is done: if the disks cannot stay any more, nothing
+moves. No disk is copied or flushed at the target, and:
 
 - The target finds the disks by the identity of the location, whatever each node calls it, and checks
-  that it could write in them. If it cannot, the machine does not move.
+  that it could write in them. A copy of the folder has the same identity, so the source also makes a file with a random name in
+  each location, and the target has to see it. A source of an earlier version does not make it, and then the identity is enough.
 - Both QEMU have the disks open and only one uses them. The one that waits does not touch them until it is
   told to run (`late-block-activate`), after the hand-over. The source writes everything and lets go of them
   before it sends the end of the memory, so whoever has all of the memory also has complete disks.
@@ -56,12 +60,21 @@ nodes see. No disk is copied or flushed at the target, and:
   - If the machine goes off at the target, or the target restarts, before the source confirms that it knows, the target neither
     starts it again nor lets anybody delete it until then, because a person may have kept it at the source meanwhile. If it was so, the target lets go of it by itself, unless it runs. Without an
     answer, a person decides.
+- If it is off, only its configuration moves, with the same records and seals, and nobody opens the disks until it is started. A paused
+  one has to be resumed or shut down first, or its disks are copied.
 - With high availability the machine has no deadline nor protection while it moves, and the epoch of its last start is closed.
   So nobody else can start it, and these records are all there is. A node to which it is on its way does not say that it
   is off. The target cannot give back a machine that is already protected there.
 
-Its snapshots go too, because they are in the disks. The machine has to be running. A migration that a
-person asks for still copies the disks.
+Its snapshots go too, because they are in the disks.
+
+Without high availability there is no lease, and none is needed for the move: the records say whose the machine is.
+What they cannot do is bring it back by itself. If the source dies after handing the machine over, there are two cases:
+
+- The target was told: the machine runs there and goes on. It cannot be deleted there, nor started again if it is switched off, until
+  the source returns and lets go of it, or a person decides. The disks are not touched when the source returns.
+- The target was not told, which lasts a few milliseconds: the machine runs nowhere. The page of the target shows it as arrived and
+  not settled. It starts when the source returns, or when a person who knows that the source is off says so.
 
 ## States
 
@@ -136,11 +149,17 @@ What a guest notices is the time between its last instruction at the source and 
 A slow disk needs 0.2 s or more to record anything in a new file, and all that is done outside. Inside there is only:
 
 - What the guest was writing at that moment, flushed at both sides. That is why the moment is chosen: the
-  source measures how long the flushes take and how much the guest writes, and stops it when it
-  expects less than 250 ms. If there is no such moment, it accepts more little by little, up to
-  800 ms, for half of the patience (3 minutes by default). If there is not one either, the migration is
-  given up and the machine stays.
+  source measures how long the flushes take, how much the guest writes and how fast the network goes at
+  that moment, and stops it when it expects less than the longest pause that was asked for (300 ms by
+  default, and the page says so before moving). It never accepts more by itself.
 - The state of the devices and the memory that changed since QEMU last looked.
+
+If the guest changes its memory or its disks faster than they are copied, that moment does not come. Then the
+machine goes slower until it does, and its page says how much, or, if whoever moves it chose never to slow it down,
+nothing is touched. In both cases the migration is given up after 3 minutes without getting closer, and the machine stays.
+
+Since 8.2, QEMU is told how fast the last part will go, and it stops the machine by itself only if what it finds at the last look
+fits (`avail-switchover-bandwidth`). Before 8.2 the source decides with what it last knew.
 
 Nothing is recorded inside: the seals reach the disk afterwards.
 
@@ -154,18 +173,42 @@ the clock is put right after arriving if it is more than one second behind.
 
 ### How long it is
 
-The goal is a median under 100 ms and never over 200 ms, seen from outside. **It is not met yet.** Measured with a machine of 1 GiB with UEFI
-and a disk of 4 GiB without shared storage, half of the moves idle and half writing. The nodes were virtual machines on a computer
+The goal is a median under 100 ms and never over 200 ms, seen from outside. **It is met with a fast network and shared storage; not with
+one of 1 Gbit/s**, nor yet measured again when the disks are copied. All the moves of this table arrived:
+
+| Network | Guest | Moves | Load | Whole move, s | From outside, ms: median / worst | Before, ms: median / worst |
+|---|---|---|---|---|---|---|
+| no limit | idle | 8 | 0.9–1.6 | 3.5 | **77 / 106** | 81 / 100 |
+| no limit | writing | 8 | 0.7–1.5 | 4.5 | **99 / 120** | 148 / 197 |
+| 112 MiB/s | idle | 6 | 2.9–4.2 | 12 | 142 / 191 | 125 / 151 |
+| 112 MiB/s | writing | 6 | 3.3–3.7 | 18 | 186 / 245 | 344 / 429 |
+
+- "Before" is the version that did not keep to the longest pause that was asked for: with 112 MiB/s and a guest that writes, more than half
+  of its moves went over 300 ms, and now none. In the first two rows both versions took turns, with loads alike. In the last two they did not,
+  and before the load was between 1.8 and 9.7.
+- An idle machine gains nothing, and with 112 MiB/s it may even stop for a little longer than before.
+- A real Linux with UEFI, 2 processors and 1 GiB of memory, 500 MiB of it filled with noise, moved by high availability without copying its
+  disks. The one that writes changes up to 50 MiB of memory per second and writes files to its disk all the time.
+- QEMU 8.2.2 with KVM, and the three nodes in one virtual machine, so there is no delay of a real network. 112 MiB/s, about what 1 Gbit/s
+  gives, was a limit in front of each node. **The shared folder was in memory**: a slow drive takes longer to flush, and that is part of the pause.
+- From outside is the longest silence of the packets that the guest sends every 5 ms.
+
+With a busy computer it takes longer: the same moves without a limit, with a load of 4 to 10, had their worst at 272 ms and
+took about 2 s more.
+
+### When the disks are copied
+
+These are of an earlier version, so they say what it helped to do and not what it takes now. A machine of 1 GiB with UEFI
+and a disk of 4 GiB, half of the moves idle and half writing. The nodes were virtual machines on a computer
 busy with other things, and its load, which changes the result, was not the same in each row:
 
 | | Moves | Load | Median, ms | Worst, ms | From outside: median / worst |
 |---|---|---|---|---|---|
 | QEMU 8.2.2, recording in the pause, two files of firmware | 6 | 10–42 | 845 | 1762 | 880 / 1558 |
-| QEMU 8.2.2, now | 8 | 13–35 | 298 | 622 | 332 / 591 |
-| QEMU 11.1.4, now | 8 | 7–22 | 189 | 424 | 240 / 449 |
+| QEMU 8.2.2, without either | 8 | 13–35 | 298 | 622 | 332 / 591 |
+| QEMU 11.1.4, without either | 8 | 7–22 | 189 | 424 | 240 / 449 |
 
-The best were the two of an idle machine with the last QEMU and a load of 7: 66 and 72 ms, 104 and 89 from outside. The guest can also
-stop for a moment while it is copied: up to 0.4 s in the last row, and once 1.2 s in the second one.
+The guest can also stop for a moment while it is copied: up to 0.4 s in the last row, and once 1.2 s in the second one.
 
 ### The firmware in one file
 
@@ -215,6 +258,33 @@ Crashes / copies:
 (8.2.2 is the package of Ubuntu 24.04, 1:8.2.2+ds-0ubuntu1.20. 11.1.4 was built from the source at
 download.qemu.org, with the signature of its release manager checked. Other versions, and the empty cells, were not
 tried.)
+
+## A fault of QEMU 8.2.0 to 8.2.2
+
+In those versions, a machine with several disks that is moved while it runs can **hang for ever, with its guest**. A mirror
+that waits for something that the guest wrote again keeps the disks of QEMU locked, and if another mirror begins or ends at that
+moment, each waits for the other. The version of Ubuntu 24.04 (1:8.2.2+ds-0ubuntu1.20) has it. It is what 8.2.3 corrects with
+["mirror: Don't call job_pause_point() under graph lock"](https://gitlab.com/qemu-project/qemu/-/commit/ae5a40e8581185654a667fbbf7e4adbc2a2a3e45).
+`crates/oxhive-vm/tests/tools/hang-mirror.py` shows it with QEMU alone: a guest that writes and two mirrors, one of them
+to a slow disk. Times that it hung:
+
+| | 8.2.2 | 11.1.4 |
+|---|---|---|
+| Start one after the other | **9 of 20** | 0 of 20 |
+| Create them paused, and then let all go | 0 of 20 | 0 of 20 |
+| Cancel both while they copy | **7 of 20** | 0 of 20 |
+| Stop the guest, and then cancel both | 0 of 20 | 0 of 20 |
+
+(KVM, load 1.3 to 3.7 on 6 processors. 11.1.4 was built from source.)
+
+So the mirrors are created paused with any version. Only with those three, and more than one disk, a move that is undone while the
+copy goes on also stops the guest for a moment: from 68 to 99 ms in the tests, with 40 ms of delay in the network, and the result says how long. While it copies, QEMU is
+not told that the other node went away, and an error pauses the copy instead of ending it, so that none ends before that. A
+package that corrected the fault without changing its number only pays that moment.
+
+If QEMU hangs all the same, the result says so. The disks here are whole, as after a power cut: stop the machine by force and start
+it again. Moving one disk to another location uses one mirror, and nothing else touches the disks meanwhile. Backups do
+not use mirrors.
 
 ## When a person decides
 

@@ -152,7 +152,7 @@ impl Manager {
             return Some("It has no disks in a shared storage location".into());
         }
         for (i, d) in vm.disks.iter().enumerate() {
-            let Some(p) = &d.place else { return Some(format!("Disk {i} is in the data folder of this node: move it to a storage location that other nodes also have")) };
+            let Some(p) = &d.place else { return Some(format!("Disk {i} is in the data folder of this node, which no other node sees: move it to a storage location that other nodes also have, such as a network folder")) };
             if self.storage.site(Some(&p.location)).is_ok_and(|s| s.is_pool()) {
                 return Some(format!("Disk {i} is a volume of an LVM or ZFS pool, which only this node has: move it to a folder that other nodes also have"));
             }

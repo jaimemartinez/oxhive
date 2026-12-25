@@ -577,6 +577,11 @@ What to try, before saving it.
 | `settings` | [DirectorySettings](#directorysettings) | Required. |
 | `person` | text | Somebody to look for, without their password. |
 
+### Disks
+
+- `stay`: Without copying them, or it does not move.
+- `copy`
+
 ### Edit
 
 | Field | Type | |
@@ -1361,6 +1366,7 @@ What system it carries, as far as its virtual processor has to know.
 |---|---|---|
 | `node` | text | Required. |
 | `location` | text or null |  |
+| `disks` | [Disks](#disks) or null |  |
 
 ### Template
 
@@ -1400,7 +1406,10 @@ What system it carries, as far as its virtual processor has to know.
 | `node` | text | Required. Fingerprint of the target. |
 | `limit_mib` | number or null | MiB per second; without limit by default. |
 | `patience_secs` | number or null | Seconds without getting closer to the end before giving up. |
+| `pause_ms` | number or null | The machine is only stopped if it is expected to be for less than these ms; 300 by default. |
+| `never_slow` | yes or no | Without slowing the machine down if it changes faster than it is copied: it gives up instead. |
 | `location` | text or null | Storage location of the target for its disks; none for its data folder. |
+| `disks` | [Disks](#disks) or null | Whether its disks are copied. If not said, they stay where they are if the target sees them too. |
 
 ### UpdateAt
 

@@ -732,6 +732,13 @@
         ],
         "type": "object"
       },
+      "Disks": {
+        "enum": [
+          "stay",
+          "copy"
+        ],
+        "type": "string"
+      },
       "Edit": {
         "properties": {
           "accept_risk": {
@@ -2819,6 +2826,16 @@
       },
       "Target": {
         "properties": {
+          "disks": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Disks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "location": {
             "type": [
               "string",
@@ -2913,6 +2930,17 @@
       },
       "Trip": {
         "properties": {
+          "disks": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Disks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether its disks are copied. If not said, they stay where they are if the target sees them too."
+          },
           "limit_mib": {
             "description": "MiB per second; without limit by default.",
             "minimum": 0,
@@ -2928,12 +2956,24 @@
               "null"
             ]
           },
+          "never_slow": {
+            "description": "Without slowing the machine down if it changes faster than it is copied: it gives up instead.",
+            "type": "boolean"
+          },
           "node": {
             "description": "Fingerprint of the target.",
             "type": "string"
           },
           "patience_secs": {
             "description": "Seconds without getting closer to the end before giving up.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pause_ms": {
+            "description": "The machine is only stopped if it is expected to be for less than these ms; 300 by default.",
             "minimum": 0,
             "type": [
               "integer",

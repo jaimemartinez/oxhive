@@ -59,7 +59,7 @@ mod vault;
 pub use brake::stand_guard;
 pub use host::Limits;
 pub use import::{NewImport, check_image_name};
-pub use migrate::Trip;
+pub use migrate::{Disks, Trip};
 pub use files::{Download, this_is_the_program};
 pub use retain::{OwnRule, Policy};
 pub use storage::free_space;

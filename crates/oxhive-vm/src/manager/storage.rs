@@ -23,7 +23,7 @@ pub(super) use volumes::tests::labs;
 
 const FOLDER: &str = "oxhive-disks";
 const MARK: &str = "oxhive-location.json";
-const PATIENCE: Duration = Duration::from_secs(15);
+pub(super) const PATIENCE: Duration = Duration::from_secs(15);
 /// Templates of templates of templates…
 const MAX_CHAIN: usize = 32;
 
@@ -279,6 +279,11 @@ impl Site {
 
     pub(super) fn root(&self) -> &Path {
         &self.spec.path
+    }
+
+    /// Where each server has its folder for disks.
+    pub(super) fn disks(&self) -> PathBuf {
+        self.spec.path.join(FOLDER)
     }
 
     pub(super) fn words(&self) -> String {
@@ -890,6 +895,16 @@ fn check_name(name: &str) -> Result<()> {
         return Err(Error::bad("Invalid name: up to 32 letters, digits, '.', '-' or '_', starting with a letter or digit"));
     }
     Ok(())
+}
+
+/// Those that a server that ended left beside this one (`migrate/stay.rs`).
+pub(super) fn forget_old_proofs(beside: &Path) {
+    let old = |f: &std::fs::DirEntry| f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 3600));
+    for f in beside.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+        if f.file_name().to_string_lossy().starts_with("move-") && old(&f) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
 }
 
 fn save_leftovers(data: &Path, list: &[(Spot, usize)]) -> anyhow::Result<()> {
