@@ -1,7 +1,7 @@
 //! What is given besides the access of each user: how it is kept, changed and looked at.
 
 use super::*;
-use crate::access::{self, Given, GroupOfPeople, Permission, Tagged, What};
+use crate::access::{self, Given, GroupOfPeople, Permission, SNAPSHOTS, Tagged, VolumeId, What};
 use crate::projects::ProjectLimits;
 use serde::Deserialize;
 use std::io::ErrorKind;
@@ -27,6 +27,26 @@ pub struct ProjectChange {
     /// Null to take them away.
     #[serde(deserialize_with = "Option::deserialize")]
     pub limits: Option<ProjectLimits>,
+    /// The most snapshots that each container keeps. Without it, as it was.
+    #[serde(default)]
+    pub snapshots: Option<u32>,
+}
+
+/// One project, with what counts for it.
+#[derive(Clone, Debug)]
+pub struct Project {
+    pub limits: ProjectLimits,
+    /// Machines and containers.
+    pub vms: BTreeSet<u32>,
+    pub volumes: BTreeSet<VolumeId>,
+    pub snapshots: u32,
+}
+
+/// What was accepted for some tag and is no longer there, as far as it is known now.
+#[derive(Clone, Debug, Default)]
+pub struct Lost {
+    pub boxes: BTreeSet<u32>,
+    pub volumes: BTreeSet<VolumeId>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -86,7 +106,9 @@ pub(super) fn load(file: &Path, users: &Users) -> Option<Table> {
 /// Two looks at the same give the same.
 fn revision(table: &Table, users: &Users) -> Result<String> {
     let access: Vec<_> = users.iter().map(|(n, u)| (n, &u.access, u.disabled)).collect();
-    Ok(digest(&serde_json::to_string(&(table, access))?)[..16].into())
+    // What goes to the file beside is not in the table when it is written.
+    let beside = (table.volumes.iter().collect::<Vec<_>>(), &table.snapshots);
+    Ok(digest(&serde_json::to_string(&(table, beside, access))?)[..16].into())
 }
 
 impl State {
@@ -108,6 +130,9 @@ impl State {
 
     /// Before the name can be of somebody else. With a damaged file nothing is given to anybody.
     pub(super) fn forget_person(&mut self, file: &Path, name: &str) -> Result<()> {
+        if let Some(f) = &self.on_gone {
+            f(name)?;
+        }
         if !self.table.as_ref().is_some_and(|t| t.names_person(name)) {
             return Ok(());
         }
@@ -123,7 +148,12 @@ impl Change {
         match (self.role, self.group, self.person, self.project) {
             (Some(r), None, None, None) => table.set_role(&r.name, r.permissions)?,
             (None, Some(g), None, None) => table.set_group(&g.name, g.to, users)?,
-            (None, None, None, Some(p)) => table.set_project(&p.tag, p.limits)?,
+            (None, None, None, Some(p)) => {
+                table.set_project(&p.tag, p.limits)?;
+                if let Some(most) = p.snapshots.filter(|_| table.projects.contains_key(&p.tag)) {
+                    table.set_snapshots(&p.tag, most)?;
+                }
+            }
             (None, None, Some(p), None) => {
                 if let Some(access) = p.access {
                     user(users, &p.name)?.access = access;
@@ -140,11 +170,19 @@ impl Change {
 }
 
 impl Auth {
-    /// What there is, for whoever decides it. `tagged` are the machines with each tag now.
-    pub fn grants(&self, tagged: &Tagged) -> Result<Value> {
+    /// What there is, for whoever decides it. `tagged` is what has each tag now.
+    pub fn grants(&self, tagged: &Tagged, lost: &Lost) -> Result<Value> {
         let s = self.state();
         let Some(t) = &s.table else { return Ok(json!({ "damaged": true })) };
-        let tags = t.tags.iter().map(|(tag, l)| json!({ "tag": tag, "machines": l, "waiting": tagged.get(tag).map(|now| now - l).unwrap_or_default() }));
+        let names = |l: &BTreeSet<VolumeId>| l.iter().map(|v| v.0.clone()).collect::<Vec<_>>();
+        let tags = t.tags.iter().map(|(tag, l)| {
+            let volumes = t.volumes.get(tag).cloned().unwrap_or_default();
+            json!({
+                "tag": tag, "machines": l, "waiting": tagged.vms.get(tag).map(|now| now - l).unwrap_or_default(),
+                "volumes": names(&volumes), "volumes_waiting": names(&tagged.volumes.get(tag).map(|now| now - &volumes).unwrap_or_default()),
+                "missing": { "containers": l & &lost.boxes, "volumes": names(&(&volumes & &lost.volumes)) },
+            })
+        });
         Ok(json!({
             "damaged": false, "lost": later::in_words(&t.apart.lost), "lost_unread": t.apart.damaged, "roles": t.roles_view(), "groups": t.groups, "people": t.people, "projects": t.projects, "tags": tags.collect::<Vec<_>>(),
             "permissions": access::CATALOGUE.iter().map(|a| json!({ "id": a.permission, "of": a.of, "text": a.text, "least": a.least })).collect::<Vec<_>>(),
@@ -165,7 +203,7 @@ impl Auth {
         let table = table.ok_or_else(|| Error::conflict("access.json is damaged"))?;
         let (mut new_users, mut new) = (users.clone(), table.clone());
         change.apply(&mut new, &mut new_users, tagged)?;
-        let begins: Vec<_> = new.tags.iter().filter(|(t, _)| !table.tags.contains_key(*t)).map(|(t, l)| json!({ "tag": t, "machines": l })).collect();
+        let begins: Vec<_> = new.tags.iter().filter(|(t, _)| !table.tags.contains_key(*t)).map(|(t, l)| json!({ "tag": t, "machines": l, "volumes": new.volumes.get(t).into_iter().flatten().map(|v| &v.0).collect::<Vec<_>>() })).collect();
         Ok(json!({ "people": access::preview((&users, &table), (&new_users, &new), machines), "tags": begins, "seen": revision(&new, &new_users)? }))
     }
 
@@ -182,11 +220,23 @@ impl Auth {
         })
     }
 
-    /// The limits of each project and the machines that count for it.
-    pub fn projects(&self) -> BTreeMap<String, (ProjectLimits, BTreeSet<u32>)> {
+    /// The limits of each project and what counts for it.
+    pub fn projects(&self) -> BTreeMap<String, Project> {
         let s = self.state();
         let Some(t) = &s.table else { return BTreeMap::new() };
-        t.projects.iter().map(|(tag, l)| (tag.clone(), (l.clone(), t.tags.get(tag).cloned().unwrap_or_default()))).collect()
+        t.projects.iter().map(|(tag, l)| (tag.clone(), Project {
+            limits: l.clone(),
+            vms: t.tags.get(tag).cloned().unwrap_or_default(),
+            volumes: t.volumes.get(tag).cloned().unwrap_or_default(),
+            snapshots: t.snapshots.get(tag).copied().unwrap_or(SNAPSHOTS),
+        })).collect()
+    }
+
+    /// The containers and volumes accepted for some tag.
+    pub fn accepted(&self) -> (BTreeSet<u32>, BTreeSet<VolumeId>) {
+        let s = self.state();
+        let Some(t) = &s.table else { return Default::default() };
+        (t.tags.values().flatten().copied().filter(|id| oxhive_box::proto::is_box(*id)).collect(), t.volumes.values().flatten().cloned().collect())
     }
 
     /// What changes the size of a project does it with this held.
@@ -194,13 +244,60 @@ impl Auth {
         self.turns.lock().unwrap().entry(tag.into()).or_default().clone()
     }
 
-    /// Accepts machines that have a tag that gives access.
-    pub fn accept_tag(&self, tag: &str, machines: &BTreeSet<u32>, tagged: &Tagged) -> Result<()> {
-        if let Some(id) = machines.iter().find(|id| !tagged.get(tag).is_some_and(|l| l.contains(id))) {
-            return Err(Error::bad(format!("Machine {id} does not have that tag")));
+    /// Accepts machines, containers and volumes that have a tag that gives access.
+    pub fn accept_tag(&self, tag: &str, machines: &BTreeSet<u32>, volumes: &BTreeSet<String>, tagged: &Tagged) -> Result<()> {
+        if let Some(id) = machines.iter().find(|id| !tagged.vms.get(tag).is_some_and(|l| l.contains(id))) {
+            let what = if oxhive_box::proto::is_box(*id) { "Container" } else { "Machine" };
+            return Err(Error::bad(format!("{what} {id} does not have that tag")));
+        }
+        let these: BTreeSet<VolumeId> = tagged.volumes.get(tag).into_iter().flatten().filter(|v| volumes.contains(&v.0)).cloned().collect();
+        if let Some(name) = volumes.iter().find(|n| !these.iter().any(|v| v.0 == **n)) {
+            return Err(Error::bad(format!("The volume {} does not have that tag", name.escape_debug())));
         }
         self.state().edit_table(&self.table_file, |t, _| {
             t.tags.get_mut(tag).ok_or_else(|| Error::not_found("That tag gives access to nobody"))?.extend(machines);
+            these.iter().for_each(|v| t.accept_volume(v, &[tag.into()]));
+            Ok(())
+        })
+    }
+
+    /// Takes out of a tag what is no longer there. Until a person says so it goes on being accepted, because it
+    /// may come back, and what it has is not known.
+    pub fn forget_lost(&self, tag: &str, lost: &Lost) -> Result<()> {
+        self.state().edit_table(&self.table_file, |t, _| {
+            let l = t.tags.get_mut(tag).ok_or_else(|| Error::not_found("That tag gives access to nobody"))?;
+            let before = l.len() + t.volumes.get(tag).map_or(0, BTreeSet::len);
+            l.retain(|id| !lost.boxes.contains(id));
+            let mut left = l.len();
+            if let Some(v) = t.volumes.get_mut(tag) {
+                v.retain(|v| !lost.volumes.contains(v));
+                left += v.len();
+            }
+            t.volumes.retain(|_, l| !l.is_empty());
+            if left == before { Err(Error::conflict("Nothing of that tag is missing now")) } else { Ok(()) }
+        })
+    }
+
+    /// Before a volume loses its other tags.
+    pub fn untag_volume(&self, id: &VolumeId, left: &[String]) -> Result<()> {
+        let mut s = self.state();
+        if s.table.is_none() {
+            return Ok(());
+        }
+        s.edit_table(&self.table_file, |t, _| {
+            t.untag_volume(id, left);
+            Ok(())
+        })
+    }
+
+    /// After somebody who gives access put these tags on a volume.
+    pub fn accept_volume(&self, id: &VolumeId, tags: &[String]) -> Result<()> {
+        let mut s = self.state();
+        if tags.is_empty() || s.table.is_none() {
+            return Ok(());
+        }
+        s.edit_table(&self.table_file, |t, _| {
+            t.accept_volume(id, tags);
             Ok(())
         })
     }
@@ -229,8 +326,8 @@ impl Auth {
         })
     }
 
-    /// When starting: what a machine lost while nobody looked is not given.
-    pub fn settle_tags(&self, now: &BTreeMap<u32, Vec<String>>) -> Result<()> {
+    /// When starting: what a machine or a volume lost while nobody looked is not given.
+    pub fn settle_tags(&self, now: &BTreeMap<u32, Vec<String>>, volumes: &BTreeMap<VolumeId, Vec<String>>) -> Result<()> {
         let mut s = self.state();
         if s.table.is_none() {
             return Ok(());
@@ -242,6 +339,9 @@ impl Auth {
                 if let Some(tags) = now.get(&id) {
                     t.untag(id, tags);
                 }
+            }
+            for (id, tags) in volumes {
+                t.untag_volume(id, tags);
             }
             Ok(())
         })

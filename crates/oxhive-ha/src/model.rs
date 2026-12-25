@@ -70,6 +70,18 @@ pub struct Machine {
     /// Until another node begins to start it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<Left>,
+    /// The last start was refused because another one has its disks open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<Locked>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Locked {
+    /// The server may still keep the lock of a node that failed.
+    Waiting,
+    /// For too long to be that.
+    Long,
 }
 
 /// The node where it was. It goes on there if it still runs and there is no longer a reason to switch it off.
@@ -114,7 +126,16 @@ pub struct Listed {
     pub name: String,
     pub cpu: u64,
     pub memory_mib: u64,
+    /// What it was guaranteed: 100 is one processor. Versions from before this do not say it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cpu_guaranteed: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub memory_guaranteed: u64,
     pub running: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What each node tells the others about itself.

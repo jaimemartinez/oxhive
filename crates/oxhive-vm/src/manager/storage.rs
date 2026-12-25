@@ -119,6 +119,10 @@ pub(super) struct Storage {
     cleaning: tokio::sync::Mutex<()>,
     /// What the last periodic look found.
     seen: Mutex<Vec<Value>>,
+    /// Where systemd lets this service write, if it says so, and when it was asked.
+    given: Mutex<Option<(Instant, Option<Vec<PathBuf>>)>>,
+    /// Why nothing can be written in the data folder.
+    unwritable: Mutex<Option<String>>,
     /// Where the volumes module is.
     socket: volumes::Socket,
 }
@@ -152,6 +156,64 @@ pub(crate) async fn aside<T: Send + 'static>(limit: Duration, f: impl FnOnce() -
     std::thread::spawn(move || drop(tx.send(f())));
     tokio::time::timeout(limit, rx).await.ok()?.ok()
 }
+
+/// When to empty a file that is deleted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum When {
+    /// For one that is written down as no longer needed: if we die in between, an empty one is left, and it is cleaned.
+    Before,
+    /// For one that has only its name to say what it is: it is never seen empty.
+    After,
+    Never,
+}
+
+/// Deletes a file and has its space back at once. The kernel keeps the files that a confined program was allowed
+/// to touch for as long as it runs, also after it closes them and they have no name: so they are emptied.
+/// Only if this is its one name and nobody has it open. Otherwise it is only deleted, as always.
+pub(crate) fn discard(file: &Path, empty: When) -> std::io::Result<()> {
+    let last = Some(empty).filter(|w| *w != When::Never).and_then(|_| last_name(file));
+    if empty == When::Before {
+        last.iter().for_each(|f| clear(f, 1));
+    }
+    std::fs::remove_file(file)?;
+    last.iter().for_each(|f| clear(f, 0));
+    Ok(())
+}
+
+/// The same for a folder with disks. Those that stay without a name are emptied.
+pub(super) fn remove_folder(dir: &Path) -> std::io::Result<()> {
+    let disks: Vec<File> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path())
+        .filter(|f| f.extension().is_some_and(|x| x == "qcow2")).filter_map(|f| last_name(&f)).collect();
+    let done = std::fs::remove_dir_all(dir);
+    disks.iter().for_each(|f| clear(f, 0));
+    done
+}
+
+/// Open, if it is a file with no other name and the one that is there.
+#[cfg(target_os = "linux")]
+fn last_name(file: &Path) -> Option<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let f = File::options().read(true).write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file).ok()?;
+    let (is, there) = (f.metadata().ok()?, std::fs::symlink_metadata(file).ok()?);
+    (is.is_file() && is.nlink() == 1 && (is.dev(), is.ino()) == (there.dev(), there.ino())).then_some(f)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn last_name(_: &Path) -> Option<File> {
+    None
+}
+
+/// Unless it has another number of names, or somebody has it open.
+#[cfg(target_os = "linux")]
+fn clear(file: &File, names: u64) {
+    use std::os::unix::fs::MetadataExt;
+    if file.metadata().is_ok_and(|m| m.nlink() == names && m.len() > 0) && crate::confine::sys::hold_alone(file).is_ok() {
+        let _ = file.set_len(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clear(_: &File, _: u64) {}
 
 /// Free and total bytes for us in the file system of `path`.
 pub(super) fn space(path: &Path) -> anyhow::Result<(u64, u64)> {
@@ -193,6 +255,8 @@ pub(crate) fn sync_folder(file: &Path) -> std::io::Result<()> {
     // Windows has no such thing; writing out the file also writes out the journal of the drive.
     #[cfg(not(unix))]
     let _ = File::options().write(true).open(file).and_then(|f| f.sync_all());
+    #[cfg(test)]
+    super::migrate::tests::power::folder(file.parent().unwrap_or(Path::new("/")));
     Ok(())
 }
 
@@ -247,9 +311,50 @@ pub(crate) fn mount_of(mounts: &str, path: &Path) -> Option<(String, String)> {
     best.map(|(_, kind, options)| (kind, options))
 }
 
+/// Whether its locks are kept by a server or by several nodes, and one that fails may leave its own there for a while.
+pub(super) fn locked_by_others_too(path: &Path) -> bool {
+    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| mount_of(&m, path).is_some_and(|(kind, options)| keeps_locks(&kind, &options)))
+}
+
+fn keeps_locks(kind: &str, options: &str) -> bool {
+    ["nfs", "nfs4", "cifs", "smb3", "ceph", "fuse.glusterfs", "ocfs2", "gfs2"].contains(&kind) && !private_locks(kind, options)
+}
+
 /// Locks that stay in this computer: another one would not see them.
 fn private_locks(kind: &str, options: &str) -> bool {
     kind.starts_with("nfs") && options.split(',').any(|o| ["nolock", "local_lock=all", "local_lock=posix"].contains(&o))
+}
+
+/// Why no other node may use a location, after its name.
+pub(super) const NFS3: &str = "is mounted with NFS 3: its server may not say that another node has a disk open, and two nodes could write to it at once. Mount it with NFS 4, or connect it from Storage as a network drive";
+
+/// Also by a link. It may take as long as the drive.
+fn is_nfs3(path: &Path) -> bool {
+    crate::nfs::is_on_nfs3(path) || std::fs::canonicalize(path).is_ok_and(|p| crate::nfs::is_on_nfs3(&p))
+}
+
+pub(super) async fn on_nfs3(path: &Path) -> bool {
+    let path = path.to_path_buf();
+    // One that does not answer says so by itself.
+    aside(PATIENCE, move || is_nfs3(&path)).await.unwrap_or(false)
+}
+
+/// Another Oxhive has its folder in one of NFS 3.
+fn alone(path: &Path, server: &str) -> anyhow::Result<()> {
+    if !is_nfs3(path) {
+        return Ok(());
+    }
+    let inside = path.join(FOLDER);
+    let all = match std::fs::read_dir(&inside) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r.and_then(|l| l.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>()),
+    };
+    // Not to see who else is there is not to be alone.
+    let all = all.with_context(|| format!("that folder {NFS3}. Whether another Oxhive uses it is not known, because {} cannot be read", inside.display()))?;
+    if let Some(o) = all.iter().find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != server)) {
+        anyhow::bail!("another Oxhive already has its disks in that folder, which {NFS3}. If that Oxhive does not exist any more and nobody needs those disks, delete {}", o.display());
+    }
+    Ok(())
 }
 
 /// What was asked for disk `i`: one for each, one for all, or nothing.
@@ -275,16 +380,23 @@ pub(super) struct Fault {
     pub(super) failed: bool,
     /// It did the same right after resuming: QEMU has to open the disk again, and that is a new start.
     pub(super) again: bool,
+    /// Numbers of the disks that were moved while it was paused: what QEMU says of them is of where they were.
+    pub(super) moved: Vec<usize>,
 }
 
 /// `again`: it was resumed a moment ago after an error like this one.
-pub(super) fn fault(vm: &Vm, blocks: &Value, again: bool) -> Option<Fault> {
+pub(super) fn fault(vm: &Vm, blocks: &Value, again: bool, moved: Vec<usize>) -> Option<Fault> {
     let status = |i: usize| blocks.as_array()?.iter().find(|b| b["device"] == qemu::disk_name(vm, i))?["io-status"].as_str();
-    let found = |wanted: &str| vm.disks.iter().enumerate().find(|(i, _)| status(*i) == Some(wanted)).map(|(i, d)| (vm.number(i), d));
+    let all = |wanted: &'static str| vm.disks.iter().enumerate().filter(move |(i, _)| status(*i) == Some(wanted)).map(move |(i, d)| (vm.number(i), d));
+    let found = |wanted| all(wanted).find(|(n, _)| !moved.contains(n));
     let place = |d: &Disk| in_words(d.place.as_ref().map(|p| p.location.as_str()));
     if let Some((i, d)) = found("nospace") {
         let text = format!("Paused: there is no space left in {} for disk {i}. Nothing was lost. Free some space there, or move the disk to another location, and then resume the machine", place(d));
-        return Some(Fault { text, failed: false, again: false });
+        return Some(Fault { text, failed: false, again: false, moved });
+    }
+    if found("failed").is_none() && let Some((i, d)) = all("nospace").chain(all("failed")).next() {
+        let text = format!("Paused: disk {i} is already in its new place, {}. Nothing was lost. Resume the machine and it goes on", place(d));
+        return Some(Fault { text, failed: false, again: false, moved });
     }
     let which = found("failed").map_or("one of its drives".into(), |(i, d)| format!("the drive of disk {i}, in {},", place(d)));
     // An NFS server that forgot the locks of an open file gives an error for ever, also when it is back.
@@ -293,7 +405,7 @@ pub(super) fn fault(vm: &Vm, blocks: &Value, again: bool) -> Option<Fault> {
     } else {
         format!("Paused: {which} returned an error. Nothing is lost while it is paused. Check that drive and its connection, and then resume the machine: it tries again. If the drive forgot this machine meanwhile, that does not work, and it has to be stopped and started")
     };
-    Some(Fault { text, failed: true, again })
+    Some(Fault { text, failed: true, again, moved })
 }
 
 impl Site {
@@ -461,6 +573,8 @@ impl Storage {
             leftovers: Mutex::new(leftovers.into_iter().map(|s| (s, 0)).collect()),
             cleaning: Default::default(),
             seen: Default::default(),
+            given: Default::default(),
+            unwritable: Default::default(),
         })
     }
 
@@ -483,7 +597,7 @@ impl Storage {
     }
 
     /// The location a file is in, by its path alone.
-    fn site_of(&self, file: &Path) -> Arc<Site> {
+    pub(super) fn site_of(&self, file: &Path) -> Arc<Site> {
         let sites = self.sites();
         sites.iter().skip(1).find(|s| file.starts_with(&s.spec.path)).unwrap_or(&sites[0]).clone()
     }
@@ -612,6 +726,12 @@ impl Manager {
             }
         }
         Ok(None)
+    }
+
+    /// Free space beside a file, and whether its location is filling up.
+    pub(super) async fn room_beside(&self, file: &Path) -> Result<(u64, bool)> {
+        let s = self.storage.site_of(file).probe(&self.storage.server, vec![]).await.map_err(|e| Error::conflict(capital(&format!("{e:#}"))))?;
+        Ok((s.free, is_low(&s)))
     }
 
     pub(super) fn words_of(&self, file: &Path) -> String {
@@ -764,6 +884,48 @@ impl Manager {
         Ok(())
     }
 
+    /// Whether some disk of a machine is made from this file. Nothing if it cannot be known now.
+    async fn is_base(&self, file: &Path) -> Option<bool> {
+        if self.unsure_of_disks().is_some() {
+            return None;
+        }
+        let mut disks = vec![];
+        for e in self.entries() {
+            let vm = e.vm();
+            for (n, d) in vm.every_disk() {
+                // In a location it is written down whether it is linked, and there it may be absent.
+                let linked = d.place.as_ref().map(|p| p.base.is_some());
+                if linked != Some(false) {
+                    disks.push((self.file_of(vm.id, n, d).ok()?, linked.is_some()));
+                }
+            }
+        }
+        let file = normal(file);
+        aside(PATIENCE, move || {
+            let mut sure = true;
+            for (disk, elsewhere) in disks {
+                match template::backing(&disk) {
+                    Ok(b) if b.as_ref().is_some_and(|b| normal(b) == file) => return Some(true),
+                    Err(e) if elsewhere || e.kind() != std::io::ErrorKind::NotFound => sure = false,
+                    _ => {}
+                }
+            }
+            sure.then_some(false)
+        }).await.flatten()
+    }
+
+    /// When to empty a file that no machine has. Nothing if it has to stay.
+    async fn emptied(&self, file: &Path) -> Option<When> {
+        match self.is_base(file).await {
+            Some(true) => {
+                eprintln!("Warning: {} is not deleted: the disk of another machine is made from it", file.display());
+                None
+            }
+            Some(false) => Some(When::Before),
+            None => Some(When::Never),
+        }
+    }
+
     /// Deletes the files that no machine has and nobody is using. What cannot be deleted now
     /// stays on the list.
     pub(super) async fn clean_leftovers(&self) {
@@ -777,7 +939,8 @@ impl Manager {
                 continue;
             }
             // QEMU may still have open either of the two files of a move that is not settled.
-            if self.entries().iter().any(|e| self.in_disk_move(e.vm().id, &spot)) || self.being_given().contains(&spot) || self.is_awaited(&spot) {
+            let moving = || self.entries().iter().any(|e| self.in_disk_move(e.vm().id, &spot)) || self.being_given().contains(&spot) || self.is_awaited(&spot);
+            if moving() {
                 continue;
             }
             let has = |v: Vm| Self::spots_of(&v).any(|s| s == spot);
@@ -785,13 +948,19 @@ impl Manager {
             // If it does not end well, it has to be deleted after all.
             let awaited = || self.arriving().into_iter().chain(self.set_aside()).any(has);
             let Some(location) = &spot.location else {
-                let parts: PathBuf = spot.file.split('/').collect();
+                let file = self.data.join(spot.file.split('/').collect::<PathBuf>());
+                // Nothing to look for if a machine has it: it only goes off the list.
+                let Some(empty) = (if taken() { Some(When::Never) } else { self.emptied(&file).await }) else { continue };
+                // It was some time ago.
+                if moving() {
+                    continue;
+                }
                 // These names are used again, so nobody may take this one while it is deleted.
                 let list = self.storage.leftovers.lock().unwrap();
                 if list.iter().any(|(s, uses)| *s == spot && *uses > 0) || !taken() && awaited() {
                     continue;
                 }
-                match if taken() { Ok(()) } else { std::fs::remove_file(self.data.join(parts)) } {
+                match if taken() { Ok(()) } else { discard(&file, empty) } {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("Warning: could not delete {}, which is no longer needed: {e}", spot.file),
                     _ => done.push(spot),
                 }
@@ -807,7 +976,12 @@ impl Manager {
             let Ok(site) = self.ready(Some(location)).await else { continue };
             let file = site.file(&spot.file);
             let shown = file.display().to_string();
-            match site.remove(file).await {
+            let Some(empty) = (if is_volume(&file) { Some(When::Never) } else { self.emptied(&file).await }) else { continue };
+            // It was some time ago.
+            if moving() || taken() || awaited() {
+                continue;
+            }
+            match site.remove(file, empty).await {
                 Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("Warning: could not delete {shown}, which is no longer needed: {e}"),
                 Some(_) => done.push(spot),
                 None => {}
@@ -844,13 +1018,24 @@ impl Manager {
         }
         let data = std::fs::canonicalize(&self.data)?;
         let (folder, server) = (path.clone(), self.storage.server.clone());
-        let marked = aside(PATIENCE * 2, move || mark(&folder, &server, &data)).await;
+        self.given_for_ever(&path).await?;
+        let marked = aside(PATIENCE * 2, move || alone(&folder, &server).and_then(|()| mark(&folder, &server, &data))).await;
         let id = marked.ok_or_else(|| Error::conflict("That folder does not answer. If it is a network drive, check the connection"))?.map_err(|e| Error::bad(capital(&format!("{e:#}"))))?;
         // The same drive, mounted somewhere else.
         if let Some(s) = sites.iter().find(|s| s.spec.id == id) {
             return part_of(&s.spec.name);
         }
         self.keep_location(Spec { name: name.into(), path, id, pool: None, safe_writes: Default::default() }).await
+    }
+
+    /// It could be written now, and not after this node starts again.
+    async fn given_for_ever(&self, path: &Path) -> Result<()> {
+        let given = crate::confined::given().await;
+        *self.storage.given.lock().unwrap() = Some((Instant::now(), given.clone()));
+        if is_left_out(given, path).await {
+            return Err(Error::conflict(format!("The service of Oxhive may not write in that folder once it starts again, so its machines would stop working. {}. Then add the location again. A network drive that is connected from this page does not need it", missing_line(path))));
+        }
+        Ok(())
     }
 
     async fn keep_location(&self, spec: Spec) -> Result<()> {
@@ -943,6 +1128,15 @@ impl Manager {
         self.storage.seen.lock().unwrap().clone()
     }
 
+    async fn given_lately(&self) -> Option<Vec<PathBuf>> {
+        if let Some((_, g)) = self.storage.given.lock().unwrap().as_ref().filter(|(t, _)| t.elapsed() < Duration::from_secs(30)) {
+            return g.clone();
+        }
+        let given = crate::confined::given().await;
+        *self.storage.given.lock().unwrap() = Some((Instant::now(), given.clone()));
+        given
+    }
+
     async fn describe_site(&self, site: &Arc<Site>, vms: &[Vm], mounts: &str) -> Value {
         let mine = |d: &Disk| d.place.as_ref().map(|p| p.location.as_str()) == site.name();
         let disks: Vec<(&Vm, usize, &Disk)> = vms.iter().flat_map(|v| v.every_disk().filter(|(_, d)| mine(d)).map(move |(n, d)| (v, n, d))).collect();
@@ -974,8 +1168,11 @@ impl Manager {
         // What the disks could still ask for beyond what there is.
         let short = promised.saturating_sub(written).saturating_sub(space.free);
         let mut warnings = space.notes.clone();
+        if site.name().is_none() && let Some(e) = &*self.storage.unwritable.lock().unwrap() {
+            warnings.push(format!("Nothing can be saved in the data folder: {e}. Until there is space, machines, settings, people and permissions cannot be changed, and what is done is not written in the audit log. The machines that are running go on until they need more disk"));
+        }
         if is_low(&space) {
-            warnings.push(format!("Only {} GiB are free. When it fills up, the machines that write there are paused until there is space", space.free >> 30));
+            warnings.push(format!("Only {} are free. When it fills up, the machines that write there are paused until there is space", size(space.free)));
             warnings.extend(self.no_room_in(&site.words()));
         }
         for ((v, i, d), _) in disks.iter().zip(&space.files).filter(|(_, f)| f.is_none()) {
@@ -983,6 +1180,11 @@ impl Manager {
         }
         if site.loose.load(Ordering::Relaxed) || kind.zip(options).is_some_and(|(k, o)| private_locks(&k, &o)) {
             warnings.push("It is mounted without locks that other computers can see, so nothing stops two of them from using the same disk at once. Mount it without nolock".into());
+        } else if on_nfs3(&site.spec.path).await {
+            warnings.push(format!("It {NFS3}. Until then its machines cannot move to another node without their disks, nor start there if this one fails"));
+        }
+        if site.name().is_some() && site.spec.pool.is_none() && is_left_out(self.given_lately().await, &site.spec.path).await {
+            warnings.push(format!("The service of Oxhive may not write there once it starts again, and its machines would stop working. {}", missing_line(&site.spec.path)));
         }
         if nfs {
             warnings.extend(site.safe_writes.lock().unwrap().warning().map(String::from));
@@ -997,7 +1199,17 @@ impl Manager {
     /// Finishes what could not be finished before, and writes down what is wrong with the locations.
     pub async fn watch_storage(self: Arc<Self>) {
         let mut known: HashMap<String, String> = HashMap::new();
+        let mut trying = None;
         loop {
+            // A drive that hangs has one thread waiting, not one more each minute.
+            let mut one = trying.take().unwrap_or_else(|| {
+                let data = self.data.clone();
+                tokio::task::spawn_blocking(move || try_to_write(&data).err().map(|e| e.to_string()))
+            });
+            match tokio::time::timeout(Duration::from_secs(10), &mut one).await {
+                Ok(r) => *self.storage.unwritable.lock().unwrap() = r.unwrap_or(None),
+                Err(_) => trying = Some(one),
+            }
             for e in self.entries() {
                 // A busy machine takes care of itself.
                 if self.has_disk_move(e.vm().id)
@@ -1042,6 +1254,15 @@ pub(super) fn forget_old_proofs(beside: &Path) {
     }
 }
 
+/// The free space does not say it all: with a pool behind, it may be the pool that is full.
+fn try_to_write(data: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let file = data.join(".room");
+    let done = std::fs::File::create(&file).and_then(|mut f| f.write_all(&[b'x'; 4096]).and_then(|()| f.sync_all()));
+    let _ = std::fs::remove_file(file);
+    done
+}
+
 fn save_leftovers(data: &Path, list: &[(Spot, usize)]) -> anyhow::Result<()> {
     let spots: Vec<&Spot> = list.iter().map(|(s, _)| s).collect();
     write_atomic(&data.join("leftovers.json"), &serde_json::to_vec(&spots)?)
@@ -1055,9 +1276,35 @@ fn enough(s: &Space) -> u64 {
     (s.total / 10).clamp(2 << 30, 50 << 30)
 }
 
+/// As the alerts write it.
+pub(super) fn size(bytes: u64) -> String {
+    let (mut n, mut unit) = (bytes as f64, 0);
+    while n >= 1024.0 && unit < 4 {
+        n /= 1024.0;
+        unit += 1;
+    }
+    let digits = usize::from(unit > 2 && n < 100.0);
+    format!("{n:.digits$} {}", ["B", "KiB", "MiB", "GiB", "TiB"][unit])
+}
+
 pub(super) fn capital(text: &str) -> String {
     let mut c = text.chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// With the place of its drive: with a folder inside, one that is pulled out and connected again would not be seen.
+fn missing_line(path: &Path) -> String {
+    crate::confined::cure(&mounts::drive_of(path).unwrap_or_else(|| path.into()))
+}
+
+async fn is_left_out(given: Option<Vec<PathBuf>>, path: &Path) -> bool {
+    #[cfg(test)]
+    if path.join("not-given").exists() {
+        return true;
+    }
+    let (Some(given), path) = (given, path.to_path_buf()) else { return false };
+    // One that does not answer says so by itself.
+    aside(PATIENCE, move || crate::confined::is_left_out(&given, &path)).await.unwrap_or(false)
 }
 
 /// Prepares a folder as a location, or recognises one that already is. Returns its identity.
@@ -1069,8 +1316,9 @@ fn mark(path: &Path, server: &str, data: &Path) -> anyhow::Result<String> {
     let file = path.join(MARK);
     match File::options().write(true).create_new(true).open(&file) {
         Ok(mut f) => {
-            f.write_all(&serde_json::to_vec(&Mark { id: crate::auth::random_hex(12)? })?)?;
-            f.sync_all()?;
+            let id = serde_json::to_vec(&Mark { id: crate::auth::random_hex(12)? })?;
+            // After an error the system would say later that the drive has it.
+            f.write_all(&id).and_then(|_| f.sync_all()).inspect_err(|_| drop(std::fs::remove_file(&file)))?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e).context("nothing can be written in that folder"),
@@ -1178,6 +1426,12 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_node_that_fails_leaves_locks_only_in_what_others_keep() {
+        assert!(keeps_locks("nfs4", "rw,vers=4.2") && keeps_locks("nfs", "rw,vers=3") && keeps_locks("cifs", "rw"));
+        assert!(!keeps_locks("nfs", "rw,vers=3,nolock") && !keeps_locks("ext4", "rw") && !keeps_locks("tmpfs", "rw"));
+    }
+
+    #[test]
     fn understands_the_mounts_of_linux() {
         let text = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
             40 22 0:35 / /mnt/my\\040nas rw shared:2 master:1 - nfs4 host:/x rw,vers=4.2,hard,local_lock=none\n\
@@ -1199,6 +1453,7 @@ pub(super) mod tests {
         assert!(low(9, 100) && !low(11, 100));
         assert!(!low(60, 10_000) && low(40, 10_000), "large drives do not need a tenth free");
         assert!(low(1, 5) && !low(3, 5));
+        assert_eq!([size(407 << 20), size(9 << 30)], ["407 MiB", "9.0 GiB"]);
         assert_eq!(normal(Path::new("/a/b/../c/./d")), Path::new("/a/c/d"));
     }
 
@@ -1207,7 +1462,8 @@ pub(super) mod tests {
         let vm: Vm = serde_json::from_value(json!({ "id": 100, "settings": { "name": "a", "cores": 1, "memory_mib": 64 },
             "disks": [{ "size_gib": 1 }, { "size_gib": 1, "place": { "location": "nas", "file": "x/y.qcow2" } }] })).unwrap();
         let blocks = |a: &str, b: &str| json!([{ "device": "cd" }, { "device": "disk1", "io-status": b }, { "device": "disk0", "io-status": a }]);
-        let fault = |blocks: &Value, again| fault(&vm, blocks, again).map(|f| (f.text, f.failed, f.again)).unwrap();
+        let moved = |blocks: &Value, moved: &[usize]| fault(&vm, blocks, false, moved.to_vec()).map(|f| (f.text, f.failed)).unwrap();
+        let fault = |blocks: &Value, again| fault(&vm, blocks, again, vec![]).map(|f| (f.text, f.failed, f.again)).unwrap();
         let (full, failed, again) = fault(&blocks("ok", "nospace"), true);
         assert!(!failed && !again, "more space cures it, however many times it was resumed");
         assert!(full.contains("no space left in location nas for disk 1") && full.contains("resume"), "{full}");
@@ -1216,6 +1472,83 @@ pub(super) mod tests {
         let (second, failed, again) = fault(&blocks("failed", "ok"), true);
         assert!(failed && again && second.contains("stopped by force and started") && second.contains("not written yet is lost") && !second.contains("tries again"), "{second}");
         assert!(fault(&Value::Null, false).0.contains("one of its drives"));
+        // QEMU says the same of a disk that was moved until it is resumed.
+        for why in ["nospace", "failed"] {
+            let (text, failed) = moved(&blocks("ok", why), &[1]);
+            assert!(!failed && text.contains("disk 1 is already in its new place, location nas") && text.contains("Resume the machine"), "{text}");
+        }
+        assert!(moved(&blocks("nospace", "nospace"), &[1]).0.contains("no space left in the data folder for disk 0"), "the other one is still where it was");
+        assert!(moved(&blocks("failed", "nospace"), &[1]).0.contains("disk 0, in the data folder, returned an error"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empties_only_what_nobody_else_has() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = Folder(std::env::temp_dir().join(format!("oxhive-empty-{}", crate::auth::random_hex(6).unwrap())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let (file, other) = (dir.0.join("disk-0.qcow2"), dir.0.join("other"));
+        let make = || std::fs::write(&file, vec![1; 1 << 20]).unwrap();
+        for when in [When::Before, When::After] {
+            make();
+            let seen = watched(&file);
+            discard(&file, when).unwrap();
+            let left = seen.metadata().unwrap();
+            assert_eq!((file.exists(), left.nlink(), left.len()), (false, 0, 0), "{when:?}");
+            // Another name of the same file.
+            make();
+            std::fs::hard_link(&file, &other).unwrap();
+            discard(&file, when).unwrap();
+            assert_eq!((file.exists(), std::fs::metadata(&other).unwrap().len()), (false, 1 << 20));
+            // Only the link goes.
+            symlink(&other, &file).unwrap();
+            discard(&file, when).unwrap();
+            assert_eq!((file.exists(), std::fs::metadata(&other).unwrap().len()), (false, 1 << 20));
+            std::fs::remove_file(&other).unwrap();
+            // Somebody has it open, even if only to read.
+            make();
+            let open = File::open(&file).unwrap();
+            discard(&file, when).unwrap();
+            assert_eq!((file.exists(), open.metadata().unwrap().len()), (false, 1 << 20));
+            assert_eq!(discard(&file, when).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
+        make();
+        let seen = watched(&file);
+        discard(&file, When::Never).unwrap();
+        assert_eq!((file.exists(), seen.metadata().unwrap().len()), (false, 1 << 20));
+        let vm = dir.0.join("100");
+        std::fs::create_dir(&vm).unwrap();
+        std::fs::write(vm.join("disk-0.qcow2"), vec![1; 1 << 20]).unwrap();
+        let seen = watched(&vm.join("disk-0.qcow2"));
+        remove_folder(&vm).unwrap();
+        assert_eq!((vm.exists(), seen.metadata().unwrap().len()), (false, 0));
+        assert_eq!(remove_folder(&vm).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// To ask about a file after it has no name, without having it open for anybody else.
+    #[cfg(target_os = "linux")]
+    pub fn watched(file: &Path) -> File {
+        std::os::unix::fs::OpenOptionsExt::custom_flags(File::options().read(true), libc::O_PATH).open(file).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_another_disk_is_made_from_is_not_deleted() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        m.set_template(100, true).await.unwrap();
+        let id = m.clone_vm(100, serde_json::from_value(json!({ "name": "linked", "linked": true })).unwrap()).await.unwrap();
+        // As if its machine did not have it any more, which nothing here does.
+        let e = m.entry(100).unwrap();
+        let whole = e.vm();
+        e.vm.write().unwrap().disks.truncate(1);
+        drop(m.hold(vec![Manager::spot(100, 1, &None)]).unwrap());
+        m.clean_leftovers().await;
+        let file = disk_path(&m.vm_dir(100), 1);
+        assert!(std::fs::metadata(&file).unwrap().len() > 0);
+        m.delete(id).await.unwrap();
+        m.clean_leftovers().await;
+        assert!(!file.exists(), "now it can go");
+        *e.vm.write().unwrap() = whole;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1358,6 +1691,61 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn one_that_the_service_could_not_write_after_a_restart_is_not_added() {
+        let d = Drives::new().await;
+        let (m, c) = (&d.lab.0, d.root.0.join("c"));
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join("not-given"), "").unwrap();
+        let text = message(m.add_location("c", c.to_str().unwrap())).await;
+        assert!(text.contains(&missing_line(&c)) && text.contains("ReadWritePaths=-/") && text.contains("add the location again"), "{text}");
+        assert!(!c.join(MARK).exists(), "nothing is left there");
+        std::fs::remove_file(c.join("not-given")).unwrap();
+        m.add_location("c", c.to_str().unwrap()).await.unwrap();
+        // One that was there from before goes on, and it is said.
+        let warned = async || named(&m.storage().await, "c")["warnings"].to_string().contains("ReadWritePaths");
+        assert!(!warned().await);
+        std::fs::write(c.join("not-given"), "").unwrap();
+        assert!(warned().await);
+        let id = d.machine("there", &[Some("c")]).await;
+        m.delete(id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_of_nfs_3_is_for_one_node_alone() {
+        let d = Drives::new().await;
+        let (m, other, c) = (&d.lab.0, Lab::new().await, d.root.0.join("c"));
+        let path = c.to_str().unwrap();
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join("is-nfs3"), "").unwrap();
+        m.add_location("c", path).await.unwrap();
+        let text = message(other.0.add_location("c", path)).await;
+        assert!(text.contains("Another Oxhive already") && text.contains("NFS 4"), "{text}");
+        // Something that is not a folder cannot be read either, also for root.
+        let (inside, away) = (c.join(FOLDER), c.join("away"));
+        std::fs::rename(&inside, &away).unwrap();
+        std::fs::write(&inside, "").unwrap();
+        let text = message(other.0.add_location("c", path)).await;
+        assert!(text.contains("is not known") && text.contains("NFS 3"), "{text}");
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::rename(&away, &inside).unwrap();
+        // For itself it goes on, and it is said.
+        let id = d.machine("here", &[Some("c")]).await;
+        assert!(named(&m.storage().await, "c")["warnings"].to_string().contains("NFS 3"));
+        let vm = m.entry(id).unwrap().vm();
+        let why = m.unshareable(&vm).await.unwrap();
+        assert!(why.contains("location c") && why.contains("NFS 4"), "{why}");
+        std::fs::remove_file(c.join("is-nfs3")).unwrap();
+        assert_eq!(m.unshareable(&vm).await, None);
+        // The other one sees it with NFS 3, and this one does not.
+        other.0.add_location("mine", path).await.unwrap();
+        let marks = BTreeMap::from([("c".to_string(), m.storage.site(Some("c")).unwrap().mark().to_string())]);
+        other.0.place_here(&mut vm.clone(), &marks, "the first").await.unwrap();
+        std::fs::write(c.join("is-nfs3"), "").unwrap();
+        assert!(message(other.0.place_here(&mut vm.clone(), &marks, "the first")).await.contains("NFS 3"));
+        m.delete(id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn adds_and_removes_locations() {
         let d = Drives::new().await;
         let m = &d.lab.0;
@@ -1407,7 +1795,7 @@ pub(super) mod tests {
         };
         let same = async |a: u32, b: u32| {
             let file = |id: u32| m.disk_file(&m.entry(id).unwrap().vm(), 0).unwrap();
-            qemu::img(&m.tools, ["compare".as_ref(), file(a).as_os_str(), file(b).as_os_str()]).await.unwrap();
+            qemu::img(&m.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), file(a).as_os_str(), file(b).as_os_str()]).await.unwrap();
         };
         m.start(id).await.unwrap();
         io(id, "write -P 1 0 4M").await;

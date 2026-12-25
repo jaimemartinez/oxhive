@@ -59,6 +59,9 @@ pub fn compile(desired: &Desired, node: &str) -> Result<NodeConfig> {
         if n.door().is_some() {
             state.links.insert(n.door_link(), link(LinkKind::Door, Some(n.bridge())));
         }
+        if n.front().is_some() {
+            state.links.insert(n.front_link(), link(LinkKind::Front, Some(n.bridge())));
+        }
         if let Some(s) = n.shared() {
             for p in &s.peers {
                 // What comes from a node never goes on to another: there is no way to make a loop.
@@ -116,6 +119,16 @@ pub fn compile(desired: &Desired, node: &str) -> Result<NodeConfig> {
     Ok(NodeConfig { state, rules, taps })
 }
 
+fn slower(p: &Port) -> Option<Line> {
+    Some(Line::new(vec![], Action::DropFaster(p.limit?), "over the limit of its card"))
+}
+
+/// Where goes what is given to the machines of a network without looking at their rules, because it was
+/// decided before: straight to them, but not past the limit of their cards.
+fn direct(net: &Network, ports: &[(&Network, &Port)]) -> BTreeMap<String, Option<String>> {
+    ports.iter().filter(|(n, _)| n.name == net.name).map(|(_, p)| (p.tap(), p.limit.map(|_| format!("to_{}", p.tap())))).collect()
+}
+
 fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port)], state: &NodeState) -> Ruleset {
     // Those without it go on as if it did not exist.
     let six = nets.iter().any(|n| n.ipv6.is_some());
@@ -138,7 +151,7 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
     let mut arriving = BTreeMap::new();
     for (net, p) in ports {
         let mine = format!("mac_{}", p.tap());
-        let mut macs: Vec<_> = everyone.iter().filter(|(n, o)| n.name == net.name && o.mac != p.mac).map(|(_, o)| o.mac).chain(net.giver().map(|g| g.0)).chain(net.door().map(|g| g.0)).collect();
+        let mut macs: Vec<_> = everyone.iter().filter(|(n, o)| n.name == net.name && o.mac != p.mac).map(|(_, o)| o.mac).chain(net.giver().map(|g| g.0)).chain(net.own_cards().into_iter().map(|c| c.0)).collect();
         macs.sort();
         macs.dedup();
         let lines = match p.any_address {
@@ -150,6 +163,11 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
         arriving.insert(p.tap(), mine);
     }
     let accept = |conds, note| Line::new(conds, Action::Accept, note);
+    for (_, p) in ports {
+        if let Some(l) = slower(p) {
+            chain("bridge", &format!("to_{}", p.tap()), None, vec![l, accept(vec![], "decided before")]);
+        }
+    }
     for (net, (mac, ip)) in nets.iter().filter_map(|n| Some((*n, n.giver()?))) {
         let (tap, names) = (net.giver_tap(), net.has_names());
         let (inbound, outbound) = (format!("in_{tap}"), format!("out_{tap}"));
@@ -237,9 +255,52 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
         }
         // Which device reaches which machine was decided before (`door`). Straight to the machines,
         // so that nobody outside can pass for the door, and never out through the uplink.
-        let machines: BTreeMap<_, _> = ports.iter().filter(|(n, _)| n.name == net.name).map(|(_, p)| (p.tap(), None)).collect();
+        let machines = direct(net, ports);
         if !machines.is_empty() {
             lines.push(Line::new(vec![], Action::ByOutput(machines), "remote access"));
+        }
+        lines.push(drop(vec![], "only to machines"));
+        chain("bridge", &outbound, None, lines);
+        inputs.insert(link.clone(), outbound);
+        outputs.insert(link, Some(inbound));
+    }
+    for (net, mac) in nets.iter().filter_map(|n| Some((*n, n.front()?))) {
+        let link = net.front_link();
+        let (inbound, outbound) = (format!("in_{link}"), format!("out_{link}"));
+        let addresses: Vec<Cidr> = net.own_cards().into_iter().filter(|c| c.0 == mac).flat_map(|c| c.1).map(Cidr::from).collect();
+        // Who may call each one is looked at where the address is known (`front`).
+        let mut lines = vec![accept(vec![Cond::Arp], "ARP"), Line::new(vec![], Action::ByState, "replies")];
+        let called: BTreeMap<u16, &str> = net.fronts.iter().map(|f| (f.port, f.name.as_str())).collect();
+        lines.extend(called.iter().map(|(p, name)| Line::new(vec![Cond::Service(Service::Tcp(*p, *p))], Action::Accept, &format!("service {name}"))));
+        lines.push(drop(vec![], "no service there"));
+        chain("bridge", &inbound, None, lines);
+        let mut lines = vec![
+            drop(vec![Cond::MacNot(mac)], "not the services"),
+            drop(vec![Cond::Arp, Cond::ArpIpNotIn(addresses.clone())], "not its address"),
+            drop(vec![Cond::IpNotIn(addresses.clone())], "not its address"),
+        ];
+        if six {
+            lines.push(drop(vec![Cond::Ip6], "services have no IPv6"));
+        }
+        // Straight to the machines, as remote access, but each one looks at what comes in.
+        let machines: BTreeMap<_, _> = ports.iter().filter(|(n, _)| n.name == net.name).map(|(_, p)| (p.tap(), Some(format!("in_{}", p.tap())))).collect();
+        if !machines.is_empty() {
+            lines.push(Line::new(vec![], Action::ByOutput(machines), "to a machine"));
+        }
+        if let Some(u) = net.uplink(node) {
+            // Whoever calls may be outside, and is answered. It never calls there itself: with a
+            // machine off, somebody else could have its address.
+            lines.extend([accept(vec![Cond::Arp], "ARP"), Line::new(vec![], Action::ByState, "replies")]);
+            let (from, mine) = (format!("from_{u}"), format!("mac_{u}"));
+            chain("bridge", &mine, None, vec![drop(vec![Cond::MacIn(vec![mac])], "passes for the services")]);
+            chain("bridge", &from, None, vec![
+                drop(vec![Cond::MacIn(vec![mac])], "passes for the services"),
+                drop(vec![Cond::Arp, Cond::ArpIpIn(addresses.clone())], "passes for the services"),
+                drop(vec![Cond::IpIn(addresses)], "passes for the services"),
+                Line::new(vec![], Action::Goto("deliver".into()), "from the physical network"),
+            ]);
+            arriving.insert(u.clone(), mine);
+            inputs.insert(u, from);
         }
         lines.push(drop(vec![], "only to machines"));
         chain("bridge", &outbound, None, lines);
@@ -295,12 +356,14 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
         }
         lines.extend(allowed(d, net, p));
         lines.push(drop(vec![], DEFAULT_DENY));
+        lines.splice(0..0, slower(p));
         chain("bridge", &inbound, None, lines);
 
         let mut lines = leaving(net, p, &everyone, six);
         if net.shared().is_some() {
             lines.insert(0, Line::new(vec![Cond::Broadcast], Action::DropOver(LOUD_CARD), "too many to everybody"));
         }
+        lines.splice(0..0, slower(p));
         chain("bridge", &outbound, None, lines);
         inputs.insert(p.tap(), outbound);
         outputs.insert(p.tap(), Some(inbound));
@@ -360,12 +423,12 @@ fn leaving(net: &Network, p: &Port, ports: &[(&Network, &Port)], six: bool) -> V
     let go = |conds, note| Line::new(conds, Action::Goto("deliver".into()), note);
     let others = || ports.iter().filter(|(n, o)| n.name == net.name && o.vm != p.vm && o.mac != p.mac).map(|(_, o)| o);
     let giver = net.giver();
-    let door = net.door();
-    let mut fixed: Vec<Cidr> = giver.iter().chain(&door).map(|g| g.1.into()).collect();
+    let node = net.own_cards();
+    let mut fixed: Vec<Cidr> = giver.iter().map(|g| g.1).chain(node.iter().flat_map(|c| c.1.iter().copied())).map(Cidr::from).collect();
     fixed.extend(others().flat_map(|o| &o.ips).map(|ip| Cidr::from(*ip)));
     let mut lines = Vec::new();
     if p.any_address {
-        let mut macs: Vec<_> = others().map(|o| o.mac).chain(giver.map(|g| g.0)).chain(door.map(|g| g.0)).collect();
+        let mut macs: Vec<_> = others().map(|o| o.mac).chain(giver.map(|g| g.0)).chain(node.iter().map(|c| c.0)).collect();
         macs.sort();
         macs.dedup();
         if !macs.is_empty() {
@@ -401,7 +464,7 @@ fn leaving(net: &Network, p: &Port, ports: &[(&Network, &Port)], six: bool) -> V
         lines.push(drop(vec![Cond::IpNotIn(own)], "spoofed IP"));
     }
     match &net.ipv6 {
-        Some(s) => lines.extend(leaving6(s, p, &others().map(|o| o.mac).chain(giver.map(|g| g.0)).chain(door.map(|g| g.0)).collect::<Vec<_>>(), net.shared().is_some())),
+        Some(s) => lines.extend(leaving6(s, p, &others().map(|o| o.mac).chain(giver.map(|g| g.0)).chain(node.iter().map(|c| c.0)).collect::<Vec<_>>(), net.shared().is_some())),
         None if six => lines.push(drop(vec![Cond::Ip6], NO_IPV6)),
         None => {}
     }
@@ -482,6 +545,11 @@ fn allowed(d: &Desired, net: &Network, to: &Port) -> Vec<Line> {
     let mut rules: Vec<_> = d.rules.iter().filter(|r| has(&r.to, &to.vm)).collect();
     rules.sort_by_key(|r| &r.name);
     let mut out = Vec::new();
+    for f in net.fronts.iter().filter(|f| has(&f.to, &to.vm)) {
+        let port = f.to_port.unwrap_or(f.port);
+        let conds = vec![Cond::MacIn(net.front().into_iter().collect()), Cond::Service(Service::Tcp(port, port))];
+        out.push(Line::new(conds, Action::Accept, &format!("service {}", f.name)));
+    }
     for r in rules {
         let from = match &r.from {
             Source::Cidr(c) => Cond::IpIn(vec![*c]),

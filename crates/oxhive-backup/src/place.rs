@@ -5,11 +5,11 @@ use crate::far::{self, Far, Post};
 use crate::s3::Object;
 use crate::key::{hex, random};
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,6 +46,12 @@ pub(crate) trait Place: Send + Sync {
     fn store(&self, batch: u64, name: &str, data: Vec<u8>) -> Result<()>;
     /// All that was stored is durable, `names` too. Says how many had to be sent more than once.
     fn settle(&self, batch: u64, names: &[String]) -> Result<usize>;
+    /// Stored by this batch, and not under its name yet.
+    fn waits(&self, _batch: u64, _name: &str) -> bool {
+        false
+    }
+    /// Whoever stored it is gone, and needs none of what still waits.
+    fn forget(&self, _batch: u64) {}
     /// The last part of each name, and its size. All the chunks at once.
     fn list(&self, folder: &str) -> Result<Vec<(String, u64)>>;
     fn remove(&self, name: &str) -> io::Result<()>;
@@ -66,10 +72,30 @@ pub(crate) trait Place: Send + Sync {
 /// A file that says how to reach a bucket, or a folder.
 pub(crate) fn place(at: &Path) -> Result<Box<dyn Place>> {
     if !at.is_file() {
-        return Ok(Box::new(Folder(at.into())));
+        return Ok(Box::new(Folder::new(at)));
     }
     let b = serde_json::from_slice(&fs::read(at)?).with_context(|| format!("{} does not say where a repository is", at.display()))?;
     Ok(Box::new(Far::new(b)?))
+}
+
+/// Why something of the repository in `dir` cannot be used. If it is for lack of permission, whose it is and what to do: the
+/// folder may have been of another installation, and a new one has another number.
+pub fn refused(dir: &Path, at: &Path, e: io::Error) -> anyhow::Error {
+    #[cfg(unix)]
+    if e.kind() == ErrorKind::PermissionDenied {
+        use std::os::unix::fs::MetadataExt;
+        // Without permission in a folder, not even what is inside can be asked.
+        let owner = fs::metadata(at).or_else(|_| fs::metadata(dir)).map(|m| m.uid());
+        let me = fs::metadata("/proc/self").map(|m| m.uid());
+        let (at, all) = (at.display(), dir.display());
+        return match (owner, me) {
+            (Ok(owner), Ok(me)) if owner != me => anyhow::anyhow!("there is no permission to use {at}: it belongs to user number {owner}, and Oxhive is user number {me} here. If another installation still uses this folder, choose another one: only one user can use it, and to give it to this one shuts the other out. If nobody uses it any more, give this folder and nothing else to this one, in the computer that has it: chown -R {me} {all}"),
+            (_, Ok(me)) => anyhow::anyhow!("there is no permission to use {at}. Oxhive is user number {me} here: look at the permissions of {all}, and at what its server lets that user do"),
+            _ => anyhow::Error::new(e).context(format!("cannot use {at}")),
+        };
+    }
+    let _ = dir;
+    anyhow::Error::new(e).context(format!("cannot use {}", at.display()))
 }
 
 /// So that a rename survives a power cut. Windows offers nothing equivalent.
@@ -80,12 +106,46 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct Folder(pub PathBuf);
+/// How many chunks wait to be synced together. On a drive that takes 10 ms more for each thing, a copy of 1500 MiB took 67 s
+/// one by one, 17 with 16, 16 with 64 and with 256, and 12 when all were synced at the end.
+const TOGETHER: usize = 64;
+
+/// It stays open until it is synced: if the system cannot write it out, it says so only to those who have it open, and forgets
+/// it with the file when it lacks memory.
+struct Waiting {
+    file: File,
+    tmp: PathBuf,
+    name: String,
+}
+
+pub(crate) struct Folder(PathBuf, Mutex<HashMap<u64, Vec<Waiting>>>);
 
 impl Folder {
+    pub fn new(at: &Path) -> Self {
+        Self(at.into(), Mutex::default())
+    }
+
+    /// Each one gets its name once the drive has it, so that a bad one never takes the place of a good one.
+    fn land(&self, all: &[Waiting]) -> Result<()> {
+        let part = |part: &[Waiting]| {
+            part.iter().try_for_each(|w| {
+                w.file.sync_all()?;
+                let path = self.at(&w.name);
+                Self::folder_of(&path)?;
+                fs::rename(&w.tmp, path)
+            })
+        };
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = all.chunks(all.len().div_ceil(8).max(1)).map(|p| s.spawn(move || part(p))).collect();
+            jobs.into_iter().map(|j| j.join().expect("only does I/O")).collect::<Vec<_>>().into_iter().collect::<io::Result<()>>()
+        })
+        .inspect_err(|_| all.iter().for_each(|w| drop(fs::remove_file(&w.tmp))))
+        .context("cannot save the backup to disk")
+    }
+
     /// Other servers use it through `oxhive-far`, which does not see the locks of this system.
     fn door(&self) -> Option<Door> {
-        self.0.join("locks").is_dir().then(|| Door(Folder(self.0.clone())))
+        self.0.join("locks").is_dir().then(|| Door(Folder::new(&self.0)))
     }
 
     fn at(&self, name: &str) -> PathBuf {
@@ -201,21 +261,34 @@ impl Place for Folder {
         Ok(new)
     }
 
-    fn store(&self, _: u64, name: &str, data: Vec<u8>) -> Result<()> {
-        let (path, tmp) = (self.at(name), self.tmp());
-        fs::write(&tmp, &data)?;
-        Self::folder_of(&path)?;
-        Ok(fs::rename(&tmp, &path)?)
+    fn store(&self, batch: u64, name: &str, data: Vec<u8>) -> Result<()> {
+        let tmp = self.tmp();
+        let mut file = File::create(&tmp)?;
+        if let Err(e) = file.write_all(&data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        let full = {
+            let mut all = self.1.lock().unwrap();
+            let mine = all.entry(batch).or_default();
+            mine.push(Waiting { file, tmp, name: name.into() });
+            if mine.len() < TOGETHER { vec![] } else { std::mem::take(mine) }
+        };
+        self.land(&full)
     }
 
-    /// All together, which is much faster than one by one.
-    fn settle(&self, _: u64, names: &[String]) -> Result<usize> {
-        std::thread::scope(|s| {
-            let sync = |part: &[String]| part.iter().try_for_each(|n| OpenOptions::new().write(true).open(self.at(n))?.sync_all());
-            let jobs: Vec<_> = names.chunks(names.len().div_ceil(8).max(1)).map(|part| s.spawn(move || sync(part))).collect();
-            jobs.into_iter().try_for_each(|j| j.join().expect("only does I/O"))
-        })
-        .context("cannot save the backup to disk")?;
+    fn waits(&self, batch: u64, name: &str) -> bool {
+        self.1.lock().unwrap().get(&batch).is_some_and(|all| all.iter().any(|w| w.name == name))
+    }
+
+    fn forget(&self, batch: u64) {
+        let left = self.1.lock().unwrap().remove(&batch);
+        left.iter().flatten().for_each(|w| drop(fs::remove_file(&w.tmp)));
+    }
+
+    fn settle(&self, batch: u64, names: &[String]) -> Result<usize> {
+        let left = self.1.lock().unwrap().remove(&batch).unwrap_or_default();
+        self.land(&left)?;
         let paths: Vec<PathBuf> = names.iter().map(|n| self.at(n)).collect();
         let dirs: HashSet<&Path> = paths.iter().map(|p| parent(p)).collect();
         dirs.into_iter().try_for_each(sync_dir)?;
@@ -272,7 +345,9 @@ impl Place for Folder {
             Lock::Guards => "guards.lock",
             Lock::Keys => "keys.lock",
         };
-        let f = OpenOptions::new().create(true).truncate(false).write(true).open(self.at(name))?;
+        // NFS 4 gives a shared lock only to who can read the file, and one of its own only to who can write it.
+        let path = self.at(name);
+        let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).map_err(|e| refused(&self.0, &path, e))?;
         match what {
             Lock::Use => f.lock_shared().context("cannot lock the repository")?,
             Lock::Guards => f.lock().context("cannot lock the protection of the backups")?,
@@ -305,5 +380,28 @@ impl Place for Folder {
 
     fn far(&self) -> bool {
         false
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_permission_it_says_whose_it_is() {
+        let no = || io::Error::from(ErrorKind::PermissionDenied);
+        let mine = std::env::temp_dir().join(format!("oxhive-refused-{}", std::process::id()));
+        fs::create_dir(&mine).unwrap();
+        // One that is not there is asked by its folder.
+        let said = refused(&mine, &mine.join("lock"), no()).to_string();
+        fs::remove_dir(&mine).unwrap();
+        assert!(said.contains("look at the permissions"), "{said}");
+        let me = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap());
+        if me != 0 {
+            let said = refused(Path::new("/proc/1"), Path::new("/proc/1/lock"), no()).to_string();
+            assert!(said.contains("user number 0,") && said.ends_with(&format!("chown -R {me} /proc/1")), "{said}");
+        }
+        let other = format!("{:#}", refused(&mine, &mine, io::Error::from(ErrorKind::StorageFull)));
+        assert!(other.starts_with("cannot use ") && !other.contains("chown"), "{other}");
     }
 }

@@ -546,11 +546,17 @@ pub(super) mod tests {
         plug(&lab, "second");
 
         // Cancelled halfway, it goes on the next time.
-        let task = tokio::spawn({ let m = m.clone(); async move { m.copy_backups().await } });
-        while m.cancel_copies().is_err() {
-            assert!(!task.is_finished());
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        let task = {
+            // It waits here with nothing copied until it is cancelled: it may take less than the time to look at it.
+            let second = m.second_place().unwrap();
+            let _held = second.open.lock().unwrap();
+            let task = tokio::spawn({ let m = m.clone(); async move { m.copy_backups().await } });
+            while m.cancel_copies().is_err() {
+                assert!(!task.is_finished());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            task
+        };
         assert_eq!(task.await.unwrap().unwrap_err().message, CANCELLED);
         assert_eq!(states(m.backups().await.unwrap()), ["pending", "copied"]);
         m.copy_backups().await.unwrap();
