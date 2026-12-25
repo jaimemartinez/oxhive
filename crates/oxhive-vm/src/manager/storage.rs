@@ -254,6 +254,34 @@ pub(crate) fn sync_folder(file: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A disk that another program is going to write, open since before it does: the system tells an error of the drive only to
+/// who has it open. qemu-img does not say it either: 8.2 ends well also if the drive refuses the last of what it wrote.
+pub(super) struct Heard(Option<File>);
+
+/// With `new` it makes the file.
+pub(super) async fn hear(disk: &Path, new: bool) -> Result<Heard> {
+    // On Windows an open file could stop the other program from opening it.
+    if cfg!(not(unix)) {
+        return Ok(Heard(None));
+    }
+    let path = disk.to_path_buf();
+    let open = move || File::options().write(true).create(new && !is_volume(&path)).truncate(false).open(path);
+    Ok(Heard(Some(aside(PATIENCE, open).await.context("the storage location does not answer")??)))
+}
+
+/// Whether the drive has all that was written to it since then, and its name.
+pub(super) async fn kept(held: Heard, disk: &Path) -> Result<()> {
+    let path = disk.to_path_buf();
+    let wait = move || {
+        match held.0 {
+            Some(f) => f.sync_all()?,
+            None => File::options().write(true).open(&path)?.sync_all()?,
+        }
+        if is_volume(&path) { Ok(()) } else { sync_folder(&path) }
+    };
+    Ok(aside(PATIENCE * 6, wait).await.context("the storage location does not answer")?.context("the drive did not keep what was written to it")?)
+}
+
 /// Whether the file can be read past the cache of the host.
 fn direct(file: &Path) -> bool {
     #[cfg(target_os = "linux")]

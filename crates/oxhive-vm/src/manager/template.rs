@@ -395,6 +395,7 @@ impl Manager {
     async fn copy_image(&self, copy: &Copy, dir: &Path, before: u64, busy: &Busy) -> Result<()> {
         let Copy { to, source, size } = copy;
         let (log, pid) = (dir.join("copy.log"), dir.join("copy.pid"));
+        let held = storage::hear(to, true).await?;
         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
         let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
         let args: Vec<_> = args.into_iter().chain([to.as_os_str()]).collect();
@@ -448,7 +449,7 @@ impl Manager {
         if busy.cancelled() {
             return Err(Error::conflict("Copy cancelled"));
         }
-        Ok(())
+        storage::kept(held, to).await
     }
 }
 
