@@ -473,7 +473,10 @@ impl Log {
         }
         self.error = Some(format!("{e:#}"));
         self.current = None;
-        self.retry = Some(Instant::now() + RETRY);
+        // What is refused while waiting does not start the wait again: whoever insisted would keep it closed for ever.
+        if self.retry.is_none_or(|t| t <= Instant::now()) {
+            self.retry = Some(Instant::now() + RETRY);
+        }
     }
 }
 

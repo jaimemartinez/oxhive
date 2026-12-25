@@ -257,6 +257,22 @@ fn a_failure_is_not_final_and_leaves_a_mark() {
 }
 
 #[test]
+fn whoever_insists_does_not_keep_it_closed() {
+    let lab = Lab::new();
+    std::fs::write(lab.0.join("audit"), "").unwrap();
+    let a = lab.open();
+    act(&a, "eva");
+    assert!(a.failing().is_some());
+    std::fs::remove_file(lab.0.join("audit")).unwrap();
+    let begun = Instant::now();
+    while a.failing().is_some() {
+        assert!(begun.elapsed() < RETRY * 5, "it is still closed");
+        std::thread::sleep(Duration::from_millis(100));
+        act(&a, "leo");
+    }
+}
+
+#[test]
 fn whoever_insists_is_counted_and_not_written_down() {
     let lab = Lab::new();
     let a = lab.open();
