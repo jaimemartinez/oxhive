@@ -52,6 +52,9 @@ pub struct Images {
     c: Arc<Config>,
     dir: PathBuf,
     list: Mutex<Vec<Kept>>,
+    /// Held from the first part that is put with the others until the list says whose it is, and
+    /// while one is deleted: what no image of the list has is taken for garbage.
+    changing: Mutex<()>,
     now: Mutex<Now>,
 }
 
@@ -138,7 +141,7 @@ impl Images {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { c, dir, list: Mutex::new(list), now: Mutex::default() })
+        Ok(Self { c, dir, list: Mutex::new(list), changing: Mutex::default(), now: Mutex::default() })
     }
 
     pub fn pulling(&self) -> Option<Pulling> {
@@ -231,6 +234,7 @@ impl Images {
         if !is_digest(&digest) || name.len() > 600 {
             return Err(failed("The download gave something else"));
         }
+        let _one = self.changing.lock().unwrap();
         let kept = if system {
             let size = self.adopt(&digest, None)?;
             Kept { digest: digest.clone(), name: reference, kind: Kind::System, pulled: now(), run: Recipe { env: vec!["container=oxhive".into()], command: vec!["/sbin/init".into()], ..Recipe::default() }, config: None, layers: vec![(Blob { digest, size }, Pack::Plain)], plain: vec![] }
@@ -283,6 +287,7 @@ impl Images {
     }
 
     pub fn delete(&self, image: &str) -> Result<()> {
+        let _one = self.changing.lock().unwrap();
         let gone = self.get(image)?;
         let mut list = self.list();
         list.retain(|i| i.digest != gone.digest);
@@ -380,5 +385,20 @@ mod tests {
         assert_eq!((r.entrypoint, r.volumes, r.user.as_str(), d.len()), (vec!["/x".to_string()], vec!["/data".to_string()], "www", 1));
         assert!(recipe(&json!({ "os": "windows" })).is_err());
         assert!(recipe(&json!({ "config": { "Cmd": ["a\0"] } })).is_err());
+    }
+
+    #[test]
+    fn images_deleted_at_once_do_not_come_back_nor_take_the_others() {
+        let dir = std::env::temp_dir().join(format!("oxhive-images-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("blobs")).unwrap();
+        let digest = |n: usize| format!("sha256:{n:064x}");
+        let one = |n| Kept { digest: digest(n), name: String::new(), kind: Kind::System, pulled: 0, run: Recipe::default(), config: None, layers: vec![], plain: vec![] };
+        (0..16).for_each(|n| std::fs::write(dir.join("blobs").join(&digest(n)[7..]), b"x").unwrap());
+        let c = Arc::new(Config::new(dir.clone(), dir.clone(), 0, "/".into()));
+        let i = Images { c, dir: dir.clone(), list: Mutex::new((0..16).map(one).collect()), changing: Mutex::default(), now: Mutex::default() };
+        std::thread::scope(|s| (0..8).for_each(|n| _ = s.spawn({ let (i, d) = (&i, digest(n)); move || i.delete(&d).unwrap() })));
+        assert_eq!(i.list().into_iter().map(|k| k.digest).collect::<Vec<_>>(), (8..16).map(digest).collect::<Vec<_>>());
+        assert_eq!(std::fs::read_dir(dir.join("blobs")).unwrap().count(), 8);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

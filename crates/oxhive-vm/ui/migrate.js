@@ -52,7 +52,7 @@ async function migrate(vm) {
   const speed = field("Speed limit", "limit", { type: "number", min: 1, max: 1048576, required: false, placeholder: "None" }, "MiB per second");
   const only = h("div", { class: "fields inner", hidden: true }, field("Longest pause", "pause", { type: "number", min: 200, max: 10000, value: 300 }, "ms, and 1000 is one second"),
     select("If its memory changes faster than it is copied", "never", [["", "Slow it down for a while to finish"], ["1", "Never slow it down: it stays here"]], ""));
-  let turn = 0, terms = false, disks;
+  let turn = 0, terms = false, usual = "300", disks;
   openDialog(`Migrate ${vm.settings.name}`, [choice, travel, place, out, only, speed], "Migrate", (f) => {
     // It may take long: the progress is on the page of the machine.
     attempt(post(`${vm.url}/migrate`, { node: f.get("node"), location: disks !== "stay" && f.get("location") || null, limit_mib: f.get("limit") ? Number(f.get("limit")) : null,
@@ -73,6 +73,9 @@ async function migrate(vm) {
     if (r.stay) travel.hidden = false;
     hide();
     only.hidden = !terms || r.reasons.length > 0;
+    // With less it would not move. What somebody wrote stays.
+    const longest = only.querySelector("[name=pause]");
+    if (longest.value === usual) longest.value = usual = String(300 + (r.reopen_ms ?? 0));
     // There is nothing to send but its settings.
     speed.hidden = Boolean(r.stay && !r.live);
     go.disabled = r.reasons.length > 0;
@@ -80,6 +83,7 @@ async function migrate(vm) {
       : [h("p", {}, `It can be moved. ${r.stay ? `Its disks are not copied, because both nodes use the same storage for them: ${r.stay.join(", ")}. ${r.live ? "Only its memory is" : "Only its settings go to the other node"}` : `${bytes(r.used)} of disks${r.live ? " and its memory are" : " are copied"}`}${
           r.live ? " copied while it goes on running." : "."}`),
         r.live && h("p", {}, terms ? "It stops for an instant at the end, and only if that is expected to take less than the longest pause. If not, it stays on this node." : "It stops for a moment at the end."),
+        terms && r.reopen_ms >= 20 && h("p", {}, `Of that, opening its disks on ${there()} is estimated to take ${r.reopen_ms} ms, by how its storage answers now.`),
         r.note && h("p", {}, `${r.note}.`),
         r.why_copied && h("p", { class: "muted" }, `Its disks have to be copied, because the other node cannot use them where they are. ${r.why_copied}.`),
         h("p", { class: "muted" }, `If anything fails before the end, it stays on this node as it was. When it is on ${there()}, ${r.stay ? "it is no longer on this one, and its disks are not touched." : "its disks on this one are deleted."} Its backups stay here.`)].filter(Boolean)));

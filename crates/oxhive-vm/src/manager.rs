@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -176,6 +176,8 @@ struct Entry {
     unread: RwLock<Option<unread::Unread>>,
     /// Something that is tried again and again was already told.
     said: AtomicBool,
+    /// Why it did not get to run when it arrived, until it starts.
+    lost: Mutex<Option<String>>,
 }
 
 /// A disk as the running QEMU sees it.
@@ -236,6 +238,8 @@ pub struct VmView {
     share: Option<limits::ShareView>,
     /// Why it is off, if the system ended it for its memory.
     ended: Option<&'static str>,
+    /// Why it is off, if it did not get to run when it arrived.
+    lost: Option<String>,
     /// The move to or from another node, until it is settled.
     migration: Option<Value>,
     /// By high availability, which is the only one that starts it.
@@ -359,14 +363,39 @@ pub struct Manager {
     folders: folders::Folders,
 }
 
+/// The temporary files being written now. No other process writes ours: see `lock` in main.rs.
+static WRITING: (Mutex<BTreeSet<PathBuf>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+/// The turn to write one of them. Those of other files do not wait for it.
+struct Writing(PathBuf);
+
+impl Writing {
+    fn new(tmp: PathBuf, most: Duration) -> anyhow::Result<Self> {
+        let (mut all, waited) = WRITING.1.wait_timeout_while(WRITING.0.lock().unwrap(), most, |all| all.contains(&tmp)).unwrap();
+        anyhow::ensure!(!waited.timed_out(), "could not write {}: its drive does not finish an earlier write", tmp.display());
+        all.insert(tmp.clone());
+        Ok(Self(tmp))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.0.lock().unwrap().remove(&self.0);
+        WRITING.1.notify_all();
+    }
+}
+
+/// Two at once on the same file go one after the other: with the same temporary file, one would put
+/// in place what the other has half written. Whoever changes what it read needs a lock of its own.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
+    let writing = Writing::new(path.with_extension("tmp"), Duration::from_secs(30))?;
+    let tmp = &writing.0;
+    let mut f = std::fs::File::create(tmp).with_context(|| format!("could not write {}", tmp.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)?;
+    std::fs::rename(tmp, path).with_context(|| format!("could not write {}", path.display()))?;
     // Files on other drives are deleted counting on what this one says.
     Ok(storage::sync_folder(path)?)
 }
@@ -381,7 +410,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), resumed: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), resumed: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default(), lost: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -401,6 +430,47 @@ impl Entry {
     }
 
     async fn qmp(&self, cmd: &str, args: Option<Value>) -> Result<Value> {
+        if cmd != "cont" {
+            return self.ask(cmd, args).await;
+        }
+        self.require_drivers().await?;
+        self.first_cont().await
+    }
+
+    /// `cont` for a QEMU that has never been asked it, without the look at its disks before it.
+    async fn first_cont(&self) -> Result<Value> {
+        let done = self.ask("cont", None).await?;
+        if let Err(why) = self.require_drivers().await {
+            // Better halted than writing on as if that disk were broken.
+            let _ = self.ask("stop", None).await;
+            return Err(why);
+        }
+        Ok(done)
+    }
+
+    /// A disk that QEMU could not open again has nothing behind it, and stays so. The `cont` that found it out
+    /// fails, but the next one is accepted, and the guest would run without that disk.
+    async fn require_drivers(&self) -> Result<()> {
+        match self.lost_disk().await? {
+            Some(which) => Err(Error::conflict(format!("QEMU could not open {which} again, and it cannot any more. Check that drive, and then stop the machine by force and start it: what is on the drive stays, and what is only in its memory is lost"))),
+            None => Ok(()),
+        }
+    }
+
+    /// The disk that has nothing behind it, or a file below one.
+    async fn lost_disk(&self) -> Result<Option<String>> {
+        // It fails if any of them is so. `query-block` does not say which files are below.
+        let Err(why) = self.ask("query-named-block-nodes", Some(json!({ "flat": true }))).await else { return Ok(None) };
+        let (blocks, vm) = (self.ask("query-block", None).await, self.vm());
+        let gone = |i: &usize| blocks.as_ref().is_ok_and(|b| b.as_array().into_iter().flatten().any(|b| b["device"] == qemu::disk_name(&vm, *i) && b["inserted"].is_null()));
+        match (0..vm.disks.len()).find(gone) {
+            Some(i) => Ok(Some(format!("disk {}", vm.number(i)))),
+            None if why.message.contains("is ejected") => Ok(Some("one of its disks, or a file that it is based on,".into())),
+            None => blocks.map(|_| None),
+        }
+    }
+
+    async fn ask(&self, cmd: &str, args: Option<Value>) -> Result<Value> {
         let rt = self.runtime().ok_or_else(|| Error::conflict("The machine is not running"))?;
         Ok(self.qmp.lock().await.execute(&rt.qmp, cmd, args).await?)
     }
@@ -616,6 +686,7 @@ impl Manager {
             confinement: rt.map(|r| r.confinement.unwrap_or_else(|| Report::none("Started by a version of Oxhive without confinement: shut the machine down and start it"))),
             share: entry.share_view(),
             ended: entry.ended_by_system(),
+            lost: entry.lost.lock().unwrap().clone().filter(|_| entry.runtime().is_none()),
             migration: entry.migration(self),
             protected: entry.ha.is_marked(),
             numbers: (0..vm.disks.len()).map(|i| vm.number(i)).collect(),
@@ -1203,6 +1274,7 @@ impl Manager {
     }
 
     async fn launch(self: &Arc<Self>, e: &Arc<Entry>, vm: &Vm, dir: &Path, drives: &[qemu::Drive], until: Option<u64>) -> Result<()> {
+        *e.lost.lock().unwrap() = None;
         let endpoint = Self::endpoint_in(dir, "qmp.sock")?;
         let log_path = dir.join("qemu.log");
         let log = std::fs::File::create(&log_path)?;

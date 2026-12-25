@@ -655,6 +655,54 @@ fn a_promised_machine_keeps_its_disks_and_its_people() {
     }
 }
 
+/// QEMU stops by itself a machine that changes nothing, as soon as its memory is there.
+#[test]
+fn an_idle_machine_does_not_wait_stopped_for_a_slow_drive() {
+    for (stopped, text) in idle_moves(false) {
+        assert!(stopped < 1500, "it waited stopped: {text}");
+    }
+}
+
+/// What each part cost when it was not held back: nothing is checked, it is to be read.
+#[test]
+#[ignore = "a measurement"]
+fn what_an_idle_machine_waited_for() {
+    idle_moves(true);
+}
+
+/// Of an idle machine, with a drive that takes 1.5 s in no node, in one, in the other and in both.
+fn idle_moves(late: bool) -> Vec<(u64, String)> {
+    let mut out = vec![];
+    // cli; again: hlt; jmp again
+    let mut idle = vec![0; 512];
+    idle[..4].copy_from_slice(&[0xfa, 0xf4, 0xeb, 0xfd]);
+    idle[510..].copy_from_slice(&[0x55, 0xaa]);
+    let slow = Duration::from_millis(1500);
+    for (here, there) in [(false, false), (true, false), (false, true), (true, true)] {
+        let lab = Lab::new();
+        if late {
+            LATE.lock().unwrap().push(lab.a.data.clone());
+        }
+        let raw = lab.a.data.join("idle.raw");
+        std::fs::write(&raw, &idle).unwrap();
+        std::fs::File::options().write(true).open(&raw).unwrap().set_len(1 << 30).unwrap();
+        lab.a.run(convert(lab.a.m(), &raw, "raw", &disk_path(&lab.a.dir(), 0), "qcow2"));
+        lab.a.run(lab.a.m().start(VM)).unwrap();
+        // The BIOS still changes the memory until it gives way.
+        std::thread::sleep(Duration::from_secs(4));
+        let all = [(here, &lab.a), (there, &lab.b)];
+        SLOW.lock().unwrap().extend(all.iter().filter(|(s, _)| *s).map(|(_, s)| (s.data.clone(), slow)));
+        let (state, text) = lab.result(lab.launch(lab.fast_trip()));
+        SLOW.lock().unwrap().retain(|(d, _)| all.iter().all(|(_, s)| s.data != *d));
+        println!("slow promise {here}, slow target {there}: {text}");
+        assert_eq!(state, State::Ok, "{text}");
+        let ms: u64 = text.split("stopped for ").nth(1).and_then(|t| t.split(' ').next()).unwrap().parse().unwrap();
+        assert!(std::ptr::eq(lab.settled(), &lab.b));
+        out.push((ms, text));
+    }
+    out
+}
+
 #[test]
 fn the_clock_is_put_right_after_arriving() {
     use crate::agent::{Line, fake::{Agent, Mood}};
@@ -1014,6 +1062,30 @@ static NFS: Mutex<Vec<(PathBuf, Option<crate::nfs::Identity>)>> = Mutex::new(vec
 
 pub(super) fn nfs_name(data: &Path) -> Option<Option<crate::nfs::Identity>> {
     NFS.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, name)| name.clone())
+}
+
+/// Data folders of nodes with a slow drive, and what it takes them to record something before the pause.
+static SLOW: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(vec![]);
+
+/// Data folders of nodes whose drives take these ms to answer.
+static LAG: Mutex<Vec<(PathBuf, f64)>> = Mutex::new(vec![]);
+
+pub(super) fn lag(data: &Path) -> Option<f64> {
+    LAG.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, ms)| *ms)
+}
+
+/// Data folders of nodes that ask and promise when QEMU has stopped the machine already.
+static LATE: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+pub(super) fn is_late(data: &Path) -> bool {
+    LATE.lock().unwrap().iter().any(|d| d == data)
+}
+
+pub(super) async fn be_slow(data: &Path) {
+    let time = SLOW.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, t)| *t);
+    if let Some(t) = time {
+        tokio::time::sleep(t).await;
+    }
 }
 
 /// What such a node cannot read: it closes the connection.
@@ -1645,8 +1717,8 @@ fn waits_for_a_short_pause_and_then_for_a_reasonable_one() {
     p.see(20 << 20, ms(700));
     assert!((30.0..40.0).contains(&p.expect(0)));
     assert!(p.expect(20 << 20) > 400.0, "{}", p.expect(20 << 20));
-    assert!(aim(ms(0), 300.0) < 200.0 && aim(ms(0), 300.0) < aim(ms(2000), 300.0));
-    assert_eq!([aim(ms(5000), 300.0), aim(PATIENCE, 300.0), aim(ms(0), 170.0)], [300.0, 300.0, 170.0]);
+    assert!(aim(ms(0), 300.0, 0.0) < 200.0 && aim(ms(0), 300.0, 0.0) < aim(ms(2000), 300.0, 0.0));
+    assert_eq!([aim(ms(5000), 300.0, 0.0), aim(PATIENCE, 300.0, 0.0), aim(ms(0), 170.0, 0.0)], [300.0, 300.0, 170.0]);
     // A disk that QEMU has not counted yet is not a disk that was copied.
     let job = |now: u64, all: u64| json!({ "current-progress": now, "total-progress": all });
     let mut watch = Watch::new(Duration::from_secs(60));

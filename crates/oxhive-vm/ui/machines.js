@@ -26,7 +26,7 @@ export const network = (n) => (n.mode === "bridge" ? `Bridge ${n.bridge}` : n.mo
 export const networks = (s) => [...new Set(s.networks.map(network))].join(", ") || "Not connected";
 /** Each machine is in one of these and only one, so that their counts add up to all of them. */
 export const KINDS = [["trouble", "With problems"], ["on", "On"], ["off", "Off"], ["templates", "Templates"], ["away", "Not known"]];
-export const kindOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
+export const kindOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost || v.lost ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
 export const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(a.delay_secs)} wait` : ""}`;
 
 const deleteVm = async (vm) => {

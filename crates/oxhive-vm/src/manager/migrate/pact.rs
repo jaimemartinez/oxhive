@@ -248,8 +248,19 @@ mod tests {
             if a.up {
                 match a.stage {
                     Copying if a.running => {
-                        // It stops the machine and copies the rest, or gives up.
-                        to(&|w| w.a.running = false);
+                        // First the target records that it may be told, and then the source that it may tell it.
+                        if b.up && b.stage == Arriving {
+                            to(&|w| w.b.record(Armed));
+                        }
+                        if a.disk == Copying && b.stage == Armed {
+                            to(&|w| w.a.disk = Promised);
+                        }
+                        // Only then it stops the machine and copies the rest.
+                        if a.disk == Promised {
+                            to(&|w| w.a.running = false);
+                        }
+                        // Or it gives up, also with the promise on disk, and without having stopped it.
+                        to(&|w| w.a.record(Kept));
                     }
                     Copying => {
                         to(&|w| w.a.record(Kept));
@@ -312,6 +323,13 @@ mod tests {
                 let take = |w: &mut World| {
                     (w.b.stage, w.b.broken) = (Owned, true);
                 };
+                // Its connection ended, or the source gave up: it deletes what arrived.
+                if b.stage == Arriving && (!a.up || a.stage != Copying) {
+                    to(&|w| {
+                        w.b.qemu = false;
+                        w.b.record(Refused);
+                    });
+                }
                 if b.stage == Armed {
                     let mut act = |m: Msg, act: Act| {
                         if self.has(m) {
@@ -363,7 +381,12 @@ mod tests {
             } else {
                 to(&|w| {
                     w.b.up = true;
-                    w.b.stage = if w.b.disk == Armed { target_returns(w.b.did(), w.b.qemu) } else { w.b.disk };
+                    w.b.stage = match w.b.disk {
+                        Armed => target_returns(w.b.did(), w.b.qemu),
+                        // It deletes what arrived, and knows nothing of it.
+                        Arriving => Refused,
+                        s => s,
+                    };
                     w.b.disk = w.b.stage;
                 });
             }
@@ -411,7 +434,7 @@ mod tests {
 
     /// Returns in how many states only a person can go on.
     fn explore(stays: bool) -> usize {
-        let start = World { a: Side { disk: Promised, ..Side::new(Copying, true) }, b: Side::new(Armed, false), net: 0, complete: false, ran: false, cuts: 0, stays };
+        let start = World { a: Side::new(Copying, true), b: Side::new(Arriving, false), net: 0, complete: false, ran: false, cuts: 0, stays };
         let (mut seen, mut next) = (HashSet::from([start]), VecDeque::from([start]));
         while let Some(w) = next.pop_front() {
             w.check();
@@ -433,6 +456,7 @@ mod tests {
         }
         let stuck: Vec<_> = seen.iter().filter(|w| !good.contains(w)).collect();
         println!("{} states, {} settled, {} for a person", seen.len(), seen.iter().filter(|w| w.settled()).count(), stuck.len());
+        assert!(seen.iter().any(|w| w.a.stage == Kept && w.a.running && w.b.stage == Armed), "given up after promising");
         assert!(seen.iter().any(|w| w.settled() && w.ran) && seen.iter().any(|w| w.settled() && w.a.running));
         for w in &stuck {
             assert_eq!(w.cuts, 3, "{w:?}");

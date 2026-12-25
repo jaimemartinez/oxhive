@@ -163,6 +163,63 @@ fn nodes_without_power_need_nobody_to_decide() {
     }
 }
 
+#[test]
+fn what_the_drive_takes_to_open_the_disks_is_part_of_the_pause() {
+    let s = Shared::new();
+    s.lab.start();
+    let look = || s.lab.a.run(s.lab.a.m().check_migration(VM, &s.lab.b_print(), None, Some(Disks::Stay))).unwrap();
+    let r = look();
+    assert!(r["reasons"] == json!([]) && r["reopen_ms"].as_u64().is_some_and(|ms| ms < 200), "{r}");
+    LAG.lock().unwrap().push((s.lab.b.data.clone(), 20.0));
+    assert_eq!(look()["reopen_ms"], 640, "two disks");
+    let err = s.lab.a.run(s.lab.a.m().migrate(VM, Trip { pause_ms: Some(700), ..s.trip() })).unwrap_err().message;
+    assert!(err.contains("640 ms to open its disks") && err.contains("Allow at least 820"), "{err}");
+    assert!(s.lab.a.m().entry(VM).unwrap().require_here().is_ok());
+    // Nobody chose how long.
+    let (state, text) = s.lab.result(s.lab.launch(Trip { pause_ms: None, ..s.trip() }));
+    LAG.lock().unwrap().retain(|(d, _)| *d != s.lab.b.data);
+    assert_eq!(state, State::Ok, "{text}");
+    s.lab.settled();
+    until("what it was measured with is gone", || {
+        let servers = std::fs::read_dir(s.folder.join("oxhive-disks")).unwrap().flatten();
+        servers.flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten()).all(|f| !f.file_name().to_string_lossy().starts_with("move-"))
+    });
+}
+
+/// QEMU does not open again a disk that failed it once, but accepts the next `cont`.
+#[test]
+fn a_machine_that_lost_a_disk_on_arrival_does_not_run_without_it() {
+    use std::io::{Seek, Write};
+    let s = Shared::new();
+    s.lab.start();
+    let (gate, before) = (s.lab.b.gate("target owned"), s.lab.a.number());
+    let id = s.lab.launch(s.trip());
+    s.lab.reaches(&gate, id);
+    let all: Vec<_> = s.files().into_iter().map(|f| f.0).collect();
+    let write = |head: &[u8]| for f in &all {
+        let mut f = std::fs::File::options().write(true).open(f).unwrap();
+        f.rewind().unwrap();
+        f.write_all(head).unwrap();
+        f.sync_all().unwrap();
+    };
+    write(b"XXXX");
+    gate.open.send_replace(true);
+    let lost = || s.lab.b.m().view(VM).ok().and_then(|v| v.lost);
+    until("it is known that it lost a disk", || { assert_ne!(s.lab.b.run(s.lab.b.status()).as_deref(), Some("running")); lost().is_some() });
+    let (state, told) = s.lab.result(id);
+    assert!(state == State::Error && told.contains("It moved, but it is off at b: QEMU could not open disk "), "{told}");
+    // The drive is well again.
+    write(b"QFI\xfb");
+    assert!(std::ptr::eq(s.lab.settled(), &s.lab.b));
+    assert_eq!(s.lab.running(), 0);
+    let why = lost().unwrap();
+    assert!(why.contains("could not open disk ") && s.lab.b.m().view(VM).unwrap().status == "stopped", "{why}");
+    s.lab.b.run(s.lab.b.m().start(VM)).unwrap();
+    assert_eq!(lost(), None);
+    s.lab.b.run(s.lab.b.m().stop(VM)).unwrap();
+    s.lab.check_disk(&s.lab.b, before);
+}
+
 /// Stops the move at a point of the target, and that node goes down.
 fn target_goes_down(lab: &mut Lab, trip: Trip, point: &'static str) {
     lab.start();

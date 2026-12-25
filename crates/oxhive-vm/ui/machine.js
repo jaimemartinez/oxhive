@@ -40,6 +40,7 @@ function restPanel(S, url) {
     if (t?.state === "error" && ["start", "restart"].includes(t.action)) return ["It could not start", t.message];
     if (t?.action === "shut down") return ["Shut down", `Asked for ${by(t)}.`];
     if (vm.ended) return ["The system ended it", vm.ended];
+    if (vm.lost) return ["It arrived, but did not get to run", `${vm.lost.charAt(0).toUpperCase()}${vm.lost.slice(1)}.`];
     if (t?.action === "force stop") return ["Stopped by force", `Asked for ${by(t)}. The system had no time to close its files.`];
     if (t && ["start", "restart", "resume"].includes(t.action)) return ["It stopped by itself", `Nobody asked for it here after it was started ${by(t)}. It was shut down from inside, or it failed.`];
     if (!vm.security_fixed && vm.settings.firmware === "uefi") return ["It has never been started", vm.settings.iso ? `It will boot from ${vm.settings.iso}.` : vm.guest ? "Its system configures itself the first time." : "There is no disc in its drive. Put one in with Edit, or it finds nothing to boot from."];

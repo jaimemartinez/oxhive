@@ -409,7 +409,9 @@ pub fn disk_drive(vm: &Vm, position: usize, drive: &Drive) -> String {
 
 fn drive_options(vm: &Vm, position: usize, direct: bool) -> String {
     let direct = if direct { "on" } else { "off" };
-    format!("if=none,id={},format=qcow2,discard=unmap,cache.direct={direct},cache.no-flush=off,werror=stop,rerror=stop", disk_name(vm, position))
+    // Open for writing from the beginning. If not, one that arrives opens each disk again when it is told to go on,
+    // with its guest stopped, and in a network drive that is a third of what it asks the server.
+    format!("if=none,id={},format=qcow2,file.auto-read-only=off,discard=unmap,cache.direct={direct},cache.no-flush=off,werror=stop,rerror=stop", disk_name(vm, position))
 }
 
 /// The same for a machine that is running, with the files that it was handed: the disk and those

@@ -761,7 +761,8 @@ impl Manager {
         let this = self.clone();
         tasks.spawn("move for maintenance", Some(id), "oxhive", async move {
             let done = this.migrate(id, Trip { node, limit_mib: None, patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(super::migrate::Disks::Stay) }).await;
-            if let Err(err) = &done {
+            // It may have left and be off there: then its record is not of this node.
+            if let Err(err) = &done && this.entry(id).is_ok() {
                 let settled = e.require_here().is_ok();
                 let _ = this.change_record(&e, |r| {
                     r.note = err.message.clone();

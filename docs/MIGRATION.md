@@ -148,6 +148,11 @@ there is always a way to the end, except in the case for a person.
   A person decides. Starting it at the target also settles it.
 - No answer, or a target that knows nothing about the move: a person decides.
 
+A QEMU that could not open a disk again when it was told to go on accepts the next `cont`, and its guest would run
+without that disk. So nothing is told to go on again without looking first at whether every disk has something behind it. If the target
+lost one, its QEMU is ended, the machine is off there with what it wrote, and the page says why. The source asks once
+after `started` whether that happened, and then its task ends as a failure that says it.
+
 ## The pause
 
 What a guest notices is the time between its last instruction at the source and the next at the target.
@@ -156,8 +161,14 @@ A slow disk needs 0.2 s or more to record anything in a new file, and all that i
 - What the guest was writing at that moment, flushed at both sides. That is why the moment is chosen: the
   source measures how long the flushes take, how much the guest writes and how fast the network goes at
   that moment, and stops it when it expects less than the longest pause that was asked for (300 ms by
-  default, and the page says so before moving). It never accepts more by itself.
+  default, and the page says so before moving). It never stops it if it expects
+  more, but what it expects is an estimate and not a promise.
 - The state of the devices and the memory that changed since QEMU last looked.
+- With shared disks, what QEMU asks the drive when the target tells it to go on: 16 requests for each disk, one after another (locks, and the
+  header and tables of the disk), so in a network drive the pause grows with the number of disks and with what the drive takes to answer.
+  Before moving, the target times a few requests with a new file of its own there, and touches no lock of a disk. The page gives the result as **an
+  estimate**: it is what the drive takes at that moment, and it has not been compared yet with what it takes afterwards. It counts in what is expected. If it does not fit in the longest pause
+  that was asked for, the move does not begin; if nobody asked for one, as in the moves of high availability, it is added to the usual 300 ms.
 
 If the guest changes its memory or its disks faster than they are copied, that moment does not come. Then the
 machine goes slower until it does, and its page says how much, or, if whoever moves it chose never to slow it down,
@@ -166,10 +177,22 @@ nothing is touched. In both cases the migration is given up after 3 minutes with
 Since 8.2, QEMU is told how fast the last part will go, and it stops the machine by itself only if what it finds at the last look
 fits (`avail-switchover-bandwidth`). Before 8.2 the source decides with what it last knew.
 
-Nothing is recorded inside: the seals reach the disk afterwards.
+Nothing is recorded inside: the seals reach the disk afterwards. What each side writes before (`armed` and then `promised`) is
+done while the machine runs, with its memory held back. If not, QEMU, which stops by itself a machine that changes nothing as soon
+as it has sent it all, would have it stopped while a slow drive records them.
 
-The limit is on what is expected. If a disk hangs just then the pause is longer, and after 15 seconds the
-machine goes on at the source.
+That widens a little the time in which, if **both** nodes lost their power and the disks are copied, a person has to decide: it begins
+with 1 s of memory still to be sent, or with 1 GiB if it is not known yet how fast it goes, which with 1 Gbit/s is about 9 s, and lasts
+until the machine is handed over. It cannot be left for the end with something lighter before it: whatever a node has to
+find after a power cut is one more write to the same drive. With shared disks nobody has to decide.
+
+The longest pause is a limit on what is expected, and not on what happens. What happens has two parts:
+
+- **Until the target says that it has everything**, 15 seconds. If a disk or the network hangs, the move is undone and the machine goes on
+  at the source, with its memory.
+- **From when the source hands it over, there is no limit.** The machine is of the target, and its guest stays stopped until the target can
+  open its disks: if that drive hangs just then, for as long as it does. The source cannot take it back, because it cannot know whether it has
+  begun to run there. After 30 seconds the task says that it is not known whether it runs, and both nodes go on trying.
 
 Both servers write how long each step took. The time in the result goes from the order to stop until the source
 knows that the machine runs. **The clock of the guest does not show the pause**, because it stops too: it
@@ -347,7 +370,7 @@ processor and with a load of 3 to 4.5, so only the difference means something. A
 - A machine prepared for [Windows](WINDOWS.md) arrives with exactly what it was started with. A node with an older
   Oxhive refuses it, and the reason says so.
 - If the copy gets no closer to its end for 3 minutes, it is given up and the machine stays. The stop at the end is
-  also limited: after 15 seconds the machine goes on at the source.
+  also limited until the machine is handed over: after 15 seconds it goes on at the source. After that it is not: see The pause.
 - If the server of the source dies once it has promised the machine (the last seconds of the copy), the guest goes on
   or stays stopped as it was, and the next server needs an answer from the target before touching it. Without one, a person decides.
 - Both nodes need the same version of Oxhive.

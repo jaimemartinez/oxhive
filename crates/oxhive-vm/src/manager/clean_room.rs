@@ -346,6 +346,7 @@ impl Manager {
             let was = r.is_held(&uid)?;
             if was {
                 // First, or the second copy would bring it back.
+                let _one = this.rules_turn.lock().unwrap();
                 let mut all = this.decided();
                 all.insert(uid.clone(), now());
                 write_atomic(&this.data.join(DECIDED), &serde_json::to_vec(&all)?)?;

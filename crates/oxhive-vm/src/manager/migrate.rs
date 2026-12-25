@@ -51,6 +51,13 @@ const MAX_VARS: u64 = 64 << 20;
 const NO_LIMIT: u64 = if cfg!(test) { 4 << 20 } else { 1 << 40 };
 /// Bytes per second with which QEMU does not get to the end of the memory, nor look for more.
 const HOLD: u64 = 64 << 10;
+/// The same while both sides record what they may do. Empty memory costs almost nothing to send, and with
+/// `HOLD` it could end.
+const STILL: u64 = 100;
+/// With less memory than this left, or than what goes in these ms, QEMU can stop a machine that changes nothing
+/// before anybody asks it how it goes.
+const NEAR: f64 = (1u64 << 30) as f64;
+const NEAR_MS: f64 = 1000.0;
 /// What a machine writes to its disks all the time, even if it does nothing.
 const NOTHING: u64 = 64 << 10;
 
@@ -164,6 +171,10 @@ pub(super) struct Move {
     lost: tokio::sync::watch::Sender<bool>,
     /// How long the machine was stopped to undo it.
     halted: Mutex<Option<Duration>>,
+    /// Why it did not get to run at the other node, although it is there.
+    fate: Mutex<Option<String>>,
+    /// What opening its disks at the target is estimated to add to the pause, in ms.
+    reopen: Mutex<f64>,
 }
 
 /// What the target prepares before the machine is its own.
@@ -252,6 +263,18 @@ enum Ask {
     Back { id: String },
     Abort { id: String },
     Forget { id: String },
+    /// How long the disks that stay may take to be opened there, in ms. Only for a node that knows `REOPEN`.
+    Reopen { offer: Offer },
+    /// Why the machine is off although it was told as started, if it did not get to run. Only for a node
+    /// that knows `FATE`.
+    Fate { id: String },
+}
+
+impl Link {
+    /// Whether the other node understands that. One from before `Knows` closes the connection.
+    async fn knows(&mut self, what: &str) -> bool {
+        self.try_ask(&Ask::Knows, Duration::from_secs(20)).await.is_ok_and(|k| k.is_ok_and(|k| k.as_array().is_some_and(|l| l.iter().any(|x| x == what))))
+    }
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -306,6 +329,8 @@ struct Terrain {
     why: Option<String>,
     /// What could not be checked, and does not prevent it.
     note: Option<String>,
+    /// What opening its disks at the target is estimated to add to the pause, in ms.
+    reopen: f64,
     _proof: Option<stay::Proof>,
 }
 
@@ -390,6 +415,8 @@ impl Move {
             tunnels: Default::default(),
             lost: Default::default(),
             halted: Default::default(),
+            fate: Default::default(),
+            reopen: Default::default(),
         })
     }
 
@@ -457,6 +484,10 @@ fn plain(e: Error) -> anyhow::Error {
 
 /// The places of the devices are recorded, so that they are the same everywhere.
 const PORTS: &str = "ports";
+/// It says whether what arrived is off because it did not get to run.
+const FATE: &str = "fate";
+/// It says how long its drives may take to open the disks.
+const REOPEN: &str = "reopen";
 
 fn needs_ports(vm: &Vm) -> bool {
     vm.shape.is_some() || vm.disks.iter().any(|d| d.seat.is_some()) || (0..vm.disks.len()).any(|i| vm.number(i) != i) || vm.settings.networks.iter().any(|c| c.seat.is_some())
@@ -793,6 +824,11 @@ impl Speed {
         }
     }
 
+    /// Bytes that may be gone before it is asked again.
+    fn near(&self) -> f64 {
+        if self.last.is_empty() { NEAR } else { NEAR.min(self.now() * NEAR_MS) }
+    }
+
     /// Bytes per ms.
     fn now(&self) -> f64 {
         let (bytes, ms) = self.last.iter().fold((0.0, 0.0), |a, l| (a.0 + l.0, a.1 + l.1));
@@ -810,10 +846,15 @@ fn left(jobs: &[Value]) -> u64 {
     jobs.iter().map(of).fold(0, u64::saturating_add)
 }
 
+/// The shortest pause that can be asked for.
+fn least(reopen: f64) -> f64 {
+    FIXED + 30.0 + reopen
+}
+
 /// The pause to ask for after insisting for a while: at first a short one, because it may well come,
 /// and in a few seconds up to the longest.
-fn aim(insisted: Duration, longest: f64) -> f64 {
-    let least = (FIXED + 30.0).min(longest);
+fn aim(insisted: Duration, longest: f64, reopen: f64) -> f64 {
+    let least = least(reopen).min(longest);
     least + (longest - least) * (insisted.as_secs_f64() / 5.0).min(1.0)
 }
 
@@ -822,8 +863,10 @@ struct Terms {
     /// Bytes per second.
     limit: Option<u64>,
     patience: Duration,
-    /// The longest pause, in ms.
-    pause: f64,
+    /// The longest pause, in ms, if somebody chose it.
+    pause: Option<f64>,
+    /// What opening the disks at the target is estimated to add.
+    reopen: f64,
     /// Whether the machine may be slowed down.
     slow: bool,
 }
@@ -1422,14 +1465,14 @@ impl Manager {
         let Ok(_op) = e.op.try_lock() else {
             return Ok(json!({ "live": e.runtime().is_some(), "reasons": ["Another operation on this machine is under way"] }));
         };
-        let Terrain { offer, mut reasons, why, note, .. } = self.survey(&e, &peer, location, disks).await?;
+        let Terrain { offer, mut reasons, why, note, reopen, .. } = self.survey(&e, &peer, location, disks).await?;
         if let Err(busy) = e.require_idle() {
             reasons.insert(0, busy.message);
         }
         let live = offer.live.as_ref().is_some_and(|l| l.running);
         let stay = offer.stays.as_ref().map(|s| s.keys().collect::<Vec<_>>());
         let used = if stay.is_some() { 0 } else { offer.used };
-        Ok(json!({ "live": live, "used": used, "stay": stay, "why_copied": why, "note": note, "pause_ms": SHORT, "reasons": reasons }))
+        Ok(json!({ "live": live, "used": used, "stay": stay, "why_copied": why, "note": note, "pause_ms": SHORT, "reopen_ms": reopen.round() as u64, "reasons": reasons }))
     }
 
     /// Asks both sides, first without copying the disks if nobody chose. It only copies them by itself if
@@ -1459,7 +1502,9 @@ impl Manager {
                     Err(e) => reasons.push(format!("{e:#}")),
                 }
             }
-            Ok::<_, Error>(Terrain { offer, reasons, why: None, note, _proof: proof })
+            let live = offer.live.as_ref().is_some_and(|l| l.running);
+            let reopen = if live && offer.stays.is_some() && reasons.is_empty() { self.reopening_at(peer, &offer).await } else { 0.0 };
+            Ok::<_, Error>(Terrain { offer, reasons, why: None, note, reopen, _proof: proof })
         };
         if disks == Some(Disks::Copy) || location.is_some() {
             return both(false).await;
@@ -1485,8 +1530,7 @@ impl Manager {
         }
         if needs_ports(&offer.vm) {
             let mut link = self.nodes.connect(peer).await?;
-            let known = link.try_ask(&Ask::Knows, Duration::from_secs(20)).await;
-            if !known.is_ok_and(|k| k.is_ok_and(|k| k.as_array().is_some_and(|l| l.iter().any(|x| x == PORTS)))) {
+            if !link.knows(PORTS).await {
                 // A connection that failed for another reason says so by itself.
                 self.nodes.connect(peer).await?;
                 return Ok(vec!["It has an older version of Oxhive, which would build the machine in another way: update it first".into()]);
@@ -1537,9 +1581,12 @@ impl Manager {
         e.require_idle()?;
         self.release(&e).await?;
         self.may_leave(&e).await?;
-        let Terrain { offer, reasons, _proof: proof, .. } = self.survey(&e, &peer, trip.location.clone(), trip.disks).await?;
+        let Terrain { offer, reasons, reopen, _proof: proof, .. } = self.survey(&e, &peer, trip.location.clone(), trip.disks).await?;
         if !reasons.is_empty() {
             return Err(Error::conflict(reasons.join(". ")));
+        }
+        if let Some(p) = trip.pause_ms.filter(|p| (*p as f64) < least(reopen)) {
+            return Err(Error::conflict(format!("{} is estimated to take {reopen:.0} ms to open its disks, by how its storage answers now, so the machine cannot be moved with a longest pause of {p} ms. Allow at least {:.0}, or try later", peer.name, least(reopen).ceil())));
         }
         self.cancel_autostart(id);
         let m = Move::new(Record {
@@ -1557,6 +1604,7 @@ impl Manager {
             marked: true,
             doubtful: None,
         });
+        *m.reopen.lock().unwrap() = reopen;
         let _active = Active::new(&m);
         self.mark(&m, |_| ())?;
         self.moves.lock().unwrap().insert(m.record().id, m.clone());
@@ -1607,7 +1655,7 @@ impl Manager {
             None if m.record().resume => ". The connection failed at the end, so it is not known how long the machine was stopped".into(),
             None => String::new(),
         };
-        Ok(format!("Now on {}{pause}", peer.name))
+        self.told(&m, &pause)
     }
 
     /// Copies everything and records the hand-over. Any error before that leaves the machine ours.
@@ -1713,14 +1761,14 @@ impl Manager {
             let slow = json!({ "capability": "auto-converge", "state": !trip.never_slow });
             engine.exec("migrate-set-capabilities", json!({ "capabilities": [on("pause-before-switchover"), slow] })).await?;
             // With so little allowed, QEMU goes on copying until `approach` says so.
-            let downtime = if r.resume { 1 } else { 300 };
-            engine.exec("migrate-set-parameters", json!({ "max-bandwidth": limit.unwrap_or(NO_LIMIT), "downtime-limit": downtime })).await?;
+            let (downtime, bandwidth) = if r.resume { (1, STILL) } else { (300, limit.unwrap_or(NO_LIMIT)) };
+            engine.exec("migrate-set-parameters", json!({ "max-bandwidth": bandwidth, "downtime-limit": downtime })).await?;
             engine.exec("migrate", json!({ "uri": migration_uri(&memory) })).await?;
         }
         // Nobody may switch it off or resume it from here on.
         let _op = if r.resume {
             let (op, since) = {
-                let terms = Terms { limit, patience, pause: trip.pause_ms.unwrap_or(SHORT) as f64, slow: !trip.never_slow };
+                let terms = Terms { limit, patience, reopen: *m.reopen.lock().unwrap(), pause: trip.pause_ms.map(|p| p as f64), slow: !trip.never_slow };
                 self.approach(e, m, &engine, &mut link, &mut beat, terms).await?
             };
             (stopped, steps.last) = (Some(since), since);
@@ -1861,7 +1909,9 @@ impl Manager {
 
     /// Stops the machine at a good moment, with everything slow already done: a slow disk takes
     /// longer to record a decision than the machine should be stopped. Returns since when.
-    async fn approach<'a>(&self, e: &'a Entry, m: &Move, engine: &Engine, link: &mut Link, beat: &mut Instant, Terms { limit, patience, pause, slow }: Terms) -> anyhow::Result<(tokio::sync::MutexGuard<'a, ()>, Instant)> {
+    async fn approach<'a>(&self, e: &'a Entry, m: &Move, engine: &Engine, link: &mut Link, beat: &mut Instant, Terms { limit, patience, pause, reopen, slow }: Terms) -> anyhow::Result<(tokio::sync::MutexGuard<'a, ()>, Instant)> {
+        // Who did not choose, as high availability, moves it all the same: waiting does not make that drive faster.
+        let (pause, fixed) = (pause.unwrap_or(SHORT as f64 + reopen), FIXED + reopen);
         let mut vm = e.vm();
         let stays = m.record().stays;
         let count = if stays { 0 } else { vm.disks.len() };
@@ -1881,7 +1931,8 @@ impl Manager {
             engine.exec("migrate-set-parameters", to).await
         };
         let (mut watch, mut pace) = (Watch::new(patience), Pace::new());
-        let (mut armed, mut insisting, mut promised, mut flushed) = (None, None, false, 0);
+        // It begins `STILL`, because it may be all it has to send.
+        let (mut ready, mut still, mut insisting, mut flushed) = (false, true, None, 0);
         // What it writes goes to both disks, and to its memory first.
         let mut brake = Brake::new(0..count);
         // How many times the memory was looked at, and when the last one was.
@@ -1895,7 +1946,7 @@ impl Manager {
             // It can stop by itself, if the machine changes nothing at all.
             let early = migration_state(&s)? == "pre-switchover";
             let ram = |k: &str| s["ram"][k].as_f64().unwrap_or(0.0);
-            speeds.see(Instant::now(), [ram("transferred"), ram("remaining"), ram("dirty-sync-count")], !held);
+            speeds.see(Instant::now(), [ram("transferred"), ram("remaining"), ram("dirty-sync-count")], !held && !still);
             let speed = speeds.now();
             if ram("dirty-sync-count") > looks {
                 (looks, looked) = (ram("dirty-sync-count"), Instant::now());
@@ -1912,38 +1963,58 @@ impl Manager {
             }
             check_mirrors(&engine.mirrors(count).await?)?;
             ensure!(!broken(e).await?, BROKEN);
-            if armed.is_none() && (early || ram("total") > 0.0 && ram("remaining") / speed < 3000.0) {
+            // Whatever a drive or the network can delay is done with the machine running. First the target, so
+            // that whoever finds the promise also finds somebody to ask.
+            // Not much sooner: if both nodes lost their power after the promise, a person would have to decide.
+            let near = speeds.near();
+            #[cfg(test)]
+            let near = if tests::is_late(&self.data) { 0.0 } else { near };
+            if !ready && (early || ram("total") > 0.0 && ram("remaining") < near) {
                 m.go_on()?;
+                if early {
+                    // It should not happen, and what follows is part of the pause.
+                    eprintln!("Machine {} was stopped by QEMU before it was ready to be handed over", vm.id);
+                } else {
+                    pace_to(STILL, 1, 0).await?;
+                }
                 m.ask(link, Ask::Arm { vm: vm.clone() }, Duration::from_secs(60)).await?;
                 reached(&self.data, "source armed").await;
+                self.promise(m).await?;
+                reached(&self.data, "source promised").await;
+                *beat = Instant::now();
                 // The mirrors stay as they are. With `write-blocking` there would be less left at the
                 // end, but QEMU 8.2.2 corrupts its own memory, and ends the machine, if one of
                 // those is interrupted, and a network that fails is enough for that.
-                (armed, flushed, watch) = (Some(Instant::now()), written().await?, Watch::new(patience));
+                (ready, flushed, watch) = (true, written().await?, Watch::new(patience));
                 brake.wait(flushed);
+                if !early {
+                    pace_to(limit.unwrap_or(NO_LIMIT), 1, 0).await?;
+                }
+                // What was sent meanwhile says nothing of how fast it can go.
+                (still, speeds.from) = (false, None);
                 continue;
             }
             if early {
-                if !promised {
-                    self.promise(m).await?;
-                    reached(&self.data, "source promised").await;
-                }
                 return Ok((e.op.lock().await, Instant::now()));
             }
+            if still && ram("total") > 0.0 {
+                still = false;
+                pace_to(limit.unwrap_or(NO_LIMIT), 1, 0).await?;
+            }
             // The first round is the whole memory; the others, what changed during the previous one.
-            if armed.is_some() && looks > 1.0 {
+            if ready && looks > 1.0 {
                 insisting.get_or_insert_with(Instant::now);
             }
-            let allowed = insisting.map_or(pause, |t| aim(t.elapsed(), pause));
+            let allowed = insisting.map_or(pause, |t| aim(t.elapsed(), pause, reopen));
             // Held back nothing else is sent, so there has to be room for the disks too.
-            let enough = insisting.is_some() && memory < (allowed - FIXED) * 0.8;
+            let enough = insisting.is_some() && memory < (allowed - fixed) * 0.8;
             if enough != held {
                 held = enough;
                 pace_to(if held { HOLD } else { limit.unwrap_or(NO_LIMIT) }, 1, 0).await?;
             }
             if !held {
                 self.keep_in_touch(m, link, beat).await?;
-                if armed.is_some() && slow {
+                if ready && slow {
                     brake.press(e, written().await?).await.map_err(plain)?;
                 }
                 if ram("total") > 0.0 {
@@ -1960,21 +2031,15 @@ impl Manager {
                 here.iter().for_each(|p| { let _ = std::fs::OpenOptions::new().write(true).open(p).and_then(|f| f.sync_data()); });
             });
             // Nearly everything is there already: whoever takes longer than this does not answer.
-            // The promise, as late as possible: if both nodes lost their power after this, a person would have to decide.
-            let promise = async { if promised { Ok(()) } else { self.promise(m).await } };
-            let (_, theirs, ready) = tokio::join!(ours, m.ask(link, if stays { Ask::Ping } else { Ask::Flush { last: false } }, SWITCH), promise);
+            let (_, theirs) = tokio::join!(ours, m.ask(link, if stays { Ask::Ping } else { Ask::Flush { last: false } }, SWITCH));
             theirs?;
-            ready?;
-            if !std::mem::replace(&mut promised, true) {
-                reached(&self.data, "source promised").await;
-            }
             *beat = Instant::now();
             let now = written().await?;
             pace.see(now.saturating_sub(flushed), t.elapsed());
             flushed = from;
             let left: u64 = engine.mirrors(count).await?.iter().map(|j| j["total-progress"].as_u64().unwrap_or(0).saturating_sub(j["current-progress"].as_u64().unwrap_or(0))).sum();
             let memory = memory + changed / speed * t.elapsed().as_secs_f64() / looked.elapsed().as_secs_f64().max(1e-3);
-            let expected = FIXED + memory + pace.expect(now.saturating_sub(from) + left);
+            let expected = fixed + memory + pace.expect(now.saturating_sub(from) + left);
             if expected > allowed {
                 watch.see(expected as u64, "disks or its memory")?;
                 if slow {
@@ -2019,6 +2084,8 @@ impl Manager {
     async fn promise(&self, m: &Move) -> anyhow::Result<()> {
         let r = Record { stage: Promised, boot: Some(pact::boot()), ..m.record() };
         let (seal, file) = (self.seal_file(&r.id), self.move_file(&r.id));
+        #[cfg(test)]
+        tests::be_slow(&self.data).await;
         blocking(move || {
             pact::new_seal(&seal)?;
             write_durable(&file, &serde_json::to_vec_pretty(&r)?)
@@ -2148,7 +2215,11 @@ impl Manager {
             loop {
                 let status = run("query-status", Value::Null).await?["status"].take();
                 match status.as_str().unwrap_or_default() {
-                    "paused" | "postmigrate" | "finish-migrate" if r.resume => { let _ = run("cont", Value::Null).await; }
+                    "paused" | "postmigrate" | "finish-migrate" if r.resume => {
+                        if run("cont", Value::Null).await.is_err() {
+                            e.require_drivers().await.map_err(plain)?;
+                        }
+                    }
                     "finish-migrate" => {}
                     _ => {
                         *m.halted.lock().unwrap() = halted.map(|t| t.elapsed());
@@ -2213,6 +2284,9 @@ impl Manager {
                 Some("started") => {
                     self.mark(m, |r| r.stage = Moved)?;
                     reached(&self.data, "source moved").await;
+                    if r.live {
+                        *m.fate.lock().unwrap() = self.fate(&r).await;
+                    }
                     self.clear_out(m).await?;
                     Ok(Outcome::Done)
                 }
@@ -2229,6 +2303,28 @@ impl Manager {
             },
             Moved | Gone => self.clear_out(m).await.map(|()| Outcome::Done),
             _ => bail!("not ours to decide"),
+        }
+    }
+
+    /// Asked once: it is only to tell it, and the machine is there in any case.
+    async fn fate(&self, r: &Record) -> Option<String> {
+        let ask = async {
+            let mut link = self.nodes.connect(&self.nodes.peer(&r.node).ok()?).await.ok()?;
+            // An earlier one would close the connection.
+            if !link.knows(FATE).await {
+                return None;
+            }
+            serde_json::from_value(link.ask(&Ask::Fate { id: r.id.clone() }, ANSWER).await.ok()?).ok()?
+        };
+        tokio::time::timeout(ANSWER, ask).await.ok()?
+    }
+
+    /// How a move that ended is told.
+    fn told(&self, m: &Move, more: &str) -> Result<String> {
+        let name = self.nodes.name(&m.record().node);
+        match &*m.fate.lock().unwrap() {
+            Some(why) => Err(Error::conflict(format!("It moved, but it is off at {name}: {why}"))),
+            None => Ok(format!("Now on {name}{more}")),
         }
     }
 
@@ -2279,7 +2375,7 @@ impl Manager {
                     Owned => {
                         let _turn = m.turn.lock().await;
                         // The source may have asked while we waited.
-                        let done = if m.stage() == Owned { self.take_over(&m, false).await } else { Ok("") };
+                        let done = if m.stage() == Owned { self.take_over(&m, false, false).await } else { Ok("") };
                         if matches!(done, Ok("started")) {
                             self.log_arrival(&m, &tasks);
                         }
@@ -2292,7 +2388,7 @@ impl Manager {
                 let done = match result {
                     Ok(Some(Outcome::Unknown(why))) => { m.note(why); None }
                     Err(e) => { m.note(format!("{e:#}")); None }
-                    Ok(Some(Outcome::Done)) if matches!(before, Promised | HandedOver) => Some(Ok(format!("Now on {}", self.nodes.name(&r.node)))),
+                    Ok(Some(Outcome::Done)) if matches!(before, Promised | HandedOver) => Some(self.told(&m, "")),
                     Ok(Some(Outcome::Back(why))) if before != Kept => Some(Err(Error::conflict(format!("{why}. The machine stays on this node")))),
                     _ => None,
                 };
@@ -2345,7 +2441,7 @@ impl Manager {
                     self.accept(&m)?;
                     self.sync_seal(&r.id);
                 }
-                if self.take_over(&m, false).await? != "started" {
+                if self.take_over(&m, false, false).await? != "started" {
                     self.mark(&m, |r| r.stage = Started)?;
                 }
                 self.unfence(&m);
@@ -2401,7 +2497,9 @@ impl Manager {
                 Ask::Stream { ref id, .. } | Ask::Go { ref id } | Ask::Run { ref id } | Ask::Back { ref id } | Ask::Abort { ref id } | Ask::Forget { ref id } if self.is_lost(id) => {
                     Err(anyhow::anyhow!("The record of that migration cannot be read on the other node: a person has to look at it there"))
                 }
-                Ask::Knows => Ok(json!([PORTS])),
+                Ask::Knows => Ok(json!([PORTS, FATE, REOPEN])),
+                Ask::Reopen { offer } => Ok(json!(self.reopening(&offer).await)),
+                Ask::Fate { id } => Ok(json!(known(&id).and_then(|m| self.entry(m.record().vm.id).ok()).filter(|e| e.runtime().is_none()).and_then(|e| e.lost.lock().unwrap().clone()))),
                 Ask::Check { offer } => Ok(json!(self.objections(&offer).await)),
                 Ask::Tpm => Ok(Value::Null),
                 Ask::Nfs => Ok(json!(self.name_on_nfs())),
@@ -2715,6 +2813,8 @@ impl Manager {
             }
             Ask::Arm { vm } => {
                 ensure!(r.stage == Arriving && r.resume, "This machine is not expected to run");
+                #[cfg(test)]
+                tests::be_slow(&self.data).await;
                 let vm = check(vm)?;
                 self.sync_files(&vm, false)?;
                 pact::new_seal(&self.seal_file(&r.id))?;
@@ -2809,13 +2909,13 @@ impl Manager {
                 self.accept(m)?;
                 steps.done("record");
                 reached(&self.data, "target owned").await;
-                let r = self.take_over(m, soon).await;
+                let r = self.take_over(m, soon, true).await;
                 self.sync_seal(&m.record().id);
                 steps.done("resume");
                 println!("Machine {} arrived, ms:{}", m.record().vm.id, steps.text);
                 r
             }
-            Owned => self.take_over(m, soon).await,
+            Owned => self.take_over(m, soon, false).await,
             Started => Ok("started"),
             Refused => Ok(refusal(m)),
             _ => Ok("unknown"),
@@ -2850,7 +2950,8 @@ impl Manager {
     }
 
     /// Puts the machine that is already ours in its place and starts it. Needs `turn`.
-    async fn take_over(self: &Arc<Self>, m: &Arc<Move>, soon: bool) -> anyhow::Result<&'static str> {
+    /// `first`: nobody can have asked its QEMU to go on.
+    async fn take_over(self: &Arc<Self>, m: &Arc<Move>, soon: bool, first: bool) -> anyhow::Result<&'static str> {
         let (r, id) = (m.record(), m.record().vm.id);
         let dir = self.vm_dir(id);
         let e = match self.entry(id) {
@@ -2864,7 +2965,7 @@ impl Manager {
         };
         *m.arrival.lock().unwrap() = None;
         // It runs first: what is left to record can be repeated if we do not get to do it.
-        let alive = !r.live || self.wake(&e, r.resume).await?;
+        let alive = !r.live || self.wake(&e, r.resume, first).await?;
         if alive && soon {
             return Ok("running");
         }
@@ -2879,8 +2980,10 @@ impl Manager {
         if !alive && r.stays {
             // Nothing is lost but its memory, as when it is switched off by force: its disks go on from here.
             eprintln!("Machine {id} arrived, but its QEMU ended before or just after starting it");
+            e.lost.lock().unwrap().get_or_insert_with(|| "its QEMU ended before or just after going on there. What is on the drive stays, and what was only in its memory is lost. Its log may say more. Start the machine".into());
         } else if !alive {
-            m.note("The machine arrived, but it is not running: QEMU ended before or just after starting it. Start it, or give it back".into());
+            let lost = e.lost.lock().unwrap().clone();
+            m.note(lost.map_or_else(|| "The machine arrived, but it is not running: QEMU ended before or just after starting it. Start it, or give it back".into(), |why| format!("{why}, or give it back")));
             return Ok("off");
         }
         if r.live && qemu::vars_path(&dir).exists() {
@@ -2902,8 +3005,9 @@ impl Manager {
         Ok("started")
     }
 
-    /// Resumes a machine that has just arrived. False if its QEMU is gone.
-    async fn wake(&self, e: &Entry, resume: bool) -> anyhow::Result<bool> {
+    /// Resumes a machine that has just arrived. False if its QEMU is gone, also if it had to be ended
+    /// because it lost a disk: asked again it would run without it, and nothing gives it back.
+    async fn wake(&self, e: &Entry, resume: bool, first: bool) -> anyhow::Result<bool> {
         let Some(rt) = e.runtime() else { return Ok(false) };
         if self.probe(rt.pid).is_none() {
             self.clear_runtime(e, rt.pid);
@@ -2913,7 +3017,15 @@ impl Manager {
         if !resume || status().await? == "running" {
             return Ok(true);
         }
-        e.qmp("cont", None).await.map_err(plain)?;
+        let resumed = if first { e.first_cont().await } else { e.qmp("cont", None).await };
+        if let Err(why) = resumed {
+            let Some(which) = e.lost_disk().await.map_err(plain)? else { return Err(plain(why)) };
+            let text = format!("QEMU could not open {which} again when the machine arrived, and was ended. What is on the drive stays, and what was only in its memory is lost. Check that drive, and then start the machine");
+            eprintln!("Warning: machine {}: {text}", e.vm().id);
+            self.power_off(e, &rt).await.map_err(plain)?;
+            *e.lost.lock().unwrap() = Some(text);
+            return Ok(false);
+        }
         let now = status().await?;
         ensure!(now == "running", "QEMU does not resume the machine: {now}");
         // The switches learn where the machine is now.

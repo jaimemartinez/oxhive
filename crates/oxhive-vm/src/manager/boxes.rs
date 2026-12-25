@@ -43,6 +43,8 @@ pub(super) struct Boxes {
     turns: Mutex<BTreeMap<u32, Arc<tokio::sync::Mutex<()>>>>,
     /// Those that somebody asked for, for a start that was decided before not to win over them.
     stops: Mutex<Stops>,
+    /// Held while the list of those that start with the node is read and changed.
+    list: Mutex<()>,
 }
 
 #[derive(Clone, Default)]
@@ -423,6 +425,7 @@ impl Manager {
 
     fn forget_start(&self, id: u32) {
         self.boxes.known.lock().unwrap().tries.remove(&id);
+        let _one = self.boxes.list.lock().unwrap();
         let mut s = self.started();
         if s.waiting.contains(&id) {
             s.waiting.retain(|w| *w != id);
@@ -471,6 +474,7 @@ impl Manager {
     }
 
     fn start_with_node(self: Arc<Self>, boot: &str, tasks: &Arc<Tasks>) {
+        let one = self.boxes.list.lock().unwrap();
         let mut s = self.started();
         if s.boot != boot {
             let k = self.boxes.known.lock().unwrap();
@@ -480,6 +484,7 @@ impl Manager {
             s = Started { boot: boot.into(), waiting: list.into_iter().map(|(_, id)| id).collect() };
             self.save_started(&s);
         }
+        drop(one);
         let tasks = tasks.clone();
         tokio::spawn(async move {
             for id in s.waiting {
@@ -702,4 +707,21 @@ fn read_at(_: &std::fs::File, _: u64, _: &mut [u8]) -> anyhow::Result<()> {
 #[cfg(not(unix))]
 fn write_at(_: &std::fs::File, _: u64, _: &[u8]) -> anyhow::Result<()> {
     anyhow::bail!(client::NOT_RUNNING)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::backup::tests::Lab;
+
+    /// Otherwise the one that was stopped would start again by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_one_while_another_starts_forgets_both() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        m.save_started(&Started { boot: "this".into(), waiting: (200..216).collect() });
+        std::thread::scope(|s| (200..216).for_each(|id| _ = s.spawn(move || m.forget_start(id))));
+        assert_eq!(m.started().waiting, Vec::<u32>::new());
+        assert_eq!(m.started().boot, "this");
+    }
 }

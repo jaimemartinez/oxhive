@@ -16,6 +16,38 @@
 use super::*;
 use crate::nfs::{self, Identity};
 
+/// What QEMU asks a drive of the network for each disk when it is told to go on: 5 locks, 5 looks at who has them,
+/// 5 reads and its size. Counted with QEMU 8.2 and 11.1.
+const REQUESTS: f64 = 16.0;
+
+/// Ms that a drive takes to answer, with a new file of ours: nobody else has it open.
+fn time_a_request(file: &Path) -> std::io::Result<f64> {
+    const TIMES: u32 = 5;
+    let f = std::fs::File::options().read(true).write(true).create_new(true).open(file)?;
+    let _gone = Proof(vec![file.into()]);
+    let mut all = vec![];
+    for i in 0..TIMES {
+        // A server that lends the file to this node leaves the locks to it, but it has to be asked for a name.
+        let t = Instant::now();
+        let _ = std::fs::symlink_metadata(file.with_extension(i.to_string()));
+        let name = t.elapsed();
+        #[cfg(unix)]
+        let lock = {
+            use rustix::fs::{FlockOperation::{NonBlockingLockExclusive, NonBlockingUnlock}, fcntl_lock};
+            let t = Instant::now();
+            fcntl_lock(&f, NonBlockingLockExclusive)?;
+            fcntl_lock(&f, NonBlockingUnlock)?;
+            t.elapsed() / 2
+        };
+        #[cfg(not(unix))]
+        let lock = Duration::ZERO;
+        all.push(name.max(lock));
+    }
+    drop(f);
+    all.sort();
+    Ok(all[all.len() / 2].as_secs_f64() * 1e3)
+}
+
 /// The files that show the target that it sees the same. They go when the move has begun, or if it does not.
 pub(super) struct Proof(Vec<PathBuf>);
 
@@ -93,6 +125,37 @@ impl Manager {
             }
         }
         Ok(vm.disks)
+    }
+
+    /// What the other node says, or nothing if it cannot.
+    pub(super) async fn reopening_at(&self, peer: &Peer, offer: &Offer) -> f64 {
+        let ask = async {
+            let mut link = self.nodes.connect(peer).await.ok()?;
+            if !link.knows(REOPEN).await {
+                return None;
+            }
+            serde_json::from_value::<Option<f64>>(link.try_ask(&Ask::Reopen { offer: offer.clone() }, Duration::from_secs(20)).await.ok()?.ok()?).ok()?
+        };
+        ask.await.filter(|ms| ms.is_finite() && *ms >= 0.0).unwrap_or_default()
+    }
+
+    /// An estimate, by how each location answers now: QEMU opens one disk after another, and asks one thing at a time.
+    pub(super) async fn reopening(&self, offer: &Offer) -> Option<f64> {
+        let (mut each, mut all) = (BTreeMap::new(), 0.0);
+        for d in self.places_here(offer).await.ok()? {
+            let location = d.place?.location;
+            if !each.contains_key(&location) {
+                let site = self.storage.site(Some(&location)).ok()?;
+                self.free_in(&site).await.ok()?;
+                let file = site.disks().join(self.storage.server()).join(format!("move-{}", crate::auth::random_hex(16).ok()?));
+                let took = storage::aside(storage::PATIENCE, move || time_a_request(&file)).await?.ok()?;
+                #[cfg(test)]
+                let took = tests::lag(&self.data).unwrap_or(took);
+                each.insert(location.clone(), took);
+            }
+            all += each[&location] * REQUESTS;
+        }
+        Some(all)
     }
 
     pub(super) fn name_on_nfs(&self) -> Option<Identity> {
