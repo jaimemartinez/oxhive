@@ -5,7 +5,7 @@
 use super::{Client, Connection, Endpoint, QUICK, connect};
 use crate::agent::{Line, line_of};
 use crate::screen::{Door, Opening, TOOLS, Wire, Wires};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use serde_json::json;
 
 const NAME: &str = "oxhive-screen";
@@ -59,7 +59,7 @@ impl Connection {
             let done = c.execute("add_client", Some(add)).await?;
             Ok::<_, anyhow::Error>(done.map(|_| ours))
         };
-        let r = tokio::time::timeout(QUICK, all).await.context("QEMU did not answer in time")??;
+        let r = tokio::time::timeout(QUICK, all).await.map_err(|_| anyhow::anyhow!("QEMU did not answer in time"))??;
         self.0 = client;
         r.map_err(|e| anyhow!("This machine was started without a live screen: shut it down and start it to have one ({e})"))
     }

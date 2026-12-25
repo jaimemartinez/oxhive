@@ -454,7 +454,7 @@ impl Other {
         if link.0.get_ref().get_ref().1.alpn_protocol() != Some(PROTOCOL) {
             return Err(fault("version", format!("{} runs a version that cannot be managed from another node: update it", peer.name)));
         }
-        let lost = |e: hyper::Error| fault("lost", format!("{}: {e}", peer.name));
+        let lost = |_: hyper::Error| fault("lost", format!("{}: the connection was lost", peer.name));
         let (send, conn) = client::Builder::new().max_buf_size(64 << 10).handshake(TokioIo::new(link.0)).await.map_err(lost)?;
         Ok(Wire { send, task: tokio::spawn(conn.with_upgrades()).abort_handle() })
     }
@@ -506,7 +506,7 @@ impl Other {
                 wire.send.send_request(req).await
             };
             let answer = tokio::select! {
-                r = asked => r.map_err(|e| if used { format!("the connection was lost: {e}") } else { format!("it did not accept the connection: is this node paired there too? ({e})") }),
+                r = asked => r.map_err(|_| if used { "the connection was lost".to_string() } else { "it did not accept the connection: is this node paired there too?".to_string() }),
                 _ = quiet => Err("it does not answer".into()),
             };
             match answer {

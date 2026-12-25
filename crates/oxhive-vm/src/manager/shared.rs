@@ -563,7 +563,7 @@ impl Manager {
             link.send(&self.shared.hello(&self.nodes.fingerprint, &peer.fingerprint)).await?;
             link.receive::<Hello>().await
         };
-        let theirs = tokio::time::timeout(ANSWER, talk).await.context("it does not answer")??;
+        let theirs = tokio::time::timeout(ANSWER, talk).await.map_err(|_| anyhow::anyhow!("it does not answer"))??;
         self.shared.hear(&self.nodes.fingerprint, &peer.fingerprint, Some(at), theirs).map_err(|e| anyhow::anyhow!(e.message))
     }
 

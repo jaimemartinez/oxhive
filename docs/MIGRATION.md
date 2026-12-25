@@ -274,8 +274,10 @@ to a slow disk. Times that it hung:
 | Create them paused, and then let all go | 0 of 20 | 0 of 20 |
 | Cancel both while they copy | **7 of 20** | 0 of 20 |
 | Stop the guest, and then cancel both | 0 of 20 | 0 of 20 |
+| Both connections close at once while they copy (the server of the source dies), as we set it | 0 of 20 | |
+| The same, with errors that end the copy | 0 of 20 | |
 
-(KVM, load 1.3 to 3.7 on 6 processors. 11.1.4 was built from source.)
+(KVM, load 1.3 to 3.7 on 6 processors. 11.1.4 was built from source. The empty cells were not tried.)
 
 So the mirrors are created paused with any version. Only with those three, and more than one disk, a move that is undone while the
 copy goes on also stops the guest for a moment: from 68 to 99 ms in the tests, with 40 ms of delay in the network, and the result says how long. While it copies, QEMU is
@@ -306,10 +308,35 @@ what was decided; if the machine was started on both, it says so and touches nei
   sockets in the data folder on Linux.
 - A paired node can create machines here. Pair only with nodes you manage.
 
+## Machines with a TPM
+
+What a guest seals in its TPM (BitLocker, for example) opens only with the state of that TPM and with
+the UEFI variables of the same moment, so both travel with the machine:
+
+- **Off**: the state goes with the settings, over the paired connection, and it is deleted at the source with the
+  rest of its folder, once the machine is the other node's. The records and seals are the same, so a cut at any
+  point leaves one owner, with the whole state.
+- **Running**: QEMU asks `swtpm` for all it has at that moment, also what it keeps only in memory (the PCRs), and sends
+  it as part of the machine, during the pause. The one of the source is stopped with its QEMU. Nothing has to be shared,
+  so the option `--migration` of recent versions of `swtpm` is not needed.
+- **Before anything is copied**, the target opens the state with its own `swtpm`. If it cannot, for example because
+  its version is older, the move is refused with that reason and the machine stays.
+- Refused too, with the reason: a target without `swtpm` or with an older Oxhive, a running machine whose `swtpm` has stopped, and one
+  whose `swtpm` does not know how to hand over its state (it can be moved off).
+- The state is written only in the folder of the machine, which only the user of Oxhive can open. It is not in any log nor in the record of the move.
+
+The tests move a guest that leaves a value in its TPM, extends a PCR once and then reads it over and over
+([tpm-guest.S](../crates/oxhive-vm/tests/tools/tpm-guest.S)): it goes on with the same PCR, and after switching it off and on
+at the other side the value is there. Tried with `swtpm` 0.7.3 and QEMU 8.2.2 (Ubuntu 24.04). Not tried yet with 0.7.1 (Debian 13) nor with
+Windows and BitLocker.
+
+The TPM adds nothing to the pause that can be told from the noise: 10 moves of the same machine each way, in turns, stopped it for 114 ms
+without a TPM and 116 ms with it (medians; from 100 to 144 and from 102 to 216). Between two servers on one computer, with KVM, limited to 47 % of its
+processor and with a load of 3 to 4.5, so only the difference means something. A guest that does not stop calling the TPM for an instant is slower to stop: up to 486 ms.
+
 ## Limits
 
-- Refused, with the reason: machines with snapshots (a mirror does not copy them) or with a TPM (its state
-  is not moved), machines that others are linked to, unknown files
+- Refused, with the reason: machines with snapshots (a mirror does not copy them), machines that others are linked to, unknown files
   in the folder of the machine, and running machines on WHPX, which QEMU cannot move; stopped, they can.
 - With KVM both nodes need the same processor and the same version of QEMU, because machines use `-cpu max`.
 - A machine prepared for [Windows](WINDOWS.md) arrives with exactly what it was started with. A node with an older

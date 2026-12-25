@@ -57,7 +57,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 |---|---|---|---|---|
 | Compute | Lifecycle, console, UEFI and BIOS | QEMU processes that outlive the server | 1 | Done |
 | Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
-| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored machine keeps the one it had | 4 | Partial: Linux only, tested with `swtpm` but not yet with Windows |
+| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored or moved machine keeps the one it had | 4 | Partial: Linux only, tested with `swtpm` but not yet with Windows |
 | Compute | Automatic start | Order and delay between VMs, once per boot of the node; failures are retried without holding up the rest | 4 | Done |
 | Compute | Shutdown with the node | In the opposite order, with a limit for each VM and for all, also if the server is stopped, killed or hung ([how](../packaging/README.md#shutting-down-the-node)) | 4 | Done with the package of Ubuntu 24.04. Without the package, and on Windows, VMs are still cut off |
 | Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |

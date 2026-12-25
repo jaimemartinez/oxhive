@@ -153,9 +153,8 @@ KINDS = {
 }
 
 
-# A migration does not move a TPM yet, not even turned off, and has to say it. Turn this round when it does: then
-# that machine goes through the same as the others.
-TPM_MOVES = False
+# If a migration did not move a TPM it would have to say it.
+TPM_MOVES = True
 
 
 class Side:

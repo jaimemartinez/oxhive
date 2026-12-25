@@ -128,6 +128,40 @@ impl ClientCertVerifier for Pinned {
     }
 }
 
+/// Why there is no connection with another node, for whoever reads it. What the libraries said is
+/// only in `Debug`.
+#[derive(Debug)]
+struct Broken(String, #[allow(dead_code)] std::io::Error);
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Broken {}
+
+/// Whether the other end is gone, whichever way it went.
+pub(crate) fn is_cut(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(e.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected)
+}
+
+pub(crate) fn broken(e: std::io::Error) -> anyhow::Error {
+    use std::io::ErrorKind::*;
+    let text = match (e.get_ref().and_then(|e| e.downcast_ref()), e.kind()) {
+        (Some(rustls::Error::AlertReceived(_)), _) => "the other node refused the connection".into(),
+        (Some(rustls::Error::InvalidCertificate(_)), _) => "who answers there is not the node that was paired".into(),
+        (Some(_), _) => "what arrives is not from a node, or it was damaged on its way".into(),
+        _ if is_cut(&e) => "the other node cut the connection".into(),
+        (_, ConnectionRefused) => "nothing listens at that address and port".into(),
+        (_, TimedOut) => "it does not answer".into(),
+        (_, HostUnreachable | NetworkUnreachable | NetworkDown) => "the network has no way to get there".into(),
+        _ => format!("the connection failed: {e}"),
+    };
+    Broken(text, e).into()
+}
+
 /// One connection with another node: questions and answers, one JSON per line, until it is
 /// used for something else.
 pub struct Link(pub BufReader<TlsStream<TcpStream>>);
@@ -136,17 +170,22 @@ impl Link {
     pub async fn send(&mut self, v: &impl Serialize) -> anyhow::Result<()> {
         let mut line = serde_json::to_vec(v)?;
         line.push(b'\n');
-        self.0.write_all(&line).await?;
-        Ok(self.0.flush().await?)
+        self.write(&line).await?;
+        self.0.flush().await.map_err(broken)
+    }
+
+    /// Without waiting until it has left.
+    pub async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.0.write_all(bytes).await.map_err(broken)
     }
 
     pub async fn receive<T: DeserializeOwned>(&mut self) -> anyhow::Result<T> {
         let mut line = vec![];
-        (&mut self.0).take(MAX_LINE).read_until(b'\n', &mut line).await?;
+        (&mut self.0).take(MAX_LINE).read_until(b'\n', &mut line).await.map_err(broken)?;
         if line.last() != Some(&b'\n') {
-            bail!("the other node closed the connection");
+            bail!("the other node cut the connection");
         }
-        Ok(serde_json::from_slice(&line)?)
+        serde_json::from_slice(&line).map_err(|_| anyhow::anyhow!("the other node said something that this version does not understand"))
     }
 
     pub async fn reply(&mut self, r: std::result::Result<Value, String>) -> anyhow::Result<()> {
@@ -163,7 +202,7 @@ impl Link {
             self.send(q).await?;
             self.receive::<Value>().await
         };
-        let mut v = tokio::time::timeout(limit, answer).await.context("the other node did not answer in time")??;
+        let mut v = tokio::time::timeout(limit, answer).await.map_err(|_| anyhow::anyhow!("the other node did not answer in time"))??;
         Ok(match v.get("error").and_then(Value::as_str) {
             Some(e) => Err(e.into()),
             None => Ok(v["ok"].take()),
@@ -274,11 +313,11 @@ impl Nodes {
             .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key())?;
         config.alpn_protocols = protocol.map(<[u8]>::to_vec).into_iter().collect();
         let open = async {
-            let tcp = TcpStream::connect(address).await?;
+            let tcp = TcpStream::connect(address).await.map_err(broken)?;
             tcp.set_nodelay(true)?;
-            anyhow::Ok(TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("oxhive-node")?, tcp).await?)
+            anyhow::Ok(TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("oxhive-node")?, tcp).await.map_err(broken)?)
         };
-        let tls = tokio::time::timeout(CONNECT, open).await.context("it does not answer").and_then(|r| r);
+        let tls = tokio::time::timeout(CONNECT, open).await.unwrap_or_else(|_| Err(anyhow::anyhow!("it does not answer")));
         let tls = tls.with_context(|| format!("Cannot connect to {} at {address}", peer.name))?;
         Ok(Link(BufReader::with_capacity(1 << 18, tls.into())))
     }
@@ -357,6 +396,55 @@ mod tests {
             .await
         });
         address
+    }
+
+    /// Whoever reads why it failed does not know what the libraries call it.
+    #[tokio::test]
+    async fn why_it_failed_is_said_in_plain_words() {
+        let ((a, da), (b, db), (c, dc)) = (node("a"), node("b"), node("c"));
+        let wait = Duration::from_secs(5);
+        let to = |n: &Nodes, address: String| Peer { name: "b".into(), fingerprint: n.fingerprint.clone(), address: Some(address) };
+        let says = |e: anyhow::Error, what: &str| {
+            let text = format!("{e:#}");
+            assert!(text.contains(what) && !["http", "os error", "TLS", "alert", "ertificate", "deadline", "column"].iter().any(|w| text.contains(w)), "{text}");
+        };
+        let address = listen(&b).await;
+        says(a.connect(&to(&c, address.clone())).await.err().unwrap(), "not the node that was paired");
+        // B does not know A.
+        let refused = match a.connect(&to(&b, address)).await {
+            Ok(mut l) => l.ask(&json!(1), wait).await.unwrap_err(),
+            Err(e) => e,
+        };
+        says(refused, "the other node");
+        b.pair(Peer { name: "a".into(), fingerprint: a.fingerprint.clone(), address: None }).unwrap();
+
+        // One that leaves without a word, one that says something strange and one that says nothing.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = l.local_addr().unwrap().to_string();
+        let acceptor = b.acceptor().unwrap();
+        tokio::spawn(async move {
+            for answer in [None, Some("strange\n"), Some("")] {
+                let mut s = acceptor.accept(l.accept().await.unwrap().0).await.unwrap();
+                let mut q = [0; 2];
+                s.read_exact(&mut q).await.unwrap();
+                match answer {
+                    None => drop(s),
+                    Some(t) => {
+                        s.write_all(t.as_bytes()).await.unwrap();
+                        s.flush().await.unwrap();
+                        std::mem::forget(s);
+                    }
+                }
+            }
+        });
+        for what in ["cut the connection", "does not understand", "did not answer in time"] {
+            let mut link = a.connect(&to(&b, address.clone())).await.unwrap();
+            says(link.ask(&json!(1), Duration::from_secs(2)).await.unwrap_err(), what);
+        }
+        says(a.connect(&to(&b, address)).await.err().unwrap(), "nothing listens");
+        for d in [da, db, dc] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[tokio::test]

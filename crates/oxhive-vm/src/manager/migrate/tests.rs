@@ -7,6 +7,7 @@ use crate::tasks::State;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use tokio::runtime::Runtime as Tokio;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 /// Counts at 0x8000 and writes each number to its own sector, from 2048 on, through the BIOS.
@@ -23,6 +24,8 @@ const GUEST: [u8; 96] = [
 ];
 const VM: u32 = 100;
 mod stay;
+#[cfg(target_os = "linux")]
+mod tpm;
 
 /// A place where a node waits until the test lets it go on.
 #[derive(Clone)]
@@ -278,6 +281,9 @@ struct Lab {
     b: Side,
     wire: watch::Sender<Wire>,
     net: Tokio,
+    /// Its guest looks at its TPM instead of writing to its disk.
+    #[cfg(target_os = "linux")]
+    keys: bool,
     /// Last, so that it is given back when the rest is closed.
     _room: Room,
 }
@@ -317,7 +323,11 @@ impl Lab {
         std::fs::remove_file(raw).unwrap();
         // Its history of use, which stays behind.
         std::fs::write(a.dir().join("metrics.bin"), b"").unwrap();
-        Self { a, b, wire, net, _room }
+        Self {
+            a, b, wire, net, _room,
+            #[cfg(target_os = "linux")]
+            keys: false,
+        }
     }
 
     fn start(&self) {
@@ -381,6 +391,10 @@ impl Lab {
     /// Everything the guest wrote is on the disk of the side that has the machine now, up to the
     /// number it has in memory.
     fn check_numbers(&self, side: &Side, at_least: u32) {
+        #[cfg(target_os = "linux")]
+        if self.keys {
+            return tpm::check_keys(side, at_least);
+        }
         let n = side.number();
         assert!(n >= at_least, "the machine went back from {at_least} to {n}");
         until("the guest goes on", || side.number() > n + 20);
@@ -974,7 +988,7 @@ fn the_prior_check_gives_every_reason() {
     // What the target thinks of machines that this one cannot have.
     lab.b.run(async {
         let e = lab.a.m().entry(VM).unwrap();
-        let (mut o, _) = lab.a.m().offer(&e, false).await.unwrap();
+        let (mut o, _) = lab.a.m().offer(&lab.a.m().nodes.peers()[0], &e, false).await.unwrap();
         o.used = 1 << 60;
         o.vm.settings.memory_mib = 1 << 20;
         let (version, _) = lab.a.m().versions(Default::default()).await.unwrap();
