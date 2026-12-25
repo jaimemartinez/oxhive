@@ -47,11 +47,26 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/account/totp", Normal, "account.factor_begin", "start setting up their second factor", "started setting up their second factor", &[]),
     a("PUT", "/account/totp", Strict, "account.factor_on", "turn on their second factor", "turned on their second factor", &[]),
     a("DELETE", "/account/totp", Strict, "account.factor_off", "turn off their second factor", "turned off their second factor", &[]),
+    quiet("POST", "/account/second-factor"),
+    a("PUT", "/account/second-factor", Strict, "account.passkeys_on", "ask for their passkeys after their password", "made their passkeys their second factor", &[]),
+    a("POST", "/account/passkeys", Normal, "passkey.begin", "start adding a passkey", "started adding a passkey", &[]),
+    a("PUT", "/account/passkeys", Strict, "passkey.add", "add the passkey {name}", "added the passkey {name}", &["name"]),
+    a("DELETE", "/account/passkeys/{passkey}", Strict, "passkey.remove", "remove the passkey {name}", "removed the passkey {name}", &[]),
     a("POST", "/account/tokens", Strict, "token.create", "create the API token {name}", "created the API token {name}", &["name", "days", "access.role", "access.vms"]),
     a("DELETE", "/account/tokens/{token}", Strict, "token.revoke", "revoke the API token {name}", "revoked the API token {name}", &[]),
     a("POST", "/users", Strict, "user.create", "create user {name}", "created user {name} as {access.role}", &["name", "access.role", "access.vms"]),
     a("PUT", "/users/{name}", Strict, "user.update", "change user {name}", "changed user {name}", &["access.role", "access.vms", "disabled", "password?"]),
     a("DELETE", "/users/{name}", Strict, "user.delete", "delete user {name}", "deleted user {name}", &[]),
+    a("PUT", "/access/roles/{name}", Strict, "role.change", "change the role {name}", "changed the role {name}", &["permissions"]),
+    a("DELETE", "/access/roles/{name}", Strict, "role.delete", "delete the role {name}", "deleted the role {name}", &[]),
+    a("PUT", "/access/groups/{name}", Strict, "group.change", "change the group {name}", "changed the group {name}", &["members", "grants.*.role", "grants.*.on.kind", "grants.*.on.machines", "grants.*.on.tag", "grants.*.on.network", "grants.*.on.location"]),
+    a("DELETE", "/access/groups/{name}", Strict, "group.delete", "delete the group {name}", "deleted the group {name}", &[]),
+    a("PUT", "/access/people/{name}", Strict, "user.grants", "change the roles given to {name}", "changed the roles given to {name}", &["grants.*.role", "grants.*.on.kind", "grants.*.on.machines", "grants.*.on.tag", "grants.*.on.network", "grants.*.on.location"]),
+    a("POST", "/access/tags", Strict, "tag.accept", "let the tag {tag} give access to machines", "let the tag {tag} give access to machines", &["tag", "machines"]),
+    a("PUT", "/projects/{tag}", Strict, "project.change", "change the limits of the project {tag}", "changed the limits of the project {tag}", &["limits.machines", "limits.cores", "limits.memory_mib", "limits.disk_gib"]),
+    a("DELETE", "/projects/{tag}", Strict, "project.delete", "remove the limits of the project {tag}", "removed the limits of the project {tag}", &[]),
+    quiet("POST", "/access/preview"),
+    quiet("POST", "/access/explain"),
     a("DELETE", "/users/{name}/company", Strict, "user.company_unlink", "unlink user {name} from the company account", "unlinked user {name} from the company account", &[]),
     a("POST", "/account/company", Normal, "account.company_begin", "start linking their user to the company account", "started linking their user to the company account", &[]),
     a("DELETE", "/account/company", Strict, "account.company_unlink", "unlink their user from the company account", "unlinked their user from the company account", &[]),
@@ -59,6 +74,9 @@ pub const ACTIONS: &[Action] = &[
     a("PUT", "/oidc", Strict, "company.change", "change the settings of the company account", "changed the settings of the company account", &["enabled", "name", "client_id", "client_secret?", "scopes", "claim", "session_hours", "rules.*.group", "rules.*.access.role", "rules.*.access.vms"]),
     a("DELETE", "/oidc", Strict, "company.remove", "remove the settings of the company account", "removed the settings of the company account", &[]),
     a("POST", "/oidc/check", Normal, "company.check", "try the settings of the company account", "tried the settings of the company account", &[]),
+    a("PUT", "/directory", Strict, "directory.change", "change the settings of the directory", "changed the settings of the directory", &["enabled", "name", "kind", "account", "secret?", "base", "groups_base", "login", "id", "filter", "session_hours", "rules.*.group", "rules.*.access.role", "rules.*.access.vms"]),
+    a("DELETE", "/directory", Strict, "directory.remove", "remove the settings of the directory", "removed the settings of the directory", &[]),
+    a("POST", "/directory/check", Normal, "directory.check", "try the settings of the directory", "tried the settings of the directory", &["person"]),
     a("POST", "/storage", Strict, "storage.add", "add the storage location {name}", "added the storage location {name}", &["name", "path", "pool"]),
     a("DELETE", "/storage/{name}", Strict, "storage.remove", "remove the storage location {name}", "removed the storage location {name}", &[]),
     a("DELETE", "/storage/{name}/unused/{volume}", Strict, "storage.volume_delete", "delete volume {volume}, which no machine has, from location {name}", "deleted volume {volume}, which no machine had, from location {name}", &[]),
@@ -107,6 +125,7 @@ pub const ACTIONS: &[Action] = &[
     quiet("POST", "/vms/{id}/migrate/check"),
     a("POST", "/vms/{id}/migrate/cancel", Normal, "vm.migrate_cancel", "cancel the migration of machine {vm}", "cancelled the migration of machine {vm}", &[]),
     a("POST", "/moves/{id}/decide", Strict, "vm.migrate_decide", "settle the migration {id} by hand", "settled the migration {id} by hand", &["here"]),
+    a("POST", "/https/renew", Normal, "https.renew", "ask for an HTTPS certificate", "asked for an HTTPS certificate", &[]),
     a("POST", "/nodes", Strict, "node.pair", "pair this node with {name}", "paired this node with {name}", &["name", "fingerprint", "address"]),
     a("DELETE", "/nodes/{fingerprint}", Strict, "node.unpair", "unpair node {name}", "unpaired node {name}", &[]),
     a("PUT", "/nodes/{fingerprint}/manage", Strict, "node.manage", "change what node {name} may do here", "changed what node {name} may do here to {role}", &["role"]),
@@ -208,8 +227,8 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/tokens", "/account/sign-ins", "/users", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
-    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
+    "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
+    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
 
@@ -379,7 +398,7 @@ mod tests {
     /// Only what cannot be undone or gives power to somebody stops when there is no record.
     #[test]
     fn what_destroys_or_gives_access_is_strict() {
-        for a in ACTIONS.iter().filter(|a| a.method == "DELETE" || a.path.starts_with("/users") || a.path == "/oidc" || a.path.starts_with("/storage") || a.path.starts_with("/nodes")) {
+        for a in ACTIONS.iter().filter(|a| a.method == "DELETE" || a.path.starts_with("/users") || a.path.starts_with("/access/") && a.class != Quiet || ["/oidc", "/directory"].contains(&a.path) || a.path.starts_with("/storage") || a.path.starts_with("/nodes")) {
             // The last one closes a window: what runs in the container goes on.
             let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss", "/containers/{id}/terminal/{term}"].contains(&a.path);
             assert_eq!(a.class == Strict, !harmless, "{} {}", a.method, a.path);

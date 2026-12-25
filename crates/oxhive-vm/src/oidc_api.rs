@@ -3,11 +3,13 @@
 use crate::api::App;
 use crate::audit::{Actor, Doing, Draft, Outcome, actions, note};
 use crate::audit_api::{Arrival, End as Told, arrived, company};
-use crate::auth::{Entered, Login, SESSION_SECS, WRONG_CODE, Witness};
+use crate::auth::{Entered, Login, SESSION_SECS, Second, WRONG_CODE, Witness};
 use crate::error::{Error, Result};
+use crate::passkeys::{Assertion, At};
 use crate::oidc::{self, Answer, CALLBACK, Config, FLOW_SECS, Flow, Half, Purpose};
 use crate::tasks::now;
 use crate::tls::Secured;
+use crate::api::needs_second;
 use crate::users_api::{Address, change, check_vms, me};
 use axum::{
     Json, Router,
@@ -177,7 +179,7 @@ async fn arrive(app: &App, ip: IpAddr, flow: &Flow, answer: &Answer, browser: &s
         return Ok(None);
     }
     let log = Witness { audit, from };
-    match tokio::task::spawn_blocking(move || auth.enter(&proven, revision, &log)).await.map_err(|e| failed(e.into()))?.map_err(failed)? {
+    match tokio::task::spawn_blocking(move || auth.enter(&proven, &Second::default(), revision, &log)).await.map_err(|e| failed(e.into()))?.map_err(failed)? {
         Entered::Ok(token, name, created) => {
             if created {
                 Doing::told().run(async { app.tasks.spawn(&format!("create user {name} from the company account"), None, "oxhive", async { Ok(()) }) }).await;
@@ -185,7 +187,7 @@ async fn arrive(app: &App, ip: IpAddr, flow: &Flow, answer: &Answer, browser: &s
             seen.user = Some(name);
             Ok(Some(token))
         }
-        Entered::NeedsCode(name) => {
+        Entered::NeedsCode(name, _) => {
             seen.user = Some(name.clone());
             app.auth.oidc.wait_for_code(browser, Half { name, who, to: flow.to.clone(), revision, until: now() + CODE_SECS });
             Err(End::Code)
@@ -200,11 +202,15 @@ async fn arrive(app: &App, ip: IpAddr, flow: &Flow, answer: &Answer, browser: &s
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Code {
+    #[serde(default)]
     code: String,
+    #[serde(default)]
+    passkey: Option<Assertion>,
 }
 
-/// The second factor of this server, for those who already came back from the provider.
-async fn code(State(app): State<App>, ConnectInfo(addr): Address, secure: Secured, headers: HeaderMap, Json(b): Json<Code>) -> Result<Response> {
+/// The second factor of this server, for those who already came back from the provider. Without
+/// any it says what there is to choose from.
+async fn code(State(app): State<App>, ConnectInfo(addr): Address, secure: Secured, At(at): At, headers: HeaderMap, Json(b): Json<Code>) -> Result<Response> {
     let browser = browser(&headers, secure).unwrap_or_default().to_string();
     let Some(half) = app.auth.oidc.half(&browser) else {
         arrived(&app.tasks.audit, addr.ip(), Arrival::default(), End::Expired.told()).await;
@@ -213,9 +219,11 @@ async fn code(State(app): State<App>, ConnectInfo(addr): Address, secure: Secure
     let (auth, to, audit) = (app.auth.clone(), half.to.clone(), app.tasks.audit.clone());
     let all = tokio::spawn(async move {
         let a = Arrival { user: Some(half.name.clone()), who: Some(half.who.clone()), second_factor: true, ..Default::default() };
-        let done = tokio::task::spawn_blocking(move || auth.enter_with_code(&half.name, &half.who, &b.code, half.revision)).await?;
+        let done = tokio::task::spawn_blocking(move || auth.enter_with_code(&half.name, &half.who, &Second { code: b.code, passkey: b.passkey, at }, half.revision)).await?;
         let (a, end) = match &done {
             Ok(Login::Ok(_)) => (a, Told::In),
+            // Nothing was tried yet.
+            Ok(Login::NeedsCode(_)) => return done,
             Err(e) if e.status == StatusCode::TOO_MANY_REQUESTS => (a, End::Busy.told()),
             Err(e) if e.message != WRONG_CODE => (a, End::Failed.told()),
             _ => (a, Told::Failed("wrong code")),
@@ -223,8 +231,9 @@ async fn code(State(app): State<App>, ConnectInfo(addr): Address, secure: Secure
         arrived(&audit, addr.ip(), a, end).await;
         done
     });
-    let Login::Ok(token) = all.await?? else {
-        return Err(Error { status: StatusCode::UNAUTHORIZED, message: "Enter the code from your authenticator".into() });
+    let token = match all.await?? {
+        Login::Ok(token) => token,
+        Login::NeedsCode(passkey) => return Ok(needs_second(passkey)),
     };
     app.auth.oidc.end_half(&browser);
     let cookies = [secure.set_cookie(&token, SESSION_SECS), set_cookie(secure, "", 0)].map(|c| (header::SET_COOKIE, c));

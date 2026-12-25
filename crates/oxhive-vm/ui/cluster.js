@@ -23,7 +23,7 @@ export function clusterPage(S) {
       { id: "domain", label: "Failure domain", hide: "medium", value: (n) => n.domain },
       { id: "cpus", label: "Cores", num: true, hide: "medium", value: (n) => n.capacity.cpus },
       { id: "memory", label: "Memory", num: true, hide: "narrow", value: (n) => n.capacity.memory_mib, cell: (n) => mib(n.capacity.memory_mib) },
-      { id: "act", label: "", value: () => 0, sig: (n) => n.maintenance, cell: (n) => everywhere("administrator") && btn(n.maintenance ? "End maintenance" : "Maintenance…", () => maintain(n), "plain") },
+      { id: "act", label: "", value: () => 0, sig: (n) => n.maintenance, cell: (n) => everywhere("administrator", "availability-manage") && btn(n.maintenance ? "End maintenance" : "Maintenance…", () => maintain(n), "plain") },
     ],
     empty: () => h("p", {}, "No nodes"),
   });

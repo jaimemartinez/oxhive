@@ -30,7 +30,7 @@ export function namedFields(card, names) {
     select("Spoofing protection", "any_address", [["", "On"], ["1", "Off, it is a router"]], card.any_address ? "1" : ""),
     select("Serving DHCP", "dhcp_server", [["", "Blocked"], ["1", "Allowed"]], card.dhcp_server ? "1" : ""),
   ];
-  special.forEach((el) => { el.hidden = !everywhere("administrator"); });
+  special.forEach((el) => { el.hidden = !everywhere("administrator", "vm-configure"); });
   return h("div", { class: "cards" }, shown, special);
 }
 
@@ -72,7 +72,7 @@ function choose(control, groups) {
 }
 
 export function networksPage(S) {
-  const admin = everywhere("administrator");
+  const admin = everywhere("administrator", "networks-manage");
   const out = h("div"), pending = h("ul", { class: "notes" }), notes = h("ul", { class: "notes" });
   const between = sharedNetworks(S);
   let N = null, shown = "", noteKey = "", pendingKey = "", last = 0, keeping = null, stopped = false;

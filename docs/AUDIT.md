@@ -1,7 +1,7 @@
 # Audit log
 
-Who did what, when, from where and with what result. It is in "Audit", only for administrators of
-the whole node; each person sees their own recent logins in "My account".
+Who did what, when, from where and with what result. It is in "Audit", for administrators of
+the whole node and for roles that include it; each person sees their own recent logins in "My account".
 
 ## What is recorded
 
@@ -11,7 +11,8 @@ the whole node; each person sees their own recent logins in "My account".
 - Logins, failed ones too; passwords, second factors, users, tokens and paired nodes.
 - With a [company account](../README.md#company-accounts): who came in and who did not, with the
   provider and the number it gives that person; the users that a rule creates, their access when
-  their groups change it, and the accounts linked and unlinked.
+  their groups change it, and the accounts linked and unlinked. The same with the
+  [directory](DIRECTORY.md), also when it changes somebody who already had a session.
 - What somebody known asked for and was not allowed to do.
 - What [high availability](HA.md) starts, stops and moves, a machine that reached its deadline and one that
   another node took over, as done by *High availability*.

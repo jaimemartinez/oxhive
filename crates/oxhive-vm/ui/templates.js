@@ -93,7 +93,7 @@ const setTemplate = (vm, active) => run(`${vm.url}/template`, { method: "PUT", b
 /** Actions for the menu of a machine; the ones that do not apply are left out. */
 export function templateActions(vm) {
   const busy = vm.status !== "stopped" ? "Shut it down first" : vm.backup ? "Wait for its backup" : vm.clone ? "Wait for its copy" : vm.disk_move && "Wait until its disk is moved";
-  const node = !everywhere("administrator") && "It makes another machine, and you cannot create any";
+  const node = !everywhere("administrator", "vm-clone") && "It makes another machine, and you cannot create any";
   return {
     clone: vm.clone ? { label: "Cancel copy", icon: "stop", run: () => attempt(api(`${vm.url}/clone/cancel`, { method: "POST" })) }
       : { label: vm.template ? "Full copy…" : "Copy…", icon: "vm", why: busy || node, run: () => attempt(copy(vm, false)) },

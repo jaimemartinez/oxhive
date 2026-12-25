@@ -34,13 +34,13 @@ const where = (d) => d.place?.location ?? "";
 /** For a machine that QEMU paused because its disk could not be written. */
 export function cure(v) {
   const i = Number(/disk (\d+)/.exec(v.problem)?.[1] ?? 0), disk = v.disks[i];
-  if (!disk || !/space/i.test(v.problem) || !limitTo(v.home.limit, () => everywhere("administrator"))) return null;
+  if (!disk || !/space/i.test(v.problem) || !limitTo(v.home.limit, () => everywhere("administrator", "storage-manage"))) return null;
   return v.home.storage.some((l) => l.ready && (l.name ?? "") !== where(disk) && l.free > disk.size_gib * 2 ** 30) ? { label: "Move the disk…", run: () => attempt(moveDisk(v, i)) } : { label: "Free space…", run: () => freeSpace(v.home, disk.place?.location ?? null) };
 }
 /** What can be done now to have more room in a place. Nothing here loses anything by itself. */
 export function freeSpace(N, name = null) {
   const l = N.storage.find((x) => x.name === name) ?? N.storage[0], here = (d) => where(d) === (name ?? ""), mine = N.vms.filter((v) => !v.template && v.disks.some(here));
-  const size = (v) => v.disks.filter(here).reduce((n, d) => n + d.size_gib, 0), admin = limitTo(N.limit, () => everywhere("administrator"));
+  const size = (v) => v.disks.filter(here).reduce((n, d) => n + d.size_gib, 0), admin = limitTo(N.limit, () => everywhere("administrator", "storage-manage"));
   const close = (e, fn) => { e.currentTarget.closest("dialog").close(); fn?.(); };
   const row = (what, detail, ...tools) => h("li", {}, h("div", { class: "grow" }, what, h("small", {}, detail)), tools);
   const look = (href) => h("a", { class: "btn plain", href, onclick: (e) => close(e) }, "Look");
@@ -107,7 +107,7 @@ function unused(S, l) {
   openDialog(`Volumes without a machine in ${l.name}`, [
     h("p", { class: "muted" }, "No machine of this server uses them. They may come from a copy of its data folder, or from another server."),
     h("ul", { class: "plan volumes" }, (l.unused ?? []).map((v) => h("li", {}, h("code", {}, v.name), h("span", { class: "muted" }, about(v)),
-      v.ours && everywhere("administrator") && btn("Delete…", (e) => { e.target.closest("dialog").close(); remove(v); }, "plain"))))], "Close", () => {}, { wide: true, only: true });
+      v.ours && everywhere("administrator", "storage-manage") && btn("Delete…", (e) => { e.target.closest("dialog").close(); remove(v); }, "plain"))))], "Close", () => {}, { wide: true, only: true });
 }
 
 export async function addLocation(S) {
@@ -136,7 +136,7 @@ export function storagePage(S) {
   const notes = h("ul", { class: "notes" });
   const menu = (l) => [{ label: "Free space…", icon: "disk", run: () => freeSpace(S, l.name) }, { label: "Copy the path", icon: "copy", run: () => copyText(l.path) },
     (l.unused ?? []).length > 0 && { label: "Volumes without a machine…", icon: "log", run: () => unused(S, l) },
-    { label: "Remove…", icon: "trash", danger: true, why: l.name === null ? "The data folder is always there" : l.disks ? `${plural(l.disks, "disk")} of machines are there. Move them first` : !everywhere("administrator") && "It needs an administrator",
+    { label: "Remove…", icon: "trash", danger: true, why: l.name === null ? "The data folder is always there" : l.disks ? `${plural(l.disks, "disk")} of machines are there. Move them first` : !everywhere("administrator", "storage-manage") && "It needs an administrator",
     run: () => ask(`Remove ${l.name}`, "Oxhive stops using this location. What is in it stays as it is.", "Remove", () => run(`${S.base}/storage/${encodeURIComponent(l.name)}`, { method: "DELETE" })) }].filter(Boolean);
   const used = (l) => (l.total ? ((l.total - l.free) / l.total) * 100 : 0);
   const list = table({
@@ -156,7 +156,7 @@ export function storagePage(S) {
   });
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Storage"), h("p", { class: "muted" }, "Where the disks of the machines are. They take up space as they are written to, not all at once")),
-      h("div", { class: "tools" }, everywhere("administrator") && btn([icon("plus"), "Add location"], () => attempt(addLocation(S)), "primary"))), notes, list.el],
+      h("div", { class: "tools" }, everywhere("administrator", "storage-manage") && btn([icon("plus"), "Add location"], () => attempt(addLocation(S)), "primary"))), notes, list.el],
     async update() {
       // Those of other servers are not a problem of this one.
       const left = (l) => { const n = (l.unused ?? []).filter((v) => v.ours).length; return n ? [`In ${title(l.name)} there ${n === 1 ? "is" : "are"} ${plural(n, "volume")} without a machine. Oxhive does not delete them by itself`] : []; };

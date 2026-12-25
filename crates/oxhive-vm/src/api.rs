@@ -1,9 +1,11 @@
 //! REST API and interface files.
 
+use crate::access_api;
+use crate::projects::{self, Bound, Size, Step};
 use crate::advice;
 use crate::audit::note;
 use crate::audit_api;
-use crate::auth::{Auth, Login, SESSION_SECS};
+use crate::auth::{Auth, Login, SESSION_SECS, Second};
 use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
@@ -12,7 +14,11 @@ use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
 use crate::nodes::Peer;
+use crate::directory_api;
+use crate::https_api;
 use crate::oidc_api;
+use crate::passkeys::{Assertion, At};
+use crate::passkeys_api;
 use crate::remote;
 use crate::seed::NewGuest;
 use crate::tasks::{Summary, Tasks};
@@ -66,6 +72,9 @@ impl App {
 pub fn router(app: App) -> Router {
     let (auth, audit) = (app.auth.clone(), app.tasks.audit.clone());
     audit_api::know_names(&audit, &app.manager);
+    if let Err(e) = auth.settle_tags(&app.manager.list().iter().map(|v| (v.id(), v.settings().tags.clone())).collect()) {
+        eprintln!("Warning: the access given by tags could not be brought up to date: {}", e.message);
+    }
     app.manager.on_release(Arc::new(move |id| audit_api::forget_vm(&audit, &auth, id)));
     // Each one needs its line in `users_api::RULES`, or it is refused.
     let private = Router::new()
@@ -89,6 +98,8 @@ pub fn router(app: App) -> Router {
         .route("/networks/shared/{id}", put(networks::edit_shared).delete(networks::leave_shared))
         .route("/networks/shared/{id}/accept", post(networks::accept_shared))
         .route("/networks/shared/{id}/resolve", post(networks::resolve_shared))
+        .route("/https", get(https_api::view))
+        .route("/https/renew", post(https_api::renew))
         .route("/modules", get(async |State(a): State<App>| Json(a.modules.supervisor().await)))
         .route("/vms", get(users_api::vms).post(create_vm))
         .route("/vms/{id}", get(users_api::vm).put(update_vm).delete(delete_vm))
@@ -178,6 +189,9 @@ pub fn router(app: App) -> Router {
         .route("/tasks/{id}", get(users_api::task))
         .route("/account/password", put(users_api::change_password))
         .route("/account/totp", post(users_api::begin_enrol).put(users_api::enrol).delete(users_api::end_second_factor))
+        .route("/account/second-factor", post(passkeys_api::begin_proof).put(passkeys_api::require))
+        .route("/account/passkeys", get(passkeys_api::list).post(passkeys_api::begin).put(passkeys_api::add))
+        .route("/account/passkeys/{passkey}", delete(passkeys_api::remove))
         .route("/account/tokens", get(users_api::tokens).post(users_api::create_token))
         .route("/account/tokens/{token}", delete(users_api::revoke_token))
         .route("/account/sign-ins", get(audit_api::sign_ins))
@@ -188,9 +202,20 @@ pub fn router(app: App) -> Router {
         .route("/users/{name}", put(users_api::update_user).delete(users_api::delete_user))
         .route("/users/{name}/totp", delete(users_api::reset_second_factor))
         .route("/users/{name}/company", delete(oidc_api::unlink_user))
+        .route("/access", get(access_api::view))
+        .route("/access/roles/{name}", put(access_api::set_role).delete(access_api::delete_role))
+        .route("/access/groups/{name}", put(access_api::set_group).delete(access_api::delete_group))
+        .route("/access/people/{name}", put(access_api::set_person))
+        .route("/access/tags", post(access_api::accept))
+        .route("/projects", get(projects::list))
+        .route("/projects/{tag}", put(projects::set).delete(projects::remove))
+        .route("/access/preview", post(access_api::preview))
+        .route("/access/explain", post(access_api::explain))
         .route("/account/company", post(oidc_api::link).delete(oidc_api::unlink))
         .route("/oidc", get(oidc_api::view).put(oidc_api::save).delete(oidc_api::remove))
         .route("/oidc/check", post(oidc_api::check))
+        .route("/directory", get(directory_api::view).put(directory_api::save).delete(directory_api::remove))
+        .route("/directory/check", post(directory_api::check))
         .merge(crate::containers::router())
         .merge(watch::bridge())
         .merge(advice::bridge())
@@ -201,6 +226,8 @@ pub fn router(app: App) -> Router {
     let api = Router::new()
         .route("/login", post(login))
         .merge(oidc_api::open())
+        .merge(directory_api::open())
+        .merge(passkeys_api::open())
         .merge(private)
         .fallback(async || Error::not_found("Unknown route"))
         .layer(middleware::from_fn(require_csrf_header))
@@ -230,10 +257,15 @@ pub fn router(app: App) -> Router {
         .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
         .route("/networks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/networks.js"))))
+        .route("/projects.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/projects.js"))))
+        .route("/access.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/access.js"))))
         .route("/talks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/talks.js"))))
         .route("/cards.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cards.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
+        .route("/passkeys.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/passkeys.js"))))
         .route("/oidc.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/oidc.js"))))
+        .route("/certificate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/certificate.js"))))
+        .route("/directory.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/directory.js"))))
         .route("/shared.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/shared.js"))))
         .route("/guest.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/guest.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
@@ -321,32 +353,46 @@ struct Credentials {
     /// From the authenticator or a recovery one, for those who use a second factor.
     #[serde(default)]
     code: String,
+    /// In the place of the code.
+    #[serde(default)]
+    passkey: Option<Assertion>,
+    /// The password is that of the directory of the company. It has to be said: a password of here is never sent there.
+    #[serde(default)]
+    directory: bool,
+}
+
+/// The password is right and is not enough. `passkey` is what the page needs to ask for one.
+pub(crate) fn needs_second(passkey: Option<Value>) -> Response {
+    let text = if passkey.is_some() { "Use your passkey, or enter a code" } else { "Enter the code from your authenticator, or a recovery code" };
+    (StatusCode::UNAUTHORIZED, Json(json!({ "error": text, "second_factor": true, "passkey": passkey }))).into_response()
 }
 
 async fn login(
     State(app): State<App>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     secure: Secured,
+    At(at): At,
     Json(c): Json<Credentials>,
 ) -> Result<Response> {
     let auth = app.auth.clone();
-    let (user, with_code) = (c.user.clone(), !c.code.trim().is_empty());
-    let name = user.clone();
+    let (name, with_code) = (c.user.clone(), c.passkey.is_some() || !c.code.trim().is_empty());
     // Apart from the connection: whoever hangs up without waiting is recorded too.
     let attempt = tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || auth.login(addr.ip(), &c.user, &c.password, &c.code)).await?;
+        let second = Second { code: c.code, passkey: c.passkey, at };
+        if c.directory {
+            return directory_api::enter(&app, addr.ip(), &c.user, &c.password, second).await;
+        }
+        let result = tokio::task::spawn_blocking(move || auth.login(addr.ip(), &c.user, &c.password, &second)).await?;
         audit_api::signed_in(&app, addr.ip(), &name, with_code, &result).await;
-        result
+        result.map(|l| (l, name))
     });
-    Ok(match attempt.await?? {
+    let (login, user) = attempt.await??;
+    Ok(match login {
         Login::Ok(token) => {
             let cookie = secure.set_cookie(&token, SESSION_SECS);
             ([(header::SET_COOKIE, cookie)], Json(json!({ "user": user }))).into_response()
         }
-        Login::NeedsCode => {
-            let body = json!({ "error": "Enter the code from your authenticator", "second_factor": true });
-            (StatusCode::UNAUTHORIZED, Json(body)).into_response()
-        }
+        Login::NeedsCode(passkey) => needs_second(passkey),
     })
 }
 
@@ -417,17 +463,39 @@ struct PutBack {
     start: bool,
 }
 
-async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): Json<PutBack>) -> Accepted {
-    app.run(&format!("restore backup {backup} over its machine"), None, |m| async move { m.put_back(backup, p.disks, p.start).await })
+async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): Json<PutBack>) -> Result<Accepted> {
+    let action = format!("restore backup {backup} over its machine");
+    // Of one that has no machine here, it is said there why not.
+    let Some(id) = users_api::backup_owner(&app, &backup).await.filter(|id| !oxhive_box::proto::is_box(*id)) else {
+        return Ok(app.run(&action, None, |m| async move { m.put_back(backup, p.disks, p.start).await }));
+    };
+    let old = app.manager.machine_of(backup.clone()).await?;
+    let (now, largest) = (app.manager.view(id)?, app.manager.largest_disks(id)?);
+    let wanted = || old.disks.iter().enumerate().filter(|(i, _)| p.disks.is_empty() || p.disks.contains(i));
+    // Those that the machine no longer has go back to where they were; the others stay where they are.
+    for (_, d) in wanted().filter(|(i, _)| *i >= now.disks()) {
+        users_api::check_location(d.place.as_ref().map(|p| p.location.as_str()))?;
+    }
+    let more = wanted().fold(0u64, |n, (i, d)| n.saturating_add(d.size_gib.saturating_sub(largest.get(i).copied().unwrap_or(0))));
+    let (bound, step) = (Bound::on(&app, id), Step::AddDisk(more));
+    if more > 0 {
+        bound.check(step)?;
+    }
+    Ok(app.run(&action, None, move |m| async move {
+        // The others of its project only wait for it if it grows.
+        let _turn = if more > 0 { bound.turn(step).await? } else { vec![] };
+        m.put_back(backup, p.disks, p.start).await
+    }))
 }
 
-/// It gets back the cards that it had: whoever asks has to be able to give them to it.
+/// It gets back the cards that it had, so whoever asks has to be able to use those networks.
 async fn connect(State(app): State<App>, Path(id): Path<u32>) -> Result<StatusCode> {
     let now = app.manager.view(id)?;
     if let Some(cards) = now.isolated() {
         let mut then = now.settings().clone();
         then.networks = cards.clone();
         networks::check_protection(now.settings(), &then)?;
+        users_api::check_networks(&[now.settings()], &then)?;
     }
     app.manager.connect_isolated(id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -712,10 +780,25 @@ struct NewVm {
 
 async fn create_vm(State(app): State<App>, Json(b): Json<NewVm>) -> Result<Accepted> {
     b.settings.validate()?;
+    users_api::check_networks(&[], &b.settings)?;
+    users_api::check_disks(&b.disks)?;
+    let (bound, step) = (Bound::new_machine(&app, b.id, &b.settings)?, Step::Create(Size::new(&b.settings, &b.disks)));
+    bound.check(step)?;
+    let tags = if users_api::gives_access() { b.settings.tags.clone() } else { bound.joins() };
+    let auth = app.auth.clone();
     b.guest.iter().try_for_each(NewGuest::validate)?;
     Ok(app.run("create", b.id, |m| async move {
+        let turn = bound.turn(step).await?;
         let id = m.create(b.id, b.settings, b.disks).await?;
         note("new", id);
+        if let Err(e) = tokio::task::spawn_blocking(move || auth.accept(id, &tags)).await? {
+            // Whoever made it would not see it, and it would not count.
+            if !bound.joins().is_empty() {
+                m.delete(id).await?;
+            }
+            return Err(e);
+        }
+        drop(turn);
         if b.guest.is_some() { m.set_guest(id, b.guest).await } else { Ok(()) }
     }))
 }
@@ -774,10 +857,35 @@ enum UpdateAt {
 }
 
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(s): Json<Settings>) -> Result<Accepted> {
-    networks::check_protection(app.manager.view(id)?.settings(), &s)?;
+    let now = app.manager.view(id)?;
+    networks::check_protection(now.settings(), &s)?;
     s.validate()?;
+    users_api::check_networks(&[now.settings()], &s)?;
+    let (bound, step) = (Bound::on(&app, id), Step::settings(&s));
+    bound.check_tags(&s.tags)?;
+    bound.check(step)?;
     let wait = matches!(q.at, Some(UpdateAt::NextStart));
-    Ok(app.run("configure", Some(id), move |m| async move { m.update(id, s, wait).await }))
+    // Only those that whoever asks has just put: the others may be there without anybody accepting them.
+    let new: Vec<_> = s.tags.iter().filter(|t| users_api::gives_access() && !now.settings().tags.contains(t)).cloned().collect();
+    let auth = app.auth.clone();
+    Ok(app.run("configure", Some(id), move |m| async move {
+        let _turn = bound.turn(step).await?;
+        // It may have entered a project since.
+        bound.check_tags(&s.tags)?;
+        let (left, before) = (s.tags.clone(), auth.clone());
+        tokio::task::spawn_blocking(move || before.untag(id, &left)).await??;
+        let done = m.update(id, s, wait).await;
+        // The tags it has now decide, whoever else was changing them.
+        let tags = m.view(id).map(|v| v.settings().tags.clone()).unwrap_or_default();
+        let good = done.is_ok();
+        tokio::task::spawn_blocking(move || {
+            if good {
+                auth.accept(id, &new)?;
+            }
+            auth.untag(id, &tags)
+        }).await??;
+        done
+    }))
 }
 
 async fn delete_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Accepted> {
@@ -809,7 +917,13 @@ async fn trim(State(app): State<App>, Path(id): Path<u32>) -> Result<Accepted> {
 
 async fn add_disk(State(app): State<App>, Path(id): Path<u32>, Json(d): Json<NewDisk>) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("add disk", Some(id), |m| async move { m.add_disk(id, d).await }))
+    users_api::check_location(d.location.as_deref())?;
+    let (bound, step) = (Bound::on(&app, id), Step::AddDisk(d.size_gib));
+    bound.check(step)?;
+    Ok(app.run("add disk", Some(id), |m| async move {
+        let _turn = bound.turn(step).await?;
+        m.add_disk(id, d).await
+    }))
 }
 
 #[derive(Deserialize)]
@@ -823,7 +937,12 @@ async fn resize_disk(
     Json(b): Json<Resize>,
 ) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("grow disk", Some(id), |m| async move { m.resize_disk(id, index, b.size_gib).await }))
+    let (bound, step) = (Bound::on(&app, id), Step::Resize(index, b.size_gib));
+    bound.check(step)?;
+    Ok(app.run("grow disk", Some(id), |m| async move {
+        let _turn = bound.turn(step).await?;
+        m.resize_disk(id, index, b.size_gib).await
+    }))
 }
 
 // ---- Storage locations ----
@@ -838,6 +957,7 @@ struct Move {
 
 async fn move_disk(State(app): State<App>, Path((id, index)): Path<(u32, usize)>, Json(b): Json<Move>) -> Result<Accepted> {
     app.manager.view(id)?;
+    users_api::check_location(b.location.as_deref())?;
     Ok(app.run(&format!("move disk {index}"), Some(id), |m| async move { m.move_disk(id, index, b.location).await }))
 }
 

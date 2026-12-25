@@ -182,7 +182,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
     let b = Node::open("web").await;
     let expected = |method: &str, path: &str| match (method, path) {
         // Never, whatever is granted: users, tokens, the company sign-in, pairing, the keys of the backups and third nodes.
-        (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p == "/backups/copy/place" || p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") || p.starts_with("/at/") || p == "/fleet" => "nnn",
+        (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/projects/") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p == "/backups/copy/place" || p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") || p.starts_with("/at/") || p == "/fleet" => "nnn",
         ("POST", "/nodes") | (_, "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial" | "/backups/{backup}/trial/screen") => "nyy",
         ("GET", "/containers/systems") | (_, "/containers/{id}/copy") => "nny",
@@ -190,7 +190,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyy",
         (_, "/vms/{id}/looks") => "nyy",
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",
-        ("GET", "/imports" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools") => "nny",
+        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools") => "nny",
         ("GET", _) | (_, "/networks/explain" | "/advice/what-if") => "yyy",
         (_, "/alerts/destinations/{name}/test") => "nny",
         (_, "/advice/settings") => "nny",
@@ -206,7 +206,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
     for (method, path, need) in RULES.iter().filter(|(m, p, _)| *p != "/logout" && (*m, *p) != ("DELETE", "/vms/{id}")) {
         let mut got = String::new();
         for role in [Role::Viewer, Role::Operator, Role::Administrator] {
-            let who = Caller(Identity { user: "ana@a".into(), access: Access { role, vms: None }, session: None, token: None }, "a".into());
+            let who = Caller(Identity { user: "ana@a".into(), access: Access { role, vms: None }.into(), session: None, token: None }, "a".into());
             let body = if *method == "GET" { Body::empty() } else { Body::from("\"not what it expects\"") };
             let mut r = Request::builder().method(*method).uri(format!("/api{}", url(path))).header(api::CSRF_HEADER, "1").header("content-type", "application/json").body(body).unwrap();
             r.extensions_mut().insert(who);
@@ -246,7 +246,7 @@ async fn an_origin_that_lies_gets_no_further() {
     assert!(ask("DELETE /api/vms/100", admin).await.starts_with("HTTP/1.1 403"));
     // Neither the password form, nor the pages, nor a third node, nor a way around the table.
     let through = format!("GET /api/at/{}/vms", c.fingerprint());
-    for line in ["POST /api/login", "GET /api/login/company", "POST /api/login/company", "GET /api/login/company/callback", "GET /api/oidc", "PUT /api/oidc", "POST /api/oidc/check", "DELETE /api/users/ana/company", "GET /", "GET /app.js", "GET /watch/state", "GET /ha/machines", "POST /ha/machines/100/start", "GET /api/users", "POST /api/nodes", "GET /api/fleet", &through, "GET /api//users", "GET /api/vms/../users", "GET /api/vms/%2e%2e/users", "PATCH /api/vms/100"] {
+    for line in ["POST /api/login", "GET /api/login/company", "POST /api/login/company", "GET /api/login/company/callback", "GET /api/oidc", "PUT /api/oidc", "POST /api/oidc/check", "GET /api/login/directory", "PUT /api/directory", "POST /api/directory/check", "DELETE /api/users/ana/company", "GET /", "GET /app.js", "GET /watch/state", "GET /ha/machines", "POST /ha/machines/100/start", "GET /api/users", "POST /api/nodes", "GET /api/fleet", &through, "GET /api//users", "GET /api/vms/../users", "GET /api/vms/%2e%2e/users", "PATCH /api/vms/100"] {
         let r = ask(line, admin).await;
         assert!(r.starts_with("HTTP/1.1 404") && r.contains("does not do this for others"), "{line}: {r}");
     }
@@ -286,11 +286,43 @@ async fn the_lesser_of_both_roles_and_with_the_name_of_who_asks() {
     assert_eq!(a.get("/vms").await[0]["settings"]["name"], "web");
     // What is wrong is told as the other says it, and what never travels is told apart.
     assert_eq!(a.call(&a.admin, "GET", &format!("{at}/vms/100"), None).await, (404, json!({ "error": "Machine 100 does not exist" })));
-    for (method, path) in [("GET", "/users"), ("GET", "/oidc"), ("PUT", "/oidc"), ("POST", "/login/company"), ("POST", "/account/company"), ("POST", "/nodes"), ("POST", "/backups/key/first"), ("GET", "/account/tokens"), ("GET", "/nothing")] {
+    for (method, path) in [("GET", "/users"), ("GET", "/oidc"), ("PUT", "/oidc"), ("GET", "/directory"), ("PUT", "/directory"), ("POST", "/login/company"), ("POST", "/account/company"), ("POST", "/nodes"), ("POST", "/backups/key/first"), ("GET", "/account/tokens"), ("GET", "/nothing")] {
         let (status, body) = a.call(&a.admin, method, &format!("{at}{path}"), Some(json!({}))).await;
         assert!(status == 403 && body["error"].as_str().unwrap().contains("web interface of b"), "{path}: {body}");
     }
     assert_eq!(a.call(&a.admin, "GET", "/at/none/vms", None).await.0, 404);
+}
+
+/// A role of one's own means nothing to another node, and one given by a group is the lesser of both.
+#[tokio::test]
+async fn what_is_given_here_is_not_given_there() {
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    let ana = a.user("ana", "viewer", json!([])).await;
+    let all = |role: &str| Some(json!({ "grants": [{ "role": role, "on": { "kind": "all" } }] }));
+    let everything: Vec<_> = oxhive_vm::access::CATALOGUE.iter().map(|x| json!(x.permission)).collect();
+    assert_eq!(a.call(&a.admin, "PUT", "/access/roles/god", Some(json!({ "permissions": everything }))).await.0, 204);
+    assert_eq!(a.call(&a.admin, "PUT", "/access/people/ana", all("god")).await.0, 204);
+    assert_eq!(a.call(&ana, "GET", "/vms/100", None).await.0, 200);
+    for path in [format!("{at}/vms"), format!("{at}/vms/100"), "/fleet".into()] {
+        assert_eq!(a.call(&ana, "GET", &path, None).await.0, 403, "{path}");
+    }
+    assert_eq!(a.call(&a.admin, "PUT", "/access/people/ana", all("operator")).await.0, 204);
+    assert_eq!(a.call(&ana, "GET", &format!("{at}/vms/100"), None).await.0, 200);
+    assert_eq!(a.call(&ana, "DELETE", &format!("{at}/vms/100"), None).await.0, 403);
+    // Taken away here, it ends there with the same session.
+    assert_eq!(a.call(&a.admin, "PUT", "/access/people/ana", Some(json!({ "grants": [] }))).await.0, 204);
+    assert_eq!(a.call(&ana, "GET", &format!("{at}/vms/100"), None).await.0, 403);
+
+    // An administrator that comes from another node changes tags, but does not decide who has what.
+    let bea = b.user("bea", "viewer", json!([])).await;
+    let grants = json!({ "grants": [{ "role": "operator", "on": { "kind": "tag", "tag": "web" } }] });
+    assert_eq!(b.call(&b.admin, "PUT", "/access/people/bea", Some(grants)).await.0, 204);
+    let mut settings = b.get("/vms/100").await["settings"].clone();
+    settings["tags"] = json!(["web"]);
+    a.done(&a.admin, &at, "PUT", "/vms/100", Some(settings)).await;
+    assert_eq!(b.get("/vms/100").await["settings"]["tags"], json!(["web"]));
+    assert_eq!(b.call(&bea, "GET", "/vms", None).await.1, json!([]));
+    assert_eq!(a.call(&a.admin, "GET", &format!("{at}/access"), None).await.0, 403);
 }
 
 #[tokio::test]

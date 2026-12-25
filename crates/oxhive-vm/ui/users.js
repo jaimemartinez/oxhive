@@ -3,8 +3,11 @@
 
 import { api, ask, attempt, btn, date, field, h, icon, openDialog, plural, select, state } from "./lib.js";
 import { companyPanel } from "./oidc.js";
+import { besides, editGrants, review, rightsText, why } from "./access.js";
 import { menuButton, table } from "./widgets.js";
+import { myProjects } from "./projects.js";
 import { signIns } from "./audit.js";
+import { passkeysPanel } from "./passkeys.js";
 
 export const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
 const RANK = Object.keys(ROLES);
@@ -21,18 +24,27 @@ export function limitTo(role, fn) {
 }
 export const me = () => current;
 export async function loadMe() { current = await api("/me"); }
-/** On the machines the user sees. */
-export const can = (role) => [current.access.role, ceiling ?? role].every((r) => RANK.indexOf(r) >= RANK.indexOf(role));
+/** Another node only takes the built-in roles over everything, so there a permission of one's own counts for nothing. */
+function has(role, what, over) {
+  const enough = (r) => RANK.indexOf(r) >= RANK.indexOf(role), far = ceiling !== null;
+  if (far && !enough(ceiling)) return false;
+  return (current.rights ?? []).some((r) => (far ? r.on.kind === "all" : over(r.on)) && (enough(r.role) || (!far && r.permissions.includes(what))));
+}
+/** On machine `id` or, without it, on some machine. `what` is the permission that is enough in a role of one's own. */
+export const can = (role, what, id) => has(role, what, (on) => on.kind === "all" || (id === undefined ? ["machines", "tag"].includes(on.kind) : on.machines?.includes(id)));
+/** The tags of the projects where they may create machines, without having the whole node. */
+export const projects = () => (ceiling === null ? [...new Set((current.rights ?? []).filter((r) => r.on.kind === "project").map((r) => r.on.tag))].sort() : []);
 /** On every machine and on the node itself. */
-export const everywhere = (role = "viewer") => current.access.vms === null && can(role);
+export const everywhere = (role = "viewer", what = role === "viewer" ? "node-view" : undefined) => has(role, what, (on) => on.kind === "all");
 
 export const beyond = (role) => `Your role does not include this: it needs ${ROLES[role]}`;
-const OPERATOR = ["start", "shutdown", "reboot", "trim", "pause", "reset", "stop", "backup"];
+const OPERATOR = ["start", "menu", "shutdown", "reboot", "trim", "pause", "reset", "stop", "backup"];
+const PERMISSION = { backup: "vm-backup", migrate: "vm-migrate", linked: "vm-clone", clone: "vm-clone", remove: "vm-delete", edit: "vm-configure", guest: "vm-configure", security: "vm-configure", template: "vm-configure" };
 /** Says which actions on a machine are beyond the role; an unknown one needs an administrator. */
-export function allow(actions) {
+export function allow(actions, id) {
   for (const [key, a] of Object.entries(actions)) {
     const role = OPERATOR.includes(key) ? "operator" : "administrator";
-    if (!can(role)) a.why = beyond(role);
+    if (!can(role, PERMISSION[key] ?? (role === "operator" ? "vm-power" : undefined), id)) a.why = beyond(role);
   }
   return actions;
 }
@@ -42,7 +54,7 @@ export function allow(actions) {
 export const scope = (a) => (a.vms === null ? "Everything" : plural(a.vms.length, "machine"));
 
 /** What access may be given to: containers are in the same list as machines. */
-const guests = (S) => [...S.vms, ...(S.containers.data ?? [])];
+export const guests = (S) => [...S.vms, ...(S.containers.data ?? [])];
 /** Role and machines, never beyond `limit`. */
 export function accessFields(vms, access, limit) {
   const roles = RANK.slice(0, RANK.indexOf(limit.role) + 1).map((r) => [r, ROLES[r]]);
@@ -75,7 +87,11 @@ function showOnce(title, text, value) {
 
 export function usersPage(S) {
   let users = [];
-  const load = async () => { users = await api("/users"); list.set(users); };
+  const load = async () => {
+    const [all, given] = await Promise.all([api("/users"), api("/access").catch(() => ({}))]);
+    users = all.map((u) => ({ ...u, besides: besides(given, u.name, guests(S)) }));
+    list.set(users);
+  };
   const url = (u) => `/users/${encodeURIComponent(u.name)}`;
   const send = async (path, method, body) => { await api(path, { method, body }); await load(); };
 
@@ -85,7 +101,7 @@ export function usersPage(S) {
     ...accessFields(guests(S), { role: "viewer", vms: [] }, current.access),
   ], "Create", (f) => send("/users", "POST", { name: f.get("name"), password: f.get("new"), access: readAccess(f) }), { wide: true });
   const access = (u) => openDialog(`Access of ${u.name}`, accessFields(guests(S), u.access, current.access), "Save",
-    (f) => send(url(u), "PUT", { access: readAccess(f), disabled: u.disabled }), { wide: true });
+    (f) => { const access = readAccess(f); return review({ person: { name: u.name, access } }, guests(S), () => send(url(u), "PUT", { access, disabled: u.disabled })); }, { wide: true });
   const password = (u) => openDialog(`New password for ${u.name}`, [
     fresh("New password", "new"), h("p", { class: "muted" }, "Their sessions end and their API tokens are revoked."),
   ], "Change", (f) => send(url(u), "PUT", { access: u.access, disabled: u.disabled, password: f.get("new") }));
@@ -94,12 +110,14 @@ export function usersPage(S) {
     const mine = u.name === current.user;
     return [
       { label: "Access…", icon: "edit", enabled: !u.managed, run: () => access(u) },
+      { label: "Roles…", icon: "shield", run: () => attempt(editGrants(S, u.name, load)) },
+      { label: "What can they do, and why?", icon: "search", run: () => attempt(why(S, u.name)) },
       { label: "New password…", icon: "reset", enabled: !mine && !u.managed, run: () => password(u) },
       ...(u.company && !u.managed ? [{ label: "Unlink company account…", icon: "exit", run: () => ask(`Unlink the company account of ${u.name}`, `They will sign in only with their password, and their sessions end. The account is ${u.company}.`, "Unlink", () => send(`${url(u)}/company`, "DELETE")) }] : []),
-      { label: "Turn off second factor…", icon: "stop", enabled: !mine && u.second_factor, run: () => ask(`Turn off the second factor of ${u.name}`, "Do it only if you are sure who is asking. The password alone will be enough until it is set up again.", "Turn off", () => send(`${url(u)}/totp`, "DELETE")) },
+      { label: u.passkeys ? "Remove second factor and passkeys…" : "Turn off second factor…", icon: "stop", enabled: !mine && (u.second_factor || u.passkeys > 0), run: () => ask(`Turn off the second factor of ${u.name}`, `Do it only if you are sure who is asking. The password alone will be enough until it is set up again.${u.passkeys ? ` Their passkeys (${u.passkeys}) are removed too.` : ""}`, "Turn off", () => send(`${url(u)}/totp`, "DELETE")) },
       null,
       u.disabled ? { label: "Enable", icon: "play", run: () => attempt(enable(u, false)) }
-        : { label: "Disable…", icon: "pause", enabled: !mine, run: () => ask(`Disable ${u.name}`, "They cannot get in, not even with the company account. Their sessions end and their API tokens are revoked. You can enable the user again.", "Disable", () => enable(u, true)) },
+        : { label: "Disable…", icon: "pause", enabled: !mine, run: () => ask(`Disable ${u.name}`, "They cannot get in, not even with an account of the company. Their sessions end and their API tokens are revoked. You can enable the user again.", "Disable", () => enable(u, true)) },
       { label: "Delete…", icon: "trash", danger: true, enabled: !mine, run: () => ask(`Delete ${u.name}`, `The user, their sessions and their API tokens are deleted. Machines are not affected.${u.managed ? " If a rule still gives them access, they are created again when they sign in: to keep them out, disable them instead." : ""}`, "Delete", () => send(url(u), "DELETE")) },
     ];
   };
@@ -108,10 +126,10 @@ export function usersPage(S) {
     columns: [
       { id: "name", label: "Name", value: (u) => u.name },
       { id: "state", label: "State", value: (u) => (u.disabled ? "Disabled" : "Enabled"), cell: (u) => (u.disabled ? state("stopped", "Disabled") : state("running", "Enabled")) },
-      { id: "role", label: "Role", value: (u) => ROLES[u.access.role] },
+      { id: "role", label: "Role", value: (u) => ROLES[u.access.role], sig: (u) => `${u.access.role} ${u.besides}`, cell: (u) => [ROLES[u.access.role], u.besides && h("small", {}, `And ${u.besides}`)] },
       { id: "scope", label: "Applies to", hide: "narrow", value: (u) => scope(u.access) },
-      { id: "from", label: "Access from", hide: "medium", value: (u) => (u.managed ? "Company groups" : "Here"), sig: (u) => `${u.managed} ${u.company}`, cell: (u) => [u.managed ? "Company groups" : "Here", u.company && h("small", {}, u.company)] },
-      { id: "factor", label: "Second factor", hide: "medium", value: (u) => (u.managed ? "At the company" : u.second_factor ? "On" : "Off") },
+      { id: "from", label: "Access from", hide: "medium", value: (u) => (u.directory ? "Directory groups" : u.managed ? "Company groups" : "Here"), sig: (u) => `${u.managed} ${u.company}`, cell: (u) => [u.directory ? "Directory groups" : u.managed ? "Company groups" : "Here", u.company && h("small", {}, u.company)] },
+      { id: "factor", label: "Second factor", hide: "medium", value: (u) => (u.directory ? "None" : u.managed ? "At the company" : u.second_factor ? "On" : "Off") },
       { id: "tokens", label: "API tokens", num: true, hide: "medium", value: (u) => u.tokens },
       { id: "more", label: "", value: () => 0, cell: (u) => menuButton(() => menu(users.find((x) => x.name === u.name) ?? u), `Actions for ${u.name}`) },
     ],
@@ -131,21 +149,31 @@ export function accountPage(S) {
   const change = btn("Change password", () => password()), create = btn("New token", () => newToken()), company = companyPanel(() => reload());
   const detail = h("p", { class: "muted" }), factor = h("section", { class: "panel" }), notes = h("ul", { class: "notes" });
   let tokens = [];
-  const logins = signIns();
-  const reload = async () => { await loadMe(); tokens = await api("/account/tokens"); draw(); await company.update(); };
+  const logins = signIns(), mine = myProjects(), keys = passkeysPanel(me, () => reload());
+  const reload = async () => { await loadMe(); tokens = await api("/account/tokens"); await keys.update(); draw(); await Promise.all([company.update(), mine.update()]); };
 
   const password = () => openDialog("Change password", [
     secret("Current password", "password"), fresh("New password", "new"), fresh("Repeat it", "again"),
     h("p", { class: "muted" }, "Your other sessions end and your API tokens are revoked."),
+    keys.all().length > 0 && h("div", {}, h("span", { class: "muted" }, "Passkeys that stay. Leave out any that you do not know:"),
+      h("div", { class: "choices" }, keys.all().map((k) => h("label", {}, h("input", { type: "checkbox", name: "keep", value: k.id, checked: true }), `${k.name}, added ${date(k.created)}`)))),
   ], "Change", async (f) => {
     if (f.get("new") !== f.get("again")) throw new Error("The new passwords do not match");
-    await api("/account/password", { method: "PUT", body: { current: f.get("password"), new: f.get("new") } });
+    await api("/account/password", { method: "PUT", body: { current: f.get("password"), new: f.get("new"), keep_passkeys: f.getAll("keep") } });
     await reload();
   });
 
+  const showCodes = (codes, lost) => showOnce("Recovery codes", `Each one replaces ${lost} once if you lose it. Keep them somewhere safe: they are not shown again.`, codes.join("\n"));
   const turnOn = () => openDialog("Turn on the second factor", [
-    h("p", {}, "You will need an authenticator app each time you log in."), secret("Current password", "password"),
+    h("p", {}, "It is asked for after your password each time you log in."),
+    keys.here().length > 0 && select("With", "with", [["passkeys", "My passkeys"], ["app", "An authenticator app"]], "passkeys"), secret("Current password", "password"),
   ], "Continue", async (f) => {
+    if (f.get("with") === "passkeys") {
+      const codes = await keys.require(f);
+      await reload();
+      showCodes(codes, "the passkey");
+      return;
+    }
     const s = await api("/account/totp", { method: "POST", body: { password: f.get("password") } });
     openDialog("Add Oxhive to your authenticator", [
       h("p", {}, "Enter this key in the app (time-based, 6 digits), or ", h("a", { href: s.uri }, "open it on this device"), "."),
@@ -153,14 +181,14 @@ export function accountPage(S) {
       field("Code it shows", "code", { inputmode: "numeric", autocomplete: "one-time-code", pattern: "\\s*\\d{6}\\s*", title: "Six digits" }),
     ], "Turn on", async (g) => {
       const { recovery } = await api("/account/totp", { method: "PUT", body: { code: g.get("code").trim() } });
-      showOnce("Recovery codes", "Each one replaces the app once if you lose it. Keep them somewhere safe: they are not shown again.", recovery.join("\n"));
+      showCodes(recovery, "the app");
       await reload();
     });
   });
   const turnOff = () => openDialog("Turn off the second factor", [
-    secret("Current password", "password"), field("Code", "code", { autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" }),
+    secret("Current password", "password"), keys.proof(), keys.all().length > 0 && h("p", { class: "muted" }, "Your passkeys still let you in without the password."),
   ], "Turn off", async (f) => {
-    await api("/account/totp", { method: "DELETE", body: { password: f.get("password"), code: f.get("code") } });
+    await api("/account/totp", { method: "DELETE", body: await keys.prove(f) });
     await reload();
   }, { danger: true });
 
@@ -187,21 +215,21 @@ export function accountPage(S) {
       { id: "expires", label: "Expires", value: (t) => t.expires ?? Infinity, sig: (t) => `${t.expires} ${expired(t)}`, cell: (t) => (t.expires === null ? "Never" : expired(t) ? state("failed", "Expired") : date(t.expires)) },
       { id: "act", label: "", value: () => 0, cell: (t) => btn("Revoke", () => revoke(t), "plain") },
     ],
-    empty: () => h("p", {}, current.managed ? "Making one takes a password here, which users of the company account do not have." : "For scripts and other programs. They never have more access than you."),
+    empty: () => h("p", {}, current.managed ? "Making one takes a password here, which users with an account of the company do not have." : "For scripts and other programs. They never have more access than you."),
   });
 
   function draw() {
     const on = current.second_factor;
-    detail.textContent = `${ROLES[current.access.role]}, ${scope(current.access).toLowerCase()}`;
-    change.hidden = create.hidden = factor.hidden = current.managed;
+    detail.textContent = rightsText(current.rights ?? [], guests(S)).join("; ") || "No access to anything yet";
+    change.hidden = create.hidden = factor.hidden = keys.el.hidden = current.managed;
     factor.replaceChildren(h("header", {}, h("h2", {}, "Second factor"), btn(on ? "Turn off" : "Turn on", on ? turnOff : turnOn, "plain")),
-      h("p", { class: "muted" }, on ? `On. ${plural(current.recovery_left, "recovery code")} left` : "Off. Your password alone is enough to log in"));
+      h("p", { class: "muted" }, on ? `On, with ${current.authenticator ? "an authenticator app" : "your passkeys"}${current.authenticator && keys.all().length ? " or a passkey" : ""}. ${plural(current.recovery_left, "recovery code")} left` : "Off. Your password alone is enough to log in"));
     notes.replaceChildren(...(on && current.recovery_left < 3 ? [h("li", {}, "You are running out of recovery codes: turn the second factor off and on again to get new ones.")] : []));
     list.set(tokens);
   }
   let first = true;
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, current.user), detail), h("div", { class: "tools" }, change)), notes, company.el, factor,
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, current.user), detail), h("div", { class: "tools" }, change)), notes, mine.el, company.el, factor, keys.el,
       h("div", { class: "bar" }, h("h2", {}, "API tokens"), h("span", { class: "grow" }), create), list.el,
       h("div", { class: "bar" }, h("h2", {}, "Recent logins")), logins.el],
     async update() { if (first) { first = false; await reload(); await logins.load(); } },

@@ -69,14 +69,14 @@ export function alertsPage(S) {
 
   const signature = (a) => JSON.stringify(answer(S, a)), fix = (a) => { const { act } = answer(S, a); return act && (act.run ? btn(act.label, act.run) : h("a", { class: "btn", href: act.href }, act.label)); };
   const alerts = table({
-    label: "Alerts", id: (a) => a.key, sort: "state", menu: everywhere("operator") ? menu : undefined,
+    label: "Alerts", id: (a) => a.key, sort: "state", menu: everywhere("operator", "alerts-handle") ? menu : undefined,
     columns: [
       { id: "state", label: "State", value: (a) => (a.stale ? 2 : a.critical ? 0 : 1), sig: (a) => `${a.stale} ${a.critical} ${a.silenced_until}`,
         cell: (a) => [a.stale ? state("warn", "No news") : a.critical ? state("failed", "Critical") : state("warn", "Warning"), a.silenced_until && h("small", {}, `Silenced until ${date(a.silenced_until)}`)] },
       { id: "title", label: "Alert", value: (a) => a.title, sig: (a) => `${a.title} ${a.detail} ${signature(a)}`, cell: (a) => h("div", { class: "alert-text" }, a.title, h("small", {}, a.detail), h("div", { class: "only-narrow" }, fix(a))) },
       { id: "since", label: "Since", hide: "narrow", value: (a) => a.since, cell: (a) => date(a.since) },
       { id: "cure", label: "", hide: "narrow", value: () => 0, sig: signature, cell: fix },
-      { id: "more", label: "", value: () => 0, cell: (a) => everywhere("operator") && menuButton(() => menu(S.alerts.data?.alerts.find((x) => x.key === a.key) ?? a), `Actions for ${a.title}`) },
+      { id: "more", label: "", value: () => 0, cell: (a) => everywhere("operator", "alerts-handle") && menuButton(() => menu(S.alerts.data?.alerts.find((x) => x.key === a.key) ?? a), `Actions for ${a.title}`) },
     ],
     empty: () => h("p", {}, "Nothing to show."),
   });
@@ -86,7 +86,7 @@ export function alertsPage(S) {
       { id: "target", label: "Silenced", value: (s) => label(s.target) },
       { id: "until", label: "Until", value: (s) => s.until, cell: (s) => date(s.until) },
       { id: "reason", label: "Reason", hide: "narrow", value: (s) => s.reason },
-      { id: "act", label: "", value: () => 0, cell: (s) => everywhere("operator") && btn("End now", () => attempt(run(`${S.base}/alerts/silences/${s.id}`, { method: "DELETE" })), "plain") },
+      { id: "act", label: "", value: () => 0, cell: (s) => everywhere("operator", "alerts-handle") && btn("End now", () => attempt(run(`${S.base}/alerts/silences/${s.id}`, { method: "DELETE" })), "plain") },
     ],
     empty: () => h("p", {}, "Nothing is silenced."),
   });

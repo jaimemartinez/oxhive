@@ -131,7 +131,7 @@ export function auditPage(S) {
 
 /** For "My account". */
 export function signIns() {
-  const told = (e) => (e.result !== "ok" ? e.why && e.why.replace(/^./, (c) => c.toUpperCase()) : e.action === "session.code" ? "Right password, code asked for" : e.action === "session.company_code" ? "Company account, code asked for" : [e.company && "With the company account", e.second_factor && "with a code"].filter(Boolean).join(", ").replace(/^./, (c) => c.toUpperCase()));
+  const told = (e) => (e.result !== "ok" ? e.why && e.why.replace(/^./, (c) => c.toUpperCase()) : e.action === "session.code" ? "Right password, code asked for" : e.action === "session.company_code" ? "Company account, code asked for" : [e.company && "With the company account", e.directory && "With the directory", e.passkey && "With a passkey", e.second_factor && "with a second factor"].filter(Boolean).join(", ").replace(/^./, (c) => c.toUpperCase()));
   const list = table({
     label: "Recent logins", id: (e) => e.id,
     columns: [

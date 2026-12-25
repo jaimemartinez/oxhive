@@ -35,11 +35,13 @@ The origin refuses first what does not travel, only to answer sooner. The check 
 at the managed node.
 
 Users limited to some machines do not see other nodes: their list is of numbers, and the same number is
-another machine elsewhere.
+another machine elsewhere. The same goes for [roles of one's own](ACCESS.md), tags, networks and locations: only
+the built-in roles over everything travel, also when a group gives them.
 
 The origin looks up the role of the user for each request, so whoever is disabled or loses their role
 there loses it everywhere at once. For those who come through the company account the role is that of
-their groups the last time they signed in, as on a single node.
+their groups the last time they signed in, as on a single node; with the [directory](DIRECTORY.md),
+the last time it was asked, every 5 minutes.
 
 Both nodes [record it](AUDIT.md#between-nodes). Reading the audit log of a node, which shows the names and
 addresses of its people, takes an administrator of the origin and an administrator grant.

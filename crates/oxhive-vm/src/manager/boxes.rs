@@ -239,7 +239,7 @@ impl Manager {
         self.boxes.known.lock().unwrap().all.values().filter(|v| cards(v).next().is_some()).cloned().collect()
     }
 
-    pub(super) fn box_ids(&self) -> Vec<u32> {
+    pub(crate) fn box_ids(&self) -> Vec<u32> {
         self.boxes.known.lock().unwrap().all.keys().copied().collect()
     }
 

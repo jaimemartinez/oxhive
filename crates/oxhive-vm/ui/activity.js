@@ -120,7 +120,7 @@ export function activityPage() {
     list.set(fleet.tasks().filter((t) => (!only || t.state === only) && w.every((x) => `${t.action} ${t.message ?? ""} ${subject(t)} ${t.home.name ?? ""} ${t.user}`.toLowerCase().includes(x))));
   }
   return {
-    el: [head("Activity", h("p", { class: "muted" }, "The last 200 things done on each node", everywhere("administrator") && [". Who did what before that is in the ", h("a", { href: "#/audit" }, "audit log")])),
+    el: [head("Activity", h("p", { class: "muted" }, "The last 200 things done on each node", everywhere("administrator", "audit-view") && [". Who did what before that is in the ", h("a", { href: "#/audit" }, "audit log")])),
       h("div", { class: "bar" }, kinds, h("span", { class: "grow" }), filter), list.el],
     update: draw,
   };

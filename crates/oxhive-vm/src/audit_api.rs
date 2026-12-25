@@ -150,7 +150,7 @@ impl Asked<'_> {
         // Being strict is up to the node that does it.
         let strict = action.class == Class::Strict && !far;
         // That node will refuse it, as many times as it is asked.
-        let anyone = anyone || self.forward.as_ref().is_some_and(|f| self.who.access.role < f.role);
+        let anyone = anyone || self.forward.as_ref().is_some_and(|f| self.who.access.role_everywhere().is_none_or(|r| r < f.role));
         match action.class {
             Class::Quiet => return run(req).await,
             Class::Watched => {
@@ -245,13 +245,15 @@ fn pick(v: &Value, path: &str) -> Option<Value> {
     rest.map_or_else(|| Some(found.clone()), |r| pick(found, r))
 }
 
+const PASSKEY: &str = "with a passkey";
+
 /// The name of whoever does not get in is only kept if it exists.
 pub async fn signed_in(app: &App, from: IpAddr, user: &str, with_code: bool, result: &Result<Login>) {
     let audit = &app.tasks.audit;
     let nobody = || Actor::Nobody { claims: app.auth.exists(user).then(|| user.to_string()) };
     let (action, actor, outcome, origin) = match result {
         Ok(Login::Ok(_)) => (actions::LOGIN, Actor::User { user: user.into() }, Outcome::Ok, format!("logins of {user}")),
-        Ok(Login::NeedsCode) => ("session.code", nobody(), Outcome::Ok, format!("logins of {user}")),
+        Ok(Login::NeedsCode(_)) => ("session.code", nobody(), Outcome::Ok, format!("logins of {user}")),
         Err(_) => (actions::LOGIN, nobody(), Outcome::Failed, "failed logins".into()),
     };
     if !audit.allows(&origin) {
@@ -263,6 +265,59 @@ pub async fn signed_in(app: &App, from: IpAddr, user: &str, with_code: bool, res
         d = d.field("why", why);
     } else if with_code {
         d = d.field("second_factor", true);
+    }
+    audit.event(d, outcome).await;
+}
+
+/// With a passkey alone. Whoever does not get in has said no name.
+pub async fn with_passkey(app: &App, from: IpAddr, result: &Result<(String, String)>) {
+    let audit = &app.tasks.audit;
+    let (actor, outcome, origin) = match result {
+        Ok((_, user)) => (Actor::User { user: user.clone() }, Outcome::Ok, format!("logins of {user}")),
+        Err(_) => (Actor::Nobody { claims: None }, Outcome::Failed, "failed logins".into()),
+    };
+    if !audit.allows(&origin) {
+        return;
+    }
+    let mut d = Draft { from: Some(from.to_canonical().to_string()), ..Draft::new(actions::LOGIN, actor) }.field("by", PASSKEY);
+    if let Err(e) = result {
+        d = d.field("why", if e.status == StatusCode::TOO_MANY_REQUESTS { "too many attempts" } else { "passkey not accepted" });
+    }
+    audit.event(d, outcome).await;
+}
+
+const DIRECTORY: &str = "with the directory";
+
+/// Somebody who gave the password of the directory.
+#[derive(Default)]
+pub struct Entrance {
+    pub user: Option<String>,
+    /// Only once the directory has proved it. What was typed is not kept.
+    pub who: Option<Company>,
+    pub second_factor: bool,
+}
+
+/// `end` is whether they are in, or only asked for the code; or why not.
+pub async fn by_directory(audit: &Arc<Audit>, from: IpAddr, e: &Entrance, end: std::result::Result<bool, &'static str>) {
+    let user = e.user.clone().unwrap_or_default();
+    let nobody = || Actor::Nobody { claims: e.user.clone() };
+    let (action, actor, outcome, origin) = match end {
+        Ok(true) => (actions::LOGIN, Actor::User { user: user.clone() }, Outcome::Ok, format!("logins of {user}")),
+        Ok(false) => ("session.code", nobody(), Outcome::Ok, format!("logins of {user}")),
+        Err(_) => (actions::LOGIN, nobody(), Outcome::Failed, "failed logins".into()),
+    };
+    if !audit.allows(&origin) {
+        return;
+    }
+    let mut d = Draft { from: Some(from.to_canonical().to_string()), ..Draft::new(action, actor) }.field("by", DIRECTORY);
+    if let Some(who) = &e.who {
+        d = company(d, who);
+    }
+    if e.second_factor {
+        d = d.field("second_factor", true);
+    }
+    if let Err(why) = end {
+        d = d.field("why", why);
     }
     audit.event(d, outcome).await;
 }
@@ -439,7 +494,7 @@ pub async fn sign_ins(State(app): State<App>) -> Result<Json<Value>> {
                 return ControlFlow::Break(());
             }
             if e.action.starts_with("session.") && e.action != "session.logout" && e.actor.as_ref().and_then(Actor::user) == Some(&user) {
-                items.push(json!({ "id": e.id, "at": e.at, "from": e.from, "action": e.action, "result": e.result, "why": e.fields.get("why"), "company": e.fields.contains_key("by") || e.action == actions::COMPANY_CODE, "second_factor": e.fields.contains_key("second_factor") }));
+                items.push(json!({ "id": e.id, "at": e.at, "from": e.from, "action": e.action, "result": e.result, "why": e.fields.get("why"), "passkey": e.fields.get("by").is_some_and(|b| b == PASSKEY), "directory": e.fields.get("by").is_some_and(|b| b == DIRECTORY), "company": e.fields.get("by").is_some_and(|b| b != PASSKEY && b != DIRECTORY) || e.action == actions::COMPANY_CODE, "second_factor": e.fields.contains_key("second_factor") }));
             }
             if items.len() < 20 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
         })?;

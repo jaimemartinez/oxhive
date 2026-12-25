@@ -13,6 +13,7 @@
 
 import { attempt } from "./lib.js";
 import { can, everywhere } from "./users.js";
+import { rolesPage } from "./access.js";
 import { activityPage } from "./activity.js";
 import { advicePage, adviceSigns, loadAdvice } from "./advice.js";
 import { alertsPage, tell } from "./alerts.js";
@@ -28,6 +29,8 @@ import { containerImagesPage, containerPage, containerSigns } from "./containers
 import { nameOf } from "./machines.js";
 import { nodesPage, pair } from "./migrate.js";
 import { networksPage } from "./networks.js";
+import { certificatePage } from "./certificate.js";
+import { directoryPage } from "./directory.js";
 import { companyPage } from "./oidc.js";
 import { overviewPage } from "./overview.js";
 import { sitesPage } from "./sites.js";
@@ -35,9 +38,9 @@ import { addLocation, storagePage } from "./storage.js";
 import { importsPage } from "./templates.js";
 import { accountPage, usersPage } from "./users.js";
 
-const all = () => everywhere(), admin = () => everywhere("administrator"), anyone = () => true;
+const all = () => everywhere(), admin = () => everywhere("administrator"), may = (what) => () => everywhere("administrator", what), anyone = () => true;
 /** What only an administrator does. */
-const acts = (...list) => () => (admin() ? list : []);
+const acts = (what, ...list) => () => (everywhere("administrator", what) ? list : []);
 /** Only about the node that serves this page. */
 const here = (test) => (N) => !N.base && test();
 
@@ -45,33 +48,36 @@ export const PAGES = [
   { path: "/", label: "Overview", icon: "list", group: 0, needs: here(anyone), fleet: true, make: () => overviewPage(), find: "home start machines problems" },
 
   { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space",
-    acts: (N) => acts({ label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
+    acts: (N) => acts("storage-manage", { label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
   { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, find: "firewall vlan bridge rules groups switch" },
   { path: "/isos", label: "Images", tab: "Installation discs", icon: "iso", group: 1, needs: anyone, make: isosPage, find: "iso upload cd dvd" },
   { path: "/containers/images", label: "Container images", under: "/isos", needs: (N) => all() && N.containers.state !== "absent", make: containerImagesPage, find: "docker oci registry volumes" },
   { path: "/containers", match: /^\/containers\/(\d+)$/, label: "Container", under: "/", hidden: true, needs: anyone, make: containerPage, sign: containerSigns },
-  { path: "/imports", label: "Import", tab: "Disk images", under: "/isos", needs: admin, make: importsPage, find: "ova vmdk qcow2 vhd vmware import upload" },
+  { path: "/imports", label: "Import", tab: "Disk images", under: "/isos", needs: may("images-manage"), make: importsPage, find: "ova vmdk qcow2 vhd vmware import upload" },
 
   { path: "/backups", label: "Backups", icon: "past", group: 2, needs: anyone, make: (N) => backupsPage(N, (id) => nameOf(id, N)), find: "restore copy schedule encryption",
-    acts: (N) => acts({ label: "Automatic backups…", find: "schedule keep policy", run: () => editPolicy(N) })() },
+    acts: (N) => acts("backups-manage", { label: "Automatic backups…", find: "schedule keep policy", run: () => editPolicy(N) })() },
   { path: "/backups/copy", label: "Second copy", under: "/backups", hidden: true, needs: all, make: copiesPage },
   { path: "/backups/sites", label: "Other sites", under: "/backups", needs: here(admin), make: sitesPage, find: "disaster recovery plan rehearsal failover replica site" },
-  { path: "/backups/files", match: /^\/backups\/([\w.-]+)\/files$/, label: "Files", under: "/backups", hidden: true, needs: () => can("operator"), make: filesPage },
-  { path: "/backups/signs", match: /^\/backups\/signs\/(\d+)$/, label: "Signs of an attack", under: "/backups", hidden: true, needs: () => can("operator"), make: (N, id) => looksPage(N, Number(id)) },
+  { path: "/backups/files", match: /^\/backups\/([\w.-]+)\/files$/, label: "Files", under: "/backups", hidden: true, needs: () => can("operator", "vm-files"), make: filesPage },
+  { path: "/backups/signs", match: /^\/backups\/signs\/(\d+)$/, label: "Signs of an attack", under: "/backups", hidden: true, needs: () => can("operator", "vm-backup"), make: (N, id) => looksPage(N, Number(id)) },
   { path: "/availability", label: "Availability", icon: "shield", group: 2, needs: all, make: haPage, sign: (N) => haSign(N), load: loadHa, every: 20, find: "high availability ha failover maintenance protect" },
   { path: "/alerts", label: "Alerts", icon: "alert", group: 2, needs: all, make: alertsPage, find: "notifications mail webhook silence",
-    acts: (N) => acts({ label: "Send alerts to somebody…", find: "webhook mail email destination", run: () => tell(N) })() },
+    acts: (N) => acts(undefined, { label: "Send alerts to somebody…", find: "webhook mail email destination", run: () => tell(N) })() },
 
   { path: "/nodes", label: "Nodes", icon: "node", group: 3, needs: here(all), fleet: true, make: nodesPage, find: "pair servers hosts",
-    acts: acts({ label: "Pair with a node…", find: "add server host", run: () => pair() }) },
+    acts: acts(undefined, { label: "Pair with a node…", find: "add server host", run: () => pair() }) },
   { path: "/advice", label: "Capacity", under: "/nodes", needs: all, make: advicePage, sign: adviceSigns, load: loadAdvice, every: 60, find: "advice forecast waste what if costs" },
   { path: "/cluster", label: "Cluster", under: "/nodes", needs: all, make: clusterPage, find: "quorum maintenance leader" },
   { path: "/modules", label: "Services", under: "/nodes", needs: all, make: modulesPage, find: "modules supervisor processes" },
+  { path: "/certificate", label: "Certificate", under: "/nodes", needs: admin, make: certificatePage, find: "https tls ssl acme authority renew" },
   { path: "/users", label: "Users", icon: "user", group: 3, needs: here(admin), fleet: true, make: usersPage, find: "people roles access permissions" },
+  { path: "/users/roles", label: "Roles and groups", under: "/users", needs: here(admin), fleet: true, make: rolesPage, find: "permissions tags why access teams" },
   { path: "/users/company", label: "Company account", under: "/users", needs: here(admin), fleet: true, make: companyPage, find: "sso oidc single sign-on" },
-  { path: "/audit", label: "Audit", under: "/users", needs: admin, make: auditPage, find: "log who did history" },
+  { path: "/users/directory", label: "Directory", under: "/users", needs: here(admin), fleet: true, make: directoryPage, find: "ldap active directory ad domain" },
+  { path: "/audit", label: "Audit", under: "/users", needs: may("audit-view"), make: auditPage, find: "log who did history" },
 
-  { path: "/screen", match: /^\/screen\/(\d+)$/, label: "Screen", hidden: true, needs: () => can("operator"), make: screenPage },
+  { path: "/screen", match: /^\/screen\/(\d+)$/, label: "Screen", hidden: true, needs: () => can("operator", "vm-console"), make: screenPage },
   { path: "/activity", label: "Activity", needs: here(anyone), fleet: true, make: () => activityPage(), find: "tasks jobs failed log" },
   { path: "/account", label: "My account", needs: here(anyone), fleet: true, make: accountPage, find: "password second factor api tokens" },
 ];

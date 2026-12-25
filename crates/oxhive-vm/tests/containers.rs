@@ -329,6 +329,63 @@ async fn who_sees_and_changes_what() {
     assert_eq!(s.call(&own, "POST", "/containers", Some(json!({ "settings": settings("x"), "image": "sha256:00" }))).await.0, 403);
 }
 
+/// Roles of one's own: each permission alone, and nothing of the node by the way of a container.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_of_ones_own_does_only_what_it_says() {
+    let s = Server::new().await;
+    s.two().await;
+    let give = async |name: &str, permissions: Value, on: Value| {
+        let who = s.user(name, "viewer", json!([])).await;
+        assert_eq!(s.call(&s.admin, "PUT", &format!("/access/roles/r-{name}"), Some(json!({ "permissions": permissions }))).await.0, 204);
+        let (status, v, _) = s.call(&s.admin, "PUT", &format!("/access/people/{name}"), Some(json!({ "grants": [{ "role": format!("r-{name}"), "on": on }] }))).await;
+        assert_eq!(status, 204, "{v}");
+        who
+    };
+    let (one, all) = (json!({ "kind": "machines", "machines": [A] }), json!({ "kind": "all" }));
+    let at = |id: u32, rest: &str| format!("/containers/{id}{rest}");
+    let size = || Some(json!({ "rows": 24, "cols": 80 }));
+
+    // The console reads its output, and the terminal, which is of its administrator, is another thing.
+    let reads = give("reads", json!(["vm-console"]), one.clone()).await;
+    assert_eq!(s.call(&reads, "GET", &at(A, "/logs"), None).await.0, 200);
+    assert_eq!(s.call(&reads, "POST", &at(A, "/terminal"), size()).await.0, 403);
+    assert_eq!(s.call(&reads, "POST", &at(A, "/power/start"), None).await.0, 403);
+    assert_eq!(s.call(&reads, "GET", &at(B, "/logs"), None).await.0, 404);
+    let types = give("types", json!(["vm-terminal"]), one.clone()).await;
+    assert_ne!(s.call(&types, "POST", &at(A, "/terminal"), size()).await.0, 403);
+    assert_eq!(s.call(&types, "GET", &at(A, "/logs"), None).await.0, 403);
+    assert_eq!(s.call(&types, "POST", &at(B, "/terminal"), size()).await.0, 404);
+
+    // To see the whole node gives neither volumes nor addresses to whoever may change one.
+    let edits = give("edits", json!(["vm-configure"]), one).await;
+    let v = json!([{ "role": "r-edits", "on": { "kind": "machines", "machines": [A] } }, { "role": "viewer", "on": { "kind": "all" } }]);
+    assert_eq!(s.call(&s.admin, "PUT", "/access/people/edits", Some(json!({ "grants": v }))).await.0, 204);
+    let with = |key: &str, v: Value| { let mut x = json!(settings("one")); x[key] = v; Some(x) };
+    for body in [
+        with("mounts", json!([{ "volume": "of-another", "path": "/x" }])),
+        with("networks", json!([{ "mode": "nat", "ports": [{ "host": 8080, "guest": 80, "open": true }] }])),
+        with("networks", json!([{ "mode": "named", "network": "lan" }])),
+    ] {
+        assert_eq!(s.call(&edits, "PUT", &at(A, ""), body.clone()).await.0, 403, "{body:?}");
+    }
+    assert_eq!(s.call(&edits, "PUT", &at(B, ""), with("cpu", json!(50))).await.0, 403);
+    assert_eq!(s.task("PUT", &at(A, ""), with("networks", json!([{ "mode": "nat", "ports": [] }]))).await, None);
+    // What it already had stays, and it does not open a port with that.
+    let mut same = with("networks", json!([{ "mode": "nat", "ports": [] }])).unwrap();
+    same["cpu"] = json!(50);
+    assert_eq!(s.call(&edits, "PUT", &at(A, ""), Some(same)).await.0, 202);
+    assert_eq!(s.call(&edits, "PUT", &at(A, ""), with("networks", json!([{ "mode": "nat", "ports": [{ "host": 8080, "guest": 80 }] }]))).await.0, 403);
+
+    // Whoever creates them on the whole node may use its networks, as with machines, and nothing else of it.
+    let makes = give("makes", json!(["vm-create"]), all).await;
+    let new = |s: Value| Some(json!({ "settings": s, "image": "sha256:00" }));
+    assert_eq!(s.call(&makes, "POST", "/containers", new(with("mounts", json!([{ "volume": "of-another", "path": "/x" }])).unwrap())).await.0, 403);
+    assert_eq!(s.call(&makes, "POST", "/containers", new(with("name", json!("three")).unwrap())).await.0, 202);
+    for (method, path) in [("POST", "/containers/volumes"), ("POST", "/containers/images"), ("DELETE", "/containers/volumes/x"), ("GET", "/containers/systems")] {
+        assert_eq!(s.call(&makes, method, path, (method == "POST").then(|| json!({ "name": "x", "size_gib": 1, "reference": "x" }))).await.0, 403, "{method} {path}");
+    }
+}
+
 /// Whoever could use one that is gone gets nothing with the next one, even if the module counts again from the beginning.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permission_does_not_outlive_its_container() {

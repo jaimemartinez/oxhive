@@ -34,7 +34,7 @@ export function adviceSigns(N) {
 
 // ---- What can be done, saying first what it is ----
 
-const may = (role) => (everywhere(role) ? null : `It needs ${role === "operator" ? "an operator" : "an administrator"} of the whole node`);
+const lacks = (role, what) => (everywhere(role, what) ? null : `It needs ${role === "operator" ? "an operator" : "an administrator"} of the whole node`);
 const steps = (...list) => h("ol", { class: "steps order" }, list.filter(Boolean).map((s) => h("li", {}, s)));
 const checks = (name, items, text) => h("div", { class: "choices" }, items.map((x) => h("label", {}, h("input", { type: "checkbox", name, value: x.id ?? x, checked: true }), h("span", {}, text ? text(x) : x))));
 const picked = (f, name) => { const all = f.getAll(name); if (!all.length) throw new Error("Choose at least one"); return all; };
@@ -49,7 +49,7 @@ async function every(list, work) {
 const of = (a, more) => { const q = [more, a.uid && `machine=${enc(a.uid)}`].filter(Boolean).join("&"); return q && `?${q}`; };
 
 const DO = {
-  resize: { label: "Change its size…", needs: () => may("administrator"), async run(N, a, after) {
+  resize: { label: "Change its size…", needs: () => lacks("administrator", "vm-configure"), async run(N, a, after) {
     const url = `${N.base}/vms/${a.vm}`, vm = await api(url + of(a)), on = vm.status !== "stopped", s = vm.settings;
     if (on && vm.status !== "running") throw new Error(`${s.name} is ${vm.status}. It has to be running, so that its system can shut down`);
     openDialog(`Change the size of ${s.name}`, [
@@ -73,12 +73,12 @@ const DO = {
       })());
     });
   } },
-  shut_down: { label: "Shut down…", needs: () => may("operator"), async run(N, a, after) {
+  shut_down: { label: "Shut down…", needs: () => lacks("operator", "vm-power"), async run(N, a, after) {
     openDialog(`Shut down ${a.name}`, h("p", {}, "The system inside is asked to close. Nothing is deleted, and it can be started again whenever it is needed."), "Shut down", async () => {
       attempt(run(`${N.base}/vms/${a.vm}/power/shutdown${of(a)}`, { method: "POST" }).finally(() => after(a.vm)));
     });
   } },
-  remove: { label: "Delete the machine…", needs: () => may("administrator"), async run(N, a, after) {
+  remove: { label: "Delete the machine…", needs: () => lacks("administrator", "vm-delete"), async run(N, a, after) {
     const old = a.last_backup, copy = h("input", { type: "checkbox", name: "copy", checked: true });
     const box = openDialog(`Delete ${a.name}`, [
       h("p", {}, "The machine, its disks and its snapshots are deleted. This cannot be undone."),
@@ -96,7 +96,7 @@ const DO = {
       after();
     }, { danger: true });
   } },
-  delete_snapshots: { label: "Delete snapshots…", needs: () => may("operator"), async run(N, a, after) {
+  delete_snapshots: { label: "Delete snapshots…", needs: () => lacks("operator", "vm-snapshot"), async run(N, a, after) {
     openDialog(`Old snapshots of ${a.name}`, [
       h("p", {}, "The machine will not be able to go back to the ones you delete. Its disks stay as they are now."),
       checks("one", a.snapshots.map((s) => ({ id: s.name, ...s })), (s) => [s.name, h("span", { class: "muted" }, ` ${date(s.created)}`)]),
@@ -111,14 +111,14 @@ const DO = {
       } finally { after(a.vm); }
     }, { danger: true });
   } },
-  delete_volumes: { label: "Delete volumes…", needs: () => may("administrator"), async run(N, a, after) {
+  delete_volumes: { label: "Delete volumes…", needs: () => lacks("administrator", "storage-manage"), async run(N, a, after) {
     openDialog(`Volumes without a machine in ${a.location}`, [
       h("p", {}, "The volumes and what is in them are deleted. They may be the only copy of the disk of a machine. This cannot be undone."), checks("one", a.volumes),
     ], "Delete", async (f) => {
       try { await every(picked(f, "one"), (v) => run(`${N.base}/storage/${enc(a.location)}/unused/${enc(v)}`, { method: "DELETE" })); } finally { after(); }
     }, { danger: true });
   } },
-  delete_isos: { label: "Delete images…", needs: () => may("administrator"), async run(N, a, after) {
+  delete_isos: { label: "Delete images…", needs: () => lacks("administrator", "images-manage"), async run(N, a, after) {
     openDialog("ISO images that nobody uses", [h("p", {}, "To install from them again, they have to be uploaded again."), checks("one", a.names)], "Delete", async (f) => {
       try { await every(picked(f, "one"), (i) => api(`${N.base}/isos/${enc(i)}`, { method: "DELETE" })); } finally { after(); }
     }, { danger: true });
@@ -169,7 +169,7 @@ function advicePart(N, show, after) {
       h("h3", {}, a.needs && state("paused", ""), a.title), h("p", {}, a.why), a.wins && h("p", { class: "wins" }, `${a.wins}${worth}`),
       h("details", {}, h("summary", {}, "The figures and the risk"), h("dl", {}, a.figures.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v))),
         h("div", {}, h("dt", {}, "Said since"), h("dd", {}, date(a.since)))), a.risk && h("p", {}, a.risk))),
-    h("div", { class: "line" }, btn("Put away…", () => putAway(a), "plain", { why: may("operator"), "aria-label": `Put away: ${a.title}` }), go));
+    h("div", { class: "line" }, btn("Put away…", () => putAway(a), "plain", { why: lacks("operator", "alerts-handle"), "aria-label": `Put away: ${a.title}` }), go));
   }
 
   function update(d) {
@@ -213,7 +213,7 @@ function advicePart(N, show, after) {
       h("span", { class: "muted" }, `: ${why}${g.from ? `. ${g.names.length > 1 ? "All known" : "Known"} from ${day(g.from)}` : ""}`)))));
     away.hidden = !d.dismissed.length;
     away.replaceChildren(h("summary", {}, `${plural(d.dismissed.length, "thing")} put away`), h("ul", {}, d.dismissed.map((x) => h("li", { class: "line" }, h("span", { class: "grow" }, x.title, h("span", { class: "muted" }, ` by ${x.by}, ${date(x.at)}${x.reason ? `: ${x.reason}` : ""}`)),
-      btn("Bring back", () => attempt(run(`${N.base}/advice/${enc(x.key)}/dismiss`, { method: "DELETE" }).then(() => after(null, false))), "plain", { why: may("operator") })))));
+      btn("Bring back", () => attempt(run(`${N.base}/advice/${enc(x.key)}/dismiss`, { method: "DELETE" }).then(() => after(null, false))), "plain", { why: lacks("operator", "alerts-handle") })))));
   }
   return { el: h("div", {}, problems, list, none, more, h("h2", {}, "What can run out"), ends, soon, unknown, away), update };
 }
@@ -312,7 +312,7 @@ function settingsDialog(N, data, after) {
 
 function costsPart(N, after) {
   let data = null, sig = "";
-  const lead = h("div", {}), edit = btn("Prices, groups and summary…", () => settingsDialog(N, data, after), "", { why: may("administrator") });
+  const lead = h("div", {}), edit = btn("Prices, groups and summary…", () => settingsDialog(N, data, after), "", { why: lacks("administrator") });
   const bar = h("div", { class: "bar" }, h("span", { class: "grow" }), edit);
   const part = (id, label, hide) => ({ id, label, num: true, hide, value: (m) => m.month[id], cell: (m) => money(m.month[id], "") });
   const list = table({ label: "Cost of each machine", id: (m) => m.id, sort: "name", columns: [
@@ -331,7 +331,7 @@ function costsPart(N, after) {
     const c = data.costs;
     list.el.hidden = !c;
     how.replaceChildren();
-    if (!c) { lead.replaceChildren(h("p", { class: "calm" }, "No prices yet. With what the node cost and what you pay for energy, this says what each machine costs in a month."), btn("Set the prices…", () => settingsDialog(N, data, after), "primary", { why: may("administrator") })); return; }
+    if (!c) { lead.replaceChildren(h("p", { class: "calm" }, "No prices yet. With what the node cost and what you pay for energy, this says what each machine costs in a month."), btn("Set the prices…", () => settingsDialog(N, data, after), "primary", { why: lacks("administrator") })); return; }
     const one = (name, p) => h("div", {}, h("dt", {}, name), h("dd", {}, money(p.total, c.currency)));
     lead.replaceChildren(h("dl", { class: "sums" }, one("The node, a month", c.node), one("Not in use by any machine", c.spare), Object.entries(c.groups).map(([n, p]) => one(n, p))));
     list.set(c.machines);
@@ -347,7 +347,7 @@ export function advicePage(N) {
   let read = Date.now(), at = "advice", busy = false;
   const again = async () => { if (busy) return; busy = true; read = Date.now(); try { await Promise.all([loadAdvice(N), at === "costs" && parts.costs.load()]); update(); } finally { busy = false; } };
   /** After something was done, it looks again only at what changed. */
-  const after = (vm, look = true) => attempt((async () => { if (look && everywhere("operator")) await run(`${N.base}/advice/refresh`, { method: "POST", body: vm ? { vm } : {} }); read = 0; await again(); })());
+  const after = (vm, look = true) => attempt((async () => { if (look && everywhere("operator", "alerts-handle")) await run(`${N.base}/advice/refresh`, { method: "POST", body: vm ? { vm } : {} }); read = 0; await again(); })());
   const show = (name) => {
     at = name;
     for (const [k, p] of Object.entries(parts)) p.el.hidden = k !== at;

@@ -95,6 +95,7 @@ pub fn check_endpoint(text: &str, issuer: &Url) -> Result<Url> {
 
 /// To send with POST, and who we are if it goes in a header.
 pub struct Form {
+    pub kind: &'static str,
     pub body: String,
     pub authorization: Option<String>,
 }
@@ -106,6 +107,9 @@ pub struct Reply {
     pub location: Option<String>,
     /// Its clock.
     pub date: Option<i64>,
+    /// Only the authorities of certificates give these two: a number for the next request, and how many seconds to wait.
+    pub nonce: Option<String>,
+    pub wait: Option<i64>,
     pub reach: Reach,
 }
 
@@ -137,20 +141,49 @@ pub fn check_ca(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
     list.context("the certificate of the authority is not valid PEM")
 }
 
+/// Whom to believe: the authorities of the system and that of the company, if it has one. It reads
+/// the store of the system: call it where it may block.
+pub fn trust(ca: &str) -> Result<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if !ca.is_empty() {
+        for c in check_ca(ca)? {
+            roots.add(c).context("the certificate of the authority cannot be used")?;
+        }
+    }
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions()?;
+    Ok(config.with_root_certificates(roots).with_no_client_auth())
+}
+
+/// The addresses of a name that are allowed. The connection has to be made to these very ones.
+pub async fn resolve(host: &str, port: u16, limit: Reach) -> Result<Vec<(SocketAddr, Reach)>> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let found: Vec<SocketAddr> = tokio::net::lookup_host((bare, port)).await.map_err(|_| anyhow!("the name {host} does not exist or cannot be looked up from this server"))?.collect();
+    let good: Vec<_> = found.into_iter().filter_map(|a| Some((a, reach(a.ip()).filter(|r| *r <= limit)?))).collect();
+    ensure!(!good.is_empty(), "{host} leads to an address that is not allowed for the provider");
+    Ok(good)
+}
+
+/// The first one that answers.
+pub async fn dial(host: &str, port: u16, good: Vec<(SocketAddr, Reach)>) -> Result<(TcpStream, Reach)> {
+    let mut open = Err(anyhow!("no address"));
+    for (address, reach) in good {
+        open = match tokio::time::timeout(CONNECT, TcpStream::connect(address)).await {
+            Ok(Ok(tcp)) => Ok((tcp, reach)),
+            Ok(Err(e)) => Err(anyhow!("cannot connect to {host} on port {port}: {e}")),
+            Err(_) => Err(anyhow!("{host} does not answer on port {port}")),
+        };
+        if open.is_ok() {
+            break;
+        }
+    }
+    open
+}
+
 impl Fetcher {
     /// It reads the store of the system: call it where it may block.
     pub fn new(ca: &str) -> Result<Self> {
-        let mut roots = RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        if !ca.is_empty() {
-            for c in check_ca(ca)? {
-                roots.add(c).context("the certificate of the authority cannot be used")?;
-            }
-        }
-        let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut config = trust(ca)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self { tls: TlsHandle(Arc::new(config).into()), room: Semaphore::new(PARALLEL) })
     }
@@ -167,24 +200,10 @@ impl Fetcher {
     async fn exchange(&self, url: &Url, limit: Reach, form: Option<Form>) -> Result<Reply> {
         let (host, port) = (url.host_str().unwrap_or_default(), url.port_or_known_default().context("no port")?);
         let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let found: Vec<SocketAddr> = tokio::net::lookup_host((bare, port)).await.map_err(|_| anyhow!("the name {host} does not exist or cannot be looked up from this server"))?.collect();
-        // The connection is made to the very address that was checked.
-        let good: Vec<_> = found.into_iter().filter_map(|a| Some((a, reach(a.ip()).filter(|r| *r <= limit)?))).collect();
-        ensure!(!good.is_empty(), "{host} leads to an address that is not allowed for the provider");
+        let good = resolve(host, port, limit).await?;
         // `http` was accepted because of its name.
         ensure!(url.scheme() == "https" || good.iter().all(|(_, r)| *r == Reach::Loopback), "{host} is not this machine, and it needs https://");
-        let mut open = Err(anyhow!("no address"));
-        for (address, reach) in good {
-            open = match tokio::time::timeout(CONNECT, TcpStream::connect(address)).await {
-                Ok(Ok(tcp)) => Ok((tcp, reach)),
-                Ok(Err(e)) => Err(anyhow!("cannot connect to {host} on port {port}: {e}")),
-                Err(_) => Err(anyhow!("{host} does not answer on port {port}")),
-            };
-            if open.is_ok() {
-                break;
-            }
-        }
-        let (tcp, reach) = open?;
+        let (tcp, reach) = dial(host, port, good).await?;
         if url.scheme() == "http" {
             return converse(tcp, url, reach, form).await;
         }
@@ -207,7 +226,7 @@ where
     let mut r = Request::builder().uri(target).header(header::HOST, authority).header(header::USER_AGENT, "oxhive").header(header::ACCEPT, "application/json");
     let mut body = Body::empty();
     if let Some(f) = form {
-        r = r.method("POST").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        r = r.method("POST").header(header::CONTENT_TYPE, f.kind);
         if let Some(a) = f.authorization {
             r = r.header(header::AUTHORIZATION, a);
         }
@@ -217,21 +236,23 @@ where
     // It ends with this function, even if the other side does not.
     let _connection = AbortOnDrop(tokio::spawn(connection));
     let res = sender.send_request(r.body(body)?).await.map_err(|_| anyhow!("{host} does not answer like a web server"))?;
-    let text = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let (status, location) = (res.status(), text(header::LOCATION));
-    let date = text(header::DATE).and_then(|d| http_date(&d));
+    let text = |name: &str| res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let (status, location) = (res.status(), text("location"));
+    let date = text("date").and_then(|d| http_date(&d));
+    let (nonce, wait) = (text("replay-nonce"), text("retry-after").and_then(|s| s.parse().ok()));
     let body = to_bytes(Body::new(res.into_body()), MAX_REPLY).await.map_err(|_| anyhow!("the answer of {host} is cut off or too long"))?;
-    Ok(Reply { status, body: body.into(), location, date, reach })
+    Ok(Reply { status, body: body.into(), location, date, nonce, wait, reach })
 }
 
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+pub struct AbortOnDrop<T>(pub tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-fn certificate(host: &str, e: &std::io::Error) -> String {
+/// What is wrong with it, in words.
+pub fn certificate(host: &str, e: &std::io::Error) -> String {
     use CertificateError::*;
     let Some(rustls::Error::InvalidCertificate(why)) = e.get_ref().and_then(|e| e.downcast_ref()) else {
         return format!("{host} does not agree on the encryption: {e}");

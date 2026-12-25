@@ -246,8 +246,10 @@ async fn no_secret_reaches_it() {
     }
     audit_api::from_command(&Audit::new(s.data.join("other")), "cli.passwd", &[("name", "admin".into())], || Ok(())).unwrap();
 
-    let shown = Value::from(s.log("").await).to_string();
-    assert!(shown.contains("user.update") && shown.contains("\"password\":true"), "it does say that the password was changed");
+    // Asked for by its name: the calls above fill more than a page.
+    let changed = Value::from(s.log("action=user.update&result=ok").await).to_string();
+    assert!(changed.contains("\"password\":true"), "it does say that the password was changed");
+    let shown = changed + &Value::from(s.log("").await).to_string();
     let (_, exported, _) = s.send(&s.admin, "GET", "/audit/export?format=csv", None).await;
     for (place, text) in [("files", s.written()), ("page", shown), ("export", exported)] {
         assert!(text.len() > 5000);

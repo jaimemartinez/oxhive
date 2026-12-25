@@ -249,7 +249,7 @@ pub fn forward(app: &App, method: &str, path: &str) -> Option<Forward> {
     let plain = |s: &str| url::form_urlencoded::parse(format!("v={}", s.replace('+', "%2B").replace('&', "%26")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default();
     let params: Vec<_> = pattern.split('/').zip(path.split('/')).filter_map(|(p, v)| Some((p.strip_prefix('{')?.strip_suffix('}')?, plain(v)))).collect();
     let role = match need {
-        Need::Some(r) | Need::Node(r) | Need::Vm(r) | Need::FromVm(r) | Need::Backup(r) => *r,
+        Need::Some(r) | Need::Node(r) | Need::Create(r) | Need::Vm(r) | Need::FromVm(r) | Need::Backup(r) => *r,
         _ => Role::Viewer,
     };
     let id = params.iter().find(|(k, _)| *k == "id" && pattern.starts_with("/vms/")).and_then(|(_, v)| v.parse::<u32>().ok());
@@ -276,7 +276,7 @@ fn caller(h: &HeaderMap, node: &str, most: Role) -> Option<Identity> {
     // The node on its own only looks: what is done has somebody's name.
     let most = if user == ITSELF { Role::Viewer } else { most };
     // Without a session: nothing that is only done at the browser of this node.
-    Some(Identity { user: format!("{user}@{node}"), access: Access { role: role.min(most), vms: None }, session: None, token: None })
+    Some(Identity { user: format!("{user}@{node}"), access: Access { role: role.min(most), vms: None }.into(), session: None, token: None })
 }
 
 fn refusal(status: StatusCode, message: impl Into<String>) -> Response {
@@ -566,7 +566,8 @@ async fn pass_on(app: &App, mut req: Request) -> Result<Response> {
         res.extensions_mut().insert(Unsettled);
         res
     };
-    let res = match other.ask(&app.manager.nodes, &peer, (&me.user, me.access.role), Some(place), req).await {
+    let role = me.access.role_everywhere().ok_or_else(|| Error { status: StatusCode::FORBIDDEN, message: "Other nodes only know the built-in roles, over everything".into() })?;
+    let res = match other.ask(&app.manager.nodes, &peer, (&me.user, role), Some(place), req).await {
         Ok(r) => r,
         Err(f) if f.sent && changes => return Ok(unsettled(bad(format!("{}. If it had already received this, it may have done it", f.message)))),
         Err(f) => {
@@ -998,7 +999,7 @@ mod tests {
         };
         for (said, most, role) in [("administrator", Role::Viewer, Role::Viewer), ("viewer", Role::Administrator, Role::Viewer), ("operator", Role::Operator, Role::Operator)] {
             let who = ask("ana", said, most).unwrap();
-            assert_eq!((who.user.as_str(), who.access.role, who.session), ("ana@pve", role, None));
+            assert_eq!((who.user.as_str(), who.access.role_everywhere().unwrap(), who.session), ("ana@pve", role, None));
         }
         for bad in ["", "Ana", "ana@other", "a b", "ana\u{202e}", &"a".repeat(33)] {
             assert!(ask(bad, "viewer", Role::Viewer).is_none(), "{bad:?}");

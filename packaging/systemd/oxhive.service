@@ -37,6 +37,9 @@ IOWeight=200
 # the hyphen, one that is not there does not prevent the start. They cannot be in /home.
 StateDirectory=oxhive
 StateDirectoryMode=0700
+# Where oxhive-acme.service finds it. Closed, so that nobody else can answer there.
+RuntimeDirectory=oxhive
+RuntimeDirectoryMode=0700
 UMask=0077
 ProtectSystem=strict
 ProtectHome=yes

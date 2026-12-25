@@ -1,6 +1,7 @@
 //! The routes about containers. `oxhive-box` decides what is valid; here only who may ask.
 
 use crate::api::{Accepted, App};
+use crate::access::{Permission::*, What};
 use crate::audit::note;
 use crate::error::{Error, Result};
 use crate::users_api::me;
@@ -59,23 +60,38 @@ struct NewContainer {
     image: String,
 }
 
-async fn create(State(app): State<App>, Json(n): Json<NewContainer>) -> Accepted {
-    app.run(&format!("create container {}", n.settings.name), None, |m| async move { m.new_box(Ask::Create { settings: n.settings, image: n.image }, 1800).await.map(|id| note("new", id)) })
+async fn create(State(app): State<App>, Json(n): Json<NewContainer>) -> Result<Accepted> {
+    check_reach(None, &n.settings)?;
+    Ok(app.run(&format!("create container {}", n.settings.name), None, |m| async move { m.new_box(Ask::Create { settings: n.settings, image: n.image }, 1800).await.map(|id| note("new", id)) }))
 }
 
-/// Addresses and volumes are of the whole node: whoever has only some containers keeps what there was.
-fn check_reach(before: &BoxSettings, after: &BoxSettings) -> Result<()> {
-    let fixed = |s: &BoxSettings| s.networks.iter().filter_map(|n| if let BoxNetwork::Named { network, address: Some(a), .. } = n { Some((network.clone(), *a)) } else { None }).collect::<Vec<_>>();
-    let was = fixed(before);
-    if me().access.everywhere() || fixed(after).iter().all(|f| was.contains(f)) && after.mounts.iter().all(|m| before.mounts.iter().any(|b| b.volume == m.volume)) {
+/// Addresses and volumes are of the whole node: whoever may not change every container keeps what
+/// there was. New cards only go to the networks that whoever asks may use.
+fn check_reach(before: Option<&BoxSettings>, after: &BoxSettings) -> Result<()> {
+    let refuse = |message: String| Err(Error { status: StatusCode::FORBIDDEN, message });
+    let had = before.map_or(&[][..], |b| b.networks.as_slice());
+    for n in after.networks.iter().filter(|n| !had.contains(n)) {
+        let (what, kept, name) = match n {
+            // Its ports are of the node.
+            BoxNetwork::Nat { .. } => (What::Node, false, "NAT".into()),
+            BoxNetwork::Named { network, .. } => (What::Network(network), had.iter().any(|h| matches!(h, BoxNetwork::Named { network: w, .. } if w == network)), format!("the network {network}")),
+        };
+        if !kept && !me().access.may(NetworkUse, what) {
+            return refuse(format!("You may not use {name}"));
+        }
+    }
+    let fixed = |l: &[BoxNetwork]| l.iter().filter_map(|n| if let BoxNetwork::Named { network, address: Some(a), .. } = n { Some((network.clone(), *a)) } else { None }).collect::<Vec<_>>();
+    let was = fixed(had);
+    let mounted = |v: &str| before.is_some_and(|b| b.mounts.iter().any(|m| m.volume == v));
+    if me().access.may(VmConfigure, What::Node) || fixed(&after.networks).iter().all(|f| was.contains(f)) && after.mounts.iter().all(|m| mounted(&m.volume)) {
         return Ok(());
     }
-    Err(Error { status: StatusCode::FORBIDDEN, message: "Only an administrator of the whole node can fix addresses or give another volume to a container".into() })
+    refuse("Only an administrator of the whole node can fix addresses or give another volume to a container".into())
 }
 
 async fn update(State(app): State<App>, Path(id): Path<u32>, Json(settings): Json<BoxSettings>) -> Result<Accepted> {
     let now = app.manager.box_view(known(id)?).await?;
-    check_reach(&serde_json::from_value(now["settings"].clone())?, &settings)?;
+    check_reach(Some(&serde_json::from_value(now["settings"].clone())?), &settings)?;
     Ok(app.run("configure", Some(id), |m| async move { m.change_box::<()>(Ask::Update { id, settings }, 60).await }))
 }
 

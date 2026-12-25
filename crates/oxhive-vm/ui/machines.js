@@ -2,7 +2,8 @@
 // buttons, menus and the search.
 
 import { api, ask, attempt, date, duration, field, h, openDialog, plural, run, state, vmState } from "./lib.js";
-import { allow, can, everywhere, limitTo } from "./users.js";
+import { why } from "./access.js";
+import { allow, can, everywhere, limitTo, me } from "./users.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { migrateAction, moveLabel } from "./migrate.js";
 import { menuWaits } from "./guest-tools.js";
@@ -90,21 +91,22 @@ function actionsHere(vm) {
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${vm.url}/backups/cancel`, { method: "POST" })) }
       : { label: "Back up now", icon: "save", why: !vm.disks.length && "It has no disks", run: () => backUp(vm) },
     trim: trimAction(vm),
-    ...(everywhere("administrator") && { migrate: migrateAction(vm) }),
+    ...(everywhere("administrator", "vm-migrate") && { migrate: migrateAction(vm) }),
     edit: { label: "Settings…", icon: "edit", why: vm.template && "Turn it back into a machine first", run: () => editVm(vm) },
     ...(vm.security_fixed && vm.settings.firmware === "uefi" && !isArm(vm.settings) && { security: { label: "Firmware security…", icon: "edit", why: still || (vm.backup && "Wait for its backup") || (vm.clone && "Wait for its copy"), run: () => editSecurity(vm, vm.home.node) } }),
     ...templateActions(vm),
     remove: { label: "Delete…", icon: "trash", danger: true, why: live && "Shut it down first", run: () => attempt(deleteVm(vm)) },
-  });
+  }, vm.id);
 }
 /** What needs the machine stopped goes together, so that the reason is said once. */
 export function vmMenu(vm, open = true) {
-  const a = actions(vm);
-  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.menu, a.shutdown, a.reboot, a.pause, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim], [a.linked, a.clone, a.template, a.guest, a.security, a.remove]]
+  const a = actions(vm), own = fleet.own();
+  const who = me().rules && vm.home === own && { label: "Who can do what?", icon: "search", run: () => attempt(why(own, undefined, vm.id)) };
+  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.menu, a.shutdown, a.reboot, a.pause, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim, who], [a.linked, a.clone, a.template, a.guest, a.security, a.remove]]
     .map((g) => (g || []).filter(Boolean)).filter((g) => g.length).flatMap((g, i) => [...(i ? [null] : []), ...g]);
 }
 /** The one that makes most sense now. */
 export function mainAction(vm, a = actions(vm)) {
   return vm.template ? a.linked : a.start ?? (leaving(vm) ? a.stop : a.shutdown);
 }
-export const mayOperate = (v) => reached(v.home) && limitTo(v.home.limit, () => can("operator"));
+export const mayOperate = (v) => reached(v.home) && limitTo(v.home.limit, () => can("operator", "vm-power", v.id));

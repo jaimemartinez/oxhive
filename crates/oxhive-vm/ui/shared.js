@@ -10,7 +10,7 @@ const when = (s) => (new Date(s * 1000).toDateString() === new Date().toDateStri
 const source = (r) => r.from.group ?? r.from.cidr;
 
 export function sharedNetworks(S) {
-  const admin = everywhere("administrator"), url = `${S.base}/networks/shared`;
+  const admin = everywhere("administrator", "networks-manage"), url = `${S.base}/networks/shared`;
   const el = h("div"), notes = h("ul", { class: "notes" });
   let V = { networks: [], nodes: [], me: "" }, shown = "", stopped = false;
 

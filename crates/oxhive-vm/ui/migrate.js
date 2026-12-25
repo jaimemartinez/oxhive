@@ -86,7 +86,7 @@ const SHARED = {
   owned: [HERE, AWAY],
   started: [HERE, AWAY],
 };
-const decision = (m, at = "") => (everywhere("administrator") ? (m.stays ? SHARED : CHOICES)[m.stage].map(([label, what, text], i) =>
+const decision = (m, at = "") => (everywhere("administrator", "vm-migrate") ? (m.stays ? SHARED : CHOICES)[m.stage].map(([label, what, text], i) =>
   btn(`${label}…`, () => ask(`${label}: ${m.name}`, `${what}. ${text}`, label, () => post(`${at}/moves/${m.id}/decide`, { here: i === 0 })), "plain")) : []);
 
 /** Panel of a machine that is being moved, empty if it is not. */
@@ -100,7 +100,7 @@ export function movePanel() {
     last = key;
     el.hidden = !m;
     if (!m) return;
-    el.replaceChildren(h("header", {}, h("h2", {}, "Migration"), m.stage === "copying" && everywhere("administrator") && btn("Cancel", () => cancel(vm), "plain")),
+    el.replaceChildren(h("header", {}, h("h2", {}, "Migration"), m.stage === "copying" && everywhere("administrator", "vm-migrate") && btn("Cancel", () => cancel(vm), "plain")),
       ...(m.decide ? [h("p", {}, m.note ?? "The other node does not answer"), h("p", { class: "muted" }, "It goes on trying by itself. If the other node is not coming back, an administrator can decide."), h("div", { class: "line" }, decision(m, vm.home.base))]
         : [h("p", { class: "use" }, h("span", {}, `${PHASE[m.phase] ?? "Finishing"}${m.phase === "disks" || m.phase === "memory" ? `, ${bytes(m.done)} of ${bytes(m.total)}` : ""}`), m.total > 0 && meter(share(m), true))]));
     if (focused) el.querySelector("button")?.focus();
@@ -146,7 +146,7 @@ export function nodesPage(S) {
         notes.replaceChildren(...(!alone && !n.listen ? [h("li", {}, h("div", { class: "line" }, "This node does not listen to others: it can send machines, but not receive them.", admin && btn("Turn it on…", () => listen(S), "plain")))] : []));
         hint.hidden = !alone;
         if (alone) hint.replaceChildren(h("h2", {}, "One node for now"), h("p", {}, "With another one, machines can be moved between them without being switched off, and both can be managed from this page."),
-          h("p", { class: "muted" }, "Pairing only lets machines move. Managing one node from another is allowed apart, on the one that is managed."), admin && h("div", { class: "line" }, btn("Pair with a node…", () => pair()), !n.listen && btn("Let other nodes reach this one…", () => listen(S), "plain")));
+          h("p", { class: "muted" }, "Pairing only lets machines move. Managing one node from another is allowed apart, on the one that is managed."), admin && h("div", { class: "line" }, btn("Pair with a node…", () => pair()), !n.listen && btn("Let other nodes reach this one…", () => listen(S), "plain")) || "");
       }
       const moves = n.moves.filter((m) => m.decide && CHOICES[m.stage]);
       if (keyMoves !== JSON.stringify(moves)) {

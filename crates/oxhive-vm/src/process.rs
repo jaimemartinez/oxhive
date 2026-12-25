@@ -64,10 +64,12 @@ mod tests {
             unsafe { libc::sleep(60) };
             std::ptr::null_mut()
         }
-        // SAFETY: the child only starts a thread and ends its own.
+        // SAFETY: the child only closes files, starts a thread and ends its own.
         let id = unsafe {
             let id = libc::fork();
             if id == 0 {
+                // Nothing of the tests that run at the same time stays open here.
+                libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0);
                 let mut thread = std::mem::zeroed();
                 libc::pthread_create(&mut thread, std::ptr::null(), stay, std::ptr::null_mut());
                 libc::syscall(libc::SYS_exit, 0);

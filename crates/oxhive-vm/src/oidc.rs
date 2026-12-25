@@ -3,7 +3,7 @@
 //! Here is what is agreed with the provider and how its proof is checked. What that proof is
 //! worth on this node is decided in `auth`, together with the passwords.
 
-use crate::auth::{Identity, Proven, random_hex};
+use crate::auth::{By, Identity, Proven, random_hex};
 use crate::error::{Error, Result};
 use crate::tasks::now;
 use crate::tls::write_private;
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use url::{Url, form_urlencoded};
 
-mod fetch;
+pub(crate) mod fetch;
 mod token;
 use fetch::{Fetcher, Form, Reach, Reply};
 use token::{Expected, Key, Verdict};
@@ -81,7 +81,7 @@ pub struct Config {
     pub ca: String,
 }
 
-fn plain(text: &str, max: usize) -> bool {
+pub(crate) fn plain(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
 }
 
@@ -256,7 +256,7 @@ fn hash(secret: &str) -> String {
 }
 
 /// What others wrote, to show it.
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect()
 }
 
@@ -363,13 +363,13 @@ impl Oidc {
         Ok(())
     }
 
-    /// Ids are used again.
     /// Rules that name a machine.
     pub fn listing(&self, vm: u32) -> usize {
         let c = self.current.read().unwrap();
         c.config.as_ref().map_or(0, |c| c.rules.iter().filter(|r| r.access.vms.as_ref().is_some_and(|l| l.contains(&vm))).count())
     }
 
+    /// Ids are used again.
     pub fn forget_vm(&self, vm: u32) -> Result<()> {
         let mut c = self.current.write().unwrap();
         let Some(old) = &c.config else { return Ok(()) };
@@ -470,7 +470,7 @@ impl Oidc {
             Value::Array(l) => l.iter().filter_map(|g| g.as_str().map(Into::into)).collect(),
             _ => vec![],
         };
-        Ok(Proven { who, name: text(&["preferred_username", "email"]).into(), groups })
+        Ok(Proven { by: By::Company, who, name: text(&["preferred_username", "email"]).into(), groups, order: 0 })
     }
 
     /// What the provider publishes, asked for by one at a time. `unknown` is when the list
@@ -568,7 +568,7 @@ fn exchange(doc: &Discovery, config: &Config, code: &str, verifier: &str) -> For
         let part = |t: &str| form_urlencoded::byte_serialize(t.as_bytes()).collect::<String>();
         authorization = Some(format!("Basic {}", STANDARD.encode(format!("{}:{}", part(&config.client_id), part(secret)))));
     }
-    Form { body: body.finish(), authorization }
+    Form { kind: "application/x-www-form-urlencoded", body: body.finish(), authorization }
 }
 
 fn oauth_error(r: &Reply) -> Option<String> {

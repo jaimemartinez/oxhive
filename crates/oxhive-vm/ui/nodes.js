@@ -80,7 +80,7 @@ export function nodesTable(nodes, menu) {
   const load = (x) => (x.N && reached(x.N) ? x.N.node : null), use = (percent, text) => h("span", { class: "use fixed" }, h("span", {}, text), meter(percent));
   const share = (n) => (n.memory_used / Math.max(1, n.memory_total)) * 100, quiet = (text, title) => h("span", { class: "muted", title }, text);
   const rows = () => [{ id: "this", name: fleet.own().name, N: fleet.own(), here: true }, ...paired.map((p) => ({ id: p.fingerprint, name: p.name, p, a: fleet.about(p.fingerprint), N: fleet.find(p.fingerprint) }))];
-  const acts = (x) => [x.N && { label: "Open", icon: "open", run: () => { location.hash = x.here ? "#/local" : x.N.home; } }, x.N && reached(x.N) && limitTo(x.N.limit, () => everywhere("administrator")) && maintenanceAction(x.N), null, ...(x.p ? menu(x.p) : [])].filter((i, k) => i || (x.p && i === null));
+  const acts = (x) => [x.N && { label: "Open", icon: "open", run: () => { location.hash = x.here ? "#/local" : x.N.home; } }, x.N && reached(x.N) && limitTo(x.N.limit, () => everywhere("administrator", "availability-manage")) && maintenanceAction(x.N), null, ...(x.p ? menu(x.p) : [])].filter((i, k) => i || (x.p && i === null));
   const list = table({
     label: "Nodes", id: (x) => x.id, menu: acts,
     columns: [

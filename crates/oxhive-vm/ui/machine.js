@@ -75,7 +75,7 @@ export function vmPage(S, id, show) {
   const url = `${S.base}/vms/${id}`;
   let was = null, gone = 0;
   const title = h("h1"), about = h("p", { class: "muted" }), status = h("span"), tools = h("div", { class: "tools" });
-  const con = can("operator") ? createConsole(url, () => find()) : { el: h("section", { class: "console" }, h("div", { class: "screen" }, "Your role does not include the console")), setRunning() {}, stop() {} };
+  const con = can("operator", "vm-console", id) ? createConsole(url, () => find()) : { el: h("section", { class: "console" }, h("div", { class: "screen" }, "Your role does not include the console")), setRunning() {}, stop() {} };
   const rest = restPanel(S, url), note = h("section", { class: "panel", hidden: true });
   const use = usagePanel(`${url}/metrics`, () => {
     const vm = find() ?? was, on = Boolean(vm) && vm.status !== "stopped" && reached(S), m = vm?.settings;
@@ -125,9 +125,9 @@ export function vmPage(S, id, show) {
       { label: "Grow…", icon: "plus", why: diskBusy(vm) || (vm.template ? "Turn it back into a machine first" : !off && "Shut it down first"), run: () => grow(d, i) },
       { label: "Move…", icon: "open", why: diskBusy(vm) || (!canMove(S) && "There is only one storage location. Add another in Storage"), run: () => attempt(moveDisk(vm, i)) },
     ];
-    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { why: !can("administrator") ? beyond("administrator") : vm.template ? "Turn it back into a machine first" : !off ? "Shut it down first" : vm.disks.length >= 5 && "It already has 5 disks, the most a machine can have" })),
+    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { why: !can("administrator", "vm-configure", id) ? beyond("administrator") : vm.template ? "Turn it back into a machine first" : !off ? "Shut it down first" : vm.disks.length >= 5 && "It already has 5 disks, the most a machine can have" })),
       vm.disks.length ? h("ul", {}, vm.disks.map((d, i) => h("li", {}, h("span", { class: "grow" }, `Disk ${i}`, h("small", {}, small(d))), h("span", { class: "num" }, `${d.size_gib} GiB`),
-        can("administrator") && menuButton(() => diskMenu(d, i), `Actions for disk ${i}`)))) : h("p", { class: "muted" }, "No disks"), diskMove);
+        can("administrator", "vm-configure", id) && menuButton(() => diskMenu(d, i), `Actions for disk ${i}`)))) : h("p", { class: "muted" }, "No disks"), diskMove);
   }
 
   function drawSystem(vm) {
@@ -140,8 +140,8 @@ export function vmPage(S, id, show) {
   }
 
   function drawCopies(vm) {
-    const mine = ownBackups(vm).filter((x) => !x.point), copied = S.backups.replicas?.[id], place = S.backups.repositories?.copy, doubt = unknownBackups(vm).length, before = earlierBackups(vm).length, b = vm.backup;
-    const key = JSON.stringify([b, S.backups.away?.[id], vm.status, copied, place?.location, mine.map((x) => [x.id, x.verified, x.trial?.outcome, x.copy, x.protected_until, x.kept_because]), doubt, before, vm.disks.length]);
+    const mine = ownBackups(vm).filter((x) => !x.point), copied = S.backups.replicas?.[id], place = S.backups.repositories?.copy ?? S.backups.second_place, doubt = unknownBackups(vm).length, before = earlierBackups(vm).length, b = vm.backup;
+    const key = JSON.stringify([b, S.backups.away?.[id], vm.status, copied, place?.location ?? place, mine.map((x) => [x.id, x.verified, x.trial?.outcome, x.copy, x.protected_until, x.kept_because]), doubt, before, vm.disks.length]);
     if (key === copiesKey) return;
     const focused = copies.contains(document.activeElement);
     copiesKey = key;
@@ -151,15 +151,15 @@ export function vmPage(S, id, show) {
       mine.length ? h("ul", {}, mine.slice(0, 6).map((c) => h("li", {}, h("span", { class: "grow" }, date(c.created), h("small", {}, checked(c))), menuButton(() => backupMenu(c, S), `Actions for ${c.id}`))))
         : b || doubt ? "" : h("p", { class: "muted" }, "None yet"),
       mine.length > 6 ? h("p", {}, h("a", { href: `${S.link}/backups` }, `All ${mine.length}`)) : "",
-      !copied?.there && (copied || place) ? h("p", {}, copied ? lagState(copied) : "Not copied to the other site all the time", " ", everywhere("administrator") && reached(S) && btn(copied ? "Change…" : "Copy it…", () => editReplica(S, id, vm.settings.name), "plain")) : "",
+      !copied?.there && (copied || place) ? h("p", {}, copied ? lagState(copied) : "Not copied to the other site all the time", " ", can("administrator", "vm-replicate", id) && reached(S) && btn(copied ? "Change…" : "Copy it…", () => editReplica(S, id, vm.settings.name), "plain")) : "",
       awayNote(S, id, vm),
-      doubt ? h("p", { class: "muted" }, `${doubt}${mine.length ? " more" : ""} may be of an earlier machine ${id}. `, everywhere("administrator") && reached(S) && btn("Say whose they are…", () => claim(vm), "plain")) : "",
+      doubt ? h("p", { class: "muted" }, `${doubt}${mine.length ? " more" : ""} may be of an earlier machine ${id}. `, everywhere("administrator", "backups-manage") && reached(S) && btn("Say whose they are…", () => claim(vm), "plain")) : "",
       before ? h("p", { class: "muted" }, h("a", { href: `${S.link}/backups` }, `${before} of another machine ${id}`)) : "");
     if (focused) copies.querySelector("button")?.focus();
   }
 
   function drawSnaps(vm) {
-    const off = vm.status === "stopped" && !vm.template, no = !reached(S) ? `${S.name} does not answer` : !can("operator") && beyond("operator");
+    const off = vm.status === "stopped" && !vm.template, no = !reached(S) ? `${S.name} does not answer` : !can("operator", "vm-snapshot", id) && beyond("operator");
     const add = () => openDialog("Take snapshot", field("Name", "name", { maxlength: 40, ...NAME, placeholder: "before-upgrade", autocomplete: "off" }), "Take", (f) => post(`${url}/snapshots`, { name: f.get("name") }));
     const items = (x) => {
       const one = `${url}/snapshots/${encodeURIComponent(x.name)}`;
@@ -207,7 +207,7 @@ export function vmPage(S, id, show) {
       con.el.hidden = !(rest.el.hidden = vm.status !== "stopped" || !reached(S));
       if (!rest.el.hidden) rest.update(vm);
       const moved = vm.disk_move ? `${vm.disk_move.done} ${reached(S)}` : "";
-      if (diskMove.dataset.key !== moved) { diskMove.dataset.key = moved; diskMove.replaceChildren(...(vm.disk_move ? [diskMoveProgress(vm, can("administrator") && reached(S))] : [])); }
+      if (diskMove.dataset.key !== moved) { diskMove.dataset.key = moved; diskMove.replaceChildren(...(vm.disk_move ? [diskMoveProgress(vm, can("administrator", "vm-configure", id) && reached(S))] : [])); }
       // Interactive parts are redrawn only if something changed, so focus is not lost.
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;

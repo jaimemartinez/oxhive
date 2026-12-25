@@ -18,6 +18,26 @@
       }
     },
     "schemas": {
+      "Acceptance": {
+        "properties": {
+          "machines": {
+            "description": "They already have that tag, but somebody else put it.",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag",
+          "machines"
+        ],
+        "type": "object"
+      },
       "Access": {
         "properties": {
           "role": {
@@ -91,6 +111,37 @@
           "aarch64"
         ],
         "type": "string"
+      },
+      "Assertion": {
+        "description": "What the browser gives when a passkey is used. Everything in base64url.",
+        "properties": {
+          "authenticator_data": {
+            "type": "string"
+          },
+          "client_data": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "signature": {
+            "type": "string"
+          },
+          "user_handle": {
+            "description": "What the device calls the user, if it says it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "client_data",
+          "authenticator_data",
+          "signature"
+        ],
+        "type": "object"
       },
       "Autostart": {
         "description": "Start together with the node.",
@@ -354,6 +405,52 @@
         ],
         "type": "object"
       },
+      "Change": {
+        "description": "A change of who may do what. Exactly one of `role`, `group`, `person` and `project`.",
+        "properties": {
+          "group": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GroupChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "person": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Choice": {
         "properties": {
           "node": {
@@ -533,6 +630,108 @@
         ],
         "type": "object"
       },
+      "DirectoryKind": {
+        "enum": [
+          "active",
+          "other"
+        ],
+        "type": "string"
+      },
+      "DirectorySettings": {
+        "properties": {
+          "account": {
+            "description": "The account that looks for people, by its distinguished name.",
+            "type": "string"
+          },
+          "base": {
+            "description": "Where people are.",
+            "type": "string"
+          },
+          "ca": {
+            "description": "Certificates of the authority of the company, in PEM.",
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "filter": {
+            "description": "Besides, whoever does not match this LDAP filter does not exist.",
+            "type": "string"
+          },
+          "groups_base": {
+            "description": "Where the groups are, if it is another place.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The attribute that never changes nor is given to somebody else. Not asked for with Active Directory.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DirectoryKind"
+          },
+          "login": {
+            "description": "The attribute with the name that people type.",
+            "type": "string"
+          },
+          "name": {
+            "description": "On the page to sign in.",
+            "type": "string"
+          },
+          "rules": {
+            "description": "By the distinguished name of the group. The first one that matches counts; without any, there is no access.",
+            "items": {
+              "$ref": "#/components/schemas/Rule"
+            },
+            "type": "array"
+          },
+          "secret": {
+            "description": "From the browser, null keeps the one there was.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "servers": {
+            "description": "`ldaps://`, or `ldap://` to begin the encryption with StartTLS. The next one is only used if one does not answer.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "session_hours": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "name",
+          "kind",
+          "servers",
+          "account",
+          "base",
+          "login",
+          "rules",
+          "session_hours"
+        ],
+        "type": "object"
+      },
+      "DirectoryTrial": {
+        "description": "What to try, before saving it.",
+        "properties": {
+          "person": {
+            "description": "Somebody to look for, without their password.",
+            "type": "string"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/DirectorySettings"
+          }
+        },
+        "required": [
+          "settings"
+        ],
+        "type": "object"
+      },
       "Edit": {
         "properties": {
           "accept_risk": {
@@ -689,6 +888,23 @@
         ],
         "type": "object"
       },
+      "Given": {
+        "description": "A role over something.",
+        "properties": {
+          "on": {
+            "$ref": "#/components/schemas/Over"
+          },
+          "role": {
+            "description": "`viewer`, `operator`, `administrator`, `user` (of networks and storage locations) or one of one's own.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "on"
+        ],
+        "type": "object"
+      },
       "Grant": {
         "properties": {
           "role": {
@@ -724,6 +940,51 @@
         "required": [
           "name",
           "macs"
+        ],
+        "type": "object"
+      },
+      "GroupChange": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "to": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GroupOfPeople"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null to delete it."
+          }
+        },
+        "required": [
+          "name",
+          "to"
+        ],
+        "type": "object"
+      },
+      "GroupOfPeople": {
+        "description": "People who are given the same.",
+        "properties": {
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/Given"
+            },
+            "type": "array"
+          },
+          "members": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "members",
+          "grants"
         ],
         "type": "object"
       },
@@ -1077,6 +1338,55 @@
         ],
         "type": "object"
       },
+      "NewGrants": {
+        "properties": {
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/Given"
+            },
+            "type": "array"
+          },
+          "seen": {
+            "description": "The one of `POST /access/preview`: if this no longer does the same, it is refused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "grants"
+        ],
+        "type": "object"
+      },
+      "NewGroup": {
+        "properties": {
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/Given"
+            },
+            "type": "array"
+          },
+          "members": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "seen": {
+            "description": "The one of `POST /access/preview`: if this no longer does the same, it is refused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "members",
+          "grants"
+        ],
+        "type": "object"
+      },
       "NewGuest": {
         "description": "As requested.",
         "properties": {
@@ -1216,6 +1526,24 @@
         },
         "type": "object"
       },
+      "NewLimits": {
+        "properties": {
+          "limits": {
+            "$ref": "#/components/schemas/ProjectLimits"
+          },
+          "seen": {
+            "description": "The one of `POST /access/preview`: if this no longer does the same, it is refused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "limits"
+        ],
+        "type": "object"
+      },
       "NewLocation": {
         "properties": {
           "name": {
@@ -1240,10 +1568,43 @@
         ],
         "type": "object"
       },
+      "NewPasskey": {
+        "description": "What the browser gives for a new passkey. Everything in base64url, except the name.",
+        "properties": {
+          "authenticator_data": {
+            "type": "string"
+          },
+          "client_data": {
+            "type": "string"
+          },
+          "name": {
+            "description": "To tell it from the others.",
+            "type": "string"
+          },
+          "public_key": {
+            "description": "As `getPublicKey()` gives it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "client_data",
+          "authenticator_data",
+          "public_key"
+        ],
+        "type": "object"
+      },
       "NewPassword": {
         "properties": {
           "current": {
             "type": "string"
+          },
+          "keep_passkeys": {
+            "description": "The ids of the passkeys that stay. The others are removed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "new": {
             "type": "string"
@@ -1266,6 +1627,27 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "NewRole": {
+        "properties": {
+          "permissions": {
+            "items": {
+              "$ref": "#/components/schemas/Permission"
+            },
+            "type": "array"
+          },
+          "seen": {
+            "description": "The one of `POST /access/preview`: if this no longer does the same, it is refused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "permissions"
+        ],
         "type": "object"
       },
       "NewShared": {
@@ -1444,6 +1826,92 @@
         },
         "type": "object"
       },
+      "Over": {
+        "description": "What a role is given over.",
+        "oneOf": [
+          {
+            "description": "Every machine and the node itself.",
+            "properties": {
+              "kind": {
+                "const": "all"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "machines"
+              },
+              "machines": {
+                "items": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "machines"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The machines with that tag, once somebody who gives access has accepted each one.",
+            "properties": {
+              "kind": {
+                "const": "tag"
+              },
+              "tag": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "tag"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "network"
+              },
+              "network": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "network"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "location"
+              },
+              "location": {
+                "description": "Null for the data folder. It has to be written out.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "location"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "OwnRule": {
         "description": "What one machine does differently.",
         "properties": {
@@ -1494,6 +1962,72 @@
         "required": [
           "name",
           "fingerprint"
+        ],
+        "type": "object"
+      },
+      "Permission": {
+        "description": "One thing that a role may include.",
+        "enum": [
+          "vm-view",
+          "vm-console",
+          "vm-terminal",
+          "vm-power",
+          "vm-snapshot",
+          "vm-backup",
+          "vm-configure",
+          "vm-delete",
+          "vm-delete-backups",
+          "vm-files",
+          "vm-put-back",
+          "vm-replicate",
+          "vm-start-anyway",
+          "vm-clone",
+          "vm-migrate",
+          "vm-create",
+          "vm-restore",
+          "network-use",
+          "storage-use",
+          "node-view",
+          "alerts-handle",
+          "backups-copy",
+          "backups-manage",
+          "images-manage",
+          "storage-manage",
+          "networks-manage",
+          "availability-manage",
+          "audit-view"
+        ],
+        "type": "string"
+      },
+      "PersonChange": {
+        "properties": {
+          "access": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Access"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The access of the user itself, only to look at what would change: it is saved with the user."
+          },
+          "grants": {
+            "description": "Null for the ones there are.",
+            "items": {
+              "$ref": "#/components/schemas/Given"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -1622,10 +2156,84 @@
         ],
         "type": "object"
       },
+      "ProjectChange": {
+        "properties": {
+          "limits": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectLimits"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null to take them away."
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag",
+          "limits"
+        ],
+        "type": "object"
+      },
+      "ProjectLimits": {
+        "description": "The most that the machines of a project have together. Null is without limit, and has to be written out.",
+        "properties": {
+          "cores": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "disk_gib": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "machines": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_mib": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "machines",
+          "cores",
+          "memory_mib",
+          "disk_gib"
+        ],
+        "type": "object"
+      },
       "Proof": {
         "properties": {
           "code": {
             "type": "string"
+          },
+          "passkey": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Assertion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "In the place of the code."
           },
           "password": {
             "type": "string"
@@ -1822,6 +2430,28 @@
           "administrator"
         ],
         "type": "string"
+      },
+      "RoleChange": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "permissions": {
+            "description": "Null to delete it.",
+            "items": {
+              "$ref": "#/components/schemas/Permission"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "permissions"
+        ],
+        "type": "object"
       },
       "Rule": {
         "properties": {
@@ -2039,7 +2669,7 @@
             "description": "What it carries: Windows waits and keeps the time with less work if it knows where it is."
           },
           "tags": {
-            "description": "Words to find it and to group it with others. They give no permission.",
+            "description": "Words to find it and to group it with others. One that gives access to people only counts once an administrator of everything accepts it for this machine.",
             "items": {
               "type": "string"
             },
@@ -2386,6 +3016,47 @@
           "take"
         ],
         "type": "string"
+      },
+      "Why": {
+        "description": "About what: a machine, a network, a storage location, new machines of a project or, without any of them, the whole node.",
+        "properties": {
+          "data_folder": {
+            "description": "Instead of `location`, for the folder where disks go by default.",
+            "type": "boolean"
+          },
+          "location": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "machine": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "network": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "user"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -2406,6 +3077,280 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/access": {
+      "get": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The roles, the groups, what is given to each person and the machines that each tag gives access to",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/access/explain": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Why"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Why somebody can or cannot do each thing, and which roles would let them",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/access/groups/{name}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete the group `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewGroup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the group `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/access/people/{name}": {
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewGrants"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the roles given to `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/access/preview": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Change"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Who would gain and lose what with a change, without making it",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/access/roles/{name}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete the role `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRole"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the role `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/access/tags": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Acceptance"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Let the tag `tag` give access to machines",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
     "/account/company": {
       "delete": {
         "description": "Needs: Only from the browser",
@@ -2463,6 +3408,120 @@
         ]
       }
     },
+    "/account/passkeys": {
+      "get": {
+        "description": "Needs: Only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Your passkeys, and whether they can be used at this address",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "post": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Proof"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Start adding a passkey",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "put": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewPasskey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Add the passkey `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/account/passkeys/{passkey}": {
+      "delete": {
+        "description": "Needs: Only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "passkey",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Proof"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove the passkey `name`",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
     "/account/password": {
       "put": {
         "description": "Needs: Only from the browser",
@@ -2485,6 +3544,58 @@
           }
         },
         "summary": "Change your own password",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/account/second-factor": {
+      "post": {
+        "description": "Needs: Only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Ask for a passkey, to use it in the place of a code. Null if none works at this address",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "put": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Proof"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Ask for your passkeys after your password",
         "tags": [
           "Users and accounts"
         ]
@@ -5496,6 +6607,100 @@
         ]
       }
     },
+    "/directory": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove the settings of the directory",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "get": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The settings of the LDAP directory or Active Directory, without its secret",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DirectorySettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the settings of the directory",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/directory/check": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DirectoryTrial"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Try the settings of the directory",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
     "/fleet": {
       "get": {
         "description": "Needs: Viewer of all. Not from another node",
@@ -5732,6 +6937,52 @@
           }
         },
         "summary": "Processor and memory of the node and of each machine in the last 10 minutes, in percent",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/https": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The HTTPS certificate of the node and, if an authority gives it, when it is asked for again and why it failed. Null without HTTPS",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/https/renew": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Ask the authority now, if the certificate is due",
         "tags": [
           "The node"
         ]
@@ -6944,6 +8195,90 @@
         ]
       }
     },
+    "/projects": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The projects of whoever asks: the limits of each one and what its machines have together",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/projects/{tag}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tag",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Take away the limits of a project. Its machines stay, and nobody creates more there by that tag",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tag",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewLimits"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Set the most that the machines with a tag have together, which makes it a project",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
     "/sites": {
       "get": {
         "description": "Needs: Administrator, only from the browser",
@@ -7461,7 +8796,7 @@
         ]
       },
       "post": {
-        "description": "Needs: Administrator of all",
+        "description": "Needs: Administrator of all, or whoever may create machines in a project",
         "requestBody": {
           "content": {
             "application/json": {

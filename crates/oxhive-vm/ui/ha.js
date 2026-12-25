@@ -91,7 +91,7 @@ const howTo = () => guide("Turn on high availability", ["Do it on every node of 
 /** What is missing here to have it, with the next step of the way. */
 function start(S) {
   if (!onLinux(S)) return off("This node cannot have it", "Machines can only be ended in time on Linux, and without that two nodes could run the same one. Those of this node stay off if it fails, until somebody starts them.");
-  const c = S.cluster, few = c?.data && c.data.nodes.length < 3, admin = everywhere("administrator"), to = (path, label) => h("a", { class: "btn", href: `${S.link}${path}` }, label);
+  const c = S.cluster, few = c?.data && c.data.nodes.length < 3, admin = everywhere("administrator", "availability-manage"), to = (path, label) => h("a", { class: "btn", href: `${S.link}${path}` }, label);
   const next = c?.state !== "ok" || few ? to("/cluster", few ? "Open cluster" : "Make a cluster") : admin && btn("How to turn it on…", howTo);
   return off("This node cannot do it yet", "If a node fails, another one can start its machines by itself. It takes a cluster of three nodes or more, storage locations that several of them see, and this service on each one.",
     c?.state !== "ok" ? "The first thing missing is the cluster." : few ? `The cluster has ${plural(c.data.nodes.length, "node")}: with fewer than three, nobody can decide when one fails.` : "The cluster is there. The service is missing.", null, next, to("/storage", "Look at the storage"));
@@ -119,8 +119,8 @@ export function haPage(S) {
   const release = (m) => ask(`Keep ${m.name} off if its node fails`, "It keeps running where it is. If its node fails, it stays off until somebody starts it.", "Keep it off",
     async () => { await change(`/ha/machines/${m.id}`, { method: "DELETE" }); draw(true); });
 
-  const keep = (m) => everywhere("administrator") && btn("Keep it off instead…", () => release(m), "plain");
-  const choose = (m) => everywhere("administrator") && !d.missing && d.ha.state === "ok" && (m.running ? btn("Start it elsewhere…", () => protect(m), "plain") : h("span", { class: "muted" }, "It has to be running to choose it"));
+  const keep = (m) => everywhere("administrator", "availability-manage") && btn("Keep it off instead…", () => release(m), "plain");
+  const choose = (m) => everywhere("administrator", "availability-manage") && !d.missing && d.ha.state === "ok" && (m.running ? btn("Start it elsewhere…", () => protect(m), "plain") : h("span", { class: "muted" }, "It has to be running to choose it"));
   const covered = table({
     label: "Machines that start elsewhere", id: (m) => m.id, sort: "elsewhere",
     columns: [
@@ -144,7 +144,7 @@ export function haPage(S) {
   });
   const upkeepSig = (n) => `${n.id === d.ha.data.node} ${n.maintenance} ${n.id in d.ha.data.maintenance} ${d.ha.data.maintenance[n.id]?.waits}`;
   function upkeep(n) {
-    if (!everywhere("administrator")) return null;
+    if (!everywhere("administrator", "availability-manage")) return null;
     if (n.maintenance || n.id in d.ha.data.maintenance) {
       const end = btn("End maintenance", () => reload(change(`/ha/maintenance/${n.id}`, { method: "DELETE" })), "plain"), waits = d.ha.data.maintenance[n.id]?.waits;
       if (waits == null) return end;

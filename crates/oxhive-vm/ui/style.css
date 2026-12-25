@@ -409,7 +409,7 @@ tr.within .origin { display: none; }
 @media (max-width: 1080px) { .detail { grid-template-columns: minmax(0, 1fr); } }
 /* Fingers */
 @media (max-width: 760px), (pointer: coarse) {
-  .side li a, .group > div > .name, .menu button, .fold, .deed { min-height: 44px; }
+  .side li a, .group > div > .name, .menu button, .fold, .deed, .company .btn { min-height: 44px; }
   .fold, .find .btn.square { width: 44px; }
   .btn, .btn.plain, td .btn.square, .panel .btn.square, th button, input:not([type=checkbox]), select, :is(.usage, .ranges) .btn.plain, .btn.user { height: 44px; }
   .btn.square, .btn.square.user, td .btn.square, .panel .btn.square { width: 44px; }
@@ -456,7 +456,6 @@ tr.within .origin { display: none; }
   .chart figcaption { height: auto; min-height: 34px; }
   label, .row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .hints, .picks { padding-left: 0; }
-  .choices label { min-height: 44px; }
 }
 @media (max-width: 360px) { td, th { padding-inline: 5px; } .head .tools { flex-wrap: wrap; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
@@ -464,6 +463,12 @@ tr.within .origin { display: none; }
 /* Users */
 .choices { max-height: 180px; overflow: auto; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
 .choices label { grid-template-columns: 18px minmax(0, 1fr); min-height: 26px; gap: 8px; }
+@media (max-width: 760px) { .choices label { min-height: 44px; } }
+.choices.whole { max-height: none; }
+.given, dialog .panel h2, dialog .rules h2 { padding: 0; }
+.given > .given { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.found { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 12px; min-height: 36px; }
+.found > :first-child { overflow-wrap: anywhere; min-width: 0; }
 .secret { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Networks */

@@ -1,10 +1,13 @@
 //! What each route demands, checked in a single place, and the routes about users.
 
+use crate::access::{Of, Permission::{self, *}, Rights, What};
 use crate::api::App;
 use crate::audit;
 use crate::audit_api::{Asked, address};
-use crate::auth::{Auth, Identity};
+use crate::auth::{Auth, Identity, Second};
 use crate::error::{Error, Result};
+use crate::model::{Network, NewDisk, Settings};
+use crate::passkeys::{Assertion, At, Origin};
 use crate::remote::{self, Caller};
 use crate::screen::Visit;
 use crate::tasks::Task;
@@ -34,7 +37,9 @@ pub enum Need {
     Some(Role),
     /// The role, over every machine and the node itself.
     Node(Role),
-    /// The same, but only for whoever came here directly: a node that manages this one does not go
+    /// The role over the whole node or, with the permission, over a project: the handler checks in which one.
+    Create(Role),
+    /// The same as `Node`, but only for whoever came here directly: a node that manages this one does not go
     /// through it to a third one.
     Here(Role),
     /// The role, over the machine `{id}`.
@@ -54,6 +59,12 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/account/totp", Session),
     ("PUT", "/account/totp", Session),
     ("DELETE", "/account/totp", Session),
+    ("POST", "/account/second-factor", Session),
+    ("PUT", "/account/second-factor", Session),
+    ("GET", "/account/passkeys", Session),
+    ("POST", "/account/passkeys", Session),
+    ("PUT", "/account/passkeys", Session),
+    ("DELETE", "/account/passkeys/{passkey}", Session),
     ("GET", "/account/tokens", Session),
     ("POST", "/account/tokens", Session),
     ("DELETE", "/account/tokens/{token}", Session),
@@ -70,11 +81,28 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("DELETE", "/users/{name}", Need::Users),
     ("DELETE", "/users/{name}/totp", Need::Users),
     ("DELETE", "/users/{name}/company", Need::Users),
+    // Who may do what, and why.
+    ("GET", "/access", Need::Users),
+    ("PUT", "/access/roles/{name}", Need::Users),
+    ("DELETE", "/access/roles/{name}", Need::Users),
+    ("PUT", "/access/groups/{name}", Need::Users),
+    ("DELETE", "/access/groups/{name}", Need::Users),
+    ("PUT", "/access/people/{name}", Need::Users),
+    ("POST", "/access/tags", Need::Users),
+    ("GET", "/projects", Need::Some(Viewer)),
+    ("PUT", "/projects/{tag}", Need::Users),
+    ("DELETE", "/projects/{tag}", Need::Users),
+    ("POST", "/access/preview", Need::Users),
+    ("POST", "/access/explain", Need::Users),
     // Whoever chooses the provider and its rules decides who gets in.
     ("GET", "/oidc", Need::Users),
     ("PUT", "/oidc", Need::Users),
     ("DELETE", "/oidc", Need::Users),
     ("POST", "/oidc/check", Need::Users),
+    ("GET", "/directory", Need::Users),
+    ("PUT", "/directory", Need::Users),
+    ("DELETE", "/directory", Need::Users),
+    ("POST", "/directory/check", Need::Users),
     ("GET", "/node", Need::Some(Viewer)),
     ("GET", "/history", Need::Some(Viewer)),
     ("GET", "/metrics", Need::Some(Viewer)),
@@ -110,6 +138,9 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/networks/shared/{id}/accept", Node(Administrator)),
     ("POST", "/networks/shared/{id}/resolve", Node(Administrator)),
     ("GET", "/modules", Node(Viewer)),
+    // It tells what an authority answered, and asking uses up what it allows.
+    ("GET", "/https", Node(Administrator)),
+    ("POST", "/https/renew", Node(Administrator)),
     // Alerts name any machine.
     ("GET", "/alerts", Node(Viewer)),
     ("POST", "/alerts/silences", Node(Operator)),
@@ -126,7 +157,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("DELETE", "/advice/{key}/dismiss", Node(Operator)),
     ("PUT", "/advice/settings", Node(Administrator)),
     ("GET", "/vms", Need::Some(Viewer)),
-    ("POST", "/vms", Node(Administrator)),
+    ("POST", "/vms", Need::Create(Administrator)),
     ("GET", "/vms/{id}", Vm(Viewer)),
     ("PUT", "/vms/{id}", Vm(Administrator)),
     ("DELETE", "/vms/{id}", Vm(Administrator)),
@@ -326,14 +357,15 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
     let (from, method) = (address(&req), method.to_string());
     let forward = (path == audit::actions::ELSEWHERE).then(|| remote::forward(&app, &method, req.uri().path())).flatten();
     let asked = Asked { app: &app, who: &who, method: &method, path, params: &params, from, forward };
-    if let Err(e) = check(&app, &who, need, path, param).await {
+    if let Err(e) = check(&app, &who, need, path, Permission::of(&method, path), param).await {
         asked.refused(&e).await;
         return e.into_response();
     }
     if method == "GET" && req.headers().contains_key(header::UPGRADE)
         && let Some(draft) = asked.watched()
     {
-        let still = still(app.clone(), &req, param("id").and_then(|id| id.parse().ok()));
+        let least = if let Some(Vm(r) | Here(r) | Node(r)) = need { *r } else { Administrator };
+        let still = still(app.clone(), &req, least, Permission::of(&method, path), param("id").and_then(|id| id.parse().ok()));
         req.extensions_mut().insert(Visit { audit: app.tasks.audit.clone(), draft, still });
     }
     let me = Arc::new(who.clone());
@@ -341,30 +373,44 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
 }
 
 /// Whether the one who opened something that lasts could still open it: the session goes on, and the
-/// permission too. At another node, whatever that node says; here, only that they are still in.
-fn still(app: App, req: &Request, id: Option<u32>) -> Arc<dyn Fn() -> bool + Send + Sync> {
-    let may = move |a: &Access| id.is_none_or(|id| a.role >= Operator && a.sees(id));
+/// permission too. Of one that goes on to another node, here only that they still have this one, and
+/// there whatever that node says.
+fn still(app: App, req: &Request, least: Role, p: Option<Permission>, id: Option<u32>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let may = move |r: &Rights| r.pass(least, p, id.map_or(What::Node, What::Machine));
     if let Some(c) = req.extensions().get::<Caller>().cloned() {
-        return Arc::new(move || app.manager.nodes.peer(&c.1).is_ok() && app.manager.nodes.remote.granted(&c.1).is_some_and(|role| may(&Access { role, vms: None })));
+        return Arc::new(move || app.manager.nodes.peer(&c.1).is_ok() && app.manager.nodes.remote.granted(&c.1).is_some_and(|role| may(&Access { role, vms: None }.into())));
     }
     let (headers, secure) = (req.headers().clone(), Secured::of(req.extensions(), req.headers()));
     Arc::new(move || identify(&app.auth, &headers, secure).is_some_and(|w| may(&w.access)))
 }
 
-/// What a user does not see answers exactly like what does not exist.
-async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, path: &str, param: impl Fn(&str) -> Option<&'a str>) -> Result<()> {
+const ONLY_SOME: &str = "You only have access to some machines";
+
+/// `None` when it takes one of the built-in roles.
+fn lacking(p: Option<Permission>) -> Error {
+    let why = p.map(|p| format!(": it needs \u{201c}{}\u{201d}", p.about().text)).unwrap_or_default();
+    Error { status: StatusCode::FORBIDDEN, message: format!("Your role does not allow this{why}") }
+}
+
+/// The role of `need` is enough, and so is a role of one's own with the permission `p`. What a user
+/// does not see answers exactly like what does not exist.
+async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, path: &str, p: Option<Permission>, param: impl Fn(&str) -> Option<&'a str>) -> Result<()> {
     let refuse = |m: &str| Err(Error { status: StatusCode::FORBIDDEN, message: m.into() });
     let access = &who.access;
-    let role = match need {
+    let (role, what, p) = match need {
         None => return refuse("This route is not open to anyone"),
         Some(Known) => return Ok(()),
         Some(Session | Need::Users | Here(_)) if who.is_remote() => return refuse("This can only be done from the web interface of that node"),
         Some(Session | Need::Users) if who.session.is_none() => return refuse("This cannot be done with a token"),
         Some(Session) => return Ok(()),
-        Some(Need::Some(role)) => role,
-        Some(Need::Users) if access.everywhere() => &Administrator,
-        Some(Node(role) | Here(role)) if access.everywhere() => role,
-        Some(Need::Users | Node(_) | Here(_)) => return refuse("You only have access to some machines"),
+        Some(Need::Some(role)) => (role, What::Something, p),
+        Some(Need::Users) if access.rules() => return Ok(()),
+        Some(Need::Users) if access.everywhere() => return Err(lacking(None)),
+        Some(Need::Users) => return refuse(ONLY_SOME),
+        Some(Need::Create(_)) if access.projects().next().is_some() => return Ok(()),
+        Some(Node(role) | Need::Create(role)) => (role, What::Node, p),
+        // The other node only understands the built-in roles.
+        Some(Here(role)) => (role, What::Node, None),
         Some(Vm(role) | FromVm(role)) => {
             let id = param("id").unwrap_or_default();
             // They share the lists of the users but not the numbers, so one is never taken for the other.
@@ -372,26 +418,65 @@ async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, path: &str, p
             if !id.parse().is_ok_and(|id| access.sees(id) && is_box(id) == boxes) {
                 return Err(Error::not_found(format!("{} {id} does not exist", if boxes { "Container" } else { "Machine" })));
             }
-            if matches!(need, Some(FromVm(_))) && !access.everywhere() {
-                return refuse("You only have access to some machines");
-            }
-            role
+            let whole = matches!(need, Some(FromVm(_)));
+            (role, if whole { What::Node } else { id.parse().map_or(What::Node, What::Machine) }, p)
         }
         Some(Backup(role)) => {
             let id = param("backup").unwrap_or_default();
-            if !access.everywhere() && !backup_owner(app, id).await.is_some_and(|vm| access.sees(vm)) {
+            let owner = backup_owner(app, id).await;
+            if !access.everywhere() && !owner.is_some_and(|vm| access.sees(vm)) {
                 return Err(Error::not_found("That backup does not exist"));
             }
-            role
+            (role, owner.map_or(What::Node, What::Machine), p)
         }
     };
-    if access.role < *role {
-        return refuse("Your role does not allow this");
+    // One about the node counts for a machine only if it was given over everything, although the built-in roles of that machine are enough.
+    let node = p.filter(|p| matches!(what, What::Machine(_)) && p.about().of == Of::Node);
+    if access.pass(*role, if node.is_some() { None } else { p }, what) || node.is_some() && access.pass(*role, node, What::Node) {
+        return Ok(());
     }
-    Ok(())
+    Err(if what == What::Node && !access.everywhere() { Error { status: StatusCode::FORBIDDEN, message: ONLY_SOME.into() } } else { lacking(p) })
 }
 
-async fn backup_owner(app: &App, id: &str) -> Option<u32> {
+// ---- What a machine uses ----
+
+/// NAT and bridges go wherever the node goes, so they take every network.
+fn network_of(n: &Network) -> What<'_> {
+    match n {
+        Network::Named { network, .. } => What::Network(network),
+        _ => What::Node,
+    }
+}
+
+/// New cards only go to the networks that whoever asks may use. What there was may be kept.
+pub(crate) fn check_networks(before: &[&Settings], after: &Settings) -> Result<()> {
+    let me = me();
+    let had = |n: &Network| before.iter().flat_map(|s| &s.networks).any(|c| network_of(&c.network) == network_of(n) && (matches!(n, Network::Named { .. }) || c.network == *n));
+    match after.networks.iter().map(|c| &c.network).find(|n| !had(n) && !me.access.may(NetworkUse, network_of(n))) {
+        Some(n) => Err(Error { status: StatusCode::FORBIDDEN, message: format!("You may not use {}", n.describe()) }),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn check_location(location: Option<&str>) -> Result<()> {
+    if me().access.may(StorageUse, What::Location(location)) {
+        return Ok(());
+    }
+    Err(Error { status: StatusCode::FORBIDDEN, message: location.map_or("You may not put disks in the data folder".into(), |l| format!("You may not put disks in {l}")) })
+}
+
+pub(crate) fn check_disks(disks: &[NewDisk]) -> Result<()> {
+    disks.iter().try_for_each(|d| check_location(d.location.as_deref()))
+}
+
+/// Only a person who decides what others may do, and at the browser: a tag may give this machine
+/// to somebody.
+pub(crate) fn gives_access() -> bool {
+    let me = me();
+    me.access.rules() && me.session.is_some() && !me.is_remote()
+}
+
+pub(crate) async fn backup_owner(app: &App, id: &str) -> Option<u32> {
     let all = app.manager.backups().await.ok()?;
     own_machine(all["items"].as_array()?.iter().find(|b| b["id"] == id)?)
 }
@@ -452,7 +537,7 @@ pub async fn metrics(State(app): State<App>) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], app.manager.prometheus(access.everywhere(), |id| access.sees(id)))
 }
 
-fn show_vm(mut v: Value, access: &Access) -> Value {
+fn show_vm(mut v: Value, access: &Rights) -> Value {
     if !owner_of(&v, "address_of").is_none_or(|id| access.sees(id)) {
         v["address_of"] = Value::Null;
     }
@@ -487,12 +572,17 @@ pub async fn storage(State(app): State<App>) -> Json<Vec<Value>> {
     if me().access.everywhere() {
         return Json(all);
     }
-    Json(all.into_iter().map(|s| json!({ "name": s["name"], "ready": s["ready"] })).collect())
+    let mine = |s: &Value| me().access.told(StorageUse, What::Location(s["name"].as_str()));
+    Json(all.into_iter().filter(mine).map(|s| json!({ "name": s["name"], "ready": s["ready"] })).collect())
 }
 
 pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
     let (mut v, access) = (app.manager.backups_page().await?, &me().access);
     if !access.everywhere() {
+        // Whether there is one, and nothing more, for whoever may copy a machine there.
+        if access.may(VmReplicate, What::Something) {
+            v["second_place"] = json!(v["repositories"]["copy"].is_object());
+        }
         (v["location"], v["beside_machines"], v["unreadable"], v["repositories"], v["unknown"]) = (Value::Null, json!(false), json!([]), Value::Null, json!({}));
         if v.get("error").is_some() {
             v["error"] = json!("The backups are not available now");
@@ -546,11 +636,14 @@ pub(crate) type Address = ConnectInfo<SocketAddr>;
 pub struct NewPassword {
     current: String,
     new: String,
+    /// The ids of the passkeys that stay. The others are removed.
+    #[serde(default)]
+    keep_passkeys: Vec<String>,
 }
 
 pub async fn change_password(State(app): State<App>, ConnectInfo(addr): Address, Json(b): Json<NewPassword>) -> Result<StatusCode> {
     note_unlinks(&app, &me().user);
-    change(&app, move |auth, me| Ok(("change own password".into(), auth.change_password(addr.ip(), me, &b.current, &b.new)?))).await?;
+    change(&app, move |auth, me| Ok(("change own password".into(), auth.change_password(addr.ip(), me, &b.current, &b.new, &b.keep_passkeys)?))).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -561,11 +654,21 @@ pub struct Proof {
     password: String,
     #[serde(default)]
     code: String,
+    /// In the place of the code.
+    #[serde(default)]
+    passkey: Option<Assertion>,
 }
 
-pub async fn begin_enrol(State(app): State<App>, ConnectInfo(addr): Address, Json(b): Json<Proof>) -> Result<Json<Value>> {
-    let (auth, me) = (app.auth.clone(), me());
-    Ok(Json(tokio::task::spawn_blocking(move || auth.begin_enrol(addr.ip(), &me, &b.password)).await??))
+impl Proof {
+    /// The password and what goes after it.
+    pub fn split(self, at: Option<Origin>) -> (String, Second) {
+        (self.password, Second { code: self.code, passkey: self.passkey, at })
+    }
+}
+
+pub async fn begin_enrol(State(app): State<App>, ConnectInfo(addr): Address, At(at): At, Json(b): Json<Proof>) -> Result<Json<Value>> {
+    let (auth, me, (password, second)) = (app.auth.clone(), me(), b.split(at));
+    Ok(Json(tokio::task::spawn_blocking(move || auth.begin_enrol(addr.ip(), &me, &password, &second)).await??))
 }
 
 pub async fn enrol(State(app): State<App>, Json(b): Json<Proof>) -> Result<Json<Value>> {
@@ -573,8 +676,9 @@ pub async fn enrol(State(app): State<App>, Json(b): Json<Proof>) -> Result<Json<
     Ok(Json(json!({ "recovery": codes })))
 }
 
-pub async fn end_second_factor(State(app): State<App>, ConnectInfo(addr): Address, Json(b): Json<Proof>) -> Result<StatusCode> {
-    change(&app, move |auth, me| Ok(("turn off own second factor".into(), auth.end_second_factor(addr.ip(), me, &b.password, &b.code)?))).await?;
+pub async fn end_second_factor(State(app): State<App>, ConnectInfo(addr): Address, At(at): At, Json(b): Json<Proof>) -> Result<StatusCode> {
+    let (password, second) = b.split(at);
+    change(&app, move |auth, me| Ok(("turn off own second factor".into(), auth.end_second_factor(addr.ip(), me, &password, &second)?))).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -594,7 +698,7 @@ pub struct NewToken {
 }
 
 /// An id that is free today would silently give access to whatever machine takes it later.
-pub(crate) fn check_vms(app: &App, who: &Access, access: &Access) -> Result<()> {
+pub(crate) fn check_vms(app: &App, who: &Rights, access: &Access) -> Result<()> {
     for id in access.vms.iter().flatten() {
         if !who.sees(*id) || app.manager.view(*id).is_err() && !app.manager.has_box(*id) {
             return Err(Error::bad(format!("Machine {id} does not exist")));
@@ -742,7 +846,7 @@ mod tests {
                 Backup(_) => assert!(path.contains("{backup}"), "{path}"),
                 // Without looking at the id it would be open to those who do not see it.
                 Known | Session | Need::Some(_) => assert!(!path.contains("/vms/{") && !path.contains("/containers/{") && !path.contains("{backup}"), "{path}"),
-                Node(_) | Here(_) | Need::Users => {}
+                Node(_) | Here(_) | Need::Users | Need::Create(_) => {}
             }
         }
     }

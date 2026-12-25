@@ -17,7 +17,7 @@ export const isolate = (b, N) => attempt(readyStorage(N).then(() => openDialog(`
 
 /** What the page of an isolated machine says. */
 export const isolatedNotes = (vm) => (!vm.isolated ? [] : [h("li", {}, h("p", {}, `This machine is isolated: ${vm.isolated.length ? `its ${plural(vm.isolated.length, "network card")} ${vm.isolated.length === 1 ? "was" : "were"} taken away` : "it had no network"} when it was started from a backup.`),
-  can("administrator") && h("div", { class: "tools" }, btn("Connect to its networks…", () => ask(`Connect ${vm.settings.name}`, "It gets its network cards back the next time it starts. If what is inside is still infected, it can reach other machines.", "Connect", () => post(`${vm.url}/connect`)),
+  can("administrator", "vm-configure", vm.id) && h("div", { class: "tools" }, btn("Connect to its networks…", () => ask(`Connect ${vm.settings.name}`, "It gets its network cards back the next time it starts. If what is inside is still infected, it can reach other machines.", "Connect", () => post(`${vm.url}/connect`)),
     "", { why: vm.status === "stopped" ? null : "Shut the machine down first" })))]);
 
 /** Machines whose rule deletes nothing until somebody looks. */
@@ -29,13 +29,13 @@ export function looksPage(S, id) {
   const title = h("h1", {}, "Signs of an attack"), detail = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("ol", { class: "looks" });
   const vm = () => S.vms.find((v) => v.id === id), name = () => vm()?.settings.name ?? `machine ${id}`;
   const url = `${S.base}/vms/${id}/looks`;
-  const look = btn("Look at all its backups", () => attempt(post(url)), "primary", { hidden: !can("operator") });
+  const look = btn("Look at all its backups", () => attempt(post(url)), "primary", { hidden: !can("operator", "vm-backup", id) });
   let seen = "", last = null;
   const numbers = (c) => (c ? `${bytes(c.changed)} of ${bytes(c.data)} changed; of that, ${bytes(c.random)} looks random and ${bytes(c.turned)} was readable before.` : null);
   const one = (i, v) => {
     const l = i.look, b = { ...i, name: name() };
     return h("li", { class: l?.signs === "strong" ? "strong" : "" }, h("div", { class: "line" }, h("b", { class: "grow" }, date(i.created)), l ? state(...SIGNS[l.signs]) : h("span", { class: "muted" }, "Not looked at yet"),
-      everywhere("operator") && btn("Start without network…", () => isolate(b, S), "plain"), can("operator") && h("a", { class: "btn plain", href: `${S.link}/backups/${i.id}/files` }, "Browse files")),
+      everywhere("operator", "vm-restore") && btn("Start without network…", () => isolate(b, S), "plain"), can("operator", "vm-files", id) && h("a", { class: "btn plain", href: `${S.link}/backups/${i.id}/files` }, "Browse files")),
     v.since?.id === i.id && h("p", {}, h("b", {}, "The signs begin here.")),
     v.before?.id === i.id && h("p", {}, h("b", {}, "The last one before the signs. "), "That does not mean that nobody had entered yet."),
     l?.reasons.length > 0 && h("ul", {}, l.reasons.map((r) => h("li", {}, `${r}.`))),
@@ -50,7 +50,7 @@ export function looksPage(S, id) {
     if (key === seen) return;
     seen = key;
     notes.replaceChildren(...(v.held ? [h("li", {}, h("p", {}, `${v.held.backup ? `Since the backup of ${date(v.held.created)}, no` : "No"} backup of this machine is deleted by its rule: ${v.held.reasons.join(". ")}.`),
-      can("administrator") && h("div", { class: "tools" }, btn("It is not an attack…", () => ask("It is not an attack", "The rule deletes old backups of this machine again after the next automatic one. If you are not sure, leave it as it is: it only takes space.", "Delete by the rule again", () => post(`${url}/accept`)))))] : []));
+      can("administrator", "vm-delete-backups", id) && h("div", { class: "tools" }, btn("It is not an attack…", () => ask("It is not an attack", "The rule deletes old backups of this machine again after the next automatic one. If you are not sure, leave it as it is: it only takes space.", "Delete by the rule again", () => post(`${url}/accept`)))))] : []));
     out.replaceChildren(...(v.items.length ? v.items.map((i) => one(i, v)) : [h("li", {}, "This machine has no verified backup.")]));
   }
   return {

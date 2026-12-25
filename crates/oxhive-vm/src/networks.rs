@@ -1,6 +1,7 @@
 //! Client of `oxhive-net`, the only module with privileges over the network of the node, and the
 //! routes about networks. The module decides what is valid; here only who may ask.
 
+use crate::access::{Permission::*, What};
 use crate::api::{Accepted, App};
 use crate::error::{Error, Result};
 use crate::manager::shared::NewShared;
@@ -115,7 +116,7 @@ fn net(app: &App) -> Result<Net> {
 /// Fixing addresses and turning protections off affects the other machines of the network, so
 /// having only some machines is not enough: what there was may only be kept.
 pub fn check_protection(before: &Settings, after: &Settings) -> Result<()> {
-    if me().access.everywhere() {
+    if me().access.may(VmConfigure, What::Node) {
         return Ok(());
     }
     let special = |n: &Network| matches!(n, Network::Named { addresses, any_address, dhcp_server, .. } if !addresses.is_empty() || *any_address || *dhcp_server);
@@ -133,7 +134,9 @@ fn for_some(v: &Value) -> Value {
         return json!({ "state": v["state"], "message": "The network module is not answering" });
     }
     let list = v["data"]["intent"]["networks"].as_array().cloned().unwrap_or_default();
-    let list: Vec<_> = list.iter().map(|n| json!({ "name": n["name"], "cidrs": n["cidrs"] })).collect();
+    // What was given apart is not told to the rest.
+    let mine = |n: &&Value| me().access.told(NetworkUse, What::Network(n["name"].as_str().unwrap_or_default()));
+    let list: Vec<_> = list.iter().filter(mine).map(|n| json!({ "name": n["name"], "cidrs": n["cidrs"] })).collect();
     json!({ "state": "ok", "data": { "intent": { "networks": list }, "shared": v["data"]["shared"] } })
 }
 

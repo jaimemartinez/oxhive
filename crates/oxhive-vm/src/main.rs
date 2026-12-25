@@ -35,9 +35,27 @@ enum Cmd {
         /// Private key of the certificate in PEM
         #[arg(long, env = "OXHIVE_HTTPS_KEY", requires = "https_cert")]
         https_key: Option<PathBuf>,
-        /// Name or address to include in the self-signed certificate; can be repeated
-        #[arg(long, value_parser = tls::check_name, requires = "https", conflicts_with = "https_cert")]
+        /// Name or address to include in the certificate; can be repeated
+        #[arg(long, env = "OXHIVE_HTTPS_NAME", value_delimiter = ',', value_parser = tls::check_name, requires = "https", conflicts_with = "https_cert")]
         https_name: Vec<String>,
+        /// Get the certificate for the names of --https-name, and renew it, from the authority with
+        /// this ACME address. It has to reach this node at port 443, or see --https-acme-http
+        #[arg(long, env = "OXHIVE_HTTPS_ACME", requires = "https_name")]
+        https_acme: Option<String>,
+        /// You have read the terms of that authority and accept them
+        #[arg(long, env = "OXHIVE_HTTPS_ACME_AGREE", requires = "https_acme")]
+        https_acme_agree: bool,
+        /// Where the authority writes if something is wrong with the certificate
+        #[arg(long, env = "OXHIVE_HTTPS_ACME_MAIL", requires = "https_acme")]
+        https_acme_mail: Option<String>,
+        /// Certificate in PEM of a private authority, to trust its ACME address
+        #[arg(long, env = "OXHIVE_HTTPS_ACME_CA", requires = "https_acme")]
+        https_acme_ca: Option<PathBuf>,
+        /// Answer to the authority without encryption at this address, which it has to reach at port
+        /// 80 (for example 0.0.0.0:80), or at the socket with this path, which somebody else leads port 80
+        /// to. It is only open while a certificate is asked for
+        #[arg(long, env = "OXHIVE_HTTPS_ACME_HTTP", requires = "https_acme")]
+        https_acme_http: Option<tls::acme::Place>,
         /// Allows --listen on an address that other machines reach. Only for an HTTPS proxy in
         /// front: passwords travel unencrypted from it to here
         #[arg(long)]
@@ -292,9 +310,10 @@ async fn serve(cli: Cli) -> Result<()> {
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, boxes, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, boxes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
+            let authority = https_acme.map(|a| tls::acme::Authority::new(&a, https_acme_agree, https_acme_mail, https_acme_ca.as_deref(), https_acme_http, &https_name)).transpose()?;
             // Two servers on the same disks would corrupt them.
             let lock = lock_soon(&data).await.context("another Oxhive is already using this data folder")?;
 
@@ -345,7 +364,19 @@ async fn serve(cli: Cli) -> Result<()> {
                 println!("Write it down: it will not be shown again. Change it in \"My account\".");
             }
             let modules = Modules { cluster_dir: cluster_dir.unwrap_or_else(|| data.join("cluster")), supervisor };
-            let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) });
+            let auth = Arc::new(auth);
+            tokio::spawn(auth.clone().follow_directory(audit.clone()));
+            let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth, modules: Arc::new(modules) });
+            let secure = https.map(|addr| {
+                let mut names = https_name;
+                names.extend((!addr.ip().is_unspecified()).then(|| addr.ip().to_string()));
+                (addr, tls::Certs::new(tls::Options { own: https_cert.zip(https_key), folder: data.join("tls"), names, authority }))
+            });
+            // For its page.
+            let app = match &secure {
+                Some((_, certs)) => app.layer(axum::Extension(certs.clone())),
+                None => app,
+            };
             oxhive_vm::remote::open(&manager, app.clone());
             // Only now: finishing a move frees an id, and the router says what that takes.
             let moves = tokio::spawn(manager.clone().follow_moves(tasks.clone()));
@@ -354,12 +385,7 @@ async fn serve(cli: Cli) -> Result<()> {
                 tokio::spawn(manager.clone().serve_nodes(l, tasks.clone()));
             }
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
-            let secure = https.map(|addr| {
-                let mut names = https_name;
-                names.extend((!addr.ip().is_unspecified()).then(|| addr.ip().to_string()));
-                let options = tls::Options { own: https_cert.zip(https_key), folder: data.join("tls"), names };
-                tokio::spawn(tls::serve(addr, options, app.clone(), stopped.clone()))
-            });
+            let secure = secure.map(|(addr, certs)| tokio::spawn(tls::serve(addr, certs, app.clone(), stopped.clone())));
             tokio::spawn(async move {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}

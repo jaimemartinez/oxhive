@@ -52,14 +52,16 @@ To use only the VM manager: `cargo run --release -p oxhive-vm -- serve`.
 Open http://127.0.0.1:8080. On first start, the `admin` password is printed to
 `.oxhive/logs/vm.log` (or to the terminal, if you run `oxhive-vm` directly).
 Add other users in "Users"; the second factor and the API tokens (`Authorization: Bearer`) are in
-"My account". If you lose access, stop Oxhive and run
+"My account", with the [passkeys](docs/PASSKEYS.md), which work over HTTPS and at a name. If you
+lose access, stop Oxhive and run
 `oxhive-vm passwd --user NAME --drop-second-factor`.
 
 To reach it from other machines, turn on HTTPS with `--https 0.0.0.0:8443` in `oxhive-vm serve`, or
 with the variable `OXHIVE_HTTPS=0.0.0.0:8443` in `oxhive run`. Without a certificate of your own
 (`--https-cert` and `--https-key`, or `OXHIVE_HTTPS_CERT` and `OXHIVE_HTTPS_KEY`), it makes one and
 prints its fingerprint in the log: check that the browser shows the same one the first time. Your
-own files are read again when they change. Port 8080 stays for this machine only; with an HTTPS
+own files are read again when they change. It can also [get one from an authority](docs/CERTIFICATES.md) with
+ACME and renew it. Port 8080 stays for this machine only; with an HTTPS
 proxy on another machine in front, use `--listen` together with `--plain-http-behind-proxy`.
 
 Data is stored in `.oxhive` in your home folder (change it with `--data`).
@@ -89,6 +91,13 @@ because the company account replaces the password and nothing else. At least one
 keeps a password, so a failure of the provider never locks everybody out.
 
 It has only been tried with a fake provider, not yet with a real one.
+
+### LDAP and Active Directory
+
+Without a provider in front, people can log in with the password they have in the company directory, in
+*Users*, *Directory*. The same rules by group decide what they get, and Oxhive asks again every 5
+minutes: whoever is gone or disabled there loses the open sessions. It always needs TLS with a good certificate.
+[How it works and what it does not do](docs/DIRECTORY.md).
 
 ### Several nodes
 
@@ -123,8 +132,11 @@ machines on NAT or on a bridge work all the same.
 
 ## Limitations
 
-- Each user has a role (viewer, operator or administrator) over everything or over a list of VMs.
-  Groups only exist at the company provider. The key of the second factor is shown as text, without
+- Each user has a role (viewer, operator or administrator) over everything or over a list of VMs. Roles of your
+  own and groups can be given over machines, tags, networks and storage locations, and the page says why somebody
+  can or cannot do something. People can create their own machines inside a project, up to its limits.
+  [How it works](docs/ACCESS.md).
+  The key of the second factor is shown as text, without
   a QR code.
 - Leaving a group at the provider is noticed the next time the person signs in: until then the open
   session goes on, for as many hours as you set (12 at most). Signing out at the provider does not
@@ -187,6 +199,9 @@ machines on NAT or on a bridge work all the same.
   checksums of an OVA are not checked.
 - A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM
   both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
+- On a node that is itself a virtual machine, a reset in the first moments of a VM can leave its
+  firmware stuck, or stopped by an internal error of KVM, and another reset did not help. It was seen
+  in half of the tries (7 of 14) on one kind of processor, Intel Xeon 6975P-C, and in none of 42 on others.
 - From the interface of another node it is not possible to handle users, API tokens or paired nodes, nor to
   create an encrypted repository of backups. Users limited to some VMs do not see other nodes.
 - Virtual networks carry IPv4 only, and VXLAN tunnels between nodes are not encrypted.

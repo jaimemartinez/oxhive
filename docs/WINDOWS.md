@@ -10,7 +10,7 @@ chose it, the page of the machine says so.
 
 Its processor is still `-cpu max`, with twelve things more: `hv-relaxed`, `hv-vapic`,
 `hv-spinlocks=8191`, `hv-time`, `hv-vpindex`, `hv-runtime`, `hv-synic`, `hv-stimer`,
-`hv-frequencies`, `hv-reset`, `hv-tlbflush` and `hv-ipi`. QEMU 8.2 knows them all, and its documentation
+`hv-frequencies`, `hv-reset`, `hv-tlbflush` and `hv-ipi`. The QEMU of Ubuntu 24.04 (8.2), of Debian 13 and of Debian unstable know them all, and its documentation
 does not tie any of them to one host. The ones that do prevent a move, or need more from the other
 node, are not used (`hv-passthrough`, `hv-no-nonarch-coresharing`, `hv-reenlightenment`).
 

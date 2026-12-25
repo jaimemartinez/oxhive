@@ -14,6 +14,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
+#[path = "users/access.rs"]
+mod access;
+#[path = "users/passkeys.rs"]
+mod passkeys;
+
 const PASSWORD: &str = "only for these tests";
 
 struct Server {
@@ -44,7 +49,7 @@ fn open(data: &Path) -> (Router, Arc<Manager>, Option<String>) {
 
 /// `who` is a cookie or, if it starts with `oxh_`, a token without the header against other sites.
 async fn send(app: &Router, ip: u8, who: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value, String) {
-    let mut r = Request::builder().method(method).uri(format!("/api{path}"));
+    let mut r = Request::builder().method(method).uri(format!("/api{path}")).header("host", "localhost:8080");
     r = if who.starts_with("oxh_") { r.header("authorization", format!("Bearer {who}")) } else { r.header("cookie", who).header(api::CSRF_HEADER, "1") };
     if body.is_some() {
         r = r.header("content-type", "application/json");
@@ -163,7 +168,7 @@ async fn each_role_reaches_only_its_routes() {
     // viewer, operator, administrator of one machine, administrator
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
-        (_, p) if p.starts_with("/users") || p.starts_with("/oidc") || p.starts_with("/audit") => "nnny",
+        (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") => "nnny",
         ("GET", "/cluster" | "/ha" | "/modules" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
         (_, p) if p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") => "nnny",
         (_, "/alerts/destinations/{name}/test") => "nnny",
@@ -449,11 +454,15 @@ async fn only_an_administrator_in_a_session_handles_the_backup_keys() {
         }
     }
 
-    // Somebody limited to a machine learns nothing about where or how the backups are kept.
+    // Somebody limited to a machine learns nothing about where or how the backups are kept: only that
+    // there is a second place, if they may copy the machine there.
     s.done(&s.admin, "POST", "/vms/101/backups", None).await;
     let seen = s.get(&ana, "/backups").await;
     assert!(seen["repositories"].is_null() && seen["items"].as_array().unwrap().is_empty(), "{seen}");
-    assert!(!seen.to_string().contains("second"), "{seen}");
+    assert_eq!(seen["second_place"], true);
+    assert!(!seen.to_string().replace("second_place", "").contains("second"), "{seen}");
+    let eva = s.user("eva", "operator", json!([100])).await;
+    assert!(!s.get(&eva, "/backups").await.to_string().contains("second"));
     assert_eq!(s.status(&ana, "GET", "/backups/copy", None).await, 403);
 }
 

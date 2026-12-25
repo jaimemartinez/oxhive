@@ -1,0 +1,39 @@
+# Passes port 80 on to `--https-acme-http /run/oxhive/acme.sock`, where Oxhive only listens while it asks for
+# a certificate. The rest of the time nobody answers behind it, and nobody else can take that place: the
+# folder is of the user oxhive and closed. It is never used for the pages: with something in between,
+# Oxhive would not see who comes.
+[Unit]
+Description=Way from port 80 to Oxhive, for the authority of its certificate
+Documentation=file:///usr/share/doc/oxhive/README.md
+Requires=oxhive-acme.socket
+After=oxhive-acme.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=32 --exit-idle-time=60s /run/oxhive/acme.sock
+# The only one that can enter that folder. It sees nothing else of Oxhive.
+User=oxhive
+Group=oxhive
+InaccessiblePaths=-/var/lib/oxhive -/etc/oxhive
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+# The port comes already open.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

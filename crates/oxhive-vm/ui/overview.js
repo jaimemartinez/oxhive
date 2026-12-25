@@ -69,7 +69,7 @@ function machineList(vms, { all, empty }) {
       act("Start", some((v) => v.status === "stopped" && !v.template), (t) => attempt(each(t, "start")), "None of them can be started now"),
       act("Shut down", some((v) => v.status === "running"), (t) => attempt(each(t, "shutdown")), "None of them can be shut down now"),
       act("Force stop…", some((v) => v.status !== "stopped"), forceStop, "None of them is on, or you may not stop them"),
-      act("Tags…", vms.filter((v) => reached(v.home) && limitTo(v.home.limit, () => can("administrator"))), tagAll, "You may not change them"),
+      act("Tags…", vms.filter((v) => reached(v.home) && limitTo(v.home.limit, () => can("administrator", "vm-configure", v.id))), tagAll, "You may not change them"),
       btn("Clear", () => { selected.clear(); draw(); }, "plain"));
   }
   let key = "", tabs = "";
@@ -154,7 +154,7 @@ const firstSteps = () => {
   const admin = makers().length > 0;
   return admin ? h("div", { class: "begin" }, h("h2", {}, "No machines yet"),
     h("p", {}, "To make one you need a name and the installation disc of its system, which can be uploaded on the way."),
-    h("div", { class: "line" }, newButton(), h("a", { class: "btn", href: "#/imports" }, "Import from another platform")))
+    h("div", { class: "line" }, newButton(), everywhere("administrator", "images-manage") && h("a", { class: "btn", href: "#/imports" }, "Import from another platform")))
     : h("p", {}, "There are no machines that you can use yet. An administrator can give you access to them.");
 };
 
@@ -167,7 +167,7 @@ export function overviewPage() {
     update() {
       const nodes = fleet.list(), all = nodes.map(signsOf), found = all.flatMap((x) => x ?? []), vms = fleet.vms();
       found.sort((a, b) => ["bad", "warn", "note"].indexOf(a.level) - ["bad", "warn", "note"].indexOf(b.level));
-      title.textContent = S.lost ? "Not known now" : verdict(found, all.every(Boolean) && (!everywhere() || S.known));
+      title.textContent = S.lost ? "Not known now" : verdict(found, all.every(Boolean) && !S.backups.late && (!everywhere() || S.known));
       const away = nodes.filter((N) => !reached(N)).length;
       detail.textContent = S.lost ? `This is how it was at ${date(S.lost / 1000)}` : [fleet.several() && `${plural(nodes.length, "node")}${away ? `, ${away} not reachable` : ""}`,
         vms.length > 0 && plural(vms.length, "machine")].filter(Boolean).join(", ") || S.node.hostname || "";
@@ -187,7 +187,7 @@ export function nodePage(N) {
   const use = usagePanel(`${N.base}/node/metrics`, () => { const n = N.node; return { on: true, cpu: n.cpu_percent, coresText: `of ${plural(n.cores, "core")}`, memory: n.memory_used, total: n.memory_total, linux: n.bridge_supported }; });
   const list = machineList(() => N.vms, { all: false, empty: () => h("p", {}, "There are no machines on this node.") }), boxes = boxList(() => [N]), contain = h("span");
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, contain, everywhere("administrator") && newButton(N))), signs.el, use.el, list.el, boxes.el],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, contain, makers().includes(N) && newButton(N))), signs.el, use.el, list.el, boxes.el],
     update() {
       const n = N.node;
       title.textContent = N.base ? N.name : n.hostname ?? "This node";

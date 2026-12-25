@@ -153,11 +153,17 @@ pub fn file(data: &Path) -> PathBuf {
     data.join("users.json")
 }
 
+/// What is given apart, to groups or over everything, does not count: it lives in another file.
+pub fn check_left(users: &Users) -> Result<()> {
+    if users.values().any(User::rules) {
+        return Ok(());
+    }
+    Err(Error::conflict("At least one enabled administrator of everything, with a password here, must remain"))
+}
+
 /// Every change goes through here, so nobody can lock everyone out.
 pub fn save(file: &Path, users: &Users) -> Result<()> {
-    if !users.values().any(User::rules) {
-        return Err(Error::conflict("At least one enabled administrator of everything, with a password here, must remain"));
-    }
+    check_left(users)?;
     Ok(crate::manager::write_atomic(file, &serde_json::to_vec_pretty(users)?)?)
 }
 

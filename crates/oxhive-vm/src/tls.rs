@@ -21,6 +21,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -45,6 +46,7 @@ const CHECK: Duration = Duration::from_secs(10);
 /// Short, because whoever goes back to a self-signed certificate is locked out until it ends.
 const HSTS: HeaderValue = HeaderValue::from_static("max-age=2592000");
 
+pub mod acme;
 #[cfg(test)]
 mod tests;
 
@@ -97,6 +99,8 @@ pub struct Options {
     pub folder: PathBuf,
     /// Names and addresses it must include.
     pub names: Vec<String>,
+    /// Who gives a better one. Until it does, the self-signed one is in use.
+    pub authority: Option<acme::Authority>,
 }
 
 #[derive(Debug)]
@@ -181,23 +185,30 @@ fn others_can_read(_: &Path) -> bool {
 }
 
 #[derive(Debug)]
-struct Certs {
+pub struct Certs {
     own: Option<(PathBuf, PathBuf)>,
     folder: PathBuf,
     names: Vec<String>,
+    acme: Option<acme::Acme>,
     now: RwLock<Option<Arc<Pair>>>,
+    /// Why HTTPS is not as it should.
+    problem: Mutex<Option<String>>,
 }
 
 impl ResolvesServerCert for Certs {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if acme::is_check(&hello) {
+            return self.acme.as_ref()?.proof(hello.server_name()?);
+        }
         self.current().map(|p| p.key.clone())
     }
 }
 
 impl Certs {
-    fn new(o: Options) -> Arc<Self> {
+    pub fn new(o: Options) -> Arc<Self> {
         let names = o.names.iter().map(|n| n.to_ascii_lowercase()).collect();
-        Arc::new(Self { own: o.own, folder: o.folder, names, now: Default::default() })
+        let acme = o.authority.map(|a| acme::Acme::new(a, o.folder.join("acme")));
+        Arc::new(Self { own: o.own, folder: o.folder, names, acme, now: Default::default(), problem: Default::default() })
     }
 
     fn current(&self) -> Option<Arc<Pair>> {
@@ -209,7 +220,10 @@ impl Certs {
     fn refresh(&self, now: i64) -> Result<bool> {
         let old = self.current();
         let new = match &self.own {
-            None => self.own_making(now)?,
+            None => match self.acme.as_ref().and_then(|a| a.pair(now)) {
+                Some(p) => p,
+                None => self.own_making(now)?,
+            },
             Some((cert, key)) => {
                 let (c, k) = (read(cert)?, read(key)?);
                 if old.as_ref().is_some_and(|o| o.source == source(&c, &k)) {
@@ -274,12 +288,33 @@ impl Certs {
         format!("{kind}\n  SHA-256 {}", p.fingerprint)
     }
 
+    /// For the page of the certificate.
+    pub fn view(&self, clock: i64) -> Value {
+        let p = self.current();
+        let certificate = p.as_ref().map(|p| {
+            let mut names: Vec<_> = p.names.iter().collect();
+            names.sort();
+            json!({ "names": names, "starts": p.starts, "ends": p.ends, "self_signed": p.self_signed, "fingerprint": p.fingerprint })
+        });
+        let by = if self.own.is_some() { "files" } else if p.as_ref().is_some_and(|p| !p.self_signed) { "authority" } else { "self" };
+        json!({ "by": by, "certificate": certificate, "problem": *self.problem.lock().unwrap(), "authority": self.acme.as_ref().map(|a| a.view(p.as_deref(), clock)) })
+    }
+
+    /// See `acme::ask_now`.
+    pub fn ask_now(self: Arc<Self>, clock: i64) -> crate::error::Result<impl Future<Output = crate::error::Result<()>> + Send + 'static> {
+        acme::ask_now(self, clock)
+    }
+
+    fn trouble(&self, text: Option<&str>) {
+        *self.problem.lock().unwrap() = text.map(String::from);
+    }
+
     /// Follows the files for as long as the server runs.
     async fn watch(self: Arc<Self>) {
         let (mut failed, mut said, mut warned) = (None, None, 0);
         loop {
             let clock = now() as i64;
-            if let Some(p) = self.current().filter(|p| p.ends - clock < WARN_DAYS * DAY && clock - warned >= DAY) {
+            if let Some(p) = self.current().filter(|p| p.ends - clock < (WARN_DAYS * DAY).min((p.ends - p.starts) / 4) && clock - warned >= DAY) {
                 warned = clock;
                 let left = (p.ends - clock) / DAY;
                 eprintln!("Warning: the HTTPS certificate {}", if p.ends <= clock { "has expired".into() } else { format!("expires in {left} days") });
@@ -291,6 +326,7 @@ impl Certs {
                         warned = 0;
                         println!("New HTTPS {}", self.describe());
                     }
+                    self.trouble(None);
                     (failed, said) = (None, None);
                 }
                 Err(e) => {
@@ -298,6 +334,7 @@ impl Certs {
                     let e = Some(format!("{e:#}"));
                     if e == failed && e != said {
                         eprintln!("Warning: the HTTPS certificate was not changed: {}. The previous one is still in use", e.as_deref().unwrap_or_default());
+                        self.trouble(e.as_deref());
                         said = e.clone();
                     }
                     failed = e;
@@ -386,6 +423,7 @@ impl Server {
             .with_no_client_auth()
             .with_cert_resolver(certs.clone());
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols.extend(certs.acme.as_ref().map(|_| acme::CHECK.to_vec()));
         Ok(Arc::new(Self { certs, tls: Arc::new(config).into(), app, limits, pending: Default::default(), open: Default::default() }))
     }
 
@@ -425,7 +463,12 @@ impl Server {
         };
         let hello = tokio::time::timeout(self.limits.handshake, hello).await;
         drop(pending);
-        let Ok(Ok(Some(stream))) = hello else { return };
+        let Ok(Ok(Some(mut stream))) = hello else { return };
+        if stream.get_ref().1.alpn_protocol() == Some(acme::CHECK) {
+            // The authority has already seen what it came for, and nothing else is served like this.
+            let _ = tokio::time::timeout(self.limits.handshake, stream.shutdown()).await;
+            return;
+        }
         let service = service_fn(|req: hyper::Request<Incoming>| {
             let (this, mut app) = (self.clone(), self.app.clone());
             async move {
@@ -491,14 +534,18 @@ fn https_url(head: &str) -> Option<String> {
 }
 
 /// Keeps trying until it works, and says it only when the reason changes.
-async fn insist<T, F: Future<Output = Result<T>>>(mut f: impl FnMut() -> F) -> T {
+async fn insist<T, F: Future<Output = Result<T>>>(certs: &Certs, mut f: impl FnMut() -> F) -> T {
     let mut said = String::new();
     loop {
         match f().await {
-            Ok(v) => return v,
+            Ok(v) => {
+                certs.trouble(None);
+                return v;
+            }
             Err(e) => {
                 let e = format!("{e:#}");
                 if e != said {
+                    certs.trouble(Some(&e));
                     eprintln!("Warning: HTTPS is not available yet: {e}. Trying again every {} seconds; everything else works", CHECK.as_secs());
                     said = e;
                 }
@@ -509,20 +556,20 @@ async fn insist<T, F: Future<Output = Result<T>>>(mut f: impl FnMut() -> F) -> T
 }
 
 /// Serves `app` until told to stop.
-pub async fn serve(listen: SocketAddr, options: Options, app: Router, mut stop: watch::Receiver<bool>) -> Result<()> {
-    let certs = Certs::new(options);
+pub async fn serve(listen: SocketAddr, certs: Arc<Certs>, app: Router, mut stop: watch::Receiver<bool>) -> Result<()> {
     let server = Server::new(certs.clone(), app, LIMITS)?;
     let ready = async {
-        insist(|| certs.reload()).await;
-        insist(async || Ok(TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?)).await
+        insist(&certs, || certs.reload()).await;
+        insist(&certs, async || Ok(TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?)).await
     };
     let listener = tokio::select! {
         l = ready => l,
         _ = async { drop(stop.wait_for(|s| *s).await) } => return Ok(()),
     };
     println!("Oxhive at https://{}  {}", listener.local_addr()?, certs.describe());
-    let watch = tokio::spawn(certs.watch());
+    let (watch, asking) = (tokio::spawn(certs.clone().watch()), tokio::spawn(acme::follow(certs)));
     server.run(listener, stop).await;
     watch.abort();
+    asking.abort();
     Ok(())
 }

@@ -335,6 +335,42 @@ async fn live_screen(s: &Server) {
             break;
         }
     }
+
+    // One that a role of their own let in stays only while the role has the console, although the session and the machine go on.
+    let put = async |method: &str, path: &str, body: Value| {
+        let r = s.app.clone().oneshot(request(method, &format!("/api{path}"), &s.cookie, Some(body))).await.unwrap();
+        assert!(r.status().is_success(), "{path}: {}", r.status());
+    };
+    put("PUT", "/access/roles/looks", json!({ "permissions": ["vm-view", "vm-console"] })).await;
+    put("POST", "/users", json!({ "name": "looker", "password": "only for these tests", "access": { "role": "viewer", "vms": [] } })).await;
+    put("PUT", "/access/people/looker", json!({ "grants": [{ "role": "looks", "on": { "kind": "machines", "machines": [100] } }] })).await;
+    let login = json!({ "user": "looker", "password": "only for these tests", "code": "" });
+    let r = s.app.clone().oneshot(request("POST", "/api/login", "", Some(login))).await.unwrap();
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let mut looker = Socket::open(at, "/api/vms/100/console", &cookie, "").await.unwrap_or_else(|e| panic!("{e}"));
+    // Two rounds of asking whether they still may.
+    let stays = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match looker.next().await {
+                Frame::Text(m) if m["t"] == "end" => return m,
+                Frame::Closed => return Value::Null,
+                _ => {}
+            }
+        }
+    });
+    assert!(stays.await.is_err(), "it ended with the permission");
+    put("PUT", "/access/roles/looks", json!({ "permissions": ["vm-view"] })).await;
+    let ends = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match looker.next().await {
+                Frame::Text(m) if m["t"] == "end" => return,
+                Frame::Closed => panic!("with no reason"),
+                _ => {}
+            }
+        }
+    });
+    ends.await.expect("it goes on without the permission");
+    assert_eq!(Socket::open(at, "/api/vms/100/console", &cookie, "").await.err(), Some(403));
 }
 
 #[tokio::test]

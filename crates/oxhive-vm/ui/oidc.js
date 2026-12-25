@@ -4,6 +4,7 @@
 import { api, ask, attempt, btn, date, fail, field, h, icon, openDialog, select, state } from "./lib.js";
 import { ROLES, accessFields, me, readAccess, scope } from "./users.js";
 import { menuButton, table } from "./widgets.js";
+import { passkeySecond, possible } from "./passkeys.js";
 
 const muted = (text) => h("p", { class: "muted" }, text);
 
@@ -40,16 +41,22 @@ export function companyLogin(form, error, entered) {
   const word = ending();
   if (word === "code") {
     const code = field("Code", "code", { autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" });
+    const send = async (body) => {
+      const { to } = await api("/login/company/code", { method: "POST", body });
+      history.replaceState(null, "", to);
+      await entered();
+    };
     const again = h("form", { onsubmit: async (e) => {
       e.preventDefault();
-      try {
-        const { to } = await api("/login/company/code", { method: "POST", body: { code: new FormData(again).get("code") } });
-        history.replaceState(null, "", to);
-        await entered();
-      } catch (err) { wrong.textContent = err.message; }
+      try { await send({ code: new FormData(again).get("code") }); } catch (err) { wrong.textContent = err.message; }
     } }, h("h1", {}, icon("hive"), "Oxhive"), h("div", { class: "fields" }, h("p", {}, "The company account is right. Your user also has a second factor here."), code));
     const wrong = h("p", { class: "error", role: "alert" });
-    again.append(wrong, h("div", { class: "actions" }, btn("Cancel", () => again.replaceWith(form)), h("button", { class: "btn primary" }, "Continue")));
+    // Without a code it says what there is to choose from.
+    const ways = () => api("/login/company/code", { method: "POST", body: {} }).catch((e) => { if (e.data?.passkey) return e.data.passkey; throw e; });
+    const second = passkeySecond(ways, (passkey) => send({ passkey }), wrong);
+    second.hidden = true;
+    if (possible()) ways().then(() => { second.hidden = false; }, () => { /* only a code */ });
+    again.append(wrong, h("div", { class: "actions" }, btn("Cancel", () => again.replaceWith(form)), second, h("button", { class: "btn primary" }, "Continue")));
     form.replaceWith(again);
     code.querySelector("input").focus();
   } else if (word) error.textContent = ENDS[word] ?? "";
@@ -84,8 +91,9 @@ export function companyPanel(reload) {
       const mine = me(), company = await api("/login/company");
       const there = company?.address === location.origin;
       el.hidden = !company && !mine.company;
-      el.replaceChildren(h("header", {}, h("h2", {}, "Company account"), !mine.managed && (mine.company ? btn("Unlink", unlink, "plain") : there && btn("Link", () => link(company.name), "plain"))),
-        muted(mine.managed ? `${mine.company}. Your access comes from your groups there, and is looked at each time you sign in`
+      el.replaceChildren(h("header", {}, h("h2", {}, mine.directory ? "Directory" : "Company account"), !mine.managed && (mine.company ? btn("Unlink", unlink, "plain") : there && btn("Link", () => link(company.name), "plain"))),
+        muted(mine.directory ? `${mine.company}. Your access comes from your groups there, and is looked at again every few minutes`
+          : mine.managed ? `${mine.company}. Your access comes from your groups there, and is looked at each time you sign in`
           : mine.company ? `Linked to ${mine.company}. Changing your password unlinks it`
             : there ? "Not linked" : `Not linked. To link it, open Oxhive at ${company?.address}`));
     },
@@ -94,9 +102,48 @@ export function companyPanel(reload) {
 
 // ---- Settings ----
 
-const STATES = { ok: ["running", "Good"], warning: ["warn", "Not sure"], failed: ["failed", "Wrong"] };
+export const STATES = { ok: ["running", "Good"], warning: ["warn", "Not sure"], failed: ["failed", "Wrong"] };
 
 const EMPTY = { enabled: true, name: "", issuer: "", client_id: "", secret_set: false, address: "", scopes: "profile email", claim: "groups", rules: [], session_hours: 12, ca: "" };
+
+/** The rules that say what each group gives, in order: their table, with its button. */
+export function rulesPanel(S, { get, save, group, from, empty }) {
+  const rule = (r, known = "") => openDialog(r ? `Rule for ${r.group}` : "New rule", [
+    field("Group", "group", { value: r?.group ?? known, maxlength: 1000, autocomplete: "off", title: group }),
+    ...accessFields(S.vms, r?.access ?? { role: "viewer", vms: [] }, me().access),
+  ], r ? "Save" : "Create", (f) => {
+    const next = { group: f.get("group").trim(), access: readAccess(f) };
+    return save(r ? get().map((x) => (x.group === r.group ? next : x)) : [...get(), next]);
+  }, { wide: true });
+  const move = (r, by) => {
+    const rules = [...get()], at = rules.findIndex((x) => x.group === r.group);
+    [rules[at], rules[at + by]] = [rules[at + by], rules[at]];
+    return attempt(save(rules));
+  };
+  const menu = (r) => {
+    const at = get().findIndex((x) => x.group === r.group);
+    return [
+      { label: "Edit…", icon: "edit", run: () => rule(r) },
+      { label: "Move up", icon: "up", enabled: at > 0, run: () => move(r, -1) },
+      { label: "Move down", icon: "down", enabled: at < get().length - 1, run: () => move(r, 1) },
+      null,
+      { label: "Delete…", icon: "trash", danger: true, run: () => ask(`Delete the rule for ${r.group}`, `Whoever only had access through it loses it. Sessions opened with ${from} end, except yours.`, "Delete", () => save(get().filter((x) => x.group !== r.group))) },
+    ];
+  };
+  const list = table({
+    label: "Rules", id: (r) => r.group, menu,
+    columns: [
+      { id: "order", label: "", num: true, value: (r) => get().findIndex((x) => x.group === r.group) + 1 },
+      { id: "group", label: "Group", value: (r) => r.group, cell: (r) => h("div", { class: "alert-text" }, r.group) },
+      { id: "role", label: "Role", value: (r) => ROLES[r.access.role] },
+      { id: "scope", label: "Applies to", hide: "narrow", value: (r) => scope(r.access) },
+      { id: "more", label: "", value: () => 0, cell: (r) => menuButton(() => menu(get().find((x) => x.group === r.group) ?? r), `Actions for ${r.group}`) },
+    ],
+    empty: () => h("p", {}, empty),
+  });
+  return { el: [h("div", { class: "bar" }, h("h2", {}, "Rules"), h("span", { class: "grow" }), btn("New rule", () => rule())),
+    muted("The first rule that matches a group of the person decides their access."), list.el], set: list.set, add: (group) => rule(undefined, group) };
+}
 
 export function companyPage(S) {
   const title = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("div"), tools = h("div", { class: "tools" });
@@ -149,41 +196,7 @@ export function companyPage(S) {
     attempt(api("/oidc/check", { method: "POST", body: body({}) }).then((steps) => { checked = steps; return load(); })).finally(() => { check.disabled = false; });
   });
 
-  // ---- Rules ----
-
-  const rule = (r) => openDialog(r ? `Rule for ${r.group}` : "New rule", [
-    field("Group", "group", { value: r?.group ?? "", maxlength: 300, autocomplete: "off", title: "Exactly as the provider sends it" }),
-    ...accessFields(S.vms, r?.access ?? { role: "viewer", vms: [] }, me().access),
-  ], r ? "Save" : "Create", (f) => {
-    const next = { group: f.get("group").trim(), access: readAccess(f) };
-    return save({ rules: r ? config.rules.map((x) => (x.group === r.group ? next : x)) : [...config.rules, next] });
-  }, { wide: true });
-  const move = (r, by) => {
-    const rules = [...config.rules], at = rules.findIndex((x) => x.group === r.group);
-    [rules[at], rules[at + by]] = [rules[at + by], rules[at]];
-    return attempt(save({ rules }));
-  };
-  const menu = (r) => {
-    const at = config.rules.findIndex((x) => x.group === r.group);
-    return [
-      { label: "Edit…", icon: "edit", run: () => rule(r) },
-      { label: "Move up", icon: "up", enabled: at > 0, run: () => move(r, -1) },
-      { label: "Move down", icon: "down", enabled: at < config.rules.length - 1, run: () => move(r, 1) },
-      null,
-      { label: "Delete…", icon: "trash", danger: true, run: () => ask(`Delete the rule for ${r.group}`, "Whoever only had access through it loses it. Sessions opened with a company account end, except yours.", "Delete", () => save({ rules: config.rules.filter((x) => x.group !== r.group) })) },
-    ];
-  };
-  const rules = table({
-    label: "Rules", id: (r) => r.group, menu,
-    columns: [
-      { id: "order", label: "", num: true, value: (r) => config.rules.findIndex((x) => x.group === r.group) + 1 },
-      { id: "group", label: "Group", value: (r) => r.group, cell: (r) => h("div", { class: "alert-text" }, r.group) },
-      { id: "role", label: "Role", value: (r) => ROLES[r.access.role] },
-      { id: "scope", label: "Applies to", hide: "narrow", value: (r) => scope(r.access) },
-      { id: "more", label: "", value: () => 0, cell: (r) => menuButton(() => menu(config.rules.find((x) => x.group === r.group) ?? r), `Actions for ${r.group}`) },
-    ],
-    empty: () => h("p", {}, "Without rules nobody gets in, except the users that linked their account."),
-  });
+  const rules = rulesPanel(S, { get: () => config.rules, save: (rules) => save({ rules }), group: "Exactly as the provider sends it", from: "a company account", empty: "Without rules nobody gets in, except the users that linked their account." });
   const line = (k, v) => h("div", {}, h("dt", {}, k), h("dd", {}, v));
 
   function draw({ damaged, problem }) {
@@ -206,8 +219,7 @@ export function companyPage(S) {
       ...(checked ? [h("div", { class: "bar" }, h("h2", {}, "Check")), h("div", { class: "rules", role: "status" }, checked.map((s) => h("div", {}, h("h2", {}, s.name), state(...STATES[s.state]), h("span", { class: "grow" }, s.text))))] : []),
       h("section", { class: "panel" }, h("dl", {}, line("Provider address", c.issuer), line("Client ID", c.client_id), line("Client secret", c.secret_set ? "Set" : "None"),
         line("Redirect address", c.redirect), line("Claim with groups", c.claim), line("Sessions last", `${c.session_hours} h`))),
-      h("div", { class: "bar" }, h("h2", {}, "Rules"), h("span", { class: "grow" }), btn("New rule", () => rule())),
-      muted("The first rule that matches a group of the person decides their access, each time they sign in."), rules.el,
+      ...rules.el,
       h("div", { class: "bar" }, h("h2", {}, "Second factor")),
       muted("The provider asks for its own. If somebody turned on the second factor here, it is asked for too, also after the company account."));
     rules.set(c.rules);

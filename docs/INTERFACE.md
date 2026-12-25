@@ -45,7 +45,7 @@ One menu, always the same, in groups that are only separated by space:
 | | **Availability** | What happens to a machine if its node fails |
 | | **Alerts** | What is wrong, who is told |
 | The place itself | **Nodes** | Load and services of each node, pairing, cluster |
-| | **Users** | People, company account, audit |
+| | **Users** | People, company account, directory, audit |
 
 Below it are the machines, which can be grouped by node, tag or state, folded and filtered. The count
 of each group is always seen, folded or not. On the first screen that list is folded, because the page
@@ -56,7 +56,7 @@ Each machine is in one and only one of: with problems, on, off, template, not kn
 filters add up to all of them.
 
 Pages that are looked at together are tabs of one entry (`Images`: discs and disk images. `Nodes`: nodes,
-cluster, services. `Users`: users, company account, audit). The bar above has the search, what is going
+cluster, services. `Users`: users, company account, directory, audit). The bar above has the search, what is going
 on and the account.
 
 With several nodes, a page about one node says which one, and has the choice in the same place. Going

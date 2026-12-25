@@ -29,7 +29,7 @@ export function restoredNotes(vm) {
   if (vm.restoring) {
     const p = vm.restoring.total ? Math.min(99, (vm.restoring.done / vm.restoring.total) * 100) : 0;
     return [h("li", {}, h("div", { class: "line" }, h("span", { class: "grow" }, `A backup is being restored over this machine, ${pct(p)}`), meter(p),
-      can("administrator") && btn("Cancel", () => attempt(api(`${vm.url}/backups/cancel`, { method: "POST" })), "plain")))];
+      can("operator", "vm-backup", vm.id) && btn("Cancel", () => attempt(api(`${vm.url}/backups/cancel`, { method: "POST" })), "plain")))];
   }
   return [...arriving(vm), ...decide(vm)];
 }
@@ -46,9 +46,9 @@ function decide(vm) {
   const r = vm.restored;
   if (!r) return [];
   const name = vm.settings.name, what = r.whole ? "This machine was" : `${plural(r.disks.length, "disk")} of this machine (${r.disks.join(", ")}) ${r.disks.length === 1 ? "was" : "were"}`;
-  const off = vm.status === "stopped";
-  return [h("li", {}, h("p", {}, `${what} restored on ${date(r.at)} to how it was on ${date(r.created)}. What it had before is still kept. Start it, check that it is well, and decide.`),
-    can("administrator") && h("div", { class: "tools" },
+  const off = vm.status === "stopped", mine = can("administrator", "vm-put-back", vm.id);
+  return [h("li", {}, h("p", {}, `${what} restored on ${date(r.at)} to how it was on ${date(r.created)}. What it had before is still kept${mine ? ". Start it, check that it is well, and decide" : " until somebody who may restore over it decides"}.`),
+    mine && h("div", { class: "tools" },
       btn("Keep the restored one…", () => ask(`Keep ${name} as restored`, "What it had before the restore is deleted for good.", "Keep it", () => run(`${vm.url}/restored/keep`, { method: "POST" }))),
       btn("Go back…", () => ask(`Go back to before the restore`, `${name} is again as it was before it was restored. What it did since then is lost, with the disks that were added. Its other settings stay as they are now, but firmware, Secure Boot and TPM are again those of before.`, "Go back", () => run(`${vm.url}/restored/back`, { method: "POST" })), "", { why: off ? null : "Shut the machine down first" })))];
 }

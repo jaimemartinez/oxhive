@@ -9,7 +9,7 @@ import { heldNotes, isolate } from "./looks.js";
 import { putBack } from "./putback.js";
 import { restoreNote } from "./security.js";
 import { copiedField, readCopied, readyStorage } from "./storage.js";
-import { beyond, can, everywhere } from "./users.js";
+import { beyond, can, everywhere, me } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 import { actions, nameOf, placeOf } from "./machines.js";
 import { guide, onLinux, withOptions } from "./steps.js";
@@ -102,6 +102,8 @@ export function claim(vm) {
 export function backupSigns(N) {
   const b = N.backups, copy = b.repositories?.copy, act = { label: "Open backups", href: `${N.link}/backups` };
   const one = (key, level, title, detail, more) => ({ key, level, path: "/backups", title, detail, act, ...more });
+  // Slow is not broken: the page itself says it.
+  if (b.late) return [];
   if (b.error) return [one("backups", b.repositories?.first.state === "new" ? "warn" : "bad", b.repositories?.first.state === "new" ? "The backup repository has not been created yet" : "Backups are not available", b.error)];
   const bad = b.items.filter((x) => x.verified?.damaged), dead = b.items.filter((x) => x.trial?.outcome === "failed"), late = b.items.filter((x) => x.copy?.state === "failed");
   /** Another copy of the machines of these, if they are still here. */
@@ -114,7 +116,7 @@ export function backupSigns(N) {
     ...(dead.length ? [one("backups:trial", "bad", `A restored copy of ${of(dead)} did not start`, "It was tried without network. The original machine is not affected.")] : []),
     ...(copy && ["absent", "error"].includes(copy.state) ? [one("backups:copy", "warn", "The second copy of the backups is not available", copy.message)] : copy?.error || late.length ? [one("backups:copy", "warn", "The second copy of the backups is not complete", copy?.error ?? `Of ${of(late)}`)] : []),
     ...(b.location && b.policy.every_hours === null && N.vms.some((v) => v.disks.length && !v.template) ? [one("backups:off", "note", "Machines are not backed up by themselves", b.beside_machines ? "Automatic backups are off, and the ones made by hand are on the same drive as the machines." : "Automatic backups are off.",
-      everywhere("administrator") ? { act: { label: "Turn on…", run: () => editPolicy(N) } } : {})] : [])];
+      everywhere("administrator", "backups-manage") ? { act: { label: "Turn on…", run: () => editPolicy(N) } } : {})] : [])];
 }
 
 const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} days` : `every ${plural(n, "hour")}`);
@@ -162,28 +164,28 @@ const tryIt = (b) => openDialog(`Test the backup of ${b.name}`, [
 ], "Test", (f) => { attempt(post(`${b.url}/trial`)); });
 const result = (b) => show(`Test restore of ${b.name}`, h("p", {}, state(...TRIAL[b.trial.outcome])), h("p", {}, `${b.trial.detail}.`),
   h("p", { class: "muted" }, `Tested on ${date(b.trial.at)} with the backup of ${date(b.created)}.`),
-  b.trial.screen && can("operator") && [h("p", {}, "The last thing on its screen:"), h("img", { class: "shot", src: `/api${b.url}/trial/screen`, alt: "Screen of the temporary machine" })]);
+  b.trial.screen && can("operator", "vm-console", b.vm) && [h("p", {}, "The last thing on its screen:"), h("img", { class: "shot", src: `/api${b.url}/trial/screen`, alt: "Screen of the temporary machine" })]);
 
 /** Why somebody cannot do it, or null. The second also needs to see the whole node. */
-const less = (role) => (can(role) ? null : beyond(role));
-const lessHere = (role) => less(role) ?? (everywhere(role) ? null : "You see only some machines, and this is for those who see the whole node");
+const less = (role, what, vm) => (can(role, what, vm) ? null : beyond(role));
+const lessHere = (role, what) => less(role, what) ?? (everywhere(role, what) ? null : "You see only some machines, and this is for those who see the whole node");
 /** The machine it was made from, if it is still there. */
 const mine = (b, S) => b.of === "own" && S.vms.find((v) => v.id === b.vm);
 export const backupMenu = (b, S) => [
-  { label: "Restore…", icon: "reset", why: lessHere("operator"), run: () => restore(b, b.url, b.home) },
-  ...(b.container ? [] : [{ label: "Start from the backup…", icon: "play", why: lessHere("operator"), run: () => runIt(b, b.home) },
-  { label: "Start without network…", icon: "play", why: lessHere("operator"), run: () => isolate(b, b.home) }]),
-  ...(S && mine(b, S) ? [{ label: "Restore over the machine…", icon: "reset", why: less("administrator") ?? (mine(b, S).status === "stopped" ? null : "Shut the machine down first"), run: () => putBack(b, mine(b, S)) }] : []),
-  ...(S && mine(b, S) ? [{ label: "Signs of an attack", icon: "alert", why: less("operator"), run: () => { location.hash = `${S.link}/backups/signs/${b.vm}`; } }] : []),
-  ...(S ? [{ label: "Browse files", icon: "search", why: less("operator"), run: () => { location.hash = `${S.link}/backups/${b.id}/files`; } }] : []),
-  { label: "Verify again", icon: "search", why: less("operator"), run: () => attempt(post(`${b.url}/verify`)) },
-  ...(b.container ? [] : [b.trial?.outcome === "running" ? { label: "Cancel test", icon: "stop", why: lessHere("operator"), run: () => attempt(api(`${b.url}/trial/cancel`, { method: "POST" })) }
-    : { label: "Test restore…", icon: "play", why: lessHere("operator"), run: () => tryIt(b) }]),
+  { label: "Restore…", icon: "reset", why: lessHere("operator", "vm-restore"), run: () => restore(b, b.url, b.home) },
+  ...(b.container ? [] : [{ label: "Start from the backup…", icon: "play", why: lessHere("operator", "vm-restore"), run: () => runIt(b, b.home) },
+  { label: "Start without network…", icon: "play", why: lessHere("operator", "vm-restore"), run: () => isolate(b, b.home) }]),
+  ...(S && mine(b, S) ? [{ label: "Restore over the machine…", icon: "reset", why: less("administrator", "vm-put-back", b.vm) ?? (mine(b, S).status === "stopped" ? null : "Shut the machine down first"), run: () => putBack(b, mine(b, S)) }] : []),
+  ...(S && mine(b, S) ? [{ label: "Signs of an attack", icon: "alert", why: less("operator", "vm-backup", b.vm), run: () => { location.hash = `${S.link}/backups/signs/${b.vm}`; } }] : []),
+  ...(S ? [{ label: "Browse files", icon: "search", why: less("operator", "vm-files", b.vm), run: () => { location.hash = `${S.link}/backups/${b.id}/files`; } }] : []),
+  { label: "Verify again", icon: "search", why: less("operator", "vm-backup", b.vm), run: () => attempt(post(`${b.url}/verify`)) },
+  ...(b.container ? [] : [b.trial?.outcome === "running" ? { label: "Cancel test", icon: "stop", why: lessHere("operator", "vm-restore"), run: () => attempt(api(`${b.url}/trial/cancel`, { method: "POST" })) }
+    : { label: "Test restore…", icon: "play", why: lessHere("operator", "vm-restore"), run: () => tryIt(b) }]),
   ...(b.trial && b.trial.outcome !== "running" ? [{ label: "Result of the test…", icon: "log", run: () => result(b) }] : []),
   ...(b.copy?.reason ? [{ label: "Why it is not copied…", icon: "log", run: () => show(`Second copy of ${b.name}`, h("p", {}, `${b.copy.reason}.`)) }] : []),
-  { label: "Protect…", icon: "save", why: less("administrator"), run: () => protect(b) },
-  ...(S && mine(b, S) ? [{ label: "How long they stay…", icon: "edit", why: less("administrator"), run: () => editOwnRule(S, b.vm, b.name) }] : []),
-  { label: "Delete…", icon: "trash", danger: true, why: less("administrator") || b.kept_because, run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected${b.copy ? ", nor is its second copy" : ""}.`, "Delete", () => run(`${b.url}`, { method: "DELETE" })) },
+  { label: "Protect…", icon: "save", why: less("administrator", "vm-delete-backups", b.vm), run: () => protect(b) },
+  ...(S && mine(b, S) ? [{ label: "How long they stay…", icon: "edit", why: less("administrator", "vm-delete-backups", b.vm), run: () => editOwnRule(S, b.vm, b.name) }] : []),
+  { label: "Delete…", icon: "trash", danger: true, why: less("administrator", "vm-delete-backups", b.vm) || b.kept_because, run: () => ask("Delete backup", `The copy of ${b.name} from ${date(b.created)} is deleted for good. Other backups are not affected${b.copy ? ", nor is its second copy" : ""}.`, "Delete", () => run(`${b.url}`, { method: "DELETE" })) },
 ];
 
 // ---- Repositories with a key ----
@@ -226,7 +228,8 @@ const SPACE = "Nothing is ever deleted there automatically, not even what is del
 
 export function backupsPage(S, nameOf) {
   const detail = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), rules = h("div", { class: "rules" });
-  const admin = everywhere("administrator");
+  // Where they are kept, and with which keys, is for whoever decides about everything.
+  const admin = everywhere("administrator", "backups-manage"), whole = me().rules;
   // The recovery key is only shown at the node that will use it.
   const there = (state) => (S.base && ["new", "absent"].includes(state) ? `. It is created from the web interface of ${S.name}` : "");
   const edit = () => editPolicy(S, nameOf);
@@ -240,7 +243,7 @@ export function backupsPage(S, nameOf) {
     ], "Save", (f) => run(`${S.base}/backups/trials`, { method: "PUT", body: { every_days: f.get("every") ? Number(f.get("every")) : null } }));
   };
 
-  const draw = () => list.set(groups.rows(points.rows(S.backups.items))), points = pointsApart(draw);
+  const draw = () => { const b = S.backups; list.set(groups.rows(points.rows(b.items)), b.late ? () => h("p", {}, "The backups have not answered yet.") : b.error ? () => h("p", {}, "The backups cannot be listed now.") : undefined); }, points = pointsApart(draw);
   const groups = folded(draw, (b) => origin(b, nameOf(b.vm)));
   const list = table({
     label: "Backups", id: (b) => b.id, menu: (b) => backupMenu(b, S), inside: groups.inside,
@@ -257,7 +260,7 @@ export function backupsPage(S, nameOf) {
       { id: "added", label: "Space added", num: true, hide: "wide", value: (b) => b.added, cell: (b) => (b.added === null ? "" : bytes(b.added)) },
       { id: "more", label: "", value: () => 0, cell: (b) => menuButton(() => backupMenu(S.backups.items.find((x) => x.id === b.id) ?? b, S), `Actions for ${b.id}`) },
     ]),
-    empty: () => h("p", {}, S.backups.error ? "The backups cannot be listed now." : ["There are no backups yet.", everyone().length > 0 && [" ", btn(`Back up ${plural(everyone().length, "machine")} now`, () => everyone().forEach(backUp), "plain")]]),
+    empty: () => h("p", {}, ["There are no backups yet.", everyone().length > 0 && [" ", btn(`Back up ${plural(everyone().length, "machine")} now`, () => everyone().forEach(backUp), "plain")]]),
   });
 
   const everyone = () => S.vms.filter((v) => !v.template && !v.backup && !actions(v).backup.why);
@@ -273,23 +276,23 @@ export function backupsPage(S, nameOf) {
     const text = { plain: "Off. Anyone who can read the folder can read the disks", ready: "On. Keep the passphrase and the recovery key away from this machine: without both, the backups are lost",
       new: "Ready to start: the encrypted repository has not been created yet", absent: "The repository is not there", error: "The repository cannot be opened" }[first.state];
     return row("Encryption", `${text}${there(first.state)}`, admin && first.state === "plain" && btn("Set up…", () => howToEncrypt(S), "plain"),
-      admin && !S.base && ["new", "absent"].includes(first.state) && first.encrypted && btn(again ? "Create another…" : "Create…", () => create("first", { ...first, location: S.backups.location }, again), "plain"));
+      whole && !S.base && ["new", "absent"].includes(first.state) && first.encrypted && btn(again ? "Create another…" : "Create…", () => create("first", { ...first, location: S.backups.location }, again), "plain"));
   }
   function second(copy, items) {
-    if (!copy) return row("Second copy", "None. Whatever destroys this folder takes every backup", admin && !S.base && btn("Set up…", () => chooseKind(S, () => howToCopy(S), chosen), "plain"));
-    if (copy.running) return row("Second copy", running(copy.running), everywhere("operator") && cancel());
+    if (!copy) return row("Second copy", "None. Whatever destroys this folder takes every backup", whole && !S.base && btn("Set up…", () => chooseKind(S, () => howToCopy(S), chosen), "plain"));
+    if (copy.running) return row("Second copy", running(copy.running), everywhere("operator", "backups-copy") && cancel());
     items = items.filter((b) => !b.point);
     const done = items.filter((b) => b.copy?.state === "copied").length;
     const text = { ready: `${S.backups.error ? "Connected, in" : items.length ? `${done} of ${items.length} copied to` : "Nothing to copy yet. The place is"} ${copy.location}${copy.free === null ? "" : `, ${bytes(copy.free)} free`}${copy.last ? `, up to date on ${date(copy.last)}` : ""}`,
       new: "Ready to start: its repository has not been created yet", absent: S.backups.error ? "Not connected" : `Not connected. ${done} of ${items.length} were copied`, error: "It cannot be opened", checking: "Checking" }[copy.state];
-    const far = copy.far && admin && !S.base && [btn("Change…", () => choosePlace(S, copy, chosen), "plain"), btn("Stop…", () => leavePlace(copy), "plain")];
+    const far = copy.far && whole && !S.base && [btn("Change…", () => choosePlace(S, copy, chosen), "plain"), btn("Stop…", () => leavePlace(copy), "plain")];
     return row("Second copy", [`${text}${there(copy.state)}`, copy.far && h("small", {}, `${placeText(copy.far)}.`)],
-      copy.state === "ready" && [everywhere("operator") && btn("Copy now", () => attempt(post(`${S.base}/backups/copy`)), "plain"), h("a", { class: "btn plain", href: `${S.link}/backups/copy` }, "Open")],
-      admin && !S.base && (copy.state === "new" || copy.state === "absent" && !copy.far) && btn(copy.state === "new" ? "Create…" : "Create another…", () => create("copy", copy, copy.state === "absent"), "plain"), far);
+      copy.state === "ready" && [everywhere("operator", "backups-copy") && btn("Copy now", () => attempt(post(`${S.base}/backups/copy`)), "plain"), h("a", { class: "btn plain", href: `${S.link}/backups/copy` }, "Open")],
+      whole && !S.base && (copy.state === "new" || copy.state === "absent" && !copy.far) && btn(copy.state === "new" ? "Create…" : "Create another…", () => create("copy", copy, copy.state === "absent"), "plain"), far);
   }
   /** A new place has no repository yet: its recovery key comes next. */
   const chosen = (r) => { if (!r.exists) create("copy", { ...S.backups.repositories?.copy, location: "the place that you chose", free: null, far: r }, false); };
-  const others = admin && !S.base ? received(S, row) : null;
+  const others = whole && !S.base ? received(S, row) : null;
   function previous(first) {
     if (first.bringing) return row("Previous backups", running(first.bringing), admin && cancel());
     if (!first.previous || first.state !== "ready") return null;
@@ -315,7 +318,7 @@ export function backupsPage(S, nameOf) {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Backups"), detail)), notes, rules, points.el, list.el],
     update() {
       const b = S.backups, r = b.repositories, copy = r?.copy, own = Object.keys(b.own_rules ?? {}).length;
-      detail.textContent = b.location ? `Stored in ${b.location}` : b.error ? "Not available" : "Of the machines you can use";
+      detail.textContent = b.location ? `Stored in ${b.location}` : b.late ? "Waiting for the list" : b.error ? "Not available" : "Of the machines you can use";
       const warnings = [
         ...(b.error && r?.first.state !== "new" ? [b.error] : []),
         ...(b.error && copy?.state === "ready" ? ["The second copy is connected: machines can be restored from it."] : []),
@@ -347,9 +350,9 @@ export function copiesPage(S) {
   const url = (b) => `${S.base}/backups/copy/${b.id}`;
   const then = async (work) => { await work; await load(); };
   const menu = (b) => [
-    { label: "Restore…", icon: "reset", why: lessHere("operator"), run: () => restore(b, url(b), S) },
-    { label: "Verify", icon: "search", why: lessHere("operator"), run: () => attempt(then(post(`${url(b)}/verify`))) },
-    { label: "Delete…", icon: "trash", danger: true, why: lessHere("administrator"), run: () => ask("Delete second copy",
+    { label: "Restore…", icon: "reset", why: lessHere("operator", "vm-restore"), run: () => restore(b, url(b), S) },
+    { label: "Verify", icon: "search", why: lessHere("operator", "backups-copy"), run: () => attempt(then(post(`${url(b)}/verify`))) },
+    { label: "Delete…", icon: "trash", danger: true, why: lessHere("administrator", "backups-manage"), run: () => ask("Delete second copy",
       `The copy of ${b.name} from ${date(b.created)} is deleted for good from ${place}. If the first repository still has that backup, it is copied again the next time. If other servers use this folder, make sure that it is not one of theirs.`,
       "Delete", () => then(run(url(b), { method: "DELETE" }))) },
   ];

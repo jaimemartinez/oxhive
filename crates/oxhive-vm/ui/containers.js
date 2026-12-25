@@ -2,7 +2,7 @@
 
 import { api, ask, attempt, btn, bytes, date, fail, field, h, icon, mib, openDialog, pct, plural, run, select, state, usedOf } from "./lib.js";
 import { menuButton, meter, table } from "./widgets.js";
-import { can, everywhere } from "./users.js";
+import { beyond, can, everywhere } from "./users.js";
 import { usagePanel } from "./usage.js";
 import { backupMenu, checked, progress } from "./backups.js";
 
@@ -77,14 +77,16 @@ export function containerSigns(N) {
 }
 
 /** Whether one can be made there. */
-export const mayContain = (N) => everywhere("administrator") && N.containers?.state === "ok";
+export const mayContain = (N) => everywhere() && everywhere("administrator", "vm-create") && N.containers?.state === "ok";
+
+const rowMenu = (r) => [{ label: "Open", icon: "open", run: () => { location.hash = r.href; } }, ...containerActions(r)];
 
 /** The containers of some nodes, below their machines. Without any, nothing is seen. */
 export function boxList(nodes) {
   const rows = () => nodes().flatMap(containerRows), fresh = (r) => rows().find((x) => x.key === r.key) ?? r, note = h("p", { class: "error", role: "status" });
   const using = (percent, text) => h("span", { class: "use fixed" }, h("span", {}, text), meter(percent)), off = (r) => r.status === "stopped";
   const list = table({
-    label: "Containers", id: (r) => r.key, sort: "name", menu: (r) => containerActions(fresh(r)), open: (r) => { location.hash = r.href; },
+    label: "Containers", id: (r) => r.key, sort: "name", menu: (r) => rowMenu(fresh(r)), open: (r) => { location.hash = r.href; },
     columns: [
       { id: "name", label: "Name", value: (r) => r.name, sig: (r) => `${r.name} ${r.href}`, cell: (r) => h("a", { class: "name", href: r.href }, r.name) },
       { id: "status", label: "State", value: (r) => r.status, sig: (r) => `${r.status} ${r.problem} ${r.container.busy}`, cell: (r) => h("span", { title: r.problem }, label(r.container)) },
@@ -92,7 +94,7 @@ export function boxList(nodes) {
       { id: "cpu", label: "Processor", hide: "medium", value: (r) => r.cpu_percent ?? -1, sig: (r) => `${r.cpu_percent && Math.round(r.cpu_percent)} ${r.cores}`, cell: (r) => (r.cpu_percent === null ? cores(r.cores * 100) : using(r.cpu_percent, `${pct(r.cpu_percent)} of ${cores(r.cores * 100)}`)) },
       { id: "memory", label: "Memory", hide: "narrow", value: (r) => r.memory_mib, sig: (r) => `${r.memory_used && r.memory_used >> 22} ${r.memory_mib}`, cell: (r) => (r.memory_used === null ? mib(r.memory_mib) : using((r.memory_used / (r.memory_mib * 2 ** 20)) * 100, usedOf(r.memory_used, r.memory_mib * 2 ** 20))) },
       { id: "address", label: "Address", hide: "wide", value: (r) => r.address ?? "", cell: (r) => h("span", { class: "num" }, r.address ?? "") },
-      { id: "more", label: "", value: () => 0, sig: (r) => `${r.status} ${r.container.busy}`, cell: (r) => h("span", { class: "acts" }, off(r) && can("operator") && !r.container.missing.length && btn(icon("play"), () => attempt(post(`${url(r.home, r.id)}/power/start`)), "square quick", { "aria-label": `Start ${r.name}`, title: "Start" }), menuButton(() => containerActions(fresh(r)), `Actions for ${r.name}`)) },
+      { id: "more", label: "", value: () => 0, sig: (r) => `${r.status} ${r.container.busy}`, cell: (r) => h("span", { class: "acts" }, off(r) && can("operator", "vm-power", r.container.id) && !r.container.missing.length && btn(icon("play"), () => attempt(post(`${url(r.home, r.id)}/power/start`)), "square quick", { "aria-label": `Start ${r.name}`, title: "Start" }), menuButton(() => rowMenu(fresh(r)), `Actions for ${r.name}`)) },
     ],
     empty: () => "",
   });
@@ -115,18 +117,18 @@ export function boxList(nodes) {
 export function containerActions(row) {
   const c = row.container, N = row.home, at = url(N, c.id), on = c.state !== "stopped", why = c.busy ? `It is ${c.busy}` : undefined;
   const power = (action) => () => attempt(post(`${at}/power/${action}`));
-  if (!can("operator")) return [];
+  const allowed = (role, what) => can(role, what, c.id), turn = allowed("operator", "vm-power");
   return [
-    !on && { label: "Start", icon: "play", why: c.missing.length ? "One of its secrets has no value: write it in its settings" : why, run: power("start") },
-    c.state === "running" && { label: "Shut down", icon: "power", why: c.busy === "stopping" ? why : undefined, run: power("shutdown") },
-    comesBack(c) && { label: "Leave it stopped", icon: "stop", run: power("stop") },
-    c.state === "running" && { label: "Restart", icon: "reset", why, run: power("restart") },
-    c.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${at}/backups/cancel`, { method: "POST" })) } : { label: "Back up now", icon: "save", why, run: () => attempt(post(`${at}/backups`)) },
-    can("administrator") && { label: "Settings…", icon: "edit", why, run: () => attempt(editContainer(N, c)) },
-    everywhere("administrator") && { label: "Copy…", icon: "plus", why, run: () => copyBox(N, c) },
+    turn && !on && { label: "Start", icon: "play", why: c.missing.length ? "One of its secrets has no value: write it in its settings" : why, run: power("start") },
+    turn && c.state === "running" && { label: "Shut down", icon: "power", why: c.busy === "stopping" ? why : undefined, run: power("shutdown") },
+    turn && comesBack(c) && { label: "Leave it stopped", icon: "stop", run: power("stop") },
+    turn && c.state === "running" && { label: "Restart", icon: "reset", why, run: power("restart") },
+    allowed("operator", "vm-backup") && (c.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${at}/backups/cancel`, { method: "POST" })) } : { label: "Back up now", icon: "save", why, run: () => attempt(post(`${at}/backups`)) }),
+    allowed("administrator", "vm-configure") && { label: "Settings…", icon: "edit", why, run: () => attempt(editContainer(N, c)) },
+    everywhere("administrator", "vm-clone") && { label: "Copy…", icon: "plus", why, run: () => copyBox(N, c) },
     // Never refused: one that starts again and again has to be stoppable at any moment.
-    (on || c.busy === "starting") && { label: "Force stop…", icon: "stop", danger: true, run: () => ask(`Force stop ${c.settings.name}`, "Its programs end at once: anything unsaved is lost.", "Force stop", () => post(`${at}/power/stop`)) },
-    can("administrator") && { label: "Delete…", icon: "trash", danger: true, why: on ? "Shut it down first" : why, run: () => removeBox(N, c) },
+    turn && (on || c.busy === "starting") && { label: "Force stop…", icon: "stop", danger: true, run: () => ask(`Force stop ${c.settings.name}`, "Its programs end at once: anything unsaved is lost.", "Force stop", () => post(`${at}/power/stop`)) },
+    allowed("administrator", "vm-delete") && { label: "Delete…", icon: "trash", danger: true, why: on ? "Shut it down first" : why, run: () => removeBox(N, c) },
   ].filter(Boolean);
 }
 
@@ -177,13 +179,19 @@ const mountRow = (volumes) => (m = { volume: "", path: "", read_only: false }) =
 
 /** The fields of its network. `names` are the networks of the node. */
 function netFields(card, names) {
-  const mode = select("Network", "net", [["nat", "NAT, reaches out from the address of the node"], ...names.map((n) => [`n:${n}`, `Network ${n}`]), ["", "Not connected"]], !card ? "" : card.mode === "nat" ? "nat" : `n:${card.network}`);
+  const any = everywhere("administrator", "network-use") || everywhere("administrator", "vm-create"), nat = card?.mode === "nat" || any;
+  const mode = select("Network", "net", [...(nat ? [["nat", "NAT, reaches out from the address of the node"]] : []), ...names.map((n) => [`n:${n}`, `Network ${n}`]), ["", "Not connected"]], !card ? "" : card.mode === "nat" ? "nat" : `n:${card.network}`);
   const ports = several("Published ports", "Publish a port", card?.ports ?? [], portRow);
   const address = h("div", {}, field("Address", "address", { required: false, value: card?.address ?? "", placeholder: "Given by the network, if it gives them" }));
-  const show = () => { const v = mode.querySelector("select").value; ports.hidden = v !== "nat"; address.hidden = !v.startsWith("n:"); ports.querySelectorAll("input, select").forEach((i) => { i.disabled = ports.hidden; }); };
+  // Only who changes every container fixes addresses. Another may keep the one there was.
+  const fixes = everywhere("administrator", "vm-configure"), at = address.querySelector("input");
+  at.readOnly = !fixes;
+  const show = () => { const v = mode.querySelector("select").value; ports.hidden = v !== "nat"; at.disabled = address.hidden = !v.startsWith("n:") || (!fixes && !(card?.address && v === `n:${card.network}`)); ports.querySelectorAll("input, select").forEach((i) => { i.disabled = ports.hidden; }); };
   mode.addEventListener("change", show);
   show();
-  return [mode, address, ports];
+  // What there is may stay, but another port is of the node.
+  ports.inert = !any;
+  return [mode, address, ports, !any && nat && h("p", { class: "muted" }, "Changing its ports needs a role that may use every network.")];
 }
 function readNet(f, form) {
   const v = f.get("net");
@@ -209,7 +217,7 @@ const sizes = (s) => [
 const readSizes = (f) => ({ cpu: Math.round(Number(f.get("cpu")) * 100), memory_mib: Number(f.get("memory")), disk_gib: Number(f.get("disk")) });
 
 export async function editContainer(N, c) {
-  const s = c.settings, whole = everywhere("administrator");
+  const s = c.settings, whole = everywhere() && everywhere("administrator", "vm-configure");
   const [names, volumes] = await Promise.all([networksOf(N), whole ? api(`${N.base}/containers/volumes`) : s.mounts.map((m) => ({ name: m.volume, of: c.id }))]);
   const free = volumes.filter((v) => v.of === null || v.of === c.id).map((v) => v.name);
   if (s.networks.length > 1) { fail(new Error("It has several networks: change it through the API")); return; }
@@ -253,8 +261,10 @@ const login = () => h("details", {}, h("summary", {}, "It needs a user"), h("div
 
 /** `then` gets the image once it is on the node. */
 function chooseImage(N, title, submit, then, images = []) {
+  const fetches = everywhere("administrator", "images-manage");
+  if (!fetches && !images.length) { openDialog(title, h("p", {}, "There are no images on this node, and your role does not include downloading them."), "Close", () => {}); return; }
   let systems = null;
-  const from = select("From", "from", [...(images.length ? [["here", "An image of this node"]] : []), ["system", "A system, such as Debian or Alpine"], ["app", "An application of a registry"]], images.length ? "here" : "system");
+  const from = select("From", "from", [...(images.length ? [["here", "An image of this node"]] : []), ...(fetches ? [["system", "A system, such as Debian or Alpine"], ["app", "An application of a registry"]] : [])], images.length ? "here" : "system");
   const here = select("Image", "image", images.map((i) => [i.digest, `${short(i.name)}, ${bytes(i.size)}`]), images[0]?.digest);
   const system = h("div", { class: "fields inner" }, h("p", { class: "muted" }, "Asking which systems there are"));
   const app = h("div", { class: "fields inner" }, field("Name", "reference", { placeholder: "nginx, postgres:17 or ghcr.io/owner/app", autocomplete: "off", spellcheck: "false" }), h("p", { class: "muted" }, "Without the name of a registry it is looked for in Docker Hub."), login());
@@ -311,13 +321,14 @@ async function settle(N, image) {
   for (let n = 2, base = name; taken.has(name); n++) name = `${base}-${n}`;
   const used = new Set(all(N).flatMap((c) => c.settings.networks.flatMap((x) => (x.ports ?? []).map((p) => p.host))));
   const ports = image.run.ports.map((p) => { const [guest, protocol = "tcp"] = p.split("/"); let host = Number(guest) < 1024 ? Number(guest) + 8000 : Number(guest); while (used.has(host)) host++; used.add(host); return { host, guest: Number(guest), protocol, open: false }; });
-  const app = image.kind === "app";
+  const app = image.kind === "app", keeps = everywhere("administrator", "storage-manage") && everywhere("administrator", "vm-configure");
   const doing = h("p", { class: "muted", role: "status" });
   const content = h("div", { class: "fields inner" },
     field("Name", "name", { ...NAME, value: name }), ...sizes({ cpu: 100, memory_mib: 512, disk_gib: Math.max(4, Math.ceil((image.size * 4) / 2 ** 30)) }),
     netFields({ mode: "nat", ports }, names),
-    image.run.volumes.length > 0 && h("fieldset", {}, h("legend", {}, h("strong", {}, "Data that should outlive it")), image.run.volumes.map((v) => h("label", { class: "check" }, h("input", { type: "checkbox", name: "keep", value: v, checked: true }), `Keep ${v} in a volume`)),
+    keeps && image.run.volumes.length > 0 && h("fieldset", {}, h("legend", {}, h("strong", {}, "Data that should outlive it")), image.run.volumes.map((v) => h("label", { class: "check" }, h("input", { type: "checkbox", name: "keep", value: v, checked: true }), `Keep ${v} in a volume`)),
       field("Size of each", "volume", { type: "number", min: 1, max: 16384, value: 8 }, "GiB")),
+    !keeps && image.run.volumes.length > 0 && h("p", { class: "muted" }, `Its data in ${image.run.volumes.join(", ")} is lost when the container is deleted: your role does not include volumes, which would keep it.`),
     app && field("Command", "command", { required: false, placeholder: words([...image.run.entrypoint, ...image.run.command]) || "The image does not say one" }),
     several("Variables", "Add a variable", [], envRow),
     h("label", { class: "check" }, h("input", { type: "checkbox", name: "auto", checked: true }), "Start with the node"),
@@ -459,20 +470,20 @@ export function containerPage(N, id) {
   let own = null;
   const find = () => all(N).find((c) => c.id === id) ?? own, panel = (t, action) => h("header", {}, h("h2", {}, t), action);
   const lines = (pairs) => h("dl", {}, pairs.filter(Boolean).map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v))));
-  const term = can("operator") ? terminal(at) : null, log = can("operator") ? output(at) : null;
+  const term = can("operator", "vm-terminal", id) ? terminal(at) : null, log = can("operator", "vm-console", id) ? output(at) : null;
   const use = usagePanel(`${at}/metrics`, () => {
     const c = find(), s = c?.settings;
     return { machine: true, on: c?.state === "running", cpu: c?.usage?.cpu_percent ?? null, coresText: `of ${cores(s?.cpu ?? 0)}`, memory: c?.usage?.memory ?? null, total: (s?.memory_mib ?? 0) * 2 ** 20, cards: s?.networks.length ?? 0 };
   });
   let tab = null, chosen = false, key = "";
-  const names = [["term", "Terminal"], ["log", "Output"]];
+  const names = [term && ["term", "Terminal"], log && ["log", "Output"]].filter(Boolean);
   const tabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Terminal and output" }, names.map(([k, t]) => btn(t, () => { chosen = true; choose(k); }, "plain", { role: "tab" })));
-  const view = h("section", { class: "box-view", hidden: !term }, tabs, term?.el, log?.el);
+  const view = h("section", { class: "box-view", hidden: !names.length }, tabs, term?.el, log?.el);
   function choose(k) {
     tab = k;
     names.forEach(([n], i) => tabs.children[i].setAttribute("aria-selected", String(n === k)));
-    if (!term) return;
-    [term.el.hidden, log.el.hidden] = [k !== "term", k !== "log"];
+    if (term) term.el.hidden = k !== "term";
+    if (log) log.el.hidden = k !== "log";
     const c = find();
     if (k === "term") term.set(c?.state === "running", "The container is not running"); else attempt(log.update());
   }
@@ -499,7 +510,7 @@ export function containerPage(N, id) {
     })] : held(c, n)))) : h("p", { class: "muted" }, "Not connected"));
     data.hidden = !s.mounts.length;
     data.replaceChildren(panel("Volumes"), h("ul", {}, s.mounts.map((m) => h("li", {}, h("span", { class: "grow" }, m.volume, h("small", {}, `${m.path}${m.read_only ? ", read only" : ""}`))))));
-    const no = !can("operator") ? "Your role does not allow it" : c.busy ? `It is ${c.busy}` : undefined;
+    const no = !can("operator", "vm-snapshot", id) ? beyond("operator") : c.busy ? `It is ${c.busy}` : undefined;
     const take = () => openDialog("Take snapshot", [field("Name", "name", { ...NAME, maxlength: 40, placeholder: "before-upgrade" }), h("p", { class: "muted" }, `Of its disk${s.mounts.length ? ", not of its volumes" : ""}. It may go on running.`)], "Take", (f) => post(`${at}/snapshots`, { name: f.get("name") }));
     const items = (x) => {
       const one = `${at}/snapshots/${encodeURIComponent(x.name)}`;
@@ -535,7 +546,8 @@ export function containerPage(N, id) {
       }
       // One that ended by itself is opened to read why, and one just started, to use it.
       const inside = c.state === "running" && c.image.kind === "system";
-      if (!tab || (inside && !chosen && tab !== "term")) choose(inside ? "term" : "log");
+      const best = term && (inside || !log) ? "term" : "log";
+      if (names.length && (!tab || (inside && !chosen && tab !== best))) choose(best);
       const now = JSON.stringify([c.state, c.settings, c.busy, c.ended, c.address, c.held, c.missing, c.pending, c.snapshots, c.backup, c.usage && Math.round(c.usage.disk_used / 2 ** 24), N.backups.items.filter((b) => b.vm === id && (b.of ?? "own") === "own").map((x) => [x.id, x.verified, x.copy])]);
       if (now !== key) { key = now; draw(c); }
       if (tab === "term") term?.set(c.state === "running", "The container is not running");
@@ -548,7 +560,7 @@ export function containerPage(N, id) {
 // ---- Images and volumes of a node ----
 
 export function containerImagesPage(N) {
-  const admin = everywhere("administrator"), notes = h("ul", { class: "notes" }), now = h("div", { class: "bulk", role: "status", hidden: true });
+  const fetches = everywhere("administrator", "images-manage"), stores = everywhere("administrator", "storage-manage"), notes = h("ul", { class: "notes" }), now = h("div", { class: "bulk", role: "status", hidden: true });
   const nameOf = (id) => all(N).find((c) => c.id === id)?.settings.name ?? `Container ${id}`;
   let images = [], volumes = [];
   const load = async () => {
@@ -565,9 +577,9 @@ export function containerImagesPage(N) {
       { id: "used", label: "Containers", hide: "medium", value: (i) => i.boxes.map(nameOf).join(", ") },
       { id: "pulled", label: "Downloaded", hide: "medium", value: (i) => i.pulled, cell: (i) => date(i.pulled) },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
-      { id: "act", label: "", value: () => 0, cell: (i) => admin && menuButton(() => [{ label: "New container…", icon: "plus", run: () => attempt(settle(N, i)) }, { label: "Delete…", icon: "trash", danger: true, run: () => remove(i) }], `Actions for ${short(i.name)}`) },
+      { id: "act", label: "", value: () => 0, cell: (i) => (mayContain(N) || fetches) && menuButton(() => [mayContain(N) && { label: "New container…", icon: "plus", run: () => attempt(settle(N, i)) }, fetches && { label: "Delete…", icon: "trash", danger: true, run: () => remove(i) }].filter(Boolean), `Actions for ${short(i.name)}`) },
     ],
-    empty: () => h("p", {}, admin ? "Download a system or an application to make containers from it." : "There are no images yet."),
+    empty: () => h("p", {}, fetches ? "Download a system or an application to make containers from it." : "There are no images yet."),
   });
   const drop = (v) => openDialog(`Delete ${v.name}`, [h("p", {}, `Everything in it is deleted (${bytes(v.used)}). This cannot be undone.`), field(`Type ${v.name} to confirm`, "confirm", { autocomplete: "off" })], "Delete permanently", async (f) => {
     if (f.get("confirm") !== v.name) throw new Error("The name does not match");
@@ -581,7 +593,7 @@ export function containerImagesPage(N) {
       { id: "of", label: "Container", value: (v) => (v.of === null ? "" : nameOf(v.of)), cell: (v) => (v.of === null ? h("span", { class: "muted" }, "None") : h("a", { href: `${N.link}/containers/${v.of}` }, nameOf(v.of))) },
       { id: "used", label: "Stored", num: true, value: (v) => v.used, cell: (v) => bytes(v.used) },
       { id: "size", label: "Size", num: true, value: (v) => v.size_gib, cell: (v) => `${v.size_gib} GiB` },
-      { id: "act", label: "", value: () => 0, sig: (v) => `${v.of}`, cell: (v) => admin && btn("Delete…", () => drop(v), "plain", { why: v.of === null ? undefined : `It is of ${nameOf(v.of)}: take it away from it first, in its settings` }) },
+      { id: "act", label: "", value: () => 0, sig: (v) => `${v.of}`, cell: (v) => stores && btn("Delete…", () => drop(v), "plain", { why: v.of === null ? undefined : `It is of ${nameOf(v.of)}: take it away from it first, in its settings` }) },
     ],
     empty: () => h("p", {}, "A volume keeps data apart from a container, so it outlives it."),
   });
@@ -589,7 +601,7 @@ export function containerImagesPage(N) {
   let turns = 0;
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Container images"), h("p", { class: "muted" }, "What containers are made from, and the volumes that keep their data")),
-      h("div", { class: "tools" }, admin && btn("New volume", add), admin && btn([icon("plus"), "Download image"], () => chooseImage(N, "Download image", "Download", () => attempt(load())), "primary"))),
+      h("div", { class: "tools" }, stores && btn("New volume", add), fetches && btn([icon("plus"), "Download image"], () => chooseImage(N, "Download image", "Download", () => attempt(load())), "primary"))),
     notes, now, list.el, h("h2", { class: "box-title" }, "Volumes"), kept.el],
     async update() {
       const s = await api(`${N.base}/containers/status`);
@@ -597,7 +609,7 @@ export function containerImagesPage(N) {
       if (notes.dataset.key !== say.join()) { notes.dataset.key = say.join(); notes.replaceChildren(...say.map((w) => h("li", {}, w))); }
       const p = s.pulling, was = !now.hidden;
       now.hidden = !p;
-      if (p) now.replaceChildren(h("span", {}, `Downloading ${short(p.reference)}, ${p.total ? `${pct((p.done / p.total) * 100)} of ${bytes(p.total)}` : bytes(p.done)}`), going(p), h("span", { class: "grow" }), btn("Cancel", () => attempt(api(`${N.base}/containers/images/cancel`, { method: "POST" })), "plain"));
+      if (p) now.replaceChildren(h("span", {}, `Downloading ${short(p.reference)}, ${p.total ? `${pct((p.done / p.total) * 100)} of ${bytes(p.total)}` : bytes(p.done)}`), going(p), h("span", { class: "grow" }), fetches && btn("Cancel", () => attempt(api(`${N.base}/containers/images/cancel`, { method: "POST" })), "plain"));
       if (was && !p || turns++ % 4 === 0) await load();
     },
   };

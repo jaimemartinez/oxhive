@@ -204,6 +204,12 @@ impl Manager {
         }
     }
 
+    /// The machine that is in a backup, as it was.
+    pub async fn machine_of(self: &Arc<Self>, backup: String) -> Result<Vm> {
+        let b = self.repo(move |r| r.get(&backup)).await?;
+        Ok(serde_json::from_value(b.meta.config).context("the backup is from an incompatible version")?)
+    }
+
     /// `disks` empty restores everything. The machine has to be stopped. With `start` it runs from
     /// the backup at once, and its disks arrive meanwhile; if not, it stays off.
     pub async fn put_back(self: &Arc<Self>, backup: String, disks: Vec<usize>, start: bool) -> Result<()> {

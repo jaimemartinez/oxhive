@@ -1,8 +1,10 @@
 // Oxhive console: the shell around the pages, what is asked to the server and how often.
 
-import { api, attempt, btn, clock, field, h, icon, statusName, whenChanged, whenExpired } from "./lib.js";
+import { passkeyLogin, passkeySecond, possible } from "./passkeys.js";
+import { api, attempt, btn, clock, field, h, icon, sleep, statusName, whenChanged, whenExpired } from "./lib.js";
 import { menuButton, palette } from "./widgets.js";
 import { everywhere, limitTo, loadMe, me } from "./users.js";
+import { directoryChoice } from "./directory.js";
 import { companyLogin, sayEnding } from "./oidc.js";
 import { adopt, fleet, reached, waitingPage, whereabouts } from "./nodes.js";
 import { loadStorage } from "./storage.js";
@@ -42,14 +44,29 @@ function commands() {
 
 // ---- Shell and refresh ----
 
-let shell = null, page = null, busy = false, again = false, slow = 0;
+let shell = null, page = null, busy = false, again = false, slow = 0, listing = null;
+/** What the banner calls each thing that does not answer. */
+const SLOW = { tasks: "activity", history: "usage", cluster: "the cluster", modules: "the modules", nodes: "the nodes", alerts: "alerts", fleet: "the other nodes" };
 
 /** One refresh at a time; if asked during one, it runs again when that ends. */
 async function refresh() {
   if (!shell) return;
   if (busy) { again = true; return; }
   busy = true;
-  const mine = shell, began = Date.now(), late = setTimeout(() => { if (shell && mine === shell && !S.lost) offline("The server is taking long to answer. What is shown may be a little old."); }, 4000);
+  const mine = shell, waiting = new Set();
+  // Only for what was asked and has no answer. A tab that was asleep finds the timer and the answers
+  // at the same time, so the timer that comes late counts again.
+  let late, told = false;
+  const watch = () => {
+    const due = Date.now() + 4000;
+    late = setTimeout(() => {
+      if (document.hidden || Date.now() - due > 1000) { watch(); return; }
+      if (!waiting.size || mine !== shell || S.lost) return;
+      told = true;
+      offline(waiting.has("node") || waiting.has("vms") ? "The server is taking long to answer. What is shown may be a little old." : `Taking long to answer: ${[...waiting].map((k) => SLOW[k] ?? k).join(", ")}. What is shown may be a little old.`);
+    }, 4000);
+  };
+  watch();
   // One that never answers must not stop the next ones.
   const get = (path) => api(path, { signal: AbortSignal.timeout(20000) });
   // Not only on the node of this page.
@@ -59,9 +76,18 @@ async function refresh() {
     if (side) slow = Date.now();
     const keys = ["node", "vms", "tasks", "containers", ...(side && S.whole ? ["cluster", "modules", "nodes", "alerts"] : []), ...(S.whole ? ["fleet"] : [])];
     // Without the drive of the backups everything else keeps working.
-    const extra = side ? get("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })) : null;
-    const got = await Promise.all(keys.map((k) => get(`/${k}`)));
-    if (extra) S.backups = await extra;
+    if (side && !listing) {
+      const read = get("/backups").catch((e) => ({ items: [], unreadable: [], policy: S.backups.policy, error: e.message })).then((b) => { if (listing === read) { listing = null; S.backups = b; } });
+      listing = read;
+    }
+    const extra = listing;
+    const got = await Promise.all(keys.map((k) => { waiting.add(k); return get(`/${k}`).finally(() => waiting.delete(k)); }));
+    clearTimeout(late);
+    // A disk that is slow to list them does not hold up the machines: they come when they come.
+    if (extra && !await Promise.race([extra.then(() => true), sleep(1000)])) {
+      if (!S.node) S.backups = { ...S.backups, late: true, error: "They have not answered yet" };
+      extra.then(() => { if (mine === shell && S.node) return redraw(); }).catch(console.error);
+    }
     // Not waited for: a drive that does not answer must not hold up the page.
     if (side) loadStorage(S).catch(() => {}).then(() => { if (mine === shell && S.node) { S.known = true; return redraw(); } }).catch(console.error);
     if (mine === shell) {
@@ -69,7 +95,7 @@ async function refresh() {
       adopt(S);
       const other = fleet.update(S.fleet?.nodes ?? []);
       S.lost = null;
-      if (Date.now() - began < 4000) shell.lost.hidden = true;
+      if (!told) shell.lost.hidden = true;
       // The first page changes with the nodes there are, and one of a node may no longer be there.
       if (other && page.of.base) route();
       else await redraw();
@@ -227,6 +253,7 @@ function start() {
 }
 
 function showLogin() {
+  listing = null;
   page?.stop?.();
   page = shell = null;
   // The next user may see less than this one.
@@ -238,25 +265,50 @@ function showLogin() {
   const error = h("p", { class: "error", role: "alert" });
   const code = field("Code", "code", { required: false, autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" });
   code.hidden = true;
+  let options = null, asked = false;
+  const place = directoryChoice();
+  const send = (more) => {
+    const f = new FormData(form);
+    return api("/login", { method: "POST", body: { user: f.get("user"), password: f.get("password"), directory: place.chosen(), ...more } });
+  };
+  const enter = async (passkey) => {
+    await send(passkey ? { passkey } : { code: new FormData(form).get("code") });
+    await loadMe();
+    start();
+  };
+  // Each challenge is worth one try: for the next one the password brings another.
+  const fresh = async () => {
+    const o = options;
+    options = null;
+    if (o) return o;
+    try { await send({}); } catch (e) { if (e.data?.passkey) return e.data.passkey; throw e; }
+    throw new Error("Your user has changed: reload the page and log in again");
+  };
+  const second = passkeySecond(fresh, enter, error);
+  second.hidden = true;
   const form = h("form", {
     onsubmit: async (e) => {
       e.preventDefault();
-      const f = new FormData(form);
-      try {
-        await api("/login", { method: "POST", body: { user: f.get("user"), password: f.get("password"), code: f.get("code") } });
-        await loadMe();
-        start();
-      } catch (err) {
+      try { await enter(); } catch (err) {
         error.textContent = err.message;
-        if (err.data?.second_factor) { code.hidden = false; code.querySelector("input").focus(); }
+        if (!err.data?.second_factor) return;
+        code.hidden = false;
+        code.querySelector("input").focus();
+        options = err.data.passkey;
+        second.hidden = !options || !possible();
+        // One button about passkeys at a time.
+        if (alone) alone.hidden = !second.hidden;
+        // The first time it is asked for at once: a code can still be written.
+        if (!second.hidden && !asked) { asked = true; second.click(); }
       }
     },
-  }, h("h1", {}, icon("hive"), "Oxhive"), h("div", { class: "fields" },
+  }, h("h1", {}, icon("hive"), "Oxhive"), h("div", { class: "fields" }, place.el,
     field("User", "user", { value: "admin", autocomplete: "username" }),
     field("Password", "password", { type: "password", autocomplete: "current-password", autofocus: true }), code),
-  error, h("div", { class: "actions" }, h("button", { class: "btn primary" }, "Log in")));
+  error, h("div", { class: "actions" }, second, h("button", { class: "btn primary" }, "Log in")));
   root.replaceChildren(h("div", { class: "login" }, form));
   form.querySelector("[type=password]").focus();
+  const alone = passkeyLogin(form, error, async () => { await loadMe(); start(); });
   companyLogin(form, error, async () => { await loadMe(); start(); });
 }
 

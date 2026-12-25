@@ -9,7 +9,7 @@ import { everywhere } from "./users.js";
 export function isosPage(S) {
   const input = h("input", { type: "file", accept: ".iso", hidden: true, onchange: () => { if (input.files[0]) upload(input.files[0]); input.value = ""; } });
   const progress = h("div", { class: "bulk", role: "status", hidden: true });
-  const pick = btn([icon("plus"), "Upload ISO"], () => input.click(), "primary", { hidden: !everywhere("administrator") });
+  const pick = btn([icon("plus"), "Upload ISO"], () => input.click(), "primary", { hidden: !everywhere("administrator", "images-manage") });
   let isos = [];
   const used = (name) => S.vms.filter((v) => v.settings.iso === name).map((v) => v.settings.name).join(", ");
   const remove = (i) => ask(`Delete ${i.name}`, "The file is deleted from this node.", "Delete", async () => { await api(`${S.base}/isos/${encodeURIComponent(i.name)}`, { method: "DELETE" }); await load(); });
@@ -20,9 +20,9 @@ export function isosPage(S) {
       { id: "arch", label: "For", hide: "narrow", value: discFor },
       { id: "used", label: "Used by", hide: "narrow", value: (i) => used(i.name) },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
-      { id: "act", label: "", value: () => 0, cell: (i) => everywhere("administrator") && btn("Delete", () => remove(i), "plain") },
+      { id: "act", label: "", value: () => 0, cell: (i) => everywhere("administrator", "images-manage") && btn("Delete", () => remove(i), "plain") },
     ],
-    empty: () => h("p", {}, everywhere("administrator") ? "Upload the ISO of the system you want to install, or drop it here." : "There are no installation discs yet."),
+    empty: () => h("p", {}, everywhere("administrator", "images-manage") ? "Upload the ISO of the system you want to install, or drop it here." : "There are no installation discs yet."),
   });
   const load = async () => { isos = await api(`${S.base}/isos`); list.set(isos); };
 

@@ -39,14 +39,16 @@ export function awayText(S, id) {
   return a && { leaving: "It is being handed over to the other site.", handed: `It was handed over to the other site on ${date(a.since)}, and does not start here.`, taken: `The other site took it over on ${date(a.since)}. Here it has no network and does not start.` }[a.state];
 }
 
+const may = (id) => can("administrator", "vm-start-anyway", id);
+
 /** That it is, or may be, in the other site. */
 export function awayNote(S, id, vm) {
   const a = S.backups.away?.[id];
   const risk = "Only if you know that it is not running in the other site. If it is, there would be two with the same addresses and different data.";
   const start = () => ask(`Start ${vm.settings.name} here anyway`, risk, "Start it here", () => run(`${vm.url}/start-anyway`, { method: "POST" }));
   // While that site cannot be asked, a normal start is refused.
-  if (!a) return S.backups.replicas?.[id]?.takeable && vm.status === "stopped" && can("administrator") ? h("p", { class: "muted" }, "Before it starts, the other site is asked whether it has it. ", btn("Start without asking…", start, "plain")) : "";
-  return h("p", {}, awayText(S, id), " ", can("administrator") && a.state !== "leaving" && vm.status === "stopped" && btn("Start here anyway…", start, "plain"));
+  if (!a) return S.backups.replicas?.[id]?.takeable && vm.status === "stopped" && may(id) ? h("p", { class: "muted" }, "Before it starts, the other site is asked whether it has it. ", btn("Start without asking…", start, "plain")) : "";
+  return h("p", {}, awayText(S, id), " ", may(id) && a.state !== "leaving" && vm.status === "stopped" && btn("Start here anyway…", start, "plain"));
 }
 
 /** The text of the row of the page of backups, or null if no machine is copied. */

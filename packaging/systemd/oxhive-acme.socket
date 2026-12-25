@@ -1,0 +1,11 @@
+# Port 80 for whoever gives the certificate of HTTPS, which comes there to check the name of the node.
+# Off until `systemctl enable --now oxhive-acme.socket`. systemd opens the port, so Oxhive needs no privilege.
+[Unit]
+Description=Port 80 for the authority of the Oxhive certificate
+Documentation=file:///usr/share/doc/oxhive/README.md
+
+[Socket]
+ListenStream=80
+
+[Install]
+WantedBy=sockets.target

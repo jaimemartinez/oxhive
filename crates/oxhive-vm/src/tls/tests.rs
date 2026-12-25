@@ -9,10 +9,10 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 
 const NOW: i64 = 1_800_000_000;
 
-struct Folder(PathBuf);
+pub(super) struct Folder(pub(super) PathBuf);
 
 impl Folder {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let d = std::env::temp_dir().join(format!("oxhive-tls-{}", crate::auth::random_hex(6).unwrap()));
         std::fs::create_dir_all(&d).unwrap();
         Self(d)
@@ -20,7 +20,7 @@ impl Folder {
 
     fn certs(&self, own: bool, names: &[&str]) -> Arc<Certs> {
         let own = own.then(|| (self.0.join("c.pem"), self.0.join("k.pem")));
-        Certs::new(Options { own, folder: self.0.join("tls"), names: names.iter().map(|n| n.to_string()).collect() })
+        Certs::new(Options { own, folder: self.0.join("tls"), names: names.iter().map(|n| n.to_string()).collect(), authority: None })
     }
 
     fn put(&self, (cert, key): &(String, String)) {

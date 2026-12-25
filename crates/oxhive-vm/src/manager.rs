@@ -78,6 +78,9 @@ use vault::Vault;
 const SAMPLE_SECS: u64 = 5;
 const SAMPLES: usize = 120;
 
+/// Beside the configuration of a machine that went back to a snapshot: the largest that each disk has been.
+const LARGEST: &str = "largest-disks.json";
+
 /// Recent usage in percent, oldest first.
 #[derive(Clone, Default, Serialize)]
 struct Usage {
@@ -202,8 +205,27 @@ pub struct VmView {
 }
 
 impl VmView {
+    pub fn id(&self) -> u32 {
+        self.vm.id
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.vm.settings
+    }
+
+    /// How many it has.
+    pub fn disks(&self) -> usize {
+        self.vm.disks.len()
+    }
+
+    /// The cards that were taken from it when it was isolated.
+    pub fn isolated(&self) -> Option<&Vec<crate::model::Card>> {
+        self.vm.isolated.as_ref()
+    }
+
+    /// The settings that wait for its next start.
+    pub fn next(&self) -> Option<&Settings> {
+        self.vm.next.as_ref()
     }
 
     pub fn is_running(&self) -> bool {
@@ -212,11 +234,6 @@ impl VmView {
 
     pub fn identity(&self) -> Option<&str> {
         self.vm.identity.as_deref()
-    }
-
-    /// The cards that were taken from it when it was isolated.
-    pub fn isolated(&self) -> Option<&Vec<crate::model::Card>> {
-        self.vm.isolated.as_ref()
     }
 }
 
@@ -1244,6 +1261,22 @@ impl Manager {
         Ok(())
     }
 
+    /// The size in GiB of each disk or, if one of its snapshots can bring back a larger one, that one.
+    /// It is in a file of its own because an earlier version refuses a disk with something it does not know.
+    pub fn largest_disks(&self, id: u32) -> Result<Vec<u64>> {
+        let e = self.entry(id)?;
+        let disks = e.vm().disks;
+        let had: Vec<u64> = match std::fs::read(self.vm_dir(id).join(LARGEST)) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| Error::conflict(format!("{LARGEST} of machine {id} cannot be read: {e}")))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e.into()),
+        };
+        // What was set aside by a restore can come back too.
+        let aside = e.restored.read().unwrap().as_ref().map(|r| r.1.disks.clone()).unwrap_or_default();
+        let size = |all: &[Disk], i: usize| all.get(i).map_or(0, |d| d.size_gib);
+        Ok((0..disks.len().max(aside.len())).map(|i| size(&disks, i).max(size(&aside, i)).max(had.get(i).copied().unwrap_or(0))).collect())
+    }
+
     pub async fn snapshot_rollback(&self, id: u32, name: &str) -> Result<()> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
@@ -1253,6 +1286,8 @@ impl Manager {
             return Err(Error::conflict(format!("Snapshot {name} does not exist on all disks")));
         }
         let kept = self.kept_security(&e.vm(), name)?;
+        // Before going back: afterwards nobody would know that they can be this large again.
+        write_atomic(&self.vm_dir(id).join(LARGEST), &serde_json::to_vec(&self.largest_disks(id)?)?)?;
         for (p, _) in &disks {
             self.snapshot_cmd("-a", name, p).await?;
         }
@@ -1284,6 +1319,16 @@ impl Manager {
             self.snapshot_cmd("-d", name, p).await?;
         }
         self.forget_security(id, name);
+        // Without snapshots nothing brings back the size that a disk had.
+        if e.runtime().is_none() {
+            let mut left = e.restored.read().unwrap().is_some();
+            for (p, _) in &disks {
+                left |= !self.disk_snapshots(p).await.is_ok_and(|l| l.is_empty());
+            }
+            if !left {
+                let _ = std::fs::remove_file(self.vm_dir(id).join(LARGEST));
+            }
+        }
         Ok(())
     }
 

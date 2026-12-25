@@ -1,9 +1,12 @@
 //! Proves who is calling: passwords, second factor, sessions, tokens and attempt limits.
 
+use crate::access::{Rights, Table};
 use crate::error::{Error, Result};
+use crate::directory::Directory;
 use crate::oidc::Oidc;
+use crate::passkeys::{self as keys, Owners};
 use crate::tasks::now;
-use crate::users::{self, Access, Token, Totp, User, Users};
+use crate::users::{self, Access, Company, Token, Totp, User, Users};
 use crate::users_totp as totp;
 use anyhow::anyhow;
 use argon2::Argon2;
@@ -11,14 +14,18 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 mod company;
-pub use company::{Entered, Proven, Witness};
+mod grants;
+mod passkeys;
+pub use grants::{Change, GroupChange, PersonChange, ProjectChange, RoleChange};
+pub use company::{By, Entered, Proven, Witness};
+pub use passkeys::Second;
 
 pub const SESSION_SECS: u64 = 12 * 3600;
 const MAX_FAILURES: u32 = 8;
@@ -35,12 +42,21 @@ type Attempts<K> = HashMap<K, (u32, u64)>;
 
 pub struct Auth {
     file: PathBuf,
+    table_file: PathBuf,
+    owners_file: PathBuf,
+    /// Signs the challenges of the passkeys. Each start has its own.
+    seal: Vec<u8>,
     pub oidc: Oidc,
+    pub directory: Directory,
     state: Mutex<State>,
+    /// By the tag of each project.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct State {
     users: Users,
+    /// What is given besides. None if its file is damaged: then it gives nothing, and it is not changed.
+    table: Option<Table>,
     /// By the hash of what the browser holds.
     sessions: HashMap<String, Session>,
     failures: Attempts<IpAddr>,
@@ -49,20 +65,34 @@ struct State {
     code_failures: Attempts<String>,
     /// Secrets not confirmed yet, and until when.
     enrolling: HashMap<String, (String, u64)>,
+    /// The passkeys of each user.
+    owners: Owners,
+    /// Challenges already used, and until when they would be good.
+    spent: HashMap<Vec<u8>, u64>,
+    /// The newest answer of the directory about each person: one that began before must not undo it.
+    looked: HashMap<String, u64>,
 }
 
 struct Session {
     user: String,
     expires: u64,
-    /// Opened with the company account.
-    company: bool,
+    /// Who said who they are, if it was not a password of here.
+    by: Option<By>,
+    /// When it was last known to be true. Only the directory is asked again.
+    confirmed: u64,
+}
+
+impl Session {
+    fn open(&self) -> bool {
+        self.expires > now() && !(self.by == Some(By::Directory) && now() >= self.confirmed + company::STALE_SECS)
+    }
 }
 
 /// Who makes a request, with what they may do right now.
 #[derive(Clone, Debug)]
 pub struct Identity {
     pub user: String,
-    pub access: Access,
+    pub access: Rights,
     /// `None` when it came with a token.
     pub session: Option<String>,
     /// Name of that token.
@@ -78,8 +108,9 @@ impl Identity {
 
 pub enum Login {
     Ok(String),
-    /// The password is right, but nothing has been granted: it must be sent again with the code.
-    NeedsCode,
+    /// The password is right, but nothing has been granted: it must be sent again with the code or
+    /// with a passkey. What the page needs to ask for one, if they have any there.
+    NeedsCode(Option<Value>),
 }
 
 fn random(bytes: usize) -> anyhow::Result<Vec<u8>> {
@@ -137,8 +168,25 @@ fn forbidden(m: &str) -> Error {
     Error { status: StatusCode::FORBIDDEN, message: m.into() }
 }
 
+fn from_directory(c: &Company) -> bool {
+    c.issuer.starts_with(crate::directory::ISSUER)
+}
+
 fn user<'a>(users: &'a mut Users, name: &str) -> Result<&'a mut User> {
     users.get_mut(name).ok_or_else(|| Error::not_found("That user does not exist"))
+}
+
+/// 80 bits each, so a plain hash is enough.
+fn recovery_codes() -> Result<Vec<String>> {
+    (0..RECOVERY_CODES).map(|_| Ok(totp::base32(&random(10)?))).collect()
+}
+
+fn hashed(codes: &[String]) -> Vec<String> {
+    codes.iter().map(|c| digest(c)).collect()
+}
+
+fn grouped(codes: &[String]) -> Vec<String> {
+    codes.iter().map(|c| [&c[..4], &c[4..8], &c[8..12], &c[12..]].join("-")).collect()
 }
 
 /// Sets a password from the command line, with the server stopped.
@@ -155,6 +203,12 @@ pub fn set_password(data: &Path, name: &str, password: &str, drop_second_factor:
     }
     u.hash = hash;
     u.revoke();
+    let mut owners = keys::load(data)?;
+    if let Some(o) = owners.get_mut(name) {
+        passkeys::replaced(o, &u.hash, &[]);
+        o.required &= !drop_second_factor;
+        crate::manager::write_atomic(&keys::file(data), &serde_json::to_vec_pretty(&owners)?)?;
+    }
     if drop_second_factor {
         (u.totp, u.recovery) = (None, vec![]);
     }
@@ -214,8 +268,9 @@ impl Auth {
                 (users, Some(p))
             }
         };
-        let state = State { users, sessions: Default::default(), failures: Default::default(), code_failures: Default::default(), enrolling: Default::default() };
-        Ok((Self { file, oidc: Oidc::load(data), state: Mutex::new(state) }, generated))
+        let table_file = data.join("access.json");
+        let state = State { table: grants::load(&table_file, &users), users, sessions: Default::default(), failures: Default::default(), code_failures: Default::default(), enrolling: Default::default(), owners: keys::load(data)?, spent: Default::default(), looked: Default::default() };
+        Ok((Self { file, table_file, owners_file: keys::file(data), seal: random(32)?, oidc: Oidc::load(data), directory: Directory::load(data), state: Mutex::new(state), turns: Default::default() }, generated))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -243,35 +298,41 @@ impl Auth {
     }
 
     /// With a password. With the company account it is `enter`, and both end in `grant`.
-    pub fn login(&self, ip: IpAddr, name: &str, password: &str, code: &str) -> Result<Login> {
+    pub fn login(&self, ip: IpAddr, name: &str, password: &str, second: &Second) -> Result<Login> {
         let hash = self.check_password(ip, name, password)?.ok_or_else(denied)?;
         let mut s = self.state();
         s.users.get(name).filter(|u| u.hash == hash).ok_or_else(denied)?;
-        self.grant(&mut s, name, code, SESSION_SECS, false)
+        self.grant(&mut s, name, second, SESSION_SECS, None)
     }
 
-    /// The only way to get a session, once it is proved who they are.
-    fn grant(&self, s: &mut State, name: &str, code: &str, secs: u64, company: bool) -> Result<Login> {
-        let u = s.users.get(name).filter(|u| !u.disabled).ok_or_else(denied)?;
-        if u.totp.is_some() {
-            if code.trim().is_empty() {
-                return Ok(Login::NeedsCode);
+    /// Once the password or the provider have said who they are.
+    fn grant(&self, s: &mut State, name: &str, second: &Second, secs: u64, by: Option<By>) -> Result<Login> {
+        s.users.get(name).filter(|u| !u.disabled).ok_or_else(denied)?;
+        if s.needs_second(name) {
+            if !second.given() {
+                return Ok(Login::NeedsCode(self.ask_second(s, name, second.at.as_ref())?));
             }
-            if !s.second_factor(&self.file, name, code)? {
+            if !self.second_to_enter(s, name, second)? {
                 return Err(Error { message: WRONG_CODE.into(), ..denied() });
             }
         }
+        Self::open_session(s, name, secs, by).map(Login::Ok)
+    }
+
+    /// The only way to get a session, once everything is proved.
+    fn open_session(s: &mut State, name: &str, secs: u64, by: Option<By>) -> Result<String> {
+        s.users.get(name).filter(|u| !u.disabled).ok_or_else(denied)?;
         let token = random_hex(32)?;
-        s.sessions.retain(|_, x| x.expires > now());
-        s.sessions.insert(digest(&token), Session { user: name.into(), expires: now() + secs.min(SESSION_SECS), company });
-        Ok(Login::Ok(token))
+        s.sessions.retain(|_, x| x.open());
+        s.sessions.insert(digest(&token), Session { user: name.into(), expires: now() + secs.min(SESSION_SECS), by, confirmed: now() });
+        Ok(token)
     }
 
     pub fn by_session(&self, token: &str) -> Option<Identity> {
         let (s, key) = (self.state(), digest(token));
-        let name = &s.sessions.get(&key).filter(|x| x.expires > now())?.user;
+        let name = &s.sessions.get(&key).filter(|x| x.open())?.user;
         let u = s.users.get(name).filter(|u| !u.disabled)?;
-        Some(Identity { user: name.clone(), access: u.access.clone(), session: Some(key), token: None })
+        Some(Identity { user: name.clone(), access: s.rights(name, u), session: Some(key), token: None })
     }
 
     pub fn by_token(&self, token: &str) -> Option<Identity> {
@@ -280,7 +341,7 @@ impl Auth {
         if u.disabled || t.expires.is_some_and(|e| e <= now()) {
             return None;
         }
-        Some(Identity { user: name.clone(), access: u.access.and(&t.access), session: None, token: Some(t.name.clone()) })
+        Some(Identity { user: name.clone(), access: s.rights(name, u).within(&t.access), session: None, token: Some(t.name.clone()) })
     }
 
     pub fn exists(&self, name: &str) -> bool {
@@ -297,7 +358,8 @@ impl Auth {
         let listed = |a: &Access| a.vms.as_ref().is_some_and(|l| l.contains(&vm));
         let s = self.state();
         let users = s.users.iter().filter(|(_, u)| listed(&u.access) || u.tokens.iter().any(|t| listed(&t.access)));
-        (users.map(|(n, _)| n.clone()).collect(), self.oidc.listing(vm))
+        let given = s.table.iter().flat_map(|t| t.who_names_vm(vm));
+        (users.map(|(n, _)| n.clone()).chain(given).collect::<BTreeSet<_>>().into_iter().collect(), self.oidc.listing(vm) + self.directory.listing(vm))
     }
 
     pub fn logout(&self, token: &str) {
@@ -318,35 +380,49 @@ impl Auth {
         let s = self.state();
         let u = s.users.get(&who.user);
         json!({
-            "user": who.user, "access": who.access, "token": who.session.is_none(),
-            "company": u.and_then(|u| u.company.as_ref()).map(|c| &c.label), "managed": u.is_some_and(User::managed),
-            "second_factor": u.is_some_and(|u| u.totp.is_some()), "recovery_left": u.map_or(0, |u| u.recovery.len()),
+            "user": who.user, "access": who.access.summary(), "rights": who.access.view(), "rules": who.access.rules(), "token": who.session.is_none(),
+            "company": u.and_then(|u| u.company.as_ref()).map(|c| &c.label), "managed": u.is_some_and(User::managed), "directory": u.and_then(|u| u.company.as_ref()).is_some_and(from_directory),
+            "second_factor": s.needs_second(&who.user), "authenticator": u.is_some_and(|u| u.totp.is_some()), "recovery_left": u.map_or(0, |u| u.recovery.len()),
         })
     }
 
-    pub fn change_password(&self, ip: IpAddr, who: &Identity, current: &str, new: &str) -> Result<()> {
+    /// Of the passkeys only those in `keep` are left: whoever knew the password could have added one.
+    pub fn change_password(&self, ip: IpAddr, who: &Identity, current: &str, new: &str, keep: &[String]) -> Result<()> {
         let old = self.confirm(ip, &who.user, current)?;
         let hash = hash_password(new)?;
         let mut s = self.state();
+        let app = user(&mut s.users, &who.user)?.totp.is_some();
+        // Not of an owner that a version without passkeys left behind.
+        let mine = s.owner(&who.user).cloned();
+        if mine.as_ref().is_some_and(|o| o.required && !app && !o.keys.iter().any(|k| keep.contains(&k.id))) {
+            return Err(Error::conflict("Your passkeys are your second factor: keep one, or turn that off first"));
+        }
         s.edit(&self.file, |users| {
             let u = user(users, &who.user)?;
             if u.hash != old {
                 return Err(forbidden(WRONG_CURRENT));
             }
-            u.hash = hash;
+            u.hash = hash.clone();
             u.revoke();
             Ok(())
         })?;
         s.end_sessions(&who.user, who.session.as_deref());
+        // Until this is written they are of the old password, and worth nothing.
+        if let Some(mut o) = mine {
+            passkeys::replaced(&mut o, &hash, keep);
+            s.edit_owners(&self.owners_file, |all| Ok(all.insert(who.user.clone(), o)))?;
+        }
         Ok(())
     }
 
     /// Returns the secret for the authenticator. Nothing changes until `enrol` gets a valid code.
-    pub fn begin_enrol(&self, ip: IpAddr, who: &Identity, password: &str) -> Result<Value> {
-        self.confirm(ip, &who.user, password)?;
+    pub fn begin_enrol(&self, ip: IpAddr, who: &Identity, password: &str, second: &Second) -> Result<Value> {
+        if user(&mut self.state().users, &who.user)?.totp.is_none() {
+            self.prove(ip, who, password, second)?;
+        }
         let mut s = self.state();
         if user(&mut s.users, &who.user)?.totp.is_some() {
-            return Err(Error::conflict("The second factor is already on"));
+            return Err(Error::conflict("The authenticator is already on"));
         }
         let secret = totp::base32(&random(20)?);
         s.enrolling.insert(who.user.clone(), (secret.clone(), now() + ENROL_SECS));
@@ -360,25 +436,28 @@ impl Auth {
         let pending = s.enrolling.get(&who.user).filter(|(_, until)| *until > now());
         let (secret, _) = pending.cloned().ok_or_else(|| Error::conflict("Start again: the time to confirm ran out"))?;
         let last = totp::matching(&secret, code.trim(), now(), 0).ok_or_else(|| Error::bad("Wrong code: check the clock of your device"))?;
-        // 80 bits each, so a plain hash is enough.
-        let codes = (0..RECOVERY_CODES).map(|_| Ok(totp::base32(&random(10)?))).collect::<Result<Vec<_>>>()?;
+        let codes = recovery_codes()?;
         s.edit(&self.file, |users| {
             let u = user(users, &who.user)?;
             u.totp = Some(Totp { secret, last });
-            u.recovery = codes.iter().map(|c| digest(c)).collect();
+            u.recovery = hashed(&codes);
             Ok(())
         })?;
         s.end_sessions(&who.user, who.session.as_deref());
-        let grouped = |c: &String| [&c[..4], &c[4..8], &c[8..12], &c[12..]].join("-");
-        Ok(codes.iter().map(grouped).collect())
+        Ok(grouped(&codes))
     }
 
-    pub fn end_second_factor(&self, ip: IpAddr, who: &Identity, password: &str, code: &str) -> Result<()> {
-        self.confirm(ip, &who.user, password)?;
+    /// The passkeys stay, as a way in alone.
+    pub fn end_second_factor(&self, ip: IpAddr, who: &Identity, password: &str, second: &Second) -> Result<()> {
+        self.prove(ip, who, password, second)?;
         let mut s = self.state();
-        if !s.second_factor(&self.file, &who.user, code)? {
-            return Err(forbidden(WRONG_CODE));
+        if !s.needs_second(&who.user) {
+            return Err(Error::conflict("The second factor is already off"));
         }
+        s.edit_owners(&self.owners_file, |all| {
+            all.entry(who.user.clone()).and_modify(|o| o.required = false);
+            Ok(())
+        })?;
         s.edit(&self.file, |users| {
             let u = user(users, &who.user)?;
             (u.totp, u.recovery) = (None, vec![]);
@@ -403,13 +482,15 @@ impl Auth {
         let confirmed = self.confirm(ip, &who.user, password)?;
         let token = format!("{TOKEN_PREFIX}{}", random_hex(32)?);
         let (id, hash) = (random_hex(6)?, digest(&token));
-        self.state().edit(&self.file, |users| {
+        let mut s = self.state();
+        let table = s.table.clone().unwrap_or_default();
+        s.edit(&self.file, |users| {
             let u = user(users, &who.user)?;
             // Changed since we checked it: this must not outlive the old one.
             if u.hash != confirmed {
                 return Err(forbidden(WRONG_CURRENT));
             }
-            if u.access.and(&access) != access {
+            if !table.rights(&who.user, &u.access).reaches(&access) {
                 return Err(forbidden("A token cannot have more access than you"));
             }
             if u.tokens.iter().any(|t| t.name == name) {
@@ -439,8 +520,8 @@ impl Auth {
     pub fn users(&self) -> Vec<Value> {
         let s = self.state();
         let view = |(name, u): (&String, &User)| {
-            json!({ "name": name, "access": u.access, "disabled": u.disabled, "second_factor": u.totp.is_some(), "tokens": u.tokens.len(),
-                "company": u.company.as_ref().map(|c| &c.label), "managed": u.managed() })
+            json!({ "name": name, "access": u.access, "disabled": u.disabled, "second_factor": s.needs_second(name), "passkeys": s.owner(name).map_or(0, |o| o.keys.len()), "tokens": u.tokens.len(),
+                "company": u.company.as_ref().map(|c| &c.label), "managed": u.managed(), "directory": u.company.as_ref().is_some_and(from_directory) })
         };
         s.users.iter().map(view).collect()
     }
@@ -448,7 +529,13 @@ impl Auth {
     pub fn create_user(&self, name: &str, password: &str, access: Access) -> Result<()> {
         users::check_name(name)?;
         let hash = hash_password(password)?;
-        self.state().edit(&self.file, |users| {
+        let mut s = self.state();
+        // Whoever had this name before was somebody else.
+        if !s.users.contains_key(name) {
+            s.forget_person(&self.table_file, name)?;
+            s.forget_passkeys(&self.owners_file, name)?;
+        }
+        s.edit(&self.file, |users| {
             if users.contains_key(name) {
                 return Err(Error::conflict("That user already exists"));
             }
@@ -462,6 +549,7 @@ impl Auth {
     pub fn update_user(&self, name: &str, access: Access, disabled: bool, password: Option<&str>) -> Result<()> {
         let hash = password.map(hash_password).transpose()?;
         let mut s = self.state();
+        let ends = hash.is_some() || disabled;
         let changed = s.edit(&self.file, |users| {
             let u = user(users, name)?;
             if u.managed() && (hash.is_some() || u.access != access) {
@@ -478,20 +566,30 @@ impl Auth {
         if changed {
             s.end_sessions(name, None);
         }
+        if ends {
+            s.drop_passkeys(&self.owners_file, name)?;
+        }
         Ok(())
     }
 
     pub fn delete_user(&self, name: &str) -> Result<()> {
         let mut s = self.state();
-        s.edit(&self.file, |users| user(users, name).map(drop).map(|_| users.remove(name)))?;
+        // Checked before anything is taken from them, and done after.
+        let mut left = s.users.clone();
+        left.remove(name).ok_or_else(|| Error::not_found("That user does not exist"))?;
+        users::check_left(&left)?;
+        s.forget_person(&self.table_file, name)?;
+        s.forget_passkeys(&self.owners_file, name)?;
+        s.edit(&self.file, |users| Ok(users.remove(name)))?;
         s.end_sessions(name, None);
         s.code_failures.remove(name);
         Ok(())
     }
 
-    /// For someone who lost the device and the recovery codes.
+    /// For someone who lost the device and the recovery codes: whoever finds it does not get in either.
     pub fn reset_second_factor(&self, name: &str) -> Result<()> {
         let mut s = self.state();
+        s.forget_passkeys(&self.owners_file, name)?;
         s.edit(&self.file, |users| {
             let u = user(users, name)?;
             (u.totp, u.recovery) = (None, vec![]);
@@ -504,7 +602,14 @@ impl Auth {
     /// Ids are used again: whoever had the deleted machine must not get the next one.
     pub fn forget_vm(&self, vm: u32) -> Result<()> {
         self.oidc.forget_vm(vm)?;
+        self.directory.forget_vm(vm)?;
         let mut s = self.state();
+        if s.table.as_ref().is_some_and(|t| t.names_vm(vm)) {
+            s.edit_table(&self.table_file, |t, _| {
+                t.forget_vm(vm);
+                Ok(())
+            })?;
+        }
         let listed = |a: &Access| a.vms.as_ref().is_some_and(|l| l.contains(&vm));
         if !s.users.values().any(|u| listed(&u.access) || u.tokens.iter().any(|t| listed(&t.access))) {
             return Ok(());

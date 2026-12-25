@@ -8,13 +8,17 @@ import { adopt, fleet, reached } from "./nodes.js";
 import { networkNames } from "./networks.js";
 import { readyStorage } from "./storage.js";
 import { copy } from "./templates.js";
-import { everywhere, limitTo } from "./users.js";
+import { everywhere, limitTo, loadMe, projects } from "./users.js";
+import { left, leftText, readProjects } from "./projects.js";
 import { fileName, sendFile } from "./upload.js";
 import { needMemory } from "./security.js";
 import { NAME, autostartGroup, diskFields, group, networkGroup, post, readDisk, readSettings, sizeFields, startupFields, tagsField } from "./settings.js";
 
 /** The nodes where a machine can be created now. */
-export const makers = () => fleet.list().filter((N) => reached(N) && limitTo(N.limit, () => everywhere("administrator")));
+export const makers = () => fleet.list().filter((N) => reached(N) && limitTo(N.limit, () => everywhere("administrator", "vm-create") || projects().length > 0));
+const anywhere = (N) => limitTo(N.limit, () => everywhere("administrator", "vm-create"));
+/** NAT goes wherever the node goes. */
+const nat = (N) => limitTo(N.limit, () => everywhere("administrator", "network-use") || anywhere(N));
 
 const SYSTEMS = {
   linux: { label: "Linux or BSD", cores: 2, memory: 2, size: 32, bus: "virtio", card: "virtio", tools: true },
@@ -43,8 +47,9 @@ function suggest(disc, system, taken) {
 }
 
 async function about(N) {
-  const [isos, node, names] = await Promise.all([api(`${N.base}/isos`), api(`${N.base}/node`), networkNames(N), readyStorage(N)]);
-  return { isos, node, names };
+  const inside = !anywhere(N);
+  const [isos, node, names, mine] = await Promise.all([api(`${N.base}/isos`), api(`${N.base}/node`), networkNames(N), inside ? readProjects() : [], readyStorage(N)]);
+  return { isos, node, names, mine: mine.filter((p) => p.create), inside };
 }
 
 /** `at` is where it is proposed; with several nodes another can be chosen there. */
@@ -70,9 +75,12 @@ export const newVm = (at) => attempt((async () => {
       if (disc && is !== f.get("arch") && !sending.seen) { sending.seen = true; if (recheck(disc)) throw new Error(is ? `This disc is for ${PROCESSORS[is]}: the settings have changed. Look at them and accept again.` : "Say which processor this disc is for, and accept again."); }
     }
     const list = () => api(`${N.base}/vms`), before = new Set((await list()).map((v) => v.id)), settings = { ...readSettings(f), iso, ...readArch(f) };
+    if (read.inside) settings.tags = [...new Set([f.get("project"), ...settings.tags])];
     await post(`${N.base}/vms`, { settings, disks: [readDisk(f)] });
     const now = await list(), vm = now.find((v) => !before.has(v.id) && v.settings.name === settings.name);
     if (!vm) return;
+    // What they may do on it came with it.
+    if (read.inside) await loadMe();
     // Its page is opened now, without waiting for the next refresh to know it.
     N.vms = now;
     adopt(N);
@@ -100,12 +108,14 @@ export const newVm = (at) => attempt((async () => {
   }
 
   function draw(old = "") {
-    const { isos, node, names } = read, { form } = dialog, get = (k) => form.elements[k];
-    const templates = N.vms.filter((v) => v.template), taken = new Set(fleet.vms().map((v) => v.settings.name));
+    // A project does not include the images of the node.
+    const images = limitTo(N.limit, () => everywhere("administrator", "images-manage"));
+    const { isos, node, names, mine, inside } = read, { form } = dialog, get = (k) => form.elements[k];
+    const templates = inside ? [] : N.vms.filter((v) => v.template), taken = new Set(fleet.vms().map((v) => v.settings.name));
     const opt = (v, t) => h("option", { value: v }, t);
     const source = h("select", { name: "source" }, isos.length > 0 && h("optgroup", { label: "Installation discs" }, isos.map((i) => opt(`iso:${i.name}`, i.name))),
       templates.length > 0 && h("optgroup", { label: "Templates" }, templates.map((v) => opt(`template:${v.id}`, v.settings.name))),
-      h("optgroup", { label: "Something else" }, opt("upload", "A disc on this computer…"), opt("import", "A disk or machine from another platform…"), opt("none", "Nothing for now")));
+      h("optgroup", { label: "Something else" }, images && opt("upload", "A disc on this computer…"), images && opt("import", "A disk or machine from another platform…"), opt("none", "Nothing for now")));
     const file = h("input", { type: "file", accept: ".iso", hidden: true, onchange: () => { if (file.files[0]) take(file.files[0]); file.value = ""; } });
     const progress = h("span", { class: "grow", role: "status" }, "An ISO file. It can also be dropped here"), pick = btn("Choose…", () => file.click());
     const upload = h("div", { class: "row", hidden: true }, h("span", {}, "File"), h("div", { class: "line" }, pick, progress, file));
@@ -113,18 +123,20 @@ export const newVm = (at) => attempt((async () => {
     const processor = select("Made for", "arch", Object.entries(PROCESSORS), "x86_64");
     const warn = h("div", { class: "hints", role: "status" }), whole = h("p", { class: "muted", hidden: true }), summary = h("span", { class: "muted" });
     const more = h("details", { class: "more" }, h("summary", {}, "More settings ", summary), h("div", { class: "fields inner" },
-      group("Disk", diskFields(N)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup([{ mode: "user" }], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
+      group("Disk", diskFields(N)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup(nat(N) ? [{ mode: "user" }] : names.length ? [{ mode: "named" }] : [], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
     const start = h("label", { class: "check" }, h("input", { type: "checkbox", name: "start", value: "1", checked: true }), h("span", {}, "Start it when it is created"));
-    const own = [processor, system, sizeFields(null, node, 32), warn, more, start].flat();
+    const project = inside && select("Project", "project", mine.map((p) => [p.tag, p.tag]), mine[0]?.tag), chosenProject = () => mine.find((p) => p.tag === get("project")?.value), room = h("p", { class: "muted" });
+    const own = [project, project && room, processor, system, sizeFields(null, node, 32), warn, more, start].flat().filter(Boolean);
     const name = field("Name", "name", { maxlength: 63, ...NAME, value: old, autocomplete: "off", oninput: (e) => { typed = Boolean(e.target.value); } });
     body.replaceChildren(...[nodes.length > 1 && nodeField(), h("label", {}, h("span", {}, "Install from"), h("span", { class: "control" }, source)), upload, whole, name, ...own].filter(Boolean));
 
     /** The best values for a system, never more than the node can give. */
     function propose(key) {
       const s = SYSTEMS[key], put = (k, v) => { const e = get(k); if (e && !e.disabled) e.value = v; };
-      put("cores", Math.min(s.cores, node.cores));
-      put("memory", Math.min(s.memory, Math.max(1, Math.floor(node.memory_total / 2 ** 31))));
-      put("size", s.size);
+      const p = chosenProject(), fit = (n, key, by = 1) => { const l = p ? left(p, key) : null; return l === null ? n : Math.max(1, Math.min(n, Math.floor(l / by))); };
+      put("cores", fit(Math.min(s.cores, node.cores), "cores"));
+      put("memory", fit(Math.min(s.memory, Math.max(1, Math.floor(node.memory_total / 2 ** 31))), "memory_mib", 1024));
+      put("size", fit(s.size, "disk_gib"));
       put("bus", s.bus);
       put("card", s.card ?? "standard");
       put("pointer", s.pointer ?? "tablet");
@@ -174,16 +186,20 @@ export const newVm = (at) => attempt((async () => {
       if (other) return;
       const arm = v("arch") === "aarch64";
       fitTo(form, arm);
-      const left = node.memory_total - node.memory_used, free = N.storage.find((l) => (l.name ?? "") === (v("location") ?? ""))?.free, sec = node.security, uefi = v("firmware") === "uefi";
+      const unused = node.memory_total - node.memory_used, free = N.storage.find((l) => (l.name ?? "") === (v("location") ?? ""))?.free, sec = node.security, uefi = v("firmware") === "uefi";
       const lacks = !arm && v("system") === "win11" ? [sec.secure_boot_missing && "Secure Boot", sec.tpm_missing && "a TPM"].filter(Boolean) : [];
+      const p = chosenProject(), full = p && [["machines", 1], ["cores", Number(v("cores"))], ["memory_mib", v("memory") * 1024], ["disk_gib", Number(v("size"))]].some(([k, n]) => left(p, k) !== null && n > left(p, k));
+      if (p) room.textContent = `Left in this project: ${leftText(p)}`;
       const hints = [
+        inside && !N.storage.length && "You have no place for its disk yet: ask an administrator for a storage location, or for the data folder.",
+        full && "This does not fit in what is left of the project: make it smaller, or ask an administrator for more.",
         asked !== null && !empty && (asked ? `This disc is for ${asked}: choose the processor of the machine.` : "This disc does not say which processor it is for: choose it."),
         arm && armNotice(node),
         arm && windows(v("system")) && "Windows for ARM cannot be installed yet: its installer has no drivers for the disks and the screen of this machine.",
         lacks.length && `The Windows 11 installer will refuse this machine: this node cannot provide ${lacks.join(" or ")}. More settings says why.`,
         !arm && windows(v("system")) && "When the screen asks to press a key to boot from the disc, press one. Windows has no driver for this network card: when it asks for a network, change the disc for the one with the VirtIO drivers.",
         Number(v("cores")) > node.cores && `The node has ${plural(node.cores, "core")}, less than that.`,
-        v("memory") * 2 ** 30 > node.memory_total ? `The node has ${bytes(node.memory_total)} of memory: with more than that it will not start.` : v("memory") * 2 ** 30 > left && `Only ${bytes(left)} of memory are free now.`,
+        v("memory") * 2 ** 30 > node.memory_total ? `The node has ${bytes(node.memory_total)} of memory: with more than that it will not start.` : v("memory") * 2 ** 30 > unused && `Only ${bytes(unused)} of memory are free now.`,
         free != null && v("size") * 2 ** 30 > free && `Only ${bytes(free)} are free where the disk goes. It takes up space as it is written to, and the machine is paused if none is left.`,
         empty && "Without a disc there is nothing to start yet. It can be put in later, in its settings.",
       ].filter(Boolean);
@@ -205,11 +221,11 @@ export const newVm = (at) => attempt((async () => {
     // A field that is wrong inside a closed part would stop everything without saying where.
     more.addEventListener("invalid", () => { more.open = true; }, true);
     body.ondragover = (e) => e.preventDefault();
-    body.ondrop = (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) { source.value = "upload"; sync(); take(f); } };
+    body.ondrop = (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f && images) { source.value = "upload"; sync(); take(f); } };
     propose("linux");
-    source.value = isos.length ? `iso:${isos[0].name}` : "upload";
+    source.value = isos.length ? `iso:${isos[0].name}` : images ? "upload" : "none";
     chosen();
-    (isos.length ? get("name") : pick).focus();
+    (isos.length || !images ? get("name") : pick).focus();
     if (isos.length) get("name").select();
   }
   draw();

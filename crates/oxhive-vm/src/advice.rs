@@ -37,7 +37,7 @@ pub fn reader(app: &App, headers: &HeaderMap, method: &str, path: &str) -> Optio
     }
     let (given, token) = (bearer(headers)?, read(app, "reader.token").ok()?);
     let same = token.len() >= 32 && bool::from(given.as_bytes().ct_eq(token.as_bytes()));
-    same.then(|| Identity { user: "oxhive-advice".into(), access: Access { role: Role::Viewer, vms: None }, session: None, token: Some("reader".into()) })
+    same.then(|| Identity { user: "oxhive-advice".into(), access: Access { role: Role::Viewer, vms: None }.into(), session: None, token: Some("reader".into()) })
 }
 
 /// To be merged with the routes that need a session.

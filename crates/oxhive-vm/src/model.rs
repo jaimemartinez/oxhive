@@ -323,7 +323,8 @@ pub struct Settings {
     /// What it carries: Windows waits and keeps the time with less work if it knows where it is.
     #[serde(default, skip_serializing_if = "System::is_other")]
     pub system: System,
-    /// Words to find it and to group it with others. They give no permission.
+    /// Words to find it and to group it with others. One that gives access to people only counts once
+    /// an administrator of everything accepts it for this machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// What whoever looks after it should know.
@@ -376,6 +377,10 @@ pub fn is_safe_name(s: &str, max: usize) -> bool {
     s.len() <= max
         && s.starts_with(|c: char| c.is_ascii_alphanumeric())
         && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+pub fn is_tag(t: &str) -> bool {
+    !t.is_empty() && t.chars().count() <= 32 && t.trim() == t && t.chars().all(|c| c.is_alphanumeric() || " ._:-".contains(c))
 }
 
 pub fn check_iso_name(name: &str) -> Result<()> {
@@ -478,7 +483,7 @@ impl Settings {
         }
         let mut seen = HashSet::new();
         for t in &self.tags {
-            if t.is_empty() || t.chars().count() > 32 || t.trim() != t || !t.chars().all(|c| c.is_alphanumeric() || " ._:-".contains(c)) {
+            if !is_tag(t) {
                 return Err(Error::bad("Invalid tag: up to 32 letters, digits, spaces, '.', ':', '-' or '_'"));
             }
             if !seen.insert(t.to_lowercase()) {
@@ -553,6 +558,146 @@ mod tests {
 
     fn settings() -> Settings {
         serde_json::from_str(r#"{"name":"web-1","cores":2,"memory_mib":1024}"#).unwrap()
+    }
+
+    /// What the first published version reads, copied from it: it refuses what it does not know, and
+    /// a machine whose configuration is refused is not on the list. To go back a version, nothing new
+    /// may be written inside these. It is ignored beside `settings` and `disks`, and in a file of its own.
+    mod published {
+        use super::{Boot, Bus, Firmware, Ipv4Addr, Value};
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        pub struct Vm {
+            id: u32,
+            pub settings: Settings,
+            #[serde(default)]
+            pub next: Option<Settings>,
+            pub disks: Vec<Disk>,
+            #[serde(default)]
+            address_of: Option<u32>,
+            #[serde(default)]
+            template: bool,
+            #[serde(default)]
+            guest: Option<Value>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        pub struct Settings {
+            pub name: String,
+            cores: u32,
+            memory_mib: u64,
+            iso: Option<String>,
+            firmware: Firmware,
+            boot: Boot,
+            secure_boot: bool,
+            tpm: bool,
+            pub networks: Vec<Card>,
+            autostart: Option<Autostart>,
+            #[serde(default)]
+            tags: Vec<String>,
+            #[serde(default)]
+            note: String,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        pub struct Disk {
+            size_gib: u64,
+            bus: Bus,
+            #[serde(default)]
+            place: Option<Place>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct Place {
+            location: String,
+            file: String,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        pub struct Card {
+            slot: Option<u8>,
+            #[serde(flatten)]
+            network: Network,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum Network {
+            User { forwards: Vec<Forward> },
+            Bridge { bridge: String },
+            Named { network: String, addresses: Vec<Ipv4Addr>, any_address: bool, dhcp_server: bool },
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Forward {
+            host: u16,
+            guest: u16,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Autostart {
+            order: u32,
+            delay_secs: u32,
+        }
+    }
+
+    /// Everything filled in and written out: a new field does not compile until somebody thinks of this.
+    #[test]
+    fn the_published_version_reads_what_this_one_writes() {
+        let card = |slot, network| Card { slot: Some(slot), mac: None, network };
+        let settings = Settings {
+            name: "web-1".into(),
+            cores: 2,
+            memory_mib: 1024,
+            // Neither is written unless it is chosen, and that version has to refuse a machine with them.
+            arch: None,
+            screen: Seen::default(),
+            system: System::default(),
+            iso: Some("a.iso".into()),
+            firmware: Firmware::Uefi,
+            boot: Boot::Cdrom,
+            secure_boot: true,
+            tpm: true,
+            networks: vec![
+                card(0, Network::User { forwards: vec![Forward { host: 2222, guest: 22 }] }),
+                card(1, Network::Bridge { bridge: "br0".into() }),
+                card(2, Network::Named { network: "lan".into(), addresses: vec![Ipv4Addr::new(192, 0, 2, 7)], any_address: true, dhcp_server: true, tap: None }),
+            ],
+            autostart: Some(Autostart { order: 1, delay_secs: 2 }),
+            tags: vec!["web".into()],
+            note: "x".into(),
+        };
+        let place = Place { location: "fast".into(), file: "100/disk0.qcow2".into(), base: Some(101), widest: Some(9) };
+        let vm = Vm {
+            id: 100,
+            identity: Some("0123".into()),
+            settings: settings.clone(),
+            next: Some(settings),
+            disks: vec![Disk { size_gib: 8, bus: Bus::Sata, place: Some(place) }, Disk { size_gib: 1, bus: Bus::Virtio, place: None }],
+            address_of: Some(101),
+            template: true,
+            guest: None,
+            isolated: None,
+        };
+        let read: published::Vm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
+        assert_eq!((read.settings.name.as_str(), read.settings.networks.len(), read.disks.len(), read.next.is_some()), ("web-1", 3, 2, true));
+        // It would notice.
+        let mut more = serde_json::to_value(&vm).unwrap();
+        more["disks"][0]["new"] = json!(1);
+        assert!(serde_json::from_value::<published::Vm>(more).is_err());
     }
 
     #[test]

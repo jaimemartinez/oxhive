@@ -1,0 +1,152 @@
+# Who may do what
+
+The code is in `crates/oxhive-vm/src/access.rs` (the decision), `src/auth/grants.rs` (what is kept) and
+`src/users_api.rs` (`RULES`, what each route needs). The pages are *Users* and *Roles and groups*.
+
+## How it is given
+
+A **role** is given **over** something, to a **person** or to a **group** of people. Everything given to
+somebody adds up. Nothing takes away: there are no rules that forbid, so there is no order to know.
+
+| Over | What it means |
+|---|---|
+| Everything | The node itself and every machine |
+| Some machines | Chosen one by one |
+| A tag | The machines with that tag that were [accepted](#tags) |
+| A network | Connecting machines to it |
+| A storage location | Putting disks there |
+
+There are four built-in roles: *viewer*, *operator* and *administrator*, each with all of the one before, and
+*user*, which only lets use networks and storage locations. A role of one's own is a list of permissions.
+It can be made from a copy of another one.
+
+The access of each user (a role over everything or over some machines) stays as it was, in
+`users.json`, and it is still enough for most people. What is on this page is added to it and kept in
+`access.json`. An installation without that file works as before. A version that does not know it
+gives only the access of the user, so going back gives less, never more.
+
+## One place that decides
+
+`Rights` is everything somebody has at one moment, worked out again for each request. `authorize`, the
+handlers that check a network or a location, the explanation and the preview all ask the same function.
+So a role that changes, a group that loses somebody or a tag that is taken away count for the next
+request, also in the sessions and tokens that were open. What had already started, goes on.
+
+- **What nobody declared is refused.** A route without a line in `RULES` is open to nobody. One that no
+  permission of the catalogue names takes a built-in role: a role of one's own does not get it by surprise
+  in the next version.
+- **Deciding what others may do is not a permission.** It takes the administrator role over everything, from
+  the browser. No role of one's own, token or other node reaches it, so nobody can give themselves more.
+- **An administrator with a password always remains**, by the access of the user itself. What is given by
+  a group does not count for that, because it is in another file.
+- **What somebody does not see answers like what does not exist.** So do networks and storage locations:
+  whoever may only use some is told only of those.
+- **A name or a number that is used again inherits nothing**: what was given to a deleted user or over a deleted
+  machine is taken away before the name or the number is free. A network or a storage location is given by
+  its name, so another one made later with the same name is covered too.
+
+An administrator of some machines by the access of the user itself may connect them to any network and use any
+storage location, as always. That adds up too: it also counts for the machines given here to the same person. With a
+role given here over some machines, networks and locations have to be given apart.
+NAT and bridges go wherever the node goes, its local network included, so they need the use of every network. It is
+the same when the settings say nothing of the network, which means NAT. Creating, copying or
+restoring machines on the whole node includes using all of it.
+
+## Backups
+
+Four permissions, because they are not the same trust:
+
+- **Back up, verify and look for signs of an attack** does not show what is inside.
+- **Read and download the files inside the backups** does, without changing anything.
+- **Restore a backup over its machine, and undo it.** The disks count in its project, and a disk that the machine no longer had
+  needs its storage location.
+- **Delete backups, protect them and decide how long they stay.** Protecting one is here because nobody can undo it before its
+  date, and it takes space until then.
+
+Making another machine from a backup, or starting one from it, needs the whole node. One that was started without network gets its
+cards back only from somebody who may use those networks.
+
+**Copy a machine to the other site all the time** is a permission of its own, over each machine. Everything
+about [other sites](PROTECTION.md#machines-copied-to-another-site), the other place itself and who may leave copies here takes an administrator of everything, at the browser.
+
+## Containers
+
+[Containers](CONTAINERS.md) have the same permissions as machines and are chosen in the same list, with numbers of their own.
+They have no tags, so they are not in projects: creating or copying one takes the whole node.
+
+- **The terminal is a permission apart from the console.** A machine asks who it is; the terminal of a container gives its
+  administrator at once, without a password. The console of a container only shows what it writes.
+- **Being able to change a container does not give the rest of the node.** A new network has to be one that they may use, and NAT, with
+  its published ports, takes every network. Giving it another volume or a fixed address takes changing every container of the node.
+- Downloading and deleting their images goes with the images of machines, and their volumes with the storage locations.
+
+## A machine that could be running somewhere else
+
+*Start anyway*, for a machine that another site could have, is a permission of its own and does not come with the power of the
+machine: if the other one is running too, both write and one of them loses its data.
+
+## Tags
+
+Whoever may change the settings of a machine can write any tag on it, and a tag can also come with a
+copy, a restored backup or a machine from another node. If the tag alone gave access, all of them would
+be deciding who gets in. So a tag gives access to a machine only once it is **accepted** for that machine:
+
+- by putting the tag as an administrator of everything, at the browser;
+- by giving something over a tag for the first time: it counts for the machines that have it then, and they are
+  shown before saving;
+- by creating the machine inside a [project](#projects), for its tag only;
+- or in *Roles and groups*, which lists the machines whose tag nobody has accepted.
+
+Taking the tag off, by anybody who may change the machine, takes the access away at once. Putting it back does
+not return it.
+
+## Projects
+
+A **project** is a tag with limits: how many machines, cores, memory and disk the machines accepted for that tag
+have together. Whoever has a role that creates machines over that tag can create them there without having the
+node. A tag without limits does not let anybody create, so nothing is open by an oversight.
+
+- **What counts is what a machine is given**, on or off, not what it uses at the moment. While it waits for its next start
+  it counts as the larger of what it has and what it will have. A disk counts as the largest size that one of its
+  snapshots can bring back, or what was set aside when a backup was restored over the machine. Snapshots, backups and
+  the space really written are not counted.
+- **It is counted once.** Each change that grows a machine waits for the others of the same project, is checked, and lets the
+  next one in only when it can already be counted. Twelve machines asked for at once in a project of three make three.
+- **Only growing is refused.** Limits below what there is stop nothing, and what is past them can be made smaller.
+- **They are of the machine, not of who asks**: also whoever has it by the access of their user stays inside. Only whoever may
+  do the same to every machine is not limited, and nobody else takes the tag off.
+- **Networks and storage locations are given apart**, as always. A project does not include uploading images, importing,
+  copying nor restoring: those take the whole node.
+- The number of the machine is not chosen by whoever creates it there, because a number that is taken would tell
+  of a machine they do not see. The numbers of a project are told only to those who have something over its tag.
+- Limits are of this node. The same tag on another node has nothing to do with them.
+
+`largest-disks.json`, beside the configuration of a machine that went back to a snapshot, has the largest size of each disk. It is
+apart so that an earlier version, which ignores it, still reads the machine.
+An earlier version does refuse to move that machine to another node while the file is there: it goes when the last snapshot is deleted with the machine stopped.
+
+## Why can this person do this?
+
+*Users*, *What can they do, and why?* says for each permission whether they have it over that machine,
+network, location or node, by which role and group, and if not, which roles would give it. It is not a second
+calculation: a test compares it with what each route really answers.
+
+Before saving a role, a group or what is given to a person, the page shows who gains and who loses what, and
+over which machines. If somebody changes something in between, saving is refused and has to be looked at again.
+
+## From other nodes
+
+Another node only understands the built-in roles, over everything ([how](NODES.md)). Whoever has them by a group
+takes them there too. With a role of one's own, other nodes are not shown.
+
+## What others get wrong
+
+- In Proxmox VE permissions inherit along a tree of paths, with flags to propagate and roles that cancel others.
+  Knowing why somebody can do something means following it by hand. Here everything adds up, and it is explained.
+- In vSphere a permission on an object replaces the one above it, so adding one can take others away.
+- Tags or attributes that give access, but that whoever manages the machine can write.
+
+## If `access.json` is damaged
+
+The server starts and says so. The access of each user still counts, and so does the administrator; groups
+and roles give nothing until the file is repaired, and it is never written over.

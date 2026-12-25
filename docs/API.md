@@ -54,7 +54,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 |---|---|---|---|---|
 | `GET /vms/{id}/metrics` | The use of the machine over a time: average and highest of each point, null if it was not measured | Viewer of the machine | `?` [Range](#range) | `200` |
 | `GET /vms` | The machines: settings, state and use | Viewer, with what they see |  | `200` |
-| `POST /vms` | Create machine `settings.name` | Administrator of all | [NewVm](#newvm) | `202`, a task |
+| `POST /vms` | Create machine `settings.name` | Administrator of all, or whoever may create machines in a project | [NewVm](#newvm) | `202`, a task |
 | `GET /vms/{id}` | A machine: settings, state and use | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}` | Configure machine `id` | Administrator of the machine | `?` [UpdateWhen](#updatewhen), [Settings](#settings) | `202`, a task |
 | `DELETE /vms/{id}` | Delete machine `id` | Administrator of the machine |  | `202`, a task |
@@ -234,6 +234,8 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /ha/maintenance/{node}` | End the maintenance of node `node` | Administrator of all |  | `204` |
 | `POST /ha/maintenance/{node}/restart` | Let machine `machine` be shut down to empty node `node` | Administrator of all | [Restart](#restart) | `204` |
 | `GET /modules` | The modules, as the supervisor sees them | Viewer of all |  | `200` |
+| `GET /https` | The HTTPS certificate of the node and, if an authority gives it, when it is asked for again and why it failed. Null without HTTPS | Administrator of all |  | `200` |
+| `POST /https/renew` | Ask the authority now, if the certificate is due | Administrator of all |  | `202`, a task |
 | `GET /tasks` | The last tasks, from new to old | Viewer, with what they see |  | `200` |
 | `GET /tasks/{id}` | A task: `state` is `running`, `ok` or `error`, and then `message` says why | Viewer, with what they see |  | `200` |
 
@@ -293,6 +295,12 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /account/totp` | Start setting up your second factor | Only from the browser | [Proof](#proof) | `200` |
 | `PUT /account/totp` | Turn on your second factor | Only from the browser | [Proof](#proof) | `200` |
 | `DELETE /account/totp` | Turn off your second factor | Only from the browser | [Proof](#proof) | `204` |
+| `POST /account/second-factor` | Ask for a passkey, to use it in the place of a code. Null if none works at this address | Only from the browser |  | `200` |
+| `PUT /account/second-factor` | Ask for your passkeys after your password | Only from the browser | [Proof](#proof) | `200` |
+| `GET /account/passkeys` | Your passkeys, and whether they can be used at this address | Only from the browser |  | `200` |
+| `POST /account/passkeys` | Start adding a passkey | Only from the browser | [Proof](#proof) | `200` |
+| `PUT /account/passkeys` | Add the passkey `name` | Only from the browser | [NewPasskey](#newpasskey) | `204` |
+| `DELETE /account/passkeys/{passkey}` | Remove the passkey `name` | Only from the browser | [Proof](#proof) | `204` |
 | `GET /account/tokens` | The API tokens of whoever asks, without their secrets | Only from the browser |  | `200` |
 | `POST /account/tokens` | Create the API token `name` | Only from the browser | [NewToken](#newtoken) | `200` |
 | `DELETE /account/tokens/{token}` | Revoke the API token `name` | Only from the browser |  | `204` |
@@ -305,14 +313,37 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /users/{name}` | Delete user `name` | Administrator, only from the browser |  | `204` |
 | `DELETE /users/{name}/totp` | Turn off the second factor of `name` | Administrator, only from the browser |  | `204` |
 | `DELETE /users/{name}/company` | Unlink user `name` from the company account | Administrator, only from the browser |  | `204` |
+| `GET /access` | The roles, the groups, what is given to each person and the machines that each tag gives access to | Administrator, only from the browser |  | `200` |
+| `PUT /access/roles/{name}` | Change the role `name` | Administrator, only from the browser | [NewRole](#newrole) | `204` |
+| `DELETE /access/roles/{name}` | Delete the role `name` | Administrator, only from the browser |  | `204` |
+| `PUT /access/groups/{name}` | Change the group `name` | Administrator, only from the browser | [NewGroup](#newgroup) | `204` |
+| `DELETE /access/groups/{name}` | Delete the group `name` | Administrator, only from the browser |  | `204` |
+| `PUT /access/people/{name}` | Change the roles given to `name` | Administrator, only from the browser | [NewGrants](#newgrants) | `204` |
+| `POST /access/tags` | Let the tag `tag` give access to machines | Administrator, only from the browser | [Acceptance](#acceptance) | `204` |
+| `GET /projects` | The projects of whoever asks: the limits of each one and what its machines have together | Viewer, with what they see |  | `200` |
+| `PUT /projects/{tag}` | Set the most that the machines with a tag have together, which makes it a project | Administrator, only from the browser | [NewLimits](#newlimits) | `204` |
+| `DELETE /projects/{tag}` | Take away the limits of a project. Its machines stay, and nobody creates more there by that tag | Administrator, only from the browser |  | `204` |
+| `POST /access/preview` | Who would gain and lose what with a change, without making it | Administrator, only from the browser | [Change](#change) | `200` |
+| `POST /access/explain` | Why somebody can or cannot do each thing, and which roles would let them | Administrator, only from the browser | [Why](#why) | `200` |
 | `GET /oidc` | The settings of the company account, without its secret | Administrator, only from the browser |  | `200` |
 | `PUT /oidc` | Change the settings of the company account | Administrator, only from the browser | [Config](#config) | `204` |
 | `DELETE /oidc` | Remove the settings of the company account | Administrator, only from the browser |  | `204` |
 | `POST /oidc/check` | Try the settings of the company account | Administrator, only from the browser | [Config](#config) | `200` |
+| `GET /directory` | The settings of the LDAP directory or Active Directory, without its secret | Administrator, only from the browser |  | `200` |
+| `PUT /directory` | Change the settings of the directory | Administrator, only from the browser | [DirectorySettings](#directorysettings) | `204` |
+| `DELETE /directory` | Remove the settings of the directory | Administrator, only from the browser |  | `204` |
+| `POST /directory/check` | Try the settings of the directory | Administrator, only from the browser | [DirectoryTrial](#directorytrial) | `200` |
 
 ## What is sent
 
 What is not required has a usual value, or is left as it is.
+
+### Acceptance
+
+| Field | Type | |
+|---|---|---|
+| `tag` | text | Required. |
+| `machines` | list of number | Required. They already have that tag, but somebody else put it. |
 
 ### Access
 
@@ -339,6 +370,18 @@ The processor that a machine has, which may not be the one of its node.
 
 - `x86_64`
 - `aarch64`
+
+### Assertion
+
+What the browser gives when a passkey is used. Everything in base64url.
+
+| Field | Type | |
+|---|---|---|
+| `id` | text | Required. |
+| `client_data` | text | Required. |
+| `authenticator_data` | text | Required. |
+| `signature` | text | Required. |
+| `user_handle` | text or null | What the device calls the user, if it says it. |
 
 ### Autostart
 
@@ -437,6 +480,17 @@ A network card.
 | `of` | number | Required. Number that the addresses of the machine come from: a copy, which has another one, does not inherit it. |
 | `address` | text | Required. |
 
+### Change
+
+A change of who may do what. Exactly one of `role`, `group`, `person` and `project`.
+
+| Field | Type | |
+|---|---|---|
+| `role` | [RoleChange](#rolechange) or null |  |
+| `group` | [GroupChange](#groupchange) or null |  |
+| `person` | [PersonChange](#personchange) or null |  |
+| `project` | [ProjectChange](#projectchange) or null |  |
+
 ### Choice
 
 | Field | Type | |
@@ -490,6 +544,39 @@ Where to copy the backups, as somebody writes it.
 | `opens` | text or null | Passphrase or recovery key of the repository that is already there. |
 | `keep` | [Keep](#keep) or null | How many copies stay of what is deleted here; null keeps all of them. |
 
+### DirectoryKind
+
+- `active`: Active Directory, or Samba in its place.
+- `other`: Any other LDAP server.
+
+### DirectorySettings
+
+| Field | Type | |
+|---|---|---|
+| `enabled` | yes or no | Required. |
+| `name` | text | Required. On the page to sign in. |
+| `kind` | [DirectoryKind](#directorykind) | Required. |
+| `servers` | list of text | Required. `ldaps://`, or `ldap://` to begin the encryption with StartTLS. The next one is only used if one does not answer. |
+| `account` | text | Required. The account that looks for people, by its distinguished name. |
+| `secret` | text or null | From the browser, null keeps the one there was. |
+| `base` | text | Required. Where people are. |
+| `groups_base` | text | Where the groups are, if it is another place. |
+| `login` | text | Required. The attribute with the name that people type. |
+| `id` | text | The attribute that never changes nor is given to somebody else. Not asked for with Active Directory. |
+| `filter` | text | Besides, whoever does not match this LDAP filter does not exist. |
+| `rules` | list of [Rule](#rule) | Required. By the distinguished name of the group. The first one that matches counts; without any, there is no access. |
+| `session_hours` | number | Required. |
+| `ca` | text | Certificates of the authority of the company, in PEM. |
+
+### DirectoryTrial
+
+What to try, before saving it.
+
+| Field | Type | |
+|---|---|---|
+| `settings` | [DirectorySettings](#directorysettings) | Required. |
+| `person` | text | Somebody to look for, without their password. |
+
 ### Edit
 
 | Field | Type | |
@@ -540,6 +627,15 @@ Where to copy the backups, as somebody writes it.
 | `host` | number | Required. |
 | `guest` | number | Required. |
 
+### Given
+
+A role over something.
+
+| Field | Type | |
+|---|---|---|
+| `role` | text | Required. `viewer`, `operator`, `administrator`, `user` (of networks and storage locations) or one of one's own. |
+| `on` | [Over](#over) | Required. |
+
 ### Grant
 
 | Field | Type | |
@@ -552,6 +648,22 @@ Where to copy the backups, as somebody writes it.
 |---|---|---|
 | `name` | text | Required. |
 | `macs` | list of text | Required. Machines have a number on each node, but always the same card. |
+
+### GroupChange
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `to` | [GroupOfPeople](#groupofpeople) or null | Required. Null to delete it. |
+
+### GroupOfPeople
+
+People who are given the same.
+
+| Field | Type | |
+|---|---|---|
+| `members` | list of text | Required. |
+| `grants` | list of [Given](#given) | Required. |
 
 ### Input
 
@@ -680,6 +792,21 @@ What is asked for. Files are always chosen here, never by whoever asks.
 | `bus` | [Bus](#bus) |  |
 | `location` | text or null | None for the data folder. |
 
+### NewGrants
+
+| Field | Type | |
+|---|---|---|
+| `grants` | list of [Given](#given) | Required. |
+| `seen` | text or null | The one of `POST /access/preview`: if this no longer does the same, it is refused. |
+
+### NewGroup
+
+| Field | Type | |
+|---|---|---|
+| `members` | list of text | Required. |
+| `grants` | list of [Given](#given) | Required. |
+| `seen` | text or null | The one of `POST /access/preview`: if this no longer does the same, it is refused. |
+
 ### NewGuest
 
 As requested.
@@ -717,6 +844,13 @@ Whatever is absent comes from the image or, failing that, gets a common value.
 | `guest` | [NewGuest](#newguest) or null |  |
 | `locations` | list of text or null | One for all the disks or one for each; if empty, the data folder. |
 
+### NewLimits
+
+| Field | Type | |
+|---|---|---|
+| `limits` | [ProjectLimits](#projectlimits) | Required. |
+| `seen` | text or null | The one of `POST /access/preview`: if this no longer does the same, it is refused. |
+
 ### NewLocation
 
 | Field | Type | |
@@ -725,12 +859,24 @@ Whatever is absent comes from the image or, failing that, gets a common value.
 | `path` | text or null | One of the two: a folder, or a pool of `GET /storage/pools`. |
 | `pool` | text or null |  |
 
+### NewPasskey
+
+What the browser gives for a new passkey. Everything in base64url, except the name.
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. To tell it from the others. |
+| `client_data` | text | Required. |
+| `authenticator_data` | text | Required. |
+| `public_key` | text | Required. As `getPublicKey()` gives it. |
+
 ### NewPassword
 
 | Field | Type | |
 |---|---|---|
 | `current` | text | Required. |
 | `new` | text | Required. |
+| `keep_passkeys` | list of text | The ids of the passkeys that stay. The others are removed. |
 
 ### NewRepository
 
@@ -740,6 +886,13 @@ To create an encrypted repository where there is none. The recovery key is given
 |---|---|---|
 | `recovery` | text |  |
 | `again` | yes or no | Accepts that the repository there was before is lost. |
+
+### NewRole
+
+| Field | Type | |
+|---|---|---|
+| `permissions` | list of [Permission](#permission) | Required. |
+| `seen` | text or null | The one of `POST /access/preview`: if this no longer does the same, it is refused. |
 
 ### NewShared
 
@@ -802,6 +955,36 @@ Its own rule, or none to follow the general one.
 |---|---|---|
 | `rule` | [OwnRule](#ownrule) or null |  |
 
+### Over
+
+What a role is given over.
+
+With `"kind": "all"`: Every machine and the node itself.
+
+With `"kind": "machines"`
+
+| Field | Type | |
+|---|---|---|
+| `machines` | list of number | Required. |
+
+With `"kind": "tag"`: The machines with that tag, once somebody who gives access has accepted each one.
+
+| Field | Type | |
+|---|---|---|
+| `tag` | text | Required. |
+
+With `"kind": "network"`
+
+| Field | Type | |
+|---|---|---|
+| `network` | text | Required. |
+
+With `"kind": "location"`
+
+| Field | Type | |
+|---|---|---|
+| `location` | text or null | Required. Null for the data folder. It has to be written out. |
+
 ### OwnRule
 
 What one machine does differently.
@@ -824,6 +1007,47 @@ What one machine does differently.
 | `name` | text | Required. |
 | `fingerprint` | text | Required. SHA-256 of its certificate, in hexadecimal: this is its identity. |
 | `address` | text or null | Where it listens. Without one it can send machines to this node but not receive them. |
+
+### Permission
+
+One thing that a role may include.
+
+- `vm-view`
+- `vm-console`
+- `vm-terminal`
+- `vm-power`
+- `vm-snapshot`
+- `vm-backup`
+- `vm-configure`
+- `vm-delete`
+- `vm-delete-backups`
+- `vm-files`
+- `vm-put-back`
+- `vm-replicate`
+- `vm-start-anyway`
+- `vm-clone`
+- `vm-migrate`
+- `vm-create`
+- `vm-restore`
+- `network-use`
+- `storage-use`
+- `node-view`
+- `alerts-handle`
+- `backups-copy`
+- `backups-manage`
+- `images-manage`
+- `storage-manage`
+- `networks-manage`
+- `availability-manage`
+- `audit-view`
+
+### PersonChange
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `access` | [Access](#access) or null | The access of the user itself, only to look at what would change: it is saved with the user. |
+| `grants` | list of [Given](#given) or null | Null for the ones there are. |
 
 ### Plan
 
@@ -870,12 +1094,31 @@ What one machine does differently.
 | `protocol` | [Protocol](#protocol) |  |
 | `open` | yes or no | Also from other machines, not only from the node itself. |
 
+### ProjectChange
+
+| Field | Type | |
+|---|---|---|
+| `tag` | text | Required. |
+| `limits` | [ProjectLimits](#projectlimits) or null | Required. Null to take them away. |
+
+### ProjectLimits
+
+The most that the machines of a project have together. Null is without limit, and has to be written out.
+
+| Field | Type | |
+|---|---|---|
+| `machines` | number or null | Required. |
+| `cores` | number or null | Required. |
+| `memory_mib` | number or null | Required. |
+| `disk_gib` | number or null | Required. |
+
 ### Proof
 
 | Field | Type | |
 |---|---|---|
 | `password` | text |  |
 | `code` | text |  |
+| `passkey` | [Assertion](#assertion) or null | In the place of the code. |
 
 ### Protect
 
@@ -970,6 +1213,13 @@ Each role includes the ones before it.
 - `operator`
 - `administrator`
 
+### RoleChange
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `permissions` | list of [Permission](#permission) or null | Required. Null to delete it. |
+
 ### Rule
 
 | Field | Type | |
@@ -1049,7 +1299,7 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `autostart` | [Autostart](#autostart) or null |  |
 | `screen` | [Seen](#seen) |  |
 | `system` | [System](#system) | What it carries: Windows waits and keeps the time with less work if it knows where it is. |
-| `tags` | list of text | Words to find it and to group it with others. They give no permission. |
+| `tags` | list of text | Words to find it and to group it with others. One that gives access to people only counts once an administrator of everything accepts it for this machine. |
 | `note` | text | What whoever looks after it should know. |
 
 ### SharedChange
@@ -1187,3 +1437,16 @@ What system it carries, as far as its virtual processor has to know.
 - `rehearse`
 - `move`
 - `take`
+
+### Why
+
+About what: a machine, a network, a storage location, new machines of a project or, without any of them, the whole node.
+
+| Field | Type | |
+|---|---|---|
+| `user` | text | Required. |
+| `machine` | number or null |  |
+| `network` | text or null |  |
+| `location` | text or null |  |
+| `data_folder` | yes or no | Instead of `location`, for the folder where disks go by default. |
+| `project` | text or null |  |
