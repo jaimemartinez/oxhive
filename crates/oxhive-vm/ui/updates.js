@@ -6,7 +6,7 @@ import { off, onLinux } from "./steps.js";
 
 const UNDER_WAY = ["installing", "restarting", "undoing", "returning"];
 const STEP = { waiting: ["stopped", "Waiting"], running: ["busy", "Under way"], ok: ["running", "Done"], failed: ["failed", "Failed"] };
-const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
+const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-devices": "Devices for machines", "oxhive-shares": "Network drives", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
 
 /** The reasons begin with the name of a module, which a person knows by another one. */
 const said = (w) => (w ?? "").replace(/^[a-z-]+(?= )/, (m) => NAMES[m] ?? m);
@@ -99,10 +99,14 @@ export function updatesPage(N) {
   /** What the version before would not read, if it can be known. */
   function lost(version, u) {
     if (!u) return null;
+    return [asleep(version, u.suspended ?? []), unknown(version, u)].flat();
+  }
+  const asleep = (version, l) => (l.length ? [h("p", {}, `${l.length === 1 ? "This machine is suspended, and" : "These machines are suspended, and"} version ${version} does not know what that is. It would start ${l.length === 1 ? "it from its disks, and its" : "them from their disks, and their"} memory could not be used any more. Resume ${l.length === 1 ? "it" : "them"} first:`), h("ul", {}, l.map((m) => h("li", {}, `${m.name} (${m.id})`)))] : []);
+  function unknown(version, u) {
     if (!u.known) return h("p", {}, `Version ${version} does not say which settings of a machine it understands, so it cannot be known here. If a machine has one that is newer than it, the page may not open there until a version that knows it is back. The machines would go on running.`);
     if (!u.machines.length) return h("p", {}, `Version ${version} can read all the machines of this node.`);
     return [h("p", {}, `Version ${version} would not read ${u.machines.length === 1 ? "this machine" : "these machines"}, because of settings that are newer than it. What runs goes on running, but it could not be changed, started or backed up there until a newer version is back:`),
-      h("ul", {}, u.machines.map((m) => h("li", {}, `${m.name} (${m.id})`)))];
+      h("ul", {}, u.machines.map((m) => h("li", {}, `${m.name} (${m.id})`, m.suspended && h("small", {}, "It is also suspended, which that version does not know either. Its memory waits with it, and it goes on once a newer version is back"))))];
   }
   /** What the roles would not give there. */
   function less(version, u) {

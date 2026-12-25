@@ -53,17 +53,24 @@ What a read answers is described in words: it is built by hand, and has no type 
 | Route | | Needs | Sends | Answers |
 |---|---|---|---|---|
 | `GET /vms/{id}/metrics` | The use of the machine over a time: average and highest of each point, null if it was not measured | Viewer of the machine | `?` [Range](#range) | `200` |
+| `POST /vms/{id}/devices` | Give `device` to machine `id` | Administrator of the machine | [GivenDevice](#givendevice) | `202`, a task |
+| `PUT /vms/{id}/devices/{slot}` | Change whether machine `id` starts without its device `slot` | Administrator of the machine | [DeviceChange](#devicechange) | `204` |
+| `DELETE /vms/{id}/devices/{slot}` | Take device `slot` away from machine `id` | Administrator of the machine |  | `202`, a task |
 | `GET /vms` | The machines: settings, state and use | Viewer, with what they see |  | `200` |
 | `POST /vms` | Create machine `settings.name` | Administrator of all, or whoever may create machines in a project | [NewVm](#newvm) | `202`, a task |
 | `GET /vms/{id}` | A machine: settings, state and use | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}` | Configure machine `id` | Administrator of the machine | `?` [UpdateWhen](#updatewhen), [Settings](#settings) | `202`, a task |
 | `DELETE /vms/{id}` | Delete machine `id` | Administrator of the machine |  | `202`, a task |
-| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `start-menu`, `start-without-devices`, `stop`, `shutdown`, `reset`, `pause`, `suspend`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/trim` | Release the unused space of machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/clone` | Copy machine `id` to `name` | Administrator of all | [NewClone](#newclone) | `202`, a task |
 | `POST /vms/{id}/clone/cancel` | Cancel the copy of machine `id` | Administrator of the machine |  | `204` |
 | `GET /vms/{id}/folders` | The folders that this node shares, those that the machine wants, and what is missing | Administrator of all |  | `200` |
 | `PUT /vms/{id}/folders` | Give the machine these folders of the node, and no other. If it is running, from its next start | Administrator of all | [NewFolders](#newfolders) | `202`, a task |
+| `GET /vms/{id}/export` | What would stay behind if the machine were exported, and the export under way | Administrator of the machine |  | `200` |
+| `POST /vms/{id}/export` | Export machine `id` | Administrator of the machine | [NewExport](#newexport) | `202`, a task |
+| `GET /vms/{id}/export/file` | The file of the export, once it is ready. If the connection is cut, it can be asked for again | Administrator of the machine |  | `200` |
+| `POST /vms/{id}/export/cancel` | Cancel the export of machine `id` | Administrator of the machine |  | `204` |
 | `POST /vms/{id}/migrate` | Move machine `id` to `to` | Administrator of all | [Trip](#trip) | `202`, a task |
 | `POST /vms/{id}/migrate/check` | Whether the machine could move to another node, and what is against it | Administrator of all | [Target](#target) | `200` |
 | `POST /vms/{id}/migrate/cancel` | Cancel the migration of machine `id` | Administrator of all |  | `204` |
@@ -88,9 +95,11 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /vms/{id}/snapshot-rule` | The same for one machine, and when its last one was made and its next one will be | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}/snapshot-rule` | Give the machine a rule of its own, or none to follow the general one | Administrator of the machine | [OwnSnapshotRule](#ownsnapshotrule) | `202`, a task |
 | `POST /vms/{id}/snapshot-rule/preview` | The same for one machine | Administrator of the machine | [SnapshotRule](#snapshotrule) | `200` |
+| `GET /vms/{id}/memory` | Of a machine that runs, why it cannot be suspended. Of a suspended one, since when, what its memory takes up and why it cannot go on with it | Viewer of the machine |  | `200` |
+| `DELETE /vms/{id}/memory` | Forget the memory of a suspended machine: it will start from its disks, as after a power cut | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/snapshots` | Create snapshot `name` of machine `id` | Operator of the machine | [NewSnapshot](#newsnapshot) | `202`, a task |
 | `DELETE /vms/{id}/snapshots/{name}` | Delete snapshot `name` of machine `id` | Operator of the machine |  | `202`, a task |
-| `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine | `?` [Return](#return) | `202`, a task |
 | `POST /vms/{id}/backups` | Back up machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/backups/cancel` | Cancel the backup of machine `id` | Operator of the machine |  | `204` |
 | `PUT /vms/{id}/backups/policy` | Change how long the backups of machine `id` stay | Administrator of the machine | [OneRule](#onerule) | `202`, a task |
@@ -202,6 +211,12 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /imports/{name}` | Import the image `name` | Administrator of all | [NewImport](#newimport) | `202`, a task |
 | `DELETE /imports/{name}` | Delete the image `name` | Administrator of all |  | `204` |
 | `POST /imports/{name}/cancel` | Cancel the import of `name` | Administrator of all |  | `204` |
+| `POST /origins` | Connect to Proxmox VE, ESXi or vCenter, only to read. Answers with its machines or, if its certificate is not trusted, with the fingerprint that a person has to accept | Administrator of all. Not from another node | [NewOrigin](#neworigin) | `200` |
+| `GET /origins/{origin}` | Its machines, and those that are arriving. The connection is forgotten after half an hour without use | Administrator of all. Not from another node |  | `200` |
+| `DELETE /origins/{origin}` | Disconnect | Administrator of all. Not from another node |  | `204` |
+| `GET /origins/{origin}/machines/{machine}` | What a machine has there, what does not come and what will be different | Administrator of all. Not from another node |  | `200` |
+| `POST /origins/{origin}/machines/{machine}` | Bring it: its disks come from there, if it gives them, or from images that are already in this node, one for each | Administrator of all. Not from another node | [NewBring](#newbring) | `202`, a task |
+| `POST /origins/{origin}/machines/{machine}/cancel` | Stop bringing it | Administrator of all. Not from another node |  | `204` |
 | `GET /isos` | The ISO images | Viewer, with what they see |  | `200` |
 | `PUT /isos/{name}` | Upload the ISO `name` | Administrator of all | `?` [Published](#published), the file | `201` |
 | `DELETE /isos/{name}` | Delete the ISO `name` | Administrator of all |  | `204` |
@@ -260,6 +275,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /ha/maintenance/{node}/restart` | Let machine `machine` be shut down to empty node `node` | Administrator of all | [Restart](#restart) | `204` |
 | `GET /modules` | The modules, as the supervisor sees them | Viewer of all |  | `200` |
 | `GET /drives` | The drives of the node and how they are, with the reason when it is not known | Viewer of all |  | `200` |
+| `GET /devices` | The USB devices and the cards of the node: what each one is, where it is, the machine that has it, and why it cannot be given if it cannot | Administrator of all |  | `200` |
 | `GET /logs` | The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read | Administrator of all | `?` [Search](#search) | `200` |
 | `GET /logs/report` | A text with the state and the logs of the node to send to somebody, without passwords, names or addresses | Administrator of all |  | `200` |
 | `GET /updates` | The installed version of Oxhive, the one that is ready and the last update, step by step | Administrator of all |  | `200` |
@@ -445,6 +461,7 @@ Start together with the node.
 
 - `disk`: Disk first; if it is empty, the firmware moves on to the CD.
 - `cdrom`
+- `device`: The drives of the node that it was given, then the disks and the CD. It is only accepted if it has one.
 
 ### BoxAutostart
 
@@ -599,6 +616,12 @@ Where to copy the backups, as somebody writes it.
 |---|---|---|
 | `sure` | yes or no | Even if the system of the machine says that it is using it. |
 
+### DeviceChange
+
+| Field | Type | |
+|---|---|---|
+| `optional` | yes or no | Required. Start the machine also when it is not there. |
+
 ### DirectoryKind
 
 - `active`: Active Directory, or Samba in its place.
@@ -666,6 +689,12 @@ What to try, before saving it.
 | `value` | text or null | A secret is never given back: without a value, the one it had stays. |
 | `secret` | yes or no |  |
 
+### FileFormat
+
+- `ova`: The machine, for VMware, VirtualBox and others.
+- `qcow2`
+- `raw`
+
 ### Filter
 
 | Field | Type | |
@@ -708,6 +737,13 @@ A role over something.
 |---|---|---|
 | `role` | text | Required. `viewer`, `operator`, `administrator`, `user` (of networks and storage locations) or one of one's own. |
 | `on` | [Over](#over) | Required. |
+
+### GivenDevice
+
+| Field | Type | |
+|---|---|---|
+| `device` | text | Required. The `serial` of `GET /devices`, to know it in any port, or the `port`, to know it by where it is. |
+| `optional` | yes or no | Start the machine also when it is not there. Otherwise the start says that it is missing. |
 
 ### Grant
 
@@ -787,6 +823,11 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | `monthly` | number | Required. |
 | `yearly` | number | Required. |
 
+### Kind
+
+- `proxmox`
+- `vsphere`
+
 ### Leaving
 
 | Field | Type | |
@@ -864,6 +905,15 @@ With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may
 | `to` | text | Required. |
 | `services` | list of text | Required. |
 
+### NewBring
+
+| Field | Type | |
+|---|---|---|
+| `id` | number or null |  |
+| `name` | text or null |  |
+| `images` | list of text | Images already in this node, one for each disk and in its order. If empty, the platform gives them. |
+| `locations` | list of text or null |  |
+
 ### NewClone
 
 | Field | Type | |
@@ -908,6 +958,14 @@ What is asked for. Files are always chosen here, never by whoever asks.
 | `sum` | text or null | The SHA-256 or SHA-512 that its author published. |
 | `sums` | text or null | Or the address of the list that has it. |
 | `unchecked` | yes or no | Without any of them, it has to be said. |
+
+### NewExport
+
+| Field | Type | |
+|---|---|---|
+| `format` | [FileFormat](#fileformat) | Required. |
+| `disk` | number or null | In `qcow2` and `raw`, only this one. Without it, all of them: in a tar file if there are several. |
+| `uncompressed` | yes or no | In an OVA, without compressing: it is ready at once and takes longer to arrive. |
 
 ### NewFolders
 
@@ -983,6 +1041,16 @@ Whatever is absent comes from the image or, failing that, gets a common value.
 | `name` | text | Required. |
 | `path` | text or null | One of the two: a folder, or a pool of `GET /storage/pools`. |
 | `pool` | text or null |  |
+
+### NewOrigin
+
+| Field | Type | |
+|---|---|---|
+| `kind` | [Kind](#kind) | Required. |
+| `address` | text | Required. |
+| `user` | text | Required. |
+| `password` | text | Required. The password, or the secret of a token of Proxmox VE. It is not kept. |
+| `fingerprint` | text or null | SHA-256 of its certificate, if a person has looked at it there and it is that one. |
 
 ### NewPasskey
 
@@ -1063,6 +1131,7 @@ To create an encrypted repository where there is none. The recovery key is given
 | Field | Type | |
 |---|---|---|
 | `name` | text | Required. |
+| `memory` | yes or no | With its memory too, to return to it running. Only of a running machine. |
 
 ### NewToken
 
@@ -1198,6 +1267,7 @@ One thing that a role may include.
 - `vm-replicate`
 - `vm-start-anyway`
 - `vm-clone`
+- `vm-export`
 - `vm-migrate`
 - `vm-priority`
 - `folder-share`
@@ -1205,6 +1275,7 @@ One thing that a role may include.
 - `vm-restore`
 - `network-use`
 - `storage-use`
+- `devices-use`
 - `node-view`
 - `alerts-handle`
 - `backups-copy`
@@ -1398,6 +1469,12 @@ What a machine gets of its node when others want the same. It changes at any tim
 | `id` | number or null | Id of the new machine; by default the original one if it is free. |
 | `new_address` | yes or no | Gives it a network address of its own instead of the one it had. |
 | `locations` | list of text or null | One for all the disks or one for each; if empty, where they were. |
+
+### Return
+
+| Field | Type | |
+|---|---|---|
+| `memory` | yes or no | To the memory that it had too: it goes on running from that moment. |
 
 ### ReturnTo
 

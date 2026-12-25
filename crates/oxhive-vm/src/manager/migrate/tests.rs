@@ -966,6 +966,12 @@ fn the_prior_check_gives_every_reason() {
     // Written after a while in any machine that runs.
     std::fs::write(lab.a.dir().join("metrics.bin"), b"x").unwrap();
     assert_eq!(reasons(&lab.a, &node), "");
+    let e = lab.a.m().entry(VM).unwrap();
+    let without = e.vm();
+    lab.a.m().save(&e, crate::devices::with_a_device(&without)).unwrap();
+    assert_eq!(reasons(&lab.a, &node), "They stay in this node, and this machine has devices of this node: DataTraveler (drive). Take them away from it first\n");
+    assert!(lab.a.run(lab.a.m().migrate(VM, lab.trip())).unwrap_err().message.contains("DataTraveler"));
+    lab.a.m().save(&e, without).unwrap();
     std::fs::write(lab.a.data.join("iso/x.iso"), b"x").unwrap();
     std::fs::write(lab.a.dir().join("strange.img"), b"x").unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

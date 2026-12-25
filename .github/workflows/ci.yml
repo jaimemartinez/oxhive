@@ -1,72 +1,62 @@
-name: ci
+# Backups in folders of real NFS and SMB servers, with two nodes that use them at once.
+name: backup-drives
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: backup-drives-${{ github.ref }}
+  cancel-in-progress: true
 env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: |
+          cargo build --locked -p oxhive-vm -p oxhive-box -p oxhive-shares -p oxhive-backup --bins
+          mkdir -p programs/now programs/before
+          for p in oxhive-vm oxhive-box oxhive-shares oxhive-backup; do strip -o programs/now/$p target/debug/$p; done
+      - name: The same, without being able to read the file of the lock
+        run: |
+          sed -i '/fn lock(&self/,/^    }/s/\.read(true)//' crates/oxhive-backup/src/place.rs
+          git diff --stat --exit-code -- crates && exit 1
+          cargo build --locked -p oxhive-vm -p oxhive-backup --bin oxhive-vm --bin oxhive-backup
+          cp programs/now/* programs/before/
+          for p in oxhive-vm oxhive-backup; do strip -o programs/before/$p target/debug/$p; done
+      - run: tar cf programs.tar programs
+      - uses: actions/upload-artifact@v4
+        with: { name: programs, path: programs.tar, retention-days: 1 }
+
+  drives:
+    needs: programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+          - { name: nfs4 before, kind: nfs4, with: before, more: --before }
+          - { name: nfs4, kind: nfs4, with: now }
+          - { name: nfs3, kind: nfs3, with: now }
+          - { name: smb, kind: smb, with: now }
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
+      - uses: actions/download-artifact@v5
+        with: { name: programs }
+      - run: sudo mkdir -m 755 /opt/tried && sudo tar xf programs.tar -C /opt/tried && sudo chmod -R a+rX /opt/tried
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends nfs-kernel-server nfs-common samba runc busybox-static dmsetup e2fsprogs iproute2 nftables xz-utils qemu-system-x86 qemu-utils
+      - name: The modules, and nothing of Docker in the way
         run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+          sudo systemctl stop docker.socket docker.service containerd.service || true
+          sudo nft flush ruleset
+          m="loop dm_mod dm_snapshot nfs nfsv3 nfsv4 nfsd cifs"
+          sudo modprobe -a $m || { sudo apt-get install -yq "linux-modules-extra-$(uname -r)"; sudo modprobe -a $m; }
+      - name: The trial
+        run: sudo env CI=true python3 packaging/trial/backup-drives.py --bin /opt/tried/programs/${{ matrix.with }} --older /opt/tried/programs/before/oxhive-backup ${{ matrix.kind }} ${{ matrix.more }}

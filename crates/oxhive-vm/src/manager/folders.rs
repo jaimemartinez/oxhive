@@ -63,6 +63,17 @@ pub(super) fn options(memory_mib: u64, open: &[(String, PathBuf)]) -> Vec<String
     a
 }
 
+impl Vm {
+    /// What serves them has its own part of what they do, and QEMU cannot write it down with the rest.
+    pub(super) fn require_memory_without_folders(&self, given: &[Given]) -> Result<()> {
+        let wanted = self.settings.folders.iter().flatten().map(|f| f.name.as_str());
+        match given.iter().map(|g| g.name.as_str()).chain(wanted).next() {
+            None => Ok(()),
+            Some(name) => Err(Error::conflict(format!("It sees the folder {name} of this node, and what serves it keeps a part of its own, which would not come back with the memory. Take its folders away first, shut it down and start it again"))),
+        }
+    }
+}
+
 impl Entry {
     /// In words, for its page and the list.
     pub(super) fn folder_trouble(&self) -> Vec<String> {
@@ -324,6 +335,48 @@ mod tests {
         m.refresh(&e).await;
         let v = serde_json::to_value(m.view(100).unwrap()).unwrap();
         assert!(v["folder_trouble"][0].as_str().unwrap().contains("has ended") && v["status"] == "running", "{v}");
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn its_memory_is_not_kept_while_it_has_one() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        m.use_folders(pretend(&lab.1));
+        m.start(100).await.unwrap();
+        m.snapshot_with_memory(100, "before").await.unwrap();
+        let e = m.entry(100).unwrap();
+        let had = e.vm().settings;
+        // As if it had started with one.
+        let given = || {
+            e.runtime.write().unwrap().as_mut().unwrap().folders = vec![Given { name: "media".into(), id: "0123456789abcdef".into() }];
+            e.vm.write().unwrap().settings.folders = Some(vec![folder("media", false)]);
+        };
+        given();
+        for r in [m.suspend(100).await, m.snapshot_with_memory(100, "now").await] {
+            let why = r.unwrap_err().message;
+            assert!(why.contains("the folder media of this node") && why.contains("Take its folders away first"), "{why}");
+        }
+        assert!(m.memory_check(100).await.unwrap()["reasons"][0].as_str().unwrap().contains("folder media"));
+        // They are taken away from its next start, and until then it still has them.
+        m.set_folders(100, vec![]).await.unwrap();
+        assert!(e.vm().next.is_some() && m.suspend(100).await.is_err());
+        assert!(e.runtime().is_some() && !e.is_suspended() && !m.vm_dir(100).join("memory").exists() && !m.vm_dir(100).join("moments/now").exists());
+        // Only the disks, yes.
+        m.snapshot_create(100, "disks").await.unwrap();
+        // One of when it had none goes back to a machine without them, which gets them when it starts from zero.
+        m.set_folders(100, vec![folder("media", false)]).await.unwrap();
+        assert!(e.vm().next.is_none());
+        m.snapshot_return(100, "before").await.unwrap();
+        assert_eq!((e.vm().settings, e.runtime().unwrap().folders), (had.clone(), vec![]));
+        assert_eq!(e.vm().next.unwrap().folders, Some(vec![folder("media", false)]));
+        // Given to one that is suspended, they wait too, and it goes on.
+        m.set_folders(100, vec![]).await.unwrap();
+        m.suspend(100).await.unwrap();
+        m.set_folders(100, vec![folder("in", true)]).await.unwrap();
+        assert!(e.vm().settings == had && e.vm().next.unwrap().folders.is_some());
+        m.start(100).await.unwrap();
+        assert!(e.went_on().is_some() && e.vm().settings == had && e.vm().next.is_some());
         lab.end().await;
     }
 

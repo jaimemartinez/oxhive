@@ -36,9 +36,9 @@ It is said in the same place where they are chosen.
 | Moving it while it runs | Refused. Shut down, it can move, and in the other node its folders have to be accepted |
 | High availability | A machine with folders cannot be protected, and a protected one cannot have them |
 | More memory without restarting | From the next start |
-| Snapshots and backups | They work, without what is in the folders. |
-
-Snapshots here never have the memory of the machine, so nothing is lost there.
+| Suspending it, and snapshots with its memory | Refused: `virtiofsd` keeps a part of its own (what is open), and QEMU cannot write it down with the memory. Its folders are taken away first, and it is shut down and started |
+| Going back to a snapshot with memory of when it had none | It works. It goes on without them, and has them again when it starts from zero |
+| Snapshots of the disks, and backups | They work, without what is in the folders. An export says it too |
 
 ## How it is confined
 

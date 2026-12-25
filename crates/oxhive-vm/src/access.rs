@@ -40,6 +40,7 @@ pub enum Permission {
     VmReplicate,
     VmStartAnyway,
     VmClone,
+    VmExport,
     VmMigrate,
     VmPriority,
     FolderShare,
@@ -47,6 +48,7 @@ pub enum Permission {
     VmRestore,
     NetworkUse,
     StorageUse,
+    DevicesUse,
     NodeView,
     AlertsHandle,
     BackupsCopy,
@@ -93,7 +95,7 @@ pub struct About {
 pub const CATALOGUE: &[About] = &[
     About { permission: VmView, of: Of::Machine, least: Viewer, text: "See machines, containers and their backups", routes: &[
         ("GET", "/node"), ("GET", "/history"), ("GET", "/metrics"), ("GET", "/vms"), ("GET", "/vms/{id}"), ("GET", "/vms/{id}/metrics"), ("GET", "/vms/{id}/links"),
-        ("GET", "/vms/{id}/snapshots"), ("GET", "/vms/{id}/snapshot-rule"), ("GET", "/snapshot-rule"), ("GET", "/backups"), ("GET", "/storage"), ("GET", "/networks"), ("GET", "/isos"), ("GET", "/containers"), ("GET", "/containers/{id}"), ("GET", "/containers/{id}/metrics"), ("GET", "/tasks"), ("GET", "/tasks/{id}"), ("GET", "/projects"),
+        ("GET", "/vms/{id}/snapshots"), ("GET", "/vms/{id}/snapshot-rule"), ("GET", "/vms/{id}/memory"), ("GET", "/snapshot-rule"), ("GET", "/backups"), ("GET", "/storage"), ("GET", "/networks"), ("GET", "/isos"), ("GET", "/containers"), ("GET", "/containers/{id}"), ("GET", "/containers/{id}/metrics"), ("GET", "/tasks"), ("GET", "/tasks/{id}"), ("GET", "/projects"),
     ] },
     About { permission: VmConsole, of: Of::Machine, least: Operator, text: "Use the console, and read what containers write", routes: &[
         ("GET", "/vms/{id}/screen"), ("GET", "/vms/{id}/console"), ("GET", "/vms/{id}/serial"), ("POST", "/vms/{id}/input"), ("GET", "/backups/{backup}/trial/screen"), ("GET", "/containers/{id}/logs"),
@@ -104,7 +106,7 @@ pub const CATALOGUE: &[About] = &[
     About { permission: VmTerminal, of: Of::Machine, least: Operator, text: "Open a terminal inside containers, without a password", routes: &[
         ("POST", "/containers/{id}/terminal"), ("GET", "/containers/{id}/terminal/{term}"), ("POST", "/containers/{id}/terminal/{term}"), ("PUT", "/containers/{id}/terminal/{term}"), ("DELETE", "/containers/{id}/terminal/{term}"),
     ] },
-    About { permission: VmPower, of: Of::Machine, least: Operator, text: "Start, stop and pause", routes: &[("POST", "/vms/{id}/power/{action}"), ("POST", "/vms/{id}/trim"), ("POST", "/containers/{id}/power/{action}")] },
+    About { permission: VmPower, of: Of::Machine, least: Operator, text: "Start, stop and pause", routes: &[("POST", "/vms/{id}/power/{action}"), ("DELETE", "/vms/{id}/memory"), ("POST", "/vms/{id}/trim"), ("POST", "/containers/{id}/power/{action}")] },
     About { permission: VmSnapshot, of: Of::Machine, least: Operator, text: "Make, restore and delete snapshots", routes: &[
         ("POST", "/vms/{id}/snapshots"), ("DELETE", "/vms/{id}/snapshots/{name}"), ("POST", "/vms/{id}/snapshots/{name}/rollback"),
         ("POST", "/containers/{id}/snapshots"), ("DELETE", "/containers/{id}/snapshots/{name}"), ("POST", "/containers/{id}/snapshots/{name}/rollback"),
@@ -121,7 +123,7 @@ pub const CATALOGUE: &[About] = &[
         ("PUT", "/vms/{id}"), ("PUT", "/vms/{id}/template"), ("PUT", "/vms/{id}/guest"), ("PUT", "/vms/{id}/security"), ("POST", "/vms/{id}/disks"), ("PUT", "/vms/{id}/snapshot-rule"), ("POST", "/vms/{id}/snapshot-rule/preview"),
         ("POST", "/vms/{id}/disks/{index}/resize"), ("POST", "/vms/{id}/disks/{index}/move"), ("POST", "/vms/{id}/disks/{index}/bus"), ("POST", "/vms/{id}/disks/{index}/detach"),
         ("POST", "/vms/{id}/detached/{index}/attach"), ("DELETE", "/vms/{id}/detached/{index}"), ("POST", "/vms/{id}/changes/check"), ("PUT", "/vms/{id}/disc"),
-        ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/connect"), ("PUT", "/containers/{id}"),
+        ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/devices"), ("PUT", "/vms/{id}/devices/{slot}"), ("DELETE", "/vms/{id}/devices/{slot}"), ("POST", "/vms/{id}/connect"), ("PUT", "/containers/{id}"),
     ] },
     About { permission: VmDelete, of: Of::Machine, least: Administrator, text: "Delete machines and containers", routes: &[("DELETE", "/vms/{id}"), ("DELETE", "/containers/{id}")] },
     About { permission: VmDeleteBackups, of: Of::Machine, least: Administrator, text: "Delete backups, protect them and decide how long they stay", routes: &[
@@ -133,6 +135,10 @@ pub const CATALOGUE: &[About] = &[
     About { permission: VmReplicate, of: Of::Machine, least: Administrator, text: "Copy a machine to the other site all the time, or stop", routes: &[("PUT", "/vms/{id}/replica"), ("DELETE", "/vms/{id}/replica")] },
     // Not with the power: with two of them running, one loses its data.
     About { permission: VmStartAnyway, of: Of::Machine, least: Administrator, text: "Start a machine that another site could be running", routes: &[("POST", "/vms/{id}/start-anyway")] },
+    // Not with changing it: this takes everything that is in it out of here.
+    About { permission: VmExport, of: Of::Machine, least: Administrator, text: "Download machines and their disks", routes: &[
+        ("GET", "/vms/{id}/export"), ("POST", "/vms/{id}/export"), ("GET", "/vms/{id}/export/file"), ("POST", "/vms/{id}/export/cancel"),
+    ] },
     About { permission: VmClone, of: Of::Node, least: Administrator, text: "Copy machines and containers", routes: &[("POST", "/vms/{id}/clone"), ("POST", "/vms/{id}/clone/cancel"), ("POST", "/containers/{id}/copy")] },
     About { permission: VmMigrate, of: Of::Node, least: Administrator, text: "Move machines to other nodes", routes: &[
         ("POST", "/vms/{id}/migrate"), ("POST", "/vms/{id}/migrate/check"), ("POST", "/vms/{id}/migrate/cancel"), ("POST", "/moves/{id}/decide"),
@@ -147,6 +153,8 @@ pub const CATALOGUE: &[About] = &[
     ] },
     About { permission: NetworkUse, of: Of::Network, least: Administrator, text: "Connect machines to a network", routes: &[] },
     About { permission: StorageUse, of: Of::Location, least: Administrator, text: "Put disks in a storage location", routes: &[] },
+    // With one goes what is in it, and the node loses it: not for whoever only has some machines.
+    About { permission: DevicesUse, of: Of::Node, least: Administrator, text: "Give devices of the node to machines", routes: &[("GET", "/devices")] },
     About { permission: NodeView, of: Of::Node, least: Viewer, text: "See the node, its alerts, its costs and every machine", routes: &[
         ("GET", "/node/metrics"), ("GET", "/cluster"), ("GET", "/ha"), ("POST", "/networks/explain"), ("GET", "/networks/talks"), ("GET", "/networks/shared"), ("GET", "/modules"), ("GET", "/drives"), ("GET", "/alerts"),
         ("GET", "/containers/status"), ("GET", "/containers/images"), ("GET", "/containers/volumes"), ("GET", "/nodes"), ("GET", "/backups/copy"), ("GET", "/advice"), ("GET", "/advice/costs"), ("GET", "/advice/report"), ("POST", "/advice/what-if"),

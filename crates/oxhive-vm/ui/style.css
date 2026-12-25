@@ -136,6 +136,9 @@ main.loading { visibility: hidden; }
 .head p { margin-top: 2px; }
 .line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .tools { display: flex; gap: 6px; }
+@media (max-width: 760px) { .head .tools { flex-wrap: wrap; } }
+.panel .fetch { margin: 8px 0; }
+h2.gap { margin: 24px 0 8px; }
 td .tools { justify-content: flex-end; }
 .only-narrow .tools { flex-wrap: wrap; justify-content: flex-start; gap: 0 12px; }
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 28px; margin: 18px 0 6px; }
@@ -457,7 +460,7 @@ tr.within .origin { display: none; }
   label, .row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .hints, .picks { padding-left: 0; }
 }
-@media (max-width: 360px) { td, th { padding-inline: 5px; } .head .tools { flex-wrap: wrap; } }
+@media (max-width: 360px) { td, th { padding-inline: 5px; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
 
 /* Users */

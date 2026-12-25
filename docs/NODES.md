@@ -86,7 +86,7 @@ change the version; changing what the headers mean does.
 
 Cookies, authorization and the rest of the headers of the browser are not passed on. Of the answer
 only the status, the type and the body are, and only if it is JSON, a PNG image or the text for Prometheus: nothing that a node
-answers runs in the page of another. The exported audit log is the exception, always as a file to keep.
+answers runs in the page of another. The exported audit log and the files of backups and [exports](EXPORT.md) are the exception, always as a file to keep.
 
 | Limit | |
 |---|---|

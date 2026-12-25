@@ -100,6 +100,7 @@ pub(super) enum Work {
 #[derive(Clone, Debug)]
 pub(super) struct Moment {
     pub(super) name: String,
+    /// That of the first disk, as in `Manager::snapshots`: the machine is stopped, but each disk writes its own date.
     pub(super) created: u64,
     pub(super) whole: bool,
 }
@@ -232,8 +233,7 @@ impl Manager {
         }
         let mut all: BTreeMap<String, (u64, usize)> = BTreeMap::new();
         for s in lists.into_iter().flatten() {
-            let m = all.entry(s.name).or_default();
-            *m = (m.0.max(s.created), m.1 + 1);
+            all.entry(s.name).or_insert((s.created, 0)).1 += 1;
         }
         Ok(all.into_iter().map(|(name, (created, on))| Moment { name, created, whole: on == vm.disks.len() }).collect())
     }
@@ -353,7 +353,7 @@ impl Manager {
         go.truncate(enough.map_or(go.len(), |n| n + 1));
         let freed = freed.map(|f| go.len().checked_sub(1).map_or(0, |n| f[n]));
         if old.is_none() {
-            eprintln!("Warning: no automatic snapshot of machine {} is made until there is room: only {} GiB are free in {place}", vm.id, free >> 30);
+            eprintln!("Warning: no automatic snapshot of machine {} is made until there is room: only {:.1} GiB are free in {place}", vm.id, free as f64 / (1u64 << 30) as f64);
         }
         let w = Waiting { since: old.map_or_else(now, |o| o.0.since), place, free, go, freed, enough: enough.is_some(), by_hand };
         self.snaps.waiting.lock().unwrap().insert(uid.into(), (w, Instant::now()));
@@ -491,6 +491,25 @@ mod tests {
         let e = m.entry(100).unwrap();
         let uid = m.identify(&e).unwrap();
         (e, uid)
+    }
+
+    /// Its disks may get to it in different seconds, and everybody has to give it the same date.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_has_one_date_whatever_its_disks_say() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        let (e, uid) = entry(m).await;
+        let name = automatic_name(&uid, now());
+        for d in m.drives(&e.vm()).await.unwrap() {
+            m.snapshot_cmd("-c", &name, &d.path).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+        }
+        let shown = m.snapshots(100).await.unwrap()[0].created;
+        assert_eq!(m.moments(&e).await.unwrap().iter().map(|x| (x.created, x.whole)).collect::<Vec<_>>(), [(shown, true)]);
+        assert_eq!(m.last_automatic(&e).await.unwrap(), Some(shown));
+        m.start(100).await.unwrap();
+        assert_eq!((m.snapshots(100).await.unwrap()[0].created, m.moments(&e).await.unwrap()[0].created), (shown, shown));
+        lab.end().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -20,6 +20,8 @@ Each module has a `name`, a `command` and, if needed, `args`, `env` and `health_
   every `failed_retry_secs`. After `reset_after_secs` of good health, the past is forgotten.
   Any exit we did not ask for counts as a failure, even with code 0.
 - **Hangs.** If `health_url` stops returning `200` several times in a row, it is restarted.
+  While the whole server is stopped waiting for memory (Linux, `/proc/pressure/memory`) it is given up to five
+  minutes: a new process would not answer either.
 - **Stop.** `--supervised` is added at launch; stopping means closing standard input. After
   `stop_grace_secs` only that process is killed, never its children: VMs keep running.
   A second copy is never started while the first is still alive.

@@ -130,6 +130,7 @@ impl Manager {
         let e = self.entry(id)?;
         let op = self.turn_of(&e).await?;
         e.require_idle()?;
+        e.require_awake()?;
         self.require_unlinked(id)?;
         self.require_unshared(&e)?;
         self.release(&e).await?;
@@ -233,6 +234,9 @@ impl Manager {
         let gone = self.probe(pid).is_none();
         let settled = self.settle_disk_move(e).await;
         let moved = e.vm().disks[index].place == new.place;
+        if moved {
+            self.note_moved(e, index).await;
+        }
         match (finished, settled) {
             (Err(_), Ok(())) if moved => Ok(()),
             (Err(_), _) if busy.cancelled() => Err(Error::conflict(GIVEN_UP)),
@@ -242,6 +246,15 @@ impl Manager {
             (Ok(()), Ok(())) if moved => Ok(()),
             (Ok(()), Ok(())) => Err(anyhow::anyhow!("QEMU did not switch to the new disk, so it stays where it was").into()),
         }
+    }
+
+    /// If it was paused because of its disk, what QEMU says of it until it is resumed is of the place it had.
+    async fn note_moved(&self, e: &Entry, index: usize) {
+        self.refresh(e).await;
+        if let Some(p) = e.problem.lock().unwrap().as_mut() {
+            p.moved.push(e.vm().number(index));
+        }
+        self.refresh(e).await;
     }
 
     async fn begin_mirror(&self, e: &Entry, index: usize, source: &Path, new: &storage::NewFile) -> Result<Moving> {
@@ -851,6 +864,11 @@ mod tests {
         m.move_disk(100, 0, to(A)).await.unwrap();
         d.one_file(0, true).await;
         assert_eq!(e.qmp("query-status", None).await.unwrap()["status"], "io-error");
+        for _ in 0..2 {
+            let v = view();
+            assert!(v["status"] == "paused" && v["problem"].as_str().unwrap().contains("disk 0 is already in its new place, location a"), "{v}");
+            m.refresh(&e).await;
+        }
         m.command(100, "cont").await.unwrap();
         assert_eq!((view()["status"].as_str(), &view()["problem"]), (Some("running"), &Value::Null));
         until_written(&m, SECTORS).await;
