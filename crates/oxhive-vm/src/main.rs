@@ -101,12 +101,6 @@ enum Cmd {
         /// Where oxhive-volumes serves the VM manager, for disks on LVM or ZFS volumes
         #[arg(long, env = "OXHIVE_VOLUMES", default_value = "/run/oxhive-volumes/vm.sock")]
         volumes: PathBuf,
-        /// Where oxhive-shares serves the VM manager: connecting network drives
-        #[arg(long, env = "OXHIVE_SHARES", default_value = "/run/oxhive-shares/vm.sock")]
-        shares: PathBuf,
-        /// Where oxhive-folders serves the VM manager, for folders of the node inside the machines
-        #[arg(long, env = "OXHIVE_FOLDERS", default_value = "/run/oxhive-folders/vm.sock")]
-        folders: PathBuf,
         /// Where oxhive-node serves the VM manager: the health of the drives and the messages of the services
         #[arg(long, env = "OXHIVE_NODE_SERVICE", default_value = "/run/oxhive-node/vm.sock")]
         node_service: PathBuf,
@@ -343,7 +337,7 @@ async fn serve(cli: Cli) -> Result<()> {
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, shares, folders, node_service, update_service, boxes, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, node_service, update_service, boxes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             let authority = https_acme.map(|a| tls::acme::Authority::new(&a, https_acme_agree, https_acme_mail, https_acme_ca.as_deref(), https_acme_http, &https_name)).transpose()?;
@@ -364,8 +358,6 @@ async fn serve(cli: Cli) -> Result<()> {
                 Err(_) => Net::Socket(net.into()),
             });
             manager.use_volumes(volumes);
-            manager.use_shares(shares);
-            manager.use_folders(folders);
             manager.use_node_service(node_service);
             manager.use_update_service(update_service);
             manager.use_boxes(boxes);

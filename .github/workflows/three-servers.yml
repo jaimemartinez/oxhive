@@ -1,0 +1,87 @@
+# The replicated store in three separate servers that lose their power: see crates/oxhive-store/tests/real/three_servers.py.
+# The end of the branch chooses the jobs, by their names below and with dots between them: test/three-servers-control.writing
+# runs two, and test/three-servers all.
+name: three servers
+on:
+  push:
+    branches: ['test/three-servers**']
+permissions:
+  contents: read
+concurrency:
+  group: three-servers-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RUST: 1.100.1
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      jobs: ${{ steps.choose.outputs.jobs }}
+    steps:
+      - id: choose
+        run: |
+          python3 - "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT" <<'END'
+          import json, sys
+          jobs = {
+              "control": "'nobody keeps'",
+              "writing": "writing twice",
+              "disks": "snapshot growing creating",
+              "backup": "backup",
+              "moving": "'moving out' 'moving in'",
+              "migrating": "migrating",
+              "completing": "completing 'without one'",
+              "elsewhere": "elsewhere",
+              "full": "full",
+              "liar": "liar",
+              "founding": "'creating the location'",
+              "importing": "importing",
+              "scrubbing": "scrubbing",
+              "replacingnew": "'replacing, the new one'",
+              "replacingits": "'replacing, its server'",
+              "replacingall": "'replacing, all'",
+              "page": "page",
+              "broughtback": "'brought back'",
+              "givenup": "'given up'",
+          }
+          asked = [x for x in sys.argv[1].removeprefix("test/three-servers").strip("-").split(".") if x]
+          assert set(asked) <= set(jobs), f"{asked}: the jobs are {list(jobs)}"
+          print("jobs=" + json.dumps([{"name": n, "steps": s} for n, s in jobs.items() if not asked or n in asked]))
+          END
+      - uses: actions/checkout@v5
+      - run: |
+          rustup toolchain install $RUST --profile minimal && rustup default $RUST
+          cargo build --release --locked
+          packaging/build-deb.sh
+          mv target/deb/oxhive_*.deb target/deb/oxhive.deb
+      - uses: actions/upload-artifact@v4
+        with: { name: package, path: target/deb/oxhive.deb, retention-days: 3 }
+  trial:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.package.outputs.jobs) }}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: package }
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils genisoimage nftables && df -h / /mnt && free -m
+      - name: The image of Debian
+        run: |
+          cd /var/tmp
+          at=https://cloud.debian.org/images/cloud/trixie/latest
+          curl -fsSLO --retry 5 "$at/debian-13-generic-amd64.qcow2"
+          curl -fsSL --retry 5 "$at/SHA512SUMS" | grep ' debian-13-generic-amd64.qcow2$' | sha512sum -c
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - run: sudo env "PATH=$PATH" "SHOTS=$PWD/shots" python3 crates/oxhive-store/tests/real/three_servers.py oxhive.deb /var/tmp/debian-13-generic-amd64.qcow2 ${{ matrix.steps }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && contains(fromJSON('["page", "broughtback", "givenup"]'), matrix.name) }}
+        with: { name: "pictures-${{ matrix.name }}", path: shots, retention-days: 7 }
+      - name: What each server said
+        if: failure()
+        run: sudo sh -c 'cd /var/tmp/oxhive-servers && for f in */qemu.log */serial.log */logs/*; do echo "==== $f"; tail -n 60 "$f" | grep -v "Password:"; done'

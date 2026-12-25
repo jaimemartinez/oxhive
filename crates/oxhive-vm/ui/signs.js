@@ -7,6 +7,7 @@ import { alertSigns, placeOf } from "./alerts.js";
 import { backupSigns } from "./backups.js";
 import { cure, storageSigns } from "./storage.js";
 import { reached } from "./nodes.js";
+import { replicatedSigns } from "./replicated.js";
 import { shortForSecure } from "./security.js";
 import { actions } from "./machines.js";
 import { PAGES } from "./pages.js";
@@ -22,7 +23,6 @@ function machineSigns(N) {
     if (v.unread) return [one("bad", `${name} cannot be read`, `${v.unread.why}. ${v.unread.cure}.`)];
     if (v.problem) return [one("bad", `${name} is paused by an error`, v.problem.replace(/^Paused: ./, (x) => x.at(-1).toUpperCase()), cure(v) ?? a.start)];
     if (v.tpm_lost) return [one("warn", `The TPM of ${name} stopped`, "Restart the machine to have it back.", a.reboot)];
-    if (v.folder_trouble?.length) return [one("warn", `${name} has lost a folder of the node, or it does not answer`, `${v.folder_trouble.join(". ")}.`)];
     const short = shortForSecure(v.settings);
     if (short) return [one("warn", `${name} has too little memory for Secure Boot`, `${short} Give it more in its settings.`)];
     return [];
@@ -52,11 +52,12 @@ export function signsOf(N) {
     const from = (fn) => { try { return fn(); } catch (e) { console.error(e); return []; } };
     // Of another node, its own page may have read something newer.
     const known = N.base && !N.slow ? Object.assign(Object.create(N), Object.fromEntries(Object.entries(N.health ?? {}).filter(([, v]) => v))) : N;
-    const own = [...from(() => machineSigns(N)), ...(everywhere() ? [() => nodeSigns(known), () => storageSigns(known), () => alertSigns(known)].flatMap(from) : []), ...from(() => backupSigns(known)),
+    const own = [...from(() => machineSigns(N)), ...(everywhere() ? [() => nodeSigns(known), () => storageSigns(known), () => alertSigns(known)].flatMap(from) : []), ...from(() => backupSigns(known)), ...from(() => replicatedSigns(known)),
       ...PAGES.flatMap((p) => (p.sign && p.needs(N) ? from(() => [p.sign(N)].flat().filter(Boolean).map((s) => ({ key: p.path, path: p.path, act: { label: "Open", href: `${N.link}${p.path}` }, ...s }))) : []))];
     // The alerts tell again what is already here, with less to do about it.
     const SAME = { audit: "audit", module: "services", backup_store: "backups" };
-    const twin = (s) => s.alert && own.find((x) => !x.alert && (x.place !== undefined ? x.place === placeOf(s.alert) : x.key === SAME[s.alert.split(":")[0]]));
+    const same = (key) => (key.startsWith("copies_") ? key.replace(/^.*:(location-)?/, "replicated:") : SAME[key.split(":")[0]]);
+    const twin = (s) => s.alert && own.find((x) => !x.alert && (x.place !== undefined ? x.place === placeOf(s.alert) : x.key === same(s.alert)));
     // What stays counts for both pages, and is as bad as either says.
     for (const s of own) { const t = twin(s); if (t) { t.told = true; if (s.level === "bad") t.level = "bad"; } }
     return own.filter((s) => !twin(s)).map((s) => Object.assign(s, { home: N, id: `${N.base}${s.key}` })).sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level));

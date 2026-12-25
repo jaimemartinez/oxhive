@@ -238,6 +238,8 @@ enum Ask {
         tpm: u64,
     },
     Ping,
+    /// As much work as taking its replicated disks.
+    Rehearse,
     /// Puts on disk what has been copied so far. The last one closes the disks to the source.
     Flush { last: bool },
     /// Everything that is slow to record is recorded now, while the machine still runs.
@@ -826,6 +828,8 @@ struct Terms {
     pause: f64,
     /// Whether the machine may be slowed down.
     slow: bool,
+    /// What its replicated disks take, if it has any.
+    hand: Option<stay::Handing>,
 }
 
 /// Notices that something stopped getting smaller.
@@ -1232,7 +1236,7 @@ impl Manager {
             // One based on another image is copied whole.
             let whole = image.get("backing-filename").is_some();
             // QEMU does not know what a volume takes up.
-            let volume = self.disk_file(&e.vm(), i).ok().filter(|p| storage::is_volume(p));
+            let volume = self.disk_file(&e.vm(), i).ok().filter(|p| storage::is_fixed(p));
             let used = if let Some(p) = volume { self.stored(&p).await.ok() } else { image["actual-size"].as_u64() };
             offer.used += used.filter(|_| !whole).unwrap_or(size);
             offer.disks.push(size);
@@ -1505,13 +1509,12 @@ impl Manager {
     /// what is new in it.
     async fn unknown_there(&self, peer: &Peer, mut offer: Offer) -> Option<String> {
         let whole = offer.clone();
-        let (mut windows, mut limits, mut folders) = (false, false, false);
+        let (mut windows, mut limits) = (false, false);
         for s in std::iter::once(&mut offer.vm.settings).chain(offer.vm.next.as_mut()) {
             windows |= !std::mem::take(&mut s.system).is_other();
             limits |= s.resources.take().is_some();
-            folders |= s.folders.take().is_some();
         }
-        let new: Vec<_> = [(windows, "machines for Windows"), (limits, "priorities nor limits"), (folders, "folders of the node")].into_iter().filter(|n| n.0).map(|n| n.1).collect();
+        let new: Vec<_> = [(windows, "machines for Windows"), (limits, "priorities nor limits")].into_iter().filter(|n| n.0).map(|n| n.1).collect();
         if new.is_empty() {
             return None;
         }
@@ -1705,6 +1708,8 @@ impl Manager {
             m.ask(&mut link, Ask::Flush { last: false }, Duration::from_secs(600)).await?;
         }
 
+        let pause = trip.pause_ms.unwrap_or(SHORT) as f64;
+        let hand = self.can_hand(m, &mut link, pause, patience).await?;
         let mut stopped = None;
         let mut steps = Steps::new();
         if r.live {
@@ -1719,10 +1724,7 @@ impl Manager {
         }
         // Nobody may switch it off or resume it from here on.
         let _op = if r.resume {
-            let (op, since) = {
-                let terms = Terms { limit, patience, pause: trip.pause_ms.unwrap_or(SHORT) as f64, slow: !trip.never_slow };
-                self.approach(e, m, &engine, &mut link, &mut beat, terms).await?
-            };
+            let (op, since) = self.approach(e, m, &engine, &mut link, &mut beat, Terms { limit, patience, pause, slow: !trip.never_slow, hand }).await?;
             (stopped, steps.last) = (Some(since), since);
             op
         } else {
@@ -1861,7 +1863,7 @@ impl Manager {
 
     /// Stops the machine at a good moment, with everything slow already done: a slow disk takes
     /// longer to record a decision than the machine should be stopped. Returns since when.
-    async fn approach<'a>(&self, e: &'a Entry, m: &Move, engine: &Engine, link: &mut Link, beat: &mut Instant, Terms { limit, patience, pause, slow }: Terms) -> anyhow::Result<(tokio::sync::MutexGuard<'a, ()>, Instant)> {
+    async fn approach<'a>(&self, e: &'a Entry, m: &Move, engine: &Engine, link: &mut Link, beat: &mut Instant, Terms { limit, patience, pause, slow, mut hand }: Terms) -> anyhow::Result<(tokio::sync::MutexGuard<'a, ()>, Instant)> {
         let mut vm = e.vm();
         let stays = m.record().stays;
         let count = if stays { 0 } else { vm.disks.len() };
@@ -1962,7 +1964,13 @@ impl Manager {
             // Nearly everything is there already: whoever takes longer than this does not answer.
             // The promise, as late as possible: if both nodes lost their power after this, a person would have to decide.
             let promise = async { if promised { Ok(()) } else { self.promise(m).await } };
-            let (_, theirs, ready) = tokio::join!(ours, m.ask(link, if stays { Ask::Ping } else { Ask::Flush { last: false } }, SWITCH), promise);
+            let theirs = async {
+                match hand.as_mut() {
+                    Some(h) => self.rehearse(h, m, link).await,
+                    None => m.ask(link, if stays { Ask::Ping } else { Ask::Flush { last: false } }, SWITCH).await.map(drop),
+                }
+            };
+            let (_, theirs, ready) = tokio::join!(ours, theirs, promise);
             theirs?;
             ready?;
             if !std::mem::replace(&mut promised, true) {
@@ -1974,7 +1982,14 @@ impl Manager {
             flushed = from;
             let left: u64 = engine.mirrors(count).await?.iter().map(|j| j["total-progress"].as_u64().unwrap_or(0).saturating_sub(j["current-progress"].as_u64().unwrap_or(0))).sum();
             let memory = memory + changed / speed * t.elapsed().as_secs_f64() / looked.elapsed().as_secs_f64().max(1e-3);
-            let expected = FIXED + memory + pace.expect(now.saturating_sub(from) + left);
+            if let Some(h) = hand.as_mut()
+                && let Some(why) = h.wait(pause - FIXED, patience)?
+            {
+                m.note(why);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            let expected = FIXED + memory + hand.as_ref().map_or_else(|| pace.expect(now.saturating_sub(from) + left), stay::Handing::takes);
             if expected > allowed {
                 watch.see(expected as u64, "disks or its memory")?;
                 if slow {
@@ -2329,6 +2344,7 @@ impl Manager {
         let r = m.record();
         match (r.stage, here) {
             (Promised | HandedOver, true) if r.stays => {
+                self.keep_replicated(&self.entry(r.vm.id)?.vm()).await?;
                 self.keep_stale(&m).await?;
                 return Ok("The machine stays on this node, switched off: it may have run on the other one, and its disks are the same".into());
             }
@@ -2553,6 +2569,9 @@ impl Manager {
         if offer.stays.is_some() {
             vm.disks = self.places_here(&offer).await.map_err(plain)?;
             self.mark(&m, |r| r.vm.disks = vm.disks.clone())?;
+            if live.is_some() {
+                self.follow_replicated(&vm, &m.record().id).await.map_err(plain)?;
+            }
         }
         for (i, size) in offer.disks.iter().enumerate().filter(|_| offer.stays.is_none()) {
             // Wherever they were. It waits if a file with that name is being cleaned.
@@ -2560,6 +2579,9 @@ impl Manager {
             vm.disks[i].place = new.place.clone();
             self.mark(&m, |r| r.vm.disks[i].place = new.place.clone())?;
             self.create_image(&new.path, Some(*size), None).await.map_err(plain)?;
+            if live.is_some() {
+                self.open_one(&new.path).await.map_err(plain)?;
+            }
             images.push(new.path.clone());
         }
         if !vars.is_empty() {
@@ -2644,7 +2666,7 @@ impl Manager {
         cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm));
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat, folders: vec![] };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat };
         if let Err(e) = self.mark(m, |r| r.runtime = Some(rt.clone())) {
             let _ = child.kill().await;
             return Err(e);
@@ -2692,6 +2714,7 @@ impl Manager {
             Ok(vm)
         };
         match q {
+            Ask::Rehearse => self.rehearse_replicated(&r.vm).await.map_err(plain)?,
             Ask::Flush { last } => {
                 let (address, count) = (a.disks.clone(), r.vm.disks.len());
                 // Asked through NBD because QEMU reports there whether it worked.
@@ -2864,7 +2887,7 @@ impl Manager {
         };
         *m.arrival.lock().unwrap() = None;
         // It runs first: what is left to record can be repeated if we do not get to do it.
-        let alive = !r.live || self.wake(&e, r.resume).await?;
+        let alive = !r.live || self.wake(&e, &r).await?;
         if alive && soon {
             return Ok("running");
         }
@@ -2903,15 +2926,20 @@ impl Manager {
     }
 
     /// Resumes a machine that has just arrived. False if its QEMU is gone.
-    async fn wake(&self, e: &Entry, resume: bool) -> anyhow::Result<bool> {
+    async fn wake(&self, e: &Entry, r: &Record) -> anyhow::Result<bool> {
         let Some(rt) = e.runtime() else { return Ok(false) };
         if self.probe(rt.pid).is_none() {
             self.clear_runtime(e, rt.pid);
             return Ok(false);
         }
         let status = async || anyhow::Ok(e.qmp("query-status", None).await.map_err(plain)?["status"].take());
-        if !resume || status().await? == "running" {
+        if !r.resume || status().await? == "running" {
             return Ok(true);
+        }
+        if r.stays {
+            let start = Instant::now();
+            self.take_followed(&e.vm(), &r.id).await.map_err(plain)?;
+            println!("Machine {} took its replicated disks in {} ms", r.vm.id, start.elapsed().as_millis());
         }
         e.qmp("cont", None).await.map_err(plain)?;
         let now = status().await?;

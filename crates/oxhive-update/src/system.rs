@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROGRAMS: &str = "/usr/lib/oxhive/";
 /// Of their own, with root. They come first: the modules use them.
-const UNITS: [&str; 6] = ["oxhive-node", "oxhive-shares", "oxhive-volumes", "oxhive-folders", "oxhive-box", "oxhive-net"];
+const UNITS: [&str; 5] = ["oxhive-node", "oxhive-volumes", "oxhive-store", "oxhive-box", "oxhive-net"];
 const SUPERVISOR: &str = "oxhive";
 /// Told to the scripts of the package: whoever restarts here is us.
 pub const GUIDED: (&str, &str) = ("OXHIVE_GUIDED_UPDATE", "1");
@@ -237,11 +237,6 @@ impl Host for System {
     fn change(&mut self, name: &str, any: bool) -> Done {
         println!("Changing {name}");
         if name == SUPERVISOR || UNITS.contains(&name) {
-            if name != SUPERVISOR && tool("systemctl", &["show", "-p", "LoadState", "--value", &format!("{name}.service")])?.trim() == "not-found" {
-                // An older version came back that does not have it. Its package should have stopped it already.
-                let _ = tool("systemctl", &["stop", &format!("{name}.service")]);
-                return if unit(name).0 { Err("it is not in this version, and it goes on running".into()) } else { Ok(()) };
-            }
             if !unit(name).1.is_some_and(is_current) {
                 tool("systemctl", &["restart", &format!("{name}.service")])?;
             }

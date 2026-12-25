@@ -1,36 +1,13 @@
 #!/bin/sh
 set -e
 
-# In an upgrade nothing stops here: the new version restarts the service at the end. Except when an older one comes
-# back that does not have some unit: it would go on running without its file, and nobody would start it the next time.
-units=/var/lib/oxhive-update/new-units
-if [ "$1" = upgrade ] && [ -s "$units" ]; then
-    : >"$units.part"
-    while read -r unit before; do
-        if dpkg --compare-versions "$2" le "$before"; then
-            if [ -d /run/systemd/system ]; then
-                # The service of a socket would stay without it.
-                systemctl stop "$unit" "${unit%.*}.service" >/dev/null 2>&1 || true
-                systemctl reset-failed "$unit" "${unit%.*}.service" >/dev/null 2>&1 || true
-            fi
-            # The one of the folders comes disabled, so nobody finds it on again.
-            if [ "$unit" = oxhive-folders.service ] || deb-systemd-helper --quiet was-enabled "$unit"; then
-                deb-systemd-helper purge "$unit" >/dev/null || true
-                continue
-            fi
-            # Whoever turned it off does not find it on again if the newer version comes back.
-        fi
-        echo "$unit $before" >>"$units.part"
-    done <"$units"
-    mv "$units.part" "$units"
-fi
-
+# In an upgrade nothing stops here: the new version restarts the service at the end.
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     # Without it nobody would look after them. Their disks stay.
     if systemctl is-active --quiet oxhive-box.service; then
         /usr/lib/oxhive/oxhive-box stop-all || true
     fi
-    deb-systemd-invoke stop oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
+    deb-systemd-invoke stop oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-update.service oxhive-volumes.service oxhive-store.service oxhive-box.service >/dev/null || true
     if command -v pgrep >/dev/null; then
         running=$(pgrep -c -u oxhive qemu-system || true)
         if [ "${running:-0}" -gt 0 ]; then

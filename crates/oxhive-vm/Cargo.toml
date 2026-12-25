@@ -22,11 +22,9 @@ oxhive-backup = { path = "../oxhive-backup" }
 oxhive-box = { path = "../oxhive-box" }
 oxhive-far = { path = "../oxhive-far" }
 oxhive-files = { path = "../oxhive-files" }
-oxhive-folders = { path = "../oxhive-folders" }
 oxhive-node = { path = "../oxhive-node" }
 oxhive-store = { path = "../oxhive-store" }
 oxhive-update = { path = "../oxhive-update" }
-oxhive-shares = { path = "../oxhive-shares" }
 oxhive-volumes = { path = "../oxhive-volumes" }
 getrandom = "0.3"
 hmac = "0.13"
@@ -52,7 +50,6 @@ x509-parser = "0.18"
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-oxhive-store = { path = "../oxhive-store" }
 landlock = "0.4"
 libc = "0.2"
 rustix = { version = "1", features = ["net", "process", "stdio", "thread"] }

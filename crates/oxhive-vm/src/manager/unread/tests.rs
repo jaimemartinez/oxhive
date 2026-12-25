@@ -185,7 +185,7 @@ fn a_version_says_all_that_it_understands() {
     for c in CHOICES {
         assert!(all.iter().filter(|w| w.starts_with(&format!("{c}="))).count() > 1 && all.contains(c), "{c}: {all:?}");
     }
-    for w in ["name", "autostart.delay_secs", "networks.mode=user", "networks.mac", "networks.forwards.guest", "disks.size_gib", "disks.place", "resources.cpu_limit", "folders.name", "folders.write"] {
+    for w in ["name", "autostart.delay_secs", "networks.mode=user", "networks.mac", "networks.forwards.guest", "disks.size_gib", "disks.place", "resources.cpu_limit"] {
         assert!(all.contains(w), "{w}: {all:?}");
     }
     assert!(all.iter().all(|w| !w.contains(['?', ' ', ',']) && w.is_ascii()), "{all:?}");
@@ -204,8 +204,6 @@ async fn it_is_known_which_ones_an_earlier_version_would_not_read() {
         let before: Vec<String> = now.iter().filter(|w| *w != lost).cloned().collect();
         assert_eq!(m.too_new_for(&before), [json!({ "id": 100, "name": "lab" })], "{lost}");
     }
-    let before: Vec<String> = now.iter().filter(|w| *w != "resources.importance=background" && !w.starts_with("folders")).cloned().collect();
+    let before: Vec<String> = now.iter().filter(|w| *w != "resources.importance=background").cloned().collect();
     assert!(m.too_new_for(&before).is_empty());
-    m.entry(100).unwrap().vm.write().unwrap().settings.folders = Some(vec![crate::model::SharedFolder { name: "media".into(), write: false }]);
-    assert!(m.too_new_for(&now).is_empty() && m.too_new_for(&before) == [json!({ "id": 100, "name": "lab" })]);
 }

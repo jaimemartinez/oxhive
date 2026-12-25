@@ -372,9 +372,6 @@ impl Manager {
     pub(super) fn isolate(vm: &mut Vm) {
         vm.isolated = Some(std::mem::take(&mut vm.settings.networks));
         vm.settings.autostart = None;
-        // They are a way out of it too, and whatever it brings could reach others through them.
-        vm.settings.folders = None;
-        vm.next = None;
     }
 
     /// Somebody says that it may be on its networks again.
@@ -390,9 +387,7 @@ impl Manager {
         if e.runtime().is_some() {
             return Err(Error::conflict("Shut the machine down first: its network cards are given back while it is off"));
         }
-        let mut settings = Settings { networks: cards, ..vm.settings.clone() };
-        door::settings(Some(&vm.settings), &mut settings)?;
-        vm.settings.networks = settings.networks;
+        vm.settings.networks = cards;
         vm.settings.validate()?;
         self.save(&e, vm)
     }

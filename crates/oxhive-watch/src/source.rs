@@ -45,6 +45,9 @@ pub struct Store {
     /// Why it cannot be used, and then its space is not known.
     #[serde(default)]
     pub problem: Option<String>,
+    /// How its disks are, if it is kept in several nodes: `complete`, `rebuilding`, `at_risk`, `stopped` or `unknown`.
+    #[serde(default)]
+    pub copies: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

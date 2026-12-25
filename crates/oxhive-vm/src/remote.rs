@@ -853,7 +853,6 @@ struct MachineShape {
     clone: Option<ProgressShape>,
     migration: Option<MoveShape>,
     disk_move: Option<ProgressShape>,
-    folder_trouble: Option<Vec<String>>,
     problem: Option<String>,
     agent: Option<GuestShape>,
     // Not from an older one.
@@ -912,13 +911,6 @@ struct SettingsShape {
     cores: u32,
     memory_mib: u64,
     networks: Vec<CardShape>,
-    folders: Option<Vec<FolderShape>>,
-}
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct FolderShape {
-    name: String,
-    write: bool,
 }
 #[derive(Deserialize)]
 #[allow(dead_code)]

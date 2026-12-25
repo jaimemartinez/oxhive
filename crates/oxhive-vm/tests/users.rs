@@ -168,8 +168,8 @@ async fn each_role_reaches_only_its_routes() {
     // viewer, operator, administrator of one machine, administrator
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
-        (_, p) if p.starts_with("/users") || p.starts_with("/vpn") || p.starts_with("/shares") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p == "/updates" || p == "/downloads" => "nnny",
-        ("GET", "/cluster" | "/ha" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
+        (_, p) if p.starts_with("/users") || p.starts_with("/vpn") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p == "/updates" || p == "/downloads" => "nnny",
+        ("GET", "/cluster" | "/ha" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/storage/replicated" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
         (_, p) if p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") => "nnny",
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, "/advice/settings") => "nnny",
@@ -188,7 +188,6 @@ async fn each_role_reaches_only_its_routes() {
         (_, "/vms/{id}/looks") => "nyyy",
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/connect" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nnyy",
         ("GET", "/imports" | "/storage/pools") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
-        (_, "/vms/{id}/folders") => "nnny",
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial") | ("POST", "/vms/{id}/trim") => "nyyy",
         ("GET", _) => "yyyy",
@@ -305,9 +304,7 @@ async fn a_limited_user_cannot_tell_that_other_machines_exist() {
 
     let mut seen = String::new();
     for path in ["/vms", "/history", "/tasks", "/backups", "/node", "/isos", "/me", "/storage"] {
-        let mut v = s.get(&ana, path).await;
-        // The computer of the tests may be called ip-10-0-135-101.
-        v.as_object_mut().map(|o| o.remove("hostname"));
+        let v = s.get(&ana, path).await;
         assert!(!names(&v, 101), "{path}: {v}");
         seen += &v.to_string();
     }

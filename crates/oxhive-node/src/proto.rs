@@ -7,7 +7,7 @@ pub const MAX_QUESTION: u64 = 1 << 10;
 pub const MAX_ANSWER: u64 = 8 << 20;
 /// The services whose messages can be read. The journal has those of the whole node, which are
 /// nobody's business here.
-pub const UNITS: [&str; 9] = ["oxhive", "oxhive-box", "oxhive-folders", "oxhive-machines", "oxhive-net", "oxhive-node", "oxhive-shares", "oxhive-update", "oxhive-volumes"];
+pub const UNITS: [&str; 8] = ["oxhive", "oxhive-box", "oxhive-machines", "oxhive-net", "oxhive-node", "oxhive-store", "oxhive-update", "oxhive-volumes"];
 pub const MAX_LINES: u32 = 5000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
