@@ -81,6 +81,8 @@ pub(super) struct Site {
     stuck: AtomicBool,
     /// Our folder in it is ours alone while this file is open.
     lock: Mutex<Option<File>>,
+    /// Its server has not said yet whether that lock is ours.
+    locking: AtomicBool,
     /// Its file system does not know about locks.
     loose: AtomicBool,
     volumes: volumes::Access,
@@ -302,6 +304,7 @@ impl Site {
             volumes: volumes::Access::new(socket),
             turn: Default::default(),
             stuck: Default::default(),
+            locking: Default::default(),
             lock: Default::default(),
             loose: Default::default(),
             #[cfg(test)]
@@ -342,6 +345,12 @@ impl Site {
             return Ok(());
         }
         let file = File::options().create(true).truncate(false).write(true).open(folder.join("lock"))?;
+        self.locking.store(true, Ordering::Relaxed);
+        // As a server that gives no locks yet.
+        #[cfg(test)]
+        while self.spec.path.join("no-locks").exists() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         // Whoever has just let it go may be starting a program, which holds a copy of the lock for an instant.
         let mut taken = file.try_lock();
         for _ in 0..20 {
@@ -351,6 +360,7 @@ impl Site {
             std::thread::sleep(std::time::Duration::from_millis(10));
             taken = file.try_lock();
         }
+        self.locking.store(false, Ordering::Relaxed);
         match taken {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -393,7 +403,10 @@ impl Site {
     }
 
     async fn probe(self: &Arc<Self>, server: &str, files: Vec<PathBuf>) -> anyhow::Result<Space> {
-        let silent = || anyhow::anyhow!("{} does not answer. If it is a network drive, check the connection and the server that shares it", self.words());
+        let silent = || match self.locking.load(Ordering::Relaxed) {
+            true => anyhow::anyhow!("{} answers, but its server gives no locks yet. An NFS server that has just started gives none for up to 90 seconds", self.words()),
+            false => anyhow::anyhow!("{} does not answer. If it is a network drive, check the connection and the server that shares it", self.words()),
+        };
         let turn = if self.stuck.load(Ordering::Relaxed) {
             self.turn.clone().try_lock_owned().ok()
         } else {

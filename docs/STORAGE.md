@@ -47,6 +47,9 @@ node that connects it, by whatever name or address, sees the same one. Nothing i
 - **Two nodes with the same host name** would be one for an NFS server (see "Two computers and the same disk"). So each node gives a name of its own
   before its first NFS drive, if the administrator did not write another one. It cannot change what this node had already mounted from that server.
 - **Nobody waits for a server.** Each mount runs in a process of its own with a limit; the service answers what it knows without asking the drive.
+- **An NFS server that has just started gives no locks** for up to 90 seconds, so that whoever had them can ask for them
+  again. A drive that is connected in that time is waited for, and the page says so. After 2 minutes, which is longer than those 90 seconds, or
+  if it is cancelled, it is disconnected again: without locks two nodes could write to the same disk.
 - **The password of SMB** goes to the kernel directly: it is in no command line, log or answer. It is kept in
   `/var/lib/oxhive-shares/private/shares.json`, which only root can read, and **not encrypted**, because the node has to connect by itself after a restart.
   Use a user that is only for this. To change it, stop the machines that have disks there.
