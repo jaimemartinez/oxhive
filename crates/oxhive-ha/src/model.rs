@@ -14,6 +14,20 @@ pub fn node_key(id: u64) -> String {
 pub fn maintenance_key(id: u64) -> String {
     format!("ha-maint-{id}")
 }
+
+/// What to do is said at the end, so that has to fit as well.
+const LONGEST: usize = 600;
+
+/// Never in the middle of a word, and it is seen that something is missing.
+pub fn shorten(s: &str) -> String {
+    if s.chars().count() <= LONGEST {
+        return s.into();
+    }
+    let kept: String = s.chars().take(LONGEST - 1).collect();
+    let whole = kept.rsplit_once(' ').map_or(&kept[..], |(before, _)| before);
+    format!("{}…", whole.trim_end_matches([' ', ',', '.', ';', ':']))
+}
+
 /// Lease of the node that decides where machines go.
 pub const COORDINATOR: &str = "ha-coordinator";
 
@@ -67,9 +81,38 @@ pub struct Machine {
     pub leaving: bool,
     /// Why it is where it is, or what went wrong last.
     pub note: String,
+    /// The last move that a person asked for, and how it went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wish: Option<Wish>,
+    /// The last one that failed, also after others that went well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_wish: Option<Wish>,
+    /// The last start could not have its disks: another one has them open, or their drive does not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<Locked>,
     /// Until another node begins to start it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<Left>,
+    /// Nodes where it ended without anybody asking, which counts for an hour. The first versions drop it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<Ends>,
+}
+
+/// The clocks of the nodes are not compared: each one counts the hour from when it reads a new `epoch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ends {
+    pub node: u64,
+    /// With which it ran the last time that it ended so.
+    pub epoch: u64,
+    /// How many times in a row, with less than an hour between them, it had no memory left.
+    #[serde(default)]
+    pub starved: u32,
+    /// The same, that it stopped by itself for another reason.
+    #[serde(default)]
+    pub crashed: u32,
+    /// Which of the two was the last one.
+    #[serde(default)]
+    pub hungry: bool,
 }
 
 /// The node where it was. It goes on there if it still runs and there is no longer a reason to switch it off.
@@ -80,7 +123,69 @@ pub struct Left {
     pub to: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Locked {
+    /// The server may still keep the lock of a node that failed.
+    Waiting,
+    /// For too long to be that.
+    Long,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wish {
+    pub to: u64,
+    /// The person accepted that it is shut down here and started there.
+    pub restart: bool,
+    pub by: String,
+    pub state: Progress,
+    /// Why it failed.
+    pub why: String,
+    /// The person accepted that its power is cut if it does not shut down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Progress {
+    /// Its node has not begun.
+    Waiting,
+    Moving,
+    Done,
+    Failed,
+}
+
+impl Wish {
+    pub fn is_pending(&self) -> bool {
+        matches!(self.state, Progress::Waiting | Progress::Moving)
+    }
+}
+
 impl Machine {
+    pub fn under_way(&mut self) {
+        if let Some(w) = self.wish.as_mut().filter(|w| w.is_pending()) {
+            w.state = Progress::Moving;
+        }
+    }
+
+    /// Nothing if none is pending.
+    pub fn end_wish(&mut self, how: Result<(), String>) {
+        if let Some(w) = self.wish.as_mut().filter(|w| w.is_pending()) {
+            (w.state, w.why) = how.map_or_else(|why| (Progress::Failed, shorten(&why)), |()| (Progress::Done, String::new()));
+            if w.state == Progress::Failed {
+                self.failed_wish = Some(w.clone());
+            }
+        }
+    }
+
+    /// It runs on `node`.
+    pub fn arrived(&mut self, node: u64) {
+        if self.wish.as_ref().is_some_and(|w| w.state == Progress::Moving && w.to == node) {
+            self.end_wish(Ok(()));
+        }
+    }
+
     /// It is off through no fault of its own. One that takes its node down as it starts is never
     /// proven, so it does not go on to take down the rest.
     pub fn excuse(&mut self) {
@@ -95,14 +200,17 @@ pub struct Answer {
     pub yes: bool,
     #[serde(default)]
     pub why: String,
+    /// It is not a no: it took too long to know.
+    #[serde(default)]
+    pub late: bool,
 }
 
 impl Answer {
     pub fn yes() -> Self {
-        Self { yes: true, why: String::new() }
+        Self { yes: true, why: String::new(), late: false }
     }
     pub fn no(why: impl Into<String>) -> Self {
-        Self { yes: false, why: why.into() }
+        Self { yes: false, why: why.into(), late: false }
     }
 }
 
@@ -114,7 +222,19 @@ pub struct Listed {
     pub name: String,
     pub cpu: u64,
     pub memory_mib: u64,
+    /// What it was guaranteed: 100 is one processor. Versions from before this do not say it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cpu_guaranteed: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub memory_guaranteed: u64,
     pub running: bool,
+    /// See `Local::seen`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub seen: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What each node tells the others about itself.
@@ -130,11 +250,15 @@ pub struct Report {
     /// one for it take away the locks of each other.
     #[serde(default)]
     pub drives: BTreeMap<String, String>,
+    /// Why a person has to look at a machine that is here: until then nothing is done with it.
+    #[serde(default)]
+    pub stuck: BTreeMap<u32, String>,
 }
 
 /// 1: a node that is being emptied receives nothing, although the cluster does not say that it is in
-/// maintenance until it is empty.
-pub const KNOWS: u32 = 1;
+/// maintenance until it is empty. 2: the rules between machines. While some node does not know them, it may
+/// place a machine as if there were none. 3: moving a machine because a person asks.
+pub const KNOWS: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,10 +282,33 @@ pub struct Maintenance {
     /// without stopping.
     #[serde(default)]
     pub restart: BTreeSet<u32>,
+    /// Those of `restart` whose power may be cut if they do not shut down. The others go on running then.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cut: BTreeSet<u32>,
+    /// Those that the person left here. The node is not ready while they run.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stay: BTreeSet<u32>,
     /// One that cannot leave like that now: it waits for this to change, or for the person.
     #[serde(default)]
     pub waits: Option<u32>,
+    /// Who asked that the node leaves the cluster for ever once it is empty. Machines that are not protected stay on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave: Option<String>,
     pub note: String,
+}
+
+/// What a person accepts of a plan, each thing apart.
+#[derive(Clone, Debug, Default)]
+pub struct Accepted {
+    pub risk: bool,
+    /// That the machines of its `stops` are shut down.
+    pub stops: bool,
+    /// Whose power is cut if they do not shut down in time.
+    pub cut: BTreeSet<u32>,
+    /// Which stay where they are, of those that are not decided or would be shut down.
+    pub leave: BTreeSet<u32>,
+    /// Which are shut down, of those that are not decided.
+    pub stop: BTreeSet<u32>,
 }
 
 #[derive(Clone, Debug)]

@@ -163,6 +163,8 @@ fn helper() {
     match role.as_str() {
         "call" => return call(&addr),
         "tap" => return tap(&addr),
+        "swallow" => return swallow(&addr),
+        "speed" => return speed(&addr),
         _ => {}
     }
     let mut buf = vec![7; PAYLOAD];
@@ -178,6 +180,28 @@ fn helper() {
     s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     s.write_all(&buf).unwrap();
     s.read_exact(&mut buf).unwrap();
+}
+
+fn swallow(addr: &str) {
+    for s in TcpListener::bind(addr).unwrap().incoming() {
+        std::thread::spawn(move || std::io::copy(&mut s.unwrap(), &mut std::io::sink()));
+    }
+}
+
+/// Mbit per second that arrive, once it has settled.
+fn speed(addr: &str) {
+    let mut s = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(2)).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    // What waits in this end is little, and it is the same at the beginning and at the end.
+    rustix::net::sockopt::set_socket_send_buffer_size(&s, 128 << 10).unwrap();
+    let (buf, start, mut sent) = (vec![7; 16 << 10], Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(6) {
+        s.write_all(&buf).unwrap();
+        if start.elapsed() > Duration::from_secs(2) {
+            sent += buf.len();
+        }
+    }
+    println!("speed {}", sent as f64 * 8.0 / 4e6);
 }
 
 fn desired() -> Desired {
@@ -347,6 +371,60 @@ fn real_connectivity_and_blocking() {
     let tables = lab.inside("a", &["nft", "list", "tables"]);
     assert!(!String::from_utf8_lossy(&tables.stdout).contains("oxhive"));
     assert!(foreign(&lab), "foreign things must stay intact");
+}
+
+/// Each way, between two machines of the same node, and without disturbing the other cards.
+#[test]
+#[ignore = "needs Linux, root, iproute2 and nftables"]
+fn a_card_goes_no_faster_than_its_limit() {
+    let mut lab = Lab::new();
+    let mut d = Desired::from_json(
+        r#"{
+        "nodes": [{"name":"node-a","ip":"0.0.0.0"}],
+        "networks": [{"name":"lan","kind":{"local":{"node":"node-a"}},"cidrs":["10.10.0.0/24"]}],
+        "ports": [
+          {"vm":"web","network":"lan","mac":"52:54:00:00:00:01","ips":["10.10.0.11"]},
+          {"vm":"db","network":"lan","mac":"52:54:00:00:00:02","ips":["10.10.0.12"]},
+          {"vm":"other","network":"lan","mac":"52:54:00:00:00:03","ips":["10.10.0.13"]}],
+        "groups": [{"name":"all","vms":["web","db","other"]}],
+        "rules": [{"name":"all","from":{"group":"all"},"to":"all","services":["tcp/5000"]}]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(lab.apply("a", &d, &[]).0, Some(0));
+    for tap in compile(&d, "node-a").unwrap().taps {
+        let p = d.ports.iter().find(|p| p.vm == tap.vm).unwrap();
+        lab.cable(("a", &tap.name), (&tap.vm, "eth0"));
+        lab.ip(&tap.vm, &format!("link set eth0 address {}", p.mac));
+        lab.ip(&tap.vm, &format!("addr add {}/24 dev eth0", p.ips[0]));
+        lab.ip("a", &format!("link set {} master {}", tap.name, tap.bridge));
+    }
+    for (vm, ip) in [("web", 11), ("db", 12)] {
+        let c = lab.helper(vm, "swallow", &format!("10.10.0.{ip}:5000")).spawn().unwrap();
+        lab.children.push(c);
+    }
+    let speed = |lab: &Lab, from: &str, to: u8| {
+        let mut last = 0.0;
+        wait(&format!("{from} sends to {to}"), || {
+            let o = lab.helper(from, "speed", &format!("10.10.0.{to}:5000")).stdout(Stdio::piped()).output().unwrap();
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.split("speed ").nth(1).is_some_and(|s| { last = s.split_whitespace().next().unwrap().parse().unwrap(); true })
+        });
+        println!("{from} to {to}: {last} Mbit per second");
+        last
+    };
+    assert!(speed(&lab, "web", 12) > 100.0);
+    d.ports[0].limit = Some(20);
+    let (code, text) = lab.apply("a", &d, &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for (from, to) in [("web", 12), ("other", 11)] {
+        let s = speed(&lab, from, to);
+        assert!((14.0..24.0).contains(&s), "{from} to {to} at {s}");
+    }
+    assert!(speed(&lab, "other", 12) > 100.0, "the other cards have none");
+    d.ports[0].limit = None;
+    assert_eq!(lab.apply("a", &d, &[]).0, Some(0));
+    assert!(speed(&lab, "web", 12) > 100.0);
 }
 
 // ---- The ports of the VM manager ----

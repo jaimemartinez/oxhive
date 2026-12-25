@@ -1,0 +1,194 @@
+//! How long a QEMU that does not answer yet is waited for. It says nothing until all the memory of the machine is in its
+//! place, and that depends on how much it is, on the node and on what else it does: while it advances, it is not stuck.
+
+use crate::error::{Error, Result};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// `oxhive-ha` waits 15 s for an answer. By then it has heard either how it ended or that it goes on.
+const ANSWER: Duration = Duration::from_secs(5);
+/// Without advancing.
+const PROTECTED: Duration = Duration::from_secs(12);
+const OTHERS: Duration = Duration::from_secs(20);
+/// Working without taking more memory: longer than this, it goes round in circles.
+const CIRCLES: Duration = Duration::from_secs(120);
+/// Processor time, in ns. One that hangs wakes up now and then, and that is not work.
+const WORK: u64 = 10_000_000;
+
+pub(super) const CALLED_OFF: &str = "It was switched off before it had started";
+
+/// The start of a machine that is under way, if there is one, and whether somebody has switched the machine off
+/// meanwhile. Whoever does so does not wait for it: its guest has not run yet.
+#[derive(Default)]
+pub(super) struct Start {
+    called_off: Mutex<Option<bool>>,
+    /// How much memory its QEMU is setting aside for the cards of the machine before it answers, in MiB. 0 if it is not.
+    aside: AtomicU64,
+}
+
+/// However it ends.
+pub(super) struct Begun<'a>(&'a Start);
+
+impl Drop for Begun<'_> {
+    fn drop(&mut self) {
+        *self.0.called_off.lock().unwrap() = None;
+        self.0.set_aside(0);
+    }
+}
+
+impl Start {
+    /// With `op` held, so there is only one.
+    pub(super) fn begin(&self) -> Begun<'_> {
+        *self.called_off.lock().unwrap() = Some(false);
+        Begun(self)
+    }
+
+    /// Whether there was one. It ends at once, unless it had just finished: `op` tells.
+    pub(super) fn call_off(&self) -> bool {
+        let mut start = self.called_off.lock().unwrap();
+        if let Some(off) = start.as_mut() {
+            *off = true;
+        }
+        start.is_some()
+    }
+
+    pub(super) fn is_called_off(&self) -> bool {
+        *self.called_off.lock().unwrap() == Some(true)
+    }
+
+    /// Only with cards is all of it locked, so only then can it be said how far it is.
+    pub(super) fn set_aside(&self, mib: u64) {
+        self.aside.store(mib, Ordering::SeqCst);
+    }
+
+    pub(super) fn aside(&self) -> u64 {
+        self.aside.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn require_wanted(&self) -> Result<()> {
+        if self.is_called_off() { Err(Error::conflict(CALLED_OFF)) } else { Ok(()) }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    ran: u64,
+    /// In KiB, wherever it is counted: the one that is locked for a card is also resident, but growing is enough.
+    memory: u64,
+}
+
+fn read(pid: u32, file: &str) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default()
+}
+
+fn kib(status: &str, name: &str) -> u64 {
+    status.lines().find_map(|l| l.strip_prefix(name)?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+
+/// How much memory of a program is locked in its place, in KiB.
+pub(super) fn kept(pid: u32) -> u64 {
+    kib(&read(pid, "status"), "VmLck:")
+}
+
+fn look(pid: u32) -> Seen {
+    let status = read(pid, "status");
+    // Of its first thread, which does everything until it answers but touching the memory.
+    let ran = read(pid, "schedstat").split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    Seen { ran, memory: ["VmRSS:", "VmLck:", "HugetlbPages:"].iter().map(|n| kib(&status, n)).sum() }
+}
+
+/// Where the system does not say how it goes, the limits count from the start.
+pub(super) struct Patience {
+    pid: u32,
+    protected: bool,
+    begun: Instant,
+    seen: Seen,
+    advanced: Instant,
+    grew: Instant,
+}
+
+impl Patience {
+    pub(super) fn new(pid: u32, protected: bool) -> Self {
+        let now = Instant::now();
+        Self { pid, protected, begun: now, seen: Seen::default(), advanced: now, grew: now }
+    }
+
+    pub(super) fn look(&mut self) {
+        self.note(look(self.pid), Instant::now());
+    }
+
+    fn note(&mut self, s: Seen, now: Instant) {
+        if s.memory > self.seen.memory {
+            (self.advanced, self.grew) = (now, now);
+        } else if s.ran >= self.seen.ran + WORK && now < self.grew + CIRCLES {
+            self.advanced = now;
+        } else {
+            return;
+        }
+        self.seen = Seen { ran: s.ran, memory: self.seen.memory.max(s.memory) };
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn pretend(&mut self) {
+        self.advanced = Instant::now();
+    }
+
+    /// It is going to take longer than an answer, and just now it was advancing.
+    pub(super) fn goes_on(&self) -> bool {
+        self.begun.elapsed() >= ANSWER && self.advanced.elapsed() < Duration::from_secs(2)
+    }
+
+    /// Until `told` that it goes on, somebody waits for the answer.
+    pub(super) fn is_over(&self, told: bool) -> bool {
+        match (self.protected, told) {
+            (true, false) => self.begun.elapsed() >= PROTECTED,
+            (true, true) => self.advanced.elapsed() >= PROTECTED,
+            (false, _) => self.advanced.elapsed() >= OTHERS,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_advances_is_waited_for() {
+        let mut p = Patience::new(0, true);
+        let at = |s: u64| p.begun + Duration::from_secs(s);
+        let (t1, t100, t130, t200, t400) = (at(1), at(100), at(130), at(200), at(400));
+        let ms = |n: u64| n * 1_000_000;
+        p.note(Seen { ran: ms(50), memory: 1_000 }, t1);
+        assert!(p.advanced == t1 && p.grew == t1);
+        // It wakes up now and then.
+        p.note(Seen { ran: ms(55), memory: 1_000 }, t100);
+        assert!(p.advanced == t1);
+        // Little by little is also work.
+        p.note(Seen { ran: ms(61), memory: 900 }, t100);
+        assert!(p.advanced == t100 && p.grew == t1);
+        p.note(Seen { ran: ms(9_000), memory: 1_000 }, t130);
+        assert!(p.advanced == t100, "it goes round in circles");
+        p.note(Seen { ran: ms(9_000), memory: 1_004 }, t200);
+        assert!(p.advanced == t200 && p.grew == t200);
+        p.note(Seen { ran: ms(9_000), memory: 1_004 }, t400);
+        assert!(p.advanced == t200);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_system_says_how_it_goes() {
+        let run = |what: &str| std::process::Command::new("sh").args(["-c", what]).spawn().unwrap();
+        let (mut busy, mut idle) = (run("while :; do :; done"), run("exec sleep 60"));
+        std::thread::sleep(Duration::from_millis(500));
+        let before = (look(busy.id()), look(idle.id()));
+        assert!(before.0.memory > 0 && before.1.memory > 0);
+        std::thread::sleep(Duration::from_secs(1));
+        let after = (look(busy.id()), look(idle.id()));
+        for c in [&mut busy, &mut idle] {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+        assert!(after.0.ran >= before.0.ran + WORK && after.1.ran < before.1.ran + WORK);
+    }
+}

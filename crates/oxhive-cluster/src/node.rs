@@ -2,22 +2,27 @@
 
 use crate::pace::{Limit, Pace};
 use crate::storage::{self, View};
-use crate::identity::{INVITE_ID_LEN, Identity, Invite, random_bytes};
+use crate::identity::{self, INVITE_ID_LEN, Identity, Invite, random_bytes};
 use crate::model::*;
+use crate::kept::Kept;
 use crate::transport::{Answer, TransportError, BoxFut, Request, Transport, RaftTransport, Response, Proposal};
 use crate::clock::{Moment, now};
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{ClientWriteError, RaftError};
 use openraft::{ChangeMembers, Config, Raft, RaftMetrics, ReadPolicy, ServerState, Snapshot, SnapshotPolicy};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::time::timeout;
+
+/// Entries that a cluster adds by itself to go above a number of another one.
+const RISE: u64 = 20_000;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -40,12 +45,18 @@ impl Default for Settings {
             election: (Duration::from_millis(1000), Duration::from_millis(2000)),
             probe_interval: Duration::from_millis(500),
             limit: Duration::from_secs(5),
-            snapshot_logs: 1000,
+            snapshot_logs: 10_000,
         }
     }
 }
 
 const MAX_INVITES: usize = 16;
+
+/// What this version knows of, for the others: 1, nodes that are removed; 2, renewals of a whole node at once.
+const KNOWS: u32 = RENEWALS;
+const RENEWALS: u32 = 2;
+/// How long a node has to say its version, and then whether it is there at all.
+const ANSWER: Duration = Duration::from_millis(1500);
 
 /// From here on the disk is worth a warning: well below what is promised, which docs/HA.md says.
 const SLOW_DISK: Duration = Duration::from_millis(250);
@@ -71,6 +82,10 @@ impl fmt::Display for Failure {
 }
 
 impl std::error::Error for Failure {}
+
+pub fn removed(g: &Gone) -> String {
+    format!("this node was removed from the cluster by {}", g.by)
+}
 
 fn rejection(code: Code, message: impl Into<String>) -> Failure {
     Failure::Rejection(Rejection { code, message: message.into() })
@@ -106,9 +121,19 @@ pub struct Status {
     pub quorum: bool,
     pub leader: Option<u64>,
     pub voters: usize,
+    /// With the ones that answer now.
     pub failures_tolerated: usize,
+    /// The same if all the ones that vote answered.
+    pub failures_tolerated_with_all: usize,
+    /// Names of those that vote and do not answer this node.
+    pub missing: Vec<String>,
     pub consensus: Consensus,
     pub warnings: Vec<String>,
+    /// This node was taken out, when and by whom.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Gone>,
+    /// The others that were.
+    pub gone: Vec<Gone>,
     pub nodes: Vec<NodeStatus>,
     pub leases: Vec<LeaseStatus>,
 }
@@ -148,6 +173,7 @@ pub struct Node {
     raft: Raft<Types, storage::StateMachine>,
     view: View,
     transport: Arc<dyn Transport>,
+    kept: Kept,
     settings: Settings,
     pace: Arc<Pace>,
     log: storage::LogStore,
@@ -168,12 +194,27 @@ pub struct Node {
     /// Keys another member vouched for before they reached our own state.
     confirmed: Mutex<HashMap<[u8; 32], u64>>,
     last_rejection: Mutex<Option<Moment>>,
+    /// Once it knows that it was removed it takes no part, also after a restart.
+    out: Arc<OnceLock<Gone>>,
+    note: PathBuf,
+    /// When each of the others last answered this node, and since when they are asked.
+    answered: Mutex<HashMap<u64, Moment>>,
+    began: Moment,
+    rising: tokio::sync::Mutex<()>,
+    /// The leader that is known to take the renewals of a node at once, and in which term.
+    takes_all: Mutex<Option<(u64, u64)>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Node {
     pub async fn open(identity: Arc<Identity>, log: &Path, transport: Arc<dyn Transport>, a: Settings) -> Result<Arc<Self>> {
-        let (log, machine) = storage::open(log).context("cannot open the cluster log")?;
+        let (note, out) = (identity::removed_path(log), Arc::new(OnceLock::new()));
+        if let Some(g) = identity::removed(log)? {
+            let _ = out.set(g);
+        }
+        let log = log.to_path_buf();
+        // It may take long on a busy drive.
+        let (log, machine) = tokio::task::spawn_blocking(move || storage::open(&log)).await?.context("cannot open the cluster log")?;
         let ms = |d: Duration| d.as_millis() as u64;
         let config = Config {
             cluster_name: "oxhive".into(),
@@ -200,6 +241,7 @@ impl Node {
             raft,
             view,
             transport,
+            kept: Default::default(),
             settings: a,
             pace,
             log: store,
@@ -213,15 +255,22 @@ impl Node {
             invites: Default::default(),
             confirmed: Default::default(),
             last_rejection: Default::default(),
+            out,
+            note,
+            answered: Default::default(),
+            began: now(),
+            rising: Default::default(),
+            takes_all: Default::default(),
             tasks: Default::default(),
         });
         let tasks = [
             Self::repeat(&node, |n| Box::pin(async move { n.watch_quorum().await })),
             Self::repeat(&node, |n| Box::pin(async move { n.maintain_members().await })),
         ];
-        let (raft, pace) = (node.raft.clone(), node.pace.clone());
-        let elections = tokio::spawn(async move { pace.follow(Box::new(move |yes| raft.runtime_config().elect(yes))).await });
-        node.tasks.lock().unwrap().extend(tasks.into_iter().chain([elections]));
+        let greet = tokio::spawn(Self::greet(Arc::downgrade(&node), node.greeting()));
+        let (raft, pace, out) = (node.raft.clone(), node.pace.clone(), node.out.clone());
+        let elections = tokio::spawn(async move { pace.follow(Box::new(move |yes| raft.runtime_config().elect(yes && out.get().is_none()))).await });
+        node.tasks.lock().unwrap().extend(tasks.into_iter().chain([elections, greet]));
         Ok(node)
     }
 
@@ -233,6 +282,48 @@ impl Node {
                 tokio::time::sleep(wait).await;
             }
         })
+    }
+
+    fn greeting(&self) -> Duration {
+        self.settings.probe_interval * 4
+    }
+
+    /// Asks each of the others something small. Only the leader hears from all of them, and any node is asked for the
+    /// state of the cluster.
+    async fn greet(node: Weak<Self>, wait: Duration) {
+        let mut channels = HashMap::new();
+        loop {
+            let Some(n) = node.upgrade() else { return };
+            let peers: BTreeMap<u64, Peer> = n.metrics().membership_config.nodes().filter(|(id, _)| **id != n.identity.id).map(|(id, p)| (*id, p.clone())).collect();
+            channels.retain(|id, _| peers.contains_key(id));
+            let mut asked = tokio::task::JoinSet::new();
+            for (id, peer) in peers {
+                let mut channel = channels.remove(&id).unwrap_or_else(|| n.transport.channel(id, &peer));
+                let key = n.identity.public;
+                asked.spawn(async move {
+                    let r = channel.call(&Request::Knows(key), wait).await;
+                    (id, channel, r)
+                });
+            }
+            while let Some(r) = asked.join_next().await {
+                let Ok((id, channel, r)) = r else { continue };
+                if let Ok(Response::Removed { gone, applied }) = &r {
+                    n.told(id, gone, *applied);
+                }
+                if r.is_ok() {
+                    n.answered.lock().unwrap().insert(id, now());
+                }
+                channels.insert(id, channel);
+            }
+            drop(n);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Of one that has just started, nobody is said to be missing yet.
+    fn answers(&self, id: u64) -> bool {
+        let last = self.answered.lock().unwrap().get(&id).copied().unwrap_or(self.began);
+        id == self.identity.id || last.until(now()) < self.greeting() * 3
     }
 
     pub fn identity(&self) -> &Identity {
@@ -248,7 +339,7 @@ impl Node {
     }
 
     pub fn has_quorum(&self) -> bool {
-        self.quorum.lock().unwrap().ok
+        self.out.get().is_none() && self.quorum.lock().unwrap().ok
     }
 
     /// For the tests: its disk hangs until what it returns is dropped.
@@ -261,7 +352,11 @@ impl Node {
         for t in self.tasks.lock().unwrap().drain(..) {
             t.abort();
         }
+        self.kept.tidy(&BTreeMap::new());
         let _ = self.raft.shutdown().await;
+        if let Err(e) = self.log.keep_state().await {
+            eprintln!("WARNING: the state was not saved, so it is worked out from the log at the next start: {e}");
+        }
     }
 
     /// Resolves if consensus stops on an error it cannot recover from (the disk, for example).
@@ -281,8 +376,13 @@ impl Node {
     // ---- Quorum and members ----
 
     async fn watch_quorum(&self) {
+        self.kept.tidy(&self.view.with(|d| d.present()).into_iter().map(|(id, n)| (id, n.peer())).collect());
+        if self.out.get().is_none() && !self.votes(self.identity.id) {
+            let me = self.view.with(|d| d.gone().into_iter().find(|g| g.id == self.identity.id));
+            me.iter().for_each(|g| self.leave(g));
+        }
         let asked = now();
-        let ok = self.probe().await;
+        let mut ok = self.probe().await;
         let took = asked.until(now());
         if ok {
             self.probes.took(took);
@@ -294,6 +394,8 @@ impl Node {
             if ok {
                 q.last = now();
             }
+            // Before that it could say something older than what it said before it was restarted.
+            ok &= self.log.is_caught_up();
             std::mem::replace(&mut q.ok, ok) != ok
         };
         if changed {
@@ -301,6 +403,32 @@ impl Node {
             for a in self.status().warnings {
                 eprintln!("WARNING: {a}");
             }
+        }
+    }
+
+    fn votes(&self, id: u64) -> bool {
+        self.metrics().membership_config.voter_ids().any(|v| v == id)
+    }
+
+    /// Another node says that this one was removed. If this one knows that it was the other, there are two clusters: the newer one
+    /// stays, and both see the same.
+    fn told(&self, by: u64, gone: &Gone, applied: u64) {
+        let (mine, data) = self.view.at();
+        if gone.id == self.identity.id && (applied > mine || !data.gone().iter().any(|g| g.id == by)) {
+            self.leave(gone);
+        }
+    }
+
+    fn leave(&self, gone: &Gone) {
+        if self.out.set(gone.clone()).is_err() {
+            return;
+        }
+        self.raft.runtime_config().elect(false);
+        self.quorum.lock().unwrap().ok = false;
+        eprintln!("WARNING: {}. Its machines that nobody protects go on as they were.", removed(gone));
+        let written = serde_json::to_vec_pretty(gone).map_err(Into::into).and_then(|b| identity::write_private(&self.note, &b));
+        if let Err(e) = written {
+            eprintln!("WARNING: that could not be written down, so it will be asked again after a restart: {e:#}");
         }
     }
 
@@ -325,7 +453,11 @@ impl Node {
             self.metrics().membership_config.membership().get_node(&target).cloned()
         });
         let peer = peer.ok_or_else(|| TransportError::Unreachable("unknown node".into()))?;
-        self.transport.channel(target, &peer).call(p, limit).await
+        // If whoever asks gives up halfway, it is closed.
+        let mut channel = self.kept.take(target, &peer).unwrap_or_else(|| self.transport.channel(target, &peer));
+        let r = channel.call(p, limit).await;
+        if r.is_ok() { self.kept.keep(target, peer, channel) } else { self.kept.forget(target) }
+        r
     }
 
     /// The leader brings in registered nodes: at first they only receive the log, and they do not
@@ -336,8 +468,9 @@ impl Node {
             return;
         }
         let deadline = self.writes.get();
-        let nodes = self.view.data().nodes;
-        if nodes.is_empty() {
+        let data = self.view.data();
+        let nodes = data.present();
+        if data.nodes.is_empty() {
             let me = Command::Register { data: self.identity.data.clone(), key: self.identity.public };
             self.changed("this node could not be registered", timeout(deadline, self.raft.client_write(me)).await);
             return;
@@ -347,6 +480,11 @@ impl Node {
         if let Some(n) = nodes.values().find(|n| members.get_node(&n.id).is_none()) {
             let r = timeout(deadline, self.raft.add_learner(n.id, n.peer(), false)).await;
             return self.changed(&format!("{} could not be added", n.data.name), r);
+        }
+        if let Some(g) = data.gone().into_iter().find(|g| voters.contains(&g.id)) {
+            // It may be this one: then it stops leading.
+            let r = timeout(deadline, self.raft.change_membership(ChangeMembers::RemoveVoters([g.id].into()), false)).await;
+            return self.changed(&format!("the vote of {}, which was removed, could not be taken away", g.name), r);
         }
         if let Some((id, _)) = members.nodes().find(|(id, _)| !nodes.contains_key(*id) && !voters.contains(*id)) {
             let remove = ChangeMembers::RemoveNodes([*id].into());
@@ -363,6 +501,14 @@ impl Node {
             return self.changed(&format!("{} could not be given its vote", nodes[id].data.name), r);
         }
         *self.refused.lock().unwrap() = None;
+        // What other modules wrote about the ones that left.
+        let of = |id: u64| ["ha-maint", "ha-node", "memory"].map(|k| format!("{k}-{id}"));
+        if let Some((key, r)) = data.gone().iter().flat_map(|g| of(g.id)).find_map(|k| data.records.get_key_value(&k)) {
+            let command = Command::Record { key: key.clone(), value: None, expect: r.version };
+            let _ = timeout(deadline, self.raft.client_write(command)).await;
+        } else if data.log().id.is_empty() {
+            let _ = timeout(deadline, self.raft.client_write(data.name_log(&LogName::new(None)))).await;
+        }
     }
 
     /// It is tried again by itself, but a failure that repeats must be seen.
@@ -390,17 +536,31 @@ impl Node {
         Shared { status: self.describe(data), applied, records }
     }
 
-    fn describe(&self, data: Data) -> Status {
+    fn describe(&self, mut data: Data) -> Status {
+        let gone = data.gone();
+        data.nodes = data.present();
         let (m, quorum) = (self.metrics(), self.has_quorum());
         let voting: Vec<u64> = m.membership_config.voter_ids().collect();
         let voters = voting.len();
+        let missing: Vec<String> = voting.iter().filter(|id| !self.answers(**id)).map(|id| data.nodes.get(id).map_or(format!("node {id}"), |n| n.data.name.clone())).collect();
+        let with_all = voters.saturating_sub(1) / 2;
+        let tolerated = if quorum { (voters - missing.len()).saturating_sub(voters / 2 + 1) } else { 0 };
         let mut warnings = vec![];
-        if !quorum {
+        if quorum && !missing.is_empty() && with_all > 0 {
+            let then = if tolerated == 0 { "The next failure leaves no majority, and the protected machines stop".into() } else { format!("{tolerated} more may fail") };
+            let (planned, lost): (Vec<_>, Vec<_>) = missing.iter().cloned().partition(|name| data.nodes.values().any(|n| n.maintenance && n.data.name == *name));
+            let those = [(lost, "Not answering"), (planned, "Off for maintenance")].into_iter().filter(|(l, _)| !l.is_empty());
+            warnings.push(format!("{}{then}", those.map(|(l, what)| format!("{what}: {}. ", l.join(", "))).collect::<String>()));
+        }
+        if let Some(g) = self.out.get() {
+            warnings.push(format!("{}. To come in again, it joins as a new one", removed(g)));
+        } else if !quorum {
             warnings.push(
                 "no quorum: writes are not possible and this data may be stale. The VMs keep running".into(),
             );
         }
         match voters {
+            _ if self.out.get().is_some() => {}
             1 => warnings.push("a single voter: there is no fault tolerance".into()),
             2 => warnings.push(
                 "2 voters tolerate no failures: if either one goes down, writes stop. It takes three that vote".into(),
@@ -427,7 +587,9 @@ impl Node {
             quorum,
             leader: if quorum { m.current_leader } else { None },
             voters,
-            failures_tolerated: voters.saturating_sub(1) / 2,
+            failures_tolerated: tolerated,
+            failures_tolerated_with_all: with_all,
+            missing,
             consensus: Consensus {
                 term: m.current_term,
                 state: format!("{:?}", m.state).to_lowercase(),
@@ -436,6 +598,8 @@ impl Node {
                 saves,
             },
             warnings,
+            removed: self.out.get().cloned(),
+            gone,
             nodes: data.nodes.into_values().map(|i| NodeStatus { voter: voting.contains(&i.id), info: i }).collect(),
             leases: leases
                 .map(|c| LeaseStatus {
@@ -459,6 +623,87 @@ impl Node {
 
     // ---- Writes ----
 
+    /// What taking a node out would do, as the leader sees it now.
+    pub async fn removal(&self, node: u64) -> Result<Removal, Failure> {
+        let leader = self.metrics().current_leader.filter(|_| self.has_quorum()).ok_or(Failure::NoQuorum)?;
+        if leader == self.identity.id {
+            return Ok(self.judged(node).await);
+        }
+        match self.ask(leader, &Request::Removal(node), self.writes.max()).await {
+            Ok(Response::Removal(r)) => Ok(r),
+            Ok(Response::Error(_)) | Err(TransportError::Unreachable(_)) => Err(Failure::NoQuorum),
+            _ => Err(rejection(Code::Conflict, "the node that leads the cluster did not answer this: it may have an earlier version of Oxhive, which cannot remove nodes")),
+        }
+    }
+
+    /// Takes a node out for ever. The rest is done by whoever leads, also after a restart.
+    pub async fn remove(&self, node: u64, by: &str) -> Result<(), Failure> {
+        if !self.view.with(|d| d.gone().iter().any(|g| g.id == node))
+            && let Some(e) = self.removal(node).await?.refused
+        {
+            return Err(rejection(Code::Conflict, e));
+        }
+        self.submit(Proposal::Remove { node, by: by.into() }).await.map(|_| ())
+    }
+
+    /// Whether each of the others answers and, if it does, whether it knows this.
+    async fn versions(&self, nodes: &BTreeMap<u64, NodeInfo>) -> BTreeMap<u64, Option<bool>> {
+        let mut asked = tokio::task::JoinSet::new();
+        for n in nodes.values().filter(|n| n.id != self.identity.id) {
+            let (id, mut channel, mut again, key) = (n.id, self.transport.channel(n.id, &n.peer()), self.transport.channel(n.id, &n.peer()), self.identity.public);
+            asked.spawn(async move {
+                match channel.call(&Request::Version, ANSWER).await {
+                    Ok(Response::Version(v)) => (id, Some(v >= 1)),
+                    Ok(Response::Error(_)) | Err(TransportError::Unreachable(_)) => (id, None),
+                    _ => (id, again.call(&Request::Knows(key), ANSWER).await.is_ok().then_some(false)),
+                }
+            });
+        }
+        let mut v = BTreeMap::from([(self.identity.id, Some(true))]);
+        while let Some(r) = asked.join_next().await {
+            v.extend(r.ok());
+        }
+        v
+    }
+
+    async fn judged(&self, node: u64) -> Removal {
+        let versions = self.versions(&self.view.with(|d| d.present())).await;
+        let data = self.view.data();
+        let voters = self.metrics().membership_config.voter_ids().collect();
+        let held = |l: &Lease| self.view.expiry(&l.vm).is_some_and(|(_, at)| !now().until(at).is_zero());
+        let mut r = data.removal(node, &voters, |id| versions.get(&id).is_some_and(|v| v.is_some()), held);
+        let old: Vec<_> = data.present().into_values().filter(|n| versions.get(&n.id) == Some(&Some(false))).map(|n| n.data.name).collect();
+        if r.refused.is_none() && !old.is_empty() {
+            r.refused = Some(format!("{} answers with an earlier version of Oxhive, which does not know about removed nodes: update it first", old.join(", ")));
+        }
+        r
+    }
+
+    /// The decision is the record. Nothing else is needed for another leader to go on.
+    async fn take_out(&self, node: u64, by: &str) -> Answer {
+        let decided = |outcome| Answer::Decided { outcome, index: None };
+        // Another one may be removed meanwhile: then it is judged again with that.
+        for _ in 0..3 {
+            if self.view.with(|d| d.gone().iter().any(|g| g.id == node)) {
+                return decided(Outcome::Done);
+            }
+            let before = self.view.data();
+            if let Some(e) = self.judged(node).await.refused {
+                return decided(Outcome::Rejection(Rejection { code: Code::Conflict, message: e }));
+            }
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let Some(remove) = before.remove(node, by, at) else { return Answer::Uncertain };
+            for command in [Command::Maintenance { node, active: true }, remove] {
+                match self.write(command).await {
+                    Answer::Decided { outcome: Outcome::Record(_), index } => return Answer::Decided { outcome: Outcome::Done, index },
+                    Answer::Decided { .. } => {}
+                    r => return r,
+                }
+            }
+        }
+        Answer::Uncertain
+    }
+
     pub async fn set_maintenance(&self, node: u64, active: bool) -> Result<(), Failure> {
         self.submit(Proposal::Maintenance { node, active }).await.map(|_| ())
     }
@@ -469,6 +714,21 @@ impl Node {
             Outcome::Record(version) => Ok(version),
             _ => Err(Failure::Uncertain),
         }
+    }
+
+    /// Takes the log above a number that a machine was started with in another cluster, with entries that change nothing.
+    pub async fn rise(&self, above: u64) -> Result<(), Failure> {
+        let _alone = self.rising.lock().await;
+        let at = || self.view.at().0;
+        if above.saturating_sub(at()) > RISE {
+            let e = format!("the number {above} is too far above the {} of this cluster to go up to it by itself. If it is right, switch the cluster off and run `oxhive-cluster go-on-alone --above {above}` on one of its nodes", at());
+            return Err(rejection(Code::Conflict, e));
+        }
+        while at() <= above {
+            // There is no such record, so nothing is deleted.
+            futures_util::future::try_join_all((0..(above + 1 - at()).min(64)).map(|_| self.put_record("cluster-rise", None, 0))).await?;
+        }
+        Ok(())
     }
 
     /// Requests a VM's lease for this node. Repeating it yields a new epoch.
@@ -486,23 +746,39 @@ impl Node {
         self.obtain(vm, Proposal::Renew { vm: vm.into(), epoch }).await
     }
 
+    /// All those of this node, in one request and one write. What is said of each one is as if it had been asked alone.
+    pub async fn renew_all(&self, leases: Vec<(String, u64)>) -> Vec<Result<OwnLease, Failure>> {
+        // One that is being given back, or asked for again, does not hold up the rest.
+        let beside: Vec<_> = leases.iter().map(|(vm, _)| self.turn(vm).try_read_owned().ok()).collect();
+        let asked: Vec<_> = leases.iter().zip(&beside).filter(|(_, turn)| turn.is_some()).map(|(l, _)| l.clone()).collect();
+        let started = now();
+        let mut answers = self.submit_renewals(asked).await.into_iter();
+        let each = leases.iter().zip(&beside).map(|((vm, _), turn)| match turn.as_ref().and_then(|_| answers.next()) {
+            Some(Ok(Outcome::Lease(c))) => Ok(self.hold(vm, &c, started)),
+            Some(Err(e)) => Err(e),
+            _ => Err(Failure::Uncertain),
+        });
+        each.collect()
+    }
+
+    fn hold(&self, vm: &str, c: &Lease, started: Moment) -> OwnLease {
+        {
+            let mut p = self.own.lock().unwrap();
+            p.retain(|_, (_, until)| !now().until(*until).is_zero());
+            // Of two renewals, the answer of the first may come last.
+            let new = (c.epoch, started.plus(c.duration()));
+            let own = p.entry(vm.into()).or_insert(new);
+            *own = (*own).max(new);
+        }
+        OwnLease { epoch: c.epoch, duration_ms: c.duration_ms, valid_ms: self.remaining_ms(vm, c.epoch) }
+    }
+
     async fn obtain(&self, vm: &str, s: Proposal) -> Result<OwnLease, Failure> {
         // Our own deadline starts before asking; everyone else's, when they see it committed. That is
         // why the owner always considers itself expired before they do.
         let started = now();
         match self.submit(s).await? {
-            Outcome::Lease(c) => {
-                {
-                    let mut p = self.own.lock().unwrap();
-                    p.retain(|_, (_, until)| !now().until(*until).is_zero());
-                    // Of two renewals, the answer of the first may come last.
-                    let new = (c.epoch, started.plus(c.duration()));
-                    let own = p.entry(vm.into()).or_insert(new);
-                    *own = (*own).max(new);
-                }
-                let valid_ms = self.remaining_ms(vm, c.epoch);
-                Ok(OwnLease { epoch: c.epoch, duration_ms: c.duration_ms, valid_ms })
-            }
+            Outcome::Lease(c) => Ok(self.hold(vm, &c, started)),
             _ => Err(Failure::Uncertain),
         }
     }
@@ -529,6 +805,9 @@ impl Node {
     /// Takes the proposal to the leader. All of them are safe to repeat, so they are retried until
     /// the deadline; if quorum is already known to be lost, it fails right away.
     async fn submit(&self, s: Proposal) -> Result<Outcome, Failure> {
+        if let Some(g) = self.out.get() {
+            return Err(rejection(Code::Conflict, removed(g)));
+        }
         // Each one is saved in the log and in the state, on two nodes, and waits for the one before.
         let limit = self.writes.get().max(self.pace.disk() * 6).min(self.writes.max());
         let me = self.identity.id;
@@ -578,12 +857,140 @@ impl Node {
         }
     }
 
+    /// The same for the renewals of this node. To a leader of an earlier version they go one by one.
+    async fn submit_renewals(&self, leases: Vec<(String, u64)>) -> Vec<Result<Outcome, Failure>> {
+        let one_by_one = |those: Vec<(String, u64)>| async move {
+            futures_util::future::join_all(those.into_iter().map(|(vm, epoch)| self.submit(Proposal::Renew { vm, epoch }))).await
+        };
+        if leases.len() < 2 || self.out.get().is_some() {
+            return one_by_one(leases).await;
+        }
+        let limit = self.writes.get().max(self.pace.disk() * 6).min(self.writes.max());
+        let me = self.identity.id;
+        {
+            let q = self.quorum.lock().unwrap();
+            if !q.ok && now().until(q.last.plus(limit)).is_zero() {
+                return leases.iter().map(|_| Err(Failure::NoQuorum)).collect();
+            }
+        }
+        let began = now();
+        let end = began.plus(limit);
+        let mut said: Vec<Option<Result<Outcome, Failure>>> = vec![None; leases.len()];
+        let (mut uncertain, mut last) = (vec![false; leases.len()], None);
+        loop {
+            let left: Vec<usize> = (0..leases.len()).filter(|i| said[*i].is_none()).collect();
+            let remaining = now().until(end);
+            if left.is_empty() || remaining.is_zero() {
+                break;
+            }
+            let those: Vec<_> = left.iter().map(|i| leases[*i].clone()).collect();
+            let m = self.metrics();
+            let answers = match m.current_leader {
+                None => vec![],
+                Some(l) if l == me => self.answer_renewals(me, those, remaining).await,
+                Some(l) => {
+                    if !self.takes_all(l, m.current_term).await {
+                        for (i, r) in left.iter().zip(one_by_one(those).await) {
+                            said[*i] = Some(r);
+                        }
+                        continue;
+                    }
+                    match self.ask(l, &Request::Renewals(those), remaining).await {
+                        Ok(Response::Renewals(v)) => v,
+                        Err(TransportError::Unreachable(_)) => vec![],
+                        _ => {
+                            // It may be another version since it was asked.
+                            *self.takes_all.lock().unwrap() = None;
+                            left.iter().for_each(|i| uncertain[*i] = true);
+                            vec![]
+                        }
+                    }
+                }
+            };
+            for (i, a) in left.iter().zip(answers) {
+                match a {
+                    Answer::Decided { outcome, index } => {
+                        last = last.max(index);
+                        said[*i] = Some(match outcome {
+                            Outcome::Rejection(r) => Err(Failure::Rejection(r)),
+                            r => Ok(r),
+                        });
+                    }
+                    Answer::NotLeader => {}
+                    Answer::Uncertain => uncertain[*i] = true,
+                }
+            }
+            if said.iter().any(Option::is_none) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        if said.iter().any(Option::is_none) {
+            self.writes.late();
+            *self.unsaved.lock().unwrap() = Some(now());
+        } else if last.is_some() {
+            self.writes.took(began.until(now()));
+            *self.unsaved.lock().unwrap() = None;
+        }
+        if let Some(i) = last {
+            let _ = self.raft.wait(Some(Duration::from_secs(1))).applied_index_at_least(Some(i), "own write").await;
+        }
+        said.into_iter().zip(uncertain).map(|(r, u)| r.unwrap_or(Err(if u { Failure::Uncertain } else { Failure::NoQuorum }))).collect()
+    }
+
+    /// Asked once to each leader. One that is replaced by an earlier version stops leading before.
+    async fn takes_all(&self, leader: u64, term: u64) -> bool {
+        if *self.takes_all.lock().unwrap() == Some((leader, term)) {
+            return true;
+        }
+        let yes = matches!(self.ask(leader, &Request::Version, ANSWER).await, Ok(Response::Version(v)) if v >= RENEWALS);
+        if yes {
+            *self.takes_all.lock().unwrap() = Some((leader, term));
+        }
+        yes
+    }
+
+    async fn answer_renewals(&self, origin: u64, leases: Vec<(String, u64)>, limit: Duration) -> Vec<Answer> {
+        if !self.raft.is_leader() || !self.log.is_caught_up() {
+            return vec![];
+        }
+        if self.view.with(|d| d.gone()).iter().any(|g| g.id == origin) {
+            let r = Rejection { code: Code::Conflict, message: "that node was removed from the cluster".into() };
+            return leases.iter().map(|_| Answer::Decided { outcome: Outcome::Rejection(r.clone()), index: None }).collect();
+        }
+        let mut answers = vec![Answer::Uncertain; leases.len()];
+        let commands: Vec<_> = leases.into_iter().map(|(vm, epoch)| Command::Renew { vm, node: origin, epoch }).collect();
+        // Entries that every version knows, all of them in one write.
+        let _ = timeout(limit, async {
+            let Ok(mut each) = self.raft.client_write_many(commands, Default::default()).await else { return };
+            for a in &mut answers {
+                *a = match each.next().await {
+                    Some(Ok(Ok(r))) => Answer::Decided { index: Some(r.log_id.index), outcome: r.response },
+                    Some(Ok(Err(ClientWriteError::ForwardToLeader(_)))) => Answer::NotLeader,
+                    Some(Ok(Err(_))) => Answer::Uncertain,
+                    Some(Err(_)) | None => return,
+                };
+            }
+        })
+        .await;
+        answers
+    }
+
     /// The leader's side. `origin` is the node that authenticated the channel.
     async fn answer(&self, origin: u64, s: Proposal, limit: Duration) -> Answer {
-        if !self.raft.is_leader() {
+        if !self.raft.is_leader() || !self.log.is_caught_up() {
             return Answer::NotLeader;
         }
+        let gone = self.view.with(|d| d.gone());
+        if gone.iter().any(|g| g.id == origin || matches!(s, Proposal::Maintenance { node, .. } if node == g.id)) {
+            let r = Rejection { code: Code::Conflict, message: "that node was removed from the cluster".into() };
+            return Answer::Decided { outcome: Outcome::Rejection(r), index: None };
+        }
         let command = match s {
+            Proposal::Remove { node, by } => return timeout(limit, self.take_out(node, &by)).await.unwrap_or(Answer::Uncertain),
+            Proposal::Record { key, .. } if [REMOVED, LOG].contains(&key.as_str()) => {
+                let r = Rejection { code: Code::Invalid, message: "only the cluster itself writes that record".into() };
+                return Answer::Decided { outcome: Outcome::Rejection(r), index: None };
+            }
             Proposal::Register { data, key } => Command::Register { data, key },
             Proposal::Maintenance { node, active } => Command::Maintenance { node, active },
             Proposal::Renew { vm, epoch } => Command::Renew { vm, node: origin, epoch },
@@ -607,9 +1014,13 @@ impl Node {
                 Command::Grant { vm, node: origin, duration_ms, expired: expiry.map(|(r, _)| r) }
             }
         };
-        match timeout(limit, self.raft.client_write(command)).await {
-            Ok(Ok(r)) => Answer::Decided { outcome: r.data, index: Some(r.log_id.index) },
-            Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => Answer::NotLeader,
+        timeout(limit, self.write(command)).await.unwrap_or(Answer::Uncertain)
+    }
+
+    async fn write(&self, command: Command) -> Answer {
+        match self.raft.client_write(command).await {
+            Ok(r) => Answer::Decided { outcome: r.data, index: Some(r.log_id.index) },
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => Answer::NotLeader,
             _ => Answer::Uncertain,
         }
     }
@@ -617,6 +1028,16 @@ impl Node {
     // ---- Requests from other nodes ----
 
     pub async fn handle(&self, origin: u64, p: Request) -> Response {
+        // Without this it could still be made a voter by a leader that does not know of removed nodes.
+        if let Some(g) = self.out.get() {
+            return Response::Error(removed(g));
+        }
+        if !self.votes(origin) {
+            let (applied, data) = self.view.at();
+            if let Some(gone) = data.gone().into_iter().find(|g| g.id == origin) {
+                return Response::Removed { gone, applied };
+            }
+        }
         let r = match p {
             Request::Append(r) => self.raft.append_entries(r).await.map(|x| Response::Append(x.map_err(Into::into))),
             Request::Vote(r) => self.raft.vote(r).await.map(Response::Vote),
@@ -629,9 +1050,14 @@ impl Node {
                 self.raft.handle_transfer_leader(r).await.map(Response::Transfer).map_err(RaftError::Fatal)
             }
             Request::Proposal(s) => Ok(Response::Proposal(self.answer(origin, s, self.writes.max()).await)),
+            Request::Renewals(l) if l.len() <= MAX_LEASES => Ok(Response::Renewals(self.answer_renewals(origin, l, self.writes.max()).await)),
+            Request::Renewals(_) => Ok(Response::Error("too many leases".into())),
             // Only counts if we are the leader, so probes never chain from node to node.
             Request::Probe => Ok(Response::Probe(self.raft.is_leader() && self.probe().await)),
             Request::Knows(key) => Ok(Response::Knows(self.known_id(key))),
+            Request::Version => Ok(Response::Version(KNOWS)),
+            Request::Removal(node) if self.raft.is_leader() => Ok(Response::Removal(self.judged(node).await)),
+            Request::Removal(_) => Ok(Response::Error("it does not lead".into())),
         };
         r.unwrap_or_else(|e| Response::Error(e.to_string()))
     }
@@ -643,7 +1069,9 @@ impl Node {
     }
 
     fn known_id(&self, key: PublicKey) -> Option<u64> {
-        self.known_peers().into_iter().find(|(_, p)| p.key == key).map(|(id, _)| id)
+        let known = self.known_peers().into_iter().find(|(_, p)| p.key == key).map(|(id, _)| id);
+        // Another one may have taken the name of one that was removed.
+        known.or_else(|| self.view.with(|d| d.gone().into_iter().find(|g| g.key == key).map(|g| g.id)))
     }
 
     /// Which member has this key. If we have no record, ask the ones we do know: after a long

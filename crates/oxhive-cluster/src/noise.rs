@@ -27,6 +27,8 @@ const MAX_PLAIN: usize = MAX_FRAME - 16;
 const MAX_HANDSHAKE: usize = 512;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(target_os = "linux")]
+const UNHEARD: Duration = Duration::from_secs(2);
 const MAX_HANDSHAKES: usize = 64;
 const MAX_CONNECTIONS: usize = 1024;
 /// Modes: sent in clear, but authenticated by the Noise prologue.
@@ -67,6 +69,11 @@ struct Connection {
 }
 
 impl Connection {
+    /// The other side closed it, or said something that nobody asked for.
+    fn is_over(&self) -> bool {
+        !matches!(self.s.try_read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    }
+
     async fn send(&mut self, data: &[u8]) -> io::Result<()> {
         if data.len() > MAX_MESSAGE {
             return Err(invalid("message too large"));
@@ -126,6 +133,10 @@ impl Connection {
 async fn connect(peer: &Peer, private: &Secret, psk: &Secret, mode: u8, payload: &[u8]) -> io::Result<Connection> {
     let mut s = TcpStream::connect(&peer.address).await?;
     s.set_nodelay(true)?;
+    // Whoever is slow still says that it received it. If nobody does, the path or the other side is gone, and the next
+    // question should not wait for it.
+    #[cfg(target_os = "linux")]
+    rustix::net::sockopt::set_tcp_user_timeout(&s, UNHEARD.as_millis() as u32)?;
     let prologue = prologue(mode);
     let mut h = Builder::new(PATTERN.parse().map_err(invalid)?)
         .prologue(&prologue)
@@ -169,11 +180,14 @@ impl Channel for NoiseChannel {
             let previous = self.conn.take();
             let mut delivered = false;
             let attempt = async {
-                if let Some(mut c) = previous {
-                    // It may have been closed for inactivity. Only openraft reuses channels, and its messages
-                    // are safe to repeat.
-                    if let Ok(r) = ask(&mut c, &bytes).await {
-                        return Ok((c, r));
+                if let Some(mut c) = previous.filter(|c| !c.is_over()) {
+                    // It may be closed meanwhile. What changes something is not said twice: from here on it may have
+                    // arrived.
+                    delivered = !p.repeats();
+                    match ask(&mut c, &bytes).await {
+                        Ok(r) => return Ok((c, r)),
+                        Err(e) if delivered => return Err(e),
+                        Err(_) => {}
                     }
                 }
                 let mut c = connect(&self.peer, &self.me.private, &self.me.psk, NODE, &[]).await?;
@@ -232,7 +246,16 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>) {
 
 enum Incoming {
     Node { conn: Connection, key: PublicKey, first: Request },
-    Invitee { conn: Connection, key: PublicKey, data: NodeSpec },
+    Invitee { conn: Connection, key: PublicKey, data: Newcomer },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Newcomer {
+    #[serde(flatten)]
+    data: NodeSpec,
+    /// Of an earlier cluster. An earlier version does not say it, nor looks at it.
+    #[serde(default)]
+    highest_epoch: u64,
 }
 
 async fn receive_handshake(mut s: TcpStream, node: &Node) -> io::Result<Incoming> {
@@ -301,8 +324,14 @@ enum Admission {
     Rejected(String),
 }
 
-async fn admit(mut c: Connection, key: PublicKey, data: NodeSpec, node: &Node) {
-    let r = match node.admit(data, key).await {
+async fn admit(mut c: Connection, key: PublicKey, new: Newcomer, node: &Node) {
+    let (at, epoch) = (node.view().at().0, new.highest_epoch);
+    if epoch > at {
+        let why = format!("it started machines with the number {epoch}, in a cluster of before, and this cluster is at {at}: they would not start. Raise this one with `oxhive-cluster go-on-alone --above {epoch}` on one node");
+        let _ = timeout(HANDSHAKE_TIMEOUT, c.send_json(&Admission::Rejected(why))).await;
+        return;
+    }
+    let r = match node.admit(new.data, key).await {
         Ok((id, nodes)) => Admission::Accepted { id, psk: node.identity().psk.clone(), nodes },
         Err(e) => Admission::Rejected(e.to_string()),
     };
@@ -310,14 +339,14 @@ async fn admit(mut c: Connection, key: PublicKey, data: NodeSpec, node: &Node) {
 }
 
 /// Spends an invite and returns this node's identity, not saved yet.
-pub async fn join_cluster(inv: &Invite, data: NodeSpec) -> Result<Identity> {
+pub async fn join_cluster(inv: &Invite, data: NodeSpec, highest_epoch: u64) -> Result<Identity> {
     data.validate().map_err(anyhow::Error::msg)?;
     let (private, public) = generate_keys();
     let mut c = timeout(HANDSHAKE_TIMEOUT, connect(&inv.peer, &private, &inv.secret, INVITEE, &inv.id))
         .await
         .context("the inviting node does not answer")?
         .context("the inviting node is unreachable or the invite no longer works")?;
-    c.send_json(&data).await?;
+    c.send_json(&Newcomer { data: data.clone(), highest_epoch }).await?;
     let r = timeout(Duration::from_secs(20), c.receive_json()).await.context("the inviting node does not answer")?;
     match r.context("the invite no longer works")? {
         Admission::Accepted { id, psk, nodes } => {

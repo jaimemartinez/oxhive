@@ -18,7 +18,9 @@ with Linux.
 ## What it does
 
 **Machines.** Linux and [Windows](docs/WINDOWS.md) guests, with UEFI or BIOS, Secure Boot and TPM 2.0. Templates, full and
-linked copies, cloud-init, and import of disk images and OVA files. Processors, memory, disks and network cards
+linked copies, cloud-init, and import of disk images, OVA files and machines [from Proxmox VE, ESXi and vCenter](docs/BRING.md) (tried only
+against servers made for the tests). [Export](docs/EXPORT.md) as OVA, qcow2 or raw (read by the tools of VMware and VirtualBox, not yet started
+there; a Linux with its database starts when it is imported here again). A machine can be [suspended](docs/SNAPSHOTS.md#suspending-a-machine) and go on later where it was. Processors, memory, disks and network cards
 [change while it runs](docs/RUNNING.md), with [priorities and limits](docs/RESOURCES.md) for each machine. A [screen in the browser](docs/SCREEN.md)
 with sound and clipboard. Machines for ARM also run, [translated and slow](docs/ARM.md).
 
@@ -26,7 +28,7 @@ with sound and clipboard. Machines for ARM also run, [translated and slow](docs/
 permissions, networks and backups as a machine.
 
 **Storage.** Folders, LVM thin pools, ZFS, and [network drives](docs/STORAGE.md) (NFS, SMB, iSCSI and NVMe over TCP) connected from the page.
-Disks move between them while the machine runs. [Snapshots](docs/SNAPSHOTS.md) by hand or on a schedule, [folders of the node](docs/FOLDERS.md) inside a
+Disks move between them while the machine runs. [Snapshots](docs/SNAPSHOTS.md) by hand or on a schedule, also with the memory, [folders of the node](docs/FOLDERS.md) inside a
 machine, and the [health of the drives](docs/DRIVES.md).
 
 **Networks.** Virtual switches, VLANs and [encrypted networks between nodes](docs/NETWORKS.md), with a firewall written as "web may reach db on
@@ -112,7 +114,11 @@ The provider asks for its own second factor. Whoever turned on that of Oxhive is
 because the company account replaces the password and nothing else. At least one administrator always
 keeps a password, so a failure of the provider never locks everybody out.
 
-It has only been tried with a fake provider, not yet with a real one.
+It has been tried with a real Keycloak (26.4) in a real Chrome: the settings and their check, access by
+group and its change, accounts disabled there, the second factor of Keycloak and that of Oxhive, a change
+of its signing key, linking a user, and Keycloak stopped and back. Whoever had come in goes on
+meanwhile, and the administrator still gets in with the password. No other provider has been tried, such as
+Microsoft Entra ID, Google or Okta.
 
 ### LDAP and Active Directory
 
@@ -150,7 +156,7 @@ To encrypt existing backups, give a new folder: the page offers to bring the pre
 
 Virtual networks need [`oxhive-net`](crates/oxhive-net/README.md) running as root, with the user
 that runs `oxhive-vm`: `oxhive-net serve --node NAME --restore --vm-user USER`. Without it, the
-machines on NAT or on a bridge work all the same.
+machines on NAT work all the same.
 
 ## Development
 
