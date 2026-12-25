@@ -199,7 +199,7 @@ pub(super) async fn made_from(file: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Type and options of the file system that `path` is in, from the contents of `mountinfo`.
-fn mount_of(mounts: &str, path: &Path) -> Option<(String, String)> {
+pub(crate) fn mount_of(mounts: &str, path: &Path) -> Option<(String, String)> {
     let mut best: Option<(usize, String, String)> = None;
     for line in mounts.lines() {
         let Some((left, right)) = line.split_once(" - ") else { continue };
@@ -534,6 +534,22 @@ impl Manager {
         }
     }
 
+    /// The first location of its disks that is filling up, what is free there and what is missing for it not to be.
+    pub(super) async fn tight(&self, vm: &Vm) -> Result<Option<(String, u64, u64)>> {
+        for file in self.disk_files(vm)? {
+            let site = self.storage.site_of(&file);
+            let s = site.probe(&self.storage.server, vec![]).await.map_err(|e| Error::conflict(capital(&format!("{e:#}"))))?;
+            if is_low(&s) {
+                return Ok(Some((site.words(), s.free, enough(&s) - s.free)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn words_of(&self, file: &Path) -> String {
+        self.storage.site_of(file).words()
+    }
+
     /// The disks of a machine, after checking that they are there with everything they are made from.
     pub(super) async fn drives(&self, vm: &Vm) -> Result<Vec<Drive>> {
         self.drives_from(vm, vec![None; vm.disks.len()]).await
@@ -845,6 +861,7 @@ impl Manager {
         let mut warnings = space.notes.clone();
         if is_low(&space) {
             warnings.push(format!("Only {} GiB are free. When it fills up, the machines that write there are paused until there is space", space.free >> 30));
+            warnings.extend(self.no_room_in(&site.words()));
         }
         for ((v, i), _) in disks.iter().zip(&space.files).filter(|(_, f)| f.is_none()) {
             warnings.push(format!("Disk {i} of {} is missing: it was expected at {}", v.settings.name, self.disk_file(v, *i).unwrap_or_default().display()));
@@ -913,7 +930,11 @@ fn save_leftovers(data: &Path, list: &[(Spot, usize)]) -> anyhow::Result<()> {
 }
 
 fn is_low(s: &Space) -> bool {
-    s.free < (s.total / 10).clamp(2 << 30, 50 << 30)
+    s.free < enough(s)
+}
+
+fn enough(s: &Space) -> u64 {
+    (s.total / 10).clamp(2 << 30, 50 << 30)
 }
 
 pub(super) fn capital(text: &str) -> String {

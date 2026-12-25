@@ -67,6 +67,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | Confinement of each QEMU | Landlock and seccomp, with the level of each machine in sight ([how](CONFINEMENT.md)) | 4 | Done on Linux; tested on Ubuntu 24.04 with KVM |
 | Compute | Linux containers | Separate module (`oxhive-box`), always unprivileged, systems and OCI images. See [CONTAINERS.md](CONTAINERS.md) | 5 | Working, not yet tried in production |
 | Storage | Disks and snapshots | qcow2; running or stopped, all disks at the same instant | 1 | Done |
+| Storage | Snapshots on a schedule | The rule of the backups, with a preview; before the drive fills up no more are made and it says what could go ([SNAPSHOTS.md](SNAPSHOTS.md)) | 4 | Done for machines |
 | Storage | Snapshots with memory | To return to a running machine | 4 | Pending |
 | Storage | Several locations: folders and mounted network drives | [An identity checked before each use](STORAGE.md), and never waited for; tested on Windows, and on Linux with ext4, XFS, tmpfs and NFS 4.2, also cut off. SMB and two real computers are untested | 5 | Done |
 | Storage | Move a disk, running or stopped | The original is deleted only once the new one is in use; interrupted at each step in the tests, on Windows and on Linux with KVM | 5 | Done |

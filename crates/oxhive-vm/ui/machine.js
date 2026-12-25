@@ -13,7 +13,8 @@ import { systemLines } from "./guest.js";
 import { isWindows, preparedLines } from "./guest-tools.js";
 import { guestLines } from "./templates.js";
 import { canMove, cure, diskMoveProgress, diskPlace, moveDisk, readyStorage } from "./storage.js";
-import { confinementLines, securityLines, snapshotNote } from "./security.js";
+import { confinementLines, securityLines } from "./security.js";
+import { snapshotsPanel } from "./snapshots.js";
 import { awayNote, awayText, editReplica, lagState } from "./replicas.js";
 import { backupMenu, checked, claim, earlierBackups, ownBackups, progress, unknownBackups } from "./backups.js";
 import { isolatedNotes } from "./looks.js";
@@ -89,8 +90,8 @@ export function vmPage(S, id, show) {
   const move = movePanel(), part = resourcePanel(() => find());
   const system = h("section", { class: "panel" });
   let systemKey = "";
-  const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = h("section", { class: "panel" });
-  let last = "", snapKey = "", list = [], links = null, linkKey = "";
+  const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = snapshotsPanel(S, id);
+  let last = "", links = null, linkKey = "";
   const find = () => S.vms.find((v) => v.id === id);
   const panel = (title, action) => h("header", {}, h("h2", {}, title), action);
   const lines = (pairs) => h("dl", {}, pairs.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v))));
@@ -160,21 +161,6 @@ export function vmPage(S, id, show) {
     if (focused) copies.querySelector("button")?.focus();
   }
 
-  function drawSnaps(vm) {
-    const off = vm.status === "stopped" && !vm.template, no = !reached(S) ? `${S.name} does not answer` : !can("operator", "vm-snapshot", id) && beyond("operator");
-    const add = () => openDialog("Take snapshot", field("Name", "name", { maxlength: 40, ...NAME, placeholder: "before-upgrade", autocomplete: "off" }), "Take", (f) => post(`${url}/snapshots`, { name: f.get("name") }));
-    const items = (x) => {
-      const one = `${url}/snapshots/${encodeURIComponent(x.name)}`;
-      return [
-        { label: "Restore…", icon: "reset", why: no || (vm.template ? "Turn it back into a machine first" : !off && "Shut it down first"), run: () => ask(`Restore ${x.name}`, `The disks return to that point and everything written since then is lost.${snapshotNote(vm)}`, "Restore", () => post(`${one}/rollback`)) },
-        { label: "Delete…", icon: "trash", danger: true, why: no || (vm.template && "Turn it back into a machine first"), run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(one, { method: "DELETE" })) },
-      ];
-    };
-    snaps.replaceChildren(panel("Snapshots", btn("Take", add, "plain", { why: no || (vm.template ? "Turn it back into a machine first" : !vm.disks.length && "It has no disks") })),
-      list.length ? h("ul", {}, list.map((x) => h("li", {}, h("span", { class: "grow" }, x.name, h("small", {}, date(x.created))), menuButton(() => items(x), `Actions for ${x.name}`))))
-        : h("p", { class: "muted" }, "None yet"));
-  }
-
   /** It is no longer here: if it was moved, the page goes with it. */
   async function follow() {
     // What was asked before it was made does not have it.
@@ -195,7 +181,7 @@ export function vmPage(S, id, show) {
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), about), tools), why,
-      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, part.el, disks, snaps, copies))],
+      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, part.el, disks, snaps.el, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
@@ -221,11 +207,7 @@ export function vmPage(S, id, show) {
       drawCopies(vm);
       move.update(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;
-      const now = `${key} ${tasks}`;
-      if (now === snapKey) return;
-      snapKey = now;
-      list = vm.disks.length ? await api(`${url}/snapshots`).catch(() => { snapKey = ""; return list; }) : [];
-      drawSnaps(vm);
+      await snaps.update(vm, `${key} ${tasks}`);
     },
   };
 }
