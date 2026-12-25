@@ -225,8 +225,18 @@ pub struct Question {
 }
 
 pub async fn explain(State(app): State<App>, Json(q): Json<Question>) -> Result<Json<Value>> {
-    let body = json!({ "from": q.from, "to": q.to, "service": q.service });
-    net(&app)?.call("POST", "/v1/vm/explain", &body, 15).await.map(Json)
+    let (net, body) = (net(&app)?, json!({ "from": q.from, "to": q.to, "service": q.service }));
+    // An address that was taken away a moment ago would still count.
+    let told = app.manager.ports_told().await;
+    let mut answer = net.call("POST", "/v1/vm/explain", &body, 15).await?;
+    if let Err(e) = told {
+        // Until a change is kept nothing else can be told, but the answer is already with it.
+        if net.call("GET", "/v1/vm/state", &Value::Null, 15).await?["pending"].is_null() {
+            return Err(Error { message: format!("The networks are changing, and the answer could be of before. Ask again in a moment. {}", e.message), ..e });
+        }
+        answer["changing"] = json!(true);
+    }
+    Ok(Json(answer))
 }
 
 /// Asking starts the count, and it stops by itself when nobody asks.

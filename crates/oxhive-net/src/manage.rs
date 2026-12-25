@@ -776,6 +776,8 @@ impl<H: Host> Engine<H> {
         let p = plan(&actual, &cfg.state);
         let (mut problems, mut warnings) = (Vec::new(), p.warnings);
         warnings.extend(d.warnings());
+        let clashes = crate::clash::clashes(&d, &self.node, &env);
+        warnings.extend(clashes.warnings.into_iter().chain(clashes.errors.into_iter().map(|(_, why)| why)));
         warnings.extend(env.warnings.clone());
         if let Err(e) = check(&cfg.state, &p.steps, &env) {
             problems.extend(e.to_string().lines().map(str::to_string));

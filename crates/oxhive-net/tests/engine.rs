@@ -375,6 +375,17 @@ async fn api_requires_the_token_except_for_health() {
     assert!(s == StatusCode::BAD_REQUEST && b.contains(r#""error":"Rule web-in: Invalid service: \"https\". Use tcp/443, udp/5000-5010 or icmp""#), "{b}");
     let (_, b) = call("POST", "/v1/explain", good(), with("1")).await;
     assert!(b.contains("Invalid JSON: desired.rules[0].services[0]: invalid type"), "{b}");
+    // While somebody changes the networks there is no answer: neither what was nor what will be.
+    let q = || call("POST", "/v1/vm/explain", good(), r#"{"from":"web-1","to":"db-1","service":"tcp/5432"}"#.into());
+    let busy = std::fs::File::create(dir.0.join("lock")).unwrap();
+    busy.lock().unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(300), q()).await.is_err());
+    // Nor does it wait for ever for a change that hangs.
+    let (s, b) = tokio::time::timeout(std::time::Duration::from_secs(20), q()).await.unwrap();
+    assert!(s == StatusCode::CONFLICT && b.contains("are being changed. Ask again"), "{b}");
+    drop(busy);
+    let (s, b) = q().await;
+    assert!(s == StatusCode::OK && b.contains("web-to-db"), "{b}");
 }
 
 // ---- Groups of cards ----

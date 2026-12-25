@@ -79,7 +79,7 @@ export function snapshotsPanel(S, id) {
 
   function draw(vm) {
     const name = vm.settings.name, template = vm.template && "Turn it back into a machine first", off = vm.status === "stopped" && !vm.template;
-    const no = !reached(S) ? `${S.name} does not answer` : vm.unread ? "Its files cannot be read" : !can("operator", "vm-snapshot", id) && beyond("operator");
+    const no = !reached(S) ? `${S.name} does not answer` : vm.unread ? "Its files cannot be read" : !can("operator", "vm-snapshot", id) && beyond("operator", "vm-snapshot");
     const add = () => openDialog("Take snapshot", field("Name", "name", { maxlength: 40, ...NAME, placeholder: "before-upgrade", autocomplete: "off" }), "Take", (f) => post(`${url}/snapshots`, { name: f.get("name") }));
     const one = (x) => `${url}/snapshots/${encodeURIComponent(x.name)}`, called = (x) => (x.automatic ? `the one of ${date(x.created)}` : x.name);
     const items = (x) => [

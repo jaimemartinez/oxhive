@@ -54,7 +54,7 @@ export function folderPanel(find) {
     key = now;
     if (el.hidden) return;
     const windows = vm.settings.system === "windows", here = vm.settings.folders ?? [];
-    el.replaceChildren(h("header", {}, h("h2", {}, "Folders of the node"), btn("Change", () => edit(find() ?? vm), "plain", { why: !reached ? "Its node does not answer" : !may() && beyond("administrator") })),
+    el.replaceChildren(h("header", {}, h("h2", {}, "Folders of the node"), btn("Change", () => edit(find() ?? vm), "plain", { why: !reached ? "Its node does not answer" : !may() && beyond("administrator", "folder-share") })),
       ...vm.folder_trouble.map((t) => h("p", { class: "error" }, `${t}.`)),
       list.length ? h("dl", {}, list.map((f) => h("div", {}, h("dt", {}, f.name), h("dd", {}, f.write ? "Reads and writes" : "Only reads", on && !here.some((x) => x.name === f.name && x.write === f.write) && h("small", {}, "From its next start")))))
         : h("p", { class: "muted" }, "It sees none."),

@@ -3,7 +3,7 @@
 import { off, onLinux } from "./steps.js";
 import { api, attempt, btn, field, h, icon, openDialog, plural, run, select, state } from "./lib.js";
 import { menuButton, table } from "./widgets.js";
-import { everywhere } from "./users.js";
+import { everywhere, lessHere } from "./users.js";
 import { sharedNetworks } from "./shared.js";
 import { physicalCards } from "./cards.js";
 import { conversations } from "./talks.js";
@@ -83,7 +83,7 @@ function doorFor(cidr, taken) {
 }
 
 export function networksPage(S) {
-  const admin = everywhere("administrator", "networks-manage");
+  const admin = everywhere("administrator", "networks-manage"), lacks = lessHere("administrator", "networks-manage");
   const out = h("div"), pending = h("ul", { class: "notes" }), notes = h("ul", { class: "notes" });
   const between = sharedNetworks(S);
   let N = null, shown = "", noteKey = "", pendingKey = "", last = 0, keeping = null, stopped = false;
@@ -244,10 +244,14 @@ export function networksPage(S) {
     h("ul", { class: "steps" }, N.ports.filter((p) => p.network === n.name).map((p) => h("li", {}, `${vmName(p.vm)}: ${p.ips.join(", ") || "any"}${p.name ? `, ${p.name}` : ""}`))),
     n.dhcp && h("p", { class: "muted" }, "Each machine keeps its address while it exists, also when it is off."),
   ], "Close", () => {}, { only: true });
+  const connected = (n) => {
+    const names = usersOf(n.name).map(vmName), more = names.length - 3;
+    return names.length > 0 && `Connected to it: ${names.slice(0, 3).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+  };
   const networkMenu = (n) => [
-    { label: "Addresses…", icon: "network", enabled: usersOf(n.name).length > 0, run: () => addresses(n) },
-    { label: "Edit…", icon: "edit", enabled: admin, run: () => networkDialog(n) },
-    { label: "Delete…", icon: "trash", danger: true, enabled: admin && !usersOf(n.name).length, run: () => removeNetwork(n) },
+    { label: "Addresses…", icon: "network", why: !usersOf(n.name).length && "Nothing is connected to it", run: () => addresses(n) },
+    { label: "Edit…", icon: "edit", why: lacks, run: () => networkDialog(n) },
+    { label: "Delete…", icon: "trash", danger: true, why: lacks ?? connected(n), run: () => removeNetwork(n) },
   ];
   const nets = table({
     label: "Networks", id: (n) => n.name, sort: "name", menu: networkMenu,
@@ -276,8 +280,8 @@ export function networksPage(S) {
   }
   const inUse = (g) => N.intent.rules.some((r) => r.to === g.name || r.from.group === g.name);
   const groupMenu = (g) => [
-    { label: "Edit…", icon: "edit", enabled: admin, run: () => groupDialog(g) },
-    { label: inUse(g) ? "Delete (used by a rule)" : "Delete…", icon: "trash", danger: true, enabled: admin && !inUse(g), run: () => attempt(propose(`Delete group ${g.name}`, (i) => { i.groups = i.groups.filter((x) => x.name !== g.name); }, true)) },
+    { label: "Edit…", icon: "edit", why: lacks, run: () => groupDialog(g) },
+    { label: "Delete…", icon: "trash", danger: true, why: lacks ?? (inUse(g) && "A rule uses it: delete the rule first"), run: () => attempt(propose(`Delete group ${g.name}`, (i) => { i.groups = i.groups.filter((x) => x.name !== g.name); }, true)) },
   ];
   const groupList = table({
     label: "Groups", id: (g) => g.name, sort: "name", menu: groupMenu,
@@ -315,8 +319,8 @@ export function networksPage(S) {
     });
   }
   const ruleMenu = (r) => [
-    { label: "Edit…", icon: "edit", enabled: admin, run: () => ruleDialog(r) },
-    { label: "Delete…", icon: "trash", danger: true, enabled: admin, run: () => attempt(propose(`Delete rule ${r.name}`, (i) => { i.rules = i.rules.filter((x) => x.name !== r.name); }, true)) },
+    { label: "Edit…", icon: "edit", why: lacks, run: () => ruleDialog(r) },
+    { label: "Delete…", icon: "trash", danger: true, why: lacks, run: () => attempt(propose(`Delete rule ${r.name}`, (i) => { i.rules = i.rules.filter((x) => x.name !== r.name); }, true)) },
   ];
   const ruleList = table({
     label: "Rules", id: (r) => r.name, sort: "name", menu: ruleMenu,
@@ -348,7 +352,8 @@ export function networksPage(S) {
       const way = (p) => h("p", {}, state(...VERDICT[p.verdict]), h("span", {}, `${p.network && a.paths.length > 1 ? `On ${p.network}: ` : ""}${named(p.detail)}`), h("small", { class: "muted" }, `Decided at ${named(p.point)}`));
       // The way that answers the question. The others, of machines with several cards, change nothing of it.
       const best = a.paths.find((p) => p.verdict === a.verdict), others = a.paths.filter((p) => p !== best);
-      answer.replaceChildren(way(best), ...(others.length ? [h("details", {}, h("summary", {}, plural(others.length, "other way", "other ways")), others.map(way))] : []));
+      answer.replaceChildren(way(best), ...(others.length ? [h("details", {}, h("summary", {}, plural(others.length, "other way", "other ways")), others.map(way))] : []),
+        ...(a.changing ? [h("p", { class: "muted" }, "The last change is not kept yet. This is with it, and may be another once it is kept or undone.")] : []));
     } catch (err) { answer.replaceChildren(h("p", { class: "error" }, named(err.message))); }
   } }, h("span", {}, "May"), input("from", "From", "machine or address", "ends"), h("span", {}, "reach"), input("to", "To", "machine or address", "ends"),
   h("span", {}, "on"), input("service", "Service", "tcp/443"), h("button", { class: "btn" }, "Check"), ends);

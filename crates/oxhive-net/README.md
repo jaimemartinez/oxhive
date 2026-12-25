@@ -139,6 +139,11 @@ which has no privileges:
 - The network lives in the kernel: it keeps working without this process and without quorum.
   After a reboot, put it back with `serve --restore` or `apply`.
 
+A network of the node may have the same block as one that the node reaches by itself: it gives the node no address and no route, so
+nothing is cut, and there is a warning that its machines do not reach those computers. The address by which remote access comes in is
+the node's own, so one that is that of its router, its DNS server or itself is refused. A declaration that was already like this only
+gets the warning.
+
 ## API
 
 On `127.0.0.1:8084`. `GET /healthz` needs no token; everything else takes
@@ -165,7 +170,7 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 | `PUT /v1/vm/door` | `{on, port, range, devices}`, all of them. Whoever is missing is out when it answers |
 | `POST /v1/vm/preview` | `{change}`, without the wrapper |
 | `POST /v1/vm/change` | `{change, accept_risk?, confirm_secs?}` |
-| `POST /v1/vm/explain`, `/confirm`, `/revert` | As above |
+| `POST /v1/vm/explain`, `/confirm`, `/revert` | As above. `explain` counts a change that is not confirmed yet |
 
 ## Limitations
 

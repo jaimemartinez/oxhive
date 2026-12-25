@@ -138,7 +138,7 @@ export function vmPage(S, id, show) {
       { label: "Delete…", icon: "trash", danger: true, why: diskBusy(vm), run: () => deleteDetached(vm, x) },
     ];
     const loose = vm.detached ?? [];
-    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { why: !can("administrator", "vm-configure", id) ? beyond("administrator") : vm.unread ? "Its files cannot be read" : vm.template ? "Turn it back into a machine first" : (!off && isArm(s) && "Shut it down first: machines for ARM only change this when they start") || older || vm.disks.length >= 5 && "It already has 5 disks, the most a machine can have" })),
+    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { why: !can("administrator", "vm-configure", id) ? beyond("administrator", "vm-configure") : vm.unread ? "Its files cannot be read" : vm.template ? "Turn it back into a machine first" : (!off && isArm(s) && "Shut it down first: machines for ARM only change this when they start") || older || vm.disks.length >= 5 && "It already has 5 disks, the most a machine can have" })),
       vm.disks.length ? h("ul", {}, vm.disks.map((d, i) => h("li", {}, h("span", { class: "grow" }, `Disk ${n(i)}`, h("small", {}, small(d))), h("span", { class: "num" }, `${d.size_gib} GiB`),
         can("administrator", "vm-configure", id) && menuButton(() => diskMenu(d, i), `Actions for disk ${n(i)}`)))) : h("p", { class: "muted" }, "No disks"),
       ...(loose.length ? [h("h3", {}, "Detached disks"), h("ul", {}, loose.map((x) => h("li", {}, h("span", { class: "grow" }, `Disk ${x.disk.number}`, h("small", {}, [small(x.disk), `since ${date(x.since)}`].join(", "))), h("span", { class: "num" }, `${x.disk.size_gib} GiB`),

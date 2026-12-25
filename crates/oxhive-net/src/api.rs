@@ -255,5 +255,6 @@ async fn vm_talks(State(app): State<App>) -> Result<Json<crate::talks::Talks>> {
 
 async fn vm_explain(State(app): State<App>, s: String) -> Result<Json<Explanation>> {
     let q: Query = body(&s)?;
-    blocking(move || explain(&app.engine.current()?.ok_or_else(|| Error::conflict("There are no networks yet"))?.desired, &q)).await
+    // Also a change that nobody has kept yet: it is what the filter does now.
+    blocking(move || explain(&app.engine.settled()?.ok_or_else(|| Error::conflict("There are no networks yet"))?.desired, &q)).await
 }

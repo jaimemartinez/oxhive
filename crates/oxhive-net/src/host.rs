@@ -29,6 +29,7 @@ pub struct Env {
     /// Interface → why losing it may cut off access to the node.
     pub protected: BTreeMap<String, String>,
     pub addresses: BTreeMap<Ipv4Addr, String>,
+    pub ways: crate::clash::Ways,
     /// Foreign interfaces (mostly VM taps) plugged into each of our switches.
     pub members: BTreeMap<String, Vec<String>>,
     /// Interface → whatever stands on it, such as its VLANs, ours too.
@@ -228,6 +229,9 @@ fn protect(raw: &Raw, links: &[Value], env: &mut Env) -> Result<()> {
             }
         }
     }
+    for r in &raw.routes {
+        ways(&array(r)?, &mut env.ways);
+    }
     // Whatever supports a protected interface (the parent of a VLAN, the ports of a
     // bond) is protected too.
     loop {
@@ -245,6 +249,30 @@ fn protect(raw: &Raw, links: &[Value], env: &mut Env) -> Result<()> {
             return Ok(());
         }
         env.protected.extend(more);
+    }
+}
+
+/// Of the table that everybody uses. Remote access has one of its own, and nobody else looks at it.
+fn ways(routes: &[Value], w: &mut crate::clash::Ways) {
+    let ours = |dev: &str| [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, DOOR].iter().any(|p| dev.starts_with(p));
+    for r in routes.iter().filter(|r| r["table"].is_null() && r["type"].as_str().is_none_or(|t| t == "unicast")) {
+        let hops: Vec<_> = r["nexthops"].as_array().into_iter().flatten().chain([r]).collect();
+        if r["dst"] == "default" {
+            let routers = hops.iter().filter_map(|h| h["gateway"].as_str()?.parse().ok());
+            w.needed.extend(routers.map(|ip| (ip, "is the router of this node".to_string())));
+            continue;
+        }
+        let (Some(dst), Some(dev)) = (r["dst"].as_str(), hops.iter().find_map(|h| text(h, "dev"))) else { continue };
+        if dev == "lo" || ours(&dev) {
+            continue;
+        }
+        if let Ok(b) = dst.parse() {
+            w.blocks.push((b, dev));
+        } else if let Ok(b) = dst.parse::<crate::model::Cidr6>()
+            && !b.overlaps(crate::model::Cidr6::LINK)
+        {
+            w.blocks6.push((b, dev));
+        }
     }
 }
 
@@ -472,6 +500,12 @@ pub(crate) mod linux {
             }
             let (state, mut env) = parse(&raw, mine)?;
             let numbers = array(&raw.links)?.iter().filter_map(|l| Some((text(l, "ifname")?, l["ifindex"].as_u64()?))).collect();
+            for f in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+                let asked = crate::clash::servers(&std::fs::read_to_string(f).unwrap_or_default());
+                for ip in asked {
+                    env.ways.needed.entry(ip).or_insert_with(|| "this node asks for names".into());
+                }
+            }
             env.keepers = crate::cards::keepers(std::path::Path::new("/"), &numbers);
             if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables").is_ok_and(|s| s.trim() == "1") {
                 env.warnings.push(

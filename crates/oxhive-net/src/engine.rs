@@ -18,6 +18,8 @@ pub(crate) type Stamp = [Option<(u64, u64, i64, i64)>; 2];
 
 pub const MIN_CONFIRM: u64 = 2;
 pub const MAX_CONFIRM: u64 = 3600;
+/// What a question waits for a change that is being made.
+const SETTLES: Duration = Duration::from_secs(5);
 
 /// Last declaration applied (and confirmed, if that was needed).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -293,6 +295,23 @@ impl<H: Host> Engine<H> {
         Ok(j.map(|j| j.next).or(self.current()?))
     }
 
+    /// What the kernel does at this moment. While a change is being made or undone it is neither the
+    /// one before nor the one after, so it waits for it to end, but not for one that does not.
+    pub(crate) fn settled(&self) -> Result<Option<Saved>> {
+        let (lock, start) = (File::create(self.dir.join("lock"))?, std::time::Instant::now());
+        while let Err(e) = lock.try_lock() {
+            match e {
+                std::fs::TryLockError::Error(e) => return Err(e.into()),
+                _ if start.elapsed() > SETTLES => return Err(Error::conflict("The networks are being changed. Ask again in a moment")),
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        if read_json::<Journal>(&self.journal())?.is_some_and(|j| j.left().is_none()) {
+            return Err(Error::conflict("A change of the networks is being undone. Ask again in a moment"));
+        }
+        self.in_effect()
+    }
+
     /// Changes whenever `in_effect` may, whichever process did it, and costs much less.
     #[cfg(target_os = "linux")]
     pub(crate) fn stamp(&self) -> Stamp {
@@ -366,6 +385,16 @@ impl<H: Host> Engine<H> {
         let mut warnings = p.warnings;
         warnings.extend(missing.into_iter().map(|(_, why)| why));
         warnings.extend(desired.warnings());
+        let clashes = crate::clash::clashes(desired, &self.node, &env);
+        warnings.extend(clashes.warnings);
+        // One that was already like this does not stop other changes, nor the start of the node.
+        let before = self.current()?.map(|s| s.desired).unwrap_or_default();
+        let old = |n: &str| restoring || desired.network(n).is_some() && desired.network(n) == before.network(n);
+        let (known, new): (Vec<_>, Vec<_>) = clashes.errors.into_iter().partition(|(n, _)| old(n));
+        warnings.extend(known.into_iter().map(|(_, why)| why));
+        if !new.is_empty() {
+            return Err(Error::Conflict(new.into_iter().map(|(_, why)| why).collect::<Vec<_>>().join("\n")));
+        }
         warnings.extend(env.warnings);
         let parents = cfg.state.links.values().filter_map(|l| if let LinkKind::Vlan { parent, .. } = &l.kind { Some(parent) } else { None });
         let used: BTreeSet<_> = parents.chain(cfg.state.attached.keys()).collect();

@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod cards;
+pub mod clash;
 pub mod compile;
 pub mod door;
 pub mod engine;

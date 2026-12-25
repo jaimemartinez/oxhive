@@ -1,6 +1,7 @@
 // Does the page open for whoever has a role of one's own with only one permission? It opens the console with each one,
 // against a pretended server that refuses exactly what the real one would, read from its source. Nothing may stay blank,
 // and nothing that will be refused may be asked for: each refusal is written in the audit log.
+// Then it gives and takes permissions while the page is open: it has to notice without anybody loading it again.
 // It also refuses each part to somebody who may see it, as another version of the server could: only that part goes.
 // node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs [FOLDER]
 import { readFileSync } from "node:fs";
@@ -17,7 +18,7 @@ const access = readFileSync(here("../../src/access.rs"), "utf8"), users = readFi
 const catalogue = access.slice(access.indexOf("pub const CATALOGUE"), access.indexOf("impl Permission {"));
 const kebab = (s) => s.replace(/(?!^)[A-Z]/g, (c) => `-${c}`).toLowerCase();
 const permissions = catalogue.split("About { permission: ").slice(1).map((a) => ({
-  id: kebab(/^\w+/.exec(a)[0]), of: /of: Of::(\w+)/.exec(a)[1], gets: [...a.matchAll(/\("GET", "([^"]+)"\)/g)].map((m) => m[1]),
+  id: kebab(/^\w+/.exec(a)[0]), of: /of: Of::(\w+)/.exec(a)[1], text: /text: "([^"]*)"/.exec(a)[1], gets: [...a.matchAll(/\("GET", "([^"]+)"\)/g)].map((m) => m[1]),
 }));
 /** What a role ends up with when only this one is chosen: `set_role` adds what has to be seen. */
 const role = (p) => permissions.filter((x) => x === p || (x.id === "node-view" && p.of === "Node" && p.id !== "vm-create") || (x.id === "vm-view" && !["network-use", "storage-use"].includes(p.id)));
@@ -37,8 +38,9 @@ const ANSWERS = {
 };
 
 /** `denied` is a part to refuse; otherwise, what the only right of the person does not open. */
-function server({ role, own, denied }, asked) {
+function server(who, asked) {
   const may = (path) => {
+    const { role, own, denied } = who;
     if (path === "/me") return true;
     if (denied) return path !== denied;
     const need = needs.get(path);
@@ -48,8 +50,8 @@ function server({ role, own, denied }, asked) {
     if (RANK.indexOf(role) >= RANK.indexOf(least)) return true;
     return !need.startsWith("Here") && Boolean(own?.some((p) => p.gets.includes(path)));
   };
-  const right = { group: null, on: { kind: "all" }, role: role ?? "own", permissions: (own ?? permissions).map((p) => p.id) };
   return async (url) => {
+    const { role, own, on = { kind: "all" } } = who, right = { group: null, on, role: role ?? "own", permissions: (own ?? permissions).map((p) => p.id) };
     const path = url.replace(/^\/api/, "").split("?")[0], ok = may(path);
     asked.push([path, ok]);
     const body = path === "/me" ? { user: "ana", access: { role: "viewer", vms: [] }, rights: [right], rules: false } : ok ? ANSWERS[path] : { error: "Your role does not allow this" };
@@ -98,8 +100,8 @@ class El extends EventTarget {
   focus() {} scrollIntoView() {} click() {} close() {} showModal() {}
 }
 
-/** What was wrong when somebody opened the page. */
-async function open(who) {
+/** What was wrong when somebody opened the page. `later` changes what they may do, and looks at the page. */
+async function open(who, later) {
   const wrong = [], asked = [], timers = [], app = new El("div"), page = new EventTarget();
   const document = Object.assign(new El("html"), { body: new El("body"), documentElement: new El("html"), hidden: false, title: "", activeElement: null, getElementById: (id) => (id === "app" ? app : new El("div")), createElement: (t) => new El(t), createElementNS: (_, t) => new El(t), createTextNode: (t) => t });
   const say = (...m) => wrong.push(m.map((x) => x?.stack?.split("\n").slice(0, 3).join(" ") ?? String(x)).join(" "));
@@ -123,6 +125,12 @@ async function open(who) {
   for (let i = 0; i < 100 && !shown(); i++) await new Promise((r) => setTimeout(r, 10));
   // What is asked for without waiting.
   await new Promise((r) => setTimeout(r, 60));
+  if (later) {
+    /** Whether its row has the button that starts the machine, and why it cannot be used if not. */
+    const start = () => app.querySelectorAll("button").some((x) => x.getAttribute("aria-label") === "Start web"), why = () => load(resolve(root, "users.js")).namespace.less("operator", "vm-power", 100);
+    const again = async () => { document.dispatchEvent(new Event("visibilitychange")); await new Promise((r) => setTimeout(r, 150)); };
+    await later({ who, start, why, again, main: () => app.querySelector("main"), say: (t) => wrong.push(t) });
+  }
   timers.forEach((t) => { clearTimeout(t); clearInterval(t); });
   if (!shown()) wrong.push("the page stays blank");
   const refused = asked.filter(([, ok]) => !ok).map(([p]) => p);
@@ -131,12 +139,41 @@ async function open(who) {
   return { wrong: who.denied ? wrong.filter((w) => !w.includes("Your role does not allow this")) : wrong, title: shown() };
 }
 
+const alone = (...ids) => permissions.filter((p) => ids.includes(p.id));
+const changes = [
+  ["given a permission while it is open", { own: role(alone("node-view")[0]) }, async ({ who, start, why, again, say }) => {
+    if (start() || why() !== "Your role does not include this: it needs “Start, stop and pause”, which Operator has") say(`it does not say what is missing: ${why()}`);
+    who.own = role(alone("vm-power")[0]);
+    await again();
+    if (!start()) say("it does not notice that it was given");
+  }],
+  ["loses all but one while it is open", { role: "administrator" }, async ({ who, start, again, say }) => {
+    if (!start()) say("it could not at first");
+    Object.assign(who, { role: undefined, own: alone("vm-view") });
+    await again();
+    if (start()) say("it does not notice that it was taken away");
+  }],
+  ["a machine more of the same tag", { own: alone("vm-view", "vm-power"), on: { kind: "tag", tag: "shop", machines: [100] } }, async ({ who, main, again, say }) => {
+    const was = main();
+    who.on = { kind: "tag", tag: "shop", machines: [100, 101] };
+    await again();
+    if (main() !== was) say("the page begins again for a machine that is not on it");
+    who.on = { kind: "tag", tag: "shop", machines: [101] };
+    await again();
+    if (main() !== was) say("the page begins again for a machine that is gone");
+  }],
+];
+
 let bad = 0;
+// The words of the page are those of the server.
+const said = [...readFileSync(resolve(root, "users.js"), "utf8").split("export const NAMES = {")[1].split("\n};")[0].matchAll(/"([\w-]+)": "([^"]*)"/g)];
+for (const [, id, text] of said) if (permissions.find((p) => p.id === id)?.text !== text) { bad++; console.error(`${id} is not called “${text}” in the server`); }
+if (said.length < 10) throw new Error("the names of the permissions could not be read");
 const people = [...permissions.map((p) => [`only ${p.id}`, { own: role(p) }]), ...RANK.map((role) => [`the ${role}`, { role }]),
   ...["/node", "/vms", "/tasks", "/containers", "/cluster", "/modules", "/nodes", "/alerts", "/fleet", "/backups", "/storage"].map((denied) => [`${denied} refused`, { role: "administrator", denied }])];
-for (const [name, who] of people) {
-  const { wrong, title } = await open(who);
+for (const [name, who, later] of [...people, ...changes]) {
+  const { wrong, title } = await open(who, later);
   if (wrong.length) { bad++; console.error(`${name}: ${wrong.join("\n    ")}`); } else if (process.env.TELL) console.log(`${name}: ${title}`);
 }
-console.log(`${people.length} ways to open the page, ${bad} wrong`);
+console.log(`${people.length} ways to open the page and ${changes.length} changes with it open, ${bad} wrong`);
 process.exit(bad ? 1 : 0);

@@ -26,6 +26,8 @@ jobs:
         run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
       - name: What a new machine proposes for each disc
         run: node crates/oxhive-vm/tests/tools/discs.mjs
+      - name: An action that cannot be used says why
+        run: node crates/oxhive-vm/tests/tools/menus.mjs
       - name: No library with a licence that nobody has accepted
         run: packaging/licenses.py check
   linux:
