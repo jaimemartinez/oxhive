@@ -102,8 +102,8 @@ that is not confined could.
   QEMU: the guest finds them at 10.0.2.2. QEMU 8.2 can only forbid it together with the internet. Machines on Oxhive networks have no connections of their own, only their card.
 - **The server that listens to it.** The control protocol and the disks it shares are read by
   Oxhive, which is not confined.
-- **Using up the node.** The processor is shared out and the memory of each process has a ceiling, also if somebody controls
-  it ([how](RESOURCES.md)). The disk and the network have no limits yet.
+- **Using up the node.** There are no limits of memory, processor or disk for each machine: the unit
+  does not delegate its control group, and all of them share it.
 - **Cards connected to a bridge** need a helper that runs as root. The launcher runs it before giving
   anything up, which is not possible under `oxhive.service`.
 

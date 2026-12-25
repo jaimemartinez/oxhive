@@ -129,7 +129,7 @@ mod client {
             anyhow::ensure!(!line.is_empty(), "the guard of the machine has ended");
             Ok(Some(serde_json::from_str(&line)?))
         };
-        tokio::time::timeout(ANSWER, talk).await.map_err(|_| anyhow::anyhow!("the guard of the machine does not answer"))?
+        tokio::time::timeout(ANSWER, talk).await.context("the guard of the machine does not answer")?
     }
 }
 

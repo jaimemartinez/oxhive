@@ -5,7 +5,6 @@ import { fitTo, isArm } from "./arm.js";
 import { fleet } from "./nodes.js";
 import { namedFields, networkNames, readNamed } from "./networks.js";
 import { locationField, readLocation } from "./storage.js";
-import { readResources, resourceGroup } from "./resources.js";
 import { readSeen, seenFields } from "./guest-tools.js";
 import { followFirmware, needMemory, readSecurity, securityFields, securityMark } from "./security.js";
 
@@ -126,7 +125,7 @@ export function readSettings(f, old) {
   return {
     name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Math.round(Number(f.get("memory")) * 1024),
     iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"), tags: readTags(f), ...(f.get("note")?.trim() && { note: f.get("note").replaceAll("\r\n", "\n").trim() }),
-    networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old), screen: readSeen(f), ...readResources(f),
+    networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old), screen: readSeen(f),
     // A new machine says which Windows, to propose what it needs.
     system: f.has("system") ? (/^(win|server)/.test(f.get("system")) ? "windows" : "other") : old?.system ?? "other",
   };
@@ -161,7 +160,6 @@ export const editVm = (vm) => attempt((async () => {
     autostartGroup(now.autostart),
     live && h("p", { class: "next" }, h("b", {}, "From its next start."), ` It is running with ${plural(now.cores, "core")} and ${mib(now.memory_mib)}. What you change below is kept, and used when it is shut down and started from here. Restarting from inside its system is not enough.`),
     group("Size", sizeFields(s, node)),
-    resourceGroup(vm),
     !s.arch && group("System", select("System inside", "system", [["other", "Linux, BSD or another"], ["windows", "Windows"]], s.system ?? "other"),
       h("p", { class: "muted" }, "Windows is told that it runs in a virtual machine, and so it costs the node less. Other systems need nothing here.")),
     group("Startup", startupFields(live ? vm : { ...vm, next: null }, node, isos)),

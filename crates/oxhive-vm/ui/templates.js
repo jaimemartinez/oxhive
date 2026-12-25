@@ -4,7 +4,6 @@ import { api, ask, attempt, btn, bytes, fail, field, h, icon, openDialog, pct, r
 import { PROCESSORS, armNotice, fitTo, readArch } from "./arm.js";
 import { copyNote } from "./security.js";
 import { copiedField, locationField, readCopied, readLocation, readyStorage } from "./storage.js";
-import { checkedAs, disks, downloads, unchecked } from "./downloads.js";
 import { everywhere } from "./users.js";
 import { sendFile } from "./upload.js";
 import { meter, table } from "./widgets.js";
@@ -159,17 +158,15 @@ export function importsPage(S) {
   const list = table({
     label: "Images", id: (i) => i.name, sort: "name",
     columns: [
-      { id: "name", label: "Name", value: (i) => i.name, sig: (i) => `${i.name} ${checkedAs(far.of(i.name))}`, cell: (i) => [h("span", { class: "name", title: i.name }, i.name), unchecked(far.of(i.name))] },
-      { id: "checked", label: "Checked", hide: "narrow", value: (i) => checkedAs(far.of(i.name)) },
+      { id: "name", label: "Name", value: (i) => i.name },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
       { id: "act", label: "", value: () => 0, sig: (i) => (i.progress ? Math.round(share(i.progress)) : ""), cell: (i) => (i.progress
         ? h("span", { class: "use" }, `Importing, ${pct(share(i.progress))}`, meter(share(i.progress), true), btn("Cancel", () => attempt(api(`${url(i)}/cancel`, { method: "POST" })), "plain"))
         : [btn("Create machine…", () => attempt(importDialog(i, S)), "plain"), btn("Delete", () => remove(i), "plain")]) },
     ],
-    empty: () => h("p", {}, `Upload a disk or an exported machine (${KINDS.join(", ")}), download one from its address, or drop it here.`),
+    empty: () => h("p", {}, `Upload a disk or an exported machine (${KINDS.join(", ")}), or drop it here.`),
   });
   const load = async () => list.set(await api(`${S.base}/imports`));
-  const far = downloads(S, async () => {}, disks);
 
   async function upload(file) {
     const text = h("span", {}), bar = h("span");
@@ -187,9 +184,9 @@ export function importsPage(S) {
     e.preventDefault();
     const f = e.dataTransfer.files[0];
     if (f && !pick.disabled) KINDS.some((k) => f.name.toLowerCase().endsWith(k)) ? upload(f) : fail(new Error(`${f.name} is not a known disk image`));
-  } }, status, far.el, list.el);
+  } }, status, list.el);
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Import"), h("p", { class: "muted" }, "Machines and disks made on other platforms")), h("div", { class: "tools" }, input, far.pick, pick)), zone],
-    async update() { await far.update(); await load(); },
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Import"), h("p", { class: "muted" }, "Machines and disks made on other platforms")), h("div", { class: "tools" }, input, pick)), zone],
+    update: load,
   };
 }

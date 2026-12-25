@@ -57,14 +57,14 @@ The goal is to cover what is expected of a virtualization platform, with our own
 |---|---|---|---|---|
 | Compute | Lifecycle, console, UEFI and BIOS | QEMU processes that outlive the server | 1 | Done |
 | Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
-| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored or moved machine keeps the one it had | 4 | Partial: Linux only, tested with `swtpm` but not yet with Windows |
+| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored machine keeps the one it had | 4 | Partial: Linux only, tested with `swtpm` but not yet with Windows |
 | Compute | Automatic start | Order and delay between VMs, once per boot of the node; failures are retried without holding up the rest | 4 | Done |
 | Compute | Shutdown with the node | In the opposite order, with a limit for each VM and for all, also if the server is stopped, killed or hung ([how](../packaging/README.md#shutting-down-the-node)) | 4 | Done with the package of Ubuntu 24.04. Without the package, and on Windows, VMs are still cut off |
 | Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |
 | Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Done |
 | Compute | Guest agent | Shutdown, restart, addresses, clock after a pause, released space, and backups and snapshots with the file systems at rest. Nothing depends on it: what it says is limited, checked and shown as text | 4 | Done with Ubuntu 24.04 on KVM; not tested with Windows guests |
 | Compute | Hot changes and GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
-| Compute | Confinement of each QEMU | Landlock and seccomp, with the level of each machine in sight ([how](CONFINEMENT.md)) | 4 | Done on Linux; tested on Ubuntu 24.04 with KVM |
+| Compute | Confinement of each QEMU | Landlock and seccomp, with the level of each machine in sight ([how](CONFINEMENT.md)) | 4 | Done on Linux, without limits of memory or processor; tested on Ubuntu 24.04 with KVM |
 | Compute | Linux containers | Separate module (`oxhive-box`), always unprivileged, systems and OCI images. See [CONTAINERS.md](CONTAINERS.md) | 5 | Working, not yet tried in production |
 | Storage | Disks and snapshots | qcow2; running or stopped, all disks at the same instant | 1 | Done |
 | Storage | Snapshots with memory | To return to a running machine | 4 | Pending |
@@ -107,7 +107,6 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Updates without stopping VMs | [Module by module, going back by itself, and node by node](UPDATES.md). Missing: a key to publish packages with, and Windows | 5 | In progress |
 | Administration | Health of the drives of the node | [NVMe by itself, the others with smartctl](DRIVES.md); what was not read is never called good. Not on Windows. Untested on real drives | 5 | In progress |
 | Administration | Logs of everything in one place | [Search, by machine, and a report without private data](LOGS.md) | 5 | In progress |
-| Administration | An ISO image or a disk from its address | The node [downloads it, checks its published sum and goes on after a cut](IMAGES.md); tested only with servers made for the tests | 5 | Done |
 | Administration | An image that installs a node | [A first version, never on a real server](ISO.md) | 5 | Pending |
 | Administration | Module supervision | Isolated restarts | 2 | Done |
 | Administration | CLI and documented API | The web interface uses only the public API, whose [reference](API.md) is written from the code | 3 | API done; no command for it yet |

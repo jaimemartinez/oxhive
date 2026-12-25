@@ -128,7 +128,6 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/migrate/check", post(check_migration))
         .route("/vms/{id}/migrate/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_migration(id).map(|_| StatusCode::NO_CONTENT)))
         .route("/nodes", get(async |State(a): State<App>| Json(a.manager.nodes_view())).post(pair))
-        .route("/nodes/listen", put(crate::listen::open).delete(crate::listen::close))
         .route("/nodes/{fingerprint}", delete(unpair))
         .route("/nodes/{fingerprint}/manage", put(remote::grant))
         .route("/fleet", get(remote::fleet))
@@ -222,7 +221,6 @@ pub fn router(app: App) -> Router {
         .merge(advice::bridge())
         .merge(ha_api::bridge())
         .merge(crate::care::bridge())
-        .merge(crate::downloads::bridge())
         .merge(crate::logs::bridge())
         .merge(crate::updates::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), same_machine))
@@ -254,7 +252,6 @@ pub fn router(app: App) -> Router {
         .route("/machine.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/machine.js"))))
         .route("/settings.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/settings.js"))))
         .route("/arm.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/arm.js"))))
-        .route("/downloads.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/downloads.js"))))
         .route("/images.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/images.js"))))
         .route("/cluster.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cluster.js"))))
         .route("/create.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/create.js"))))
@@ -303,7 +300,6 @@ pub fn router(app: App) -> Router {
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
-        .route("/resources.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/resources.js"))))
         .route("/drives.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/drives.js"))))
         .route("/updates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/updates.js"))))
         .route("/logs.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/logs.js"))))
@@ -790,10 +786,9 @@ struct NewVm {
     guest: Option<NewGuest>,
 }
 
-async fn create_vm(State(app): State<App>, Json(mut b): Json<NewVm>) -> Result<Accepted> {
+async fn create_vm(State(app): State<App>, Json(b): Json<NewVm>) -> Result<Accepted> {
     b.settings.validate()?;
     users_api::check_networks(&[], &b.settings)?;
-    users_api::check_resources(None, &mut b.settings)?;
     users_api::check_disks(&b.disks)?;
     let (bound, step) = (Bound::new_machine(&app, b.id, &b.settings)?, Step::Create(Size::new(&b.settings, &b.disks)));
     bound.check(step)?;
@@ -869,12 +864,11 @@ enum UpdateAt {
     NextStart,
 }
 
-async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(mut s): Json<Settings>) -> Result<Accepted> {
+async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(s): Json<Settings>) -> Result<Accepted> {
     let now = app.manager.view(id)?;
     networks::check_protection(now.settings(), &s)?;
     s.validate()?;
     users_api::check_networks(&[now.settings()], &s)?;
-    users_api::check_resources(now.settings().resources, &mut s)?;
     let (bound, step) = (Bound::on(&app, id), Step::settings(&s));
     bound.check_tags(&s.tags)?;
     bound.check(step)?;
@@ -1048,7 +1042,6 @@ async fn input(State(app): State<App>, Path(id): Path<u32>, Json(ev): Json<Vec<I
 
 async fn upload_image(State(app): State<App>, Path(name): Path<String>, body: Body) -> Result<StatusCode> {
     check_image_name(&name)?;
-    app.manager.downloads.release(&name)?;
     receive(app.manager.import_dir(), &name, body, None).await
 }
 
@@ -1101,7 +1094,6 @@ async fn upload_iso(State(app): State<App>, Path(name): Path<String>, Query(q): 
     if sum.as_ref().is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(Error::bad("A SHA-256 has 64 digits, from 0 to 9 and from a to f"));
     }
-    app.manager.downloads.release(&name)?;
     receive(app.manager.iso_dir(), &name, body, sum).await
 }
 
@@ -1167,7 +1159,5 @@ async fn delete_iso(State(app): State<App>, Path(name): Path<String>) -> Result<
         return Err(Error::not_found("That ISO does not exist"));
     }
     tokio::fs::remove_file(path).await?;
-    // What was known of where it came from goes with it.
-    let _ = app.manager.downloads.release(&name);
     Ok(StatusCode::NO_CONTENT)
 }

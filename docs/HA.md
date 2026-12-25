@@ -14,7 +14,7 @@ page *Availability* before anything else, with its reason:
 |---|---|
 | All its disks are in a location that another node sees now | It starts there |
 | Any of its disks is in the data folder of its node, on a volume of LVM or ZFS, or depends on a template | It is not started anywhere else. It says so from the first day, not on the day of the failure |
-| It has a TPM | The same: if its node dies, nobody else has its keys. It can only be started again where it is. It can be [moved](MIGRATION.md#machines-with-a-tpm) by hand, off or running |
+| It has a TPM | The same: its keys never leave its node. It can only be started again where it is |
 | The machine stops by itself and its node is fine | It starts again on the same node, wherever its disks are |
 | Maintenance, with all nodes well | It is moved live ([how](MIGRATION.md)) if its node and the target are paired **with the same names as in the cluster**; if it cannot be, it is shut down and started there, but only if the plan that was accepted said so or a person accepts it later |
 | The node runs Windows | Nothing can be protected there: deadlines are only available on Linux |

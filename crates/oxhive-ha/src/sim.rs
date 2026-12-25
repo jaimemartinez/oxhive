@@ -55,6 +55,8 @@ struct Op {
     give_up: u64,
 }
 
+static C: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static D: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 #[derive(Clone, Debug)]
 enum Ev {
     Tick(usize, u32),
@@ -525,6 +527,7 @@ impl World {
 
     // ---- The VM manager and its machines ----
 
+    #[allow(clippy::all)]
     fn at_manager(&mut self, op: Op, life: u32) {
         let n = op.node;
         if !self.nodes[n].manager || self.nodes[n].manager_life != life {
@@ -536,6 +539,21 @@ impl World {
         }
         let Action::Driver(ask) = &op.action else { return };
         let (now, id) = (self.clock(n), self.nodes[n].id);
+        if let Ask::Start { id: m, epoch, until, .. } = ask {
+            let h = &self.hosts[&id];
+            let last = h.machines.get(m).map(|l| l.epoch).or(h.closed.get(m).copied()).unwrap_or(0);
+            let off = h.machines.get(m).is_none_or(|l| matches!(l.state, State::Off { .. }));
+            C[0].fetch_add(1, Ordering::Relaxed);
+            if *epoch <= last {
+                C[1].fetch_add(1, Ordering::Relaxed);
+                let k = match (off, now < *until) { (false, _) => 0, (true, true) => 2, (true, false) => 4 } + usize::from(*epoch != last);
+                D[k].fetch_add(1, Ordering::Relaxed);
+            }
+            if *epoch <= last && off && now < *until {
+                C[2].fetch_add(1, Ordering::Relaxed);
+                if !self.copies(*m).is_empty() { C[3].fetch_add(1, Ordering::Relaxed); }
+            }
+        }
         let host = self.hosts.get_mut(&id).unwrap();
         let mut ask = ask.clone();
         if self.broken == Some(Broken::Numbers) {
@@ -1250,9 +1268,38 @@ fn never_two_and_always_one_in_the_end() {
         let trace = w.trace.unwrap();
         panic!("seed {seed}: {e}\n{}\nseed {seed}: {e}", trace[trace.len().saturating_sub(150)..].join("\n"));
     }
+    println!("COUNT starts, closed epoch, only the epoch stops it, and runs elsewhere: {C:?}; asked to mark what is left without lease: {:?}", crate::core::UNMARKED);
     println!("{count} seeds, {starts:?} starts, {moves:?} moves");
     // A simulator in which nothing happens proves nothing.
     assert!(count < 100 || starts.into_inner() > count * 2 && moves.into_inner() > count / 20);
+}
+
+/// How many stories of a range go wrong without a rule, or with all of them how often each one matters.
+#[test]
+fn measure() {
+    let Ok(rule) = std::env::var("OXHIVE_HA_MEASURE") else { return };
+    let (broken, weak) = match rule.as_str() {
+        "epochs" => (Some(Broken::Epochs), None),
+        "release" => (None, Some(Weak::ReleaseWithoutStopping)),
+        "mark" => (None, Some(Weak::ArmWithoutMark)),
+        "none" => (None, None),
+        _ => panic!("no such rule"),
+    };
+    let count = std::env::var("OXHIVE_HA_SEEDS").unwrap().parse().unwrap();
+    let found = std::sync::Mutex::new(vec![]);
+    many(count, broken, weak, |seed, _, r| {
+        if let Err(e) = r {
+            found.lock().unwrap().push((seed, e));
+        }
+        false
+    });
+    println!("SPLIT runs here with that epoch, with a later one | off in time: that epoch, a later one | off and late: that epoch, a later one: {D:?}");
+    let mut found = found.into_inner().unwrap();
+    found.sort();
+    let harm = found.iter().filter(|(_, e)| e.contains("runs at once") || e.contains("still runs") || e.contains("was touched")).count();
+    println!("MEASURE {rule}: {harm} of {count} stories with harm, {} with any error", found.len());
+    println!("COUNT starts, closed epoch, only the epoch stops it, and runs elsewhere: {C:?}; asked to mark what is left without lease: {:?}", crate::core::UNMARKED);
+    found.iter().take(20).for_each(|(seed, e)| println!("SEED {seed}: {}", e.chars().take(150).collect::<String>()));
 }
 
 /// Without that rule, the simulator has to find two copies at once, or that somebody else's is touched.

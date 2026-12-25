@@ -90,6 +90,7 @@ pub enum Weak {
     DeleteWithoutLease,
 }
 
+pub static UNMARKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const RETRY: Ms = 1_000;
 /// A lease granted or renewed within this says that the cluster saves without effort. A disk with 0.4 s for
 /// each write takes longer.
@@ -935,6 +936,7 @@ impl Core {
         if self.tell_nobody(id, m, now) {
             return;
         }
+        UNMARKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Refused if somebody has just started it: then it goes on, and leaves as the others do.
         self.order(Ask::Mark { id, identity: self.whose(id), epoch: self.snap.applied });
     }

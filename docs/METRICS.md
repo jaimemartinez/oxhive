@@ -94,10 +94,6 @@ of the machine (`vm`), its `state`, one of 4, and the `source` of the network, `
 `oxhive_vm_info`, so that a new name does not begin all the series again. Something not known
 is left out, and a stopped machine has no use.
 
-What each machine gets of the processor, how long it waited for it and how long it was at its own limit are in
-`oxhive_vm_cpu_least_cores`, `oxhive_vm_cpu_waited_seconds_total` and `oxhive_vm_cpu_held_seconds_total`
-([what they mean](RESOURCES.md)). They are not kept in the history.
-
 [`oxhive-watch`](../crates/oxhive-watch/README.md) has metrics of its own with the state of the
 backups, the modules and the alerts. What is in both has the same name and means the same.
 

@@ -101,8 +101,8 @@ minutes: whoever is gone or disabled there loses the open sessions. It always ne
 
 ### Several nodes
 
-To receive machines, a node has to let the others in: *Nodes*, *Let other nodes reach this one*. It opens port 8445,
-where only paired nodes are answered. Then enter the fingerprint of each node on the other, in *Paired nodes*,
+To receive machines, a node needs an address for the others: `oxhive-vm serve --node-listen 0.0.0.0:8445`
+(or `OXHIVE_NODE_LISTEN`). Then enter the fingerprint of each node on the other, in *Paired nodes*,
 and use *Migrate…* in the menu of a machine. [How it works and what happens if it fails](docs/MIGRATION.md).
 
 A node can also be managed from the web interface of another one, if its administrator allows it there, in
@@ -147,8 +147,7 @@ machines on NAT or on a bridge work all the same.
 - The self-signed certificate lasts a bit over two years and is replaced a month before it ends:
   the browser then warns again, and the new fingerprint is in the log.
 - The TPM of a machine is a file in its folder, and it is also in its backups: whoever has them can
-  open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. It travels
-  with the machine when it [moves to another node](docs/MIGRATION.md#machines-with-a-tpm), off or running. The
+  open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. The
   TPM has no manufacturer certificate, so remote attestation does not work. If AppArmor confines
   `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`. The package
   adds the one for `/var/lib/oxhive` and takes it away when it is removed.

@@ -191,12 +191,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /isos` | The ISO images | Viewer, with what they see |  | `200` |
 | `PUT /isos/{name}` | Upload the ISO `name` | Administrator of all | `?` [Published](#published), the file | `201` |
 | `DELETE /isos/{name}` | Delete the ISO `name` | Administrator of all |  | `204` |
-| `GET /downloads` | The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem` | Administrator of all |  | `200` |
-| `POST /downloads` | Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true | Administrator of all | [NewDownload](#newdownload) | `202`, a task |
-| `POST /downloads/look` | What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself | Administrator of all | [LookAt](#lookat) | `200` |
-| `PUT /downloads/inside` | The places of the inner network, as `host:port`, from which images may be downloaded | Administrator, only from the browser | [Inside](#inside) | `204` |
-| `DELETE /downloads/{name}` | Cancel a download, or forget it. A file that is whole stays | Administrator of all |  | `204` |
-| `POST /downloads/{name}/resume` | Go on with a download that stopped | Administrator of all |  | `202`, a task |
 
 ## Storage and networks
 
@@ -285,8 +279,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /moves/{id}/decide` | Settle the migration `id` by hand | Administrator of all | [Decision](#decision) | `202`, a task |
 | `GET /nodes` | The paired nodes and the migrations | Viewer of all |  | `200` |
 | `POST /nodes` | Pair this node with `name` | Administrator, only from the browser | [Peer](#peer) | `202`, a task |
-| `PUT /nodes/listen` | Let paired nodes reach this one at port `port` | Administrator, only from the browser | [Opening](#opening) | `204` |
-| `DELETE /nodes/listen` | Stop letting other nodes reach this one | Administrator, only from the browser |  | `204` |
 | `DELETE /nodes/{fingerprint}` | Unpair node `name` | Administrator, only from the browser |  | `202`, a task |
 | `PUT /nodes/{fingerprint}/manage` | Change what node `name` may do here | Administrator, only from the browser | [Grant](#grant) | `202`, a task |
 | `GET /fleet` | What is known now of the paired nodes, without waiting for them | Viewer of all. Not from another node |  | `200` |
@@ -688,14 +680,6 @@ People who are given the same.
 | `members` | list of text | Required. |
 | `grants` | list of [Given](#given) | Required. |
 
-### Importance
-
-What a machine is for.
-
-- `critical`: Goes before the others, and is the last to be stopped if the node runs out of memory.
-- `normal`
-- `background`: Takes what the others leave, and is the first to be stopped if the node runs out of memory.
-
 ### Input
 
 With `"type": "key"`
@@ -719,12 +703,6 @@ With `"type": "button"`
 | `button` | [Button](#button) | Required. |
 | `down` | yes or no | Required. |
 
-### Inside
-
-| Field | Type | |
-|---|---|---|
-| `places` | list of text | Required. `host:port` each one, as in the address. |
-
 ### Keep
 
 How many good backups stay: the newest ones, and the newest of each of the last days, weeks, months and years that have one. A backup stays if any of them wants it.
@@ -742,12 +720,6 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | Field | Type | |
 |---|---|---|
 | `after` | number or null | The `next` of the last answer; without it, the last part. |
-
-### LookAt
-
-| Field | Type | |
-|---|---|---|
-| `url` | text | Required. |
 
 ### Maintain
 
@@ -834,16 +806,6 @@ What is asked for. Files are always chosen here, never by whoever asks.
 | `size_gib` | number | Required. |
 | `bus` | [Bus](#bus) |  |
 | `location` | text or null | None for the data folder. |
-
-### NewDownload
-
-| Field | Type | |
-|---|---|---|
-| `url` | text | Required. |
-| `name` | text | Required. |
-| `sum` | text or null | The SHA-256 or SHA-512 that its author published. |
-| `sums` | text or null | Or the address of the list that has it. |
-| `unchecked` | yes or no | Without any of them, it has to be said. |
 
 ### NewGrants
 
@@ -1016,12 +978,6 @@ Its own rule, or none to follow the general one.
 |---|---|---|
 | `rule` | [OwnRule](#ownrule) or null |  |
 
-### Opening
-
-| Field | Type | |
-|---|---|---|
-| `port` | number | Required. |
-
 ### Over
 
 What a role is given over.
@@ -1101,7 +1057,6 @@ One thing that a role may include.
 - `vm-start-anyway`
 - `vm-clone`
 - `vm-migrate`
-- `vm-priority`
 - `vm-create`
 - `vm-restore`
 - `network-use`
@@ -1267,16 +1222,6 @@ Over the machine that it was made from.
 |---|---|---|
 | `size_gib` | number | Required. |
 
-### Resources
-
-What a machine gets of its node when others want the same. It changes at any time, also while it runs.
-
-| Field | Type | |
-|---|---|---|
-| `importance` | [Importance](#importance) | Required. |
-| `cpu_share` | number or null | Its share of the processor for each core, in percent of what a normal machine gets. Null for the one of its importance. |
-| `cpu_limit` | number or null | The most processor that it may use even if there is more free: 100 is one core of the node. Null without limit. |
-
 ### Restart
 
 | Field | Type | |
@@ -1386,7 +1331,7 @@ Another server that will send its backups here.
 
 ### Settings
 
-The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`, `note` and `resources`, at any time).
+The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).
 
 | Field | Type | |
 |---|---|---|
@@ -1405,7 +1350,6 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `system` | [System](#system) | What it carries: Windows waits and keeps the time with less work if it knows where it is. |
 | `tags` | list of text | Words to find it and to group it with others. One that gives access to people only counts once an administrator of everything accepts it for this machine. |
 | `note` | text | What whoever looks after it should know. |
-| `resources` | [Resources](#resources) or null | What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own. |
 
 ### SharedChange
 

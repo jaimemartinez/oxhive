@@ -9,7 +9,6 @@ use crate::error::{Error, Result};
 use crate::model::{Network, NewDisk, Settings};
 use crate::passkeys::{Assertion, At, Origin};
 use crate::remote::{self, Caller};
-use crate::resources::Resources;
 use crate::screen::Visit;
 use crate::tasks::Task;
 use crate::tls::Secured;
@@ -187,8 +186,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/nodes", Node(Viewer)),
     // A paired node can create machines here: as delicate as creating a user.
     ("POST", "/nodes", Need::Users),
-    ("PUT", "/nodes/listen", Need::Users),
-    ("DELETE", "/nodes/listen", Need::Users),
     ("DELETE", "/nodes/{fingerprint}", Need::Users),
     ("PUT", "/nodes/{fingerprint}/manage", Need::Users),
     // The role here is only the ceiling: each node checks what it is asked against its own table.
@@ -322,14 +319,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/isos", Need::Some(Viewer)),
     ("PUT", "/isos/{name}", Node(Administrator)),
     ("DELETE", "/isos/{name}", Node(Administrator)),
-    // Its addresses may have a key in them.
-    ("GET", "/downloads", Node(Administrator)),
-    ("POST", "/downloads", Node(Administrator)),
-    ("POST", "/downloads/look", Node(Administrator)),
-    // It lets this node ask things of the inner network: not even with a role of one's own.
-    ("PUT", "/downloads/inside", Need::Users),
-    ("DELETE", "/downloads/{name}", Node(Administrator)),
-    ("POST", "/downloads/{name}/resume", Node(Administrator)),
     ("GET", "/tasks", Need::Some(Viewer)),
     ("GET", "/tasks/{id}", Need::Some(Viewer)),
 ];
@@ -479,17 +468,6 @@ pub(crate) fn check_networks(before: &[&Settings], after: &Settings) -> Result<(
         Some(n) => Err(Error { status: StatusCode::FORBIDDEN, message: format!("You may not use {}", n.describe()) }),
         None => Ok(()),
     }
-}
-
-/// What one gets the others do not, so it is decided by whoever has them all.
-pub(crate) fn check_resources(before: Option<Resources>, after: &mut Settings) -> Result<()> {
-    let same = after.resources.is_none_or(|r| r == before.unwrap_or_default());
-    if me().access.may(VmPriority, What::Node) {
-        return Ok(());
-    }
-    // Whatever they are when its turn comes: somebody may be changing them now.
-    after.resources = None;
-    if same { Ok(()) } else { Err(lacking(Some(VmPriority))) }
 }
 
 pub(crate) fn check_location(location: Option<&str>) -> Result<()> {
@@ -868,7 +846,6 @@ mod tests {
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("containers.rs"), "pub fn router()", "\n}"));

@@ -995,15 +995,6 @@
         ],
         "type": "object"
       },
-      "Importance": {
-        "description": "What a machine is for.",
-        "enum": [
-          "critical",
-          "normal",
-          "background"
-        ],
-        "type": "string"
-      },
       "Input": {
         "oneOf": [
           {
@@ -1070,21 +1061,6 @@
           }
         ]
       },
-      "Inside": {
-        "properties": {
-          "places": {
-            "description": "`host:port` each one, as in the address.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "places"
-        ],
-        "type": "object"
-      },
       "Keep": {
         "description": "How many good backups stay: the newest ones, and the newest of each of the last days, weeks, months and years that have one. A backup stays if any of them wants it.",
         "properties": {
@@ -1129,17 +1105,6 @@
             ]
           }
         },
-        "type": "object"
-      },
-      "LookAt": {
-        "properties": {
-          "url": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "url"
-        ],
         "type": "object"
       },
       "Maintain": {
@@ -1377,39 +1342,6 @@
         },
         "required": [
           "size_gib"
-        ],
-        "type": "object"
-      },
-      "NewDownload": {
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "sum": {
-            "description": "The SHA-256 or SHA-512 that its author published.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "sums": {
-            "description": "Or the address of the list that has it.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "unchecked": {
-            "description": "Without any of them, it has to be said.",
-            "type": "boolean"
-          },
-          "url": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "url",
-          "name"
         ],
         "type": "object"
       },
@@ -1925,19 +1857,6 @@
         },
         "type": "object"
       },
-      "Opening": {
-        "properties": {
-          "port": {
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "port"
-        ],
-        "type": "object"
-      },
       "Over": {
         "description": "What a role is given over.",
         "oneOf": [
@@ -2113,7 +2032,6 @@
           "vm-start-anyway",
           "vm-clone",
           "vm-migrate",
-          "vm-priority",
           "vm-create",
           "vm-restore",
           "network-use",
@@ -2514,34 +2432,6 @@
         ],
         "type": "object"
       },
-      "Resources": {
-        "description": "What a machine gets of its node when others want the same. It changes at any time, also while it runs.",
-        "properties": {
-          "cpu_limit": {
-            "description": "The most processor that it may use even if there is more free: 100 is one core of the node. Null without limit.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "cpu_share": {
-            "description": "Its share of the processor for each core, in percent of what a normal machine gets. Null for the one of its importance.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "importance": {
-            "$ref": "#/components/schemas/Importance"
-          }
-        },
-        "required": [
-          "importance"
-        ],
-        "type": "object"
-      },
       "Restart": {
         "properties": {
           "machine": {
@@ -2827,7 +2717,7 @@
         "type": "object"
       },
       "Settings": {
-        "description": "The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`, `note` and `resources`, at any time).",
+        "description": "The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).",
         "properties": {
           "arch": {
             "anyOf": [
@@ -2882,17 +2772,6 @@
           "note": {
             "description": "What whoever looks after it should know.",
             "type": "string"
-          },
-          "resources": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Resources"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own."
           },
           "screen": {
             "$ref": "#/components/schemas/Seen"
@@ -6986,180 +6865,6 @@
         ]
       }
     },
-    "/downloads": {
-      "get": {
-        "description": "Needs: Administrator of all",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem`",
-        "tags": [
-          "Images"
-        ]
-      },
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NewDownload"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/inside": {
-      "put": {
-        "description": "Needs: Administrator, only from the browser",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Inside"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The places of the inner network, as `host:port`, from which images may be downloaded",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/look": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LookAt"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/{name}": {
-      "delete": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Cancel a download, or forget it. A file that is whole stays",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/{name}/resume": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Go on with a download that stopped",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
     "/drives": {
       "get": {
         "description": "Needs: Viewer of all",
@@ -8457,48 +8162,6 @@
           }
         },
         "summary": "Pair this node with `name`",
-        "tags": [
-          "Other nodes"
-        ]
-      }
-    },
-    "/nodes/listen": {
-      "delete": {
-        "description": "Needs: Administrator, only from the browser",
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Stop letting other nodes reach this one",
-        "tags": [
-          "Other nodes"
-        ]
-      },
-      "put": {
-        "description": "Needs: Administrator, only from the browser",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Opening"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Let paired nodes reach this one at port `port`",
         "tags": [
           "Other nodes"
         ]
