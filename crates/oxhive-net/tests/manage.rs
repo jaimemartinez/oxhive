@@ -2,7 +2,7 @@
 
 use oxhive_net::engine::Engine;
 use oxhive_net::host::{Env, Host, Simulated};
-use oxhive_net::manage::{Change, Intent, Limits, Machines, Plugged};
+use oxhive_net::manage::{Answers, Change, Intent, Limits, Machines, Plugged};
 use oxhive_net::model::*;
 use oxhive_net::plan::{LinkKind, NodeState, Step};
 use oxhive_net::{Error, Result};
@@ -170,7 +170,7 @@ fn a_container_is_told_what_the_network_gives() {
         m["name"] = "web".into();
         json!([m, c])
     };
-    let given = |c: Value| { let mut out = lab.sync(&[100, 1_000_001], c).unwrap(); assert!(out[0].given.is_none()); out.remove(1).given.unwrap() };
+    let given = |c: Value| { lab.sync(&[100, 1_000_001], c).unwrap().remove(1).given.unwrap() };
     // Nobody gives them here.
     let g = given(cards(json!([]), "shop"));
     assert_eq!((g.address, g.prefix, g.address6, g.zone), (None, 24, None, None));
@@ -191,6 +191,25 @@ fn a_container_is_told_what_the_network_gives() {
     // It is always the same, and with a repeated name it has none.
     let g = given(cards(json!([]), "web"));
     assert_eq!((g.address, g.name), (Some(a), None));
+}
+
+/// The first start of a machine asks for an address only where somebody answers.
+#[test]
+fn a_machine_is_told_who_answers_it() {
+    let lab = Lab::with_networks();
+    let given = |cards: Value| lab.sync(&[100, 101], cards).unwrap().remove(0).given.unwrap();
+    assert_eq!(given(json!([card(100, "lan", true)])).asked, Answers::Never);
+    let mut router = card(101, "lan", false);
+    router["dhcp_server"] = true.into();
+    assert_eq!(given(json!([card(100, "lan", true), router])).asked, Answers::Perhaps);
+    assert!(lab.sync(&[100], json!([card(100, "lan", false)])).unwrap()[0].given.is_none(), "it is not about to start");
+    lab.done(&lab.edit(|i| i.networks[0].dhcp = Some(Dhcp::default())));
+    let g = given(json!([card(100, "lan", true)]));
+    assert!(g.asked == Answers::Always && g.address.is_some() && g.router.is_none(), "{g:?}");
+    // Any address: nobody gives it one.
+    let mut free = card(100, "lan", true);
+    free["any_address"] = true.into();
+    assert_eq!(given(json!([free])).asked, Answers::Never);
 }
 
 #[test]

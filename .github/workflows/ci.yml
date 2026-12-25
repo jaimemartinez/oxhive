@@ -55,6 +55,14 @@ jobs:
       - if: matrix.name == 'modules'
         run: cargo build --locked --workspace --bins
       - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
+        env:
+          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
+      - name: The first start of a machine, as cloud-init understands it
+        if: matrix.name == 'manager'
+        run: |
+          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
+            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
+          done
       - name: Real network traffic in namespaces
         if: matrix.name == 'modules'
         run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1

@@ -336,7 +336,7 @@ fn real_connectivity_and_blocking() {
 
     // Removal: refused with VMs connected, and afterwards it leaves no trace.
     let empty = Desired { nodes: d.nodes.clone(), ..Desired::default() };
-    assert!(lab.apply("a", &empty, &[]).1.contains("has VMs connected"));
+    assert!(lab.apply("a", &empty, &[]).1.contains("has machines connected"));
     for t in compile(&d, "node-a").unwrap().taps.iter().filter(|t| t.vm != "db") {
         lab.ip("a", &format!("link delete {}", t.name));
     }

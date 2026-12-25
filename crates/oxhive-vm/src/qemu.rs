@@ -747,7 +747,7 @@ mod tests {
         let args = |vm: &Vm| build_args(vm, Path::new("d"), &[], Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
         assert!(args(&vm).contains("ifname=unplugged"));
         let Network::Named { tap, .. } = &mut vm.settings.networks[0].network else { panic!() };
-        *tap = Some(crate::model::Tap { name: "oxt1".into(), mtu: 1450 });
+        *tap = Some(crate::model::Tap { name: "oxt1".into(), mtu: 1450, given: None });
         let s = args(&vm);
         assert!(s.contains("tap,id=net0,ifname=oxt1,script=no,downscript=no -device virtio-net-pci,netdev=net0,mac=52:54:00:00:00:64,host_mtu=1450"), "{s}");
     }

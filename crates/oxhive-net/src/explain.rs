@@ -58,7 +58,7 @@ fn resolve<'a>(d: &'a Desired, s: &str) -> Result<End<'a>> {
     let ports: Vec<_> = d.ports.iter().filter(|p| p.vm == s).collect();
     match ports.first() {
         Some(p) => Ok(End::Vm(&p.vm, ports)),
-        None => Err(Error::invalid(format!("I do not know {s:?}: use the name of a VM with a network, or an IPv4 address"))),
+        None => Err(Error::invalid(format!("I do not know {s:?}: use the name of a machine with a network, or an IPv4 address"))),
     }
 }
 
@@ -94,10 +94,10 @@ pub fn explain(d: &Desired, q: &Query) -> Result<Explanation> {
     let mut paths = Vec::new();
     match (&from, &to) {
         (End::Vm(a, _), End::Vm(b, _)) if a == b => {
-            return Err(Error::invalid("The source and the destination are the same VM"));
+            return Err(Error::invalid("The source and the destination are the same machine"));
         }
         (End::Outside(_), End::Outside(_)) => {
-            return Err(Error::invalid("Neither end is a VM: Oxhive does not filter that traffic"));
+            return Err(Error::invalid("Neither end is a machine: Oxhive does not filter that traffic"));
         }
         (End::Vm(_, a), End::Vm(_, b)) => {
             for src in a {
@@ -138,7 +138,7 @@ pub fn explain(d: &Desired, q: &Query) -> Result<Explanation> {
 /// Follows the packet through a network. On a shared network both legs are followed
 /// (source node and destination node); on a single node the result is the same.
 fn walk(d: &Desired, q: &Query, src: Option<&Port>, dst: Option<&Port>, outside: Option<Ipv4Addr>) -> Result<Path> {
-    let port = src.or(dst).ok_or_else(|| Error::internal("path without VMs"))?;
+    let port = src.or(dst).ok_or_else(|| Error::internal("path without machines"))?;
     let net = d.network(&port.network).ok_or_else(|| Error::internal("port without a network"))?;
     let physical = matches!(net.kind, Kind::Vlan { .. });
     if (src.is_none() || dst.is_none()) && !physical {

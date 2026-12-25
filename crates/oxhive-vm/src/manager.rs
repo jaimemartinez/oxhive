@@ -1221,10 +1221,15 @@ impl Manager {
         let drives = self.drives_from(&vm, self.ready_arrival(e).await?).await?;
         let dir = self.vm_dir(id);
         self.prepare_firmware(&vm.settings, &dir)?;
-        if let Some(g) = &vm.guest {
+        let _ports = self.plug(&mut vm).await?;
+        if let Some(mut g) = vm.guest.clone() {
+            // Kept with the machine, so that wherever it goes its disc is the same.
+            if g.set_cards(&vm) {
+                vm.guest = Some(g.clone());
+                self.save(e, Vm { guest: Some(g.clone()), ..e.vm() })?;
+            }
             write_atomic(&qemu::seed_path(&dir), &g.disc(&vm))?;
         }
-        let _ports = self.plug(&mut vm).await?;
         for _ in 0..4 {
             match self.launch(e, &vm, &dir, &drives, until).await {
                 Err(err) if port_taken(&err.message) => {}

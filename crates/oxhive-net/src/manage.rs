@@ -173,7 +173,7 @@ pub struct Plugged {
     pub tap: Option<String>,
     pub mtu: u32,
     pub error: Option<String>,
-    /// Only for a container: nobody asks from inside for what the network gives, so it is said here.
+    /// Nobody asks from inside a container for what the network gives, and the first start of a machine is written with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub given: Option<Given>,
 }
@@ -181,6 +181,8 @@ pub struct Plugged {
 /// What a card of the network has, the same that its machines get by asking.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Given {
+    /// Whether a machine that asks for an address is answered.
+    pub asked: Answers,
     /// Absent if nobody gives them in this network and none was written.
     pub address: Option<Ipv4Addr>,
     pub prefix: u8,
@@ -193,18 +195,35 @@ pub struct Given {
     pub router6: Option<Ipv6Addr>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Answers {
+    /// This node does.
+    Always,
+    /// Whoever is in its physical network, or a machine that is allowed to.
+    Perhaps,
+    #[default]
+    Never,
+}
+
 impl Given {
-    fn of(d: &Desired, n: &Network, p: &Port) -> Given {
-        let (table, address) = (Table::of(d, n), p.ips.first().copied());
+    fn of(d: &Desired, n: &Network, p: &Port, table: Option<&Table>) -> Given {
+        let address = p.ips.first().copied();
+        let others = || matches!(n.kind, Kind::Vlan { .. }) || d.ports.iter().any(|o| o.network == n.name && o.dhcp_server && o.mac != p.mac);
         let block = n.cidrs.iter().find(|c| address.is_some_and(|a| c.is_host(a))).or(n.cidrs.first());
         let name = |t: &Table| Some(format!("{}.{}", t.names.iter().find(|(_, ip)| Some(**ip) == address)?.0, t.zone.as_ref()?));
         Given {
+            asked: match table {
+                Some(t) if t.cards.contains_key(&p.mac) => Answers::Always,
+                None if others() => Answers::Perhaps,
+                _ => Answers::Never,
+            },
             address,
             prefix: block.map_or(0, |c| c.mask().count_ones() as u8),
             router: n.gateway.filter(|g| Some(*g) != address),
-            dns: table.as_ref().map(|t| t.dns.clone()).unwrap_or_default(),
-            name: table.as_ref().and_then(name),
-            zone: table.and_then(|t| t.zone),
+            dns: table.map(|t| t.dns.clone()).unwrap_or_default(),
+            name: table.and_then(name),
+            zone: table.and_then(|t| t.zone.clone()),
             address6: n.ipv6.as_ref().map(|s| s.cidr.of(p.mac)),
             router6: n.ipv6.as_ref().and_then(|s| s.router),
         }
@@ -498,9 +517,10 @@ impl<H: Host> Engine<H> {
         next.ports.extend(written.into_iter().map(|(_, p)| p));
         // Its card is wrong now, but the machine started when it was not.
         next.ports.extend(old.into_iter().filter(|p| env.in_use.contains(&p.tap()) && !running.contains(&p.tap()) && taken.add(p).is_empty()));
-        for (o, c) in out.iter_mut().zip(order.iter().map(|i| &m.cards[*i])).filter(|(o, c)| c.cable && o.error.is_none()) {
+        let tables: BTreeMap<_, _> = next.networks.iter().map(|n| (&n.name, Table::of(&next, n))).collect();
+        for (o, c) in out.iter_mut().zip(order.iter().map(|i| &m.cards[*i])).filter(|(o, c)| (c.cable || c.running) && o.error.is_none()) {
             let p = next.ports.iter().find(|p| p.mac == c.mac && p.network == c.network);
-            o.given = p.zip(next.network(&c.network)).map(|(p, n)| Given::of(&next, n, p));
+            o.given = p.zip(next.network(&c.network)).map(|(p, n)| Given::of(&next, n, p, tables[&n.name].as_ref()));
         }
         // The answer goes in the order of the question.
         let mut back: Vec<_> = order.into_iter().zip(out).collect();

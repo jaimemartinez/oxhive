@@ -144,7 +144,7 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
         let lines = match p.any_address {
             false => vec![drop(vec![Cond::MacNot(p.mac)], "spoofed MAC")],
             true if macs.is_empty() => vec![],
-            true => vec![drop(vec![Cond::MacIn(macs)], "MAC of another VM")],
+            true => vec![drop(vec![Cond::MacIn(macs)], "MAC of another machine")],
         };
         chain("bridge", &mine, None, lines);
         arriving.insert(p.tap(), mine);
@@ -322,8 +322,8 @@ fn ruleset(d: &Desired, node: &str, nets: &[&Network], ports: &[(&Network, &Port
     }
     chain("bridge", FORWARD, Some("forward"), lines);
     // The host itself takes no part in the VM networks.
-    chain("bridge", "to_host", Some("input"), vec![drop(vec![Cond::FromOurBridge], "from a VM to the host")]);
-    chain("bridge", "from_host", Some("output"), vec![drop(vec![Cond::ToOurBridge], "from the host to a VM")]);
+    chain("bridge", "to_host", Some("input"), vec![drop(vec![Cond::FromOurBridge], "from a machine to the host")]);
+    chain("bridge", "from_host", Some("output"), vec![drop(vec![Cond::ToOurBridge], "from the host to a machine")]);
 
     let mut peers: Option<Vec<Cidr>> = None;
     for l in state.links.values().filter(|l| matches!(l.kind, LinkKind::Vxlan { .. })) {
@@ -369,8 +369,8 @@ fn leaving(net: &Network, p: &Port, ports: &[(&Network, &Port)], six: bool) -> V
         macs.sort();
         macs.dedup();
         if !macs.is_empty() {
-            lines.push(drop(vec![Cond::MacIn(macs.clone())], "MAC of another VM"));
-            lines.push(drop(vec![Cond::Arp, Cond::ArpMacIn(macs)], "MAC of another VM in ARP"));
+            lines.push(drop(vec![Cond::MacIn(macs.clone())], "MAC of another machine"));
+            lines.push(drop(vec![Cond::Arp, Cond::ArpMacIn(macs)], "MAC of another machine in ARP"));
         }
     } else {
         lines.push(drop(vec![Cond::MacNot(p.mac)], "spoofed MAC"));
@@ -378,7 +378,7 @@ fn leaving(net: &Network, p: &Port, ports: &[(&Network, &Port)], six: bool) -> V
         fixed.extend(net.gateway.map(Cidr::from));
     }
     if !p.dhcp_server {
-        lines.push(drop(vec![Cond::Service(DHCP_REPLY)], "this VM may not serve DHCP"));
+        lines.push(drop(vec![Cond::Service(DHCP_REPLY)], "this machine may not serve DHCP"));
     }
     let mut own: Vec<Cidr> = p.ips.iter().map(|ip| (*ip).into()).collect();
     if own.is_empty() || p.any_address {
@@ -427,7 +427,7 @@ fn leaving6(s: &Six, p: &Port, others: &[Mac], exact: bool) -> Vec<Line> {
     let nobody = || Cond::Ip6In(vec![std::net::Ipv6Addr::UNSPECIFIED.into()]);
     let mut lines = Vec::new();
     if !p.dhcp_server {
-        lines.push(drop(vec![Cond::Ip6, Cond::Service(DHCP6_REPLY)], "this VM may not serve DHCP"));
+        lines.push(drop(vec![Cond::Ip6, Cond::Service(DHCP6_REPLY)], "this machine may not serve DHCP"));
     }
     if !fixed.is_empty() {
         lines.push(drop(vec![Cond::Ip6In(fixed.iter().map(|ip| (*ip).into()).collect())], "IPv6 of another machine"));

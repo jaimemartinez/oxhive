@@ -167,7 +167,7 @@ impl Manager {
                 return Err(refused(e));
             }
             let name = port.tap.clone().filter(|t| is_safe_name(t, 15)).ok_or_else(|| refused("there is no interface for it"))?;
-            *tap = Some(Tap { name, mtu: port.mtu });
+            *tap = Some(Tap { name, mtu: port.mtu, given: port.given.clone() });
         }
         Ok(Some(hold))
     }

@@ -35,6 +35,7 @@ function guestFields(g, off, on = Boolean(g)) {
     field("Host name", "hostname", { required: false, maxlength: 253, placeholder: "Same as the machine", value: g?.hostname ?? "", autocomplete: "off" }),
     field("User", "user", { maxlength: 32, pattern: "[a-z_][a-z0-9_\\-]*", title: "Lowercase letters, digits, hyphen or underscore", value: g?.user ?? "", autocomplete: "off" }),
     h("label", {}, h("span", {}, "SSH public keys"), keys), password, secret, mode, ...fixed,
+    h("p", { class: "muted" }, "For the first network card. The others get their address from their network, and one added later is set up on the next start. What is changed by hand in the network file of cloud-init is lost on each start: write it in another file."),
     h("label", { class: "check" }, h("input", { type: "checkbox", name: "agent", checked: g?.agent ?? true }), h("span", {}, "Install the QEMU guest agent",
       h("small", {}, "Shows the addresses of the machine and lets it be backed up with its files at rest. It is downloaded on the first start."))),
     h("p", { class: "muted" }, "Read by cloud-init on the first start. It only works in systems that include it, such as the cloud images of most distributions."),
@@ -115,7 +116,8 @@ export function guestLines(vm, links, nameOf) {
   return [
     ...(links?.template != null ? [["Linked to", link(links.template)]] : []),
     ...(links?.machines.length ? [["Linked machines", links.machines.flatMap((id, i) => [i ? ", " : "", link(id)])]] : []),
-    ...(g ? [["Host name", g.hostname], ["User", g.user], ["Guest address", g.network.mode === "static" ? g.network.address : "DHCP"]] : []),
+    ...(g ? [["Host name", g.hostname], ["User", g.user], ["Guest address", g.network.mode === "static" ? g.network.address : "DHCP"],
+      ...(g.follows_cards === false && vm.settings.networks.length > 1 ? [["Other network cards", h("span", { class: "muted" }, "Not set up by Oxhive. Saving the initial configuration again does it, and the system configures itself as if it were new")]] : [])] : []),
   ];
 }
 

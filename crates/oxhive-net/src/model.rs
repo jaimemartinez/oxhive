@@ -740,7 +740,7 @@ impl Taken {
         if self.ids.contains(&id) {
             e.push(format!("{} has two ports in {}", p.vm, p.network));
         } else if self.taps.contains(&p.tap()) {
-            e.push("Two ports would get the same interface name; rename one of the VMs".into());
+            e.push("Two ports would get the same interface name; rename one of the machines".into());
         }
         if self.macs.contains(&p.mac) {
             e.push(format!("Duplicate MAC: {}", p.mac));
@@ -828,7 +828,7 @@ fn check_shared(n: &Network, s: &Shared, e: &mut Vec<String>) {
 
 impl Desired {
     pub fn from_json(s: &str) -> Result<Self> {
-        let d: Self = serde_json::from_str(s)?;
+        let d: Self = crate::error::read(s)?;
         d.validate()?;
         Ok(d)
     }
@@ -1055,7 +1055,7 @@ impl Desired {
             }
             for c in &n.cidrs {
                 if !(8..=30).contains(&c.len) || c.base.is_multicast() || c.base.is_loopback() || c.base.is_unspecified() {
-                    e.push(format!("CIDR {c} of {name} is not usable for a VM network"));
+                    e.push(format!("CIDR {c} of {name} is not usable for a network of machines"));
                 }
                 if !matches!(n.kind, Kind::Vlan { .. })
                     && let Some(m) = self.nodes.iter().find(|m| c.contains(m.ip.into()))
@@ -1109,7 +1109,7 @@ impl Desired {
             e.push(format!("Invalid name for {id}: {:?}", p.name.as_deref().unwrap_or_default()));
         }
         if !is_safe_name(&p.vm, 63) || p.vm.parse::<Ipv4Addr>().is_ok() {
-            e.push(format!("Invalid VM name: {:?}", p.vm));
+            e.push(format!("Invalid machine name: {:?}", p.vm));
         }
         if p.mac.0[0] & 1 == 1 || p.mac.0 == [0; 6] {
             e.push(format!("MAC {} of {id} does not identify a single machine", p.mac));
@@ -1152,7 +1152,7 @@ impl Desired {
                 e.push(format!("Invalid group name: {:?}", g.name));
             }
             for vm in g.vms.iter().filter(|vm| !is_safe_name(vm, 63)) {
-                e.push(format!("Invalid VM name: {vm:?}"));
+                e.push(format!("Invalid machine name: {vm:?}"));
             }
         }
         for g in duplicates(self.groups.iter().map(|g| &g.name)) {

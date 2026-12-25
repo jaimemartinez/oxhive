@@ -155,6 +155,7 @@ root and not encrypted. `sudo systemctl disable --now oxhive-shares` turns it of
 packages, so it is root without limits, and it only takes what was signed by a key in
 `/etc/oxhive/update-keys` or in the package, which brings none yet. `sudo systemctl disable --now oxhive-update` turns it off.
 `trial/run.sh` tries it with real packages and power cuts, in a test machine that it makes.
+`trial/cards.py` tries the network cards of a real Ubuntu on its first starts, on a computer that is thrown away after.
 
 `oxhive-box` runs [Linux containers](../docs/CONTAINERS.md). It is **not enabled** either: install
 `runc xz-utils dmsetup nftables` and run `sudo systemctl enable --now oxhive-box`. It runs as root, and the
