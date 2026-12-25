@@ -193,6 +193,7 @@ impl Host for System {
         let file = self.kept.get(r).ok_or_else(|| format!("the package of version {} is not there or is damaged", r.version))?;
         let _lock = lock()?;
         let env = [GUIDED, ("DPKG_FRONTEND_LOCKED", "1")];
+        crate::package::reads_store(r)?;
         println!("Installing {}", r.version);
         let force = "--force-confold,confdef,downgrade";
         tool_with("dpkg", &[force, "-i", file.to_str().ok_or("a strange name")?], &env)?;
@@ -202,6 +203,10 @@ impl Host for System {
             Some(i) if i == *r => tool("dpkg", &["--verify", NAME]).map(drop),
             i => Err(format!("dpkg ended well, but what is installed is {}", i.map_or("nothing".into(), |i| i.version))),
         }
+    }
+
+    fn fits(&mut self, r: &Release) -> Done {
+        crate::package::reads_store(r)
     }
 
     fn services(&mut self) -> Result<Vec<String>, String> {

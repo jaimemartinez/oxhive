@@ -139,3 +139,36 @@ async fn it_does_not_guard_what_it_was_not_asked_to() {
     assert!(refused("oxhive-7", std::process::id()).await.contains("is not QEMU"));
     assert_eq!(lab.ends_in(500).await, None, "a guard that did not start must not touch it");
 }
+
+/// What is held is that process and never its number: a guard that ended says nothing of who has it now.
+#[tokio::test]
+async fn what_it_watches_is_never_taken_for_another_process() {
+    let (mut mine, mut other) = (Lab::guarded(now() + 60_000).await, Lab::new());
+    let (held, until) = hold(&mine.dir).await.unwrap().unwrap();
+    assert!(held.runs() && until > now());
+    // A guard whose machine ends while it is asked, and its number is by then the one of another machine.
+    for answers in [vec![other.qemu.id()], vec![other.qemu.id(), mine.qemu.id()]] {
+        let dir = other.dir.join(answers.len().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let l = std::os::unix::net::UnixListener::bind(dir.join("guard.sock")).unwrap();
+        let fake = std::thread::spawn(move || {
+            for pid in answers {
+                let (mut s, _) = l.accept().unwrap();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(s.try_clone().unwrap()), &mut String::new()).unwrap();
+                std::io::Write::write_all(&mut s, format!("{{\"pid\":{pid},\"until\":1}}\n").as_bytes()).unwrap();
+            }
+        });
+        assert!(!matches!(hold(&dir).await, Ok(Some(_))));
+        fake.join().unwrap();
+    }
+    held.kill();
+    assert!(mine.ends_in(5_000).await.is_some() && !held.runs());
+    // Its number is free now, and this reaches nobody.
+    held.kill();
+    assert!(!held.runs() && other.ends_in(500).await.is_none());
+    // Not a machine.
+    let mut sleeps = Command::new("sleep").arg("60").spawn().unwrap();
+    assert!(Held::open(sleeps.id()).is_none());
+    sleeps.kill().unwrap();
+    sleeps.wait().unwrap();
+}

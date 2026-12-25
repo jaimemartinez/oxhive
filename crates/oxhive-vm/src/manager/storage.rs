@@ -389,7 +389,12 @@ impl Storage {
         anyhow::ensure!(is_safe_name(&server, 64), "damaged file: server-id.json");
         let mut specs = vec![Spec { name: String::new(), path: data.join("vms"), id: String::new(), pool: None }];
         specs.extend(read::<Vec<Spec>>(data.join("locations.json"))?);
-        let leftovers = read::<Vec<Spot>>(data.join("leftovers.json"))?;
+        // It only says what could be deleted: without it, some disk that nobody uses stays.
+        let leftovers = read::<Vec<Spot>>(data.join("leftovers.json")).unwrap_or_else(|e| {
+            eprintln!("Warning: {e:#}. It is put aside, and disks that were left over stay until they are deleted by hand");
+            let _ = std::fs::rename(data.join("leftovers.json"), data.join("leftovers.json.damaged"));
+            vec![]
+        });
         let socket = volumes::Socket::default();
         Ok(Self {
             server,
@@ -479,7 +484,7 @@ impl Manager {
         }
     }
 
-    fn spots_of(vm: &Vm) -> impl Iterator<Item = Spot> {
+    pub(super) fn spots_of(vm: &Vm) -> impl Iterator<Item = Spot> {
         vm.every_disk().map(|(n, d)| Self::spot(vm.id, n, &d.place))
     }
 
@@ -706,8 +711,13 @@ impl Manager {
     pub(super) async fn clean_leftovers(&self) {
         let _one = self.storage.cleaning.lock().await;
         let free: Vec<Spot> = self.storage.leftovers.lock().unwrap().iter().filter(|(_, uses)| *uses == 0).map(|(s, _)| s.clone()).collect();
-        let mut done = vec![];
+        let (mut done, unsure) = (vec![], self.unsure_of_disks().is_some());
         for spot in free {
+            // Nor what may be of a machine that nobody can read now.
+            let folder = |e: &Arc<Entry>| spot.location.is_none() && spot.file.starts_with(&format!("vms/{}/", e.vm().id));
+            if spot.location.is_some() && unsure || self.entries().iter().any(|e| e.unread().is_some() && folder(e)) {
+                continue;
+            }
             // QEMU may still have open either of the two files of a move that is not settled.
             if self.entries().iter().any(|e| self.in_disk_move(e.vm().id, &spot)) || self.being_given().contains(&spot) || self.is_awaited(&spot) {
                 continue;
@@ -801,6 +811,9 @@ impl Manager {
         let site = self.storage.site(Some(name)).map_err(|e| Error::not_found(e.message))?;
         self.clean_leftovers().await;
         let _one = self.create.lock().await;
+        if let Some(why) = self.unsure_of_disks() {
+            return Err(Error::conflict(format!("{why}: there may be one in {name}")));
+        }
         let here = |s: &Spot| s.location.as_deref() == Some(name);
         {
             let mut left = self.storage.leftovers.lock().unwrap();

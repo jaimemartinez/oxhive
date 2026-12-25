@@ -85,6 +85,12 @@ size=$(find "$root" -path "$root/DEBIAN" -prune -o -printf '%y %s\n' | awk '{ n 
 # The format of everything that Oxhive keeps on a node. It goes up when the version before could not
 # read what this one writes, and then an update has no way back. docs/UPDATES.md says more.
 data=1
+# The newest format of the replicated disks that oxhive-store reads. A node that has them in a newer one does
+# not go back to this version; the others are not asked anything.
+store=1
+# So that the version after it can say which machines are not read by going back to this one.
+machines=$("$bin_dir/oxhive-vm" understands)
+[ -n "$machines" ] || { echo "oxhive-vm does not say what it understands" >&2; exit 1; }
 cat >"$root/DEBIAN/control" <<EOF
 Package: oxhive
 Version: $version
@@ -96,6 +102,8 @@ Recommends: ovmf, smartmontools, swtpm
 Suggests: qemu-system-arm, qemu-efi-aarch64, iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux, runc, dmsetup, xz-utils
 Section: admin
 Oxhive-Data: $data
+Oxhive-Store-Data: $store
+Oxhive-Machines: $machines
 Priority: optional
 Description: Modular manager of QEMU virtual machines
  Creates, runs, backs up and watches virtual machines from a web interface.

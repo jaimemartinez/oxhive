@@ -76,7 +76,7 @@ fn step() -> anyhow::Result<()> {
 }
 
 /// Finishes the exchange, from whatever point it was cut at.
-fn finish(dir: &Path) -> anyhow::Result<Option<Vm>> {
+pub(super) fn finish(dir: &Path) -> anyhow::Result<Option<Vm>> {
     let journal = dir.join(JOURNAL);
     let text = match std::fs::read(&journal) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -130,13 +130,26 @@ pub(super) fn finish_all(vms: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut needed = vec![];
     for e in std::fs::read_dir(vms)? {
         let dir = e?.path();
-        let from = std::fs::read(dir.join(JOURNAL)).ok().and_then(|b| serde_json::from_slice::<Swap>(&b).ok()).map(|s| vms.join(s.from));
+        // Also of one that this version does not understand: what it has to put in place is there.
+        let from = std::fs::read(dir.join(JOURNAL)).ok().map(|b| serde_json::from_slice::<Value>(&b).ok().and_then(|s| Some(vms.join(s["from"].as_str()?))));
         if let Err(e) = finish(&dir) {
             eprintln!("Warning: the restore of {} could not be finished, and until then the machine is not used: {e:#}", dir.display());
-            needed.extend(from);
+            match from {
+                Some(None) => needed.extend(std::fs::read_dir(vms)?.flatten().map(|f| f.path())),
+                from => needed.extend(from.flatten()),
+            }
         }
     }
     Ok(needed)
+}
+
+/// What is written of a restore and cannot be read. Without it nobody knows what disks it has.
+pub(super) fn unreadable(dir: &Path) -> Option<(PathBuf, serde_json::Error)> {
+    fn look<T: serde::de::DeserializeOwned>(file: PathBuf) -> Option<(PathBuf, serde_json::Error)> {
+        let e = serde_json::from_slice::<T>(&std::fs::read(&file).ok()?).err()?;
+        Some((file, e))
+    }
+    look::<Swap>(dir.join(JOURNAL)).or_else(|| look::<Vm>(dir.join(BEFORE).join(CONFIG))).or_else(|| look::<Restored>(dir.join(BEFORE).join(ABOUT)))
 }
 
 /// What a machine is like while it can still go back, and what it was.

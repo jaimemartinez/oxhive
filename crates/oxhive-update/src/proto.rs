@@ -22,11 +22,28 @@ pub enum Ask {
     Back { version: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Release {
     pub version: String,
     /// The format of the data that it writes. One with another number cannot read them.
     pub data: u32,
+    /// What it understands in the configuration of a machine; empty if it does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<String>,
+    /// The newest format of the replicated disks that it reads; 0, as 1, if it does not say.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub store: u32,
+}
+
+fn is_none(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Which package it is. What an earlier updater wrote down does not have the rest, and it is the same one.
+impl PartialEq for Release {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.version, self.data) == (&other.version, other.data)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +131,9 @@ pub struct Status {
     pub ready: Option<Release>,
     /// The version before, if it is kept and can read the data.
     pub previous: Option<Release>,
+    /// Why it cannot go back to the version before, if that is only because of this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_return: Option<String>,
     /// How many keys are trusted. With none, nothing can be installed from the page.
     pub keys: usize,
     pub job: Job,
@@ -138,3 +158,15 @@ impl std::fmt::Display for Fault {
 impl std::error::Error for Fault {}
 
 pub type Result<T> = std::result::Result<T, Fault>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_an_earlier_updater_wrote_down_is_the_same_package() {
+        let old: Release = serde_json::from_str(r#"{"version":"1.2.0","data":1}"#).unwrap();
+        let new = Release { machines: vec!["name".into()], ..old.clone() };
+        assert!(old == new && old != Release { data: 2, ..old.clone() } && old.machines.is_empty());
+    }
+}

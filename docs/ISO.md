@@ -246,9 +246,9 @@ restarts without the image, the page answers over HTTPS with the fingerprint of 
 | Two nodes from the same image | Different certificates, SSH keys and identities |
 | Looking for the password in the logs and the whole new drive | It is not in clear anywhere |
 | Two equal drives as a mirror; then without each one | Not yet: there is no mirror |
-| Without machines, two quiet minutes after the page answers | It writes how much memory the node uses, and how much of it each module. There is no limit yet |
-| An update of Oxhive on a node installed so (`trial_node.py update`) | A machine goes on running while the version changes, comes back by hand, and comes back by itself from one that does not work. With 6 power cuts in the middle, the node starts with the files of one version. **It went well on another system installed with the same steps, not on the image yet** |
-| A machine that moves between QEMU 8.2 and 10.0, in both directions | Turned off, it moves and starts in both, with BIOS, with UEFI, and with Secure Boot and TPM. Running, it is refused **before** moving, saying why (`trial_node.py move`). **Written, not run yet** |
+| Without machines, two quiet minutes after the page answers | It writes how much memory the node uses, and how much of it each module. The last time, 327 MiB the whole node and 50 of them Oxhive. There is no limit yet |
+| An update of Oxhive on a node installed so (`trial_node.py update`) | A machine goes on running while the version changes, comes back by hand, and comes back by itself from one that does not work. With 6 power cuts in the middle, the node starts with the files of one version |
+| A machine that moves between QEMU 8.2 and 10.0, in both directions | Turned off, it moves and starts in both, with BIOS, with UEFI, and with Secure Boot and TPM. Running, it is refused **before** moving, saying why (`trial_node.py move`) |
 
 The last one is about nodes with different systems. The check exists (`incompatible`, in `manager/migrate.rs`): a running
 machine needs the same QEMU or a later one, and exactly the same one if its processor is `max`, as each version may
@@ -264,7 +264,6 @@ The image installs, starts and works in test machines, with UEFI, Secure Boot an
 |---|---|
 | **A real server**, with real drives, network cards and firmware: all the trials are in test machines. At least one with UEFI and Secure Boot, one with BIOS, one with NVMe and one with a card that needs the firmware. Also a USB stick written with the usual programs, and a remote console with its virtual CD | A person, with computers that can be erased |
 | **The machines closed in from each other on a node installed so** ([CONFINEMENT.md](CONFINEMENT.md)): the trial of the image asks for the full level on the machine that it makes, and it has not run with it yet. That a program cannot get out has been tried on other systems, not on this one | A trial |
-| An update of Oxhive and its return on a node installed so, and a move between nodes with different versions of QEMU | A trial |
 | **The key that signs the updates**, kept away from the servers that build. Without it a node installed today could not check an update of tomorrow | The owner |
 | Signing the sum of the image, and saying on the page how to check it | The owner |
 | **The sources** of that very image, downloaded with `sources.sh` and kept in a place of ours for at least three years after its last download | The owner chooses where |

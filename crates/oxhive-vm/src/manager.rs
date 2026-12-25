@@ -60,6 +60,7 @@ mod template;
 #[cfg(test)]
 mod tests;
 mod trial;
+pub mod unread;
 mod vault;
 pub use brake::stand_guard;
 pub use host::Limits;
@@ -160,6 +161,10 @@ struct Entry {
     /// The next start waits in the boot menu.
     menu: AtomicBool,
     share: Mutex<limits::Share>,
+    /// Why its files cannot be read: then `vm` is only what could be known.
+    unread: RwLock<Option<unread::Unread>>,
+    /// Something that is tried again and again was already told.
+    said: AtomicBool,
 }
 
 /// A disk as the running QEMU sees it.
@@ -201,6 +206,8 @@ pub struct VmView {
     arriving: Option<Value>,
     /// Why it is paused, when it was not the user who paused it.
     problem: Option<String>,
+    /// Its files cannot be read, so the rest is only what could be known and nothing is changed in it.
+    unread: Option<unread::Unread>,
     /// Initial guest configuration, without secrets.
     guest: Option<Value>,
     /// What the system inside says about itself, if it has an agent. It may say anything.
@@ -325,6 +332,8 @@ pub struct Manager {
     on_release: std::sync::OnceLock<Release>,
     meter: measure::Meter,
     saving: measure::Saving,
+    /// Records of moves that cannot be read.
+    lost: Vec<unread::Lost>,
     shares: limits::Shares,
     pub(crate) care: crate::care::Care,
     pub(crate) downloads: crate::downloads::Downloads,
@@ -353,7 +362,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -408,7 +417,8 @@ impl Manager {
         import::remove_partial_uploads(&data.join("iso"))?;
         let downloads = crate::downloads::Downloads::load(&data)?;
         let storage = storage::Storage::load(&data)?;
-        let moves = migrate::load(&data, &storage)?;
+        let (moves, lost) = migrate::load(&data, &storage)?;
+        let ha = ha::Ha::load(&data)?;
         let needed = put_back::finish_all(&data.join("vms"))?;
         let mut vms = BTreeMap::new();
         for e in std::fs::read_dir(data.join("vms"))? {
@@ -426,25 +436,25 @@ impl Manager {
                 continue;
             };
             let file = dir.join("config.json");
-            if !file.exists() {
+            if !file.exists() && !lost.iter().any(|l| l.vm.id == id) {
                 if moves.values().any(|m| m.is_of(id)) {
                     continue;
                 }
                 eprintln!("Warning: {} has no config.json, ignoring it", dir.display());
                 continue;
             }
-            let vm: Vm = serde_json::from_slice(&std::fs::read(&file)?)
-                .with_context(|| format!("damaged configuration: {}", file.display()))?;
-            anyhow::ensure!(vm.id == id, "the id in {} does not match its folder", file.display());
+            let (vm, why) = unread::read(id, &dir, &ha, &lost);
+            if let Some(w) = &why {
+                eprintln!("Warning: machine {id} ({}) stays as it is: {w}", vm.settings.name);
+            }
             // VMs that kept running after the server closed; polling confirms whether they are still alive.
-            let rt = std::fs::read(dir.join("runtime.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-            let e = Entry::new(vm, rt);
+            let e = Entry::new(vm, unread::runtime(&dir));
+            *e.unread.write().unwrap() = why;
             *e.restored.write().unwrap() = put_back::read(&dir);
             *e.arriving.write().unwrap() = arrive::read(&dir);
             vms.insert(id, e);
         }
         migrate::attach(&moves, &vms);
-        let ha = ha::Ha::load(&data)?;
         ha.attach(&vms);
         let shared = shared::Shared::load(&data)?;
         let nodes = Nodes::load(&data)?;
@@ -486,6 +496,7 @@ impl Manager {
             on_release: Default::default(),
             meter: Default::default(),
             saving: Default::default(),
+            lost,
             shares: Default::default(),
             care: Default::default(),
             downloads,
@@ -494,6 +505,7 @@ impl Manager {
         if let Err(e) = m.finish_handing() {
             eprintln!("Warning: a disk was being given to another machine and it could not be finished: {}", e.message);
         }
+        m.look_for_shared_disks();
         Ok(m)
     }
 
@@ -518,6 +530,13 @@ impl Manager {
     /// Its turn to be changed. While this waited it may have been deleted, and its number may be of
     /// another machine by now.
     async fn turn_of<'a>(&self, e: &'a Entry) -> Result<tokio::sync::MutexGuard<'a, ()>> {
+        let op = self.power_turn_of(e).await?;
+        e.require_read()?;
+        Ok(op)
+    }
+
+    /// The same for what only concerns its process, which can be done without knowing what it is.
+    async fn power_turn_of<'a>(&self, e: &'a Entry) -> Result<tokio::sync::MutexGuard<'a, ()>> {
         let op = e.op.lock().await;
         if self.is_current(e) { Ok(op) } else { Err(Error::not_found(format!("Machine {} does not exist", e.vm().id))) }
     }
@@ -531,6 +550,7 @@ impl Manager {
     }
 
     fn save(&self, entry: &Entry, mut vm: Vm) -> Result<()> {
+        entry.require_read()?;
         // Its number may be of another one later.
         if vm.identity.is_none() {
             vm.identity = crate::auth::random_hex(16).ok();
@@ -563,6 +583,7 @@ impl Manager {
             restoring: progress(backup::Job::Restore),
             arriving: entry.arriving_view(),
             restored: entry.restored.read().unwrap().as_ref().map(|r| r.0.clone()),
+            unread: entry.unread(),
             problem: rt.as_ref().and_then(|_| entry.problem.lock().unwrap().clone()),
             guest,
             agent: entry.guest_view(),
@@ -749,7 +770,7 @@ impl Manager {
 
     pub async fn monitor(self: Arc<Self>) {
         self.adopt().await;
-        let mut sampled = Instant::now();
+        let (mut sampled, mut looked) = (Instant::now(), Instant::now());
         loop {
             {
                 let mut sys = self.sys.lock().unwrap();
@@ -761,6 +782,10 @@ impl Manager {
             if sampled.elapsed() >= Duration::from_secs(SAMPLE_SECS) {
                 sampled = Instant::now();
                 self.sample();
+            }
+            if looked.elapsed() >= Duration::from_secs(5) {
+                self.read_again().await;
+                looked = Instant::now();
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -1202,7 +1227,7 @@ impl Manager {
         let e = self.entry(id)?;
         let was_waiting = self.cancel_autostart(id);
         e.guest.returning.store(false, Ordering::SeqCst);
-        let _op = self.turn_of(&e).await?;
+        let _op = self.power_turn_of(&e).await?;
         e.require_not_handed()?;
         let rt = match e.runtime() {
             Some(rt) => rt,
@@ -1239,7 +1264,7 @@ impl Manager {
         let was_waiting = self.cancel_autostart(id);
         e.guest.returning.store(false, Ordering::SeqCst);
         // An automatic start under way has to finish before we know whether it runs.
-        let runtime = { let _op = self.turn_of(&e).await?; e.runtime() };
+        let runtime = { let _op = self.power_turn_of(&e).await?; e.runtime() };
         let pid = match runtime {
             Some(rt) => rt.pid,
             None if was_waiting => return Ok(()),
@@ -1254,7 +1279,7 @@ impl Manager {
     /// Simple QMP commands: `stop`, `cont`, `system_reset`.
     pub async fn command(self: &Arc<Self>, id: u32, cmd: &str) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = self.turn_of(&e).await?;
+        let _op = self.power_turn_of(&e).await?;
         // Pausing or resuming would confuse who has to do it when the machine is handed over.
         if matches!(cmd, "stop" | "cont") { e.require_here() } else { e.require_not_handed() }?;
         if cmd == "cont" && e.ha.is_marked() && !e.ha.has_deadline() {
@@ -1531,6 +1556,7 @@ impl Manager {
     }
 
     pub fn iso_in_use(&self, name: &str) -> Option<u32> {
-        self.entries().iter().map(|e| e.vm()).find(|v| [Some(&v.settings), v.next.as_ref()].into_iter().flatten().any(|s| s.iso.as_deref() == Some(name))).map(|v| v.id)
+        let unsure = |v: &Vm| self.entry(v.id).is_ok_and(|e| e.unread().is_some_and(|u| u.unsure));
+        self.entries().iter().map(|e| e.vm()).find(|v| unsure(v) || [Some(&v.settings), v.next.as_ref()].into_iter().flatten().any(|s| s.iso.as_deref() == Some(name))).map(|v| v.id)
     }
 }

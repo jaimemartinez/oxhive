@@ -187,6 +187,10 @@ impl Manager {
     }
 
     pub(super) fn require_unlinked(&self, id: u32) -> Result<()> {
+        // Its disks may be in a location, and made from these.
+        if self.entry(id).is_ok_and(|e| e.vm().template) && let Some(why) = self.unsure_of_disks() {
+            return Err(Error::conflict(format!("{why}: they may need those of this template")));
+        }
         if self.dependents(id)?.is_empty() {
             return Ok(());
         }

@@ -565,8 +565,8 @@ impl Manager {
         if disk.disk.place.is_none() && target.exists() {
             return conflict(format!("{} already exists", target.display()));
         }
-        if self.handing()?.is_some() {
-            return conflict("Another disk is still being given: try again in a moment");
+        if let Some(h) = self.handing()? {
+            return conflict(format!("Another disk, of machine {}, is still being given to machine {}: {}", h.from, h.to, self.until_given(&h)));
         }
         // Never on the list of what is cleaned: if this is left halfway, it is the only copy.
         write_atomic(&self.data.join("handing.json"), &serde_json::to_vec(&Handing { from: id, to, disk, number: new })?)?;
@@ -585,9 +585,29 @@ impl Manager {
     /// Of the two machines of a disk that was left halfway between them.
     pub(super) fn require_none_given(&self, id: u32) -> Result<()> {
         match self.handing()? {
-            Some(h) if h.from == id || h.to == id => conflict(format!("Disk {} of machine {} is being given to machine {}, and that is not finished: try again in a moment", h.disk.disk.number.unwrap_or(0), h.from, h.to)),
+            Some(h) if h.from == id || h.to == id => conflict(format!("Disk {} of machine {} is being given to machine {}, and that is not finished: {}", h.disk.disk.number.unwrap_or(0), h.from, h.to, self.until_given(&h))),
             _ => Ok(()),
         }
+    }
+
+    fn until_given(&self, h: &Handing) -> String {
+        self.gift_waits(h).unwrap_or("try again in a moment".into())
+    }
+
+    /// What it waits for, if a person has to do something first.
+    fn gift_waits(&self, h: &Handing) -> Option<String> {
+        if let Some(id) = [h.from, h.to].into_iter().find(|id| self.entry(*id).is_ok_and(|e| e.require_read().is_err())) {
+            return Some(format!("it waits until the files of machine {id} can be read"));
+        }
+        // With an old copy of its configuration it would keep the disk, and both would have it.
+        let old = usize::from(h.disk.disk.number.unwrap_or(0));
+        self.entry(h.from).is_ok_and(|e| e.vm().position(old).is_ok())
+            .then(|| format!("the configuration of machine {} still has disk {old}, so it is an old copy. Bring a newer one back, or take that disk out of it", h.from))
+    }
+
+    /// For the log: a gift that nobody finishes until a person does something.
+    pub(super) fn waiting_gift(&self) -> Option<String> {
+        self.handing().ok()?.and_then(|h| self.gift_waits(&h))
     }
 
     /// What was left halfway without dying, before doing anything else with disks. Without any lock held.
@@ -595,6 +615,11 @@ impl Manager {
         let _one = self.giving.lock().await;
         let Some(h) = self.handing()? else { return Ok(()) };
         let (a, b) = (self.entry(h.from.min(h.to))?, self.entry(h.from.max(h.to))?);
+        // It waits for a person, and the rest that is done with disks does not wait for it,
+        // except giving another one. Nobody cleans that disk meanwhile.
+        if self.gift_waits(&h).is_some() {
+            return Ok(());
+        }
         let (_a, _b) = (self.turn_of(&a).await?, self.turn_of(&b).await?);
         self.finish_handing()
     }
@@ -615,6 +640,9 @@ impl Manager {
             return conflict("dead");
         }
         let (from, to) = (self.entry(h.from)?, self.entry(h.to)?);
+        if let Some(why) = self.gift_waits(&h) {
+            return conflict(storage::capital(&why));
+        }
         let old = usize::from(h.disk.disk.number.unwrap_or(0));
         if h.disk.disk.place.is_none() {
             let (a, b) = (self.file_of(h.from, old, &h.disk.disk)?, self.file_of(h.to, h.number.into(), &h.disk.disk)?);

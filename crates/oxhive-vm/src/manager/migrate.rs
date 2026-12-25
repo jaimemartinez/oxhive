@@ -916,18 +916,36 @@ fn is_doubtful(dir: &Path, record: &Path, r: &Record) -> bool {
     !r.marked && !dir.join(MARK).exists() && !dir.join("runtime.json").exists() && when(&dir.join("config.json")).is_some_and(|t| when(record).is_none_or(|r| t <= r))
 }
 
+type Moves = BTreeMap<String, Arc<Move>>;
+
 /// Reads the records and finishes what does not need anybody else. Called before the machines are read.
-pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BTreeMap<String, Arc<Move>>> {
+/// One that cannot be read only leaves its machine waiting.
+pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<(Moves, Vec<unread::Lost>)> {
     let folder = data.join("moves");
     std::fs::create_dir_all(&folder)?;
-    let mut all = BTreeMap::new();
+    let (mut all, mut lost) = (BTreeMap::new(), vec![]);
     for f in std::fs::read_dir(&folder)? {
         let path = f?.path();
         if path.extension().is_none_or(|x| x != "json") {
             continue;
         }
         let damaged = || format!("damaged record of a migration: {}", path.display());
-        let mut r: Record = serde_json::from_slice(&std::fs::read(&path)?).with_context(damaged)?;
+        let bytes = std::fs::read(&path).with_context(damaged)?;
+        let mut r: Record = match serde_json::from_slice(&bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                // Without its number nobody knows which machine may be running on another node.
+                let v: Value = serde_json::from_slice(&bytes).with_context(damaged)?;
+                let vm: u32 = v["vm"]["id"].as_u64().and_then(|n| n.try_into().ok()).with_context(damaged)?;
+                let dir = data.join("vms").join(vm.to_string());
+                eprintln!("Warning: {e}: {}", damaged());
+                lost.push(unread::Lost {
+                    id: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), node: v["node"].as_str().map(String::from),
+                    vm: unread::guess(vm, &dir, Some(&v["vm"])).0, unread: unread::of_json(&path, &e, true).after("restart the service of Oxhive, which reads the migrations only when it starts"),
+                });
+                continue;
+            }
+        };
         let dir = data.join("vms").join(r.vm.id.to_string());
         // The number may be of another machine by now, or of this one after coming again.
         let clear = |r: &Record| {
@@ -1000,7 +1018,7 @@ pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BT
         }
         all.insert(r.id, m);
     }
-    Ok(all)
+    Ok((all, lost))
 }
 
 /// Ties each unsettled move to its machine, so that nobody touches it until it is settled.
@@ -1126,6 +1144,9 @@ impl Manager {
         let with: Vec<_> = self.all_moves().into_iter().filter(|m| m.record().node == fingerprint).collect();
         if let Some(m) = with.iter().find(|m| m.fences() && m.stage() != Gone || matches!(m.stage(), Arriving | Armed | Received | Owned) || self.unconfirmed(m)) {
             return Err(Error::conflict(format!("The migration of machine {} with that node is not settled", m.record().vm.id)));
+        }
+        if let Some(l) = self.lost.iter().find(|l| l.node.as_deref().is_none_or(|n| n == fingerprint)) {
+            return Err(Error::conflict(format!("The record of the migration of machine {} with that node cannot be read, so it is not known whether it is settled", l.vm.id)));
         }
         self.nodes.unpair(fingerprint)?;
         // On this side they are settled: only the other one was left to be told.
@@ -2375,6 +2396,10 @@ impl Manager {
             }
             let known = |id: &str| self.find_move(id).filter(|m| m.record().node == peer.fingerprint);
             let answer = match q {
+                // As if it did not answer: "unknown" would mean that it is settled.
+                Ask::Stream { ref id, .. } | Ask::Go { ref id } | Ask::Run { ref id } | Ask::Back { ref id } | Ask::Abort { ref id } | Ask::Forget { ref id } if self.is_lost(id) => {
+                    Err(anyhow::anyhow!("The record of that migration cannot be read on the other node: a person has to look at it there"))
+                }
                 Ask::Knows => Ok(json!([PORTS])),
                 Ask::Check { offer } => Ok(json!(self.objections(&offer).await)),
                 Ask::Tpm => Ok(Value::Null),

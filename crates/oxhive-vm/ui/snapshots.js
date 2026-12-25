@@ -79,7 +79,7 @@ export function snapshotsPanel(S, id) {
 
   function draw(vm) {
     const name = vm.settings.name, template = vm.template && "Turn it back into a machine first", off = vm.status === "stopped" && !vm.template;
-    const no = !reached(S) ? `${S.name} does not answer` : !can("operator", "vm-snapshot", id) && beyond("operator");
+    const no = !reached(S) ? `${S.name} does not answer` : vm.unread ? "Its files cannot be read" : !can("operator", "vm-snapshot", id) && beyond("operator");
     const add = () => openDialog("Take snapshot", field("Name", "name", { maxlength: 40, ...NAME, placeholder: "before-upgrade", autocomplete: "off" }), "Take", (f) => post(`${url}/snapshots`, { name: f.get("name") }));
     const one = (x) => `${url}/snapshots/${encodeURIComponent(x.name)}`, called = (x) => (x.automatic ? `the one of ${date(x.created)}` : x.name);
     const items = (x) => [
@@ -99,7 +99,7 @@ export function snapshotsPanel(S, id) {
       rule?.kept && h("p", { class: "alert-text" }, `${rule.kept}.`),
       shown.length ? h("ul", {}, shown.map((x) => h("li", {}, h("span", { class: "grow" }, nameOf(x), h("small", {}, date(x.created))), menuButton(() => items(x), `Actions for ${called(x)}`)))) : h("p", { class: "muted" }, "None yet"),
       newest.length > SHOWN && btn(all ? "Show fewer" : `Show all ${newest.length}`, () => { all = !all; draw(vm); }, "plain"),
-      made && vm.disks.length > 0 && h("p", { class: "muted" }, `${snapshotText(made)}${rule.next && !w ? off ? ". The next one, as soon as it runs" : `. The next one, on ${date(rule.next)}` : ""}. `, can("administrator", "vm-configure", id) && reached(S) && !vm.template && btn("Change…", () => editOwn(url, name, rule), "plain")),
+      made && vm.disks.length > 0 && h("p", { class: "muted" }, `${snapshotText(made)}${rule.next && !w ? off ? ". The next one, as soon as it runs" : `. The next one, on ${date(rule.next)}` : ""}. `, can("administrator", "vm-configure", id) && reached(S) && !vm.template && !vm.unread && btn("Change…", () => editOwn(url, name, rule), "plain")),
       held > 1000 && h("p", { class: "muted" }, `The last one stopped the machine for ${(held / 1000).toFixed(1)} s, taking or deleting it. That grows with what its disks have written.`),
     ].filter(Boolean));
     if (focused) el.querySelector("button")?.focus();

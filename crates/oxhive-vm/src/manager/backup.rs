@@ -276,6 +276,7 @@ impl Entry {
     }
 
     pub(super) fn require_idle_disks(&self) -> Result<()> {
+        self.require_read()?;
         self.require_here()?;
         match self.busy.lock().unwrap().as_ref().map(|b| b.job) {
             None => Ok(()),

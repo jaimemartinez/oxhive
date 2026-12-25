@@ -389,6 +389,7 @@ impl Manager {
 
     /// Leaves in the shared location what another node needs, or word that none may start it.
     pub(super) async fn publish(&self, e: &Entry, epoch: u64) -> Result<()> {
+        e.require_read()?;
         let mut last = e.ha.copied.lock().await;
         let (vm, r) = (e.vm(), self.record_of(e));
         if self.unshareable(&vm).await.is_some() {
@@ -423,7 +424,7 @@ impl Manager {
                 Ok(last) => last.as_ref() != Some(&this.stamp(&e.vm(), r.epoch)),
                 Err(_) => false,
             };
-            if old && r.marked && e.runtime().is_some() && this.unshareable(&e.vm()).await.is_none()
+            if old && r.marked && e.require_read().is_ok() && e.runtime().is_some() && this.unshareable(&e.vm()).await.is_none()
                 && let Err(err) = this.publish(&e, r.epoch).await
             {
                 eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
@@ -464,7 +465,7 @@ impl Manager {
     /// Of a machine that other nodes could have started: whether it is still this one's.
     pub(super) async fn check_owner(self: &Arc<Self>, e: &Arc<Entry>) {
         let r = self.record_of(e);
-        if r.shared.is_none() || e.require_here().is_err() {
+        if r.shared.is_none() || e.require_here().is_err() || e.require_read().is_err() {
             return;
         }
         let vm = e.vm();
@@ -531,7 +532,10 @@ impl Manager {
         let mut out = BTreeMap::new();
         for e in self.entries() {
             let vm = e.vm();
-            let why = tokio::time::timeout(Duration::from_secs(3), self.unshareable(&vm)).await.unwrap_or_else(|_| Some("Its storage location does not answer".into()));
+            let why = match e.unread() {
+                Some(u) => Some(u.to_string()),
+                None => tokio::time::timeout(Duration::from_secs(3), self.unshareable(&vm)).await.unwrap_or_else(|_| Some("Its storage location does not answer".into())),
+            };
             out.insert(vm.id, json!({ "name": vm.settings.name, "running": e.runtime().is_some(), "marked": e.ha.is_marked(), "alone": why, "identity": vm.identity }));
         }
         json!(out)

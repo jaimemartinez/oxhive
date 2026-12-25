@@ -9,6 +9,12 @@ use std::process::{Command, Stdio};
 pub const NAME: &str = "oxhive";
 /// The field of the package with the format of its data.
 const DATA: &str = "Oxhive-Data";
+/// The one with what it understands in the configuration of a machine. Older ones do not have it.
+const MACHINES: &str = "Oxhive-Machines";
+/// The one with the newest format of the replicated disks that it reads.
+const STORE: &str = "Oxhive-Store-Data";
+/// Whoever changes that format writes the new one here before changing anything. Without it, it is 1.
+const STORED: &str = "/var/lib/oxhive/store/data-format";
 
 /// What it wrote, or its last words if it failed. Nothing of our environment, and never a shell.
 pub fn tool(name: &str, args: &[&str]) -> Result<String, String> {
@@ -39,8 +45,32 @@ pub fn tool_with(name: &str, args: &[&str], env: &[(&str, &str)]) -> Result<Stri
     Err(format!("{name}: {}", last[last.len().saturating_sub(4)..].join("; ")))
 }
 
-fn release(version: &str, data: &str) -> Option<Release> {
-    Some(Release { version: version.trim().to_string(), data: data.trim().parse().ok()? })
+fn release(version: &str, data: &str, machines: &str, store: &str) -> Option<Release> {
+    Some(Release { version: version.trim().to_string(), data: data.trim().parse().ok()?, machines: machines.split_whitespace().map(String::from).collect(), store: store.trim().parse().unwrap_or(0) })
+}
+
+/// Whether that version reads the replicated disks as they are now on this node. It is asked just before
+/// installing it: they can change at any time.
+pub fn reads_store(r: &Release) -> Result<(), String> {
+    reads(r, Path::new(STORED))
+}
+
+fn reads(r: &Release, file: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // That folder is of a user without privileges: neither a link nor something that never answers.
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let mut text = String::new();
+    let read = File::options().read(true).custom_flags(flags.bits() as i32).open(file).and_then(|f| f.take(20).read_to_string(&mut text));
+    let format = match read {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => text.trim().parse::<u32>().map_err(|_| "it is damaged".to_string()),
+    };
+    match format {
+        Ok(n) if n <= r.store.max(1) => Ok(()),
+        Ok(n) => Err(format!("the replicated disks of this node have format {n}, and version {} only reads up to {}", r.version, r.store.max(1))),
+        Err(e) => Err(format!("it is not known whether version {} reads the replicated disks of this node ({}: {e})", r.version, file.display())),
+    }
 }
 
 /// Of a file: that it is ours, for this computer, and which one.
@@ -54,14 +84,14 @@ pub fn read(file: &Path) -> Result<Release, String> {
     if arch != ours {
         return Err(format!("it is for {arch} computers, and this one is {ours}"));
     }
-    release(&field("Version")?, &field(DATA)?).ok_or_else(|| "it does not say which format its data have, so it cannot be known whether it reads yours".into())
+    release(&field("Version")?, &field(DATA)?, &field(MACHINES)?, &field(STORE)?).ok_or_else(|| "it does not say which format its data have, so it cannot be known whether it reads yours".into())
 }
 
 pub fn installed() -> Option<Release> {
-    let out = tool("dpkg-query", &["-W", "-f", &format!("${{db:Status-Status}}\n${{Version}}\n${{{DATA}}}"), NAME]).ok()?;
+    let out = tool("dpkg-query", &["-W", "-f", &format!("${{db:Status-Status}}\n${{Version}}\n${{{DATA}}}\n${{{MACHINES}}}\n${{{STORE}}}"), NAME]).ok()?;
     let mut l = out.lines();
     // Halfway it is not installed, but there is something to go back from.
-    (l.next()? != "not-installed").then(|| release(l.next()?, l.next()?)).flatten()
+    (l.next()? != "not-installed").then(|| release(l.next()?, l.next()?, l.next().unwrap_or_default(), l.next().unwrap_or_default())).flatten()
 }
 
 pub fn is_newer(a: &str, b: &str) -> bool {
@@ -152,5 +182,29 @@ impl Kept {
             return Err("the installed version could not be kept: what came out is not it".into());
         }
         self.keep(&part, r).map_err(io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_that_does_not_read_the_replicated_disks_is_not_installed() {
+        let dir = std::env::temp_dir().join(format!("oxhive-format-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, of) = (dir.join("data-format"), |store| Release { version: "1.0.0".into(), data: 1, store, ..Default::default() });
+        assert!(reads(&of(0), &file).is_ok(), "a node without replicated disks");
+        for (text, store, good) in [("1", 0, true), ("2\n", 0, false), ("2", 1, false), ("2", 2, true), ("2", 3, true), ("", 3, false), ("x", 3, false), ("99999999999999999999999", 3, false)] {
+            fs::write(&file, text).unwrap();
+            assert_eq!(reads(&of(store), &file).is_ok(), good, "{text:?} with {store}");
+        }
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", &file).unwrap();
+        assert!(reads(&of(3), &file).unwrap_err().starts_with("it is not known"));
+        fs::remove_file(&file).unwrap();
+        tool("mkfifo", &[file.to_str().unwrap()]).unwrap();
+        assert!(reads(&of(3), &file).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

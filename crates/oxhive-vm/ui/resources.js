@@ -51,7 +51,7 @@ export function resourcePanel(find) {
     const r = vm.settings.resources ?? {}, on = vm.status !== "stopped" && reached, s = on ? vm.share : null, kind = r.importance ?? "normal";
     // What moves by itself is redrawn only when it can be seen.
     const waited = s?.cpu_waited ?? null, held = s?.cpu_held ?? null;
-    const now = JSON.stringify([vm.settings, on, s && { ...s, cpu_waited: waited === null ? null : Math.round(waited), cpu_held: held === null ? null : Math.round(held) }, reached, mayChange()]);
+    const now = JSON.stringify([vm.settings, vm.unread, on, s && { ...s, cpu_waited: waited === null ? null : Math.round(waited), cpu_held: held === null ? null : Math.round(held) }, reached, mayChange()]);
     if (now === key) return;
     const focused = el.contains(document.activeElement);
     key = now;
@@ -65,7 +65,7 @@ export function resourcePanel(find) {
       s?.memory_ceiling && ["Memory with its process", [`At most ${bytes(s.memory_ceiling)}`, h("small", {}, "Past that only this machine is ended")]],
       s?.missing.length > 0 && ["Not limited", s.missing.map((m) => h("small", {}, m))],
     ].filter(Boolean);
-    el.replaceChildren(h("header", {}, h("h2", {}, "Priority and limits"), btn("Change", () => edit(find() ?? vm), "plain", { why: !reached ? "Its node does not answer" : !mayChange() && beyond("administrator") })),
+    el.replaceChildren(h("header", {}, h("h2", {}, "Priority and limits"), btn("Change", () => edit(find() ?? vm), "plain", { why: !reached ? "Its node does not answer" : vm.unread ? "Its files cannot be read" : !mayChange() && beyond("administrator") })),
       h("dl", {}, rows.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))));
     if (focused) el.querySelector("button")?.focus();
   } };

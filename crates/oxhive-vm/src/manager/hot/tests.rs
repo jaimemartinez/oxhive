@@ -734,3 +734,89 @@ fn whoever_adds_a_setting_says_what_it_does_to_a_running_machine() {
     let labels = Settings { name: "b".into(), autostart: Some(Default::default()), tags: vec!["t".into()], note: "n".into(), resources: Some(crate::resources::Resources { cpu_limit: Some(100), ..Default::default() }), ..old.clone() };
     assert_eq!((of(labels), of(old)), (0, 0));
 }
+
+/// The one that receives cannot be read when the server comes back, halfway.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gift_waits_for_the_machine_that_cannot_be_read() {
+    for at in GIFT {
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        let named = |name: &str| serde_json::from_value::<Settings>(json!({ "name": name, "cores": 1, "memory_mib": 64 })).unwrap();
+        let other = m.create(None, named("other"), vec![new_disk()]).await.unwrap();
+        let third = m.create(None, named("third"), vec![new_disk()]).await.unwrap();
+        m.detach_disk(100, 1, false).await.unwrap();
+        m.detach_disk(third, 0, false).await.unwrap();
+        die(at);
+        assert_eq!(message(m.attach_disk(100, 1, Some(other))).await, "dead", "{at}");
+        m.disconnect().await;
+        let file = m.vm_dir(other).join("config.json");
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"{").unwrap();
+
+        let m = Lab::open(&lab.1);
+        m.clean_leftovers().await;
+        assert!([(100, 1), (other, 1)].iter().any(|(id, n)| disk_path(&m.vm_dir(*id), *n).exists()), "{at}");
+        // The others go on with theirs, but there is one journal.
+        m.attach_disk(third, 0, None).await.unwrap();
+        m.detach_disk(third, 0, false).await.unwrap();
+        for said in [message(m.attach_disk(third, 0, Some(100))).await, message(m.delete(100)).await] {
+            assert!(said.contains(&format!("files of machine {other} can be read")), "{at}: {said}");
+        }
+        m.read_again().await;
+        assert!(m.data.join("handing.json").exists(), "{at}");
+
+        std::fs::write(&file, &good).unwrap();
+        m.read_again().await;
+        assert!(!m.data.join("handing.json").exists(), "{at}");
+        assert_eq!((numbers(&m, 100), numbers(&m, other)), ((vec![0], vec![]), (vec![0], vec![1])), "{at}");
+        assert!(disk_path(&m.vm_dir(other), 1).exists() && !disk_path(&m.vm_dir(100), 1).exists(), "{at}");
+        m.disconnect().await;
+    }
+}
+
+/// An old copy of a configuration still has the disk that was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_is_never_of_two_machines() {
+    let d = Drives::new().await;
+    let lab = &d.lab;
+    let m = lab.0.clone();
+    let other = m.create(None, serde_json::from_value(json!({ "name": "other", "cores": 1, "memory_mib": 64 })).unwrap(), vec![new_disk()]).await.unwrap();
+    m.add_disk(100, NewDisk { size_gib: 1, location: Some("a".into()), ..Default::default() }).await.unwrap();
+    let file = m.vm_dir(100).join("config.json");
+    let old = std::fs::read(&file).unwrap();
+    m.detach_disk(100, 2, false).await.unwrap();
+    die("written");
+    assert_eq!(message(m.attach_disk(100, 2, Some(other))).await, "dead");
+    m.disconnect().await;
+    let new = std::fs::read(&file).unwrap();
+    let third = m.create(None, serde_json::from_value(json!({ "name": "third", "cores": 1, "memory_mib": 64 })).unwrap(), vec![new_disk()]).await.unwrap();
+
+    // Halfway: it is not finished, and nobody else has it.
+    std::fs::write(&file, &old).unwrap();
+    let m = Lab::open(&lab.1);
+    assert!(m.data.join("handing.json").exists() && numbers(&m, other) == (vec![0], vec![]));
+    m.detach_disk(third, 0, false).await.unwrap();
+    m.attach_disk(third, 0, None).await.unwrap();
+    assert!(message(m.delete(other)).await.contains("old copy"));
+    m.disconnect().await;
+    std::fs::write(&file, &new).unwrap();
+    let m = Lab::open(&lab.1);
+    assert!(!m.data.join("handing.json").exists());
+    m.disconnect().await;
+
+    // Finished: neither starts until it is known whose it is.
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &old).unwrap();
+    let m = Lab::open(&lab.1);
+    for id in [100, other] {
+        assert!(message(m.start(id)).await.contains("have the same disk"));
+    }
+    m.read_again().await;
+    assert!(m.entry(100).unwrap().require_read().is_err());
+    std::fs::write(&file, &good).unwrap();
+    // Whichever is looked at first.
+    m.read_again().await;
+    m.read_again().await;
+    assert!([100, other].iter().all(|id| m.entry(*id).unwrap().require_read().is_ok()));
+    m.disconnect().await;
+}

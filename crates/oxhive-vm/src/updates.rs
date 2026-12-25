@@ -61,10 +61,15 @@ pub fn bridge() -> Router<App> {
 /// `state` is `ok`, `absent` (nothing updates this node) or `error`.
 async fn status(State(app): State<App>) -> Json<Value> {
     Json(match ask::<Status>(&app, Ask::Status {}, std::io::empty(), Duration::from_secs(10)).await {
-        Ok(s) => json!({ "state": "ok", "data": s, "running": env!("CARGO_PKG_VERSION"), "nodes": rollout::view(&app) }),
+        Ok(s) => json!({ "state": "ok", "data": s, "unread_by_previous": s.previous.as_ref().map(|p| not_read_by(&app, p)), "running": env!("CARGO_PKG_VERSION"), "nodes": rollout::view(&app) }),
         Err(Fault::Absent(m)) => json!({ "state": "absent", "message": m, "running": env!("CARGO_PKG_VERSION") }),
         Err(e) => json!({ "state": "error", "message": e.to_string(), "running": env!("CARGO_PKG_VERSION") }),
     })
+}
+
+/// `known` is false if that version does not say what it understands: then nothing can be said.
+fn not_read_by(app: &App, version: &Release) -> Value {
+    json!({ "known": !version.machines.is_empty(), "machines": if version.machines.is_empty() { vec![] } else { app.manager.too_new_for(&version.machines) } })
 }
 
 #[derive(Deserialize)]

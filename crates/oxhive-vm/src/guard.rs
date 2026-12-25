@@ -131,10 +131,49 @@ mod client {
         };
         tokio::time::timeout(ANSWER, talk).await.map_err(|_| anyhow::anyhow!("the guard of the machine does not answer"))?
     }
+
+    /// The QEMU that a guard watches, and its deadline. `None` if there is none, or if it has just ended.
+    pub async fn hold(dir: &Path) -> Result<Option<(Held, u64)>> {
+        let Some(first) = ask(dir, Ask::Status).await? else { return Ok(None) };
+        let Some(held) = Held::open(first.pid) else { return Ok(None) };
+        // A guard ends as soon as its QEMU does. If it still answers, that number had not been given to
+        // another process when it was opened, and what is open never becomes another one.
+        let again = ask(dir, Ask::Status).await?;
+        Ok(again.filter(|t| t.pid == first.pid).map(|t| (held, t.until)))
+    }
+}
+
+/// A process, and not its number, which may be another one's later.
+#[cfg(target_os = "linux")]
+pub struct Held(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Held {
+    fn open(pid: u32) -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: it only gives back a new descriptor, or an error.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        // SAFETY: it is new, and only ours.
+        let held = (fd >= 0).then(|| Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as _) }))?;
+        std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.starts_with("qemu-system").then_some(held)
+    }
+
+    pub fn runs(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut p = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one element, as it says. It can be read once the process has ended.
+        unsafe { libc::poll(&mut p, 1, 0) <= 0 }
+    }
+
+    pub fn kill(&self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is ours, and without details of the signal.
+        unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0) };
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub use client::{ask, attach};
+pub use client::{ask, attach, hold};
 
 #[cfg(not(target_os = "linux"))]
 pub async fn attach(_: &std::path::Path, _: &str, _: u32, _: u64) -> anyhow::Result<()> {
@@ -143,6 +182,23 @@ pub async fn attach(_: &std::path::Path, _: &str, _: u32, _: u64) -> anyhow::Res
 
 #[cfg(not(target_os = "linux"))]
 pub async fn ask(_: &std::path::Path, _: Ask) -> anyhow::Result<Option<Told>> {
+    Ok(None)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct Held;
+
+#[cfg(not(target_os = "linux"))]
+impl Held {
+    pub fn runs(&self) -> bool {
+        false
+    }
+
+    pub fn kill(&self) {}
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn hold(_: &std::path::Path) -> anyhow::Result<Option<(Held, u64)>> {
     Ok(None)
 }
 
