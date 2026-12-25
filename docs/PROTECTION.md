@@ -196,17 +196,17 @@ To use another Oxhive server, its administrator chooses **Keep the copies of ano
 gives the code that appears to the first one, which pastes it. The server that keeps them cannot
 read them.
 
-Encrypting costs between 3 and 4 seconds of one processor for each GiB that is stored, and about 1
-when it is read back. That is from four runs of 1 GiB on a computer busy with other things. With all
-of it in memory, limits of 8, 40 and 100 MiB per second were reached in both directions, and none was
-exceeded by more than 1 %. On the drive of that computer the way there stayed below those of 40 and
-100, at 20 to 37 and 23 to 57: there the drive that writes the copy is the limit.
+Encrypting costs about 4 seconds of one processor for each GiB that is stored, and about 1 when it is
+read back. That is from two runs of 1 GiB on a computer busy with other things, where the drive was
+the slow part. No limit was exceeded by more than 1 %. On the way back, limits of 8, 40 and 100 MiB
+per second were all reached; on the way there only that of 8: with 40 it went at 27 and 37, and with
+100 at 23 and 57.
 
 On a slow line, or one that is cut:
 
 - A backup goes in pieces of up to 1 MiB, with up to 8 MiB on their way at once. Each piece has five
   minutes, with all its tries. The pieces share the line, so it has to carry about 30 KiB per second;
-  the limit cannot be set under 128 KiB per second, which leaves a margin.
+  a limit lower than that has the same effect.
 - A piece that fails is sent again by itself, however long it had been going well until then. Only
   when it has failed at least three times and for about 45 seconds is the copy given up.
 - What had arrived stays there. The next try is an hour later at most, or after the next backup, and
@@ -235,9 +235,6 @@ What it does not solve:
 | Write only what is not there (`If-None-Match: *`) | No | Before writing a name it is looked for, and a new repository is read back. The names of the backups are random, so two servers do not choose the same one. Pieces have the name of their contents: replacing one leaves the same data |
 | Versions of each object | No | With versions, what is deleted still takes space until the storage forgets the old ones: give the bucket a rule for that, or the figure of what was freed is not true there |
 | A lock of the bucket (object lock) with a default time | No | It is one more protection. Each object goes with its SHA-256, which those buckets ask for |
-
-A piece that does not arrive is sent again, for some minutes. The task of the copy says at the end how many
-needed it: with many, the storage or the network to it is what makes the copies slow.
 
 SeaweedFS, Garage and MinIO (built from its latest source) were tried on throwaway servers: a
 backup is sent, read back, deleted and cleaned. **No provider on the internet was tried**, Amazon
@@ -305,6 +302,10 @@ be carried out in three ways:
 | **Rehearse** | Starts the machines from their last copies without any network, measures it, and deletes them. Production does not notice | Nothing |
 | **Move here** | The other site shuts each machine down, sends its last changes, and only then it starts here. Those of a step shut down at the same time, the last step first, and the page says which ones it waits for and since when. If one cannot be handed over (its guest has 3 minutes), all go on there | Nothing. They are off meanwhile |
 | **Take over** | For when the other site is gone. They start from their last copies | What they did after them |
+
+The disks go to the location that has the same name here, or else to the data folder. If that location
+is [replicated](REPLICATED.md), they go to the data folder as well, because a disk cannot arrive there while its machine
+runs. Once it has everything, it can be moved to that location without stopping.
 
 A rehearsal says that they start and how long it takes. It does not say that people can reach them.
 

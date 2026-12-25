@@ -14,7 +14,7 @@ A single place works it out from the definition of the machine: `crates/oxhive-v
 | QEMU of a machine | Its disks, its UEFI variables, `screen.png` and what is in its folder `aside` | Its ISO, its initial configuration, the firmware, and the disks of the templates its own were made from |
 | QEMU that reads or writes disks for a backup, a restore or a migration | Those disks, if it has to write them | Those disks otherwise |
 | QEMU of a test restore | The temporary copy, like any other machine but without network or ISO | The same |
-| `qemu-img` | The disk it changes or creates | The images it reads |
+| `qemu-img` | The disk it changes or creates | The images it reads. Creating a disk that is kept on several nodes, which reads nothing, is not confined |
 | `swtpm` | The folder `tpm` of its machine, where it can also create and delete | |
 
 Disks are named one by one, also those in a [storage location](STORAGE.md): the folder they are in, with
@@ -49,7 +49,9 @@ What a program would need sockets for is opened by somebody else and handed over
 launcher (control, TPM, network interfaces, the backup that a machine runs from); later, by the server, through the control socket
 (sharing disks for a backup, copying disks and memory to another node, the new file when a disk is
 moved to another location, and the disk, disc or network interface that is added while it runs; see [RUNNING.md](RUNNING.md)). So a running QEMU never needs permission to connect to anything, and it cannot take the interface or the control socket of another
-machine. Files that appear while it runs go in `aside`, which the server fills and empties.
+machine. A disk [kept on several nodes](REPLICATED.md) is a connection too, and it has to survive that the
+service behind it restarts: at the other end there is a small process of ours (`oxhive-vm relay`), which connects again and
+repeats what had no answer. Files that appear while it runs go in `aside`, which the server fills and empties.
 
 A machine that runs from its backup while its disks arrive cannot connect a second time to what reads
 that backup. So at the other end of its connection there is a small process of ours (`oxhive-vm relay`),
@@ -86,12 +88,6 @@ Images are downloaded and unpacked by other processes without privileges.
 `oxhive-box` itself runs as root and is not confined. It answers the user that runs Oxhive, who is also
 the user of every QEMU: a confined one cannot reach it, because it cannot open local sockets, but one
 that is not confined could.
-
-## Folders of the node
-
-A machine that sees [folders of the node](FOLDERS.md) shares its memory with the `virtiofsd` of each one, which has walls of its
-own: a user without anything else, a root with only the folder and the libraries, no network and no privileges. The small service
-that starts them, `oxhive-folders`, has root and answers the user that runs Oxhive, as `oxhive-box` does.
 
 ## What it does not protect
 

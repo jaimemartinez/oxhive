@@ -1,10 +1,16 @@
 //! Replicated blocks with checksums. Design and invariants are in the README.
 
+pub mod api;
 pub mod client;
+pub mod daemon;
 pub mod disk;
 pub mod engine;
 pub mod export;
+pub mod keeper;
+pub mod link;
 pub mod nbd;
+pub mod node;
+pub mod notes;
 pub mod proto;
 mod record;
 #[cfg(unix)]
@@ -12,7 +18,8 @@ pub mod relay;
 pub mod replica;
 #[doc(hidden)]
 pub mod sim;
-pub mod tcp;
+#[cfg(unix)]
+pub mod watchdog;
 pub mod writer;
 
 /// Block size, in bytes.

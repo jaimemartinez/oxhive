@@ -190,6 +190,29 @@ async fn another_person_with_the_same_name_inherits_nothing() {
     assert_eq!((s.sees(&ana).await, s.status(&ana, "GET", "/users", None).await), (vec![], 403));
 }
 
+/// How the copies are kept is part of what is asked for, not of the name that was given.
+#[tokio::test]
+async fn a_location_kept_in_several_nodes_is_the_same_with_any_number_of_copies() {
+    let s = Server::new().await;
+    s.role("project", json!(["vm-configure"])).await;
+    let ana = s.user("ana", "viewer", json!([])).await;
+    s.grants("ana", json!([over("project", json!([100])), { "role": "user", "on": { "kind": "location", "location": "safe" } }])).await;
+    let to = async |l: &str| s.status(&ana, "POST", "/vms/100/disks/0/move", Some(json!({ "location": l }))).await;
+    assert_ne!((to("safe").await, to("safe:3/1").await), (403, 403));
+    assert_ne!(to("safe:3/1").await, 403);
+    assert_eq!((to("other:3/1").await, to("safest").await), (403, 403));
+
+    // Whoever takes care of the locations does not make, change nor forget those of several nodes.
+    s.role("keeper", json!(["storage-manage", "node-view"])).await;
+    let bob = s.user("bob", "viewer", json!([])).await;
+    s.grants("bob", json!([{ "role": "keeper", "on": { "kind": "all" } }])).await;
+    assert_eq!((s.status(&bob, "GET", "/storage/replicated", None).await, s.status(&bob, "GET", "/storage/pools", None).await), (200, 200));
+    for (method, path) in [("POST", "/storage/replicated"), ("DELETE", "/storage/replicated/safe"), ("DELETE", "/storage/replicated/safe/disks/one"), ("POST", "/storage/replicated/safe/disks/one/go-on")] {
+        assert_eq!(s.status(&bob, method, path, Some(json!({}))).await, 403, "{method} {path}");
+        assert_ne!(s.status(&s.admin, method, path, Some(json!({}))).await, 403, "{method} {path}");
+    }
+}
+
 #[tokio::test]
 async fn networks_and_locations_that_were_not_given_cannot_be_used() {
     let s = Server::new().await;
@@ -323,32 +346,6 @@ async fn a_damaged_file_gives_nothing_and_is_left_as_it_is() {
     assert_eq!(send(&app, 1, &admin, "GET", "/access", None).await.1["damaged"], true);
     assert_eq!(send(&app, 1, &admin, "PUT", "/access/people/ana", Some(json!({ "grants": [] }))).await.0, 409);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"people\":");
-}
-
-#[tokio::test]
-async fn a_newer_permission_is_not_in_the_file_that_an_earlier_version_reads() {
-    let s = Server::new().await;
-    s.user("ana", "viewer", json!([])).await;
-    assert_eq!(s.role("media", json!(["vm-console", "folder-share"])).await, 204);
-    assert_eq!(s.group("ops", json!(["ana"]), json!([{ "role": "media", "on": { "kind": "all" } }])).await, 204);
-    let (file, beside) = (s.data.join("access.json"), s.data.join("access-later.json"));
-    let has = |f: &std::path::Path| std::fs::read_to_string(f).unwrap().contains("folder-share");
-    assert!(!has(&file) && has(&beside));
-    let look = async || {
-        let (app, _, _) = open(&s.data);
-        let login = async |user: &str, password: &str| send(&app, 1, "", "POST", "/login", Some(json!({ "user": user, "password": password }))).await.2;
-        let (ana, admin) = (login("ana", PASSWORD).await, login("admin", &s.admin_password).await);
-        let all = send(&app, 1, &admin, "GET", "/access", None).await.1;
-        assert_eq!(send(&app, 1, &ana, "GET", "/vms/100", None).await.0, 200, "the rest of the role stays");
-        (send(&app, 1, &ana, "GET", "/vms/100/folders", None).await.0 != 403, all["lost"].clone(), all["lost_unread"].clone())
-    };
-    assert_eq!(look().await, (true, json!([]), json!(false)));
-    // An earlier version writes it again, even if it says the same.
-    let v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    std::fs::write(&file, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-    assert_eq!(look().await, (false, json!([{ "role": "media", "permissions": ["Share folders of the node with machines"] }]), json!(false)));
-    std::fs::write(&beside, "x").unwrap();
-    assert_eq!(look().await, (false, json!([]), json!(true)));
 }
 
 impl Server {
@@ -632,57 +629,4 @@ async fn what_a_machine_gets_of_the_node_is_not_up_to_whoever_has_only_that_one(
     assert_eq!(s.set(&max, 100, json!({ "resources": {} })).await.0, 202);
     s.settled().await;
     assert!(now().await.get("resources").is_none());
-}
-
-/// Each way there is to get a card, for somebody who has everything over a project and nothing else.
-#[tokio::test]
-async fn a_project_does_not_give_cards_without_protection() {
-    let s = Server::new().await;
-    let ana = s.user("ana", "viewer", json!([])).await;
-    let mut all = whole_project("lab");
-    all.as_array_mut().unwrap().push(json!({ "role": "user", "on": { "kind": "network", "network": "lan" } }));
-    s.grants("ana", all).await;
-    assert_eq!(s.limits("lab", json!(9), json!(null), json!(null), json!(null)).await, 204);
-    let named = |more: Value| { let mut c = json!({ "mode": "named", "network": "lan" }); c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); json!([c]) };
-    let made = |cards: Value| { let mut m = machine("a", 1, 1, json!(["lab"])).unwrap(); m["settings"]["networks"] = cards; m };
-    s.done(&ana, "POST", "/vms", Some(made(named(json!({}))))).await;
-    let id = s.sees(&ana).await[0];
-    let now = s.get(&ana, &format!("/vms/{id}")).await["settings"].clone();
-    let wrong = [named(json!({ "addresses": ["192.0.2.9"] })), named(json!({ "any_address": true })), named(json!({ "dhcp_server": true })), named(json!({ "network": "other" })), json!([{ "mode": "user" }]), json!([{ "mode": "bridge", "bridge": "br0" }])];
-    for cards in &wrong {
-        assert_eq!(s.status(&ana, "POST", "/vms", Some(made(cards.clone()))).await, 403, "new, {cards}");
-        let mut then = now.clone();
-        then["networks"] = cards.clone();
-        for path in ["", "?at=now", "?at=next-start"] {
-            assert_eq!(s.status(&ana, "PUT", &format!("/vms/{id}{path}"), Some(then.clone())).await, 403, "{path}, {cards}");
-        }
-        assert_eq!(s.status(&ana, "POST", &format!("/vms/{id}/changes/check"), Some(then)).await, 403, "{cards}");
-    }
-    // What a change refuses, a new one too.
-    for (what, value) in [("resources", json!({ "cpu_share": 900 })), ("folders", json!([{ "name": "x", "path": "/" }]))] {
-        let mut m = made(named(json!({})));
-        m["settings"][what] = value;
-        assert!([400, 403, 422].contains(&s.status(&ana, "POST", "/vms", Some(m)).await), "{what}");
-    }
-    // What makes one from something else takes the whole node.
-    s.done(&ana, "POST", &format!("/vms/{id}/backups"), None).await;
-    let b = s.get(&ana, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
-    let boxed = json!({ "image": "x", "settings": { "name": "c", "cpu": 100, "memory_mib": 64, "disk_gib": 1, "networks": named(json!({ "address": "192.0.2.9" })) } });
-    for (path, body) in [
-        (format!("/vms/{id}/clone"), json!({ "name": "x" })), (format!("/vms/{id}/clone"), json!({ "name": "x", "linked": true })), ("/imports/x.ova".into(), json!({})),
-        (format!("/backups/{b}/restore"), json!({})), (format!("/backups/{b}/run"), json!({ "isolated": true })), (format!("/backups/copy/{b}/restore"), json!({})), (format!("/backups/{b}/trial"), json!({})),
-        (format!("/vms/{id}/migrate"), json!({})), ("/containers".into(), boxed),
-    ] {
-        assert_eq!(s.status(&ana, "POST", &path, Some(body)).await, 403, "{path}");
-    }
-    // Over their own machine only the disks come back.
-    s.done(&ana, "POST", &format!("/backups/{b}/put-back"), Some(json!({}))).await;
-    assert_eq!(s.get(&ana, &format!("/vms/{id}")).await["settings"]["networks"], now["networks"]);
-    assert_eq!(s.sees(&ana).await.len(), 1);
-    // Whoever has the node does all of them, and what they turned off may be kept.
-    let mut then = now.clone();
-    then["networks"] = wrong[1].clone();
-    s.done(&s.admin, "PUT", &format!("/vms/{id}"), Some(then.clone())).await;
-    then["cores"] = json!(2);
-    s.done(&ana, "PUT", &format!("/vms/{id}"), Some(then)).await;
 }

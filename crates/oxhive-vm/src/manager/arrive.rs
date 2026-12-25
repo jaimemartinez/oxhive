@@ -167,6 +167,24 @@ impl Manager {
         format!("machine {id} ({})", self.storage.server_id())
     }
 
+    /// One kept in several nodes can only be opened by one, so nobody could see from outside
+    /// whether it has everything.
+    pub(super) fn require_arrival(&self, vm: &Vm, locations: &[Option<String>], which: &[usize]) -> Result<()> {
+        for i in which {
+            let Some(name) = self.location_as(*i, vm, locations) else { continue };
+            let site = self.storage.site(Some(&name))?;
+            if site.is_replicated() {
+                let name = site.name().unwrap_or_default();
+                return Err(Error::conflict(format!("Disk {i} goes to {name}, which keeps it in several nodes, and there it cannot arrive while the machine runs. Restore the backup first and start the machine afterwards, or choose another location: it can move to {name} later without stopping")));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_replicated_location(&self, name: &str) -> bool {
+        self.storage.site(Some(name)).is_ok_and(|s| s.is_replicated())
+    }
+
     /// Creates the disks of a machine that will run from a backup, with nothing but where they
     /// are empty. In `dir` it leaves the note that says so.
     #[allow(clippy::too_many_arguments)]
@@ -235,8 +253,6 @@ impl Manager {
             if isolated {
                 Self::isolate(vm);
             }
-            // It is another machine, and it has to start now: nobody has accepted them for it.
-            vm.settings.folders = None;
             Ok(())
         }).await?;
         if start {
@@ -252,7 +268,13 @@ impl Manager {
         let mut vm = self.machine_in(&b, new_address)?;
         let dir = self.building()?;
         change(&mut vm, &dir.0)?;
+        let locations = match site {
+            // In a disaster it is not refused: it can be moved there later, without stopping.
+            Some(_) => (0..vm.disks.len()).map(|i| self.location_as(i, &vm, &locations).filter(|l| !self.is_replicated_location(l))).collect(),
+            None => locations,
+        };
         storage::check_choice(&locations, vm.disks.len())?;
+        self.require_arrival(&vm, &locations, &(0..vm.disks.len()).collect::<Vec<_>>())?;
         let mut files = vec![];
         self.promise_disks(&dir.0, readers, repo, &b, &mut vm, &locations, &[], &mut files).await?;
         if let Some(s) = site {
@@ -461,7 +483,7 @@ impl Manager {
         struct Area {
             present: bool,
         }
-        let file = json!({ "driver": storage::driver_of(disk), "filename": disk.to_string_lossy() });
+        let file = storage::file_of(disk, None);
         let image = format!("json:{}", json!({ "driver": "qcow2", "backing": null, "file": file }));
         let out = qemu::img(&self.tools, ["map", "-U", "--output=json", &image]).await?;
         let all = serde_json::from_str::<Vec<Area>>(&out)?;
@@ -571,7 +593,7 @@ impl Manager {
         for i in &note.left {
             let path = self.disk_file(vm, *i).map_err(|e| anyhow::anyhow!(e.message))?;
             h.exec("blockdev-add", behind[*i].clone()).await?;
-            let file = json!({ "driver": storage::driver_of(&path), "filename": path.to_string_lossy() });
+            let file = storage::file_of(&path, None);
             h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": format!("image{i}"), "file": file, "backing": node(*i) }))).await?;
         }
         Ok(h)
@@ -940,7 +962,7 @@ mod tests {
         assert!(start.elapsed() > Duration::from_secs(15), "it waits before it gives up");
         let e = m.entry(id).unwrap();
         m.refresh(&e).await;
-        let said = e.problem.lock().unwrap().as_ref().unwrap().text.clone();
+        let said = e.problem.lock().unwrap().clone().unwrap();
         println!("{said}");
         assert!(said.contains("still running from its backup, which cannot be read now") && said.contains("goes on by itself"), "{said}");
 

@@ -15,7 +15,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -48,7 +48,8 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
     let vms = serde_json::to_value(app.manager.list())?;
     let vms: Vec<Value> = vms.as_array().into_iter().flatten().map(|v| machine(v, &tasks)).collect();
     let mut stores: Vec<Value> = space("machines", app.manager.data.clone()).into_iter().collect();
-    stores.extend(app.manager.storage_seen().iter().filter_map(location));
+    let copies = app.manager.copies_now().await;
+    stores.extend(app.manager.storage_seen().iter().filter_map(|l| location(l, &copies)));
     let (backups, error) = match backups(&app, &pending).await {
         Ok((b, drive)) => {
             stores.extend(drive);
@@ -64,9 +65,9 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
 }
 
 /// One that is not there has no space, but it has a reason.
-fn location(l: &Value) -> Option<Value> {
+fn location(l: &Value, copies: &HashMap<String, Value>) -> Option<Value> {
     let n = |k: &str| l[k].as_u64().unwrap_or(0);
-    Some(json!({ "name": format!("location-{}", l["name"].as_str()?), "total": n("total"), "free": n("free"), "problem": l["problem"] }))
+    Some(json!({ "name": format!("location-{}", l["name"].as_str()?), "total": n("total"), "free": n("free"), "problem": l["problem"], "copies": copies.get(l["name"].as_str()?) }))
 }
 
 fn machine(v: &Value, tasks: &[Task]) -> Value {

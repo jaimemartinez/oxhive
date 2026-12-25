@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub trait Disk: Send {
@@ -19,6 +21,10 @@ pub trait Disk: Send {
     /// Settles file creations and removals.
     fn sync_dir(&mut self) -> io::Result<()>;
     fn random(&mut self) -> io::Result<u64>;
+    /// Free bytes, if known. Running out for real takes the engine out of service.
+    fn free(&mut self) -> u64 {
+        u64::MAX
+    }
 }
 
 const MAX_READERS: usize = 32;
@@ -26,7 +32,9 @@ const MAX_READERS: usize = 32;
 /// A real directory, locked so that two processes cannot use it.
 pub struct FileDisk {
     dir: PathBuf,
-    writer: Option<(String, File)>,
+    /// The last two used, the latest at the end: a segment and what says how much of it is confirmed.
+    /// An error of the drive is only told to who had the file open.
+    writers: Vec<(String, File)>,
     readers: BTreeMap<String, File>,
     _lock: File,
 }
@@ -46,7 +54,7 @@ impl FileDisk {
         }
         let lock = File::create(dir.join("lock"))?;
         lock.try_lock().map_err(|_| io::Error::other("another process is already using this data directory"))?;
-        Ok(Self { dir: dir.into(), writer: None, readers: BTreeMap::new(), _lock: lock })
+        Ok(Self { dir: dir.into(), writers: Vec::new(), readers: BTreeMap::new(), _lock: lock })
     }
 
     fn reader(&mut self, name: &str) -> io::Result<&mut File> {
@@ -60,11 +68,19 @@ impl FileDisk {
     }
 
     fn writer(&mut self, name: &str) -> io::Result<&mut File> {
-        if self.writer.as_ref().is_none_or(|(n, _)| n != name) {
-            let f = OpenOptions::new().read(true).write(true).open(self.dir.join(name))?;
-            self.writer = Some((name.into(), f));
+        let w = match self.writers.iter().position(|(n, _)| n == name) {
+            Some(i) => self.writers.remove(i),
+            None => (name.into(), OpenOptions::new().read(true).write(true).open(self.dir.join(name))?),
+        };
+        Ok(self.keep(w))
+    }
+
+    fn keep(&mut self, w: (String, File)) -> &mut File {
+        if self.writers.len() == 2 {
+            self.writers.remove(0);
         }
-        Ok(&mut self.writer.as_mut().expect("just assigned").1)
+        self.writers.push(w);
+        &mut self.writers.last_mut().expect("just added").1
     }
 }
 
@@ -83,13 +99,18 @@ impl Disk for FileDisk {
 
     fn read(&mut self, name: &str, off: u64, buf: &mut [u8]) -> io::Result<()> {
         let f = self.reader(name)?;
-        f.seek(SeekFrom::Start(off))?;
-        f.read_exact(buf)
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::read_exact_at(f, buf, off);
+        #[cfg(not(unix))]
+        {
+            f.seek(SeekFrom::Start(off))?;
+            f.read_exact(buf)
+        }
     }
 
     fn create(&mut self, name: &str) -> io::Result<()> {
         let f = OpenOptions::new().read(true).write(true).create_new(true).open(self.dir.join(name))?;
-        self.writer = Some((name.into(), f));
+        self.keep((name.into(), f));
         Ok(())
     }
 
@@ -104,12 +125,13 @@ impl Disk for FileDisk {
     }
 
     fn sync(&mut self, name: &str) -> io::Result<()> {
-        self.writer(name)?.sync_all()
+        // Includes the length, which is all that matters besides the data.
+        self.writer(name)?.sync_data()
     }
 
     fn remove(&mut self, name: &str) -> io::Result<()> {
         self.readers.remove(name);
-        self.writer.take_if(|(n, _)| n == name);
+        self.writers.retain(|(n, _)| n != name);
         std::fs::remove_file(self.dir.join(name))
     }
 
@@ -119,6 +141,11 @@ impl Disk for FileDisk {
 
     fn random(&mut self) -> io::Result<u64> {
         crate::random()
+    }
+
+    #[cfg(unix)]
+    fn free(&mut self) -> u64 {
+        rustix::fs::statvfs(&self.dir).map_or(u64::MAX, |s| s.f_bavail.saturating_mul(s.f_frsize))
     }
 }
 

@@ -120,7 +120,7 @@ impl Core {
             self.ask_moves(now);
         }
         // A node that is gone cannot end its own maintenance.
-        if self.coordinates(now) {
+        if self.holds(COORDINATOR, now).is_some() {
             let ending = self.maintenance.iter().filter(|(_, (m, _))| m.phase == Phase::Ending).map(|(n, _)| *n);
             for n in ending.collect::<Vec<_>>() {
                 if n != me && !self.alive(n, now) {
@@ -180,11 +180,6 @@ impl Core {
             return;
         }
         if let Some((id, since)) = self.stepping {
-            // Until its record is read again it seems to go on here. If the next one were sent now, this one,
-            // already off, could have to wait for it: the order of start is not the one of leaving.
-            if !self.read_since_written(&machine_key(id)) {
-                return;
-            }
             let off = !self.running_here().any(|l| l.id == id && !self.is_other(l));
             let waiting = off && self.machines.get(&id).is_some_and(|(m, _)| m.wanted == Wanted::Running && !m.gave_up && m.running.is_none());
             if waiting && now < since + STEP_PATIENCE {
@@ -251,8 +246,7 @@ impl Core {
             return;
         }
         let own = self.holds(&machine_key(id), now).map(|o| o.epoch);
-        let me = self.me();
-        let (here, there) = (self.name(me), self.name(to));
+        let (here, there) = (self.name(self.me()), self.name(to));
         let still_armed = weak!(self, MoveWhileArmed);
         match step.how {
             How::Live => {
@@ -284,7 +278,7 @@ impl Core {
             How::Restart => {
                 let sent = self.change(id, now, |m| {
                     m.excuse();
-                    (m.target, m.claim, m.running, m.left) = (Some(to), None, None, Some(Left { node: me, to: Some(to) }));
+                    (m.target, m.claim, m.running) = (Some(to), None, None);
                     m.note = format!("restarted on {there} because {here} enters maintenance");
                 });
                 if sent {

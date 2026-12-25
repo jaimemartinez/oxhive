@@ -136,20 +136,19 @@ network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM
 `oxhive.service` can use the devices of LVM and ZFS that belong to its user, which are only those that
 `oxhive-volumes` gives it.
 
-`oxhive-folders` lets machines see [folders of the node](../docs/FOLDERS.md). It is **not enabled**, and
-does not start without `/etc/oxhive/folders.toml`; it needs the package `virtiofsd`. It runs as root without
-network, with `CAP_SYS_ADMIN` to leave each `virtiofsd` alone with its folder and without root.
+`oxhive-store` keeps the disks of [replicated locations](../docs/REPLICATED.md). It runs from the start,
+as the same user as Oxhive and without capabilities, but does nothing and listens to nobody until this
+node is in a location. Then the other nodes reach it at TCP port 14793, which has to be open between them;
+only paired nodes get in, always encrypted. It can write in any drive outside `/home` where a folder
+belongs to `oxhive`. Restarting it makes the machines with replicated disks wait for a moment.
+It tells systemd all the time that it works. If it hangs, systemd kills it after 5 seconds and starts it
+again, and it is never given up however many times it fails.
 
 `oxhive-node` reads the [health of the drives](../docs/DRIVES.md) and the messages of the services with
 root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
 drives to read. `sudo systemctl disable --now oxhive-node` turns it off, and then the health of the drives is
 shown as not known. NVMe drives need nothing else; the rest, `smartmontools`, which is recommended.
 `sudo /usr/lib/oxhive/oxhive-node drives` shows the same in a terminal.
-
-`oxhive-shares` connects the [network drives](../docs/STORAGE.md#network-drives-from-the-page) that are added from the page. It
-is enabled on install and does nothing until there is one. It runs as root, because only root can mount, and what
-it mounts is seen by the whole node, in `/var/lib/oxhive-shares/at`. Passwords of SMB are in `private/shares.json` beside it, only for
-root and not encrypted. `sudo systemctl disable --now oxhive-shares` turns it off; what was connected stays until the next restart.
 
 `oxhive-update` changes the version when it is asked from the [page of updates](../docs/UPDATES.md). It installs
 packages, so it is root without limits, and it only takes what was signed by a key in
@@ -182,7 +181,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-store.service oxhive-box.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

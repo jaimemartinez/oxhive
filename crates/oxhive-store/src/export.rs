@@ -1,4 +1,38 @@
-//! What is behind a disk that QEMU sees.
+//! A disk in use: its blocks are spread over several volumes, each with its writer in a thread,
+//! so that many requests advance at once. A request that cannot be done now is tried again until
+//! it can: the guest waits, it does not get an error.
+
+use crate::BLOCK;
+use crate::proto::{Lease, NodeId, Request, Response, Transport, farewell};
+use crate::replica::{MAX_EMPTY, MAX_ITEMS};
+use crate::writer::{Error, Status, Writer};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Volumes per disk, and consecutive blocks that go to the same one.
+pub const SHARDS: u64 = 8;
+const STRIPE: u64 = 64;
+/// Maintenance is looked at this often even with the guest writing without pause.
+const TICK: Duration = Duration::from_millis(5);
+const CALM: Duration = Duration::from_millis(200);
+
+/// Volume number of a part of a disk.
+pub fn volume(disk: u64, shard: u64) -> u64 {
+    disk << 16 | shard
+}
+
+/// Size in blocks of each part.
+pub fn shard_blocks(blocks: u64) -> u64 {
+    blocks.div_ceil(STRIPE * SHARDS) * STRIPE
+}
+
+fn place(block: u64) -> (usize, u64) {
+    let stripe = block / STRIPE;
+    ((stripe % SHARDS) as usize, stripe / SHARDS * STRIPE + block % STRIPE)
+}
 
 /// How a request of the guest ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +47,43 @@ pub enum Outcome {
 
 pub type Finish = Box<dyn FnOnce(Outcome, Vec<u8>) + Send>;
 
+/// A request of the guest while its parts are being done.
+struct Whole {
+    left: AtomicUsize,
+    result: Mutex<(Outcome, Vec<u8>)>,
+    finish: Mutex<Option<Finish>>,
+}
+
+impl Whole {
+    fn part(&self, outcome: Outcome) {
+        if outcome != Outcome::Done {
+            lock(&self.result).0 = outcome;
+        }
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(f) = lock(&self.finish).take()
+        {
+            let (outcome, data) = std::mem::replace(&mut *lock(&self.result), (outcome, Vec::new()));
+            f(outcome, data);
+        }
+    }
+}
+
+enum What {
+    /// Where each block goes in the answer.
+    Read(Vec<(u64, usize)>),
+    Write(Vec<(u64, Vec<u8>)>),
+    Zero(std::ops::Range<u64>),
+}
+
+struct Op {
+    what: What,
+    whole: Arc<Whole>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// What QEMU has at the other end of a connection.
 pub trait Served: Send + Sync {
     fn blocks(&self) -> u64;
@@ -20,4 +91,336 @@ pub trait Served: Send + Sync {
     fn write(&self, block: u64, data: &[u8], finish: Finish);
     /// Leaves a range as if it had never been written.
     fn zero(&self, block: u64, count: u64, finish: Finish);
+}
+
+pub struct Export {
+    pub blocks: u64,
+    shards: Vec<Mutex<Sender<Op>>>,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    status: Vec<Mutex<Option<Status>>>,
+    /// Another writer took it, or it was closed.
+    gone: AtomicBool,
+    /// Requests that are being tried again because the disk is stopped.
+    stuck: AtomicUsize,
+    /// Still running.
+    alive: AtomicUsize,
+}
+
+impl Export {
+    /// Takes all the parts. If one of them cannot be had, none is kept.
+    /// Nodes that take long are waited for up to `patience`: beginning again would lose what they did.
+    pub fn open<T: Transport + Send + 'static>(blocks: u64, writers: Vec<Writer<T>>, me: NodeId, slots: Vec<NodeId>, patience: Duration) -> Result<Arc<Self>, Error> {
+        let mut threads = Vec::new();
+        for mut w in writers {
+            threads.push(std::thread::spawn(move || {
+                // Whoever was there may be answering its last requests.
+                let start = Instant::now();
+                loop {
+                    let r = w.take();
+                    if !matches!(r, Err(Error::NoQuorum(_) | Error::Unconfirmed)) || start.elapsed() > patience {
+                        return (w, r);
+                    }
+                }
+            }));
+        }
+        let mut ready = Vec::new();
+        let mut failed = None;
+        for t in threads {
+            match t.join() {
+                Ok((w, Ok(()))) => ready.push(w),
+                Ok((w, Err(e))) => {
+                    ready.push(w);
+                    // That another one has it explains more than anything else.
+                    if !matches!(failed, Some(Error::Fenced(_))) {
+                        failed = Some(e);
+                    }
+                }
+                Err(_) => failed = Some(Error::Invalid("internal error".into())),
+            }
+        }
+        if let Some(e) = failed {
+            ready.iter_mut().for_each(|w| leave(w, me, &slots, false));
+            return Err(e);
+        }
+        let shared = Arc::new(Shared { status: ready.iter().map(|w| Mutex::new(Some(w.status()))).collect(), gone: AtomicBool::new(false), stuck: AtomicUsize::new(0), alive: AtomicUsize::new(ready.len()) });
+        let shards = ready.into_iter().enumerate().map(|(i, w)| {
+            let (tx, rx) = channel();
+            let (shared, slots) = (shared.clone(), slots.clone());
+            std::thread::spawn(move || {
+                Shard { w, i, shared: shared.clone(), told: None }.run(rx, me, &slots);
+                shared.alive.fetch_sub(1, Ordering::AcqRel);
+            });
+            Mutex::new(tx)
+        });
+        Ok(Arc::new(Self { blocks, shards: shards.collect(), shared }))
+    }
+
+    fn submit(&self, parts: Vec<Option<What>>, answer: usize, finish: Finish) {
+        let count = parts.iter().flatten().count();
+        let whole = Arc::new(Whole { left: AtomicUsize::new(count + 1), result: Mutex::new((Outcome::Done, vec![0; answer])), finish: Mutex::new(Some(finish)) });
+        for (i, what) in parts.into_iter().enumerate() {
+            if let Some(what) = what {
+                let op = Op { what, whole: whole.clone() };
+                if let Err(e) = lock(&self.shards[i]).send(op) {
+                    e.0.whole.part(Outcome::Gone);
+                }
+            }
+        }
+        whole.part(Outcome::Done);
+    }
+
+    /// Lets go of it. Whatever is still being done ends as `Gone`.
+    pub fn close(&self) {
+        self.shared.gone.store(true, Ordering::Release);
+    }
+
+    pub fn gone(&self) -> bool {
+        self.shared.gone.load(Ordering::Acquire)
+    }
+
+    pub fn finished(&self) -> bool {
+        self.shared.alive.load(Ordering::Acquire) == 0
+    }
+
+    /// The guest is waiting for something that cannot be done now.
+    pub fn stuck(&self) -> bool {
+        self.shared.stuck.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn status(&self) -> Vec<Status> {
+        self.shared.status.iter().filter_map(|s| lock(s).clone()).collect()
+    }
+}
+
+impl Served for Export {
+    fn blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    fn read(&self, block: u64, count: usize, finish: Finish) {
+        let mut parts: Vec<Option<What>> = (0..SHARDS).map(|_| None).collect();
+        for i in 0..count {
+            let (s, b) = place(block + i as u64);
+            match parts[s].get_or_insert_with(|| What::Read(Vec::new())) {
+                What::Read(list) => list.push((b, i)),
+                _ => unreachable!("they are all reads"),
+            }
+        }
+        self.submit(parts, count * BLOCK, finish);
+    }
+
+    fn write(&self, block: u64, data: &[u8], finish: Finish) {
+        let mut parts: Vec<Option<What>> = (0..SHARDS).map(|_| None).collect();
+        for (i, d) in data.chunks(BLOCK).enumerate() {
+            let (s, b) = place(block + i as u64);
+            match parts[s].get_or_insert_with(|| What::Write(Vec::new())) {
+                What::Write(list) => list.push((b, d.to_vec())),
+                _ => unreachable!("they are all writes"),
+            }
+        }
+        self.submit(parts, 0, finish);
+    }
+
+    fn zero(&self, block: u64, count: u64, finish: Finish) {
+        let mut parts: Vec<Option<What>> = (0..SHARDS).map(|_| None).collect();
+        let mut at = block;
+        while at < block + count {
+            let end = ((at / STRIPE + 1) * STRIPE).min(block + count);
+            let (s, b) = place(at);
+            let to = b + (end - at);
+            // What falls in between, if anything, belongs to the same range.
+            match parts[s].get_or_insert(What::Zero(b..to)) {
+                What::Zero(r) => r.end = to,
+                _ => unreachable!("they are all ranges"),
+            }
+            at = end;
+        }
+        self.submit(parts, 0, finish);
+    }
+}
+
+/// Tells the replicas that nobody has it, so that another node can take it without asking.
+fn leave<T: Transport>(w: &mut Writer<T>, me: NodeId, slots: &[NodeId], complete: bool) {
+    let Some((vol, blocks, epoch)) = w.farewell() else { return };
+    let nonce = farewell(me, crate::random().unwrap_or(0), complete);
+    for n in slots {
+        w.net().send(*n, 0, Lease { vol, epoch, nonce }, Request::Prepare { blocks, guard: None });
+    }
+    // They are sent by others, but whoever closes wants to know that they arrived.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut left: BTreeSet<NodeId> = slots.iter().copied().filter(|n| w.net().reachable(*n)).collect();
+    while !left.is_empty() && Instant::now() < deadline {
+        if let Some((n, 0, Response::Ok(_) | Response::Fenced { .. } | Response::Failed(_) | Response::NoSpace)) = w.net().recv(Duration::from_millis(50)) {
+            left.remove(&n);
+        }
+    }
+}
+
+struct Shard<T> {
+    w: Writer<T>,
+    i: usize,
+    shared: Arc<Shared>,
+    told: Option<Instant>,
+}
+
+impl<T: Transport> Shard<T> {
+    fn run(mut self, rx: Receiver<Op>, me: NodeId, slots: &[NodeId]) {
+        let mut held: Option<Op> = None;
+        let (mut ticked, mut busy) = (Instant::now(), true);
+        while !self.shared.gone.load(Ordering::Acquire) {
+            let first = match held.take() {
+                Some(op) => Some(op),
+                None => match rx.recv_timeout(if busy { Duration::from_millis(1) } else { CALM / 4 }) {
+                    Ok(op) => Some(op),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+            };
+            match first {
+                Some(op) => held = self.batch(op, &rx),
+                None => ticked -= TICK,
+            }
+            if ticked.elapsed() >= TICK && !self.shared.gone.load(Ordering::Acquire) {
+                ticked = Instant::now();
+                match self.w.tick() {
+                    Ok(b) => busy = b,
+                    Err(e) => {
+                        busy = false;
+                        self.failed(&e);
+                    }
+                }
+                self.tell(false);
+            }
+        }
+        self.shared.gone.store(true, Ordering::Release);
+        held.into_iter().chain(rx.try_iter()).for_each(|op| op.whole.part(Outcome::Gone));
+        let complete = self.w.whole();
+        leave(&mut self.w, me, slots, complete);
+        // What arrived meanwhile.
+        rx.try_iter().for_each(|op| op.whole.part(Outcome::Gone));
+    }
+
+    fn tell(&mut self, now: bool) {
+        if now || self.told.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            self.told = Some(Instant::now());
+            *lock(&self.shared.status[self.i]) = Some(self.w.status());
+        }
+    }
+
+    fn failed(&mut self, e: &Error) {
+        if let Error::Fenced(_) = e {
+            self.shared.gone.store(true, Ordering::Release);
+        }
+        self.tell(true);
+    }
+
+    /// Does together the requests of the same kind that are waiting. Returns the first one that
+    /// does not go with them.
+    fn batch(&mut self, first: Op, rx: &Receiver<Op>) -> Option<Op> {
+        let (mut ops, mut count, mut held) = (vec![first], 0, None);
+        let size = |w: &What| match w {
+            What::Read(l) => l.len(),
+            What::Write(l) => l.len(),
+            What::Zero(_) => usize::MAX / 2,
+        };
+        count += size(&ops[0].what);
+        let mut blocks: BTreeSet<u64> = if let What::Write(l) = &ops[0].what { l.iter().map(|b| b.0).collect() } else { BTreeSet::new() };
+        while count < MAX_ITEMS {
+            let op = match rx.try_recv() {
+                Ok(op) => op,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            };
+            let goes = count + size(&op.what) <= MAX_ITEMS
+                && match (&ops[0].what, &op.what) {
+                    (What::Read(_), What::Read(_)) => true,
+                    // Each block once.
+                    (What::Write(_), What::Write(l)) => l.iter().all(|b| !blocks.contains(&b.0)),
+                    _ => false,
+                };
+            if !goes {
+                held = Some(op);
+                break;
+            }
+            count += size(&op.what);
+            if let What::Write(l) = &op.what {
+                blocks.extend(l.iter().map(|b| b.0));
+            }
+            ops.push(op);
+        }
+        let outcome = match &ops[0].what {
+            What::Read(_) => {
+                self.read(&ops);
+                return held;
+            }
+            What::Write(_) => {
+                let all: Vec<(u64, Vec<u8>)> = ops.iter_mut().flat_map(|o| if let What::Write(l) = &mut o.what { std::mem::take(l) } else { Vec::new() }).collect();
+                all.chunks(MAX_ITEMS).map(|c| self.insist(|w| w.write_many(c.to_vec()))).find_map(Result::err)
+            }
+            What::Zero(r) => {
+                let all = self.w.written(r.clone());
+                all.chunks(MAX_EMPTY).map(|c| self.insist(|w| w.write_many(c.iter().map(|b| (*b, Vec::new())).collect()))).find_map(Result::err)
+            }
+        };
+        ops.iter().for_each(|o| o.whole.part(outcome.unwrap_or(Outcome::Done)));
+        held
+    }
+
+    fn read(&mut self, ops: &[Op]) {
+        // Request, place in its answer and block.
+        let all: Vec<(usize, usize, u64)> = ops.iter().enumerate().flat_map(|(i, o)| if let What::Read(l) = &o.what { l.iter().map(|(b, at)| (i, *at, *b)).collect() } else { Vec::new() }).collect();
+        let mut outcomes = vec![Outcome::Done; ops.len()];
+        for part in all.chunks(MAX_ITEMS) {
+            let blocks: Vec<u64> = part.iter().map(|p| p.2).collect();
+            let found = match self.insist(|w| w.read_many(&blocks)) {
+                Err(Outcome::Lost) => blocks.iter().map(|b| self.insist(|w| w.read_many(&[*b])).map(|mut d| d.remove(0))).collect(),
+                Err(e) => vec![Err(e); blocks.len()],
+                Ok(d) => d.into_iter().map(Ok).collect::<Vec<_>>(),
+            };
+            for ((i, at, _), d) in part.iter().zip(found) {
+                match d {
+                    Ok(d) if d.is_empty() => {}
+                    Ok(d) => lock(&ops[*i].whole.result).1[at * BLOCK..(at + 1) * BLOCK].copy_from_slice(&d),
+                    Err(e) => outcomes[*i] = e,
+                }
+            }
+        }
+        ops.iter().zip(outcomes).for_each(|(o, r)| o.whole.part(r));
+    }
+
+    /// Tries until it is done, the disk is not ours or there is nothing to wait for.
+    fn insist<R>(&mut self, f: impl Fn(&mut Writer<T>) -> Result<R, Error>) -> Result<R, Outcome> {
+        let mut stuck = false;
+        let r = loop {
+            if self.shared.gone.load(Ordering::Acquire) {
+                break Err(Outcome::Gone);
+            }
+            let e = match f(&mut self.w) {
+                Ok(r) => break Ok(r),
+                Err(e) => e,
+            };
+            self.failed(&e);
+            match e {
+                Error::Fenced(_) => break Err(Outcome::Gone),
+                Error::NoSpace => break Err(Outcome::NoSpace),
+                Error::Unreadable(_) | Error::Invalid(_) => break Err(Outcome::Lost),
+                Error::NoQuorum(_) | Error::Unconfirmed | Error::Forgotten(_) => {}
+            }
+            if !std::mem::replace(&mut stuck, true) {
+                eprintln!("Disk {:012x}, part {}: whoever uses it waits: {e}", self.w.vol() >> 16, self.w.vol() & 0xffff);
+                self.shared.stuck.fetch_add(1, Ordering::Relaxed);
+            }
+            // Without this nobody would come back in.
+            if let Err(e) = self.w.tick() {
+                self.failed(&e);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if stuck {
+            self.shared.stuck.fetch_sub(1, Ordering::Relaxed);
+        }
+        r
+    }
 }

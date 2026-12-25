@@ -9,8 +9,7 @@ use crate::auth::{Auth, Login, SESSION_SECS, Second};
 use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
-use crate::manager::door;
-use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
+use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
@@ -123,8 +122,11 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/move/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_disk_move(id).map(|_| StatusCode::NO_CONTENT)))
         .route("/storage", get(users_api::storage).post(add_location))
         .route("/storage/pools", get(async |State(a): State<App>| a.manager.pools().await.map(Json)))
+        .route("/storage/replicated", get(async |State(a): State<App>| a.manager.replicated_page().await.map(Json)).post(join_replicated))
+        .route("/storage/replicated/{name}", delete(leave_replicated))
+        .route("/storage/replicated/{name}/disks/{volume}", delete(delete_replicated))
+        .route("/storage/replicated/{name}/disks/{volume}/go-on", post(go_on_replicated))
         .route("/storage/{name}", delete(remove_location))
-        .route("/storage/{name}/safe-writes", put(set_safe_writes))
         .route("/storage/{name}/unused/{volume}", delete(delete_unused))
         .route("/vms/{id}/snapshots", get(list_snapshots).post(create_snapshot))
         .route("/vms/{id}/snapshots/{name}", delete(delete_snapshot))
@@ -228,10 +230,8 @@ pub fn router(app: App) -> Router {
         .merge(watch::bridge())
         .merge(advice::bridge())
         .merge(ha_api::bridge())
-        .merge(crate::folders_api::bridge())
         .merge(crate::care::bridge())
         .merge(crate::downloads::bridge())
-        .merge(crate::manager::shares::bridge())
         .merge(crate::logs::bridge())
         .merge(crate::updates::bridge())
         .merge(crate::vpn_api::bridge())
@@ -291,6 +291,7 @@ pub fn router(app: App) -> Router {
         .route("/guest.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/guest.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
         .route("/storage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/storage.js"))))
+        .route("/replicated.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/replicated.js"))))
         .route("/advice.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/advice.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
@@ -316,7 +317,6 @@ pub fn router(app: App) -> Router {
         .route("/screen.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/screen.css"))))
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
-        .route("/folders.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/folders.js"))))
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
@@ -517,7 +517,13 @@ async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): J
 
 /// It gets back the cards that it had, so whoever asks has to be able to use those networks.
 async fn connect(State(app): State<App>, Path(id): Path<u32>) -> Result<StatusCode> {
-    app.manager.view(id)?;
+    let now = app.manager.view(id)?;
+    if let Some(cards) = now.isolated() {
+        let mut then = now.settings().clone();
+        then.networks = cards.clone();
+        networks::check_protection(now.settings(), &then)?;
+        users_api::check_networks(&[now.settings()], &then)?;
+    }
     app.manager.connect_isolated(id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -803,7 +809,8 @@ struct NewVm {
 
 async fn create_vm(State(app): State<App>, Json(mut b): Json<NewVm>) -> Result<Accepted> {
     b.settings.validate()?;
-    door::settings(None, &mut b.settings)?;
+    users_api::check_networks(&[], &b.settings)?;
+    users_api::check_resources(None, &mut b.settings)?;
     users_api::check_disks(&b.disks)?;
     let (bound, step) = (Bound::new_machine(&app, b.id, &b.settings)?, Step::Create(Size::new(&b.settings, &b.disks)));
     bound.check(step)?;
@@ -883,9 +890,10 @@ enum UpdateAt {
 
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(mut s): Json<Settings>) -> Result<Accepted> {
     let now = app.manager.view(id)?;
-    door::settings(Some(now.settings()), &mut s)?;
+    networks::check_protection(now.settings(), &s)?;
     s.validate()?;
-    app.manager.check_same_folders(id, &s)?;
+    users_api::check_networks(&[now.settings()], &s)?;
+    users_api::check_resources(now.settings().resources, &mut s)?;
     let (bound, step) = (Bound::on(&app, id), Step::settings(&s));
     bound.check_tags(&s.tags)?;
     bound.check(step)?;
@@ -915,9 +923,10 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
     }))
 }
 
-async fn check_changes(State(app): State<App>, Path(id): Path<u32>, Json(mut s): Json<Settings>) -> Result<Json<Value>> {
+async fn check_changes(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Json<Value>> {
     let now = app.manager.view(id)?;
-    door::settings(Some(now.settings()), &mut s)?;
+    networks::check_protection(now.settings(), &s)?;
+    users_api::check_networks(&[now.settings()], &s)?;
     app.manager.preview(id, s).await.map(Json)
 }
 
@@ -1088,14 +1097,67 @@ async fn remove_location(State(app): State<App>, Path(name): Path<String>) -> Ac
     app.run(&action, None, |m| async move { m.remove_location(&name).await })
 }
 
+/// A location kept in several nodes. Each of them gets the same, except for what it provides.
 #[derive(Deserialize)]
-struct SafeWritesAnswer {
-    answer: SafeWrites,
+#[serde(deny_unknown_fields)]
+struct NewReplicated {
+    /// Random, chosen by whoever creates it.
+    id: String,
+    name: String,
+    /// Grows with each change of its nodes.
+    rev: u64,
+    members: Vec<ReplicatedNode>,
+    /// How many nodes can fail without stopping the disks that do not say otherwise.
+    failures: u32,
+    /// Where this node keeps its part: one of its locations that is a folder, or null for the data
+    /// folder. Only counts when it joins, like the space, which it needs then.
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    capacity_mib: Option<u64>,
 }
 
-async fn set_safe_writes(State(app): State<App>, Path(name): Path<String>, Json(b): Json<SafeWritesAnswer>) -> Result<StatusCode> {
-    app.manager.set_safe_writes(&name, b.answer)?;
-    Ok(StatusCode::NO_CONTENT)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplicatedNode {
+    /// Its number in the location, from 1 to 255.
+    slot: u32,
+    fingerprint: String,
+    name: String,
+    /// Where its store listens, as host:port.
+    address: String,
+    /// It votes but keeps no data.
+    #[serde(default)]
+    witness: bool,
+    /// It takes the place of another one, whose data it does not have.
+    #[serde(default)]
+    replaced: bool,
+    /// The rack, room or building that would fail with it. The copies of a disk go to different ones.
+    #[serde(default)]
+    place: String,
+}
+
+async fn join_replicated(State(app): State<App>, Json(b): Json<NewReplicated>) -> Accepted {
+    use oxhive_store::api::{Member, Pool};
+    let action = format!("join replicated location {}", b.name.escape_debug());
+    let members = b.members.into_iter().map(|m| Member { slot: m.slot, fingerprint: m.fingerprint, name: m.name, address: m.address, witness: m.witness, replaced: m.replaced, place: m.place }).collect();
+    let pool = Pool { id: b.id, name: b.name, rev: b.rev, members, failures: b.failures };
+    app.run(&action, None, |m| async move { m.join_replicated(pool, b.location.as_deref(), b.capacity_mib).await })
+}
+
+async fn leave_replicated(State(app): State<App>, Path(name): Path<String>) -> Accepted {
+    let action = format!("leave replicated location {}", name.escape_debug());
+    app.run(&action, None, |m| async move { m.leave_replicated(&name).await })
+}
+
+async fn go_on_replicated(State(app): State<App>, Path((name, volume)): Path<(String, String)>) -> Accepted {
+    let action = format!("go on with replicated disk {}", volume.escape_debug());
+    app.run(&action, None, |m| async move { m.go_on_replicated(&name, &volume).await })
+}
+
+async fn delete_replicated(State(app): State<App>, Path((name, volume)): Path<(String, String)>) -> Accepted {
+    let action = format!("delete replicated disk {}", volume.escape_debug());
+    app.run(&action, None, |m| async move { m.delete_replicated(&name, &volume).await })
 }
 
 async fn delete_unused(State(app): State<App>, Path((name, volume)): Path<(String, String)>) -> Accepted {

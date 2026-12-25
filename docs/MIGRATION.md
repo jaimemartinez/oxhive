@@ -37,14 +37,16 @@ target `received`, the source `handed-over`, the target `owned`.
 
 ## Without copying the disks
 
-When all its disks are in a [location](STORAGE.md) that both nodes see, they stay where they are, whether a person
+When all its disks are in a [location](STORAGE.md) that both nodes see, or that is
+[kept on several nodes](REPLICATED.md#moving-a-running-machine), they stay where they are, whether a person
 or high availability moves the machine. The page says before starting whether they stay or are copied and, if they have
 to be, why; whoever moves it can still ask for a copy. What the page said is what is done: if the disks cannot stay any more, nothing
 moves. No disk is copied or flushed at the target, and:
 
 - The target finds the disks by the identity of the location, whatever each node calls it, and checks
   that it could write in them. A copy of the folder has the same identity, so the source also makes a file with a random name in
-  each location, and the target has to see it. A source of an earlier version does not make it, and then the identity is enough.
+  each location, and the target has to see it. A source of an earlier version does not make it, and then the identity is enough,
+  as it always is for a location kept on several nodes.
 - Both QEMU have the disks open and only one uses them. The one that waits does not touch them until it is
   told to run (`late-block-activate`), after the hand-over. The source writes everything and lets go of them
   before it sends the end of the memory, so whoever has all of the memory also has complete disks.

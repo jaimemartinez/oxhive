@@ -298,6 +298,9 @@ impl Manager {
                 d.place = now.place.clone();
             }
         }
+        if start {
+            self.require_arrival(&after, &[], &which)?;
+        }
         let (_occupied, busy) = Occupied::new(&e, Job::Restore);
         busy.total.store(b.disks.iter().enumerate().filter(|(i, d)| is_disk(&d.name) && places.iter().any(|(from, _)| from == i)).map(|(_, d)| d.size).sum(), Ordering::Relaxed);
         drop(op);

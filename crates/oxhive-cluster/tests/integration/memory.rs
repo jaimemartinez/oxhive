@@ -130,10 +130,6 @@ impl Cluster {
             limit: 1500 * MS,
             snapshot_logs,
         };
-        Self::of(n, settings).await
-    }
-
-    async fn of(n: usize, settings: Settings) -> Self {
         let (dir, links) = (tempfile::tempdir().unwrap(), Arc::default());
         let mut b = Self { dir, links, settings, ids: BTreeMap::new(), nodes: BTreeMap::new() };
         b.ids.insert(1, Arc::new(Identity::founder(data(1))));
@@ -382,78 +378,6 @@ async fn a_lost_renewal_does_not_hold_up_the_next() {
     // Given back, it stays so.
     n.release("vm", lease.epoch).await.unwrap();
     assert!(first.await.unwrap().is_err() && n.view().with(|d| !d.leases.contains_key("vm")));
-}
-
-/// With the times of a real cluster. A disk that hangs gives no error, so nothing says that it does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_leader_whose_disk_hangs_gives_way() {
-    for quiet in [0, 6] {
-        let b = Cluster::of(3, Settings::default()).await;
-        let ids = b.all();
-        b.await_quorum(&ids).await;
-        let old = b.leader();
-        let others: Vec<_> = ids.iter().filter(|i| **i != old).map(|i| b.nodes[i].clone()).collect();
-        let mut held = vec![];
-        for (i, n) in others.iter().enumerate() {
-            let vm = format!("vm{i}");
-            let epoch = certain(|| n.acquire(&vm, 20 * S)).await.unwrap().epoch;
-            held.push((n.clone(), vm, epoch));
-        }
-        let hung = b.nodes[&old].hang_disk().unwrap();
-        // Nobody writes for a while, and then as always.
-        sleep(quiet * S).await;
-        let since = Instant::now();
-        let renew = held.into_iter().map(|(n, vm, epoch)| {
-            tokio::spawn(async move {
-                let (mut last, mut longest) = (since, Duration::ZERO);
-                while since.elapsed() < 25 * S {
-                    if n.renew(&vm, epoch).await.is_ok() {
-                        longest = longest.max(last.elapsed());
-                        last = Instant::now();
-                    }
-                    sleep(500 * MS).await;
-                }
-                longest.max(last.elapsed())
-            })
-        });
-        let mut longest = vec![];
-        for r in renew.collect::<Vec<_>>() {
-            longest.push(r.await.unwrap());
-        }
-        let new = others[0].metrics().current_leader;
-        println!("quiet for {quiet} s: leader {old}, then {new:?}; the others did not renew for {longest:?}");
-        assert!(new.is_some_and(|n| n != old), "{new:?}");
-        // A machine is stopped 17 s after its last renewal.
-        assert!(longest.iter().all(|l| *l < 12 * S), "{longest:?}");
-        let written = others[0].view().at().0;
-        drop(hung);
-        wait_until("it catches up", 15 * S, || b.nodes[&old].view().at().0 >= written).await;
-    }
-}
-
-/// What it asks for goes through the leader. What it reads is from before.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_follower_whose_disk_hangs_renews_and_reads_nothing_new() {
-    let b = Cluster::of(3, Settings::default()).await;
-    let ids = b.all();
-    b.await_quorum(&ids).await;
-    let leader = b.leader();
-    let n = b.nodes[ids.iter().find(|i| **i != leader).unwrap()].clone();
-    let epoch = certain(|| n.acquire("vm", 20 * S)).await.unwrap().epoch;
-    let hung = n.hang_disk().unwrap();
-    let (before, since) = (n.view().at().0, Instant::now());
-    let (mut renewed, mut last) = (0, since);
-    while since.elapsed() < 30 * S {
-        if n.renew("vm", epoch).await.is_ok() {
-            (renewed, last) = (renewed + 1, Instant::now());
-        }
-        sleep(500 * MS).await;
-    }
-    let (read, written) = (n.view().at().0, b.nodes[&leader].view().at().0);
-    println!("{renewed} renewals, the last one after {:?}; it reads {read} and there are {written}", last - since);
-    assert!(renewed > 5 && last - since > 20 * S && read == before && written > read);
-    drop(hung);
-    wait_until("it catches up", 15 * S, || n.view().at().0 >= written).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

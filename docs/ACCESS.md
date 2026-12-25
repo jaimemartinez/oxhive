@@ -52,6 +52,10 @@ NAT and bridges go wherever the node goes, its local network included, so they n
 the same when the settings say nothing of the network, which means NAT. Creating, copying or
 restoring machines on the whole node includes using all of it.
 
+A location [kept in several nodes](REPLICATED.md) is the same one with any number of copies. Whoever may use it is told how safe its disks
+are, but not in which nodes; whoever sees the node sees the rest. Creating it, changing its nodes, leaving it and deleting
+a disk that no machine has takes an administrator of everything: it changes other nodes too, so no permission gives it.
+
 ## Backups
 
 Four permissions, because they are not the same trust:
@@ -141,8 +145,6 @@ node. A tag without limits does not let anybody create, so nothing is open by an
   do the same to every machine is not limited, and nobody else takes the tag off.
 - **Networks and storage locations are given apart**, as always. A project does not include uploading images, importing,
   copying nor restoring: those take the whole node.
-- **A new machine gets only what a change could give it.** Both, and also copies, backups and containers, go through the same check
-  (`manager/door.rs`), and it is made again when the turn of the task comes.
 - The number of the machine is not chosen by whoever creates it there, because a number that is taken would tell
   of a machine they do not see. The numbers of a project are told only to those who have something over its tag.
 - Limits are of this node. The same tag on another node has nothing to do with them.
@@ -171,22 +173,6 @@ takes them there too. With a role of one's own, other nodes are not shown.
   Knowing why somebody can do something means following it by hand. Here everything adds up, and it is explained.
 - In vSphere a permission on an object replaces the one above it, so adding one can take others away.
 - Tags or attributes that give access, but that whoever manages the machine can write.
-
-## Going back to an earlier version
-
-A version that finds in `access.json` a permission that it does not know does not read the file, and then no group and no
-role gives anything. So that file only has the permissions of its first format. All the later ones are in
-`access-later.json`, beside it, which an earlier version does not look at: there each role gives the rest, and the page says
-before going back what each one would lose.
-
-They come back with the newer version, but only if `access.json` is still, byte by byte, the one that they were written for. An earlier
-version writes it whole, and then a role that stayed cannot be told from one that was deleted and made again with the same
-name. In that case, or if `access-later.json` cannot be read, those permissions are given to nobody, the page says which roles had them
-if it is known, and a person saves each role with what it has to give. The rest of the file counts as always.
-
-`access.json` ends with a line of spaces and tabs chosen at random, so that nobody writes the same file again by chance.
-
-A new permission needs nothing for this: what is not in `FIRST`, in `access.rs`, goes to the file beside.
 
 ## If `access.json` is damaged
 
