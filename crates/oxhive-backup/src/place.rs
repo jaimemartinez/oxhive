@@ -272,7 +272,8 @@ impl Place for Folder {
             Lock::Guards => "guards.lock",
             Lock::Keys => "keys.lock",
         };
-        let f = OpenOptions::new().create(true).truncate(false).write(true).open(self.at(name))?;
+        // NFS 4 gives a shared lock only to who can read the file, and one of its own only to who can write it.
+        let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(self.at(name))?;
         match what {
             Lock::Use => f.lock_shared().context("cannot lock the repository")?,
             Lock::Guards => f.lock().context("cannot lock the protection of the backups")?,
