@@ -257,12 +257,12 @@ fn a_node_does_not_say_that_what_is_arriving_is_off() {
     let gate = s.lab.b.gate("target armed");
     s.lab.launch(s.trip());
     until("it is arriving", || *gate.here.borrow());
-    let e = s.lab.b.run(s.lab.b.m().ha_stop(VM, 9)).unwrap_err();
+    let e = s.lab.b.run(s.lab.b.m().ha_stop(VM, None, 9)).unwrap_err();
     assert!(e.message.contains("being moved"), "{}", e.message);
     gate.open.send_replace(true);
     s.lab.settled();
     // Once it is there, that order ends it as always.
-    s.lab.b.run(s.lab.b.m().ha_stop(VM, 9)).unwrap();
+    s.lab.b.run(s.lab.b.m().ha_stop(VM, None, 9)).unwrap();
     assert_eq!(s.lab.running(), 0);
 }
 

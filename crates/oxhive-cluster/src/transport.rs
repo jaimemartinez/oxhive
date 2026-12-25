@@ -1,6 +1,8 @@
 //! Messages between nodes and their glue to openraft. The transport is pluggable: Noise over TCP
 //! in production and a simulated network in tests.
 
+use crate::clock::now;
+use crate::pace::Pace;
 use crate::model::{PublicKey, Data, NodeSpec, Peer, Outcome, Types};
 use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Timeout, Unreachable};
@@ -97,13 +99,17 @@ pub trait Transport: Send + Sync + 'static {
 pub struct RaftTransport {
     pub id: u64,
     pub transport: Arc<dyn Transport>,
+    pub pace: Arc<Pace>,
+    /// For the requests for votes: a late one counts while its election lasts.
+    pub votes: Duration,
 }
 
 impl RaftNetworkFactory<Types> for RaftTransport {
     type Network = RaftChannel;
 
     async fn new_client(&mut self, target: u64, peer: &Peer) -> RaftChannel {
-        RaftChannel { id: self.id, target, channel: self.transport.channel(target, peer) }
+        let channel = self.transport.channel(target, peer);
+        RaftChannel { id: self.id, target, channel, pace: self.pace.clone(), votes: self.votes }
     }
 }
 
@@ -111,11 +117,27 @@ pub struct RaftChannel {
     id: u64,
     target: u64,
     channel: Box<dyn Channel>,
+    pace: Arc<Pace>,
+    votes: Duration,
 }
 
 impl RaftChannel {
     async fn rpc(&mut self, action: RPCTypes, p: Request, o: RPCOption) -> Result<Response, RPCError<Types>> {
-        let limit = o.soft_ttl();
+        self.within(action, p, o.soft_ttl()).await
+    }
+
+    async fn ballot(&mut self, p: Request) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        let asked = now();
+        match self.within(RPCTypes::Vote, p, self.votes).await? {
+            Response::Vote(x) => {
+                self.pace.answered(asked.until(now()));
+                Ok(x)
+            }
+            _ => unexpected(),
+        }
+    }
+
+    async fn within(&mut self, action: RPCTypes, p: Request, limit: Duration) -> Result<Response, RPCError<Types>> {
         match self.channel.call(&p, limit).await {
             Ok(Response::Error(e)) => Err(Unreachable::from_string(e).into()),
             Ok(r) => Ok(r),
@@ -145,18 +167,13 @@ impl RaftNetworkV2<Types> for RaftChannel {
         }
     }
 
-    async fn vote(&mut self, r: VoteRequest<Types>, o: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        match self.rpc(RPCTypes::Vote, Request::Vote(r), o).await? {
-            Response::Vote(x) => Ok(x),
-            _ => unexpected(),
-        }
+    async fn vote(&mut self, r: VoteRequest<Types>, _: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        self.ballot(Request::Vote(r)).await
     }
 
-    async fn pre_vote(&mut self, r: VoteRequest<Types>, o: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        match self.rpc(RPCTypes::Vote, Request::PreVote(r), o).await? {
-            Response::Vote(x) => Ok(x),
-            _ => unexpected(),
-        }
+    async fn pre_vote(&mut self, r: VoteRequest<Types>, _: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        self.pace.asks();
+        self.ballot(Request::PreVote(r)).await
     }
 
     async fn full_snapshot(

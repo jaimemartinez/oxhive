@@ -66,23 +66,25 @@ pub struct NodeRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     List,
+    /// The number may belong to another machine of the host, made meanwhile: every order says whose it is.
     CanStart { id: u32, identity: String },
     CanMove { id: u32, to: NodeRef },
     /// Starts it with a deadline that holds even if the manager and this module die.
     Start { id: u32, identity: String, epoch: u64, until: Ms },
     /// Moves the deadline, or gives one to a machine that had none, and marks it as protected.
-    Extend { id: u32, epoch: u64, until: Ms },
+    Extend { id: u32, identity: String, epoch: u64, until: Ms },
     /// Only marks it as protected and closes the epoch, if it is off. Refused if it runs.
-    Mark { id: u32, epoch: u64 },
+    Mark { id: u32, identity: String, epoch: u64 },
     /// Asks the guest to shut down. Returns at once.
-    Shutdown { id: u32 },
+    Shutdown { id: u32, identity: String },
     /// Ends it. Once it answers, it is off and nothing asked with that epoch or a lower one can start it.
-    Stop { id: u32, epoch: u64 },
+    /// If the number is another machine's, that one goes on, and the rest holds all the same.
+    Stop { id: u32, identity: String, epoch: u64 },
     /// Removes the deadline and the mark, unless it has been given a higher epoch. Of a machine
     /// that was moved, erases its trace, but only with an epoch above the one it had.
-    Free { id: u32, epoch: u64 },
+    Free { id: u32, identity: String, epoch: u64 },
     /// Moves it, running, to another node. Returns at once; refused while it has a deadline.
-    Migrate { id: u32, to: NodeRef },
+    Migrate { id: u32, identity: String, to: NodeRef },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,12 +168,12 @@ impl HttpDriver {
             Ask::CanStart { id, identity } => (id, "can-start", json!({ "identity": identity })),
             Ask::CanMove { id, to } => (id, "can-move", json!({ "to": to })),
             Ask::Start { id, identity, epoch, until } => (id, "start", json!({ "identity": identity, "epoch": epoch, "until": until })),
-            Ask::Extend { id, epoch, until } => (id, "extend", json!({ "epoch": epoch, "until": until })),
-            Ask::Mark { id, epoch } => (id, "mark", json!({ "epoch": epoch })),
-            Ask::Shutdown { id } => (id, "shutdown", json!({})),
-            Ask::Stop { id, epoch } => (id, "stop", json!({ "epoch": epoch })),
-            Ask::Free { id, epoch } => (id, "free", json!({ "epoch": epoch })),
-            Ask::Migrate { id, to } => (id, "migrate", json!({ "to": to })),
+            Ask::Extend { id, identity, epoch, until } => (id, "extend", json!({ "identity": identity, "epoch": epoch, "until": until })),
+            Ask::Mark { id, identity, epoch } => (id, "mark", json!({ "identity": identity, "epoch": epoch })),
+            Ask::Shutdown { id, identity } => (id, "shutdown", json!({ "identity": identity })),
+            Ask::Stop { id, identity, epoch } => (id, "stop", json!({ "identity": identity, "epoch": epoch })),
+            Ask::Free { id, identity, epoch } => (id, "free", json!({ "identity": identity, "epoch": epoch })),
+            Ask::Migrate { id, identity, to } => (id, "migrate", json!({ "identity": identity, "to": to })),
         };
         let path = format!("/ha/machines/{id}/{what}");
         match ask {

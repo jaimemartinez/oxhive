@@ -37,12 +37,27 @@ pub struct Record {
     pub version: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Consensus {
+    /// False when the last change was not saved in time, though there may be a majority.
+    pub saves: bool,
+}
+
+impl Default for Consensus {
+    fn default() -> Self {
+        Self { saves: true }
+    }
+}
+
 /// Everything shared, as this node knows it: it may be old, but it all comes from the same moment.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Snapshot {
     /// This node.
     pub id: u64,
     pub quorum: bool,
+    #[serde(default)]
+    pub consensus: Consensus,
     /// Last entry of the log it includes.
     pub applied: u64,
     pub nodes: Vec<NodeView>,
@@ -66,8 +81,8 @@ pub enum Say {
 pub enum Heard {
     Done,
     Snapshot(Box<Snapshot>),
-    /// `valid` is what was left when it answered.
-    Lease { epoch: u64, valid: Ms },
+    /// `lasts` counts from before asking.
+    Lease { epoch: u64, lasts: Ms },
 }
 
 pub trait Shared: Send + Sync + 'static {
@@ -97,8 +112,8 @@ impl HttpShared {
             200 if matches!(say, Say::Read) => Ok(Heard::Snapshot(serde_json::from_slice(&body).map_err(odd)?)),
             200 if matches!(say, Say::Acquire { .. } | Say::Renew { .. }) => {
                 let v: Value = serde_json::from_slice(&body).map_err(odd)?;
-                match (v["epoch"].as_u64(), v["valid_ms"].as_u64()) {
-                    (Some(epoch), Some(valid)) => Ok(Heard::Lease { epoch, valid }),
+                match (v["epoch"].as_u64(), v["duration_ms"].as_u64()) {
+                    (Some(epoch), Some(lasts)) => Ok(Heard::Lease { epoch, lasts }),
                     _ => Err(Failure::Unknown("unexpected answer from the cluster module".into())),
                 }
             }

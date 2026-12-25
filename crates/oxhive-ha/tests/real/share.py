@@ -122,12 +122,18 @@ def measure(nice):
 
         def look(n):
             lost, gaps, silent, asked = None, [], 0, 0
+            why, terms = {}, []
             while time.time() < end[0]:
                 t = time.time()
                 asked += 1
                 try:
                     v = n.ask()
                     ok = v["quorum"] and v["leader"] is not None
+                    c = v["consensus"]
+                    terms.append(c["term"])
+                    if not ok:
+                        k = "nobody is elected" if c["leader"] is None else "it leads without a majority in time" if c["state"] == "leader" else "its leader does not confirm in time"
+                        why[k] = why.get(k, 0) + 1
                 except (OSError, http.client.HTTPException, ValueError, AssertionError):
                     ok, silent = False, silent + 1
                 if not ok and lost is None:
@@ -138,7 +144,7 @@ def measure(nice):
                 time.sleep(max(0, t + 0.1 - time.time()))
             if lost is not None:
                 gaps.append(time.time() - lost)
-            out[n.name] = (gaps, silent, asked)
+            out[n.name] = (gaps, silent, asked, why, terms and terms[-1] - terms[0])
 
         end[0] = time.time() + SECONDS
         open(go, "w").close()
@@ -161,7 +167,7 @@ try:
     found()
     print(f"{os.cpu_count()} processors, {EACH} guests for each, {SECONDS} s each time", flush=True)
     for nice in (0, -10, 0, -10):
-        for name, (gaps, silent, asked) in sorted(measure(nice).items()):
-            print(f"nice {nice:>3}  {name}: without a leader {len(gaps)} times, {sum(gaps):.1f} s in all, {max(gaps, default=0):.1f} s the longest; no answer {silent} of {asked}", flush=True)
+        for name, (gaps, silent, asked, why, terms) in sorted(measure(nice).items()):
+            print(f"nice {nice:>3}  {name}: without a leader {len(gaps)} times, {sum(gaps):.1f} s in all, {max(gaps, default=0):.1f} s the longest; no answer {silent} of {asked}; {terms} new terms; times seen: {why}", flush=True)
 finally:
     shutil.rmtree(ROOT, ignore_errors=True)

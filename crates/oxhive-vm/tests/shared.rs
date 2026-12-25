@@ -356,7 +356,7 @@ async fn a_protected_machine_takes_its_card_along_without_waiting() {
         assert_eq!(epoch(n).await, (true, None));
     }
     // Whoever fails right after being told that it is protected does not leave the others in doubt.
-    a.manager.ha_extend(100, 5, soon()).await.unwrap();
+    a.manager.ha_extend(100, None, 5, soon()).await.unwrap();
     for n in [&b, &c] {
         assert_eq!(epoch(n).await, (true, Some(5)));
     }

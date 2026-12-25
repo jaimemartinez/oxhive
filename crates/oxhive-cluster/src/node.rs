@@ -1,5 +1,6 @@
 //! A cluster member: consensus, own leases, invites and quorum monitoring.
 
+use crate::pace::{Limit, Pace};
 use crate::storage::{self, View};
 use crate::identity::{INVITE_ID_LEN, Identity, Invite, random_bytes};
 use crate::model::*;
@@ -15,6 +16,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use tokio::sync::RwLock;
 use tokio::time::timeout;
 
 #[derive(Clone, Debug)]
@@ -23,7 +25,9 @@ pub struct Settings {
     pub election: (Duration, Duration),
     /// How often quorum is checked and members are reviewed.
     pub probe_interval: Duration,
-    /// Upper bound for a write. Leaves time to elect a new leader if the old one just died.
+    /// Upper bound for a write. Leaves time to elect a new leader if the old one just died. It grows
+    /// up to 8/5 of this while writes are slow: 8 s, which with a renewal every 5 s still fit in a
+    /// lease of 20 s.
     pub limit: Duration,
     /// Log entries between snapshots.
     pub snapshot_logs: u64,
@@ -42,6 +46,11 @@ impl Default for Settings {
 }
 
 const MAX_INVITES: usize = 16;
+
+/// From here on the disk is worth a warning: well below what is promised, which docs/HA.md says.
+const SLOW_DISK: Duration = Duration::from_millis(250);
+/// How long a change that was not saved is worth one, if nobody tries another.
+const UNSAVED: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -98,9 +107,25 @@ pub struct Status {
     pub leader: Option<u64>,
     pub voters: usize,
     pub failures_tolerated: usize,
+    pub consensus: Consensus,
     pub warnings: Vec<String>,
     pub nodes: Vec<NodeStatus>,
     pub leases: Vec<LeaseStatus>,
+}
+
+/// What consensus says by itself, also without quorum: it tells whether nobody is elected, or
+/// whoever is does not reach a majority in time.
+#[derive(Debug, Serialize)]
+pub struct Consensus {
+    /// It grows with each vote that was asked for.
+    pub term: u64,
+    /// `leader`, `follower`, `candidate` or `learner`.
+    pub state: String,
+    pub leader: Option<u64>,
+    /// What the disk of this node takes for each write.
+    pub disk_ms: u64,
+    /// There may be a majority that answers but does not save in time.
+    pub saves: bool,
 }
 
 /// The status with everything shared, all from the same log entry.
@@ -124,13 +149,20 @@ pub struct Node {
     view: View,
     transport: Arc<dyn Transport>,
     settings: Settings,
+    pace: Arc<Pace>,
+    /// Limits for the question of who leads and for each write.
+    probes: Limit,
+    writes: Limit,
+    /// When a write was last not confirmed in time, if none was since.
+    unsaved: Mutex<Option<Moment>>,
     quorum: Mutex<Quorum>,
     /// Why the last change of members failed. Only the leader makes them.
     refused: Mutex<Option<String>>,
     /// Local deadline of each lease held by this node.
     own: Mutex<HashMap<String, (u64, Moment)>>,
-    /// Operations on the same VM run one at a time.
-    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Operations on the same VM run one at a time, except its renewals: one that is lost does not hold up
+    /// the next.
+    turns: Mutex<HashMap<String, Arc<RwLock<()>>>>,
     invites: Mutex<HashMap<[u8; INVITE_ID_LEN], (Secret, Moment)>>,
     /// Keys another member vouched for before they reached our own state.
     confirmed: Mutex<HashMap<[u8; 32], u64>>,
@@ -155,8 +187,9 @@ impl Node {
             ..Default::default()
         };
         let config = Arc::new(config.validate()?);
-        let view = machine.view.clone();
-        let raft_transport = RaftTransport { id: identity.id, transport: transport.clone() };
+        let (view, pace) = (machine.view.clone(), log.pace());
+        let (writes, probes) = (Limit::new(a.limit, a.limit * 8 / 5), Limit::new(a.election.0, a.election.0 * 3));
+        let raft_transport = RaftTransport { id: identity.id, transport: transport.clone(), pace: pace.clone(), votes: writes.max() };
         let raft = Raft::new(identity.id, config, raft_transport, log, machine).await?;
         if identity.id == 1 && !raft.is_initialized().await? {
             raft.initialize(BTreeMap::from([(1, identity.peer())])).await?;
@@ -167,6 +200,10 @@ impl Node {
             view,
             transport,
             settings: a,
+            pace,
+            probes,
+            writes,
+            unsaved: Default::default(),
             quorum: Mutex::new(Quorum { ok: false, last: now() }),
             refused: Default::default(),
             own: Default::default(),
@@ -180,7 +217,9 @@ impl Node {
             Self::repeat(&node, |n| Box::pin(async move { n.watch_quorum().await })),
             Self::repeat(&node, |n| Box::pin(async move { n.maintain_members().await })),
         ];
-        node.tasks.lock().unwrap().extend(tasks);
+        let (raft, pace) = (node.raft.clone(), node.pace.clone());
+        let elections = tokio::spawn(async move { pace.follow(Box::new(move |yes| raft.runtime_config().elect(yes))).await });
+        node.tasks.lock().unwrap().extend(tasks.into_iter().chain([elections]));
         Ok(node)
     }
 
@@ -234,7 +273,14 @@ impl Node {
     // ---- Quorum and members ----
 
     async fn watch_quorum(&self) {
+        let asked = now();
         let ok = self.probe().await;
+        let took = asked.until(now());
+        if ok {
+            self.probes.took(took);
+        } else if took >= self.probes.get() {
+            self.probes.late();
+        }
         let changed = {
             let mut q = self.quorum.lock().unwrap();
             if ok {
@@ -252,12 +298,18 @@ impl Node {
 
     /// Is there a leader that a majority follows and that we can reach?
     async fn probe(&self) -> bool {
-        let deadline = self.settings.election.0;
+        let deadline = self.probes.get();
         let Some(leader) = self.metrics().current_leader else { return false };
         if leader == self.identity.id {
             return timeout(deadline, self.raft.ensure_linearizable(ReadPolicy::ReadIndex)).await.is_ok_and(|r| r.is_ok());
         }
-        matches!(self.ask(leader, &Request::Probe, deadline * 2).await, Ok(Response::Probe(true)))
+        // A dead leader may not even refuse the connection: its answer is not awaited once there is another.
+        let wait = self.raft.wait(None);
+        let another = wait.metrics(|m| m.current_leader != Some(leader), "another leader");
+        tokio::select! {
+            r = self.ask(leader, &Request::Probe, deadline * 2) => matches!(r, Ok(Response::Probe(true))),
+            _ = another => false,
+        }
     }
 
     async fn ask(&self, target: u64, p: &Request, limit: Duration) -> Result<Response, TransportError> {
@@ -275,7 +327,7 @@ impl Node {
         if m.state != ServerState::Leader || !self.has_quorum() {
             return;
         }
-        let deadline = self.settings.limit;
+        let deadline = self.writes.get();
         let nodes = self.view.data().nodes;
         if nodes.is_empty() {
             let me = Command::Register { data: self.identity.data.clone(), key: self.identity.public };
@@ -310,7 +362,7 @@ impl Node {
         let e = match r {
             Ok(Ok(_)) => None,
             Ok(Err(e)) => Some(format!("{what}: {e}")),
-            Err(_) => Some(format!("{what}: it was not agreed in {} s", self.settings.limit.as_secs_f32())),
+            Err(_) => Some(format!("{what}: it was not agreed in {} s", self.writes.get().as_secs_f32())),
         };
         let before = std::mem::replace(&mut *self.refused.lock().unwrap(), e.clone());
         if let Some(e) = e.filter(|e| before.as_ref() != Some(e)) {
@@ -347,6 +399,14 @@ impl Node {
             ),
             _ => {}
         }
+        let disk = self.pace.disk_lately();
+        let saves = self.unsaved.lock().unwrap().is_none_or(|t| t.until(now()) > UNSAVED);
+        if quorum && !saves {
+            warnings.push("there is a majority, but the last change was not saved in time: a disk or a node is too slow".into());
+        }
+        if disk >= SLOW_DISK {
+            warnings.push(format!("the disk of this node takes {:.2} s for each write. Somewhere between 0.4 and 1 s, protected machines begin to be stopped when the leader of the cluster fails", disk.as_secs_f32()));
+        }
         for n in data.nodes.values().filter(|n| !voting.contains(&n.id)) {
             warnings.push(format!("node {} does not vote yet: start it or wait for it to catch up", n.data.name));
         }
@@ -360,6 +420,13 @@ impl Node {
             leader: if quorum { m.current_leader } else { None },
             voters,
             failures_tolerated: voters.saturating_sub(1) / 2,
+            consensus: Consensus {
+                term: m.current_term,
+                state: format!("{:?}", m.state).to_lowercase(),
+                leader: m.current_leader,
+                disk_ms: disk.as_millis() as u64,
+                saves,
+            },
             warnings,
             nodes: data.nodes.into_values().map(|i| NodeStatus { voter: voting.contains(&i.id), info: i }).collect(),
             leases: leases
@@ -402,15 +469,16 @@ impl Node {
         if !valid_name(vm) || !valid_duration(duration_ms) {
             return Err(rejection(Code::Invalid, "invalid VM name or duration (duration: 1 s to 10 min)"));
         }
+        let _alone = self.turn(vm).write_owned().await;
         self.obtain(vm, Proposal::Acquire { vm: vm.into(), duration_ms }).await
     }
 
     pub async fn renew(&self, vm: &str, epoch: u64) -> Result<OwnLease, Failure> {
+        let _beside = self.turn(vm).read_owned().await;
         self.obtain(vm, Proposal::Renew { vm: vm.into(), epoch }).await
     }
 
     async fn obtain(&self, vm: &str, s: Proposal) -> Result<OwnLease, Failure> {
-        let _turn = self.turn(vm).await;
         // Our own deadline starts before asking; everyone else's, when they see it committed. That is
         // why the owner always considers itself expired before they do.
         let started = now();
@@ -419,7 +487,10 @@ impl Node {
                 {
                     let mut p = self.own.lock().unwrap();
                     p.retain(|_, (_, until)| !now().until(*until).is_zero());
-                    p.insert(vm.into(), (c.epoch, started.plus(c.duration())));
+                    // Of two renewals, the answer of the first may come last.
+                    let new = (c.epoch, started.plus(c.duration()));
+                    let own = p.entry(vm.into()).or_insert(new);
+                    *own = (*own).max(new);
                 }
                 let valid_ms = self.remaining_ms(vm, c.epoch);
                 Ok(OwnLease { epoch: c.epoch, duration_ms: c.duration_ms, valid_ms })
@@ -430,7 +501,7 @@ impl Node {
 
     /// Gives the lease back early. Only call it once the VM is stopped.
     pub async fn release(&self, vm: &str, epoch: u64) -> Result<(), Failure> {
-        let _turn = self.turn(vm).await;
+        let _alone = self.turn(vm).write_owned().await;
         let current = self.view.with(|d| d.leases.get(vm).cloned());
         let c = match current {
             Some(c) if c.node == self.identity.id && c.epoch == epoch => c,
@@ -440,31 +511,33 @@ impl Node {
         self.submit(Proposal::Release { vm: vm.into(), epoch, renewed: c.renewed }).await.map(|_| ())
     }
 
-    async fn turn(&self, vm: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let m = {
-            let mut t = self.turns.lock().unwrap();
-            // The ones nobody is using are held only by the map.
-            t.retain(|_, m| Arc::strong_count(m) > 1);
-            t.entry(vm.into()).or_default().clone()
-        };
-        m.lock_owned().await
+    fn turn(&self, vm: &str) -> Arc<RwLock<()>> {
+        let mut t = self.turns.lock().unwrap();
+        // The ones nobody is using are held only by the map.
+        t.retain(|_, m| Arc::strong_count(m) > 1);
+        t.entry(vm.into()).or_default().clone()
     }
 
     /// Takes the proposal to the leader. All of them are safe to repeat, so they are retried until
     /// the deadline; if quorum is already known to be lost, it fails right away.
     async fn submit(&self, s: Proposal) -> Result<Outcome, Failure> {
-        let (limit, me) = (self.settings.limit, self.identity.id);
+        // Each one is saved in the log and in the state, on two nodes, and waits for the one before.
+        let limit = self.writes.get().max(self.pace.disk() * 6).min(self.writes.max());
+        let me = self.identity.id;
         {
             let q = self.quorum.lock().unwrap();
             if !q.ok && now().until(q.last.plus(limit)).is_zero() {
                 return Err(Failure::NoQuorum);
             }
         }
-        let end = now().plus(limit);
+        let began = now();
+        let end = began.plus(limit);
         let mut uncertain = false;
         loop {
             let remaining = now().until(end);
             if remaining.is_zero() {
+                self.writes.late();
+                *self.unsaved.lock().unwrap() = Some(now());
                 return Err(if uncertain { Failure::Uncertain } else { Failure::NoQuorum });
             }
             let r = match self.metrics().current_leader {
@@ -479,6 +552,8 @@ impl Node {
             match r {
                 Answer::Decided { outcome, index } => {
                     if let Some(i) = index {
+                        self.writes.took(began.until(now()));
+                        *self.unsaved.lock().unwrap() = None;
                         // So that the writer sees its own change when reading here.
                         let wait = self.raft.wait(Some(Duration::from_secs(1)));
                         let _ = wait.applied_index_at_least(Some(i), "own write").await;
@@ -545,7 +620,7 @@ impl Node {
             Request::Transfer(r) => {
                 self.raft.handle_transfer_leader(r).await.map(Response::Transfer).map_err(RaftError::Fatal)
             }
-            Request::Proposal(s) => Ok(Response::Proposal(self.answer(origin, s, self.settings.limit).await)),
+            Request::Proposal(s) => Ok(Response::Proposal(self.answer(origin, s, self.writes.max()).await)),
             // Only counts if we are the leader, so probes never chain from node to node.
             Request::Probe => Ok(Response::Probe(self.raft.is_leader() && self.probe().await)),
             Request::Knows(key) => Ok(Response::Knows(self.known_id(key))),

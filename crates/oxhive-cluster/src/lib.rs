@@ -6,5 +6,6 @@ pub mod identity;
 pub mod model;
 pub mod node;
 pub mod noise;
+pub mod pace;
 pub mod transport;
 pub mod clock;

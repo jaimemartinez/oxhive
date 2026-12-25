@@ -38,7 +38,11 @@ yes is a no.
 changed them since they were read.
 
 - **Lease of a machine** (`ha-vm-7`): held by one node, 20 s, renewed every 5 s. Each time it is
-  granted it gets an *epoch*, higher than any previous one.
+  granted it gets an *epoch*, higher than any previous one. A renewal without an answer does not hold up
+  the next: each counts from before it was sent, and the lease is not given back until all have ended.
+  While the cluster answers within 1 s, the next goes 3 s later and three may be on their way, so two in a
+  row can be lost and nothing stops. When it is slower, the next goes 5 s later and only two may be on
+  their way, because more writes would make a slow disk slower: then only one can be lost.
 - **Record of a machine** (`ha-vm-7`): which node has to run it (`target`), whether everything that
   may be running has a deadline (`armed`), and the epoch with which it is being started (`claim`).
 - **Lease of a node** (`ha-node-2`): renewed only while its VM manager answers. When it stops being
@@ -141,14 +145,14 @@ pending writes, and when it is resumed nobody knows whether another copy has alr
 | `oxhive-ha` dies | They go on. If it is back in less than about 15 s, it continues with the same epochs | Otherwise, as if the node were gone |
 | `oxhive-cluster` dies on one node | As with `oxhive-ha` | The same |
 | The VM manager dies | The same: without it nobody can extend deadlines | The same |
-| Very slow disk | Renewals arrive late. If they do not arrive in time, as with a cut | The same |
+| Very slow disk | Renewals arrive late. The limits for elections and for writes grow with what the disk takes, up to about 8 s. If they do not arrive in time, as with a cut. The status of the cluster says that the disk is slow, and whether there is a majority that answers but does not save. While that lasts no machine is said to be able to start elsewhere, and no maintenance begins; what was under way goes on trying | The same |
 | The guest hangs | Nothing: it is running, and this module does not look inside | |
 | The guest or a person switches it off | It is respected: it stays off until a person asks | |
 | QEMU crashes | It is started again, after 10 s, 20 s, 40 s… up to 5 min | After three failures, on another node |
 | It cannot start | Another node is tried | After five attempts it gives up until a person asks |
 | Its node dies again and again | Each time it starts on another node. The attempt is not counted if it had been running there for `--stable-secs` (60 s), or if it had been moved since it started | If its nodes always die sooner than that, it may be the cause: after five attempts it gives up |
 | A move fails while a node is emptied | The machine goes on running there, **without protection**: a node in maintenance gets no lease. Another node is tried at once, and the same one after 10 s, 20 s, 40 s… up to 5 min | If that node dies meanwhile, it is as in the next row |
-| The node being emptied dies while it moves a machine, and comes back | The machine is off there. It marks it and leaves it to the others | One of them starts it |
+| The node being emptied dies while it moves a machine, and comes back | The machine is off there, and does not start with its node even if it is set to: it would run without protection until it could leave. It is marked and left to the others | One of them starts it, protected from the beginning |
 | The same, and it comes back without the storage of the machine | It cannot write there that the machine is no longer its own, so **nobody starts it**. *Availability* says so on every node, with the reason. A person has to make that storage reachable from that node again; then it starts by itself. If that node does not come back at all, nobody starts it either until it does | It may have been running, so they wait |
 | QEMU does not die when killed (blocked on a disk that does not answer) | **Not covered**: the guard cannot end it in time | It could write if the disk came back. It needs storage that rejects old epochs |
 
@@ -165,7 +169,8 @@ decided by `oxhive-placement`. Attempts are forgotten after five minutes running
 2. **Start.** It needs the identifier of the plan that was seen: if anything has changed since, it is
    refused. With blockers it is always refused; with risks, unless they are accepted.
 3. **Execution**, one machine at a time. Before each step the plan is made again with what is there at
-   that moment. If something no longer fits, it waits, says why and tries again. What was accepted is
+   that moment. If something no longer fits, it waits, says why and tries again. A node that could not
+   receive a machine is asked again after 5 s. What was accepted is
    the limit: a machine that was to move live and now cannot is **not shut down**. It goes on running,
    the others that can leave do, and *Availability* offers to wait, to shut that one down and start it
    elsewhere, or to end the maintenance. The state is in the cluster, so it goes on after restarting
@@ -191,12 +196,16 @@ was not done **and never will be**; anything else, that it is not known.
 | `POST /ha/machines/{id}/can-start` | `{"identity"}` | `{"yes", "why"}`: disk and configuration within reach, with current data and the same identity |
 | `POST …/can-move` | `{"to":{"id","name"}}` | `{"yes", "why"}`: the prior check of a live migration |
 | `POST …/start` | `{"identity","epoch","until"}` | Starts it with a deadline. Refused if `epoch` is not above the last one, or if `until` has passed, which is checked last |
-| `POST …/extend` | `{"epoch","until"}` | Moves the deadline forward, or gives one to a machine that has none, and marks it. Refused if that epoch is closed or if it is being moved |
-| `POST …/mark` | `{"epoch"}` | Marks a machine that is off and closes that epoch, without a deadline. Refused if it runs, if it is being moved or if that epoch is closed |
-| `POST …/shutdown` | `{}` | Asks the guest to shut down and returns |
-| `POST …/stop` | `{"epoch"}` | Ends it and closes every epoch up to that one. It answers when it is off. Also for machines it does not know. Refused if it has a higher epoch |
-| `POST …/free` | `{"epoch"}` | Removes the deadline and the mark, and closes the epochs up to that one. The trace of a machine that was moved is only erased if `epoch` is above its own |
-| `POST …/migrate` | `{"to":{"id","name"}}` | Moves it live and returns. Refused while it has a deadline |
+| `POST …/extend` | `{"identity","epoch","until"}` | Moves the deadline forward, or gives one to a machine that has none, and marks it. Refused if that epoch is closed or if it is being moved |
+| `POST …/mark` | `{"identity","epoch"}` | Marks a machine that is off and closes that epoch, without a deadline. Refused if it runs, if it is being moved or if that epoch is closed |
+| `POST …/shutdown` | `{"identity"}` | Asks the guest to shut down and returns |
+| `POST …/stop` | `{"identity","epoch"}` | Ends it and closes every epoch up to that one. It answers when it is off. Also for machines it does not know. Refused if it has a higher epoch |
+| `POST …/free` | `{"identity","epoch"}` | Removes the deadline and the mark, and closes the epochs up to that one. The trace of a machine that was moved is only erased if `epoch` is above its own |
+| `POST …/migrate` | `{"identity","to":{"id","name"}}` | Moves it live and returns. Refused while it has a deadline |
+
+Somebody may have made another machine with the same number on a node, so every order says whose it is. If the
+number is another machine's, nothing is done to that one: `stop` and `free` close the epochs and answer that it
+is done, and the rest are refused. The protected machine then starts on another node.
 
 Each machine of the list has `id`, `identity`, `name`, `cpu`, `memory_mib`, `marked`, `epoch`, `note`
 (why the last start or move failed) and `state`: `running` with `until` (or `null` without a
@@ -215,6 +224,8 @@ Besides, and the safety of everything depends on it:
 - A machine that arrives by live migration is not listed until the source has given it up, and the
   source lists it as `moved` from then on.
 - A failed live move leaves the machine running at the source, without a deadline.
+- A machine that was being moved when its host died does not start with it: this module marks it and
+  leaves it to another node.
 
 `crates/oxhive-ha/src/simulated.rs` is a reference that keeps this contract in memory, also over HTTP.
 
@@ -334,14 +345,14 @@ upgrade does, takes much less.
   beyond what is reasonable for a node, it had no leader that answered in time for 97 and 117 s without the
   priority, in one stretch until the end of the turn, and 0 s with it. With 6 per processor it was 0 s
   both ways, so there it proves nothing. Leave some processor for the host all the same.
+- The disk that keeps the data of the cluster has to finish each write in 0.4 s or less. Up to there,
+  the failure of the leader leaves time to renew every lease. The node warns, and there is an alert, from
+  0.25 s for one minute. Somewhere between 0.4 and 1 s protected machines begin to be stopped although nothing is wrong with
+  them; see [the measure](#with-a-slow-disk).
 - Only a machine that is running can be protected, and from the node where it runs. Of one that is off,
   nobody could tell whether another node has it running without protection.
 - `can-start` says whether the disk is within reach, not whether another program is using it. If
   somebody starts by hand, outside Oxhive, a machine with the same disk, this does not see it.
-- If somebody creates a machine on the node that has just been chosen to start a protected one, and gives it the
-  same number, the protected one is not started there, nor given to another node while that one answers. Nothing
-  is lost, and that node says that another of its machines has the same number. Delete the new machine, or
-  turn that node off after moving what it has, and it starts by itself.
 - All nodes need the same version of `oxhive-cluster`: the records are a new type of entry in its log.
 - An order to set maintenance that arrives after it ended may leave the node marked. The interface
   says so, and ending maintenance again clears it.
@@ -349,16 +360,17 @@ upgrade does, takes much less.
 ## How it is tested
 
 `crates/oxhive-ha/src/sim.rs` runs whole clusters of three and five nodes in virtual time, with the real
-decisions and the real replicated state of `oxhive-cluster`. The consensus is reduced to its
-guarantee: only a majority writes, in order. In each story there are network cuts, hosts that crash
-or are suspended, modules that die and come back, slow disks, lost answers, repeated requests, orders
-that arrive up to 16 s late, clocks up to 1 % off, machines that crash, moves that fail and people who
-ask for things at any moment. After every event it checks that no machine runs twice. Then everything
-is repaired, and each protected machine has to end up running exactly once.
+decisions and the real replicated state of `oxhive-cluster`. The consensus is reduced to its guarantee: only
+a majority writes, in order. In each story there are network cuts, hosts that crash or are suspended,
+modules that die and come back, slow disks, lost answers, repeated requests, orders that arrive up to 16 s
+late, clocks up to 1 % off, machines that crash, moves that fail and people who ask for things at any
+moment, or make machines of their own with the numbers of the protected ones. After every event it checks
+that no machine runs twice, and that nobody else touches what those people made. Then everything is
+repaired, and each protected machine has to end up running exactly once.
 
-A second test breaks one rule at a time and requires that two copies appear: without each of the
-rules of the module, without a deadline that is independent, without checking epochs, with clocks
-30 % off and with a clock that stops while suspended.
+A second test breaks one rule at a time and requires that it is noticed: without each of the rules of the
+module, without a deadline that is independent, without checking epochs, with orders that look only at the
+number, with clocks 30 % off and with a clock that stops while suspended.
 
 ```sh
 cargo test -p oxhive-ha                              # 2000 stories, and the broken rules
@@ -370,7 +382,8 @@ If it fails, it prints the seed and what happened. Another test uses real proces
 their consensus over encrypted connections, `oxhive-ha` as it is started in production, and the
 simulated VM manager over HTTP.
 
-The last version went through 120,000 stories (1.1 million starts, 87,000 live moves) without a failure.
+The last version went through 30,000 stories (262,000 starts, 17,000 live moves) without a failure, and the one
+before, without those machines of other people, through 120,000.
 Earlier ones did not: the simulator found two ways of running a machine twice and several of getting
 stuck, which are now corrected.
 
@@ -409,3 +422,30 @@ because its disk was as busy.
 
 It has not been tried on a network drive, with separate servers, cutting the power of a real one, nor
 suspending it.
+
+### With a slow disk
+
+Three nodes with only `oxhive-cluster`, on one computer with 4 processors and nothing else to do, where each
+`fsync` and `fdatasync` takes some time more. One lease is renewed as `oxhive-ha` does. After 15 s
+the leader is killed. Four turns for each delay; the table has the worst and the best of them. The last
+column is the least time that was left before a machine under that lease would have been ended: below zero,
+it was ended. In the first row up to three renewals were on their way, and in the others two, as
+`oxhive-ha` does with what a change takes in each.
+
+| Each write to disk | A change takes | A majority again after the leader dies | Time left |
+|---|---|---|---|
+| 0 s more | 0.0 s | 4.1 to 3.6 s | 8.4 to 8.8 s |
+| 0.4 s more | 1.6 to 1.2 s | 7.9 to 6.9 s | 4.4 to 5.0 s |
+| 1 s more | 4.6 to 4.0 s | 13.0 to 11.9 s | -1.6 to -0.1 s |
+| 1.5 s more | most not in time, also without killing the leader | 17.1 to 6.2 s | -18.1 to -11.1 s |
+| 2 s more | almost none in time | 21.6 to 7.6 s | -49.2 to -18.2 s |
+
+So **with 1 s for each write, a healthy machine is ended when the leader dies**, and with 0.4 s it is not.
+Where it begins is somewhere between the two, and was not measured: 0.4 s is what is promised. The alert
+`cluster_disk` comes before that, from 0.25 s for one minute.
+
+With three on their way also when the disk is slow, it went worse: -3.9 s in the worst turn with 1 s
+more, and -38.7 s with 1.5 s more. With 0.4 s more it gave nothing (4.3 to 4.7 s).
+
+The limits are not made longer to win there: they would also lengthen the time that the machines of a node
+that dies are off.

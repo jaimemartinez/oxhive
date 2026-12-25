@@ -144,10 +144,20 @@ pub struct Peer {
     pub up: bool,
 }
 
+/// An older module does not tell it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Consensus {
+    pub disk_ms: Option<u64>,
+    pub saves: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Cluster {
     pub id: u64,
     pub quorum: bool,
+    #[serde(default)]
+    pub consensus: Consensus,
     pub nodes: Vec<Peer>,
 }
 

@@ -16,9 +16,14 @@ pub enum Rule {
     Attack,
     Module,
     Node,
+    Cluster,
+    ClusterDisk,
     Audit,
     NoData,
 }
+
+/// Below the 400 ms that docs/HA.md promises, so that there is time to act.
+const SLOW_DISK_MS: u64 = 250;
 
 pub struct Spec {
     pub name: &'static str,
@@ -31,7 +36,7 @@ pub struct Spec {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 9] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Audit, Rule::NoData];
+    pub const ALL: [Rule; 11] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::Audit, Rule::NoData];
 
     pub fn spec(self) -> Spec {
         let (name, label, critical, hold, clear) = match self {
@@ -42,6 +47,8 @@ impl Rule {
             Rule::Attack => ("attack", "Backups look like an attack", true, 0, 60),
             Rule::Module => ("module", "Module keeps failing", false, 60, 300),
             Rule::Node => ("node", "Node does not answer", true, 120, 60),
+            Rule::Cluster => ("cluster", "Cluster does not save changes", true, 60, 60),
+            Rule::ClusterDisk => ("cluster_disk", "Disk too slow for the cluster", false, 60, 300),
             Rule::Audit => ("audit", "Audit log cannot be written", true, 60, 60),
             Rule::NoData => ("no_data", "No data to watch", true, 120, 30),
         };
@@ -204,6 +211,22 @@ pub fn evaluate(cfg: &Rules, m: &mut Memory, supervised: bool, obs: &Observation
         for n in c.nodes.iter().filter(|n| !n.up && !n.maintenance) {
             let detail = format!("Its cluster port, {}, does not accept connections from {}.", n.address, m.hostname);
             f.problems.push(Problem { rule: Rule::Node, subject: n.id.to_string(), title: format!("Node {} does not answer", n.name), detail, acceptable: false });
+        }
+        if let Some(ms) = c.consensus.disk_ms {
+            f.known.insert(Rule::ClusterDisk);
+            if ms >= SLOW_DISK_MS {
+                let detail = format!("Each write of the cluster takes {:.2} s there. When it was measured, up to 0.4 s no protected machine would have been stopped. Somewhere between that and 1 s they begin to be stopped when the leader of the cluster fails, although nothing is wrong with them. Find what keeps that disk busy, or move the data of the cluster to a faster one.", ms as f64 / 1000.0);
+                f.problems.push(Problem { rule: Rule::ClusterDisk, subject: "disk".into(), title: format!("The disk of {} is too slow for the cluster", m.hostname), detail, acceptable: false });
+            }
+        }
+        // Without a majority nothing is asked to be saved, so it says nothing.
+        if let Some(saves) = c.consensus.saves.filter(|_| c.quorum) {
+            f.known.insert(Rule::Cluster);
+            if !saves {
+                let disk = c.consensus.disk_ms.map_or(String::new(), |ms| format!(" The disk of {} takes {:.1} s for each write.", m.hostname, ms as f64 / 1000.0));
+                let detail = format!("Most of its nodes answer, but changes are not saved in time. While it lasts no machine starts on another node, and the protected ones stop when they cannot renew their lease.{disk} Look at the disks of the nodes that vote.");
+                f.problems.push(Problem { rule: Rule::Cluster, subject: "saves".into(), title: "The cluster does not save changes".into(), detail, acceptable: false });
+            }
         }
     }
     f

@@ -125,6 +125,8 @@ impl Core {
             v.push(format!("the cluster module does not answer: {}", self.snap_error.as_deref().unwrap_or("not asked yet")));
         } else if !self.snap.quorum {
             v.push("there is no quorum. Protected machines stop when their lease ends; the others and the hosts carry on".into());
+        } else {
+            v.extend(self.unsaved().map(|e| format!("{e}. If a node failed now, its machines might not start elsewhere. Look at the disks of the nodes that vote")));
         }
         if !self.healthy(now) {
             v.push(format!("the VM manager does not answer: {}", self.local_error.as_deref().unwrap_or("not asked yet")));
@@ -132,6 +134,12 @@ impl Core {
         v.extend(self.write_error.iter().map(|e| format!("the cluster refuses to write: {e}")));
         v.extend(self.unreadable.iter().map(|k| format!("the shared record {k} cannot be read, so nothing is done about it")));
         v
+    }
+
+    /// Why nothing can be promised although there is a majority. What is under way goes on trying:
+    /// a change that is saved is what ends this.
+    pub(super) fn unsaved(&self) -> Option<String> {
+        (self.snap.quorum && !self.snap.consensus.saves).then(|| "there is a majority, but it does not save the changes in time".into())
     }
 
     /// What does not stop this module, but takes away part of what it promises.
@@ -144,7 +152,7 @@ impl Core {
     /// Said once for all the machines, with what a person can do about it.
     fn no_node_to_spare(&self, now: Ms) -> Option<String> {
         let voters: Vec<_> = self.snap.nodes.iter().filter(|n| n.voter).collect();
-        let missing: Vec<_> = voters.iter().filter(|n| !self.alive(n.id, now)).map(|n| n.name.as_str()).collect();
+        let missing: Vec<_> = voters.iter().filter(|n| !self.answers(n.id, now)).map(|n| n.name.as_str()).collect();
         let (total, left) = (voters.len(), voters.len() - missing.len());
         if !self.snap.quorum || left * 2 <= total || (left - 1) * 2 > total {
             return None;
@@ -166,7 +174,7 @@ impl Core {
     /// Why nothing could be decided if that node were lost now.
     pub(super) fn no_majority_without(&self, node: u64, now: Ms) -> Option<String> {
         let voters = self.snap.nodes.iter().filter(|n| n.voter);
-        let (total, left) = (voters.clone().count(), voters.filter(|n| n.id != node && self.alive(n.id, now)).count());
+        let (total, left) = (voters.clone().count(), voters.filter(|n| n.id != node && self.answers(n.id, now)).count());
         let quiet: Vec<_> = self.abstainers().collect();
         (left * 2 <= total).then(|| {
             let mut e = format!("without {} only {left} of the {total} nodes that vote would be left, which is not a majority", self.name(node));
@@ -181,7 +189,7 @@ impl Core {
         let node = |n: &crate::shared::NodeView| NodeStatus {
             id: n.id,
             name: n.name.clone(),
-            alive: self.alive(n.id, now),
+            alive: self.answers(n.id, now),
             maintenance: n.maintenance,
             text: match (n.maintenance, self.stable(n.id, now)) {
                 (true, _) => self.maintenance.get(&n.id).map_or("in maintenance, set from outside this module: it receives nothing until somebody ends it".into(), |(m, _)| m.note.clone()),
@@ -191,7 +199,7 @@ impl Core {
         };
         let machine = |(id, (m, _)): (&u32, &(Machine, u64))| {
             let (mut could_start_on, mut cannot) = (vec![], BTreeMap::new());
-            let undecided = m.target.and_then(|t| self.no_majority_without(t, now));
+            let undecided = self.unsaved().or_else(|| m.target.and_then(|t| self.no_majority_without(t, now)));
             for n in self.snap.nodes.iter().filter(|n| m.target != Some(n.id)) {
                 let yes = if let Some(e) = &undecided { Err(e.clone()) } else if n.maintenance { Err("it is in maintenance".into()) } else { self.says_yes(*id, n.id) };
                 match yes {
@@ -215,7 +223,7 @@ impl Core {
 
     fn explain(&self, id: u32, m: &Machine, alone: bool, now: Ms) -> String {
         let place = m.target.map_or_else(|| "no node".into(), |t| self.name(t));
-        let homeless = m.armed && m.wanted == Wanted::Running && !m.target.is_some_and(|t| self.alive(t, now));
+        let homeless = m.armed && m.wanted == Wanted::Running && !m.target.is_some_and(|t| self.answers(t, now));
         let mut text = if m.leaving {
             "its protection is being removed".to_string()
         } else if m.gave_up {

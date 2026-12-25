@@ -46,6 +46,10 @@ impl Core {
                 plan.risks.push(format!("{e}: if it is switched off, every protected machine stops until it is back"));
             }
         }
+        // One that has begun goes on by itself when it can.
+        if !self.maintenance.contains_key(&me) {
+            plan.blockers.extend(self.unsaved());
+        }
         let mut after = w;
         if let Some(n) = after.nodes.get_mut(&me) {
             n.closed = Some("it is in maintenance".into());
@@ -80,14 +84,25 @@ impl Core {
         let (w, me) = (self.world(now), self.me());
         let mut asking = self.busy.iter().filter(|l| matches!(l, Lane::CanMove(..))).count();
         for id in self.running_here().map(|l| l.id).collect::<Vec<_>>() {
-            for (n, site) in w.nodes.iter().filter(|(n, s)| **n != me && s.closed.is_none()) {
-                // Asked again a little before it stops counting.
-                let known = self.can_move.get(&(id, *n)).is_some_and(|(_, t)| now < t + MOVE_ANSWER * 3 / 4);
-                if !known && asking < CAN_MOVE_AT_ONCE && self.order(Ask::CanMove { id, to: NodeRef { id: *n, name: site.name.clone() } }) {
-                    asking += 1;
-                }
+            // One at a time: the VM manager refuses the second as another operation on the same machine.
+            if asking >= CAN_MOVE_AT_ONCE || self.busy.iter().any(|l| matches!(l, Lane::CanMove(m, _) if *m == id)) {
+                continue;
+            }
+            // Asked again a little before it stops counting. A no may be about something that ends soon.
+            let due = w.nodes.iter().filter(|(n, s)| **n != me && s.closed.is_none()).filter_map(|(n, site)| match self.can_move.get(&(id, *n)) {
+                None => Some((None, n, site)),
+                Some((a, t)) => (now >= t + if a.yes { MOVE_ANSWER * 3 / 4 } else { FRESH_ANSWER }).then_some((Some(*t), n, site)),
+            });
+            let Some((_, n, site)) = due.min_by_key(|(t, n, _)| (*t, **n)) else { continue };
+            if self.order(Ask::CanMove { id, to: NodeRef { id: *n, name: site.name.clone() } }) {
+                asking += 1;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn forget_answers(&mut self) {
+        self.can_move.clear();
     }
 
     /// Somebody wants to see a plan: its questions begin to be asked.
@@ -149,7 +164,7 @@ impl Core {
             return;
         }
         if let Some((id, since)) = self.stepping {
-            let off = !self.running_here().any(|l| l.id == id);
+            let off = !self.running_here().any(|l| l.id == id && !self.is_other(l));
             let waiting = off && self.machines.get(&id).is_some_and(|(m, _)| m.wanted == Wanted::Running && !m.gave_up && m.running.is_none());
             if waiting && now < since + STEP_PATIENCE {
                 return;
@@ -192,7 +207,7 @@ impl Core {
         // Only with fresh news of it: the plan may be from before the last order.
         let Some(Some(l)) = self.see(id, now) else { return };
         if !step.protected {
-            if self.order(Ask::Migrate { id, to: NodeRef { id: to, name: self.name(to) } }) {
+            if self.order(Ask::Migrate { id, identity: l.identity, to: NodeRef { id: to, name: self.name(to) } }) {
                 self.asked_move.insert(id, to);
             }
             return;

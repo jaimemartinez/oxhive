@@ -180,7 +180,13 @@ impl Mine {
     }
 }
 
+const OTHER: &str = "Another machine of this node has the same number";
+
 impl Entry {
+    fn require_identity(&self, asked: Option<&str>) -> Result<()> {
+        if asked.is_some_and(|i| self.vm().identity.as_deref() != Some(i)) { Err(Error::conflict(OTHER)) } else { Ok(()) }
+    }
+
     /// Nobody else could be using its disks. Of one that runs here, its deadline sees to that.
     pub(super) fn require_ours(&self) -> Result<()> {
         match &*self.ha.held.lock().unwrap() {
@@ -319,7 +325,7 @@ impl Manager {
             (None, None) => self.pick_id(Some(id)).map(drop),
             (None, Some(_)) => Err(Error::conflict("It is not here any more")),
             (Some(e), Some(w)) if Arc::ptr_eq(&e, w) && e.vm().identity.as_deref() == Some(identity) => Ok(()),
-            _ => Err(Error::conflict("Another machine of this node has the same number")),
+            _ => Err(Error::conflict(OTHER)),
         }
     }
 
@@ -401,21 +407,25 @@ impl Manager {
         Ok(())
     }
 
-    pub async fn ha_extend(self: &Arc<Self>, id: u32, epoch: u64, until: u64) -> Result<()> {
-        self.protect(id, epoch, Some(until)).await
+    // Orders say whose number it is, because somebody may have made another machine with it meanwhile.
+    // Without an identity, it is whichever has the number.
+
+    pub async fn ha_extend(self: &Arc<Self>, id: u32, identity: Option<&str>, epoch: u64, until: u64) -> Result<()> {
+        self.protect(id, identity, epoch, Some(until)).await
     }
 
     /// Only the mark, if it is off: whatever runs goes on as it was.
-    pub async fn ha_mark(self: &Arc<Self>, id: u32, epoch: u64) -> Result<()> {
-        self.protect(id, epoch, None).await
+    pub async fn ha_mark(self: &Arc<Self>, id: u32, identity: Option<&str>, epoch: u64) -> Result<()> {
+        self.protect(id, identity, epoch, None).await
     }
 
-    async fn protect(self: &Arc<Self>, id: u32, epoch: u64, until: Option<u64>) -> Result<()> {
+    async fn protect(self: &Arc<Self>, id: u32, identity: Option<&str>, epoch: u64, until: Option<u64>) -> Result<()> {
         if !guard::available() {
             return Err(Error::conflict(guard::MISSING));
         }
         let _turn = self.ha.turn(id).await?;
         let e = self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
+        e.require_identity(identity)?;
         let r = self.record_of(&e);
         Self::open_epoch(&r, epoch)?;
         if e.is_leaving() {
@@ -486,18 +496,20 @@ impl Manager {
         Some(told)
     }
 
-    pub async fn ha_shutdown(&self, id: u32) -> Result<()> {
+    pub async fn ha_shutdown(&self, id: u32, identity: Option<&str>) -> Result<()> {
         let e = self.entry(id)?;
+        e.require_identity(identity)?;
         if e.runtime().is_none() {
             return Err(Error::conflict("It is not running"));
         }
         self.ask_to_leave(&e).await.map(|_| ())
     }
 
-    /// Once it answers, it is off, and no order of that epoch or a lower one will start it.
-    pub async fn ha_stop(&self, id: u32, epoch: u64) -> Result<bool> {
+    /// Once it answers, it is off, and no order of that epoch or a lower one will start it. If its
+    /// number is another machine's, that one goes on, but the epoch is closed all the same.
+    pub async fn ha_stop(&self, id: u32, identity: Option<&str>, epoch: u64) -> Result<bool> {
         let _turn = self.ha.turn(id).await?;
-        let Ok(e) = self.entry(id) else {
+        let Some(e) = self.entry(id).ok().filter(|e| e.require_identity(identity).is_ok()) else {
             // It may run here in a moment, without any order.
             if self.arriving().iter().any(|v| v.id == id) {
                 return Err(Error::conflict("It is being moved here"));
@@ -556,16 +568,17 @@ impl Manager {
         Err(anyhow::anyhow!("QEMU process {pid} does not exit").into())
     }
 
-    pub async fn ha_free(self: &Arc<Self>, id: u32, epoch: u64) -> Result<bool> {
+    pub async fn ha_free(self: &Arc<Self>, id: u32, identity: Option<&str>, epoch: u64) -> Result<bool> {
         let _turn = self.ha.turn(id).await?;
-        let r = match self.entry(id) {
-            Ok(e) => self.record_of(&e),
-            Err(_) => self.ha.records.lock().unwrap().get(&id).cloned().unwrap_or_default(),
+        let e = self.entry(id).ok().filter(|e| e.require_identity(identity).is_ok());
+        let r = match &e {
+            Some(e) => self.record_of(e),
+            None => self.ha.records.lock().unwrap().get(&id).cloned().unwrap_or_default(),
         };
         if r.epoch > epoch {
             return Err(Error::conflict("It has a higher epoch"));
         }
-        let Ok(e) = self.entry(id) else {
+        let Some(e) = e else {
             // An order from before the move must not erase its trace.
             if r.moved.is_none() || epoch > r.epoch {
                 self.ha.save(id, Record { epoch, moved: None, marked: false, ..r })?;
@@ -586,9 +599,10 @@ impl Manager {
     }
 
     /// Returns once it has begun: the list says how it goes.
-    pub async fn ha_migrate(self: &Arc<Self>, tasks: &Arc<Tasks>, id: u32, to: u64, name: &str) -> Result<()> {
+    pub async fn ha_migrate(self: &Arc<Self>, tasks: &Arc<Tasks>, id: u32, identity: Option<&str>, to: u64, name: &str) -> Result<()> {
         let _turn = self.ha.turn(id).await?;
         let e = self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
+        e.require_identity(identity)?;
         let r = self.record_of(&e);
         if r.marked || e.ha.has_deadline() {
             return Err(Error::conflict("It has a deadline: remove it first"));
@@ -603,12 +617,35 @@ impl Manager {
         tasks.spawn("move for maintenance", Some(id), "oxhive", async move {
             let done = this.migrate(id, Trip { node, limit_mib: None, patience_secs: None, location: None, stay: true }).await;
             if let Err(err) = &done {
-                let _ = this.change_record(&e, |r| r.note = err.message.clone());
+                let settled = e.require_here().is_ok();
+                let _ = this.change_record(&e, |r| {
+                    r.note = err.message.clone();
+                    if settled {
+                        r.leaving = None;
+                    }
+                });
             }
             e.ha.departing.store(false, Ordering::SeqCst);
             done
         });
         Ok(())
+    }
+
+    /// Its node died while it was moved for maintenance. Starting it here would leave it without protection
+    /// until it could leave again: `oxhive-ha` marks it while it is off, and another node starts it. Told
+    /// once, as it may have lost its protection since.
+    pub(super) fn died_leaving(&self, e: &Entry) -> bool {
+        let left = e.runtime().is_none() && self.record_of(e).leaving.is_some();
+        // Until it is known where it is, whoever finds out needs it.
+        if left && !e.is_leaving() {
+            let _ = self.change_record(e, |r| r.leaving = None);
+        }
+        left
+    }
+
+    #[cfg(test)]
+    pub(super) fn was_leaving(&self, id: u32) {
+        self.change_record(&self.entry(id).unwrap(), |r| r.leaving = Some((2, "n2".into()))).unwrap();
     }
 
     // ---- What others tell ----

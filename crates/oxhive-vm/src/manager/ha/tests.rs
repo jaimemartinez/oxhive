@@ -53,8 +53,8 @@ impl Pair {
     async fn left(&self) -> String {
         let id = self.identity();
         self.a.start(VM).await.unwrap();
-        self.a.ha_extend(VM, 1, guard::now() + 60_000).await.unwrap();
-        self.a.ha_stop(VM, 1).await.unwrap();
+        self.a.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
+        self.a.ha_stop(VM, None, 1).await.unwrap();
         id
     }
 
@@ -104,23 +104,23 @@ async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     let p = Pair::new("bios").await;
     let (m, id, soon) = (&p.a, p.identity(), || guard::now() + 60_000);
     m.start(VM).await.unwrap();
-    m.ha_extend(VM, 3, soon()).await.unwrap();
+    m.ha_extend(VM, None, 3, soon()).await.unwrap();
     assert!(state(m)["marked"] == true && state(m)["until"].is_u64() && state(m)["epoch"] == 3, "{}", state(m));
-    assert!(said(m.ha_extend(VM, 2, soon()).await).contains("closed"));
-    assert!(m.ha_stop(VM, 2).await.is_err());
-    assert!(m.ha_stop(VM, 3).await.unwrap());
+    assert!(said(m.ha_extend(VM, None, 2, soon()).await).contains("closed"));
+    assert!(m.ha_stop(VM, None, 2).await.is_err());
+    assert!(m.ha_stop(VM, None, 3).await.unwrap());
     assert_eq!((state(m)["state"].clone(), state(m)["why"].clone()), (json!("off"), json!("ended")));
 
     // A mark alone is only for what is off, and an older one is not accepted.
-    m.ha_free(VM, 3).await.unwrap();
+    m.ha_free(VM, None, 3).await.unwrap();
     let e = m.entry(VM).unwrap();
     until("released", async || e.require_ours().is_ok() && !e.ha.is_unsure()).await;
     m.start(VM).await.unwrap();
-    assert!(said(m.ha_mark(VM, 4).await).contains("running"));
+    assert!(said(m.ha_mark(VM, None, 4).await).contains("running"));
     assert!(state(m)["until"].is_null() && state(m)["marked"] == false && m.entry(VM).unwrap().runtime().is_some());
     m.stop(VM).await.unwrap();
-    assert!(said(m.ha_mark(VM, 3).await).contains("closed"));
-    m.ha_mark(VM, 4).await.unwrap();
+    assert!(said(m.ha_mark(VM, None, 3).await).contains("closed"));
+    m.ha_mark(VM, None, 4).await.unwrap();
     assert!(state(m)["marked"] == true && state(m)["epoch"] == 4 && state(m)["state"] == "off", "{}", state(m));
 
     // Off and marked, nobody may start it or touch its disks, however they ask.
@@ -141,14 +141,14 @@ async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     // Even if it did not start, that epoch was used.
     assert!(said(m.ha_start(VM, &id, 5, soon()).await).contains("closed"));
     m.ha_start(VM, &id, 6, soon()).await.unwrap();
-    assert!(said(m.ha_migrate(&Arc::new(Tasks::load(p.root.join("tasks"))), VM, 2, "b").await).contains("deadline"));
+    assert!(said(m.ha_migrate(&Arc::new(Tasks::load(p.root.join("tasks"))), VM, None, 2, "b").await).contains("deadline"));
     let e = m.entry(VM).unwrap();
     assert_eq!(e.qmp("query-status", None).await.unwrap()["status"], "running");
 
     // Free, it is like any other, and nothing of before comes back.
-    m.ha_free(VM, 6).await.unwrap();
+    m.ha_free(VM, None, 6).await.unwrap();
     assert!(state(m)["until"].is_null() && state(m)["marked"] == false);
-    assert!(m.ha_extend(VM, 6, soon()).await.is_err());
+    assert!(m.ha_extend(VM, None, 6, soon()).await.is_err());
     until("released", async || e.require_ours().is_ok() && !e.ha.is_unsure()).await;
     m.stop(VM).await.unwrap();
     m.start(VM).await.unwrap();
@@ -191,11 +191,11 @@ async fn the_next_server_finds_the_deadline_and_ends_what_has_none() {
     next.adopt().await;
     assert_eq!((state(&next)["until"].clone(), state(&next)["marked"].clone()), (told, json!(true)));
     let later = guard::now() + 90_000;
-    next.ha_extend(VM, 1, later).await.unwrap();
+    next.ha_extend(VM, None, 1, later).await.unwrap();
     assert_eq!(state(&next)["until"], later);
 
     // As if the server had died just before giving it a guard.
-    next.ha_free(VM, 1).await.unwrap();
+    next.ha_free(VM, None, 1).await.unwrap();
     let r = Record { marked: true, epoch: 2, ..next.record_of(&next.entry(VM).unwrap()) };
     next.ha.save(VM, r).unwrap();
     next.disconnect().await;
@@ -214,7 +214,7 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     Pair::io(&p.a, "write -P 7 0 1M").await;
     Pair::io(&p.a, "flush").await;
     let vars = qemu::vars_path(&p.a.vm_dir(VM));
-    p.a.ha_extend(VM, 1, guard::now() + 6_000).await.unwrap();
+    p.a.ha_extend(VM, None, 1, guard::now() + 6_000).await.unwrap();
     let told = p.b.ha_can_start(VM, &id).await;
     assert_eq!(told["yes"], true, "{told}");
 
@@ -243,12 +243,12 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     assert!(disk.exists() && p.b.entry(VM).unwrap().runtime().is_some());
 
     // And back again.
-    p.b.ha_stop(VM, 3).await.unwrap();
+    p.b.ha_stop(VM, None, 3).await.unwrap();
     p.a.ha_start(VM, &id, 4, guard::now() + 60_000).await.unwrap();
     p.b.check_owner(&p.b.entry(VM).unwrap()).await;
     assert!(p.b.entry(VM).is_err());
     // Without protection nobody else may start it.
-    p.a.ha_free(VM, 4).await.unwrap();
+    p.a.ha_free(VM, None, 4).await.unwrap();
     until("withdrawn", async || p.b.ha_can_start(VM, &id).await["yes"] == false).await;
 }
 
@@ -278,8 +278,8 @@ async fn a_machine_for_windows_starts_the_same_on_another_node() {
     if p.a.entry(VM).unwrap().qmp("query-kvm", None).await.unwrap()["enabled"] == true {
         assert!(with.iter().zip(&without).all(|(a, b)| a != b), "{with:?} {without:?}");
     }
-    p.a.ha_extend(VM, 1, guard::now() + 60_000).await.unwrap();
-    p.a.ha_stop(VM, 1).await.unwrap();
+    p.a.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
+    p.a.ha_stop(VM, None, 1).await.unwrap();
     p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
     assert_eq!(helps(&p.b).await, with);
     assert_eq!(p.b.entry(VM).unwrap().vm().settings.system, crate::model::System::Windows);
@@ -297,7 +297,7 @@ async fn what_only_exists_on_a_node_is_said() {
     // It can be protected, but it only comes back here.
     p.a.ha_start(101, &id, 1, guard::now() + 60_000).await.unwrap();
     assert_eq!(p.b.ha_can_start(101, &id).await["yes"], false);
-    p.a.ha_stop(101, 1).await.unwrap();
+    p.a.ha_stop(101, None, 1).await.unwrap();
 }
 
 #[tokio::test]
@@ -307,7 +307,7 @@ async fn a_node_without_its_networks_cannot_start_it() {
     let mut vm = e.vm();
     let id = p.identity();
     p.a.start(VM).await.unwrap();
-    p.a.ha_extend(VM, 1, guard::now() + 60_000).await.unwrap();
+    p.a.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
     assert_eq!(p.b.ha_can_start(VM, &id).await["yes"], true);
     // On a network between nodes that the other one has not accepted.
     vm.settings.networks = serde_json::from_value(json!([{ "mode": "named", "network": "blue" }])).unwrap();
@@ -339,8 +339,20 @@ async fn a_machine_created_just_before_the_start_is_not_replaced() {
     PEOPLE.lock().unwrap().insert(p.b.data.clone(), Box::pin(async move { _ = make_mine(&b).await.unwrap() }));
     assert!(said(p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await).contains("same number"));
     assert_eq!(whose(&p.b), "mine");
+    // Nothing asked about the protected one is done to it, although its epochs are closed.
+    p.b.start(VM).await.unwrap();
+    let mine = p.b.entry(VM).unwrap();
+    assert!(!p.b.ha_stop(VM, Some(&id), 2).await.unwrap());
+    p.b.ha_free(VM, Some(&id), 2).await.unwrap();
+    assert!(said(p.b.ha_extend(VM, Some(&id), 3, guard::now() + 60_000).await).contains("same number"));
+    assert!(said(p.b.ha_mark(VM, Some(&id), 3).await).contains("same number"));
+    assert!(said(p.b.ha_shutdown(VM, Some(&id)).await).contains("same number"));
+    assert!(said(p.b.ha_migrate(&Arc::new(Tasks::load(p.root.join("tasks"))), VM, Some(&id), 1, "a").await).contains("same number"));
+    assert!(mine.runtime().is_some() && !mine.ha.is_marked() && !mine.ha.has_deadline());
+    p.b.stop(VM).await.unwrap();
     // It was not marked either, and once it is gone the other one can start.
     p.b.delete(VM).await.unwrap();
+    assert!(said(p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await).contains("closed"));
     p.b.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
     assert_eq!(whose(&p.b), "web");
 }
@@ -392,7 +404,7 @@ async fn a_disk_is_not_moved_while_its_machine_gets_protected() {
     m.start(VM).await.unwrap();
     let e = m.entry(VM).unwrap();
     let (moving, _) = Occupied::new(&e, Job::Move);
-    assert!(said(m.ha_extend(VM, 1, guard::now() + 60_000).await).contains("A disk of this machine is being moved"));
+    assert!(said(m.ha_extend(VM, None, 1, guard::now() + 60_000).await).contains("A disk of this machine is being moved"));
     assert!(!e.ha.is_marked());
     drop(moving);
 
@@ -431,18 +443,18 @@ async fn what_the_other_site_may_have_is_not_protected_nor_moved() {
     std::fs::write(p.b.data.join("replicas.json"), std::fs::read(&file).unwrap()).unwrap();
     assert!(p.b.objection_of(&id).is_some());
     m.start(VM).await.unwrap();
-    assert!(said(m.ha_extend(VM, 2, soon()).await).contains("copied to the other site"));
+    assert!(said(m.ha_extend(VM, None, 2, soon()).await).contains("copied to the other site"));
     std::fs::write(&file, "{").unwrap();
-    assert!(said(m.ha_extend(VM, 3, soon()).await).contains("not known"));
+    assert!(said(m.ha_extend(VM, None, 3, soon()).await).contains("not known"));
     std::fs::remove_file(&file).unwrap();
-    m.ha_extend(VM, 4, soon()).await.unwrap();
+    m.ha_extend(VM, None, 4, soon()).await.unwrap();
     // Once it is protected, a doubt about those files does not keep it off.
-    assert!(m.ha_stop(VM, 4).await.unwrap());
+    assert!(m.ha_stop(VM, None, 4).await.unwrap());
     std::fs::write(&file, "{").unwrap();
     m.ha_start(VM, &id, 5, soon()).await.unwrap();
     std::fs::remove_file(&file).unwrap();
     // Without protection for a moment, because maintenance is moving it: no copy can be set.
-    m.ha_free(VM, 5).await.unwrap();
+    m.ha_free(VM, None, 5).await.unwrap();
     until("released", async || e.require_ours().is_ok() && !e.ha.is_unsure()).await;
     e.ha.departing.store(true, Ordering::SeqCst);
     let rule = || Some(serde_json::from_value(json!({ "max_lag_minutes": 10 })).unwrap());

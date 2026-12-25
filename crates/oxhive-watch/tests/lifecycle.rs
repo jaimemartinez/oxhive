@@ -385,9 +385,43 @@ fn backups_missing_damaged_and_unreachable() {
 fn nodes() {
     let mut l = Lab::new(vec![]);
     let peer = |id, up, maintenance| Peer { id, name: format!("n{id}"), address: "a:1".into(), maintenance, up };
-    l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, nodes: vec![peer(1, true, false), peer(2, false, false), peer(3, false, true)] });
+    l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Default::default(), nodes: vec![peer(1, true, false), peer(2, false, false), peer(3, false, true)] });
     l.pass(300);
     assert_eq!(l.firing(), ["node:2"], "one in maintenance is expected to go away");
+}
+
+#[test]
+fn a_majority_that_does_not_save() {
+    let mut l = Lab::new(vec![]);
+    let say = |l: &mut Lab, quorum, saves: Option<bool>, secs| {
+        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum, consensus: Consensus { disk_ms: saves.map(|_| 100), saves }, nodes: vec![] });
+        l.pass(secs);
+        (l.firing().len(), render(&l.engine, Some(&l.obs), l.obs.at))
+    };
+    assert_eq!(say(&mut l, true, Some(false), 30).0, 0, "one change that is late is no news");
+    let (firing, page) = say(&mut l, true, Some(false), 60);
+    assert!(firing == 1 && page.contains("oxhive_cluster_saves 0") && page.contains("oxhive_cluster_disk_seconds 0.1"), "{page}");
+    assert_eq!(l.firing(), ["cluster:saves"]);
+    assert_eq!(say(&mut l, false, Some(true), 300).0, 1, "without a majority it is not known");
+    assert_eq!(say(&mut l, true, Some(true), 90).0, 0);
+    let (firing, page) = say(&mut l, true, None, 300);
+    assert!(firing == 0 && !page.contains("cluster_saves"), "an older module does not tell it");
+}
+
+/// It is told while the machines are still safe, also when every change is saved in time.
+#[test]
+fn a_disk_that_is_too_slow_for_the_cluster() {
+    let mut l = Lab::new(vec![]);
+    let pass = |l: &mut Lab, disk_ms: Option<u64>, secs| {
+        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Consensus { disk_ms, saves: Some(true) }, nodes: vec![] });
+        l.pass(secs);
+        l.firing()
+    };
+    assert!(pass(&mut l, Some(249), 300).is_empty());
+    assert!(pass(&mut l, Some(400), 30).is_empty(), "a slow moment is no news");
+    assert_eq!(pass(&mut l, Some(400), 60), ["cluster_disk:disk"]);
+    assert_eq!(pass(&mut l, Some(5), 60), ["cluster_disk:disk"], "it may come back");
+    assert!(pass(&mut l, Some(5), 330).is_empty());
 }
 
 #[test]

@@ -97,6 +97,7 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
     let m = &app.manager;
     let missing = || No(StatusCode::UNPROCESSABLE_ENTITY, "Something is missing in the order".into());
     let epoch = o.epoch.ok_or_else(missing);
+    let whose = Some(o.identity.as_str()).filter(|i| !i.is_empty());
     match what.as_str() {
         "can-start" => return Ok(m.ha_can_start(id, &o.identity).await),
         "can-move" => return Ok(m.ha_can_move(id, &o.to.ok_or_else(missing)?.name).await),
@@ -111,23 +112,23 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
             });
             rx.await.map_err(|_| No(StatusCode::INTERNAL_SERVER_ERROR, "it failed halfway".into()))??;
         }
-        "extend" => m.ha_extend(id, epoch?, o.until.ok_or_else(missing)?).await?,
-        "mark" => m.ha_mark(id, epoch?).await?,
+        "extend" => m.ha_extend(id, whose, epoch?, o.until.ok_or_else(missing)?).await?,
+        "mark" => m.ha_mark(id, whose, epoch?).await?,
         "shutdown" => {
-            m.ha_shutdown(id).await?;
+            m.ha_shutdown(id, whose).await?;
             app.tasks.spawn("shut down by high availability", Some(id), "oxhive", async { Ok::<_, Error>(()) });
         }
         "stop" => {
-            if m.ha_stop(id, epoch?).await? {
+            if m.ha_stop(id, whose, epoch?).await? {
                 app.tasks.spawn("stop by high availability", Some(id), "oxhive", async { Ok::<_, Error>(()) });
             }
         }
         "free" => {
-            m.ha_free(id, epoch?).await?;
+            m.ha_free(id, whose, epoch?).await?;
         }
         "migrate" => {
             let to = o.to.ok_or_else(missing)?;
-            m.ha_migrate(&app.tasks, id, to.id, &to.name).await?;
+            m.ha_migrate(&app.tasks, id, whose, to.id, &to.name).await?;
         }
         _ => return Err(No(StatusCode::NOT_FOUND, "Unknown order".into())),
     }

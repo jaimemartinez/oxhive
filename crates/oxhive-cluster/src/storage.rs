@@ -3,6 +3,7 @@
 
 use crate::model::{Data, Outcome, Types};
 use crate::clock::{Moment, now};
+use crate::pace::Pace;
 use futures_util::{Stream, StreamExt};
 use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
@@ -39,16 +40,26 @@ fn write_meta<T: Serialize>(tx: &WriteTransaction, key: &str, value: &T) -> io::
     Ok(())
 }
 
+#[derive(Clone)]
+struct Disk {
+    db: Arc<Database>,
+    pace: Arc<Pace>,
+}
+
 /// Writes on another thread (fsync blocks) and returns once the data is on disk.
-async fn write_tx<F>(db: &Arc<Database>, f: F) -> io::Result<()>
+async fn write_tx<F>(disk: &Disk, f: F) -> io::Result<()>
 where
     F: FnOnce(&WriteTransaction) -> io::Result<()> + Send + 'static,
 {
-    let db = db.clone();
+    let Disk { db, pace } = disk.clone();
     tokio::task::spawn_blocking(move || {
-        let tx = db.begin_write().map_err(err)?;
-        f(&tx)?;
-        tx.commit().map_err(err)
+        let id = pace.write_begins();
+        let r = db.begin_write().map_err(err).and_then(|tx| {
+            f(&tx)?;
+            tx.commit().map_err(err)
+        });
+        pace.write_ends(id);
+        r
     })
     .await
     .map_err(io::Error::other)?
@@ -68,17 +79,23 @@ pub fn create(path: &Path) -> io::Result<()> {
 
 /// Opens an existing database. Never creates it: a voter that forgets its vote can split the cluster.
 pub fn open(path: &Path) -> io::Result<(LogStore, StateMachine)> {
-    let db = Arc::new(Database::open(path).map_err(err)?);
-    let machine: OnDisk = read_meta(&db.begin_read().map_err(err)?, MACHINE)?.unwrap_or_default();
+    let disk = Disk { db: Arc::new(Database::open(path).map_err(err)?), pace: Default::default() };
+    let machine: OnDisk = read_meta(&disk.db.begin_read().map_err(err)?, MACHINE)?.unwrap_or_default();
     let mut inner = Inner { disk: machine, seen: HashMap::new() };
     inner.note_seen();
     let view = View(Arc::new(Mutex::new(inner)));
-    Ok((LogStore { db: db.clone() }, StateMachine { db, view }))
+    Ok((LogStore { disk: disk.clone() }, StateMachine { disk, view }))
 }
 
 #[derive(Clone)]
 pub struct LogStore {
-    db: Arc<Database>,
+    disk: Disk,
+}
+
+impl LogStore {
+    pub fn pace(&self) -> Arc<Pace> {
+        self.disk.pace.clone()
+    }
 }
 
 impl RaftLogReader<Types> for LogStore {
@@ -99,7 +116,7 @@ impl RaftLogReader<Types> for LogStore {
         if since >= until {
             return Ok(vec![]);
         }
-        let tx = self.db.begin_read().map_err(err)?;
+        let tx = self.disk.db.begin_read().map_err(err)?;
         let table = tx.open_table(LOG).map_err(err)?;
         let mut v = vec![];
         for row in table.range(since..until).map_err(err)? {
@@ -109,7 +126,7 @@ impl RaftLogReader<Types> for LogStore {
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<VoteOf<Types>>> {
-        read_meta(&self.db.begin_read().map_err(err)?, VOTE)
+        read_meta(&self.disk.db.begin_read().map_err(err)?, VOTE)
     }
 }
 
@@ -117,7 +134,7 @@ impl RaftLogStorage<Types> for LogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> io::Result<LogState<Types>> {
-        let tx = self.db.begin_read().map_err(err)?;
+        let tx = self.disk.db.begin_read().map_err(err)?;
         let last_purged_log_id: Option<LogIdOf<Types>> = read_meta(&tx, PURGED)?;
         let table = tx.open_table(LOG).map_err(err)?;
         let last_entry = table.last().map_err(err)?;
@@ -131,7 +148,10 @@ impl RaftLogStorage<Types> for LogStore {
 
     async fn save_vote(&mut self, vote: &VoteOf<Types>) -> io::Result<()> {
         let vote = *vote;
-        write_tx(&self.db, move |tx| write_meta(tx, VOTE, &vote)).await
+        write_tx(&self.disk, move |tx| write_meta(tx, VOTE, &vote)).await?;
+        // Consensus waits for this, so it cannot call another election before it is said.
+        self.disk.pace.voted(vote.committed);
+        Ok(())
     }
 
     async fn append<I>(&mut self, entries: I, notify: IOFlushed<Types>) -> io::Result<()>
@@ -143,7 +163,7 @@ impl RaftLogStorage<Types> for LogStore {
             .into_iter()
             .map(|e| Ok((e.log_id.index, serde_json::to_vec(&e)?)))
             .collect::<io::Result<Vec<_>>>()?;
-        write_tx(&self.db, move |tx| {
+        write_tx(&self.disk, move |tx| {
             let mut table = tx.open_table(LOG).map_err(err)?;
             for (i, bytes) in &rows {
                 table.insert(i, bytes.as_slice()).map_err(err)?;
@@ -157,14 +177,14 @@ impl RaftLogStorage<Types> for LogStore {
 
     async fn truncate_after(&mut self, last: Option<LogIdOf<Types>>) -> io::Result<()> {
         let since = last.map_or(0, |l| l.index + 1);
-        write_tx(&self.db, move |tx| {
+        write_tx(&self.disk, move |tx| {
             tx.open_table(LOG).map_err(err)?.retain_in(since.., |_, _| false).map_err(err)
         })
         .await
     }
 
     async fn purge(&mut self, until: LogIdOf<Types>) -> io::Result<()> {
-        write_tx(&self.db, move |tx| {
+        write_tx(&self.disk, move |tx| {
             write_meta(tx, PURGED, &until)?;
             tx.open_table(LOG).map_err(err)?.retain_in(..=until.index, |_, _| false).map_err(err)
         })
@@ -232,7 +252,7 @@ impl View {
 }
 
 pub struct StateMachine {
-    db: Arc<Database>,
+    disk: Disk,
     pub view: View,
 }
 
@@ -243,7 +263,7 @@ struct Stored {
 }
 
 pub struct SnapshotMaker {
-    db: Arc<Database>,
+    disk: Disk,
     state: OnDisk,
 }
 
@@ -256,7 +276,7 @@ impl RaftSnapshotBuilder<Types> for SnapshotMaker {
             last_membership: self.state.membership.clone(),
         };
         let g = Stored { meta: meta.clone(), data: self.state.data.clone() };
-        write_tx(&self.db, move |tx| write_meta(tx, SNAPSHOT, &g)).await?;
+        write_tx(&self.disk, move |tx| write_meta(tx, SNAPSHOT, &g)).await?;
         Ok(SnapshotOf::<Types, Data> { meta, snapshot: self.state.data.clone() })
     }
 }
@@ -294,7 +314,7 @@ impl RaftStateMachine<Types> for StateMachine {
         }
         // Disk first, then visible, and only then answer.
         let copy = new_state.clone();
-        write_tx(&self.db, move |tx| write_meta(tx, MACHINE, &copy)).await?;
+        write_tx(&self.disk, move |tx| write_meta(tx, MACHINE, &copy)).await?;
         self.view.publish(new_state);
         for (r, outcome) in replies {
             r.send(outcome);
@@ -303,14 +323,14 @@ impl RaftStateMachine<Types> for StateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> SnapshotMaker {
-        SnapshotMaker { db: self.db.clone(), state: self.view.0.lock().unwrap().disk.clone() }
+        SnapshotMaker { disk: self.disk.clone(), state: self.view.0.lock().unwrap().disk.clone() }
     }
 
     async fn install_snapshot(&mut self, meta: &SnapshotMetaOf<Types>, data: Data) -> io::Result<()> {
         let new_state = OnDisk { applied: meta.last_log_id, membership: meta.last_membership.clone(), data };
         let (copy, g) = (new_state.clone(), Stored { meta: meta.clone(), data: new_state.data.clone() });
         // A single transaction: a crash cannot leave it half installed.
-        write_tx(&self.db, move |tx| {
+        write_tx(&self.disk, move |tx| {
             write_meta(tx, MACHINE, &copy)?;
             write_meta(tx, SNAPSHOT, &g)
         })
@@ -320,7 +340,7 @@ impl RaftStateMachine<Types> for StateMachine {
     }
 
     async fn get_current_snapshot(&mut self) -> io::Result<Option<SnapshotOf<Types, Data>>> {
-        let g: Option<Stored> = read_meta(&self.db.begin_read().map_err(err)?, SNAPSHOT)?;
+        let g: Option<Stored> = read_meta(&self.disk.db.begin_read().map_err(err)?, SNAPSHOT)?;
         Ok(g.map(|g| SnapshotOf::<Types, Data> { meta: g.meta, snapshot: g.data }))
     }
 }

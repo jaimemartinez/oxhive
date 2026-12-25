@@ -4,7 +4,7 @@ use oxhive_cluster::storage;
 use oxhive_cluster::identity::{Identity, generate_keys};
 use oxhive_cluster::model::{Capacity, NodeSpec, Peer};
 use oxhive_cluster::node::{Settings, Failure, Node};
-use oxhive_cluster::transport::{Channel, TransportError, BoxFut, Request, Transport, Response};
+use oxhive_cluster::transport::{Channel, TransportError, BoxFut, Proposal, Request, Transport, Response};
 use oxhive_cluster::clock::{Moment, now};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -33,6 +33,8 @@ struct Links {
     cuts: Mutex<HashSet<(u64, u64)>>,
     /// Even when cut, lets key queries through.
     allow_queries: Mutex<bool>,
+    /// How many renewals are lost from now on, without anybody saying so.
+    lose: Mutex<u32>,
 }
 
 impl Links {
@@ -73,6 +75,16 @@ impl Channel for MemoryChannel {
                 sleep(limit.min(20 * MS)).await;
                 return Err(TransportError::Unreachable("cut".into()));
             };
+            let lost = matches!(p, Request::Proposal(Proposal::Renew { .. })) && {
+                let mut left = self.links.lose.lock().unwrap();
+                let lose = *left > 0;
+                *left = left.saturating_sub(1);
+                lose
+            };
+            if lost {
+                sleep(limit).await;
+                return Err(TransportError::NoResponse("lost".into()));
+            }
             // Goes through JSON, like the real network, and is not cancelled if the caller gives up.
             let (me, copy) = (self.me, serde_json::from_slice(&serde_json::to_vec(p).unwrap()).unwrap());
             let r = timeout(limit, tokio::spawn(async move { target.handle(me, copy).await })).await;
@@ -344,6 +356,28 @@ async fn never_two_owners_under_partitions() {
         changes += usize::from(i > 0 && spans[i - 1].node != t.node);
     }
     assert!(changes >= 2, "the test caused no change of owner: {changes}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_renewal_does_not_hold_up_the_next() {
+    let b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let leader = b.leader();
+    let n = b.nodes[ids.iter().find(|i| **i != leader).unwrap()].clone();
+    let lease = certain(|| n.acquire("vm", 60 * S)).await.unwrap();
+    *b.links.lose.lock().unwrap() = 1;
+    let since = Instant::now();
+    let first = tokio::spawn({
+        let n = n.clone();
+        async move { n.renew("vm", lease.epoch).await }
+    });
+    wait_until("the first is lost", 5 * S, || *b.links.lose.lock().unwrap() == 0).await;
+    certain(|| n.renew("vm", lease.epoch)).await.unwrap();
+    assert!(!first.is_finished() || since.elapsed() > S, "it waited for the first");
+    // Given back, it stays so.
+    n.release("vm", lease.epoch).await.unwrap();
+    assert!(first.await.unwrap().is_err() && n.view().with(|d| !d.leases.contains_key("vm")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

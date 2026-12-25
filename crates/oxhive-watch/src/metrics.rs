@@ -101,6 +101,12 @@ pub fn render(engine: &Engine, obs: Option<&Observation>, now: u64) -> String {
         }
         if let Some(c) = obs.cluster.ok() {
             p.one("cluster_quorum", "Whether the cluster can take decisions.", yes(c.quorum));
+            if let Some(s) = c.consensus.saves {
+                p.one("cluster_saves", "Whether the last change asked from this node was saved in time. Without it a majority is not enough.", yes(s));
+            }
+            if let Some(ms) = c.consensus.disk_ms {
+                p.one("cluster_disk_seconds", "What the disk of this node takes for each write of the cluster.", ms as f64 / 1000.0);
+            }
             p.gauge("cluster_node_up", "Whether each node of the cluster answers from here.", c.nodes.iter().map(|n| (l("node", &n.name), yes(n.up))));
             p.gauge("cluster_node_maintenance", "Whether it is in maintenance.", c.nodes.iter().map(|n| (l("node", &n.name), yes(n.maintenance))));
         }

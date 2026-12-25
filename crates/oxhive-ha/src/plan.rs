@@ -159,9 +159,8 @@ pub struct Mover {
 /// Largest first, because the small ones are easier to fit in what is left.
 pub fn drain(mut world: World, node: u64, mut movers: Vec<Mover>, s: &Settings) -> Plan {
     let here = world.name(node);
-    if let Some(n) = world.nodes.get_mut(&node) {
-        n.closed = Some("it is the one to be emptied".into());
-    }
+    // Not a place to look at, nor to explain.
+    world.nodes.remove(&node);
     let size = |w: &World, k: &Key| w.machines.get(k).map_or((0, 0), |m| (m.memory_mib, m.cpu));
     movers.sort_by_key(|m| (std::cmp::Reverse(size(&world, &m.key)), m.key));
     let mut plan = Plan { node, ..Default::default() };
@@ -259,7 +258,7 @@ mod tests {
         assert_eq!(p.steps.len(), 1);
         assert_eq!(
             p.blockers,
-            ["m2 (2) cannot leave a: a: it is the one to be emptied; b: it cannot be moved running (it has not answered yet) nor started there (it has not answered yet); c: 10 MiB of memory short"]
+            ["m2 (2) cannot leave a: b: it cannot be moved running (it has not answered yet) nor started there (it has not answered yet); c: 10 MiB of memory short"]
         );
     }
 

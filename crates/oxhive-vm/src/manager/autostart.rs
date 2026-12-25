@@ -138,7 +138,7 @@ impl Manager {
             if !self.is_waiting(id) {
                 continue;
             }
-            let Some(rule) = self.entry(id).ok().filter(|e| !e.ha.is_marked()).and_then(|e| e.vm().settings.autostart) else {
+            let Some(rule) = self.entry(id).ok().filter(|e| !e.ha.is_marked() && !self.died_leaving(e)).and_then(|e| e.vm().settings.autostart) else {
                 self.cancel_autostart(id);
                 continue;
             };
@@ -371,6 +371,17 @@ mod tests {
         lab.0.stop(101).await.unwrap();
         lab.0.start(101).await.unwrap();
         assert_eq!((vm().settings, vm().next), (Settings { cores: 2, ..tagged }, None));
+        lab.0.stop(101).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_leaving_waits_for_another_node() {
+        let lab = Lab::new(&[Some((0, 0)), Some((1, 0))]).await;
+        lab.0.was_leaving(100);
+        lab.launch(&QUICK).await.unwrap();
+        assert_eq!([100, 101].map(|id| (lab.runs(id), lab.0.is_waiting(id))), [(false, false), (true, false)]);
+        // Only once, or it would never start again if its protection was removed.
+        assert!(!lab.0.died_leaving(&lab.0.entry(100).unwrap()));
         lab.0.stop(101).await.unwrap();
     }
 

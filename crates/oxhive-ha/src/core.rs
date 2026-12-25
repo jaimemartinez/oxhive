@@ -80,6 +80,8 @@ struct Presence {
 pub enum Weak {
     DeadlineFromReply,
     StartWithoutClaim,
+    /// Does no harm to the copies, but stops machines when a renewal is lost.
+    OneRenewal,
     ReleaseWithoutStopping,
     TakeWithoutWaiting,
     ArmWithoutDeadline,
@@ -89,6 +91,9 @@ pub enum Weak {
 }
 
 const RETRY: Ms = 1_000;
+/// A lease granted or renewed within this says that the cluster saves without effort. A disk with 0.4 s for
+/// each write takes longer.
+const QUICK: Ms = 1_000;
 const REPORT_EVERY: Ms = 5_000;
 /// An answer about starting is asked again if it is older than this when it matters.
 const FRESH_ANSWER: Ms = 5_000;
@@ -111,6 +116,8 @@ pub struct Core {
     snap_error: Option<String>,
     write_error: Option<String>,
     machines: BTreeMap<u32, (Machine, u64)>,
+    /// The last one known with each number, also once its record is gone.
+    identities: BTreeMap<u32, String>,
     reports: BTreeMap<u64, (Report, u64)>,
     maintenance: BTreeMap<u64, (Maintenance, u64)>,
     unreadable: BTreeSet<String>,
@@ -132,6 +139,10 @@ pub struct Core {
     /// Epoch up to which the VM manager has confirmed that nothing can start.
     fenced: BTreeMap<u32, u64>,
     busy: BTreeSet<Lane>,
+    /// Renewals of each lease without an answer yet.
+    renewing: BTreeMap<String, u32>,
+    /// The last lease that was granted or renewed came within `QUICK`.
+    quick: bool,
     /// Claims made by this process: those of an earlier one may have been used.
     claims: BTreeSet<(u32, u64)>,
     failed_start: BTreeMap<u32, (u64, String)>,
@@ -190,6 +201,8 @@ impl Core {
             self.keep_leases(now);
             let mut ids: Vec<(u32, u32)> = self.machines.iter().map(|(id, (m, _))| (m.order, *id)).collect();
             ids.extend(self.local.keys().filter(|id| !self.machines.contains_key(id)).map(|id| (0, *id)));
+            // Asked to move, and gone without a trace.
+            ids.extend(self.asked_move.keys().filter(|id| !self.machines.contains_key(id) && !self.local.contains_key(id)).map(|id| (0, *id)));
             ids.sort_unstable();
             for (_, id) in ids {
                 self.attend(id, now);
@@ -204,7 +217,15 @@ impl Core {
     // ---- Asking ----
 
     fn send(&mut self, action: Action) -> bool {
-        if !self.busy.insert(lane(&action)) {
+        let lane = lane(&action);
+        if let Action::Shared(Say::Renew { lease, .. }) = &action {
+            // More than one may be on its way, but none beside a request or a release.
+            if self.busy.contains(&lane) {
+                return false;
+            }
+            *self.renewing.entry(lease.clone()).or_default() += 1;
+        } else if matches!(&lane, Lane::Lease(l) if self.renewing.contains_key(l)) || !self.busy.insert(lane) {
+            // RULE: a lease is not given back while a renewal could still bring it back.
             return false;
         }
         self.out.push(action);
@@ -266,7 +287,13 @@ impl Core {
     // ---- What comes back ----
 
     fn finish(&mut self, now: Ms, d: Done) {
-        self.busy.remove(&lane(&d.action));
+        match &d.action {
+            Action::Shared(Say::Renew { lease, .. }) => match self.renewing.get_mut(lease) {
+                Some(n) if *n > 1 => *n -= 1,
+                _ => drop(self.renewing.remove(lease)),
+            },
+            a => drop(self.busy.remove(&lane(a))),
+        }
         match (d.action, d.reply) {
             (Action::Shared(say), Reply::Shared(r)) => self.heard(now, d.sent, say, r),
             (Action::Driver(ask), Reply::Driver(r)) => self.got(now, d.sent, ask, r),
@@ -285,15 +312,25 @@ impl Core {
                 self.learn(now, sent, *s);
             }
             (Say::Read, Err(Failure::Refused(e) | Failure::Unknown(e))) => self.snap_error = Some(e),
-            (Say::Acquire { lease, .. } | Say::Renew { lease, .. }, Ok(Heard::Lease { epoch, valid })) => {
+            (Say::Acquire { lease, .. } | Say::Renew { lease, .. }, Ok(Heard::Lease { epoch, lasts })) => {
                 self.refused.remove(&lease);
+                self.quick = now < sent + QUICK;
                 // RULE: it counts from before asking, however long the answer took.
                 let from = if weak!(self, DeadlineFromReply) { now } else { sent };
-                self.own.insert(lease, Own { epoch, until: from + valid, renewed: sent });
+                let new = Own { epoch, until: from + lasts, renewed: sent };
+                let o = self.own.entry(lease).or_insert(new);
+                if o.epoch < epoch {
+                    *o = new;
+                } else if o.epoch == epoch {
+                    // The answers may come in another order.
+                    (o.until, o.renewed) = (o.until.max(new.until), o.renewed.max(sent));
+                }
             }
-            (Say::Renew { lease, .. }, Err(Failure::Refused(e))) => {
-                self.own.remove(&lease);
-                self.refused.insert(lease, e);
+            (Say::Renew { lease, epoch }, Err(Failure::Refused(e))) => {
+                if self.own.get(&lease).is_none_or(|o| o.epoch <= epoch) {
+                    self.own.remove(&lease);
+                    self.refused.insert(lease, e);
+                }
             }
             (Say::Acquire { lease, .. }, Err(Failure::Refused(e) | Failure::Unknown(e))) => {
                 self.refused.insert(lease, e);
@@ -320,7 +357,10 @@ impl Core {
             self.versions.insert(key.clone(), (r.version, now));
             let number = |p: &str| key.strip_prefix(p).and_then(|n| n.parse::<u64>().ok());
             let read = if let Some(id) = number("ha-vm-").and_then(|n| u32::try_from(n).ok()) {
-                serde_json::from_str(&r.value).map(|m| drop(self.machines.insert(id, (m, r.version))))
+                serde_json::from_str(&r.value).map(|m: Machine| {
+                    self.identities.insert(id, m.identity.clone());
+                    self.machines.insert(id, (m, r.version));
+                })
             } else if let Some(id) = number("ha-node-") {
                 serde_json::from_str(&r.value).map(|m| drop(self.reports.insert(id, (m, r.version))))
             } else if let Some(id) = number("ha-maint-") {
@@ -369,6 +409,9 @@ impl Core {
                 match r {
                     Ok(Got::Machines(l)) => {
                         self.local = l.into_iter().map(|l| (l.id, l)).collect();
+                        // If it comes back, what was said before it left does not count.
+                        let local = &self.local;
+                        self.can_move.retain(|(id, _), _| local.get(id).is_some_and(|l| matches!(l.state, State::Running { .. } | State::Moving)));
                         self.local_at = Some(sent);
                         self.local_error = None;
                     }
@@ -385,7 +428,7 @@ impl Core {
                 self.can_move.insert((*id, to.id), (answer(r), now));
                 return;
             }
-            Ask::Start { id, .. } | Ask::Extend { id, .. } | Ask::Mark { id, .. } | Ask::Shutdown { id } => *id,
+            Ask::Start { id, .. } | Ask::Extend { id, .. } | Ask::Mark { id, .. } | Ask::Shutdown { id, .. } => *id,
             Ask::Stop { id, .. } | Ask::Free { id, .. } | Ask::Migrate { id, .. } => *id,
         };
         self.ordered.insert(id, now);
@@ -431,6 +474,11 @@ impl Core {
         self.own.get(lease).copied().filter(|o| now < o.until)
     }
 
+    #[cfg(test)]
+    pub fn holding(&self, now: Ms) -> Vec<(String, u64)> {
+        self.own.iter().filter(|(_, o)| now < o.until).map(|(l, o)| (l.clone(), o.epoch)).collect()
+    }
+
     /// When a machine under this lease has to begin to end.
     fn run_until(&self, o: Own) -> Ms {
         o.until.saturating_sub(self.s.kill_budget)
@@ -445,9 +493,16 @@ impl Core {
         self.watches.get(&lease).is_some_and(|w| now < w.at + self.s.lease + self.s.lease / 10)
     }
 
+    /// The same, for a person who reads it on this node: its own lease may have lapsed, but it answers.
+    fn answers(&self, node: u64, now: Ms) -> bool {
+        self.alive(node, now) || node == self.me() && self.snap.quorum && self.healthy(now)
+    }
+
     /// Present for long enough, more so if it comes and goes.
     fn stable(&self, node: u64, now: Ms) -> Result<(), String> {
-        let Some(p) = self.presence.get(&node).filter(|p| p.up) else { return Err("it does not answer".into()) };
+        let Some(p) = self.presence.get(&node).filter(|p| p.up) else {
+            return Err(if self.answers(node, now) { "its own lease has lapsed, and it asks for it again" } else { "it does not answer" }.into());
+        };
         let wait = self.s.node_stable << p.drops.len().min(5);
         let been = now.saturating_sub(p.since);
         if been >= wait {
@@ -494,11 +549,11 @@ impl Core {
             }
             match (self.holds(&lease, now), self.holder(&lease)) {
                 (Some(o), _) if now < o.renewed + self.s.renew_every => {}
-                (Some(o), _) => self.try_shared(Say::Renew { lease: lease.clone(), epoch: o.epoch }, &lease, now),
+                (Some(o), _) => self.renew(&lease, o.epoch, true, now),
                 (None, Some((n, _))) if n != me && self.recent(&lease, now) => {}
                 // This process is new, but the node is not gone: its machines run.
                 (None, Some((n, epoch))) if n == me && self.flagged(me) && lease != COORDINATOR => {
-                    self.try_shared(Say::Renew { lease: lease.clone(), epoch }, &lease, now);
+                    self.renew(&lease, epoch, true, now);
                 }
                 (None, _) if self.flagged(me) => {}
                 (None, _) => self.try_shared(Say::Acquire { lease: lease.clone(), duration: self.s.lease }, &lease, now),
@@ -506,6 +561,22 @@ impl Core {
         }
         for id in self.machines.keys().chain(self.local.keys()).copied().collect::<BTreeSet<_>>() {
             self.keep_machine(id, healthy, now);
+        }
+    }
+
+    /// The answer of one that is slow still counts, and one that was lost is not waited for: with `again`,
+    /// up to two more go out beside it, with time for the last one to arrive before the deadline. If the
+    /// cluster was already slow to save it is only one, and later: more writes would only make it slower.
+    fn renew(&mut self, lease: &str, epoch: u64, again: bool, now: Ms) {
+        let wait = match self.renewing.get(lease) {
+            None => RETRY,
+            Some(_) if !again || weak!(self, OneRenewal) => return,
+            Some(1..=2) if self.quick => (self.s.lease - self.s.kill_budget - self.s.renew_every) / 4,
+            Some(1) => self.s.renew_every,
+            Some(_) => return,
+        };
+        if self.tried.get(lease).is_none_or(|t| now >= t + wait) && self.send(Action::Shared(Say::Renew { lease: lease.into(), epoch })) {
+            self.tried.insert(lease.into(), now);
         }
     }
 
@@ -517,7 +588,7 @@ impl Core {
         let lease = machine_key(id);
         let (own, holder, me) = (self.holds(&lease, now), self.holder(&lease), self.me());
         let deadline = self.local.get(&id).and_then(|l| match l.state {
-            State::Running { until: Some(u) } => Some((l.epoch, u)),
+            State::Running { until: Some(u) } => Some((l.epoch, u, l.identity.clone())),
             _ => None,
         });
         let ours = self.machines.get(&id).is_some_and(|(m, _)| m.target == Some(me) && (m.armed || m.moving.is_none()));
@@ -525,20 +596,20 @@ impl Core {
         if healthy && (ours || deadline.is_some() || self.taking.contains(&id)) {
             match (own, holder) {
                 (Some(o), _) if now >= o.renewed + self.s.renew_every => {
-                    self.try_shared(Say::Renew { lease: lease.clone(), epoch: o.epoch }, &lease, now);
+                    self.renew(&lease, o.epoch, deadline.is_some(), now);
                 }
                 // This process is new, but the machine and its lease are not.
                 (None, Some((n, epoch))) if n == me && deadline.is_some() => {
-                    self.try_shared(Say::Renew { lease: lease.clone(), epoch }, &lease, now);
+                    self.renew(&lease, epoch, true, now);
                 }
                 _ => {}
             }
         }
-        let Some((epoch, until)) = deadline else { return };
+        let Some((epoch, until, identity)) = deadline else { return };
         if let Some(o) = own.filter(|o| o.epoch >= epoch) {
             let run_until = self.run_until(o);
             if run_until > until + 500 {
-                self.order(Ask::Extend { id, epoch: o.epoch, until: run_until });
+                self.order(Ask::Extend { id, identity: identity.clone(), epoch: o.epoch, until: run_until });
             }
         }
         let lost = own.is_none()
@@ -548,7 +619,7 @@ impl Core {
             };
         // The deadline does it too. This is sooner when the lease is known to be gone.
         if lost || now >= until {
-            self.order(Ask::Stop { id, epoch });
+            self.order(Ask::Stop { id, identity, epoch });
         }
     }
 
@@ -580,7 +651,7 @@ impl Core {
         let Some(o) = self.holds(&lease, now) else { return };
         // RULE: off, and with nothing on its way that could start it.
         if self.fenced.get(&id).is_none_or(|f| *f < o.epoch) && !weak!(self, ReleaseWithoutStopping) {
-            self.order(Ask::Stop { id, epoch: o.epoch });
+            self.order(Ask::Stop { id, identity: self.whose(id), epoch: o.epoch });
         } else if self.send(Action::Shared(Say::Release { lease: lease.clone(), epoch: o.epoch })) {
             self.own.remove(&lease);
         }
@@ -591,13 +662,24 @@ impl Core {
         let lease = machine_key(id);
         let Some(epoch) = self.own.get(&lease).map(|o| o.epoch) else { return };
         if self.fenced.get(&id).is_none_or(|f| *f < epoch) {
-            self.order(Ask::Free { id, epoch: epoch.max(floor) });
+            self.order(Ask::Free { id, identity: self.whose(id), epoch: epoch.max(floor) });
         } else if self.send(Action::Shared(Say::Release { lease: lease.clone(), epoch })) {
             self.own.remove(&lease);
         }
     }
 
     // ---- The machines of this node ----
+
+    /// The machine that an order is about, whatever has its number here.
+    fn whose(&self, id: u32) -> String {
+        let here = || self.local.get(&id).map(|l| l.identity.clone());
+        self.identities.get(&id).cloned().or_else(here).unwrap_or_default()
+    }
+
+    /// Whether the number of a protected machine is another one's here.
+    fn is_other(&self, l: &Local) -> bool {
+        self.machines.get(&l.id).is_some_and(|(m, _)| m.identity != l.identity)
+    }
 
     /// `None` if what is known of it is older than what was last asked of it.
     fn see(&self, id: u32, now: Ms) -> Option<Option<Local>> {
@@ -629,10 +711,15 @@ impl Core {
         if !self.read_since_written(&machine_key(id)) {
             return;
         }
-        if loc.as_ref().is_some_and(|l| l.identity != m.identity) {
-            self.why.insert(id, "another machine of this node has the same number".into());
-            return;
-        }
+        // Nothing is asked of that one: for the protected one it is as if there were nothing here, so it
+        // cannot start and goes to another node.
+        let loc = match loc {
+            Some(Local { state: State::Moved { .. }, epoch, identity, .. }) if identity != m.identity => {
+                self.order(Ask::Free { id, identity, epoch: epoch + 1 });
+                return;
+            }
+            l => l.filter(|l| l.identity == m.identity),
+        };
         if m.target != Some(self.me()) {
             return self.part_with(id, &m, loc, now);
         }
@@ -660,12 +747,12 @@ impl Core {
         }
         let Some(l) = loc else { return self.give_back(id, now) };
         match l.state {
-            State::Moved { .. } => drop(self.order(Ask::Free { id, epoch: l.epoch + 1 })),
+            State::Moved { .. } => drop(self.order(Ask::Free { id, identity: l.identity, epoch: l.epoch + 1 })),
             // With a deadline and nobody to renew it: it ends by itself.
             State::Running { until: Some(_) } | State::Moving => {}
             State::Off { .. } if self.holds(&machine_key(id), now).is_some() => self.give_back(id, now),
             // Unless the snapshot is from before it was protected.
-            _ if l.marked && self.snap.quorum && self.snap.applied > l.epoch => drop(self.order(Ask::Free { id, epoch: l.epoch })),
+            _ if l.marked && self.snap.quorum && self.snap.applied > l.epoch => drop(self.order(Ask::Free { id, identity: l.identity, epoch: l.epoch })),
             _ => {}
         }
     }
@@ -673,7 +760,7 @@ impl Core {
     /// Another node is to have it.
     fn part_with(&mut self, id: u32, m: &Machine, loc: Option<Local>, now: Ms) {
         match loc.as_ref().map(|l| (&l.state, l.epoch)) {
-            Some((State::Moved { .. }, epoch)) => drop(self.order(Ask::Free { id, epoch: epoch + 1 })),
+            Some((State::Moved { .. }, epoch)) => drop(self.order(Ask::Free { id, identity: self.whose(id), epoch: epoch + 1 })),
             Some((State::Running { until: Some(_) }, epoch)) => self.shut_down(id, epoch, now),
             // It was moved just when it was being protected. Nobody can start it until its deadline
             // is in place, and only the node that has it can do that.
@@ -697,11 +784,11 @@ impl Core {
     fn shut_down(&mut self, id: u32, epoch: u64, now: Ms) {
         match self.shutting.get(&id) {
             None => {
-                if self.order(Ask::Shutdown { id }) {
+                if self.order(Ask::Shutdown { id, identity: self.whose(id) }) {
                     self.shutting.insert(id, now);
                 }
             }
-            Some(t) if now >= t + self.s.shutdown => drop(self.order(Ask::Stop { id, epoch })),
+            Some(t) if now >= t + self.s.shutdown => drop(self.order(Ask::Stop { id, identity: self.whose(id), epoch })),
             Some(_) => {}
         }
     }
@@ -717,7 +804,7 @@ impl Core {
                 });
             }
         } else if loc.as_ref().is_some_and(|l| l.marked) {
-            self.order(Ask::Free { id, epoch: m.floor.max(epoch) });
+            self.order(Ask::Free { id, identity: self.whose(id), epoch: m.floor.max(epoch) });
         } else if self.holds(&machine_key(id), now).is_some() {
             self.give_back_unarmed(id, m.floor);
         } else {
@@ -742,7 +829,7 @@ impl Core {
             return;
         };
         match l.state {
-            State::Running { until: Some(_) } => drop(self.order(Ask::Free { id, epoch: m.floor.max(l.epoch) })),
+            State::Running { until: Some(_) } => drop(self.order(Ask::Free { id, identity: self.whose(id), epoch: m.floor.max(l.epoch) })),
             State::Running { until: None } => {
                 if let Some(why) = self.not_yet(id, to, now) {
                     let there = self.name(to);
@@ -752,7 +839,7 @@ impl Core {
                     });
                 } else if self.holds(&machine_key(id), now).is_some() {
                     self.give_back_unarmed(id, m.floor);
-                } else if self.order(Ask::Migrate { id, to: NodeRef { id: to, name: self.name(to) } }) {
+                } else if self.order(Ask::Migrate { id, identity: self.whose(id), to: NodeRef { id: to, name: self.name(to) } }) {
                     self.asked_move.insert(id, to);
                 }
             }
@@ -787,12 +874,16 @@ impl Core {
     /// Gives a deadline to what may be running, and only then lets others start it.
     fn arm(&mut self, id: u32, m: &Machine, loc: Option<Local>, now: Ms) {
         let Some(l) = loc else {
-            self.why.insert(id, "it is not protected yet: the VM manager does not have it".into());
+            let other = self.local.contains_key(&id);
+            let why = if other { "another machine of this node has the same number" } else { "the VM manager does not have it" };
+            self.why.insert(id, format!("it is not protected yet: {why}"));
             return;
         };
         match l.state {
             State::Moved { to } => return self.moved(id, to, now),
             State::Moving => return,
+            // Its mark is enough, also with a lease: to mark it again it would need its storage.
+            State::Off { .. } if l.marked && l.epoch > m.floor => return self.arm_off(id, m, &l, now),
             _ => {}
         }
         // RULE: an epoch that was closed is not used again, or an old order could undo this.
@@ -810,12 +901,20 @@ impl Core {
         let guarded = l.marked && l.epoch == o.epoch && l.state != State::Running { until: None };
         if guarded || weak!(self, ArmWithoutDeadline) {
             // RULE: from here on others may start it once the lease ends.
-            self.change(id, now, |m| m.armed = true);
+            self.change(id, now, |m| {
+                m.armed = true;
+                if m.note.contains(NOBODY) {
+                    m.note.clear();
+                }
+            });
         } else {
+            if matches!(l.state, State::Off { .. }) && self.tell_nobody(id, m, now) {
+                return;
+            }
             if let Some(e) = self.failed_order.get(&id) {
                 self.why.insert(id, format!("it is not protected yet: {e}"));
             }
-            self.order(Ask::Extend { id, epoch: o.epoch, until: self.run_until(o) });
+            self.order(Ask::Extend { id, identity: self.whose(id), epoch: o.epoch, until: self.run_until(o) });
         }
     }
 
@@ -825,27 +924,38 @@ impl Core {
         // epoch of the mark is above all those of before the move, whatever the manager may have
         // forgotten. Without quorum this may be an old one, but then nothing is written either.
         if l.marked && l.epoch > m.floor || weak!(self, ArmWithoutMark) {
-            self.change(id, now, |m| (m.armed, m.floor) = (true, m.floor.max(l.epoch)));
+            self.change(id, now, |m| {
+                (m.armed, m.floor) = (true, m.floor.max(l.epoch));
+                if m.note.contains(NOBODY) {
+                    m.note.clear();
+                }
+            });
             return;
         }
-        if let Some(e) = self.failed_order.get(&id).cloned() {
-            // In its record, so that every node tells it.
-            let here = self.name(self.me());
-            let note = clean(&format!("it is off on {here} and {NOBODY}. It starts by itself once {here} can write where its disks are: {e}"));
-            if m.note != note {
-                self.change(id, now, |m| m.note = note);
-                return;
-            }
+        if self.tell_nobody(id, m, now) {
+            return;
         }
         // Refused if somebody has just started it: then it goes on, and leaves as the others do.
-        self.order(Ask::Mark { id, epoch: self.snap.applied });
+        self.order(Ask::Mark { id, identity: self.whose(id), epoch: self.snap.applied });
+    }
+
+    /// Why it can be left to nobody, in its record, so that every node tells it. False if it is there already.
+    fn tell_nobody(&mut self, id: u32, m: &Machine, now: Ms) -> bool {
+        let Some(e) = self.failed_order.get(&id) else { return false };
+        let here = self.name(self.me());
+        let note = clean(&format!("it is off on {here} and {NOBODY}. It starts by itself once {here} can write where its disks are: {e}"));
+        if m.note == note {
+            return false;
+        }
+        self.change(id, now, |m| m.note = note);
+        true
     }
 
     fn stop_here(&mut self, id: u32, m: &Machine, loc: Option<Local>, now: Ms) {
         match loc.as_ref().map(|l| (&l.state, l.epoch)) {
             Some((State::Running { until: Some(_) }, epoch)) => self.shut_down(id, epoch, now),
             // Somebody started it behind our back, and its lease may be elsewhere.
-            Some((State::Running { until: None }, _)) => drop(self.order(Ask::Stop { id, epoch: self.snap.applied })),
+            Some((State::Running { until: None }, _)) => drop(self.order(Ask::Stop { id, identity: self.whose(id), epoch: self.snap.applied })),
             Some((State::Moving | State::Moved { .. }, _)) => {}
             _ => {
                 self.shutting.remove(&id);
@@ -883,8 +993,8 @@ impl Core {
             State::Running { until: None } => {
                 // Nobody should have started it like this.
                 match own.filter(|o| o.epoch > self.closed(id, last)) {
-                    Some(o) => self.order(Ask::Extend { id, epoch: o.epoch, until: self.run_until(o) }),
-                    None => self.order(Ask::Stop { id, epoch: self.snap.applied }),
+                    Some(o) => self.order(Ask::Extend { id, identity: self.whose(id), epoch: o.epoch, until: self.run_until(o) }),
+                    None => self.order(Ask::Stop { id, identity: self.whose(id), epoch: self.snap.applied }),
                 };
                 return;
             }
@@ -1158,14 +1268,15 @@ impl Core {
             return self.delete(id, now);
         }
         // It may still be shutting down on this very node.
-        if !matches!(self.see(id, now), Some(None | Some(Local { state: State::Off { .. }, .. }))) {
+        let Some(loc) = self.see(id, now) else { return };
+        if loc.is_some_and(|l| !self.is_other(&l) && !matches!(l.state, State::Off { .. })) {
             return;
         }
         // RULE: having the lease proves that it no longer runs there, and closing its epoch, that
         // it is not going to run here.
         let Some(o) = self.obtain(id, 0, now) else { return };
         if self.fenced.get(&id).is_none_or(|f| *f < o.epoch) {
-            self.order(Ask::Stop { id, epoch: o.epoch });
+            self.order(Ask::Stop { id, identity: self.whose(id), epoch: o.epoch });
         } else {
             self.delete(id, now);
         }
@@ -1219,7 +1330,7 @@ fn lane(a: &Action) -> Lane {
         Action::Driver(Ask::List) => Lane::List,
         Action::Driver(Ask::CanStart { id, .. }) => Lane::CanStart(*id),
         Action::Driver(Ask::CanMove { id, to }) => Lane::CanMove(*id, to.id),
-        Action::Driver(Ask::Start { id, .. } | Ask::Extend { id, .. } | Ask::Mark { id, .. } | Ask::Shutdown { id }) => Lane::Machine(*id),
+        Action::Driver(Ask::Start { id, .. } | Ask::Extend { id, .. } | Ask::Mark { id, .. } | Ask::Shutdown { id, .. }) => Lane::Machine(*id),
         Action::Driver(Ask::Stop { id, .. } | Ask::Free { id, .. } | Ask::Migrate { id, .. }) => Lane::Machine(*id),
     }
 }
