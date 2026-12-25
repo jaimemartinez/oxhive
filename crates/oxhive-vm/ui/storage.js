@@ -46,12 +46,23 @@ export function cure(v) {
   if (!disk || !/space/i.test(v.problem) || !limitTo(v.home.limit, () => everywhere("administrator", "storage-manage"))) return null;
   return v.home.storage.some((l) => l.ready && (l.name ?? "") !== where(disk) && l.free > disk.size_gib * 2 ** 30) ? { label: "Move the disk…", run: () => attempt(moveDisk(v, i)) } : { label: "Free space…", run: () => freeSpace(v.home, disk.place?.location ?? null) };
 }
-/** Resuming did not cure it. QEMU has to open the disk again, and that is a new start. */
+/** QEMU has to open the disk again, and that is a new start. A protected one does it by itself. */
 function startAnew(v) {
-  const { stop, start } = actions(v), power = (action) => run(`${v.url}/power/${action}`, { method: "POST" });
-  return { label: "Force stop and start…", why: stop?.why || start?.why, run: () => ask(`Force stop and start ${v.settings.name}`,
-    "What its system had not written yet is lost, as in a power cut. What is already on the drive stays. Check first that the drive works: if it does not, the machine does not start again.",
+  if (v.protected) return null;
+  const { stop } = actions(v), power = (action) => run(`${v.url}/power/${action}`, { method: "POST" });
+  return { label: "Force stop and start…", why: stop?.why, run: () => ask(`Force stop and start ${v.settings.name}`,
+    "What its system was saving in the last moments may be lost, as in a power cut. What is already on the drive stays. Check first that the drive works: if it does not, the machine does not start again.",
     "Force stop and start", async () => { await power("stop"); await power("start"); }) };
+}
+/** Its drive gave an error, and what was lost with it left the disk damaged. */
+export async function repairDisks(v) {
+  await readyStorage(v.home);
+  const which = v.damaged.length === 1 ? `Disk ${v.damaged[0]} is` : `Disks ${v.damaged.join(", ")} are`, files = { storage: v.home.storage.filter((l) => !l.pool) };
+  openDialog(`Repair the disks of ${v.settings.name}`, [
+    h("p", {}, `${which} damaged since an error of the drive. Repairing puts the tables of the disk right. It does not bring back what the drive lost: check the files of the machine afterwards, or restore a backup instead.`),
+    h("p", {}, "First a copy is made of the disk as it is now. If it does not fit, nothing is repaired."),
+    locationField(files, "", { label: "Keep that copy in" }),
+  ], "Repair", (f) => run(`${v.url}/repair`, { method: "POST", body: { location: readLocation(f) } }));
 }
 /** What can be done now to have more room in a place. Nothing here loses anything by itself. */
 export function freeSpace(N, name = null) {
@@ -72,6 +83,7 @@ export function freeSpace(N, name = null) {
     list.length ? h("ul", { class: "plan" }, list) : h("p", {}, "No machine has disks there."),
     h("ul", { class: "plan" }, (l?.unused ?? []).some((v) => v.ours) && row("Volumes without a machine", plural((l.unused ?? []).filter((v) => v.ours).length, "volume"), btn("Look…", (e) => close(e, () => unused(N, l)), "plain")),
       row("Old backups", N.backups.beside_machines ? "They are on the same drive as the machines" : "Only if they are on that same drive", look(`${N.link}/backups`)),
+      !name && N.containers?.state === "ok" && row("Images and volumes of containers", "Those that no container uses, if they are on that same drive", look(`${N.link}/containers/images`)),
       row("Installation discs and images", "Those that are no longer used", look(`${N.link}/isos`)))], "Done", () => {}, { wide: true, only: true });
 }
 
@@ -101,12 +113,16 @@ export async function moveDisk(vm, i) {
   const from = where(vm.disks[i]), n = vm.numbers?.[i] ?? i;
   const choice = locationField(N, N.storage.map((l) => l.name ?? "").find((n) => n !== from), { label: "Move to" });
   choice.querySelector(`option[value="${CSS.escape(from)}"]`)?.remove();
+  const flaw = vm.status !== "stopped" && vm.copy_flaw;
+  if (flaw && !flaw.unsure) return void openDialog(`Move disk ${n} of ${vm.settings.name}`, h("p", {}, `${flaw.text}.`), "Close", () => {}, { only: true });
   openDialog(`Move disk ${n} of ${vm.settings.name}`, [
     choice,
     h("p", { class: "muted" }, vm.status === "stopped" ? "The copy is read back and compared before the original is deleted. The machine cannot start meanwhile."
       : "The machine goes on running. The original is deleted once the machine uses the new disk. Disks with snapshots can only be moved with the machine stopped."),
+    flaw && h("p", {}, `${flaw.text}.`),
+    flaw && h("label", { class: "check" }, h("input", { type: "checkbox", name: "risk", value: "1", required: true }), h("span", {}, "Move it all the same")),
   // Without waiting for it: the progress is on the page.
-  ], "Move", (f) => { attempt(run(`${vm.url}/disks/${n}/move`, { method: "POST", body: { location: readLocation(f) } })); });
+  ].filter(Boolean), "Move", (f) => { attempt(run(`${vm.url}/disks/${n}/move`, { method: "POST", body: { location: readLocation(f), ...(f.get("risk") && { risk: true }) } })); });
 }
 
 const share = (p) => (p.total ? Math.min(99, (p.done / p.total) * 100) : 0);

@@ -1,15 +1,18 @@
 // What a machine is called, how it is and what can be done with it. The same list of actions feeds
 // buttons, menus and the search.
 
-import { api, ask, attempt, date, duration, field, h, openDialog, plural, run, state, vmState } from "./lib.js";
+import { suspendAction } from "./snapshots.js";
+import { api, ask, attempt, bytes, date, duration, field, h, openDialog, pct, plural, run, state, vmState } from "./lib.js";
 import { why } from "./access.js";
-import { allow, can, everywhere, limitTo, me } from "./users.js";
+import { allow, can, everywhere, isBox, limitTo, me } from "./users.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { migrateAction, moveLabel } from "./migrate.js";
 import { menuWaits } from "./guest-tools.js";
 import { trimAction } from "./guest.js";
 import { templateActions } from "./templates.js";
+import { exportAction } from "./export.js";
 import { isArm } from "./arm.js";
+import { startWith } from "./devices.js";
 import { editSecurity } from "./security.js";
 import { backUp, ownBackups, unknownBackups } from "./backups.js";
 import { editVm, post } from "./settings.js";
@@ -17,7 +20,7 @@ import { editVm, post } from "./settings.js";
 export const go = (hash) => { location.hash = hash; };
 /** Also of a container, whose numbers are above those of the machines. */
 export const nameOf = (id, N) => (N.vms.find((v) => v.id === id) ?? N.containers.data?.find((c) => c.id === id))?.settings.name;
-export const placeOf = (id, N) => `${N.link}/${id > 1_000_000 ? "containers" : "vm"}/${id}`;
+export const placeOf = (id, N) => `${N.link}/${isBox(id) ? "containers" : "vm"}/${id}`;
 /** Its name and, if there are several nodes, where it is. */
 export const fullName = (v) => `${v.settings.name}${fleet.several() ? ` on ${v.home.name}` : ""}`;
 export const memoryShare = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
@@ -26,7 +29,7 @@ export const network = (n) => (n.mode === "bridge" ? `Bridge ${n.bridge}` : n.mo
 export const networks = (s) => [...new Set(s.networks.map(network))].join(", ") || "Not connected";
 /** Each machine is in one of these and only one, so that their counts add up to all of them. */
 export const KINDS = [["trouble", "With problems"], ["on", "On"], ["off", "Off"], ["templates", "Templates"], ["away", "Not known"]];
-export const kindOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
+export const kindOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost || v.lost ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
 export const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(a.delay_secs)} wait` : ""}`;
 
 const deleteVm = async (vm) => {
@@ -63,7 +66,9 @@ export const leaving = (vm) => vm.status !== "stopped" && doing(vm, "shut down")
 export const returning = (vm) => doing(vm, "restart");
 /** Its automatic start has not come yet, or failed and will be tried again. */
 export const waiting = (vm) => vm.waiting && vm.status === "stopped";
-export const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (vm.unread ? state("failed", vm.status === "stopped" ? "Cannot be read" : "Running, but cannot be read") : vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vmState(vm.status));
+/** With cards of the node, it does not start until all its memory is set aside. */
+const aside = (vm) => vm.status !== "stopped" && vm.aside && state("busy", `Setting ${bytes(vm.aside.total)} of memory aside, ${pct(100 * vm.aside.done / vm.aside.total)}`);
+export const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (aside(vm) || null) ?? (vm.unread ? state("failed", vm.status === "stopped" ? "Cannot be read" : "Running, but cannot be read") : vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vm.suspended ? state("paused", "Suspended") : vmState(vm.status));
 
 /** Each one is { label, icon, run, danger, why }: `why` is what keeps it from being done now. */
 export function actions(vm) {
@@ -77,26 +82,28 @@ export function actions(vm) {
 }
 function actionsHere(vm) {
   const live = vm.status !== "stopped", paused = vm.status === "paused", going = leaving(vm) || returning(vm);
-  const still = vm.template ? "It is a template" : live && "Shut it down first";
+  const still = vm.template ? "It is a template" : live ? "Shut it down first" : vm.suspended && "It is suspended";
   return allow({
-    ...(paused ? { start: { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) } }
-      : !live && { start: { label: "Start", icon: "play", why: vm.template && "Templates do not start: make a machine from it", run: () => attempt(power(vm, "start")) },
-        menu: { label: "Start in its boot menu", icon: "list", why: vm.template && "Templates do not start: make a machine from it", run: () => attempt((async () => { await power(vm, "start-menu"); menuWaits(vm); go(vm.href); })()) } }),
+    ...(paused ? { start: { label: "Resume", icon: "play", why: vm.problem_stays && "Its drive returned an error: it has to be stopped by force and started", run: () => attempt(power(vm, "resume")) } }
+      : !live && { start: { label: vm.suspended ? "Resume" : "Start", icon: "play", why: vm.template ? "Templates do not start: make a machine from it" : vm.export && "It is being exported: wait for its download, or cancel it", run: () => attempt(startWith(vm, () => power(vm, "start"))) },
+        menu: { label: "Start in its boot menu", icon: "list", why: vm.suspended ? "It is suspended" : vm.template ? "Templates do not start: make a machine from it" : vm.export && "It is being exported: wait for its download, or cancel it", run: () => attempt((async () => { await power(vm, "start-menu"); menuWaits(vm); go(vm.href); })()) } }),
     ...(live && {
       ...(!paused && {
         shutdown: { label: "Shut down", icon: "power", why: going && "It is already on its way", run: () => attempt(power(vm, "shutdown")) },
         reboot: { label: "Restart", icon: "reset", why: going && "It is already on its way", run: () => attempt(power(vm, "reboot")) },
-        pause: { label: "Pause", icon: "pause", why: vm.status !== "running" && "It is not running yet", run: () => attempt(power(vm, "pause")) } }),
+        pause: { label: "Pause", icon: "pause", why: vm.status !== "running" && "It is not running yet", run: () => attempt(power(vm, "pause")) },
+        suspend: suspendAction(vm) }),
       reset: { label: "Reset…", icon: "reset", danger: true, run: () => ask(`Reset ${vm.settings.name}`, "This is like pressing its reset button: anything unsaved is lost. \"Restart\" shuts it down first.", "Reset", () => power(vm, "reset")) },
       stop: { label: "Force stop…", icon: "stop", danger: true, run: () => forceStop([vm]) } }),
     ...(waiting(vm) && { stop: { label: "Cancel automatic start", icon: "stop", run: () => attempt(power(vm, "stop")) } }),
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${vm.url}/backups/cancel`, { method: "POST" })) }
-      : { label: "Back up now", icon: "save", why: !vm.disks.length && "It has no disks", run: () => backUp(vm) },
+      : { label: "Back up now", icon: "save", why: !vm.disks.length ? "It has no disks" : vm.sharing && "It shares its disks with another", run: () => backUp(vm) },
     trim: trimAction(vm),
     ...(everywhere("administrator", "vm-migrate") && { migrate: migrateAction(vm) }),
     edit: { label: "Settings…", icon: "edit", why: vm.template && "Turn it back into a machine first", run: () => editVm(vm) },
     ...(vm.security_fixed && vm.settings.firmware === "uefi" && !isArm(vm.settings) && { security: { label: "Firmware security…", icon: "edit", why: still || (vm.backup && "Wait for its backup") || (vm.clone && "Wait for its copy"), run: () => editSecurity(vm, vm.home.node) } }),
     ...templateActions(vm),
+    export: exportAction(vm),
     remove: { label: "Delete…", icon: "trash", danger: true, why: live && "Shut it down first", run: () => attempt(deleteVm(vm)) },
   }, vm.id);
 }
@@ -104,7 +111,7 @@ function actionsHere(vm) {
 export function vmMenu(vm, open = true) {
   const a = actions(vm), own = fleet.own();
   const who = me().rules && vm.home === own && { label: "Who can do what?", icon: "search", run: () => attempt(why(own, undefined, vm.id)) };
-  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.menu, a.shutdown, a.reboot, a.pause, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim, who], [a.linked, a.clone, a.template, a.guest, a.security, a.remove]]
+  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.menu, a.shutdown, a.reboot, a.pause, a.suspend, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim, who], [a.linked, a.clone, a.export, a.template, a.guest, a.security, a.remove]]
     .map((g) => (g || []).filter(Boolean)).filter((g) => g.length).flatMap((g, i) => [...(i ? [null] : []), ...g]);
 }
 /** The one that makes most sense now. */

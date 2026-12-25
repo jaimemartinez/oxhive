@@ -18,8 +18,8 @@ fi
 
 if [ "$1" = purge ]; then
     if command -v deb-systemd-helper >/dev/null; then
-        deb-systemd-helper purge oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
-        deb-systemd-helper unmask oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
+        deb-systemd-helper purge oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-front.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-devices.socket oxhive-devices.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
+        deb-systemd-helper unmask oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-front.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-devices.socket oxhive-devices.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
     fi
     rm -f /var/lib/oxhive-update/new-units
     # Only the list of network drives, with its passwords. Never the folder above: the drives can still be mounted in it.

@@ -108,7 +108,10 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
             app.tasks.spawn("start by high availability", Some(id), "oxhive", async move {
                 let r = manager.ha_start(id, &o.identity, epoch, until).await;
                 let _ = tx.send(r.as_ref().map(|_| ()).map_err(|e| No(e.status, e.message.clone())));
-                r
+                match r {
+                    Ok(brought) => Ok(manager.tell_brought(brought).await),
+                    Err(e) => Err(e),
+                }
             });
             rx.await.map_err(|_| No(StatusCode::INTERNAL_SERVER_ERROR, "it failed halfway".into()))??;
         }
@@ -158,6 +161,20 @@ fn access(app: &App) -> Option<anyhow::Result<(SocketAddr, String)>> {
     })())
 }
 
+/// Whether this node is in maintenance, or being emptied for it. If neither the cluster nor high
+/// availability answers, nobody can have asked for it now.
+pub(crate) async fn emptying(app: &App) -> bool {
+    let cluster = app.modules.cluster().await;
+    let me = &cluster["data"]["id"];
+    if !me.is_null() && cluster["data"]["nodes"].as_array().is_some_and(|l| l.iter().any(|n| n["id"] == *me && n["maintenance"] == true)) {
+        return true;
+    }
+    let Some(Ok((addr, token))) = access(app) else { return false };
+    let ha = outcome(call(addr, "GET", "/v1/ha", &token, "", Duration::from_secs(2)).await);
+    let d = &ha["data"];
+    d["node"].as_u64().is_some_and(|id| !d["maintenance"][id.to_string()].is_null())
+}
+
 async fn status(State(app): State<App>) -> Json<Value> {
     let ha = async {
         match access(&app) {
@@ -192,7 +209,26 @@ async fn plan(State(app): State<App>) -> Result<Json<Value>> {
         }
         v["id"] = json!(format!("{}{}", v["id"].as_str().unwrap_or_default(), staying(&stay)));
     }
+    let less = less_protected(&app, &v).await;
+    if let (Some(l), false) = (v["warnings"].as_array_mut(), less.is_empty()) {
+        l.extend(less.into_iter().map(Value::from));
+    }
     Ok(Json(v))
+}
+
+/// Which machines of a plan would have fewer backups or snapshots where they go. `oxhive-ha` does not
+/// know of them, and it prevents nothing.
+async fn less_protected(app: &App, plan: &Value) -> Vec<String> {
+    let steps: Vec<(u32, u64)> = plan["steps"].as_array().into_iter().flatten().filter_map(|s| Some((u32::try_from(s["id"].as_u64()?).ok()?, s["to"].as_u64()?))).collect();
+    if steps.is_empty() {
+        return vec![];
+    }
+    let Ok(ha) = ask(app, "GET", "/v1/ha", None).await else { return vec![] };
+    let name = |id: u64| ha["nodes"].as_array().into_iter().flatten().find(|n| n["id"] == id).and_then(|n| n["name"].as_str()).map(String::from);
+    let look = steps.into_iter().filter_map(|(id, to)| Some((id, name(to)?))).map(|(id, to)| async move {
+        tokio::time::timeout(Duration::from_secs(10), app.manager.rules_there(id, &to)).await.unwrap_or_default()
+    });
+    futures_util::future::join_all(look).await.into_iter().flatten().collect()
 }
 
 /// Goes at the end of the identifier of a plan, which is only good while they are the same.

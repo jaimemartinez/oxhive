@@ -34,18 +34,23 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   switched off. Windows does not count as a boot a shutdown with Fast Startup; a restart does.
 - The guest agent is never needed for anything. VMs started by an earlier version connect it the
   next time that they are shut down and started, not when they restart from inside.
-- Snapshots cover the disks, not the memory or the configuration; the UEFI variables, only in
-  machines with a TPM, together with it. Going
-  back to one needs the VM stopped.
+- Snapshots cover the disks, not the configuration; the UEFI variables, only in machines with a TPM,
+  together with it. Going back to one needs the VM stopped. One taken with the memory also keeps the
+  configuration and those variables, and goes back to the VM running, on the same node and with the
+  same version of QEMU and the same processor. If not, its disks can still be used.
+- A suspended VM, and one that goes back to a snapshot with memory, wakes up with the clock of that
+  instant. The guest agent puts it right; without it, that is up to its own system.
 - A backup or snapshot of a running VM is taken with the file systems of the guest at rest if it has
   `qemu-guest-agent`. Without it, or if it does not answer, it is what a power cut would leave, and
   it is marked as such: the guest recovers as it would after one. Databases may still need their own
-  copy. Tried with Ubuntu 24.04; not with Windows. A restored VM is always a new one and keeps the
-  network address it had, unless you ask for another. By default backups are not encrypted and are
+  copy. Tried with Ubuntu 24.04; not with Windows. By default backups are not encrypted and are
   stored next to the VMs: see above.
+- A backup is restored as a new VM, which keeps the network address it had unless you ask for
+  another, or [over the one it was made from](PROTECTION.md#over-the-same-machine), which has to be
+  off and without detached disks. A container is only restored as a new one.
 - Storage locations are folders, or on Linux also LVM thin pools and ZFS datasets, which need
-  [a separate process with root](STORAGE.md#lvm-and-zfs-volumes). A VM whose drive fills up or fails
-  is paused until you fix it and resume it. Moving a disk of a running VM is refused if it has
+  [a separate process with root](STORAGE.md#lvm-and-zfs-volumes). A VM whose drive fills up
+  is paused until you fix it and resume it. One whose drive fails has to be started again. Moving a disk of a running VM is refused if it has
   snapshots. Tested on Windows and Linux, and with real servers of NFS, SMB, iSCSI and NVMe over TCP that were cut
   off, all on one computer: not with two computers sharing a drive.
   See [storage locations](STORAGE.md).
@@ -63,11 +68,16 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
 - While a VM is being backed up, a write may wait for up to 10 seconds for the old contents to
   be set aside; beyond that, the backup fails, saying so, and the VM goes on without losing anything. That needs free space in the
   data folder, at most what the guest overwrites meanwhile.
-- Only a stopped VM can be copied, without its snapshots or published ports. A linked VM needs its
+- A copy has neither the snapshots nor the published ports. One of a running VM [shares its disks](COPIES.md)
+  with it until it is separated, and until then neither of them can be moved. A linked VM needs its
   template, which cannot change meanwhile; its backups are complete and restore without it.
 - Backing up a running linked VM reads the whole disk, even the empty parts.
 - The initial configuration needs cloud-init in the guest. Its password is stored only as a hash,
   which is also in the backups, and cloud-init lets whoever is root in the guest read it.
+- The guest agent that the initial configuration asks for is installed from the distribution. If the first start has no
+  way to the Internet or is cut, it is tried again in the next ones, without making them wait, up to ten.
+- An image that has lists of its own for cloud-init (`packages`, `write_files`) loses those of the same name that Oxhive
+  also gives. The others, such as `runcmd`, count.
 - The initial configuration sets up every network card, known by its address. The first one can have
   its address written. The others, and the first one in automatic, ask for it where somebody answers: NAT, a
   network whose addresses the node gives, a physical one, or one with a machine that may serve DHCP.
@@ -86,10 +96,12 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   (`eth1` instead of `ens4`), so a file written by hand has to know them by their address (MAC).
 - Systems that use NetworkManager or `ifcfg` files, such as Rocky, do not know all of this: cloud-init tells
   some of them only the preference between two ways out, and others nothing. Look at `ip route` there if a machine has two cards with a way out.
-- An imported system keeps the drivers it had: if it does not start, try the other firmware. The
-  checksums of an OVA are not checked.
+- An imported system keeps the drivers it had: if it does not start, try the other firmware.
 - A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM
   both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
+  The rules of its own that it has for backups and snapshots go with it, but how often there is a backup is
+  said by the general rule of each node, and going to or from an older Oxhive they stay behind. The move
+  says it. Where the backups are kept, and their second copy, are set on each node.
 - On a node that is itself a virtual machine, a reset in the first moments of a VM can leave its
   firmware stuck, or stopped by an internal error of KVM, and another reset did not help. It was seen
   in half of the tries (7 of 14) on one kind of processor, Intel Xeon 6975P-C, and in none of 42 on others.

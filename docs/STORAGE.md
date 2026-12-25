@@ -28,7 +28,9 @@ oxhive-machines/              copy of the configuration of protected machines
 - With the package, the service can only write in its own folder and in the network drives added from the page. For any other folder, add the location with
   `sudo systemctl edit oxhive`: `[Service]` and `ReadWritePaths=-/mnt/disks`. The hyphen lets the
   service start when the folder is not there. Write the place where the drive is mounted, and not a folder inside it:
-  otherwise a drive that is pulled out and connected again is not seen until Oxhive restarts. The folder has to belong to `oxhive`, and not be in `/home`.
+  otherwise a drive that is pulled out and connected again is not seen until Oxhive restarts. Without that line, a drive that is mounted while Oxhive runs
+  could be written until the next restart and not after it. So such a folder is not added, the page gives the line, and it warns about the locations that were
+  there from before. The folder has to belong to `oxhive`, and not be in `/home`.
 - To unmount the drive, stop its machines and Oxhive first: both have files open in it.
 
 ## Network drives from the page
@@ -73,6 +75,9 @@ two nodes that write in it destroy it. So:
   somebody says that the first one is off. The kernel still looks at whether that node writes there: some 20 seconds, but up to 12 minutes if the
   network of that node was slow just before, because the time is written in the drive. The page says at most how long and why, and it can be cancelled.
   In a trial, after a cut of 35 seconds, it was 256.
+- **A drive that comes back with another identity**, as from a server that was restored, is another device for the kernel. What was
+  mounted never works again, so it is unmounted and connected again by itself. What had not reached the server is lost, and it says so in the system log. A
+  machine with disks there gets errors and is paused: it has to be stopped and started.
 - **To disconnect it**, everything is written and the file system closed, and it is checked that no other program of the node still has the drive. If one
   does, the page says which, and the drive stays connected. Other drives of the same target go on. If its server is gone for good, what had not
   reached it is lost. With iSCSI, the empty session goes on trying until the server comes back or the node restarts: `iscsid` does not close it before.
@@ -112,8 +117,17 @@ With `hard` a cut may still end in one, because the server can forget the locks 
 ## Two computers and the same disk
 
 On Linux, QEMU locks every disk it opens and refuses one that another QEMU is writing to. The locks
-are seen by other computers with NFS 4, and with NFS 3 if its lock service works. With `nolock` or
-`local_lock` they are not, and the "Storage" page warns about it. On Windows QEMU does not lock
+are seen by other computers with NFS 4. With `nolock` or
+`local_lock` they are not, and the "Storage" page warns about it.
+
+**With NFS 3 do not rely on them.** QEMU asks the server whether another computer has the disk. In a trial with Linux 6.8 in
+the server and in both nodes, and the lock service working in all of them, the server had the locks of the first node, refused to give them to the
+second one, and answered that nobody had them when it was only asked: the second node opened the disk of a machine that was running.
+So a folder that is mounted with NFS 3 is only for one node. A second one cannot add it, its machines cannot move without their disks,
+and another node does not start them if the first one fails. In that node it works, and the page says all this next to it.
+Two nodes that add the same folder in the same instant may both get it, but the moves and the starts on the other one are refused all the same.
+The network drives that are added from the page never use it.
+On Windows QEMU does not lock
 disks: there the only protection is the lock of the folder, which does not cover the machines that
 go on running after their server has closed.
 
@@ -160,19 +174,76 @@ much of it would not fit. There is a warning when less than a tenth is free (at 
 
 If there is still no space, or the drive returns an error, QEMU **pauses the machine** with the
 request pending: the guest does not see an error, so it does not go on with a damaged file system.
-Its page says which disk it is and what to do. Free some space or move the disk to another
-location, which works with the machine paused, and resume it: the request is repeated.
+Its page says which disk it is and what to do.
 
-After an error of the drive, resuming may fail again even if the drive works. An NFS server can forget
+**No space left, or no quota.** Free some space or move the disk to another
+location, which works with the machine paused, and resume it: the request is repeated. Nothing is lost. Once the disk is moved
+the machine is still paused, and its page says that the disk is already in its new place and that only
+"Resume" is missing.
+
+**Any other error.** The machine is not resumed, neither in its page nor through the API, and resetting it is refused too. Once the drive works, stop it by
+force and start it: its page has a button for both. What its system was saving in the last moments may be lost, as in a power cut. What is
+already on the drive stays.
+
+Resuming would look better and be worse. When a drive gives an error, something that it had taken a moment before, and that nobody had asked it to keep yet, may be gone:
+a server that started again with an empty memory, or a drive that was reset. QEMU only repeats the request that failed. That goes well,
+and from then on the system of the machine believes that everything before it was saved. So does QEMU itself: a table of the disk that it had written just before
+is not written again, and what depends on it is missing the next time that the disk is opened. After a forced stop there is nobody left who believes it.
+`cache=directsync` does not avoid it, because that is the same write followed by the same flush. That is why Oxhive does not offer it.
+
+- **Its next start looks at the disks first** with `qemu-img check`, whoever starts it and also after a restart of the node. If one is damaged the machine does not start and its page offers
+  "Repair…". Before anything is touched, a copy of the disk as it is goes to the data folder or to the location that you choose. If it does not fit there, nothing is repaired. Repairing
+  puts the tables right, but it does not bring back what the drive lost: check the files inside, or restore a backup. The copy in the data folder goes away with the machine, also when it moves to another node;
+  one in another location has to be deleted by hand, and the task says its name.
+- **A machine protected by high availability** does it without anybody: once its drives answer, it is stopped by force and started again as one that stopped by itself.
+- **While it moves to another node**, the move is given up and the machine stays paused where it was. It cannot leave, be suspended or have a snapshot with its memory
+  until it starts again, not even switched off: the other node would not know that its disks have to be looked at.
+- **A backup** that was being made is not kept, and there is not another one until the machine starts again and its disks are found sound.
+- **One that is still arriving from a backup** goes on by itself when what failed is the backup that it reads from.
+
+An NFS server can also forget
 the locks of a node that it does not hear. There is no length of cut that is sure to be harmless: in trials
 with Linux 6.8 on both sides, 30 seconds were enough when another node read the disk meanwhile, or only
 listed its folder, and 240 when nobody touched anything. The file that QEMU has open then gives an error
-for ever. The page says so after the first resume that fails, with a button that stops the machine by
-force and starts it. What its system had not written yet is lost with that, as in a power cut. What is
-already on the drive stays.
+for ever, and a new start opens it again.
 
-The price is that a machine whose drive has an unreadable sector is paused each time it reads it.
+On a location without `O_DIRECT` (`cache.direct` is `off` there) more care is needed after an error while
+writing. Linux forgets what it could not write out and goes on showing it, so the machine that starts again
+may read something that the drive does not have, and that is gone after the next restart of the node. Once
+the drive is well, restart the node before starting the machine again, or restore a backup.
+
+The price is that a machine whose drive has an unreadable sector is paused each time it reads it, and has to be started again.
 Restore a backup on another drive.
+
+### With the data folder on a full drive
+
+Oxhive starts, lets people in and shows every machine as it is, paused or running: that is when the page is needed. "Storage"
+says that nothing can be saved in the data folder and why. A small file is written there every minute to know it, because with a
+thin pool behind, the free space of the folder says nothing about the pool.
+
+- **Refused, with the reason:** whatever has to be written before it counts, such as machines, settings, people and permissions. What was there stays.
+- **A migration that a restart finds halfway** and whose outcome cannot be written stops only its machine, which waits and says why. The other
+  node is told neither yes nor no. With room again, restart the service of Oxhive.
+- **Tried again without restarting anything:** the certificate made by Oxhive (it is used meanwhile, always the same one), the audit log, which writes down how
+  many events are missing, and the addresses and tokens with which the modules find each other.
+- **Lost:** what the programs say in their logs while there is no room. No program ends because its log cannot be written.
+- **The networks of the node** are put back after a reboot, because what is put back is already saved. Changing them is refused.
+- The very first start needs room: without it there is no password for anybody. The module of the cluster needs to write its log of decisions:
+  if it cannot, it ends, it is started again later, and high availability decides nothing in that node meanwhile.
+
+### What has been tested with full drives
+
+With Oxhive as it is installed, KVM and guests with Debian 13 (`packaging/trial/full.py`):
+
+- Three machines writing on the same drive of 3 GiB: all are paused, each page says why, and one on another
+  drive goes on. Resumed with the drive still full, they are paused again.
+- After freeing some space they went on for 225 to 341 MiB, until it was full again. Moving a disk with its
+  machine paused freed 1.0 GiB at once, and all of them finished.
+- The drive of the data folder full: its machines are paused and making another one is refused. Oxhive, started again
+  like that, let people in, showed the machines paused and kept all its modules. With room again, the machines went on and
+  settings were saved.
+- In all of it, every piece of 1 MiB that a guest had been told was written was there (2048 or 3072 in each machine), and
+  no guest saw an error of its disk.
 
 ## Moving a disk
 
@@ -188,7 +259,19 @@ leaves one good disk, and whatever is left over is cleaned, even if its drive co
   open. If it dies in that very instant, the guest waits for its disk until the server is back.
   Here the copy is not read back: QEMU confirms that everything is written, and the original is
   deleted once QEMU has the new one in use and has closed the old one.
+- Some versions of QEMU can lose a write when that copy begins: with one of them the disk only moves with the
+  machine off. Which ones, and how to cure it, is in
+  [MIGRATION.md](MIGRATION.md#a-fault-of-qemu-80-to-102-that-loses-writes).
 - QEMU cannot copy the snapshots of a running machine, so with them the move is refused.
+- The space of the old file is free as soon as it is deleted, also with the machine on or paused. The kernel
+  keeps every file that a [confined](CONFINEMENT.md) program was allowed to touch until that program ends, even
+  closed and without a name, so the file is emptied before it is deleted. That is done only if it is the
+  same file that was there, it has no other name, no program has it open and no other disk is made from it. If any
+  of that cannot be known, as in a network drive that does not tell who has a file open, it is only
+  deleted: if the server of that drive does not free it, its space comes back when the machine is shut
+  down. The same is done with a disk that is detached and then deleted, with what is left of a
+  move that was cancelled, and with an installation disc that was taken out of the drive of a machine that
+  is on. Deleting a snapshot deletes no file: its space goes back into that of the disk.
 - A linked disk stays linked. The disks of a template do not move while others depend on them.
 - One move, copy or import at a time.
 
@@ -226,7 +309,7 @@ was being written, which arrived whole; a disconnection refused while the server
 cuts are in "When it fills up or fails".
 With NFS, one program wrote without rest while the drive was disconnected: that was refused while it was in use, and the 875 files that it had closed were whole.
 
-Not tested: a server that falls in the instant after everything was written out and before its drive is gone, NFS 3 with its lock service, two nodes with the same drive of blocks at once, and two separate computers.
+Not tested: a server that falls in the instant after everything was written out and before its drive is gone, two nodes with the same drive of blocks at once, and two separate computers.
 
 ## Encrypted disks (designed, not built)
 
@@ -265,6 +348,10 @@ zfs = "tank/oxhive"     # never the root of the pool
 
 A ZFS file system or an LVM volume *with a file system, mounted by the system*, needs none of this: it
 is a folder like any other.
+
+ZFS keeps in memory what it has read, and gives it back when somebody needs it, in seconds. Linux says that
+this cache is in use. Oxhive counts as free the part that nobody is using, above the least that ZFS keeps,
+in the memory of the node on the page and when it looks whether a machine can grow, arrive or be tried.
 
 ### What is in a volume
 
@@ -334,6 +421,9 @@ it. That can be switched off in a thin pool, and then `oxhive-volumes` refuses t
   (`lvchange -an`) and `lvextend --poolmetadatasize`. So extend it when the warning appears, which can be done
   with everything running.
 - ZFS gives back the space of a deleted volume some seconds later.
+- A volume is not emptied before it is deleted, because what the kernel keeps for a confined machine is
+  the name of its device and not the volume. Measured with a confined machine that goes on after its disk
+  leaves: the 1.49 GiB of a thin pool and the 1.53 GiB of a ZFS pool were free again within a minute.
 
 ### When something goes wrong
 

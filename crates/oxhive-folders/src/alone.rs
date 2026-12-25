@@ -34,7 +34,7 @@ pub struct Order {
 /// Where the socket is handed over.
 pub const DOOR: i32 = 3;
 /// The only name that the folder has for it.
-const HERE: &str = "/folder";
+pub const HERE: &str = "/folder";
 const NEWEST: ABI = ABI::V10;
 /// It keeps open each file that the guest knows about.
 const MAX_FILES: u64 = 1 << 20;

@@ -6,8 +6,10 @@
 Only for a computer that is thrown away after: it leaves nothing, but it makes a machine and deletes it."""
 import http.client, json, os, re, subprocess, sys, time
 
-UNITS = ["oxhive.service", "oxhive-node.service", "oxhive-shares.service", "oxhive-update.service", "oxhive-machines.service"]
+UNITS = ["oxhive.service", "oxhive-node.service", "oxhive-devices.socket", "oxhive-shares.service", "oxhive-update.service", "oxhive-machines.service"]
 failed = []
+# The most that is waited for anything, in seconds.
+most = float("inf")
 
 
 def check(good, *what):
@@ -22,7 +24,7 @@ def sh(*a):
 
 
 def wait(what, seconds=90):
-    end = time.time() + seconds
+    end = time.time() + min(seconds, most)
     while True:
         v = what()
         if v or time.time() > end:
@@ -37,7 +39,7 @@ class Api:
         c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=60)
         head = {"x-oxhive": "1", "content-type": "application/json"} | ({"cookie": self.cookie} if self.cookie else {})
         try:
-            c.request(method, "/api" + path, None if body is None else json.dumps(body), head)
+            c.request(method, "/api" + path, None if body is None else json.dumps(body, default=lambda _: None), head)
             r = c.getresponse()
             text = r.read().decode()
         except OSError as e:

@@ -109,6 +109,17 @@ two machines with the same name have none, wherever they are, and each node asks
 of the network, which therefore cannot be machines of it. They can only be turned on when every node has
 said that it understands them, and a node that has not cannot join afterwards.
 
+## The groups and the machines that are gone
+
+A group of a network between nodes has cards, because the number of a machine is only of its node. The card of a
+deleted machine leaves its groups by itself, and the audit log says it. So does that of a machine that moved to a node
+that is not in the network. For that, every node of the network has to be heard and to be sure of which machines it has, for a
+minute: the card of a machine that is off, or whose node is, keeps its place. While a node is missing, or has a version that
+does not say it, the card stays in the group.
+
+It lets nobody in meanwhile. A machine that is made, copied or imported on such a network has cards of its own, which
+nobody has had, whatever its number.
+
 ## The way out
 
 The network has no way out by itself. If one is needed, a machine is the router: a card on this network

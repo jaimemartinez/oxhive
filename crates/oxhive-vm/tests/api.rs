@@ -148,6 +148,29 @@ async fn iso_upload_and_protection() {
     assert_eq!(s.app.clone().oneshot(put("a.iso")).await.unwrap().status(), StatusCode::CONFLICT);
     assert_eq!(s.json("/api/isos").await, json!([{ "name": "a.iso", "size": 4096 }]));
 
+    // One that is shorter than its own header says.
+    let mut disc = vec![0u8; 200 * 2048];
+    disc[0x8000..0x8006].copy_from_slice(b"\x01CD001");
+    disc[0x8000 + 80..0x8000 + 84].copy_from_slice(&200u32.to_le_bytes());
+    disc[0x8000 + 84..0x8000 + 88].copy_from_slice(&200u32.to_be_bytes());
+    disc[0x8000 + 128..0x8000 + 130].copy_from_slice(&2048u16.to_le_bytes());
+    let send = async |name: &str, body: &[u8]| {
+        let r = Request::put(format!("/api/isos/{name}")).header(api::CSRF_HEADER, "1").header("cookie", &s.cookie).body(Body::from(body.to_vec())).unwrap();
+        let r = s.app.clone().oneshot(r).await.unwrap();
+        (r.status().as_u16(), String::from_utf8(axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap().to_vec()).unwrap())
+    };
+    assert_eq!(send("whole.iso", &disc).await.0, 201);
+    for cut in [1, 2048, 180 * 2048] {
+        let (status, said) = send("cut.iso", &disc[..disc.len() - cut]).await;
+        assert!(status == 400 && said.contains("not kept") && said.contains("probably cut"), "{cut}: {status} {said}");
+    }
+    assert_eq!(send("cut.iso?as_it_is=true", &disc[..disc.len() - 2048]).await.0, 201);
+    let all = s.json("/api/isos").await;
+    assert_eq!((&all[1]["missing"], all[2].get("missing")), (&json!(2048), None), "{all}");
+    for name in ["whole.iso", "cut.iso"] {
+        assert_eq!(s.call("DELETE", &format!("/api/isos/{name}"), None).await.0, StatusCode::NO_CONTENT);
+    }
+
     let mut v = vm(100);
     v["settings"]["iso"] = json!("a.iso");
     s.task("POST", "/api/vms", Some(v)).await.unwrap();
@@ -497,6 +520,32 @@ async fn templates_and_initial_configuration() {
     assert_eq!(s.json("/api/vms/101").await["guest"], Value::Null);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn copies_of_a_machine_that_runs() {
+    let s = Server::new().await;
+    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    let ask = json!({ "name": "web", "count": 2, "start": false });
+    assert!(s.task("POST", "/api/vms/100/copies", Some(ask.clone())).await.unwrap_err().contains("not running"));
+    assert_eq!(s.call("POST", "/api/vms/999/copies", Some(ask.clone())).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(s.call("POST", "/api/vms/100/copies", Some(json!({ "name": "web", "memory": true }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
+    assert!(s.task("POST", "/api/vms/100/copies", Some(json!({ "name": "web", "count": 21 }))).await.is_err());
+    assert!(s.task("POST", "/api/vms/100/copies/separate", None).await.is_err() && s.task("POST", "/api/vms/100/separate", None).await.is_err());
+    s.task("POST", "/api/vms/100/copies", Some(ask)).await.unwrap();
+    let list = s.json("/api/vms").await;
+    assert_eq!((&list[0]["copies"]["count"], &list[1]["settings"]["name"], &list[2]["settings"]["name"]), (&json!(2), &json!("web-1"), &json!("web-2")));
+    assert_eq!((&list[1]["sharing"]["separate"], &list[1]["apart"]["state"], &list[1]["status"]), (&json!(false), &json!("waiting"), &json!("stopped")));
+    assert_eq!(s.json("/api/vms/100/links").await["copies"], json!([101, 102]));
+    assert_eq!(s.json("/api/vms/101/links").await["original"], 100);
+    assert!(s.task("DELETE", "/api/vms/100", None).await.unwrap_err().contains("copies"), "before saying that it runs");
+    for id in [101, 102] {
+        s.task("DELETE", &format!("/api/vms/{id}"), None).await.unwrap();
+    }
+    assert_eq!(s.json("/api/vms/100/snapshots").await[0]["copies"], 0);
+    s.task("POST", "/api/vms/100/power/stop", None).await.unwrap();
+}
+
 #[tokio::test]
 async fn image_upload_and_import() {
     let s = Server::new().await;
@@ -508,7 +557,7 @@ async fn image_upload_and_import() {
     }
     assert_eq!(s.app.clone().oneshot(put("a.img", vec![7; 1 << 20])).await.unwrap().status(), StatusCode::CREATED);
     assert_eq!(s.app.clone().oneshot(put("a.img", vec![7; 512])).await.unwrap().status(), StatusCode::CONFLICT);
-    assert_eq!(s.json("/api/imports").await, json!([{ "name": "a.img", "size": 1 << 20, "progress": null }]));
+    assert_eq!(s.json("/api/imports").await, json!([{ "name": "a.img", "size": 1 << 20, "progress": null, "end": { "state": "unknown" } }]));
     s.task("POST", "/api/imports/a.img", Some(json!({ "name": "imported", "memory_mib": 64, "bus": "virtio" }))).await.unwrap();
     assert_eq!(s.json("/api/imports").await, json!([]));
     let v = s.json("/api/vms/100").await;

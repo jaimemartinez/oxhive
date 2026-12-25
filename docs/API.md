@@ -52,26 +52,38 @@ What a read answers is described in words: it is built by hand, and has no type 
 
 | Route | | Needs | Sends | Answers |
 |---|---|---|---|---|
+| `GET /vms/{id}/actions` | What the rules will do next with a machine | Viewer of the machine |  | `200` |
 | `GET /vms/{id}/metrics` | The use of the machine over a time: average and highest of each point, null if it was not measured | Viewer of the machine | `?` [Range](#range) | `200` |
+| `POST /vms/{id}/devices` | Give `device` to machine `id` | Administrator of the machine | [GivenDevice](#givendevice) | `202`, a task |
+| `PUT /vms/{id}/devices/{slot}` | Change whether machine `id` starts without its device `slot` | Administrator of the machine | [DeviceChange](#devicechange) | `204` |
+| `DELETE /vms/{id}/devices/{slot}` | Take device `slot` away from machine `id` | Administrator of the machine |  | `202`, a task |
 | `GET /vms` | The machines: settings, state and use | Viewer, with what they see |  | `200` |
 | `POST /vms` | Create machine `settings.name` | Administrator of all, or whoever may create machines in a project | [NewVm](#newvm) | `202`, a task |
 | `GET /vms/{id}` | A machine: settings, state and use | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}` | Configure machine `id` | Administrator of the machine | `?` [UpdateWhen](#updatewhen), [Settings](#settings) | `202`, a task |
 | `DELETE /vms/{id}` | Delete machine `id` | Administrator of the machine |  | `202`, a task |
-| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/power/{action}` | Change the power of machine `id`: `start`, `start-menu`, `start-without-devices`, `stop`, `shutdown`, `reset`, `pause`, `suspend`, `resume`, `reboot` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/trim` | Release the unused space of machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/clone` | Copy machine `id` to `name` | Administrator of all | [NewClone](#newclone) | `202`, a task |
 | `POST /vms/{id}/clone/cancel` | Cancel the copy of machine `id` | Administrator of the machine |  | `204` |
 | `GET /vms/{id}/folders` | The folders that this node shares, those that the machine wants, and what is missing | Administrator of all |  | `200` |
 | `PUT /vms/{id}/folders` | Give the machine these folders of the node, and no other. If it is running, from its next start | Administrator of all | [NewFolders](#newfolders) | `202`, a task |
+| `GET /vms/{id}/export` | What would stay behind if the machine were exported, and the export under way | Administrator of the machine |  | `200` |
+| `POST /vms/{id}/export` | Export machine `id` | Administrator of the machine | [NewExport](#newexport) | `202`, a task |
+| `GET /vms/{id}/export/file` | The file of the export, once it is ready. If the connection is cut, it can be asked for again | Administrator of the machine |  | `200` |
+| `POST /vms/{id}/export/cancel` | Cancel the export of machine `id` | Administrator of the machine |  | `204` |
+| `POST /vms/{id}/copies` | Copy machine `id` as it is now to `name` | Administrator of all | [NewCopies](#newcopies) | `202`, a task |
+| `POST /vms/{id}/copies/separate` | Separate the copies of machine `id` | Administrator of all |  | `202`, a task |
+| `POST /vms/{id}/separate` | Separate machine `id` from the one that it was copied from | Administrator of the machine |  | `202`, a task |
 | `POST /vms/{id}/migrate` | Move machine `id` to `to` | Administrator of all | [Trip](#trip) | `202`, a task |
 | `POST /vms/{id}/migrate/check` | Whether the machine could move to another node, and what is against it | Administrator of all | [Target](#target) | `200` |
 | `POST /vms/{id}/migrate/cancel` | Cancel the migration of machine `id` | Administrator of all |  | `204` |
-| `GET /vms/{id}/links` | The template of a machine, or the machines linked to it | Viewer of the machine |  | `200` |
+| `GET /vms/{id}/links` | The template of a machine, or the machines linked to it; and the one that it was copied from while it ran, or the copies that share its disks | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}/template` | Change whether machine `id` is a template | Administrator of the machine | [Template](#template) | `202`, a task |
 | `PUT /vms/{id}/guest` | Change the initial configuration of machine `id` | Administrator of the machine | [NewGuest](#newguest) or null | `202`, a task |
 | `PUT /vms/{id}/security` | Change Secure Boot and TPM of machine `id` | Administrator of the machine | [Security](#security) | `202`, a task |
 | `POST /vms/{id}/disks` | Add a disk to machine `id` | Administrator of the machine | [NewDisk](#newdisk) | `202`, a task |
+| `POST /vms/{id}/repair` | Repair the damaged disks of machine `id` | Administrator of the machine | [Repair](#repair) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/resize` | Grow disk `index` of machine `id` | Administrator of the machine | [Resize](#resize) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/move` | Move disk `index` of machine `id` to another location | Administrator of the machine | [Move](#move) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/bus` | Change the kind of disk `index` of machine `id` | Administrator of the machine | [DiskBus](#diskbus) | `202`, a task |
@@ -88,9 +100,11 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /vms/{id}/snapshot-rule` | The same for one machine, and when its last one was made and its next one will be | Viewer of the machine |  | `200` |
 | `PUT /vms/{id}/snapshot-rule` | Give the machine a rule of its own, or none to follow the general one | Administrator of the machine | [OwnSnapshotRule](#ownsnapshotrule) | `202`, a task |
 | `POST /vms/{id}/snapshot-rule/preview` | The same for one machine | Administrator of the machine | [SnapshotRule](#snapshotrule) | `200` |
+| `GET /vms/{id}/memory` | Of a machine that runs, why it cannot be suspended. Of a suspended one, since when, what its memory takes up and why it cannot go on with it | Viewer of the machine |  | `200` |
+| `DELETE /vms/{id}/memory` | Forget the memory of a suspended machine: it will start from its disks, as after a power cut | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/snapshots` | Create snapshot `name` of machine `id` | Operator of the machine | [NewSnapshot](#newsnapshot) | `202`, a task |
 | `DELETE /vms/{id}/snapshots/{name}` | Delete snapshot `name` of machine `id` | Operator of the machine |  | `202`, a task |
-| `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine |  | `202`, a task |
+| `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine | `?` [Return](#return) | `202`, a task |
 | `POST /vms/{id}/backups` | Back up machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/backups/cancel` | Cancel the backup of machine `id` | Operator of the machine |  | `204` |
 | `PUT /vms/{id}/backups/policy` | Change how long the backups of machine `id` stay | Administrator of the machine | [OneRule](#onerule) | `202`, a task |
@@ -110,6 +124,35 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /vms/{id}/serial` | The serial port of the machine as text, over a WebSocket ([how](SCREEN.md)) | Operator of the machine |  | `200` |
 | `POST /vms/{id}/input` | Type or use the mouse in the machine | Operator of the machine | list of [Input](#input) | `204` |
 
+## Rules
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /actions` | The rules that do something at an hour ([how](SCHEDULE.md)) or when something happens ([how](REACTIONS.md)): those that whoever asks may touch, with their next dates and how the last times went. Also the events that there are, and the destinations that whoever asks may use | Viewer, with what they see |  | `200` |
+| `POST /actions` | Make a rule. Not with a token nor from another node | Operator, with what they see | [NewAction](#newaction) | `200` |
+| `POST /actions/preview` | The next dates of a rule, the machines that it would touch, those that it would not and the rules that say something else at the same minute. Of one that waits for something, how many of the last tasks it would have acted on. Nothing is saved | Operator, with what they see | [ActionPreview](#actionpreview) | `200` |
+| `PUT /actions/{rule}` | Change a rule, and answer for it from then on. Not with a token nor from another node | Operator, with what they see | [NewAction](#newaction) | `204` |
+| `DELETE /actions/{rule}` | Delete a rule | Operator, with what they see |  | `204` |
+| `POST /actions/{rule}/pause` | Pause a rule or go on with it, from its next time. Going on is not done with a token nor from another node | Operator, with what they see | [ActionPause](#actionpause) | `204` |
+| `POST /actions/{rule}/skip` | Leave out the next time of a rule, or do it after all | Operator, with what they see | [ActionSkip](#actionskip) | `204` |
+| `POST /actions/{rule}/dismiss` | Dismiss what is said of the last time of a rule | Operator, with what they see |  | `204` |
+| `POST /actions/{rule}/try` | Send the message of a rule, marked as a test. Nothing is done to a machine. Not with a token nor from another node | Operator, with what they see |  | `200` |
+
+## Catalogue
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /catalogue` | The cards that whoever asks may use, with their sizes and their longest time ([how](SELF-SERVICE.md)). To administrators of everything, all of them, with where the machines of each project go | Viewer, with what they see |  | `200` |
+| `PUT /catalogue/{offer}` | Write a card of the catalogue. What was asked for with the one that there was has to be asked for again. Not with a token nor from another node | Administrator, only from the browser | [NewOffer](#newoffer) | `204` |
+| `DELETE /catalogue/{offer}` | Take a card away. The machines made from it stay as they are. Not with a token nor from another node | Administrator, only from the browser |  | `204` |
+| `GET /requests` | What whoever asks has asked for, and what they decide about, with its price. Also the machines that have an end | Viewer, with what they see |  | `200` |
+| `POST /requests` | Ask for a machine of a card. It is made at once if nobody has to approve it, and otherwise it waits up to 7 days. Not with a token nor from another node | Operator, with what they see, and only from the browser | [NewRequest](#newrequest) | `200` |
+| `POST /requests/price` | What a card would cost in a month, and whether it fits in the project. What has no price is null, and it is said | Operator, with what they see | [PriceAsked](#priceasked) | `200` |
+| `POST /requests/longer` | Ask for a later end for a machine, also once it has ended. Not with a token nor from another node | Operator, with what they see, and only from the browser | [KeepLonger](#keeplonger) | `200` |
+| `DELETE /requests/{request}` | Take back what one asked for, while it waits | Operator, with what they see, and only from the browser |  | `204` |
+| `POST /requests/{request}/approve` | Say yes to what somebody else asked for. It is made once, if they may still ask for it, their card is the same and it fits. Not with a token nor from another node | Administrator, with what they see, and only from the browser | [Approval](#approval) | `200` |
+| `POST /requests/{request}/refuse` | Say no, with the reason that whoever asked reads. Not with a token nor from another node | Administrator, with what they see, and only from the browser | [Refusal](#refusal) | `204` |
+
 ## Containers
 
 | Route | | Needs | Sends | Answers |
@@ -125,9 +168,12 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /containers/volumes` | The volumes, with the container that has each | Viewer of all |  | `200` |
 | `POST /containers/volumes` | Create the volume `name` | Administrator of all | [NewVolume](#newvolume) | `202`, a task |
 | `DELETE /containers/volumes/{name}` | Delete the volume `name` | Administrator of all |  | `202`, a task |
+| `POST /containers/volumes/{name}/resize` | Grow the volume `name` | Administrator of all | [Resize](#resize) | `202`, a task |
+| `PUT /containers/volumes/{name}/tags` | Change the tags of the volume `name` | Administrator of all | [TagsOfBox](#tagsofbox) | `204` |
 | `GET /containers/{id}` | A container: settings, state and use. The values of its secrets are never given | Viewer of the machine |  | `200` |
 | `PUT /containers/{id}` | Configure container `id` | Administrator of the machine | [BoxSettings](#boxsettings) | `202`, a task |
 | `DELETE /containers/{id}` | Delete container `id` | Administrator of the machine |  | `202`, a task |
+| `PUT /containers/{id}/tags` | Change the tags of container `id` | Administrator of the machine | [TagsOfBox](#tagsofbox) | `204` |
 | `POST /containers/{id}/power/{action}` | Send “`action`” to container `id` | Operator of the machine |  | `202`, a task |
 | `GET /containers/{id}/logs` | What it wrote, in base64, and `next` to ask for what follows | Operator of the machine | `?` [LogFrom](#logfrom) | `200` |
 | `GET /containers/{id}/metrics` | The use of the container over a time: average and highest of each point, null if it was not measured | Viewer of the machine | `?` [UsageRange](#usagerange) | `200` |
@@ -142,6 +188,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /containers/{id}/copy` | Copy container `id` to `name` | Administrator of all | [BoxName](#boxname) | `202`, a task |
 | `POST /containers/{id}/backups` | Back up container `id` | Operator of the machine |  | `202`, a task |
 | `POST /containers/{id}/backups/cancel` | Cancel the backup of container `id` | Operator of the machine |  | `204` |
+| `POST /containers/{id}/groups/forget` | Forget the groups where container `id` was | Administrator of all |  | `204` |
 
 ## Backups
 
@@ -152,6 +199,8 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /backups/policy/preview` | Which backups a rule would delete and which stay, and why, without changing anything | Administrator of all | [RulePreview](#rulepreview) | `200` |
 | `PUT /backups/{backup}/protection` | Protect backup `backup` for `days` days | Administrator of the machine | [Protection](#protection) | `202`, a task |
 | `DELETE /backups/{backup}` | Delete backup `backup` | Administrator of the machine |  | `202`, a task |
+| `GET /backups/{backup}/earlier` | What deleting all the backups of the machine that this one is of, which was deleted here, would do: which would go, which stay and why, and the bytes that they take and that would be freed | Administrator of all |  | `200` |
+| `DELETE /backups/{backup}/earlier` | Delete them. The last one that is whole stays until the machine that has the number now has a verified one of its own | Administrator of all |  | `202`, a task |
 | `GET /backups/{backup}/files` | The file systems in the disks of a backup, and what is wrong with each one | Operator of the machine |  | `200` |
 | `GET /backups/{backup}/files/{volume}` | A folder inside a backup. Without `node`, the first one of the file system; with `find`, only the names that contain it | Operator of the machine | `?` [Folder](#folder) | `200` |
 | `GET /backups/{backup}/files/{volume}/{node}` | A file inside a backup, as it was | Operator of the machine | `?` [SaveAs](#saveas) | `200` |
@@ -197,11 +246,18 @@ What a read answers is described in words: it is built by hand, and has no type 
 
 | Route | | Needs | Sends | Answers |
 |---|---|---|---|---|
-| `GET /imports` | The images that were uploaded to import, and those being converted | Administrator of all |  | `200` |
+| `GET /imports` | The images and backups of Proxmox VE that were uploaded to import, and those being converted | Administrator of all |  | `200` |
+| `POST /imports/look` | What there is in a backup of Proxmox VE and how much its disks may take, from its beginning, before uploading the rest | Administrator of all | the file | `200` |
 | `PUT /imports/{name}` | Upload the image `name` | Administrator of all | the file | `201` |
 | `POST /imports/{name}` | Import the image `name` | Administrator of all | [NewImport](#newimport) | `202`, a task |
 | `DELETE /imports/{name}` | Delete the image `name` | Administrator of all |  | `204` |
 | `POST /imports/{name}/cancel` | Cancel the import of `name` | Administrator of all |  | `204` |
+| `POST /origins` | Connect to Proxmox VE, ESXi or vCenter, only to read. Answers with its machines or, if its certificate is not trusted, with the fingerprint that a person has to accept | Administrator of all. Not from another node | [NewOrigin](#neworigin) | `200` |
+| `GET /origins/{origin}` | Its machines, and those that are arriving. The connection is forgotten after half an hour without use | Administrator of all. Not from another node |  | `200` |
+| `DELETE /origins/{origin}` | Disconnect | Administrator of all. Not from another node |  | `204` |
+| `GET /origins/{origin}/machines/{machine}` | What a machine has there, what does not come and what will be different | Administrator of all. Not from another node |  | `200` |
+| `POST /origins/{origin}/machines/{machine}` | Bring it: its disks come from there, if it gives them, or from images that are already in this node, one for each | Administrator of all. Not from another node | [NewBring](#newbring) | `202`, a task |
+| `POST /origins/{origin}/machines/{machine}/cancel` | Stop bringing it | Administrator of all. Not from another node |  | `204` |
 | `GET /isos` | The ISO images | Viewer, with what they see |  | `200` |
 | `PUT /isos/{name}` | Upload the ISO `name` | Administrator of all | `?` [Published](#published), the file | `201` |
 | `DELETE /isos/{name}` | Delete the ISO `name` | Administrator of all |  | `204` |
@@ -223,6 +279,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /networks/revert` | Undo the network change | Administrator of all |  | `202`, a task |
 | `POST /networks/explain` | Whether a machine may reach another one, and why | Viewer of all | [Question](#question) | `200` |
 | `GET /networks/talks` | Who talks to whom, and how much. It is counted from the first question until a minute after the last one | Viewer of all |  | `200` |
+| `GET /networks/services` | Services that several machines give together: where each one is, and which machines answer | Viewer of all |  | `200` |
 | `GET /networks/shared` | The networks that span several nodes, and how this one is connected to the others | Viewer of all |  | `200` |
 | `POST /networks/shared` | Create the network between nodes `name` | Administrator of all | [NewShared](#newshared) | `202`, a task |
 | `PUT /networks/shared/{id}` | Change the network between nodes `id` | Administrator of all | [SharedChange](#sharedchange) | `202`, a task |
@@ -260,6 +317,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /ha/maintenance/{node}/restart` | Let machine `machine` be shut down to empty node `node` | Administrator of all | [Restart](#restart) | `204` |
 | `GET /modules` | The modules, as the supervisor sees them | Viewer of all |  | `200` |
 | `GET /drives` | The drives of the node and how they are, with the reason when it is not known | Viewer of all |  | `200` |
+| `GET /devices` | The USB devices and the cards of the node: what each one is, where it is, the machine that has it, and why it cannot be given if it cannot | Administrator of all |  | `200` |
 | `GET /logs` | The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read | Administrator of all | `?` [Search](#search) | `200` |
 | `GET /logs/report` | A text with the state and the logs of the node to send to somebody, without passwords, names or addresses | Administrator of all |  | `200` |
 | `GET /updates` | The installed version of Oxhive, the one that is ready and the last update, step by step | Administrator of all |  | `200` |
@@ -282,6 +340,9 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /alerts/silences` | Silence the alert `target` | Operator of all | [Silence](#silence) | `202`, a task |
 | `DELETE /alerts/silences/{id}` | End silence `id` | Operator of all |  | `202`, a task |
 | `POST /alerts/{key}/accept` | Accept the alert `key` | Operator of all |  | `202`, a task |
+| `POST /alerts/destinations` | Send the alerts to `destination.name` | Administrator, only from the browser | [NewAlertDestination](#newalertdestination) | `200` |
+| `DELETE /alerts/destinations/{name}` | Stop sending the alerts to `name` | Administrator, only from the browser |  | `204` |
+| `PUT /alerts/destinations/{name}/everyone` | Say whether everybody who makes rules may send messages to a destination, or only administrators | Administrator, only from the browser | [Shared](#shared) | `204` |
 | `POST /alerts/destinations/{name}/test` | Send a test alert to `name` | Administrator of all |  | `202`, a task |
 
 ## Capacity and costs
@@ -363,6 +424,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /access/groups/{name}` | Delete the group `name` | Administrator, only from the browser |  | `204` |
 | `PUT /access/people/{name}` | Change the roles given to `name` | Administrator, only from the browser | [NewGrants](#newgrants) | `204` |
 | `POST /access/tags` | Let the tag `tag` give access to machines | Administrator, only from the browser | [Acceptance](#acceptance) | `204` |
+| `POST /access/tags/forget` | Forget what the tag `tag` had and is no longer there | Administrator, only from the browser | [Missing](#missing) | `204` |
 | `GET /projects` | The projects of whoever asks: the limits of each one and what its machines have together | Viewer, with what they see |  | `200` |
 | `PUT /projects/{tag}` | Set the most that the machines with a tag have together, which makes it a project | Administrator, only from the browser | [NewLimits](#newlimits) | `204` |
 | `DELETE /projects/{tag}` | Take away the limits of a project. Its machines stay, and nobody creates more there by that tag | Administrator, only from the browser |  | `204` |
@@ -386,7 +448,8 @@ What is not required has a usual value, or is left as it is.
 | Field | Type | |
 |---|---|---|
 | `tag` | text | Required. |
-| `machines` | list of number | Required. They already have that tag, but somebody else put it. |
+| `machines` | list of number | Required. Machines and containers. They already have that tag, but somebody else put it. |
+| `volumes` | list of text | Volumes of containers with that tag, by name. |
 
 ### Access
 
@@ -394,6 +457,31 @@ What is not required has a usual value, or is left as it is.
 |---|---|---|
 | `role` | [Role](#role) | Required. |
 | `vms` | list of number or null | Required. Null means every machine and the node itself. It has to be written out: forgetting it must not grant everything. |
+
+### Act
+
+- `start`
+- `stop`
+- `restart`
+
+### ActionPause
+
+| Field | Type | |
+|---|---|---|
+| `paused` | yes or no | Required. |
+
+### ActionPreview
+
+| Field | Type | |
+|---|---|---|
+| `action` | [NewAction](#newaction) | Required. |
+| `rule` | text or null | The one that is being changed, which is not compared with itself. |
+
+### ActionSkip
+
+| Field | Type | |
+|---|---|---|
+| `at` | number or null | Required. The `at` of its next time, or null to do it after all. |
 
 ### Address
 
@@ -406,6 +494,39 @@ With `"mode": "static"`
 | `address` | text | Required. With its prefix length: `192.0.2.10/24`. |
 | `gateway` | IP address or null |  |
 | `dns` | list of IP address |  |
+
+### AlertDestination
+
+Who is told of the alerts.
+
+With `"kind": "webhook"`: An address that receives each message, signed as in Standard Webhooks.
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. Up to 32 lowercase letters, digits or `-`. |
+| `url` | text | Required. With `https://`. Afterwards only its host is shown. |
+| `secret` | text | Required. From 16 to 200 characters. It is never shown again. |
+| `inside` | yes or no | Accepts an address of this node or of a private network, which is refused without it. |
+
+With `"kind": "email"`: Mail through a server, always encrypted.
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. Up to 32 lowercase letters, digits or `-`. |
+| `server` | text | Required. |
+| `port` | number or null | 465 or 587 if it is not given, as `tls` says. |
+| `tls` | text | Required. `implicit`, encrypted from the start, or `starttls`. |
+| `from` | text | Required. |
+| `to` | list of text | Required. |
+| `user` | text or null |  |
+| `password` | text or null | Of that server. It is never shown again. |
+| `inside` | yes or no | Accepts an address of this node or of a private network, which is refused without it. |
+
+### Approval
+
+| Field | Type | |
+|---|---|---|
+| `until` | date, like `2030-01-31` or null | An earlier last day than the one that was asked for. |
 
 ### Arch
 
@@ -445,6 +566,7 @@ Start together with the node.
 
 - `disk`: Disk first; if it is empty, the firmware moves on to the CD.
 - `cdrom`
+- `device`: The drives of the node that it was given, then the disks and the CD. It is only accepted if it has one.
 
 ### BoxAutostart
 
@@ -548,6 +670,16 @@ A change of who may do what. Exactly one of `role`, `group`, `person` and `proje
 | `node` | text | Required. Fingerprint of the one that has the other version. |
 | `ours` | yes or no | Required. Whether the version of this node stays. |
 
+### Chosen
+
+One of the two.
+
+| Field | Type | |
+|---|---|---|
+| `machines` | list of number or null | Numbers of the machines. |
+| `tag` | text or null | Those that have the tag, or are of the project, when the time comes. |
+| `all` | yes or no | Any that whoever asks may see. Only for events, and the only one for those that are not of a machine. |
+
 ### Config
 
 | Field | Type | |
@@ -576,6 +708,14 @@ A change of who may do what. Exactly one of `role`, `group`, `person` and `proje
 |---|---|---|
 | `here` | yes or no | Required. The machine stays on this node; otherwise, its copy here is deleted. |
 
+### Deed
+
+- `start`
+- `stop`
+- `restart`
+- `snapshot`
+- `tell`: A message to one of the destinations of the alerts.
+
 ### Destination
 
 Where to copy the backups, as somebody writes it.
@@ -598,6 +738,12 @@ Where to copy the backups, as somebody writes it.
 | Field | Type | |
 |---|---|---|
 | `sure` | yes or no | Even if the system of the machine says that it is using it. |
+
+### DeviceChange
+
+| Field | Type | |
+|---|---|---|
+| `optional` | yes or no | Required. Start the machine also when it is not there. |
 
 ### DirectoryKind
 
@@ -666,6 +812,12 @@ What to try, before saving it.
 | `value` | text or null | A secret is never given back: without a value, the one it had stays. |
 | `secret` | yes or no |  |
 
+### FileFormat
+
+- `ova`: The machine, for VMware, VirtualBox and others.
+- `qcow2`
+- `raw`
+
 ### Filter
 
 | Field | Type | |
@@ -709,6 +861,13 @@ A role over something.
 | `role` | text | Required. `viewer`, `operator`, `administrator`, `user` (of networks and storage locations) or one of one's own. |
 | `on` | [Over](#over) | Required. |
 
+### GivenDevice
+
+| Field | Type | |
+|---|---|---|
+| `device` | text | Required. The `serial` of `GET /devices`, to know it in any port, or the `port`, to know it by where it is. |
+| `optional` | yes or no | Start the machine also when it is not there. Otherwise the start says that it is missing. |
+
 ### Grant
 
 | Field | Type | |
@@ -737,6 +896,44 @@ People who are given the same.
 |---|---|---|
 | `members` | list of text | Required. |
 | `grants` | list of [Given](#given) | Required. |
+
+### Happening
+
+Something that happens in this node.
+
+- `started`
+- `shut_down`
+- `restarted`
+- `created`
+- `deleted`
+- `copied`
+- `moved`
+- `restored`
+- `imported`
+- `exported`
+- `backup`
+- `snapshot`
+- `vm_stopped`
+- `vm_memory`
+- `backup_missing`
+- `attack`
+- `disk_space`
+- `module`
+- `audit`
+- `drive_failing`
+- `drive_worn`
+- `no_data`
+- `sign_in_failed`
+- `access_changed`
+- `network_changed`
+
+### How
+
+- `ok`: A task that ended well.
+- `failed`
+- `begins`: An alert.
+- `ends`
+- `happens`: Something of the audit log.
 
 ### Importance
 
@@ -787,6 +984,19 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | `monthly` | number | Required. |
 | `yearly` | number | Required. |
 
+### KeepLonger
+
+| Field | Type | |
+|---|---|---|
+| `vm` | number | Required. Number of the machine. |
+| `until` | date, like `2030-01-31` | Required. Its new last day. |
+| `why` | text | Required. Why it is still needed. |
+
+### Kind
+
+- `proxmox`
+- `vsphere`
+
 ### Leaving
 
 | Field | Type | |
@@ -818,6 +1028,12 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 |---|---|---|
 | `active` | yes or no | Required. |
 
+### Missing
+
+| Field | Type | |
+|---|---|---|
+| `tag` | text | Required. |
+
 ### Mount
 
 | Field | Type | |
@@ -831,6 +1047,7 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | Field | Type | |
 |---|---|---|
 | `location` | text or null | Required. Null for the data folder. It must be said: by mistake a disk would move there. |
+| `risk` | yes or no | Copies it while the machine runs although it is not known whether its QEMU can lose a write then. |
 
 ### Network
 
@@ -864,6 +1081,33 @@ With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may
 | `to` | text | Required. |
 | `services` | list of text | Required. |
 
+### NewAction
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `on` | [Chosen](#chosen) | Required. |
+| `when` | [When](#when) | Required. |
+| `zone` | text | Required. Name of the time zone, like `Europe/Madrid`. |
+| `cut_minutes` | number or null | Minutes after which the power is cut to a machine that does not shut down; null for never. |
+| `then` | [NewThen](#newthen) or null | Only with `when.kind` `event`, which needs it. |
+
+### NewAlertDestination
+
+| Field | Type | |
+|---|---|---|
+| `destination` | [AlertDestination](#alertdestination) | Required. |
+| `proof` | [Proof](#proof) | Required. The password and the second factor of whoever asks, who must have one. |
+
+### NewBring
+
+| Field | Type | |
+|---|---|---|
+| `id` | number or null |  |
+| `name` | text or null |  |
+| `images` | list of text | Images already in this node, one for each disk and in its order. If empty, the platform gives them. |
+| `locations` | list of text or null |  |
+
 ### NewClone
 
 | Field | Type | |
@@ -880,6 +1124,17 @@ With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may
 |---|---|---|
 | `settings` | [BoxSettings](#boxsettings) | Required. |
 | `image` | text | Required. Name or checksum of an image that is already on the node. |
+| `tags` | list of text | Like those of a machine. The module does not know them. |
+
+### NewCopies
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. With several, each one gets a number after it. |
+| `count` | number |  |
+| `start` | yes or no |  |
+| `separate` | yes or no | They do not go on sharing the disks of the original. |
+| `locations` | list of text or null | One for all the disks or one for each; if empty, where those of the original are. |
 
 ### NewDevice
 
@@ -908,6 +1163,14 @@ What is asked for. Files are always chosen here, never by whoever asks.
 | `sum` | text or null | The SHA-256 or SHA-512 that its author published. |
 | `sums` | text or null | Or the address of the list that has it. |
 | `unchecked` | yes or no | Without any of them, it has to be said. |
+
+### NewExport
+
+| Field | Type | |
+|---|---|---|
+| `format` | [FileFormat](#fileformat) | Required. |
+| `disk` | number or null | In `qcow2` and `raw`, only this one. Without it, all of them: in a tar file if there are several. |
+| `uncompressed` | yes or no | In an OVA, without compressing: it is ready at once and takes longer to arrive. |
 
 ### NewFolders
 
@@ -968,12 +1231,14 @@ Whatever is absent comes from the image or, failing that, gets a common value.
 | `bus` | [Bus](#bus) or null | SATA by default: a system installed elsewhere may lack the VirtIO drivers. In those for ARM, VirtIO. |
 | `guest` | [NewGuest](#newguest) or null |  |
 | `locations` | list of text or null | One for all the disks or one for each; if empty, the data folder. |
+| `missing_as_zeros` | yes or no | Only to rescue what there is of an image that is cut short: what is missing becomes zeros. Without it, it is refused. |
 
 ### NewLimits
 
 | Field | Type | |
 |---|---|---|
 | `limits` | [ProjectLimits](#projectlimits) | Required. |
+| `snapshots` | number or null | The most snapshots that each container of the project keeps: 8 if nobody said another number. Without it, as it was. |
 | `seen` | text or null | The one of `POST /access/preview`: if this no longer does the same, it is refused. |
 
 ### NewLocation
@@ -983,6 +1248,30 @@ Whatever is absent comes from the image or, failing that, gets a common value.
 | `name` | text | Required. |
 | `path` | text or null | One of the two: a folder, or a pool of `GET /storage/pools`. |
 | `pool` | text or null |  |
+
+### NewOffer
+
+A card of the catalogue, as it is written.
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `about` | text | Required. What it is, in a sentence. |
+| `template` | number | Required. Number of the template. |
+| `sizes` | list of [OfferSize](#offersize) | Required. |
+| `days` | number | Required. The longest time that a machine gets at once, in days. |
+| `zone` | text | Required. Name of the time zone of its dates, like `Europe/Madrid`. |
+| `projects` | for each text, [Place](#place) | Required. The projects that see it, by their tag. |
+
+### NewOrigin
+
+| Field | Type | |
+|---|---|---|
+| `kind` | [Kind](#kind) | Required. |
+| `address` | text | Required. |
+| `user` | text | Required. |
+| `password` | text | Required. The password, or the secret of a token of Proxmox VE. It is not kept. |
+| `fingerprint` | text or null | SHA-256 of its certificate, if a person has looked at it there and it is that one. |
 
 ### NewPasskey
 
@@ -1011,6 +1300,18 @@ To create an encrypted repository where there is none. The recovery key is given
 |---|---|---|
 | `recovery` | text |  |
 | `again` | yes or no | Accepts that the repository there was before is lost. |
+
+### NewRequest
+
+| Field | Type | |
+|---|---|---|
+| `offer` | text | Required. The card of the catalogue. |
+| `project` | text | Required. The project that it is for, by its tag. |
+| `size` | text | Required. Name of one of the sizes of the card. |
+| `name` | text | Required. The name of the machine. |
+| `until` | date, like `2030-01-31` | Required. Its last day. |
+| `why` | text | Required. What it is for. |
+| `key` | text or null | A public SSH key that opens it, if its card takes one. |
 
 ### NewRole
 
@@ -1063,6 +1364,18 @@ To create an encrypted repository where there is none. The recovery key is given
 | Field | Type | |
 |---|---|---|
 | `name` | text | Required. |
+| `memory` | yes or no | With its memory too, to return to it running. Only of a running machine. |
+
+### NewThen
+
+What is done when something happens.
+
+| Field | Type | |
+|---|---|---|
+| `what` | [Deed](#deed) | Required. |
+| `machine` | number or null | Number of the machine that it is done to; null for the one of the event. |
+| `destination` | text or null | Name of the destination of the alerts that is told. |
+| `reason` | yes or no | Whether the message says why it failed, which may name paths and servers. |
 
 ### NewToken
 
@@ -1096,6 +1409,17 @@ To create an encrypted repository where there is none. The recovery key is given
 |---|---|---|
 | `name` | text | Required. |
 | `size_gib` | number | Required. |
+| `tags` | list of text |  |
+
+### OfferSize
+
+One of the sizes to choose from.
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `cores` | number | Required. |
+| `memory_mib` | number | Required. |
 
 ### OneRule
 
@@ -1198,6 +1522,9 @@ One thing that a role may include.
 - `vm-replicate`
 - `vm-start-anyway`
 - `vm-clone`
+- `vm-export`
+- `vm-ask`
+- `vm-approve`
 - `vm-migrate`
 - `vm-priority`
 - `folder-share`
@@ -1205,6 +1532,7 @@ One thing that a role may include.
 - `vm-restore`
 - `network-use`
 - `storage-use`
+- `devices-use`
 - `node-view`
 - `alerts-handle`
 - `backups-copy`
@@ -1223,6 +1551,16 @@ One thing that a role may include.
 | `name` | text | Required. |
 | `access` | [Access](#access) or null | The access of the user itself, only to look at what would change: it is saved with the user. |
 | `grants` | list of [Given](#given) or null | Null for the ones there are. |
+
+### Place
+
+Where the machines of a project go, and whether somebody has to say yes.
+
+| Field | Type | |
+|---|---|---|
+| `network` | text or null | Required. Null for machines without a network card. It has to be written out. |
+| `location` | text or null | Required. Null for the data folder. It has to be written out. |
+| `approval` | yes or no | Whether each request waits for somebody to approve it. Without it, what fits in the limits of the project is made at once. |
 
 ### Plan
 
@@ -1269,16 +1607,25 @@ One thing that a role may include.
 | `protocol` | [Protocol](#protocol) |  |
 | `open` | yes or no | Also from other machines, not only from the node itself. |
 
+### PriceAsked
+
+| Field | Type | |
+|---|---|---|
+| `offer` | text | Required. The card of the catalogue. |
+| `project` | text | Required. |
+| `size` | text | Required. Name of one of the sizes of the card. |
+
 ### ProjectChange
 
 | Field | Type | |
 |---|---|---|
 | `tag` | text | Required. |
 | `limits` | [ProjectLimits](#projectlimits) or null | Required. Null to take them away. |
+| `snapshots` | number or null | The most snapshots that each container keeps. Without it, as it was. |
 
 ### ProjectLimits
 
-The most that the machines of a project have together. Null is without limit, and has to be written out.
+The most that the machines and containers of a project have together. Null is without limit, and has to be written out.
 
 | Field | Type | |
 |---|---|---|
@@ -1317,6 +1664,7 @@ The most that the machines of a project have together. Null is without limit, an
 | Field | Type | |
 |---|---|---|
 | `sha256` | text or null | The SHA-256 that its author published: what arrives with another one is not kept. |
+| `as_it_is` | yes or no | Kept even if it is shorter than its own header says. With the right `sha256` it is not needed. |
 
 ### PutAway
 
@@ -1347,6 +1695,12 @@ Over the machine that it was made from.
 |---|---|---|
 | `range` | text | Required. `hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now. |
 
+### Refusal
+
+| Field | Type | |
+|---|---|---|
+| `why` | text | Required. Whoever asked reads it. |
+
 ### RemoteAccess
 
 | Field | Type | |
@@ -1355,6 +1709,12 @@ Over the machine that it was made from.
 | `address` | text | Required. Where the devices find this node from outside: a name or an address. |
 | `port` | number | Required. UDP. The same number has to arrive here through the router, if there is one. |
 | `range` | text | Required. Addresses of the devices, which only they use. |
+
+### Repair
+
+| Field | Type | |
+|---|---|---|
+| `location` | text or null | Where a copy of each damaged disk is kept before touching it. None is the data folder. Without room for it, nothing is repaired. |
 
 ### ReplicaRule
 
@@ -1384,6 +1744,11 @@ What a machine gets of its node when others want the same. It changes at any tim
 | `importance` | [Importance](#importance) | Required. |
 | `cpu_share` | number or null | Its share of the processor for each core, in percent of what a normal machine gets. Null for the one of its importance. |
 | `cpu_limit` | number or null | The most processor that it may use even if there is more free: 100 is one core of the node. Null without limit. |
+| `disk_limit` | number or null | The most that all its disks may read and write together, in MiB per second. Null without limit. |
+| `disk_operations` | number or null | The most operations per second of all its disks together. Null without limit. |
+| `network_limit` | number or null | The most that each of its cards may send, and the most that it may be sent, in Mbit per second. It counts on the networks of the node, not on NAT nor on a bridge. Null without limit. |
+| `cpu_guaranteed` | number or null | The processor that it has whenever it wants it, whatever the others do: 100 is one core of the node. Refused if the node has promised too much already. Null without a guarantee. |
+| `memory_guaranteed` | number or null | Memory in MiB that is never taken from it. While a machine of the node has some, no other one is started that would leave the node without memory for all of them. Null without a guarantee. |
 
 ### Restart
 
@@ -1398,6 +1763,12 @@ What a machine gets of its node when others want the same. It changes at any tim
 | `id` | number or null | Id of the new machine; by default the original one if it is free. |
 | `new_address` | yes or no | Gives it a network address of its own instead of the one it had. |
 | `locations` | list of text or null | One for all the disks or one for each; if empty, where they were. |
+
+### Return
+
+| Field | Type | |
+|---|---|---|
+| `memory` | yes or no | To the memory that it had too: it goes on running from that moment. |
 
 ### ReturnTo
 
@@ -1528,6 +1899,7 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `tags` | list of text | Words to find it and to group it with others. One that gives access to people only counts once an administrator of everything accepts it for this machine. |
 | `note` | text | What whoever looks after it should know. |
 | `resources` | [Resources](#resources) or null | What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own. |
+| `give_back` | yes or no or null | Whether the memory that its guest has free goes back to the node. New machines do, if every paired node could receive them while they run; those from before have to be asked to, because it is one device more. If it does not come, it stays as it was. |
 | `folders` | list of [SharedFolder](#sharedfolder) or null | Folders of the node that it sees. If they do not come, they stay as they were. They are changed in a place of their own, with their own permission. An older node refuses the machine instead of starting it without them. |
 
 ### ShareKind
@@ -1536,6 +1908,12 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 - `smb`
 - `iscsi`
 - `nvme`
+
+### Shared
+
+| Field | Type | |
+|---|---|---|
+| `everyone` | yes or no | Required. Whether everybody who makes rules may send messages to it. |
 
 ### SharedChange
 
@@ -1613,6 +1991,14 @@ What system it carries, as far as its virtual processor has to know.
 - `other`: Linux, BSD, or not known.
 - `windows`: It is told that it runs on a hypervisor, in the words that it understands.
 
+### TagsOfBox
+
+The next tags of a container or a volume.
+
+| Field | Type | |
+|---|---|---|
+| `tags` | list of text | Required. |
+
 ### Target
 
 | Field | Type | |
@@ -1663,6 +2049,8 @@ What system it carries, as far as its virtual processor has to know.
 | `never_slow` | yes or no | Without slowing the machine down if it changes faster than it is copied: it gives up instead. |
 | `location` | text or null | Storage location of the target for its disks; none for its data folder. |
 | `disks` | [Disks](#disks) or null | Whether its disks are copied. If not said, they stay where they are if the target sees them too. |
+| `lose` | yes or no | Also where part of what was chosen for it does not count, because that node has an earlier version. |
+| `risk` | yes or no | Copies its disks while it runs although it is not known whether its QEMU can lose a write then. |
 
 ### UpdateAt
 
@@ -1700,6 +2088,49 @@ What system it carries, as far as its virtual processor has to know.
 - `rehearse`
 - `move`
 - `take`
+
+### When
+
+With `"kind": "between"`: On from one hour to another, which is of the next day if it is earlier.
+
+| Field | Type | |
+|---|---|---|
+| `days` | list of days, from 1 (Monday) to 7 (Sunday) | Required. |
+| `from` | hour, like `08:00` | Required. |
+| `to` | hour, like `08:00` | Required. |
+
+With `"kind": "every"`
+
+| Field | Type | |
+|---|---|---|
+| `act` | [Act](#act) | Required. |
+| `days` | list of days, from 1 (Monday) to 7 (Sunday) | Required. |
+| `at` | hour, like `08:00` | Required. |
+
+With `"kind": "once"`
+
+| Field | Type | |
+|---|---|---|
+| `act` | [Act](#act) | Required. |
+| `date` | date, like `2030-01-31` | Required. |
+| `at` | hour, like `08:00` | Required. |
+
+With `"kind": "end"`: The machine has no more time: it is shut down, and stays off until it gets another date. Only the catalogue makes these, and they are of the project of the machine.
+
+| Field | Type | |
+|---|---|---|
+| `date` | date, like `2030-01-31` | Required. |
+| `at` | hour, like `08:00` | Required. |
+| `project` | text | Required. |
+| `offer` | text | Required. The card that it came from. |
+| `space` | text or null | What its disks cost in a month, in words. |
+
+With `"kind": "event"`: When something happens in this node. What is done then is in `then`.
+
+| Field | Type | |
+|---|---|---|
+| `event` | [Happening](#happening) | Required. |
+| `how` | [How](#how) | Required. |
 
 ### Why
 

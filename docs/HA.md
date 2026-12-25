@@ -224,7 +224,8 @@ is done, and the rest are refused. The protected machine then starts on another 
 
 Each machine of the list has `id`, `identity`, `name`, `cpu`, `memory_mib`, `marked`, `epoch`, `note`
 (why the last start or move failed) and `state`: `running` with `until` (or `null` without a
-deadline), `off` with `why` (`idle`, `asked`, `crashed`, `ended`), `moving`, or `moved` with `to` (the
+deadline), `off` with `why` (`idle`, `asked`, `crashed`, `ended`) and, with a crash that has [proof](RESOURCES.md) of being because the node had no
+memory left, `starved` (that proof may come some seconds after the crash), `moving`, or `moved` with `to` (the
 identifier of the node in the cluster).
 
 Besides, and the safety of everything depends on it:
@@ -315,7 +316,9 @@ barrier**, and how much it is worth depends on where they are:
 - **NFS 4**: the server holds the lock. If a node dies, it keeps it until its lease ends, 90 s by
   default: the other node cannot start the machine before, and tries again until it can.
 - **NFS 3**: the lock of a node that dies is not released until that node boots again or somebody
-  removes it on the server. The machine **may not start by itself**. Use NFS 4.
+  removes it on the server. The machine **may not start by itself**. And some servers do not tell one node that another one has the
+  disk ([trial](STORAGE.md#two-computers-and-the-same-disk)). So Oxhive does not start on another node a machine with a disk there: it can
+  only start again on its own. Use NFS 4.
 - **NFS with `nolock` or `local_lock`**, or a file system without locks between nodes: there is no
   second barrier. Do not use it.
 - **Two nodes with the same host name** are one computer for an NFS 4 server, and each takes away the
@@ -376,6 +379,13 @@ upgrade does, takes much less.
 - `can-start` says whether the disk is within reach, not whether another program is using it. If
   somebody starts by hand, outside Oxhive, a machine with the same disk, this does not see it.
 - All nodes need the same version of `oxhive-cluster`: the records are a new type of entry in its log.
+- A server of network drives keeps the locks of a node that failed for a while: the one of Linux, 90 s with NFS 4
+  unless it is set otherwise, and a node cannot see how long. A start that is refused for that is not a failed
+  attempt: it is tried on the other nodes and then every 10 s, without an end. After 5 minutes there is a warning
+  and an alert, because another program may have the disk open. On a disk of the node itself it is a failure like
+  any other, and it says so.
+- If that server has just started as well, it gives no locks for a while. QEMU may be alive meanwhile without
+  having written anything, and *Availability* says that the machine runs.
 - An order to set maintenance that arrives after it ended may leave the node marked. The interface
   says so, and ending maintenance again clears it.
 
