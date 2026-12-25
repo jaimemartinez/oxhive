@@ -105,17 +105,21 @@ fn can_be_interrupted_at_every_step() {
 }
 
 #[test]
-fn goes_on_from_where_it_was() {
+fn what_a_copy_left_halfway_is_written_again() {
     let data = noise(4, 42);
-    pairs("resume", |_, a, _, b| {
+    pairs("resume", |_, a, db, b| {
         save(&a, &data);
         let what = Selection { decrypt: true, ..Default::default() };
         let mut stop = |s: Step| -> Result<()> { if s.done >= 3 * CHUNK as u64 { bail!("interrupted") } else { Ok(()) } };
         assert!(a.sync(&b, &what, &mut stop).is_err());
         assert!(b.list().unwrap().0.is_empty());
         let s = sync(&a, &b);
-        assert!(s.added > 0 && s.added < CHUNK as u64 * 3 / 2, "three chunks were already there: {}", s.added);
+        assert!(s.added > data.len() as u64, "what was left halfway is not trusted: {}", s.added);
         assert_eq!(b.read_all(&s.copied[0].disks[0]).unwrap(), data);
+        // Neither what has the right name and rubbish inside, if no backup answers for it.
+        b.delete(&s.copied[0].id).unwrap();
+        db.chunks().iter().for_each(|p| fs::write(p, b"").unwrap());
+        assert_eq!(b.read_all(&sync(&a, &b).copied[0].disks[0]).unwrap(), data);
     });
 }
 

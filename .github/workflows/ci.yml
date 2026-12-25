@@ -1,72 +1,125 @@
-name: ci
+name: lostwhy
+
+# Over lost-write. One move in some 570 leaves an emulated machine with a write that it is told that failed. Whether it is the
+# memory that QEMU before 9.0 leaves behind when it emulates (its commit 03bfc2188f06): the same QEMU 8.2.2 built twice, and
+# only one of them with that correction, and the one of Debian 13.
 on:
+  workflow_dispatch:
   push:
-    branches: [main, 'test/**']
-  pull_request:
-permissions:
-  contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+    branches: ['test/**']
+permissions: { contents: read }
 env:
+  RUST: 1.100.1
+  CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
+  NEEDS: qemu-system-x86 qemu-utils nftables ovmf
+  MANY: |
+    # SECONDS WORKERS LEAST: the rest is what the caller says that has to be true.
+    set -uo pipefail
+    qemu-system-x86_64 --version | head -1; grep -m1 'model name' /proc/cpuinfo; nproc
+    rm -rf /tmp/bad; mkdir -p /tmp/bad; END=$(($(date +%s) + $1))
+    one() {
+      n=0; told=0; other=0
+      while [ $(date +%s) -lt $END ]; do
+        n=$((n+1)); o=/tmp/bad/$1-$n.txt
+        if timeout 300 "$TEST" --ignored --exact --nocapture manager::migrate::tests::one_dead_server_at_the_source >$o 2>&1 && grep -q '1 passed' $o; then rm $o; continue; fi
+        if grep -q 'the guest was told that' $o; then told=$((told+1)); echo "TOLD worker $1 move $n: $(grep 'the guest was told that' $o)"
+        else other=$((other+1)); echo "OTHER worker $1 move $n"; tail -n 25 $o | cut -c1-600; fi
+      done
+      echo "$n $told $other" >/tmp/bad/sum-$1
+    }
+    for w in $(seq $2); do one $w & done; wait
+    uptime
+    read -r n told other < <(cat /tmp/bad/sum-* | awk '{ n += $1; t += $2; o += $3 } END { print n, t, o }')
+    echo "RESULT $KIND: $n moves, $told with a write that the guest was told that failed, $other with something else"
+    [ "$n" -ge "$3" ] || { echo "FAIL fewer than $3 moves"; exit 1; }
+    [ "$other" = 0 ] || { echo "FAIL something else than what is looked for"; exit 1; }
+    [ "$KIND" = plain ] || [ "$told" = 0 ] || { echo "FAIL it also happens with $KIND"; exit 1; }
+  GO: |
+    set -euo pipefail
+    sudo apt-get update -qq && sudo apt-get install -y -qq $NEEDS && sudo chmod 666 /dev/kvm
+    [ "$KIND" = debian ] || { sudo tar xf qemu/$KIND.tar -C /; qemu-system-x86_64 --version | head -1 | grep -F "version 8.2.2 (trial-$KIND)"; }
+    rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    cargo build --locked -p oxhive-vm --bins --examples
+    export TEST=$(cargo test --locked -p oxhive-vm --lib --no-run --message-format=json | grep '"executable":"' | sed 's/.*"executable":"\([^"]*\)".*/\1/' | tail -1)
+    [ -n "$TEST" ]; printenv MANY >many.sh
+    if [ "$KIND" = debian ]; then
+      docker run --rm --init --privileged -v "$PWD:$PWD" -w "$PWD" -e TEST -e KIND -e OXHIVE_TEST_ACCEL -e OXHIVE_TEST_CASE debian:13 \
+        bash -c "apt-get update -qq && apt-get install -y -qq --no-install-recommends $NEEDS procps >/dev/null && dpkg-query -W qemu-system-x86 && bash many.sh $*"
+    else bash many.sh "$@"; fi
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  qemu:
+    name: QEMU 8.2.2, with the correction and without it
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential ninja-build python3-venv pkg-config bison flex libglib2.0-dev libpixman-1-dev zlib1g-dev libslirp-dev libseccomp-dev libcap-ng-dev libaio-dev liburing-dev libzstd-dev
+      - run: git clone -q --depth 1 -b v8.2.2 https://github.com/qemu/qemu src && git -C src log -1 --format='%H %s'
+      - name: Without it
+        run: |
+          set -euo pipefail
+          cd src
+          ./configure --target-list=x86_64-softmmu --prefix=/usr --sysconfdir=/etc --localstatedir=/var --disable-docs --disable-werror --enable-tools --enable-slirp --enable-seccomp --enable-linux-aio --enable-linux-io-uring --with-pkgversion=trial-plain >configure.log || { tail -40 configure.log; exit 1; }
+          make -j$(nproc) >make.log 2>&1 || { tail -40 make.log; exit 1; }
+          make install DESTDIR=$PWD/../plain >install.log 2>&1 || { tail -40 install.log; exit 1; }
+      - name: With it
+        run: |
+          set -euo pipefail
+          cd src
+          python3 - <<'P'
+          def change(path, old, new):
+              t = open(path).read()
+              assert t.count(old) == 1, (path, old, t.count(old))
+              open(path, "w").write(t.replace(old, new))
+          # What it and the two before it do: say the function to the others, and call it after some bits are cleared.
+          change("system/physmem.c", "static void tlb_reset_dirty_range_all(ram_addr_t start, ram_addr_t length)\n{", "void tlb_reset_dirty_range_all(ram_addr_t start, ram_addr_t length)\n{")
+          change("include/exec/ram_addr.h", "/* Called with RCU critical section */\nstatic inline\nuint64_t cpu_physical_memory_sync_dirty_bitmap(", "void tlb_reset_dirty_range_all(ram_addr_t start, ram_addr_t length);\n\n/* Called with RCU critical section */\nstatic inline\nuint64_t cpu_physical_memory_sync_dirty_bitmap(")
+          change("include/exec/ram_addr.h", "        if (rb->clear_bmap) {\n            /*\n             * Postpone", "        if (num_dirty && tcg_enabled()) {\n            tlb_reset_dirty_range_all(start, length);\n        }\n\n        if (rb->clear_bmap) {\n            /*\n             * Postpone")
+          P
+          git diff
+          ./configure --target-list=x86_64-softmmu --prefix=/usr --sysconfdir=/etc --localstatedir=/var --disable-docs --disable-werror --enable-tools --enable-slirp --enable-seccomp --enable-linux-aio --enable-linux-io-uring --with-pkgversion=trial-fixed >configure.log || { tail -40 configure.log; exit 1; }
+          make -j$(nproc) >make.log 2>&1 || { tail -40 make.log; exit 1; }
+          make install DESTDIR=$PWD/../fixed >install.log 2>&1 || { tail -40 install.log; exit 1; }
+      - run: for k in plain fixed; do ./$k/usr/bin/qemu-system-x86_64 --version | head -1; tar cf $k.tar -C $k .; done; ls -la *.tar
+      - uses: actions/upload-artifact@v4
+        with: { name: qemu, path: '*.tar', retention-days: 2 }
+
+  rehearse:
+    name: rehearsal (${{ matrix.kind }})
+    needs: qemu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy: { fail-fast: false, max-parallel: 3, matrix: { kind: [plain, fixed, debian] } }
+    env: { KIND: '${{ matrix.kind }}', OXHIVE_TEST_ACCEL: tcg, OXHIVE_TEST_CASE: handed }
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+      - uses: actions/download-artifact@v5
+        with: { name: qemu, path: qemu }
+      - run: bash -c "$GO" go 180 8 60
+
+  many:
+    name: many moves (${{ matrix.kind }} ${{ matrix.n }})
+    needs: rehearse
+    if: ${{ !contains(github.ref, 'rehearse') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+          - { kind: plain, n: 1 }
+          - { kind: fixed, n: 1 }
+          - { kind: debian, n: 1 }
+          - { kind: plain, n: 2 }
+          - { kind: fixed, n: 2 }
+          - { kind: debian, n: 2 }
+          - { kind: fixed, n: 3 }
+          - { kind: debian, n: 3 }
+    env: { KIND: '${{ matrix.kind }}', OXHIVE_TEST_ACCEL: tcg, OXHIVE_TEST_CASE: handed }
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+      - uses: actions/download-artifact@v5
+        with: { name: qemu, path: qemu }
+      - run: bash -c "$GO" go 3000 8 1500

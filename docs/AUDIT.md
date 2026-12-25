@@ -21,7 +21,7 @@ the whole node and for roles that include it; each person sees their own recent 
 - What is asked of another node from the page of this one: see below.
 - Consoles: one record when somebody starts looking or typing and one when they stop for two minutes.
   Never what was typed or shown.
-- Exports of this log and recovery keys shown. Other reads are not recorded.
+- Exports of this log, machines [exported](EXPORT.md) and downloaded, and recovery keys shown. Other reads are not recorded.
 
 ## Between nodes
 
@@ -73,13 +73,15 @@ the node died, the result is shown as unknown.
 | Everything else, and all the results | No: written at once and on disk within about a second |
 
 If the drive gives an error, the system may drop what it had not written yet, and go on showing it. So the server keeps what the
-drive has not confirmed, and writes it again in its place when it can, never over something else. If the server also dies before that, those
+drive has not confirmed, and writes it again when it can, never over something else. It writes that
+file whole in a new one, which takes its place when it was read back from the drive, and only then goes on. That needs room for one more
+file: 8 MiB if nothing was changed. If the server also dies before that, those
 records are lost: they are of the last second, or of actions that were refused.
 
 ### If its drive stopped answering
 
-With room again, or after errors that pass, the log goes on by itself. After a drive that stopped answering it does not: the system closes
-the file system, and it stays closed even if the drive is well again, until somebody mounts it again.
+With room again, or after errors that pass, the log goes on by itself. After a drive that stopped answering it may not: once the file
+system cannot write its own notes the system closes it, and it stays closed even if the drive is well again, until somebody mounts it again.
 
 1. See which drive it is and what it says: `findmnt -T /var/lib/oxhive/audit` and `journalctl -k`. If it keeps failing, copy what you can
    from it before anything else, and replace it.

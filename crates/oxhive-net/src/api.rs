@@ -26,6 +26,8 @@ pub struct App {
     pub token: Arc<str>,
     pub guard: SpawnGuard,
     pub limits: Limits,
+    /// Of the program that shares the connections to the services.
+    pub front: Arc<Path>,
 }
 
 pub fn random_hex(bytes: usize) -> Result<String> {
@@ -41,7 +43,10 @@ pub fn load_token(path: &Path) -> Result<String> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut create, 0o600);
     match create.open(path) {
-        Ok(mut f) => std::io::Write::write_all(&mut f, random_hex(32)?.as_bytes())?,
+        Ok(mut f) => std::io::Write::write_all(&mut f, random_hex(32)?.as_bytes()).inspect_err(|_| {
+            // Half of one would be refused from then on.
+            let _ = std::fs::remove_file(path);
+        })?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
@@ -74,8 +79,10 @@ pub fn vm_routes() -> Router<App> {
     Router::new()
         .route("/v1/vm/state", get(vm_state))
         .route("/v1/vm/ports", put(vm_ports))
+        .route("/v1/vm/outside", put(vm_outside))
         .route("/v1/vm/shared", get(vm_spanning).put(vm_share))
         .route("/v1/vm/door", get(vm_door).put(vm_open))
+        .route("/v1/vm/fronts", get(vm_fronts))
         .route("/v1/vm/preview", post(vm_preview))
         .route("/v1/vm/change", post(vm_change))
         .route("/v1/vm/explain", post(vm_explain))
@@ -112,6 +119,7 @@ struct PlanBody {
 
 async fn plan(State(app): State<App>, s: String) -> Result<Json<Preview>> {
     let b: PlanBody = body(&s)?;
+    b.desired.check_members()?;
     blocking(move || app.engine.preview(&b.desired)).await
 }
 
@@ -126,6 +134,7 @@ pub fn simulated(desired: &Desired, node: &str) -> Result<Preview> {
 
 async fn simulate(State(app): State<App>, s: String) -> Result<Json<Preview>> {
     let b: PlanBody = body(&s)?;
+    b.desired.check_members()?;
     simulated(&b.desired, &app.engine.node).map(Json)
 }
 
@@ -176,6 +185,7 @@ enum ApplyReply {
 
 async fn apply(State(app): State<App>, s: String) -> Result<Json<ApplyReply>> {
     let b: ApplyBody = body(&s)?;
+    b.desired.check_members()?;
     blocking(move || {
         if b.dry_run {
             return app.engine.preview(&b.desired).map(ApplyReply::Preview);
@@ -211,6 +221,11 @@ async fn vm_ports(State(app): State<App>, s: String) -> Result<Json<Vec<Plugged>
     blocking(move || app.engine.sync(&m, &app.limits)).await
 }
 
+async fn vm_outside(State(app): State<App>, s: String) -> Result<Json<crate::outside::Reply>> {
+    let all = body(&s)?;
+    blocking(move || app.engine.outside(&all, &app.limits)).await
+}
+
 async fn vm_spanning(State(app): State<App>) -> Result<Json<Spans>> {
     blocking(move || app.engine.spanning(&app.limits)).await
 }
@@ -221,7 +236,11 @@ async fn vm_share(State(app): State<App>, s: String) -> Result<Json<Spans>> {
 }
 
 async fn vm_door(State(app): State<App>) -> Result<Json<crate::door::Status>> {
-    blocking(move || app.engine.door()).await
+    blocking(move || app.engine.see_door()).await
+}
+
+async fn vm_fronts(State(app): State<App>) -> Result<Json<crate::front::Status>> {
+    blocking(move || app.engine.fronts(&app.front)).await
 }
 
 async fn vm_open(State(app): State<App>, s: String) -> Result<Json<crate::door::Status>> {

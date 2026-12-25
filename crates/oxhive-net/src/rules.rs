@@ -106,6 +106,8 @@ pub enum Action {
     ByMac(BTreeMap<Mac, String>),
     /// What goes over so many packets per second.
     DropOver(u32),
+    /// What goes over so many Mbit per second.
+    DropFaster(u32),
     /// Replies in; inconsistent packets out.
     ByState,
 }
@@ -207,6 +209,12 @@ impl Action {
             Self::ByInput(m) => map("iifname", m.iter().map(|(i, c)| format!("\"{i}\" : goto {c}")).collect()),
             Self::ByMac(m) => map("ether saddr", m.iter().map(|(m, c)| format!("{m} : goto {c}")).collect()),
             Self::DropOver(n) => format!("limit rate over {n}/second burst {n} packets counter drop"),
+            Self::DropFaster(mbit) => {
+                let rate = u64::from(*mbit) * 125_000;
+                // To what is said here the kernel always adds a whole second: after a pause, that much goes at
+                // once. So one connection to somewhere far reaches the limit too. Here, only the largest packet.
+                format!("limit rate over {rate} bytes/second burst 65536 bytes counter drop")
+            }
             Self::ByOutput(m) => map(
                 "oifname",
                 m.iter()
@@ -368,7 +376,7 @@ impl Ruleset {
                         None => continue,
                     },
                     // Neither is on the way that `explain` follows.
-                    Action::ByMac(_) | Action::DropOver(_) => continue,
+                    Action::ByMac(_) | Action::DropOver(_) | Action::DropFaster(_) => continue,
                     Action::ByState => continue, // always a new connection
                 }
                 continue 'chain;

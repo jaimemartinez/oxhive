@@ -850,6 +850,25 @@ async fn a_stranger_cannot_make_us_flood_the_provider() {
 }
 
 #[tokio::test]
+async fn nobody_is_sent_to_a_provider_that_stopped() {
+    let s = Server::new().await;
+    let ana = || person("ana", json!(["staff"]));
+    s.enters(ana()).await;
+    let (url, cookie) = s.leave("#/").await;
+    s.idp.lie(|l| drop(l.at.insert("discovery", Bad::Text("dead"))));
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    for _ in 0..5 {
+        assert_eq!(s.call("", "POST", "/login/company", Some(json!({}))).await.status, 503);
+    }
+    assert_eq!(s.idp.hits("discovery"), 2, "asked again only once");
+    // Whoever was already there can come back.
+    assert!(s.back(3, &cookie, &s.idp.person(&url, ana())).await.session().is_some());
+    s.idp.lie(|_| {});
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    s.enters(ana()).await;
+}
+
+#[tokio::test]
 async fn a_provider_that_hangs_is_asked_once() {
     let s = Server::new().await;
     s.idp.lie(|l| drop(l.at.insert("discovery", Bad::Hang)));
