@@ -132,6 +132,8 @@ pub struct World {
     /// Every answer arrives, and soon. Without it one in many is lost or slow even when calm, and
     /// two in a row are enough to reach a deadline.
     prompt: bool,
+    /// Nodes whose module is of an earlier version.
+    old: BTreeSet<usize>,
     broken: Option<Broken>,
     weak: Option<Weak>,
     settings: Settings,
@@ -181,6 +183,7 @@ impl World {
             ops: 0,
             calm: false,
             prompt: false,
+            old: if seed % 4 == 1 && weak.is_none() { [seed as usize / 4 % n].into() } else { BTreeSet::new() },
             broken,
             weak,
             settings,
@@ -672,7 +675,7 @@ impl World {
 
     fn ha_up(&mut self, n: usize) {
         let mut core = Core::new(self.settings.clone());
-        core.weak = self.weak;
+        core.weak = if self.old.contains(&n) { Some(Weak::EarlierVersion) } else { self.weak };
         self.nodes[n].ha = Some(core);
         self.nodes[n].ha_life += 1;
         self.at(0, Ev::Tick(n, self.nodes[n].ha_life));
@@ -1156,6 +1159,11 @@ impl World {
         }
     }
 
+    /// Its maintenance has begun, with the flag or still without it.
+    fn emptied(&self, n: u64) -> bool {
+        self.nodes[0].data.records.get(&format!("ha-maint-{n}")).is_some_and(|r| !r.value.contains("\"ending\""))
+    }
+
     /// Its node cannot leave it to the others while it does not reach its storage, but it says so. With a mark it could.
     fn left_off(&self, id: u32, m: &Machine) -> bool {
         let without = |t: u64| {
@@ -1171,7 +1179,7 @@ impl World {
         (1..=MACHINES).find_map(|id| {
             let m: Machine = serde_json::from_str(&data.records.get(&machine_key(id))?.value).unwrap();
             let on = self.copies(id);
-            let could = data.nodes.values().any(|n| !n.maintenance && !self.hosts[&n.id].cannot.contains_key(&id) && !taken(&self.hosts[&n.id], id));
+            let could = data.nodes.values().any(|n| !n.maintenance && !self.emptied(n.id) && !self.hosts[&n.id].cannot.contains_key(&id) && !taken(&self.hosts[&n.id], id));
             let wanted = m.wanted == Wanted::Running && !m.gave_up && !m.leaving && could;
             (wanted && !self.left_off(id, &m) && on.len() != 1).then(|| format!("nobody starts machine {id}: on {on:?}, {m:?}"))
         })
@@ -1182,6 +1190,9 @@ impl World {
         let data = &self.nodes[0].data;
         if let Some(n) = data.nodes.values().find(|n| n.maintenance) {
             return Err(format!("{} is still in maintenance", n.data.name));
+        }
+        if let Some(n) = (1..=self.nodes.len() as u64).find(|n| self.emptied(*n)) {
+            return Err(format!("n{n} is still being emptied"));
         }
         for id in 1..=MACHINES {
             let Some(r) = data.records.get(&machine_key(id)) else { continue };
@@ -1281,17 +1292,15 @@ macro_rules! needed {
     };
 }
 
-// The claim has a story of its own: chance hardly ever finds what it is for.
+// The claim, the mark, the epochs and stopping before giving back a lease have stories of their own: chance
+// hardly ever finds what they are for.
 needed! {
     deadline_from_before_asking: None, Some(Weak::DeadlineFromReply);
-    release_after_stopping: None, Some(Weak::ReleaseWithoutStopping);
     take_after_waiting: None, Some(Weak::TakeWithoutWaiting);
     arm_with_a_deadline: None, Some(Weak::ArmWithoutDeadline);
-    arm_with_a_mark: None, Some(Weak::ArmWithoutMark);
     move_unarmed: None, Some(Weak::MoveWhileArmed);
     delete_with_the_lease: None, Some(Weak::DeleteWithoutLease);
     deadlines: Some(Broken::Deadlines), None;
-    epochs: Some(Broken::Epochs), None;
     clocks: Some(Broken::Clocks), None;
     suspended_clock: Some(Broken::SuspendedClock), None;
     numbers: Some(Broken::Numbers), None;
@@ -1360,7 +1369,7 @@ fn a_new_process_renews_with_the_first_answers() {
     };
     let here = Local { marked: true, epoch: 7, state: State::Running { until: Some(5_000) }, ..machine(1, 100) };
     let read = Done { action: Action::Shared(Say::Read), sent: 1_000, reply: Reply::Shared(Ok(Heard::Snapshot(Box::new(shared)))) };
-    let list = Done { action: Action::Driver(Ask::List), sent: 1_000, reply: Reply::Driver(Ok(Got::Machines(vec![here]))) };
+    let list = Done { action: Action::Driver(Ask::List), sent: 1_000, reply: Reply::Driver(Ok(Got::Machines(vec![here], BTreeMap::new()))) };
     for (first, last) in [(&read, &list), (&list, &read)] {
         let mut ha = Core::new(Settings::default());
         let asked = |l: Vec<Action>| l.contains(&read.action) && l.contains(&list.action);
@@ -1407,6 +1416,46 @@ fn starts_in_order_and_a_few_at_a_time() {
     w.at(1, Ev::HostUp(0));
     w.until(w.t + 200_000);
     assert_eq!(where_they_are, (1..=MACHINES).map(|m| w.copies(m)).collect::<Vec<_>>());
+}
+
+/// It had started: it goes on there, instead of being shut down to start elsewhere while the rest wait.
+#[test]
+fn a_start_without_an_answer_is_asked_again() {
+    let mut w = quiet();
+    w.prompt = true;
+    let before = w.starts;
+    w.crash(0);
+    let since = w.t;
+    let mut mute = None;
+    while !(1..=MACHINES).all(|m| w.copies(m).len() == 1 && w.record(m).running.is_some()) {
+        w.until(w.t + 1);
+        mute = mute.or_else(|| w.pending.iter().find(|(_, (_, _, a, _))| matches!(a, Action::Driver(Ask::Start { .. }))).map(|(id, _)| *id));
+        w.queue.retain(|_, e| !matches!(e, Ev::Answer(id, _) if Some(*id) == mute));
+        assert!(w.t < since + 60_000, "{:?}", (1..=MACHINES).map(|m| w.record(m)).collect::<Vec<_>>());
+    }
+    w.until(w.t + 30_000);
+    assert!(mute.is_some() && w.starts - before == u64::from(MACHINES), "{} starts", w.starts - before);
+    assert!((1..=MACHINES).all(|m| w.copies(m).len() == 1 && w.record(m).attempts <= 1));
+}
+
+/// The first one never gets to start. The others wait for its first attempt, not for the rest.
+#[test]
+fn one_that_fails_holds_up_nobody() {
+    let mut w = quiet();
+    w.prompt = true;
+    w.crash(0);
+    let mut since = None;
+    while !(1..MACHINES).all(|m| w.copies(m).len() == 1) {
+        w.until(w.t + 1);
+        w.queue.retain(|_, e| !matches!(e, Ev::AtManager(op, _) if matches!(op.action, Action::Driver(Ask::Start { id: MACHINES, .. }))));
+        let (m, now) = (w.record(MACHINES), w.t);
+        if m.claim.is_some() && m.attempts == 1 {
+            since.get_or_insert(now);
+            assert!((1..MACHINES).all(|m| w.copies(m).is_empty()), "somebody did not wait for its turn");
+        }
+        assert!(now < since.unwrap_or(now) + 35_000 && now < 200_000, "{:?}", (1..=MACHINES).map(|m| w.record(m)).collect::<Vec<_>>());
+    }
+    assert!(since.is_some() && w.copies(MACHINES).is_empty());
 }
 
 /// Its node fails, and on the one that is to start it somebody has just made another with its number.
@@ -1834,7 +1883,7 @@ fn renewals_side_by_side() {
     let read = |sent: Ms, s: Snapshot| Some(Done { action: Action::Shared(Say::Read), sent, reply: Reply::Shared(Ok(Heard::Snapshot(Box::new(s)))) });
     let list = |sent: Ms, state: State| {
         let l = Local { marked: true, epoch: 7, state, ..machine(1, 100) };
-        Some(Done { action: Action::Driver(Ask::List), sent, reply: Reply::Driver(Ok(Got::Machines(vec![l]))) })
+        Some(Done { action: Action::Driver(Ask::List), sent, reply: Reply::Driver(Ok(Got::Machines(vec![l], BTreeMap::new()))) })
     };
     let renew = Action::Shared(Say::Renew { lease: lease.clone(), epoch: 7 });
     let renewed = |sent: Ms| Some(Done { action: renew.clone(), sent, reply: Reply::Shared(Ok(Heard::Lease { epoch: 7, lasts: 20_000 })) });
@@ -1895,6 +1944,23 @@ fn renewals_side_by_side() {
     assert!(!ha.step(18_000, list(17_900, off())).contains(&renew) && ha.holding(18_000).is_empty());
 }
 
+/// Of the same drive, and only if both say who they are.
+#[test]
+fn is_not_protected_where_the_server_takes_two_nodes_for_one() {
+    let on = |mark: &str, who: &str| BTreeMap::from([(mark.to_string(), who.to_string())]);
+    for (theirs, refused) in [(on("store", "debian"), true), (on("store", "other"), false), (on("another", "debian"), false), (BTreeMap::new(), false)] {
+        let mut w = quiet();
+        w.hosts.get_mut(&1).unwrap().drives = on("store", "debian");
+        w.hosts.get_mut(&2).unwrap().drives = theirs;
+        let l = Local { state: State::Running { until: None }, drives: ["store".to_string()].into(), ..machine(9, 100) };
+        w.hosts.get_mut(&1).unwrap().machines.insert(9, l);
+        w.until(w.t + 20_000);
+        let r = w.nodes[0].ha.as_ref().unwrap().protect(9, 0, w.clock(0));
+        assert_eq!(r.is_err(), refused, "{r:?}");
+        assert!(r.is_ok() || r.unwrap_err().contains("n1 and n2 have the same host name"));
+    }
+}
+
 /// Two nodes believe that a machine is theirs. The second one has an old record and asks for the lease
 /// slowly; meanwhile it starts on the first one, and a person removes its protection there. It is the
 /// one that waits for no other.
@@ -1947,6 +2013,78 @@ fn a_lease_without_its_claim_starts_nothing() {
     assert_eq!(two_believe_it_is_theirs(Some(Weak::StartWithoutClaim)).copies(MACHINES), [1, 2]);
 }
 
+/// A move that failed left a machine off and without protection on a node that has the flag, so it gets no
+/// lease. A person starts it there once it runs on another node. Where it runs then.
+fn started_by_hand_where_it_was_left(weak: Option<Weak>) -> Vec<u64> {
+    let (mut w, id) = (quiet(), MACHINES);
+    w.prompt = true;
+    weak.into_iter().for_each(|x| w.weaken(x));
+    w.ask(0, Action::Shared(Say::Flag { node: 1, active: true }));
+    w.until(w.t + 2_000);
+    assert!(w.is_flagged(1));
+    let epoch = w.nodes[0].applied;
+    let l = w.hosts.get_mut(&1).unwrap().machines.get_mut(&id).unwrap();
+    (l.state, l.marked, l.epoch) = (State::Off { why: Off::Crashed }, false, epoch);
+    let (key, m) = (machine_key(id), Machine { armed: false, claim: None, running: None, floor: epoch, ..w.record(id) });
+    let expect = w.nodes[0].data.records[&key].version;
+    w.ask(0, Action::Shared(Say::Put { key, value: Some(serde_json::to_string(&m).unwrap()), expect }));
+    let since = w.t;
+    while w.copies(id).is_empty() {
+        w.until(w.t + 20);
+        assert!(w.t < since + 100_000, "{:?}", w.record(id));
+    }
+    assert_ne!(w.copies(id), [1]);
+    // The VM manager only looks at the mark.
+    let l = w.hosts.get_mut(&1).unwrap().machines.get_mut(&id).unwrap();
+    if !l.marked && matches!(l.state, State::Off { .. }) {
+        l.state = State::Running { until: None };
+    }
+    w.copies(id)
+}
+
+#[test]
+fn what_is_left_to_others_cannot_be_started_by_hand() {
+    assert_eq!(started_by_hand_where_it_was_left(None).len(), 1);
+    assert_eq!(started_by_hand_where_it_was_left(Some(Weak::ArmWithoutMark)).len(), 2, "the mark is not needed");
+}
+
+/// The orders to start it wait in the queue of the VM manager of the first node that tries, until it runs on
+/// another one. Where it runs once they are carried out.
+fn starts_that_arrive_late(broken: Option<Broken>, weak: Option<Weak>) -> Vec<u64> {
+    let (mut w, id) = (quiet(), MACHINES);
+    w.prompt = true;
+    (w.broken, w.weak) = (broken, weak);
+    w.nodes.iter_mut().for_each(|n| n.ha.as_mut().unwrap().weak = weak);
+    // It has been on all of them.
+    w.hosts.values_mut().skip(1).for_each(|h| drop(h.machines.insert(id, machine(id, 100))));
+    w.crash(0);
+    let (mut late, mut first) = (vec![], None);
+    let since = w.t;
+    while w.copies(id).is_empty() {
+        w.until(w.t + 1);
+        let starts = |e: &Ev| matches!(e, Ev::AtManager(op, _) if matches!(&op.action, Action::Driver(Ask::Start { id: m, .. }) if *m == id));
+        let found = w.queue.iter().find(|(_, e)| starts(e)).map(|(k, _)| *k);
+        if let Some(k) = found
+            && let Some(Ev::AtManager(op, life)) = w.queue.remove(&k)
+        {
+            if *first.get_or_insert(op.node) == op.node { late.push(Ev::AtManager(op, life)) } else { drop(w.queue.insert(k, Ev::AtManager(op, life))) }
+        }
+        assert!(w.t < since + 100_000, "{:?}", w.record(id));
+    }
+    assert!(late.len() == 2 && w.copies(id) != [first.unwrap() as u64 + 1], "{} orders", late.len());
+    late.into_iter().for_each(|e| w.at(1, e));
+    w.until(w.t + 100);
+    w.copies(id)
+}
+
+/// The order was asked for twice with the same epoch, and nobody answered either.
+#[test]
+fn a_start_that_arrives_late_starts_nothing() {
+    assert_eq!(starts_that_arrive_late(None, None).len(), 1);
+    assert_eq!(starts_that_arrive_late(Some(Broken::Epochs), None).len(), 2, "the epochs are not needed");
+    assert_eq!(starts_that_arrive_late(None, Some(Weak::ReleaseWithoutStopping)).len(), 2, "it need not be stopped first");
+}
+
 /// The first node is being emptied, and dies with a machine on its way. Returns it.
 fn dies_while_it_is_emptied(memory: u32) -> (World, u32) {
     let mut w = quiet();
@@ -1996,7 +2134,10 @@ fn what_was_leaving_does_not_start_with_its_node() {
     for memory in 0..8 {
         let (mut w, id) = dies_while_it_is_emptied(memory);
         let since = w.t;
-        w.at(20_001, Ev::Autostart(0));
+        w.until(w.t + 20_001);
+        // Once per boot, and here at once.
+        w.queue.retain(|_, e| !matches!(e, Ev::Autostart(_)));
+        w.at(1, Ev::Autostart(0));
         while w.copies(id).is_empty() || !w.record(id).armed || w.record(id).running.is_none() {
             w.until(w.t + 20);
             assert!(w.copies(id) != [1], "it started with its node: {:?}", w.record(id));
@@ -2150,7 +2291,7 @@ fn a_lease_from_before_the_mark_is_not_used() {
                 (applied, version) = (applied + 1, applied + 1);
                 Reply::Shared(Ok(Heard::Done))
             }
-            Action::Driver(Ask::List) => Reply::Driver(Ok(Got::Machines(vec![here.clone()]))),
+            Action::Driver(Ask::List) => Reply::Driver(Ok(Got::Machines(vec![here.clone()], BTreeMap::new()))),
             Action::Driver(Ask::Mark { epoch, .. }) => {
                 (here.marked, here.epoch) = (true, *epoch);
                 Reply::Driver(Ok(Got::Done))
@@ -2207,7 +2348,7 @@ fn an_older_lease_of_another_node_does_not_start_it() {
                     (applied, version) = (applied + 1, applied + 1);
                     Reply::Shared(Ok(Heard::Done))
                 }
-                Action::Driver(Ask::List) => Reply::Driver(Ok(Got::Machines(vec![machine(1, 100)]))),
+                Action::Driver(Ask::List) => Reply::Driver(Ok(Got::Machines(vec![machine(1, 100)], BTreeMap::new()))),
                 Action::Driver(Ask::CanStart { .. }) => Reply::Driver(Ok(Got::Answer(Answer::yes()))),
                 Action::Driver(Ask::Start { epoch, .. }) => {
                     started = Some(*epoch);
@@ -2219,5 +2360,202 @@ fn an_older_lease_of_another_node_does_not_start_it() {
             todo.extend(ha.step(now, Some(Done { action: a, sent: now, reply })));
         }
         assert_eq!(started, Some(used), "floor {floor}: {record:?}");
+    }
+}
+
+/// A person asks to empty a node with what its plan says now.
+fn empty(w: &mut World, n: usize) {
+    let now = w.clock(n);
+    w.nodes[n].ha.as_mut().unwrap().want_plan(now);
+    w.until(w.t + 8_000);
+    let (core, now) = (w.nodes[n].ha.as_ref().unwrap(), w.clock(n));
+    let say = core.start_maintenance(&core.plan(now).unwrap().id, true, now).unwrap();
+    w.ask(n, Action::Shared(say));
+}
+
+/// As the API does, until it gets in between the changes of the node itself.
+fn end(w: &mut World, by: usize, n: u64) {
+    while w.nodes[by].data.records.get(&format!("ha-maint-{n}")).is_some_and(|r| !r.value.contains("ending")) {
+        // Refused while that node has not read that it began.
+        if let Ok(say) = w.nodes[by].ha.as_ref().unwrap().stop_maintenance(n) {
+            w.ask(by, Action::Shared(say));
+        }
+        w.until(w.t + 1_200);
+    }
+}
+
+impl World {
+    fn weaken(&mut self, weak: Weak) {
+        self.weak = Some(weak);
+        self.nodes.iter_mut().flat_map(|n| &mut n.ha).for_each(|c| c.weak = Some(weak));
+    }
+
+    fn is_flagged(&self, n: u64) -> bool {
+        self.nodes.iter().max_by_key(|x| x.applied).unwrap().data.nodes[&n].maintenance
+    }
+
+    fn phase(&self, by: usize, n: u64) -> Option<crate::model::Phase> {
+        self.nodes[by].ha.as_ref().unwrap().status(self.clock(by)).maintenance.get(&n).map(|m| m.phase)
+    }
+}
+
+/// The longest that a machine is without protection in five minutes of moves that all fail.
+fn unprotected(weak: Option<Weak>) -> u64 {
+    let mut w = quiet();
+    w.prompt = true;
+    weak.into_iter().for_each(|x| w.weaken(x));
+    empty(&mut w, 0);
+    let (end, mut since, mut worst, mut failed) = (w.t + 300_000, BTreeMap::new(), 0, 0);
+    while w.t < end {
+        w.until(w.t + 20);
+        for l in w.hosts.get_mut(&1).unwrap().machines.values_mut().filter(|l| l.state == State::Moving) {
+            (l.state, l.note, failed) = (State::Running { until: None }, "the network was cut".into(), failed + 1);
+        }
+        for id in 1..=MACHINES {
+            assert_eq!(w.copies(id), [1]);
+            if w.record(id).armed { since.remove(&id); } else { worst = worst.max(w.t - *since.entry(id).or_insert(w.t)); }
+        }
+    }
+    assert!(failed > 4 && w.wrong.is_none(), "{failed} {:?}", w.wrong);
+    worst
+}
+
+#[test]
+fn what_could_not_be_moved_is_soon_protected_again() {
+    let (now, before) = (unprotected(None), unprotected(Some(Weak::FlagBeforeEmpty)));
+    println!("without protection for {now} ms at most, and {before} ms if the node is flagged first");
+    assert!(now < 12_000, "{now} ms");
+    assert!(before > 60_000, "flagged first it should be much longer: {before} ms");
+}
+
+/// The third node cannot be emptied, and the first one, which has everything, is lost. A machine of it could
+/// only start on the third. Returns whether it did.
+fn arrives_at_one_being_emptied(weak: Option<Weak>) -> (World, bool) {
+    let mut w = quiet();
+    w.prompt = true;
+    for h in w.hosts.iter_mut().filter(|(n, _)| **n != 1 && **n != 3).map(|(_, h)| h) {
+        h.cannot.insert(1, "its disk is not reachable".into());
+    }
+    weak.into_iter().for_each(|x| w.weaken(x));
+    let own = Local { state: State::Running { until: None }, ..machine(9, 100) };
+    w.hosts.get_mut(&3).unwrap().machines.insert(9, own);
+    w.until(w.t + 10_000);
+    empty(&mut w, 2);
+    w.hosts.get_mut(&3).unwrap().stays = true;
+    w.until(w.t + 10_000);
+    assert!(w.phase(1, 3) == Some(crate::model::Phase::Draining) && !w.is_flagged(3));
+    w.crash(0);
+    w.until(w.t + 100_000);
+    assert!(w.wrong.is_none() && (2..=MACHINES).all(|m| w.copies(m).len() == 1), "{:?}", w.wrong);
+    let there = w.copies(1) == [3];
+    assert!(there || w.copies(1).is_empty() && w.hosts[&3].machines.len() == 1);
+    (w, there)
+}
+
+#[test]
+fn nothing_goes_to_a_node_that_is_being_emptied() {
+    assert!(arrives_at_one_being_emptied(Some(Weak::OpenUntilFlagged)).1, "without the rule it should go there");
+    let (mut w, there) = arrives_at_one_being_emptied(None);
+    assert!(!there);
+    // It dies without having been flagged. It is not used when it returns either, until somebody ends it.
+    w.crash(2);
+    w.until(w.t + 60_000);
+    assert!(!w.is_flagged(3) && w.phase(1, 3) == Some(crate::model::Phase::Draining));
+    let status = w.nodes[1].ha.as_ref().unwrap().status(w.clock(1));
+    assert!(status.nodes[2].maintenance && status.machines.iter().all(|m| m.cannot.get("n3").is_some_and(|e| e.contains("maintenance"))), "{status:?}");
+    end(&mut w, 1, 3);
+    w.at(1, Ev::HostUp(2));
+    w.until(w.t + 120_000);
+    assert!(w.phase(1, 3).is_none() && !w.is_flagged(3) && w.copies(1) == [3], "{:?}", w.record(1));
+}
+
+/// A node dies while it is emptied, somebody ends that, and it returns `after` that with what it knew. Whether
+/// it has the flag for good.
+fn keeps_the_flag(after: u64, weak: Option<Weak>) -> bool {
+    let mut w = quiet();
+    weak.into_iter().for_each(|x| w.weaken(x));
+    let own = Local { state: State::Running { until: None }, ..machine(9, 100) };
+    w.hosts.get_mut(&3).unwrap().machines.insert(9, own);
+    w.until(w.t + 10_000);
+    empty(&mut w, 2);
+    w.hosts.get_mut(&3).unwrap().stays = true;
+    w.until(w.t + 10_000);
+    assert!(w.phase(1, 3) == Some(crate::model::Phase::Draining) && !w.is_flagged(3));
+    w.crash(2);
+    w.until(w.t + 60_000);
+    end(&mut w, 1, 3);
+    w.at(1 + after, Ev::HostUp(2));
+    w.until(w.t + 60_000);
+    assert!(w.phase(1, 3).is_none());
+    w.is_flagged(3)
+}
+
+#[test]
+fn the_flag_does_not_outlive_its_maintenance() {
+    let kept = |weak| (0..20).filter(|k| keeps_the_flag(k * 100, weak)).count();
+    assert_eq!(kept(None), 0);
+    assert!(kept(Some(Weak::FlagFromAnOldRecord)) > 0, "the record need not be written first");
+}
+
+#[test]
+fn the_flag_comes_when_it_is_empty_and_goes_if_something_runs_again() {
+    let mut w = quiet();
+    empty(&mut w, 0);
+    let since = w.t;
+    while !w.is_flagged(1) {
+        w.until(w.t + 20);
+        assert!(w.t < since + 300_000);
+        assert!(!w.is_flagged(1) || (1..=MACHINES).all(|m| w.copies(m) != [1]), "flagged with something on it");
+    }
+    w.until(w.t + 10_000);
+    assert_eq!(w.phase(1, 1), Some(crate::model::Phase::Ready));
+    w.hosts.get_mut(&1).unwrap().machines.insert(9, Local { state: State::Running { until: None }, ..machine(9, 100) });
+    let since = w.t;
+    while w.is_flagged(1) {
+        w.until(w.t + 20);
+        assert!(w.t < since + 10_000);
+    }
+    w.until(w.t + 60_000);
+    assert!(w.is_flagged(1) && w.phase(1, 1) == Some(crate::model::Phase::Ready) && w.copies(9).len() == 1 && w.copies(9) != [1]);
+}
+
+/// The second node would give machines to one without a flag.
+#[test]
+fn with_an_earlier_version_in_the_cluster_the_flag_comes_first() {
+    let mut w = quiet();
+    w.old = [1].into();
+    w.ha_up(1);
+    w.until(w.t + 100_000);
+    empty(&mut w, 0);
+    w.hosts.get_mut(&1).unwrap().stays = true;
+    w.until(w.t + 10_000);
+    assert!(w.is_flagged(1) && w.copies(1) == [1]);
+    // Once it is updated the flag is not needed yet, and what runs has its protection.
+    w.old.clear();
+    w.ha_up(1);
+    let since = w.t;
+    // Between two attempts to move them.
+    while w.is_flagged(1) || !(1..=MACHINES).all(|m| w.record(m).armed) {
+        w.until(w.t + 20);
+        let armed: Vec<_> = (1..=MACHINES).filter(|m| w.record(*m).armed).collect();
+        assert!(w.t < since + 10_000, "flagged {}, protected {armed:?}", w.is_flagged(1));
+    }
+    assert!((1..=MACHINES).all(|m| w.copies(m) == [1]));
+    w.hosts.get_mut(&1).unwrap().stays = false;
+    w.until(w.t + 300_000);
+    assert!(w.is_flagged(1) && w.phase(2, 1) == Some(crate::model::Phase::Ready), "{:?}", w.phase(2, 1));
+}
+
+#[test]
+fn it_can_be_ended_at_any_moment() {
+    for k in 0..60 {
+        let mut w = quiet();
+        empty(&mut w, 0);
+        w.until(w.t + 1_000);
+        w.until(w.t + k * 700);
+        end(&mut w, 1 + (k as usize % 3), 1);
+        w.until(w.t + 60_000);
+        assert!(w.wrong.is_none() && !w.is_flagged(1) && w.phase(1, 1).is_none(), "{k}: {:?} {:?}", w.wrong, w.phase(1, 1));
+        assert!((1..=MACHINES).all(|m| w.copies(m).len() == 1 && w.record(m).armed && w.record(m).running.is_some()), "{k}");
     }
 }

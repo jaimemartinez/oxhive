@@ -5,6 +5,7 @@ use crate::clock::{self, Ms};
 use crate::model::Answer;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -53,6 +54,9 @@ pub struct Local {
     /// Why the last start or move failed.
     #[serde(default)]
     pub note: String,
+    /// The drives of NFS with its disks, by the mark of their location.
+    #[serde(default)]
+    pub drives: BTreeSet<String>,
     #[serde(flatten)]
     pub state: State,
 }
@@ -90,7 +94,8 @@ pub enum Ask {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Got {
     Done,
-    Machines(Vec<Local>),
+    /// And who this node is for the server of each drive of NFS that it has.
+    Machines(Vec<Local>, BTreeMap<String, String>),
     Answer(Answer),
 }
 
@@ -147,6 +152,8 @@ pub struct Machines {
     /// Clock of the manager: the deadlines only mean something if it is the same as ours.
     pub now: Ms,
     pub machines: Vec<Local>,
+    #[serde(default)]
+    pub drives: BTreeMap<String, String>,
 }
 
 /// Clocks of the same kind only differ in how they round.
@@ -162,7 +169,7 @@ impl HttpDriver {
                 return if m.now + CLOCK_TOLERANCE < before || m.now > clock::now() + CLOCK_TOLERANCE {
                     Err(Failure::Refused("the VM manager uses another clock, so its deadlines cannot be trusted".into()))
                 } else {
-                    Ok(Got::Machines(m.machines))
+                    Ok(Got::Machines(m.machines, m.drives))
                 };
             }
             Ask::CanStart { id, identity } => (id, "can-start", json!({ "identity": identity })),

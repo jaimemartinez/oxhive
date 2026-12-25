@@ -259,6 +259,7 @@ impl Manager {
 
     pub fn ha_list(&self) -> Value {
         let mut out = vec![];
+        let drives = self.drives_of_nfs();
         for e in self.entries() {
             let Some(identity) = self.identify(&e) else { continue };
             let (vm, r) = (e.vm(), self.record_of(&e));
@@ -274,6 +275,8 @@ impl Manager {
             (v["id"], v["identity"], v["name"]) = (json!(vm.id), json!(identity), json!(vm.settings.name));
             (v["cpu"], v["memory_mib"]) = (json!(vm.settings.cores), json!(vm.settings.memory_mib));
             (v["marked"], v["epoch"], v["note"]) = (json!(r.marked), json!(r.epoch), json!(r.note));
+            let marks = vm.disks.iter().filter_map(|d| Some(self.storage.site(Some(&d.place.as_ref()?.location)).ok()?.mark().to_string()));
+            v["drives"] = json!(marks.filter(|m| drives.contains_key(m)).collect::<std::collections::BTreeSet<_>>());
             out.push(v);
         }
         for (id, r) in self.ha.records.lock().unwrap().iter() {
@@ -283,7 +286,7 @@ impl Manager {
             }
         }
         // Read last: a deadline that has passed by now is not told as if it had not.
-        json!({ "now": guard::now(), "machines": out })
+        json!({ "now": guard::now(), "machines": out, "drives": drives })
     }
 
     pub async fn ha_can_start(self: &Arc<Self>, id: u32, identity: &str) -> Value {

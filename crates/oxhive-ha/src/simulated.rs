@@ -31,11 +31,13 @@ pub struct Host {
     pub stays: bool,
     /// Without deadlines there is nothing to hold on to when the other modules die.
     pub no_deadlines: bool,
+    /// Who it is for the server of each drive.
+    pub drives: BTreeMap<String, String>,
 }
 
 pub fn machine(id: u32, memory_mib: u64) -> Local {
     let (identity, name) = (format!("uuid-{id}"), format!("m{id}"));
-    Local { id, identity, name, cpu: 1, memory_mib, marked: false, epoch: 0, note: String::new(), state: State::Off { why: Off::Idle } }
+    Local { id, identity, name, cpu: 1, memory_mib, marked: false, epoch: 0, note: String::new(), drives: BTreeSet::new(), state: State::Off { why: Off::Idle } }
 }
 
 impl Host {
@@ -61,7 +63,7 @@ impl Host {
             };
         }
         match ask {
-            Ask::List => Ok(Got::Machines(self.machines.values().cloned().collect())),
+            Ask::List => Ok(Got::Machines(self.machines.values().cloned().collect(), self.drives.clone())),
             Ask::CanStart { id, identity } => Ok(Got::Answer(self.can_start(*id, identity))),
             Ask::CanMove { id, .. } => Ok(Got::Answer(match self.machines.get(id) {
                 Some(_) if self.stays => Answer::no("the other node does not answer"),
@@ -87,12 +89,14 @@ impl Host {
                 if *epoch <= l.epoch {
                     return no("that epoch is closed");
                 }
-                // The last thing looked at before launching it: the order may have waited in a queue.
-                if now >= *until {
-                    return no("its deadline has already passed");
-                }
                 (l.epoch, l.marked) = (*epoch, true);
                 self.leaving.remove(id);
+                // The last thing looked at before launching it: the order may have waited in a queue. Its epoch
+                // is used up.
+                if now >= *until {
+                    self.machines.insert(*id, l);
+                    return no("its deadline has already passed");
+                }
                 if self.broken {
                     l.note = "QEMU did not start".into();
                     l.state = State::Off { why: Off::Crashed };
@@ -326,7 +330,7 @@ fn allowed(headers: &HeaderMap, token: &str) -> bool {
 
 fn reply(r: Result<Got, Failure>) -> Response {
     match r {
-        Ok(Got::Machines(machines)) => Json(Machines { now: crate::clock::now(), machines }).into_response(),
+        Ok(Got::Machines(machines, drives)) => Json(Machines { now: crate::clock::now(), machines, drives }).into_response(),
         Ok(Got::Answer(a)) => Json(a).into_response(),
         Ok(Got::Done) => Json(json!({})).into_response(),
         Err(Failure::Refused(m)) => (StatusCode::CONFLICT, Json(json!({ "message": m }))).into_response(),

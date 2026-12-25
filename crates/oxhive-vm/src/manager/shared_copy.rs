@@ -34,6 +34,8 @@ pub(super) struct Copy {
     vars: Option<String>,
     /// Sizes of the UEFI code and variables of the owner.
     uefi: Option<(u64, u64)>,
+    /// Who the owner is for the server of each drive of NFS, by the identity of its location.
+    drives: BTreeMap<String, String>,
 }
 
 /// How this node could start a machine.
@@ -48,6 +50,11 @@ pub(super) struct Reachable {
     vars: Option<Vec<u8>>,
     copy: Copy,
     site: Arc<Site>,
+}
+
+/// Whether the server of any of their drives takes both nodes for one. Of one that does not say it, it is not known.
+fn is_same_client(ours: &BTreeMap<String, String>, theirs: &BTreeMap<String, String>) -> bool {
+    theirs.iter().any(|(mark, who)| ours.get(mark) == Some(who))
 }
 
 fn folder(site: &Site, id: u32, identity: &str) -> PathBuf {
@@ -132,6 +139,13 @@ fn steady_vars(file: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 }
 
 impl Manager {
+    /// Who this node is for the server of each location that is on NFS.
+    pub(super) fn drives_of_nfs(&self) -> BTreeMap<String, String> {
+        let Some(who) = crate::nfs::identity() else { return BTreeMap::new() };
+        let who = who.own.map_or(who.host.clone(), |own| format!("{}/{own}", who.host));
+        self.storage.common().iter().filter(|s| crate::nfs::is_on_nfs(s.root())).map(|s| (s.mark().to_string(), who.clone())).collect()
+    }
+
     /// Why no other node could ever start it, whatever they see.
     pub(super) async fn unshareable(&self, vm: &Vm) -> Option<String> {
         if let Ok(e) = self.entry(vm.id) {
@@ -224,6 +238,10 @@ impl Manager {
         };
         if let Some(why) = &copy.withdrawn {
             return no(format!("{} does not share it: {why}", copy.owner_name));
+        }
+        // Before opening its disks.
+        if is_same_client(&self.drives_of_nfs(), &copy.drives) {
+            return no(format!("This node and {} have the same host name for the NFS server with its disks, so it takes them for one computer and its locks do not keep them apart. Give each node a host name of its own and restart them", copy.owner_name));
         }
         if mine.is_none() {
             self.pick_id(Some(id))?;
@@ -353,6 +371,7 @@ impl Manager {
         for d in vm.disks.iter().filter_map(|d| d.place.as_ref()) {
             copy.locations.insert(d.location.clone(), self.storage.site(Some(&d.location))?.mark().into());
         }
+        copy.drives = self.drives_of_nfs().into_iter().filter(|(mark, _)| copy.locations.values().any(|l| l == mark)).collect();
         for c in &vm.settings.networks {
             if let Network::Named { network, .. } = &c.network
                 && let Some(id) = self.shared_id(network)
@@ -516,5 +535,21 @@ impl Manager {
             out.insert(vm.id, json!({ "name": vm.settings.name, "running": e.runtime().is_some(), "marked": e.ha.is_marked(), "alone": why, "identity": vm.identity }));
         }
         json!(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_nodes_are_one_only_if_both_say_the_same_of_the_same_drive() {
+        let on = |mark: &str, who: &str| BTreeMap::from([(mark.to_string(), who.to_string())]);
+        assert!(is_same_client(&on("a", "debian"), &on("a", "debian")));
+        assert!(!is_same_client(&on("a", "debian"), &on("a", "debian/one")));
+        assert!(!is_same_client(&on("a", "debian"), &on("b", "debian")));
+        assert!(!is_same_client(&BTreeMap::new(), &on("a", "debian")) && !is_same_client(&on("a", "debian"), &BTreeMap::new()));
+        // One written by an earlier version.
+        assert!(serde_json::from_str::<Copy>("{\"epoch\": 3}").unwrap().drives.is_empty());
     }
 }

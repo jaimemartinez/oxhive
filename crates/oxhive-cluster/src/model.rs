@@ -108,7 +108,7 @@ pub struct NodeInfo {
     #[serde(flatten)]
     pub data: NodeSpec,
     pub key: PublicKey,
-    /// The cluster's only maintenance state: every other layer reads it from here.
+    /// It gets no new lease. A node that is being emptied has a record of high availability before this.
     pub maintenance: bool,
 }
 

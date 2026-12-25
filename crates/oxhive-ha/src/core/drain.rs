@@ -1,5 +1,8 @@
 //! Maintenance: the plan to empty this node, and carrying it out one machine at a time. Before
 //! each step the plan is made again, so what happens meanwhile is taken into account.
+//!
+//! Its record closes the node to whatever could arrive. The flag of the cluster comes at the end, because
+//! with it the node gets no lease: a machine whose move fails would go on without protection.
 
 use super::*;
 use crate::plan::{self, How, Mover, Plan};
@@ -125,7 +128,11 @@ impl Core {
                 }
             }
         }
-        let Some((m, version)) = self.maintenance.get(&me).cloned() else { return };
+        let found = self.maintenance.get(&me).cloned();
+        if found.as_ref().is_none_or(|(m, _)| m.phase == Phase::Ending) {
+            self.goes_on = false;
+        }
+        let Some((m, version)) = found else { return };
         if !self.read_since_written(&maintenance_key(me)) || !self.healthy(now) {
             return;
         }
@@ -133,15 +140,11 @@ impl Core {
             || self.machines.values().any(|(m, _)| m.target == Some(me) && m.moving.is_some())
             || self.local.values().any(|l| l.state == State::Moving);
         if m.phase == Phase::Ending {
-            // What was on its way is not cut in half.
-            if !moving {
+            // What was on its way is not cut in half, and its flag would stay there without a record.
+            let flag = self.busy.contains(&Lane::Flag) || self.flag_told > self.snap_at || self.flag_late.is_some_and(|t| now < t);
+            if !moving && (!flag || self.flagged(me)) {
                 self.end_maintenance(me, now);
             }
-            return;
-        }
-        if !self.flagged(me) {
-            // First, so that nothing new arrives.
-            self.try_shared(Say::Flag { node: me, active: true }, "flag", now);
             return;
         }
         let note = |this: &mut Self, phase: Phase, note: String| {
@@ -151,7 +154,20 @@ impl Core {
             }
         };
         let left = self.running_here().count();
-        if left == 0 && !moving {
+        let empty = left == 0 && !moving && !self.expects(now);
+        // For a node that does not know what the record means, only the flag closes this one.
+        let flag = empty || !self.all_know(now) || weak!(self, FlagBeforeEmpty) || weak!(self, EarlierVersion);
+        // RULE: the flag has no condition, so first the record is written again. If this one is old, because the
+        // node has just returned, that is refused: the maintenance may be over, and nobody would take the flag away.
+        if flag && !self.flagged(me) && !self.goes_on && !weak!(self, FlagFromAnOldRecord) && !weak!(self, EarlierVersion) {
+            self.put(maintenance_key(me), Some(&m), version, now);
+            return;
+        }
+        if self.flagged(me) != flag {
+            self.try_shared(Say::Flag { node: me, active: flag }, "flag", now);
+            return;
+        }
+        if empty {
             return note(self, Phase::Ready, "nothing runs on it: it can be switched off".into());
         }
         if m.phase == Phase::Ready {
@@ -192,6 +208,20 @@ impl Core {
             return note(self, Phase::Draining, text);
         }
         self.take(step, now);
+    }
+
+    /// Whether something that was decided before this node was closed may still arrive or start here.
+    fn expects(&self, now: Ms) -> bool {
+        let me = Some(self.me());
+        self.machines.values().any(|(m, _)| {
+            m.target == me && m.armed && m.claim.is_some() && m.running.is_none()
+                || m.moving == me && m.target.is_some_and(|t| self.alive(t, now))
+        })
+    }
+
+    /// Whether every node gives nothing to one that is being emptied, although it has no flag. One that is off may return.
+    fn all_know(&self, now: Ms) -> bool {
+        self.snap.nodes.iter().all(|n| n.id == self.me() || self.reports.get(&n.id).map_or(!self.alive(n.id, now), |(r, _)| r.knows >= 1))
     }
 
     fn end_maintenance(&mut self, node: u64, now: Ms) {

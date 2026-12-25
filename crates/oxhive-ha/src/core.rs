@@ -88,6 +88,11 @@ pub enum Weak {
     ArmWithoutMark,
     MoveWhileArmed,
     DeleteWithoutLease,
+    FlagBeforeEmpty,
+    OpenUntilFlagged,
+    FlagFromAnOldRecord,
+    /// Not a rule: it does as the first version did.
+    EarlierVersion,
 }
 
 const RETRY: Ms = 1_000;
@@ -97,8 +102,8 @@ const QUICK: Ms = 1_000;
 const REPORT_EVERY: Ms = 5_000;
 /// An answer about starting is asked again if it is older than this when it matters.
 const FRESH_ANSWER: Ms = 5_000;
-/// A failed move to a node is tried again after this, then after twice that, and so on. Meanwhile the
-/// machine runs without protection, as a node in maintenance gets no lease for it.
+/// A failed move to a node is tried again after this, then after twice that, and so on. Each time the
+/// machine is without protection until it is known how it went.
 const MOVE_RETRY: Ms = 10_000;
 const MAX_BACKOFF: Ms = 300_000;
 const HOUR: Ms = 3_600_000;
@@ -119,6 +124,13 @@ pub struct Core {
     /// The last one known with each number, also once its record is gone.
     identities: BTreeMap<u32, String>,
     reports: BTreeMap<u64, (Report, u64)>,
+    /// The cluster has taken a write of the maintenance of this node from this process, so it goes on.
+    goes_on: bool,
+    /// When the last order about its flag was answered, and until when one without an answer may still arrive.
+    flag_told: Option<Ms>,
+    flag_late: Option<Ms>,
+    /// Who this node is for the server of each drive.
+    drives: BTreeMap<String, String>,
     maintenance: BTreeMap<u64, (Maintenance, u64)>,
     unreadable: BTreeSet<String>,
     /// Version of each record and when this node first saw it.
@@ -146,6 +158,8 @@ pub struct Core {
     /// Claims made by this process: those of an earlier one may have been used.
     claims: BTreeSet<(u32, u64)>,
     failed_start: BTreeMap<u32, (u64, String)>,
+    /// Epoch of the last start of each machine that nobody answered.
+    unanswered: BTreeMap<u32, u64>,
     failed_order: BTreeMap<u32, String>,
     can_start: BTreeMap<u32, (Answer, Ms)>,
     can_move: BTreeMap<(u32, u64), (Answer, Ms)>,
@@ -335,7 +349,16 @@ impl Core {
             (Say::Acquire { lease, .. }, Err(Failure::Refused(e) | Failure::Unknown(e))) => {
                 self.refused.insert(lease, e);
             }
+            (Say::Flag { .. }, r) => {
+                self.flag_told = Some(now);
+                if matches!(r, Err(Failure::Unknown(_))) {
+                    self.flag_late = Some(now + self.s.lease);
+                }
+            }
             (Say::Put { key, .. }, r) => {
+                if key == maintenance_key(self.me()) {
+                    self.goes_on = r.is_ok();
+                }
                 self.written.insert(key, now);
                 match r {
                     Ok(_) => self.write_error = None,
@@ -407,7 +430,8 @@ impl Core {
         let id = match &ask {
             Ask::List => {
                 match r {
-                    Ok(Got::Machines(l)) => {
+                    Ok(Got::Machines(l, drives)) => {
+                        self.drives = drives;
                         self.local = l.into_iter().map(|l| (l.id, l)).collect();
                         // If it comes back, what was said before it left does not count.
                         let local = &self.local;
@@ -441,6 +465,9 @@ impl Core {
             Ok(_) => None,
         };
         match (&ask, error) {
+            // No answer is not a no. It is asked again with the same epoch, which starts it once at most, and
+            // if it had started, the next list says so.
+            (Ask::Start { epoch, .. }, Some(_)) if matches!(r, Err(Failure::Unknown(_))) && self.unanswered.insert(id, *epoch) != Some(*epoch) => {}
             (Ask::Start { epoch, .. }, Some(e)) => drop(self.failed_start.insert(id, (*epoch, e))),
             // RULE: only the answer to these proves that a start still on its way will not happen.
             (Ask::Stop { epoch, .. } | Ask::Free { epoch, .. }, None) => {
@@ -518,6 +545,12 @@ impl Core {
 
     fn flagged(&self, node: u64) -> bool {
         self.snap.nodes.iter().any(|n| n.id == node && n.maintenance)
+    }
+
+    /// Nothing is to arrive or start there: it is in maintenance or being emptied for it.
+    fn shut(&self, node: u64) -> bool {
+        let begun = self.maintenance.get(&node).is_some_and(|(m, _)| m.phase != Phase::Ending);
+        self.flagged(node) || begun && !weak!(self, OpenUntilFlagged) && !weak!(self, EarlierVersion)
     }
 
     /// The VM manager has answered lately. Without it nothing here can be started or renewed.
@@ -900,9 +933,11 @@ impl Core {
         };
         let guarded = l.marked && l.epoch == o.epoch && l.state != State::Running { until: None };
         if guarded || weak!(self, ArmWithoutDeadline) {
-            // RULE: from here on others may start it once the lease ends.
+            // RULE: from here on others may start it once the lease ends. It is written at once that it runs, or
+            // if somebody switched it off just now it would seem that it never started.
+            let running = matches!(l.state, State::Running { .. }).then_some(l.epoch);
             self.change(id, now, |m| {
-                m.armed = true;
+                (m.armed, m.running) = (true, running.or(m.running));
                 if m.note.contains(NOBODY) {
                     m.note.clear();
                 }
@@ -1073,7 +1108,7 @@ impl Core {
 
     fn begin(&mut self, id: u32, m: &Machine, last: u64, now: Ms) {
         let me = self.me();
-        if self.flagged(me) {
+        if self.shut(me) {
             let note = format!("{} is in maintenance and starts nothing", self.name(me));
             self.change(id, now, |m| (m.target, m.note) = (None, note));
             return;
@@ -1137,10 +1172,11 @@ impl Core {
         }
     }
 
-    /// A machine with a lower order that is on its way.
+    /// A machine with a lower order that is on its way for the first time: one that has failed has had its turn.
     fn ahead(&self, m: &Machine) -> Option<String> {
         let mut all = self.machines.values().map(|(o, _)| o);
-        let waits = |o: &Machine| o.order < m.order && o.armed && !o.gave_up && o.wanted == Wanted::Running && o.running.is_none();
+        let first = |o: &Machine| o.attempts == 0 || o.attempts == 1 && o.claim.is_some();
+        let waits = |o: &Machine| o.order < m.order && first(o) && o.armed && !o.gave_up && o.wanted == Wanted::Running && o.running.is_none();
         all.find(|o| waits(o) && o.target.is_some()).map(|o| o.name.clone())
     }
 
@@ -1149,7 +1185,7 @@ impl Core {
     fn world(&self, now: Ms) -> World {
         let mut w = World::default();
         for n in &self.snap.nodes {
-            let closed = if n.maintenance { Some("it is in maintenance".to_string()) } else { self.stable(n.id, now).err() };
+            let closed = if self.shut(n.id) { Some("it is in maintenance".to_string()) } else { self.stable(n.id, now).err() };
             w.nodes.insert(n.id, Site { name: n.name.clone(), cpu: n.capacity.cpus, memory_mib: n.capacity.memory_mib, closed });
         }
         for (id, (m, _)) in self.machines.iter().filter(|(_, (m, _))| m.wanted == Wanted::Running && !m.gave_up) {
@@ -1178,7 +1214,7 @@ impl Core {
             self.taking.clear();
             return;
         }
-        // It would take itself for gone.
+        // It would take itself for gone. With the flag it could not have the lease of its node back.
         if !self.alive(self.me(), now) && !self.flagged(self.me()) {
             return;
         }
@@ -1309,7 +1345,7 @@ impl Core {
             running: matches!(l.state, State::Running { .. } | State::Moving),
         };
         let machines = self.local.values().filter(|l| !matches!(l.state, State::Moved { .. })).map(listed).collect();
-        let report = Report { machines, can_start: can };
+        let report = Report { machines, can_start: can, drives: self.drives.clone(), knows: if weak!(self, EarlierVersion) { 0 } else { KNOWS } };
         if self.reports.get(&me).is_some_and(|(r, _)| *r == report) {
             return;
         }
