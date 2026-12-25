@@ -789,7 +789,7 @@ mod tests {
         let refused = |r: Result<()>| r.unwrap_err().message;
         assert!(refused(m.backup(id, false).await.map(|_| ())).contains("arriving"));
         assert!(refused(m.snapshot_create(id, "x").await.map(|_| ())).contains("arriving"));
-        assert!(refused(m.delete_backup(Place::First, b.clone()).await).contains("in use by machine 101"));
+        assert!(refused(m.delete_backup(Place::First, b.clone()).await.map(|_| ())).contains("in use by machine 101"));
         assert!(m.drives(&m.entry(id).unwrap().vm()).await.is_err());
 
         // What the guest writes meanwhile is newer than what arrives.

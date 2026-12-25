@@ -51,6 +51,8 @@ pub(crate) trait Place: Send + Sync {
     fn remove(&self, name: &str) -> io::Result<()>;
     /// So that the next backup with the same data stores this chunk again.
     fn set_aside(&self, chunk: &str, id: &str);
+    /// Of one that was set aside: whether somebody wrote it after that.
+    fn is_back(&self, chunk: &str, id: &str) -> io::Result<bool>;
     /// None if somebody has it, for those that do not wait.
     fn lock(&self, what: Lock) -> Result<Option<Box<dyn Held>>>;
     /// With the lock to clean, before the first one is deleted.
@@ -253,7 +255,15 @@ impl Place for Folder {
     }
 
     fn set_aside(&self, chunk: &str, id: &str) {
-        let _ = fs::rename(self.at(chunk), self.0.join("damaged").join(id));
+        let to = self.0.join("damaged").join(id);
+        // One that is missing is written down too.
+        if fs::rename(self.at(chunk), &to).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            let _ = OpenOptions::new().create(true).append(true).open(to);
+        }
+    }
+
+    fn is_back(&self, chunk: &str, _: &str) -> io::Result<bool> {
+        self.exists(chunk)
     }
 
     fn lock(&self, what: Lock) -> Result<Option<Box<dyn Held>>> {

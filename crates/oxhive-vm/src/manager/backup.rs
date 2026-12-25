@@ -7,6 +7,7 @@
 use super::changes::Since;
 use super::guest::Rest;
 use super::identity::{Of, Owners};
+use super::retain::NOT_FREED;
 use super::*;
 use super::boxes::is_of_box;
 use crate::confine::Reach;
@@ -234,7 +235,8 @@ pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Resu
 
 pub(super) fn damage(r: &Report) -> anyhow::Result<()> {
     if let Some(d) = r.damage.first() {
-        bail!("The backup is damaged in {} places, the first in {} at byte {}. A new backup may repair it", r.damage.len(), d.disk, d.offset);
+        let places = if let [_] = r.damage[..] { "one place,".into() } else { format!("{} places, the first", r.damage.len()) };
+        bail!("The backup is damaged in {places} in {} at byte {}. A new backup may repair it", d.disk, d.offset);
     }
     Ok(())
 }
@@ -300,6 +302,7 @@ impl Manager {
         let this = self.clone();
         let (good, unreadable) = self.repo(move |r| { this.see_holds(r)?; r.list() }).await?;
         let owners = self.owners();
+        let last_whole = self.last_whole(&good, &owners);
         let items: Vec<Value> = good
             .into_iter()
             .map(|l| {
@@ -309,7 +312,7 @@ impl Manager {
                 v
             })
             .collect();
-        Ok(json!({ "unreadable": unreadable, "items": items }))
+        Ok(json!({ "unreadable": unreadable, "items": items, "last_whole": last_whole }))
     }
 
     /// The same with the state of everything around them. Without the drive of the backups there
@@ -324,6 +327,7 @@ impl Manager {
         (v["policy"], v["trials"]) = (json!(self.backup_policy()), json!(self.trial_policy()));
         v["own_rules"] = json!(self.own_rules());
         v["held"] = self.held_view();
+        v["not_freed"] = json!(self.not_freed());
         v["away"] = self.away_view();
         v["replicas"] = self.replicas_view().await.unwrap_or_else(|e| json!({ "0": { "max_lag_minutes": 0, "lag": null, "late": true, "error": e.message } }));
         // How many of each number wait for somebody to say whether they are of its machine.
@@ -342,21 +346,24 @@ impl Manager {
         Ok(blocking(move || damage(&v.get()?.verify(&id, &mut |_| Ok(()))?)).await?)
     }
 
-    pub async fn delete_backup(self: &Arc<Self>, place: Place, id: String) -> Result<()> {
+    /// It is deleted even if its space cannot be freed yet: then it says so.
+    pub async fn delete_backup(self: &Arc<Self>, place: Place, id: String) -> Result<Option<String>> {
         let v = self.vault(place)?;
         let (b, this) = (id.clone(), self.clone());
-        blocking(move || {
+        let freed = blocking(move || {
             let r = v.get()?;
             Ok(match r.guard(&b)?.reason() {
                 Some(why) => Err(Error::conflict(format!("This backup cannot be deleted: {why}"))),
                 None => {
                     r.delete(&b)?;
-                    r.clean()?;
-                    if place == Place::First {
+                    Ok(if place == Place::First {
+                        let freed = this.free(&r);
                         let (left, unreadable) = r.list()?;
                         this.forget_gone(&left, &unreadable)?;
-                    }
-                    Ok(())
+                        (!freed).then(|| NOT_FREED.to_string())
+                    } else {
+                        r.clean().err().map(|e| format!("its space is not freed: {e:#}"))
+                    })
                 }
             })
         })
@@ -365,7 +372,7 @@ impl Manager {
             self.forget_trials(|t| t == id);
             self.forget_looks(|t| t == id);
         }
-        Ok(())
+        Ok(freed.map(|why| format!("The backup is deleted, but {why}")))
     }
 
     // ---- Reading the disks ----
@@ -645,15 +652,16 @@ impl Manager {
         let e = self.entry(id)?;
         let (_, rest) = self.make_backup(&e, if automatic { Kind::Automatic } else { Kind::ByHand }).await?;
         self.copies.wake.notify_one();
+        let mut old = None;
         if automatic {
             match self.may_prune(id).await {
-                Ok(true) => self.prune(id).await?,
+                Ok(true) => old = self.prune_after(id).await,
                 Ok(false) => {}
                 // Without knowing, nothing is deleted. The next one looks again.
                 Err(e) => eprintln!("The last backup of machine {id} could not be compared with the one before: {e:#}"),
             }
         }
-        Ok(rest.as_ref().map(describe_rest))
+        Ok(rest.as_ref().map(describe_rest).into_iter().chain(old).reduce(|a, b| format!("{a}. {b}")))
     }
 
     /// With `op` held. Without one, nobody would know later whose a backup is.

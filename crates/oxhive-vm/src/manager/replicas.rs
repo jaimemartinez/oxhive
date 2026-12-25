@@ -10,10 +10,12 @@
 //! Points are kept apart from the backups: with one every few minutes, "the last seven" would
 //! soon be those of half an hour.
 
-use super::backup::Kind;
+use super::backup::{Kind, is_good};
+use super::retain::{candidate, carry_out};
 use super::*;
 use crate::tasks::now;
-use oxhive_backup::{Backup, Selection};
+use oxhive_backup::retention::{Candidate, Fate, spare};
+use oxhive_backup::{Backup, Listed, Selection};
 use std::collections::BTreeSet;
 
 pub(super) const FILE: &str = "replicas.json";
@@ -73,6 +75,14 @@ type All = BTreeMap<String, Replica>;
 
 pub(super) fn is_point(b: &Backup) -> bool {
     b.meta.config[POINT] == true
+}
+
+/// The newest points of a machine stay, and if none of them is whole, the newest one that is.
+pub(super) fn point_fates(all: &[Listed], mine: impl Fn(&Backup) -> bool, needed: impl Fn(&Listed) -> bool) -> Vec<(Candidate, Fate)> {
+    let points = all.iter().filter(|l| is_point(&l.backup) && mine(&l.backup)).enumerate();
+    let mut out: Vec<_> = points.map(|(n, l)| (candidate(l), if n < KEPT { Fate::Last } else if needed(l) { Fate::Guarded } else { Fate::Goes })).collect();
+    spare(&mut out, |c| c.good);
+    out
 }
 
 pub(super) fn mark_point(config: &mut Value) {
@@ -305,20 +315,14 @@ impl Manager {
 
     /// The old points of a machine, unless somebody has to look at its backups first.
     async fn prune_points(self: &Arc<Self>, id: u32) -> anyhow::Result<Vec<String>> {
-        let (owners, uid) = (self.owners(), self.uid_of(id)?);
+        let (owners, uid, this) = (self.owners(), self.uid_of(id)?, self.clone());
         self.repo(move |r| {
-            if r.is_held(&uid)? {
-                return Ok(vec![]);
-            }
-            let mine = r.list()?.0.into_iter().filter(|l| is_point(&l.backup) && owners.is_own(&l.backup, id));
-            let old: Vec<_> = mine.skip(KEPT).filter(|l| l.guard.reason().is_none()).collect();
-            for l in &old {
-                r.delete(&l.backup.id)?;
-            }
+            let fates = |all: &[Listed]| point_fates(all, |b| owners.is_own(b, id), |l| l.guard.reason().is_some());
+            let old = carry_out(r, &mut r.list()?, fates, is_good, || r.is_held(&uid))?;
             if !old.is_empty() {
-                r.clean()?;
+                this.free(r);
             }
-            Ok(old.into_iter().map(|l| l.backup.id).collect())
+            Ok(old)
         })
         .await
     }
@@ -386,6 +390,10 @@ impl Manager {
         for (id, h) in self.held().unwrap_or_default().into_iter().filter(|(_, h)| h.backup.is_empty()) {
             let id = id.to_string();
             out.push(json!({ "subject": format!("lacks-{id}"), "title": format!("Some backups of machine {} may lack something", name(&id)), "detail": format!("{}.", h.reasons.join(". ")) }));
+        }
+        if let Some(v) = self.not_freed() {
+            let cure = if v["backup"].is_string() { " Delete that backup, and check the drive." } else { "" };
+            out.push(json!({ "subject": "not-freed", "title": "The space of the deleted backups is not freed", "detail": format!("{}.{cure}", v["why"].as_str().unwrap_or_default()) }));
         }
         out
     }

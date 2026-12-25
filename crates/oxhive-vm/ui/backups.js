@@ -21,7 +21,7 @@ export const progress = (b) => (b.total ? Math.min(99, (b.done / b.total) * 100)
 /** A copy of a running machine whose guest could not be put at rest. */
 const CUT = "Consistent as after a power cut";
 const verdict = (b) => (!b.verified ? state("stopped", "Not verified") : b.verified.damaged ? state("failed", "Damaged") : state("running", "Verified"));
-export const checked = (b) => [verdict(b), b.kept_because && h("small", {}, b.protected_until ? `Protected until ${date(b.protected_until)}` : "Cannot be deleted now"), b.at_rest === false && h("small", {}, CUT)].filter(Boolean);
+export const checked = (b) => [verdict(b), b.verified?.shared_with && h("small", {}, `It shares a damaged piece with the backup of ${date(b.verified.shared_with)}`), b.kept_because && h("small", {}, b.protected_until ? `Protected until ${date(b.protected_until)}` : "Cannot be deleted now"), b.at_rest === false && h("small", {}, CUT)].filter(Boolean);
 // Numbers of machines are used again, so a backup says whose it is. An older node does not: it goes by the number.
 const whose = (b) => b.of ?? "own";
 const numbered = (vm, of) => vm.home.backups.items.filter((b) => b.vm === vm.id && whose(b) === of).sort((a, b) => b.created - a.created);
@@ -100,6 +100,8 @@ export function claim(vm) {
   ], `All are of ${vm.settings.name}`, () => post(`${vm.url}/backups/claim`));
 }
 
+const notFreed = (x) => (x.created ? `The backup of ${x.name} from ${date(x.created)} cannot be read, and without knowing what it needs nothing is cleaned up. Delete it, and check the drive.` : `${x.why}.`);
+
 export function backupSigns(N) {
   const b = N.backups, copy = b.repositories?.copy, act = { label: "Open backups", href: `${N.link}/backups` };
   const one = (key, level, title, detail, more) => ({ key, level, path: "/backups", title, detail, act, ...more });
@@ -112,8 +114,10 @@ export function backupSigns(N) {
   const of = (list) => [...new Set(list.map((x) => x.name))].join(", ");
   return [
     ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.", again(bad))] : []),
+    ...Object.entries(b.last_whole ?? {}).map(([id, x]) => one(`backups:last:${id}`, "warn", `The only whole backup of ${nameOf(Number(id), N) ?? `machine ${id}`} is from ${date(x.created)}`, "Those made after it are damaged or nobody has read them, so its rule keeps it although it is old. Make another one.", again([{ vm: Number(id), of: "own" }]))),
     ...Object.entries(b.held ?? {}).map(([id, x]) => one(`backups:held:${id}`, "bad", Number(id) ? x.backup ? `The last backup of ${nameOf(Number(id), N) ?? `machine ${id}`} looks like an attack` : `Some backups of ${nameOf(Number(id), N) ?? `machine ${id}`} may lack something` : "It is not known whether some backup looks like an attack", `${x.reasons.join(". ")}. No old backup is deleted by its rule until somebody decides.`, Number(id) && Number(id) <= 1_000_000 ? { act: { label: "See the signs", href: `${N.link}/backups/signs/${id}` }, also: act } : {})),
     ...(b.unreadable.length ? [one("backups:unreadable", "warn", `The record of ${plural(b.unreadable.length, "backup")} cannot be read`, "Nothing old is cleaned up until it is deleted.")] : []),
+    ...(b.not_freed && !b.unreadable.length ? [one("backups:not-freed", "warn", "The space of the deleted backups is not freed", notFreed(b.not_freed))] : []),
     ...(dead.length ? [one("backups:trial", "bad", `A restored copy of ${of(dead)} did not start`, "It was tried without network. The original machine is not affected.")] : []),
     ...(copy && ["absent", "error"].includes(copy.state) ? [one("backups:copy", "warn", "The second copy of the backups is not available", copy.message)] : copy?.error || late.length ? [one("backups:copy", "warn", "The second copy of the backups is not complete", copy?.error ?? `Of ${of(late)}`)] : []),
     ...(b.location && b.policy.every_hours === null && N.vms.some((v) => v.disks.length && !v.template) ? [one("backups:off", "note", "Machines are not backed up by themselves", b.beside_machines ? "Automatic backups are off, and the ones made by hand are on the same drive as the machines." : "Automatic backups are off.",
@@ -255,7 +259,7 @@ export function backupsPage(S, nameOf) {
       { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${nameOf(b.vm)} ${b.of} ${b.deleted}`,
         cell: (b) => { const from = origin(b, nameOf(b.vm)); return h("div", { class: from && "alert-text" }, from ? b.name : h("a", { href: placeOf(b.vm, S) }, b.name), from && h("small", { class: "origin" }, from), h("small", { class: "only-narrow" }, date(b.created))); } },
       { id: "created", label: "Made", hide: "narrow", value: (b) => b.created, cell: (b) => date(b.created) },
-      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.protected_until} ${b.kept_because}`, cell: checked },
+      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.verified?.shared_with} ${b.protected_until} ${b.kept_because}`, cell: checked },
       { id: "copy", label: "Second copy", hide: "medium", value: (b) => b.copy?.state ?? "", cell: (b) => (b.copy ? state(...{ copied: ["running", "Copied"], pending: ["stopped", "Pending"], failed: ["failed", "Failed"] }[b.copy.state]) : "–") },
       { id: "trial", label: "Test restore", hide: "narrow", value: (b) => b.trial?.outcome ?? "", sig: (b) => (b.trial ? `${b.trial.outcome} ${Math.round(progress(b.trial))}` : ""), cell: (b) => trialState(b.trial) || "–" },
       { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.point ? "Copy point" : b.automatic ? "Automatic" : "Manual") },
@@ -329,7 +333,8 @@ export function backupsPage(S, nameOf) {
         ...(b.beside_machines ? [["The backups are on the same drive as the machines: if it broke, both would be lost.", admin && btn("Use another drive…", () => howToMove(S), "plain")]] : []),
         ...(copy && ["absent", "error"].includes(copy.state) ? [`Second copy: ${copy.message}`] : copy?.error ? [`Second copy: ${copy.error}`] : []),
         ...(copy?.same_drive ? ["The second copy is on the same drive as the first, or its drive is not mounted: a broken drive would take both."] : []),
-        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
+        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`),
+        ...(b.not_freed && !b.unreadable.length ? [`The space of the deleted backups is not freed. ${notFreed(b.not_freed)}`] : [])];
       const now = JSON.stringify([warnings, S.containers.data?.length > 0, b.held, b.replicas, r, b.policy, own, b.trials, b.items.map((x) => x.copy?.state), doubtful().map((v) => [v.id, v.settings.name, unknownBackups(v).length]), staying().map(whose)]);
       if (now !== key) {
         const at = [...rules.querySelectorAll(".btn")].indexOf(document.activeElement);
@@ -371,7 +376,7 @@ export function copiesPage(S) {
       { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${b.of} ${b.deleted}`, cell: (b) => (whose(b) === "earlier" ? h("div", { class: "alert-text" }, b.name, h("small", { class: "origin" }, origin(b, true))) : b.name) },
       { id: "vm", label: "ID", num: true, value: (b) => b.vm ?? "" },
       { id: "created", label: "Made", value: (b) => b.created, cell: (b) => date(b.created) },
-      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.protected_until} ${b.kept_because}`, cell: checked },
+      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.verified?.shared_with} ${b.protected_until} ${b.kept_because}`, cell: checked },
       { id: "size", label: "Disks", num: true, hide: "medium", value: (b) => b.size, cell: (b) => bytes(b.size) },
       { id: "read", label: "Data", num: true, hide: "narrow", value: (b) => b.read, cell: (b) => bytes(b.read) },
       { id: "added", label: "Space added", num: true, hide: "narrow", value: (b) => b.added, cell: (b) => bytes(b.added) },

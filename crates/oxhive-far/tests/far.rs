@@ -208,8 +208,11 @@ fn what_is_damaged_there_is_repaired() {
         lab.cable.down.store(false, SeqCst);
         assert!(!lab.there().join("damaged").exists());
         assert_eq!(verify(&b, &copy.id), 2);
+        let seen = || b.list().unwrap().0[0].verified.as_ref().map(|v| v.damaged);
+        assert_eq!(seen(), Some(2));
         std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(sync(&a, &b).unwrap().repaired, std::slice::from_ref(&copy.id));
+        assert_eq!(seen(), None, "nobody has read it since");
         assert_eq!(verify(&b, &copy.id), 0);
         assert_eq!(b.read_all(&copy.disks[0]).unwrap(), data);
         assert_eq!(lab.there().join("kept").exists(), may == May::Add);

@@ -633,10 +633,9 @@ impl Manager {
         let b = done.map_err(|e| if busy.cancelled() { Error::conflict("Backup cancelled") } else { Error { message: format!("The backup failed; the container was not affected. {}", e.message), ..e } })?;
         self.verify_backup(Place::First, b.id).await?;
         self.copies.wake.notify_one();
-        if automatic {
-            self.prune(id).await?;
-        }
-        Ok((v.state != State::Stopped).then(|| "The disks were caught at one instant while it ran, as after a power cut".into()))
+        let old = if automatic { self.prune_after(id).await } else { None };
+        let caught = (v.state != State::Stopped).then(|| "The disks were caught at one instant while it ran, as after a power cut".to_string());
+        Ok(caught.into_iter().chain(old).reduce(|a, b| format!("{a}. {b}")))
     }
 
     async fn copy_box(self: &Arc<Self>, v: &View, automatic: bool, busy: Arc<Busy>) -> Result<Backup> {

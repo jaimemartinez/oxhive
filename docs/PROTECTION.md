@@ -14,10 +14,17 @@ have its own.
 | Rules by age delete everything of a machine that was off for a month | Days that have a backup are counted, not days that have passed |
 | A clock that jumps empties the repository | Ages are not used, and backups dated in the future are left alone |
 | The good ones go and the damaged ones stay | Only backups read back and found whole count. Until there are enough, the others stay too |
+| Several backups share the piece that was damaged, and only the one that was read says so | When a check finds a damaged piece, all the backups of that repository that have it say Damaged from that moment, and no rule counts them. If a later backup writes the piece again they say Not verified until each one is read. The second copy and the other sites do the same with their own pieces |
 | Nobody knows what a rule does until it has done it | The dialog shows which would go and which stay, and why, before saving |
 | A rule deletes what somebody made on purpose | Those made by hand are only deleted by hand |
 
-The newest good backup is never deleted by a rule. Days begin at 00:00 UTC and weeks on Monday.
+The newest good backup is never deleted by a rule, however old it is. When it stays only because those
+made after it are damaged or were not read, the page says so. Copies far away are seldom read, so there
+the ones that nobody found damaged count too, but the newest one that was read and is whole is not deleted
+unless another one like it stays. Before each deletion the rule looks again at the backups that it counts
+on, and if damage was found in one meanwhile it decides again. If some backup cannot be read, nobody knows
+which pieces it needs: the old ones are deleted, but their space is not freed until that one is deleted
+too. The page and the alerts say which one it is, and the new backup does not count as failed. Days begin at 00:00 UTC and weeks on Monday.
 A new rule is applied to a machine after its next automatic backup, not when it is saved. The rule of
 one machine stays in its node, and is there again if the machine comes back. In the node that it moves
 to the general one counts until somebody sets another, also for the backups that both nodes keep in the

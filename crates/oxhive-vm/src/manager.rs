@@ -323,6 +323,8 @@ pub struct Manager {
     sites: sites::Sites,
     /// Held while the rules of the backups are changed.
     rules_turn: Mutex<()>,
+    /// What does not let the space of the deleted backups be freed, since the last time it was tried.
+    not_freed: Mutex<Option<Value>>,
     copy_turn: tokio::sync::Mutex<()>,
     snaps: snap_rule::Snaps,
     /// Places to read the files inside the backups.
@@ -515,6 +517,7 @@ impl Manager {
             replicating: Default::default(),
             sites: Default::default(),
             rules_turn: Default::default(),
+            not_freed: Default::default(),
             copy_turn: Default::default(),
             snaps: Default::default(),
             readers: files::readers(),
