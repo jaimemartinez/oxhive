@@ -264,6 +264,7 @@ td .name { display: inline-block; max-width: 260px; overflow: hidden; text-overf
 /* Machine */
 .detail { display: grid; grid-template-columns: minmax(0, 1fr) 316px; gap: 20px; align-items: start; }
 .detail > aside { display: grid; gap: 16px; }
+.detail > aside .state { white-space: normal; }
 .detail .usage { margin-top: 20px; }
 .panel { border-top: 1px solid var(--line); padding-top: 8px; }
 .panel > header { display: flex; align-items: center; justify-content: space-between; min-height: 24px; margin-bottom: 3px; }
@@ -319,6 +320,8 @@ pre { margin-top: 6px; padding: 10px 12px; overflow-x: auto; background: var(--f
 .rules > div { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-height: 36px; padding: 3px 0; border-top: 1px solid var(--line); }
 .rules h2 { flex: 0 0 130px; }
 .rules .grow { flex-basis: 260px; overflow-wrap: anywhere; }
+.rules .grow .state { white-space: normal; }
+@media (max-width: 760px) { .plans .grow { flex-basis: 100%; } }
 .shot { max-width: 100%; justify-self: start; border: 1px solid var(--line); }
 
 .alert-text { white-space: normal; min-width: 180px; padding: 5px 0; overflow-wrap: anywhere; }

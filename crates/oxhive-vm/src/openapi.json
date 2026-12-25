@@ -460,6 +460,79 @@
         ],
         "type": "object"
       },
+      "Destination": {
+        "description": "Where to copy the backups, as somebody writes it.",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "ca": {
+            "description": "Certificate of that server, in PEM, if no known authority signed it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "folder": {
+            "description": "Inside the bucket, so that several servers can share it.",
+            "type": "string"
+          },
+          "keep": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Keep"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many copies stay of what is deleted here; null keeps all of them."
+          },
+          "key": {
+            "description": "Without it, the ones that it has now, while the address and the bucket are the same.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "KiB each second; null for all that there is.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "opens": {
+            "description": "Passphrase or recovery key of the repository that is already there.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "With `https://`, or `http://` in a network that nobody else can touch.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "bucket"
+        ],
+        "type": "object"
+      },
       "Edit": {
         "properties": {
           "accept_risk": {
@@ -1424,6 +1497,70 @@
         ],
         "type": "object"
       },
+      "Plan": {
+        "properties": {
+          "networks": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Networks of there, and which ones they are here. Empty is no network.",
+            "type": "object"
+          },
+          "site": {
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/PlanStep"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "site",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "PlanRun": {
+        "properties": {
+          "other_is_off": {
+            "description": "Somebody knows that the machines are not running there. Only to take them.",
+            "type": "boolean"
+          },
+          "way": {
+            "$ref": "#/components/schemas/Way"
+          }
+        },
+        "required": [
+          "way"
+        ],
+        "type": "object"
+      },
+      "PlanStep": {
+        "properties": {
+          "machines": {
+            "description": "Identities of the machines, which start one after another.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "wait_guest": {
+            "description": "Wait also until their guests answer.",
+            "type": "boolean"
+          },
+          "wait_seconds": {
+            "description": "Before the next step.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "machines"
+        ],
+        "type": "object"
+      },
       "Pointer": {
         "enum": [
           "tablet",
@@ -1592,6 +1729,23 @@
         },
         "required": [
           "range"
+        ],
+        "type": "object"
+      },
+      "ReplicaRule": {
+        "properties": {
+          "hands_over": {
+            "description": "The other site can ask for the machine: then it shuts down here, sends its last changes and does not start here again.",
+            "type": "boolean"
+          },
+          "max_lag_minutes": {
+            "description": "How far behind the copy may be, at most.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_lag_minutes"
         ],
         "type": "object"
       },
@@ -1774,6 +1928,45 @@
           "pointer",
           "tools",
           "sound"
+        ],
+        "type": "object"
+      },
+      "Sender": {
+        "description": "Another server that will send its backups here.",
+        "properties": {
+          "address": {
+            "description": "Name or address by which that server finds this node. Without it, the last one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deletes": {
+            "description": "It may delete and replace too. Without it, nobody destroys from there what is already here.",
+            "type": "boolean"
+          },
+          "most_gib": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Its folder: lowercase letters, digits and hyphens.",
+            "type": "string"
+          },
+          "port": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -1960,6 +2153,18 @@
         "required": [
           "target",
           "minutes"
+        ],
+        "type": "object"
+      },
+      "SiteKey": {
+        "properties": {
+          "secret": {
+            "description": "The recovery key or the passphrase of its copies.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret"
         ],
         "type": "object"
       },
@@ -2159,6 +2364,14 @@
           "standard",
           "virtio",
           "cirrus"
+        ],
+        "type": "string"
+      },
+      "Way": {
+        "enum": [
+          "rehearse",
+          "move",
+          "take"
         ],
         "type": "string"
       }
@@ -3201,6 +3414,60 @@
         ]
       }
     },
+    "/backups/copy/place": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stop copying the backups far away",
+        "tags": [
+          "Backups"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Destination"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Copy the backups to S3-compatible storage or to another server. It is tried first, and the answer says what the key can do there and whether there is a repository already",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
     "/backups/copy/{backup}": {
       "delete": {
         "description": "Needs: Administrator of all",
@@ -3504,6 +3771,85 @@
           }
         },
         "summary": "Bring the backups of the previous repository",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/received": {
+      "get": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The servers that keep their backups in this node",
+        "tags": [
+          "Backups"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Sender"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Accept the backups of another server. The answer has, only this time, the code to paste there",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/received/{name}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stop accepting the backups of key `name`",
         "tags": [
           "Backups"
         ]
@@ -6453,6 +6799,265 @@
         ]
       }
     },
+    "/plans/{name}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete the plan `name`",
+        "tags": [
+          "Other sites"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Plan"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Which machines of the other site go on here, in what order and with which networks",
+        "tags": [
+          "Other sites"
+        ]
+      }
+    },
+    "/plans/{name}/cancel": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the plan `name`",
+        "tags": [
+          "Other sites"
+        ]
+      }
+    },
+    "/plans/{name}/run": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlanRun"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Rehearse the plan without network, move the machines without losing anything, or take them over if the other site is gone",
+        "tags": [
+          "Other sites"
+        ]
+      }
+    },
+    "/sites": {
+      "get": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The other servers whose copies are here, their machines and how old the last copy of each is, the plans, and what each run of a plan did",
+        "tags": [
+          "Other sites"
+        ]
+      }
+    },
+    "/sites/{name}/key": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Close the copies of site `name`",
+        "tags": [
+          "Other sites"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SiteKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Give the recovery key of the copies of another server, so that its machines can start here",
+        "tags": [
+          "Other sites"
+        ]
+      }
+    },
+    "/sites/{name}/machines/{identity}/give-back": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "identity",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Let the other site start the machine again. Refused while it is a machine here",
+        "tags": [
+          "Other sites"
+        ]
+      }
+    },
     "/storage": {
       "get": {
         "description": "Needs: Viewer, with what they see",
@@ -7890,6 +8495,82 @@
         ]
       }
     },
+    "/vms/{id}/replica": {
+      "delete": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stop copying machine `id` to the other site",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplicaRule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Copy the machine to the place of the second copy all the time, with a limit on how far behind the copy may be. `GET /backups` says how far it is",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/restored/back": {
       "post": {
         "description": "Needs: Administrator of the machine",
@@ -8224,6 +8905,40 @@
         ]
       }
     },
+    "/vms/{id}/start-anyway": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Start a machine that the other site could have, without asking it",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/template": {
       "put": {
         "description": "Needs: Administrator of the machine",
@@ -8322,6 +9037,9 @@
     },
     {
       "name": "Backups"
+    },
+    {
+      "name": "Other sites"
     },
     {
       "name": "Images"

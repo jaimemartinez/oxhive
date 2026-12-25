@@ -35,7 +35,7 @@ fi
 dpkg --validate-version "$version"
 
 # oxhive-store is experimental and nothing uses its program yet, so it is not installed.
-binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-placement oxhive-net oxhive-volumes oxhive-box oxhive-backup)
+binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-placement oxhive-net oxhive-volumes oxhive-box oxhive-backup oxhive-far)
 for b in "${binaries[@]}"; do
     [ -x "$bin_dir/$b" ] || { echo "$bin_dir/$b is missing: run cargo build --release first" >&2; exit 1; }
 done

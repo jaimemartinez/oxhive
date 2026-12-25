@@ -24,6 +24,13 @@ command = "oxhive-advice"
 args = ["serve"]
 health_url = "http://127.0.0.1:8097/healthz"
 
+# Keeps the backups of other servers, for those that somebody accepts in "Backups". Until then it
+# does not open any port.
+[[modules]]
+name = "far"
+command = "oxhive-far"
+args = ["--dir", "/var/lib/oxhive/received", "serve", "--when-needed"]
+
 # Once this node belongs to a cluster (`oxhive-cluster init` or `join`, as the user oxhive
 # and with --data /var/lib/oxhive/cluster):
 # [[modules]]

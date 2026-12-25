@@ -1,10 +1,9 @@
 //! Copies of backups in another repository.
 
 use crate::key::hex;
-use crate::repo::{Backup, Disk, Id, Repo, Writer, chunks};
+use crate::repo::{Backup, Disk, Id, Repo, Writer, batch, chunks};
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default)]
 pub struct Selection {
@@ -38,6 +37,11 @@ pub struct Synced {
 }
 
 impl Repo {
+    /// Whether there is a copy of the backup with this origin.
+    pub fn has_origin(&self, origin: &str) -> Result<bool> {
+        Ok(self.ids()?.iter().any(|id| self.record(id).is_ok_and(|(_, o)| o == origin)))
+    }
+
     /// Copies to `to` the selected backups it lacks, newest first, and repairs the copies with
     /// missing chunks. It never deletes anything. The marks that stop the rules go too. `progress` can cancel by failing; calling this
     /// again goes on from there.
@@ -47,7 +51,7 @@ impl Repo {
             !self.encrypted() || to.encrypted() || what.decrypt,
             "the destination is not encrypted, and the source is: that must be allowed explicitly (--decrypt)"
         );
-        let _locks = (self.shared()?, to.shared().context("cannot use the destination")?);
+        let locks = (self.shared()?, to.shared().context("cannot use the destination")?);
         // First: what comes after may take hours, and whoever uses the destination may delete meanwhile.
         for (whose, why) in self.holds()? {
             to.hold(&whose, &why)?;
@@ -57,15 +61,14 @@ impl Repo {
         for id in self.ids()? {
             match self.record(&id) {
                 Ok(r) => from.push(r),
-                Err(_) if !self.manifest_path(&id)?.exists() => {}
+                Err(_) if !self.has(&id)? => {}
                 Err(e) => out.failed.push((id, e)),
             }
         }
         from.sort_by(|(a, _), (b, _)| (b.created, &b.id).cmp(&(a.created, &a.id)));
         let copies: HashMap<String, Backup> = to.ids()?.iter().filter_map(|id| to.record(id).ok()).map(|(b, o)| (o, b)).collect();
-        let stored = to.stored()?;
-        let known = to.referenced(false)?.into_iter().filter(|id| stored.contains(id)).collect();
-        let mut c = Copy { from: self, w: Writer { repo: to, known, listed: true, new: vec![], added: 0 }, names: HashMap::new() };
+        let known = to.usable()?;
+        let mut c = Copy { from: self, w: Writer { repo: to, known, listed: true, new: vec![], batch: batch()?, added: 0 }, names: HashMap::new() };
         for (b, origin) in &from {
             if !c.same_names()
                 && let Some(copy) = copies.get(origin)
@@ -105,7 +108,9 @@ impl Repo {
                 out.repaired.push(copy.id.clone());
                 continue;
             }
-            let tag = &hex(&to.name(origin.as_bytes()).0)[..16];
+            // Those of one second stay in their order: their names have the fraction first.
+            let part = b.id.rsplit('-').next().filter(|t| t.len() >= 16 && t.bytes().all(|c| c.is_ascii_hexdigit())).map_or("", |t| &t[..8]);
+            let tag = format!("{part}{}", &hex(&to.name(origin.as_bytes()).0)[..16]);
             let id = match to.encrypted() {
                 true => format!("{}-{tag}", b.created),
                 false => format!("{}-{}-{tag}", b.meta.owner, b.created),
@@ -115,6 +120,7 @@ impl Repo {
                 bail!("the destination has another backup called {id}");
             }
             let made = Backup { format: to.format(), id, disks, added: c.w.added - before, origin: Some(origin.clone()), ..b.clone() };
+            locks.1.check()?;
             to.guard_new(&made.id, until)?;
             to.write_record(&made)?;
             out.copied.push(made);
@@ -123,16 +129,6 @@ impl Repo {
         Ok(out)
     }
 
-    /// Names of the chunks that have a file. Much faster than asking one by one over a network.
-    fn stored(&self) -> Result<HashSet<Id>> {
-        let mut set = HashSet::new();
-        for shard in fs::read_dir(self.dir.join("chunks"))? {
-            for f in fs::read_dir(shard?.path())? {
-                set.extend(blake3::Hash::from_hex(f?.file_name().to_string_lossy().as_bytes()).map(|h| Id(*h.as_bytes())));
-            }
-        }
-        Ok(set)
-    }
 }
 
 struct Copy<'a> {

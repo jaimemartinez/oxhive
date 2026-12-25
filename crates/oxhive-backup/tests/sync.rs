@@ -61,12 +61,12 @@ fn copies_only_what_is_missing_and_never_deletes() {
         for l in a.list().unwrap().0 {
             a.delete(&l.backup.id).unwrap();
         }
-        a.clean().unwrap();
+        cleaned(&a);
         assert_eq!(sync(&a, &b).already, 0);
         let (good, bad) = b.list().unwrap();
         assert_eq!((good.len(), bad.len()), (2, 0));
         assert!(good.iter().all(|l| verify(&b, &l.backup.id) == 0));
-        assert_eq!(b.clean().unwrap(), Some(0));
+        assert_eq!(cleaned(&b), 0);
         assert!(!db.chunks().is_empty());
     });
 }
@@ -100,7 +100,7 @@ fn can_be_interrupted_at_every_step() {
             }
         }
         assert!(steps >= 5, "{steps}");
-        assert_eq!(b.clean().unwrap(), Some(0));
+        assert_eq!(cleaned(&b), 0);
     });
 }
 
@@ -249,6 +249,20 @@ fn does_not_decrypt_or_copy_onto_itself_by_accident() {
 
 /// Made by the version before encryption existed.
 #[test]
+fn copies_of_one_second_keep_their_order() {
+    let (da, db) = (Dir::new("second-a"), Dir::new("second-b"));
+    let (a, b) = (open(&da.0), Repo::open(&db.0).unwrap());
+    // Many, so that some are of the same second.
+    let made: Vec<String> = (0..20).map(|i| save(&a, &noise(1, 700 + i)[..100]).id).collect();
+    a.sync(&b, &Selection { decrypt: true, ..Default::default() }, &mut |_| Ok(())).unwrap();
+    let origins = |r: &Repo| r.list().unwrap().0.into_iter().map(|l| l.origin).collect::<Vec<_>>();
+    assert_eq!(origins(&a), origins(&b));
+    let mut order: Vec<String> = a.list().unwrap().0.into_iter().map(|l| l.backup.id).collect();
+    order.reverse();
+    assert_eq!(order, made);
+}
+
+#[test]
 fn repositories_of_the_first_version_still_work() {
     let (da, db) = (Dir::new("old-a"), Dir::new("old-b"));
     for d in ["chunks", "backups", "verified", "tmp", "damaged"] {
@@ -272,7 +286,7 @@ fn repositories_of_the_first_version_still_work() {
     fs::write(record(&da, "7-1000"), format!("{}\n{body}", blake3::hash(body.as_bytes()).to_hex())).unwrap();
     let a = Repo::open(&da.0).unwrap();
     assert_eq!(verify(&a, "7-1000"), 0);
-    assert_eq!(a.clean().unwrap(), Some(0));
+    assert_eq!(cleaned(&a), 0);
     let b = encrypted(&db.0, "b");
     let s = sync(&a, &b);
     assert_eq!(b.read_all(&s.copied[0].disks[0]).unwrap(), data);

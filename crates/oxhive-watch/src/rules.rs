@@ -287,6 +287,9 @@ fn backups(f: &mut Findings, m: &mut Memory, now: u64, feed: &Feed) {
     if b.unreadable > 0 {
         store("records", "Some backups are unreadable", format!("The record of {} cannot be read.", if b.unreadable == 1 { "1 backup".into() } else { format!("{} backups", b.unreadable) }));
     }
+    for n in &b.notices {
+        store(&n.subject, &n.title, n.detail.clone());
+    }
     f.known.insert(Rule::Attack);
     for (id, why) in &b.suspicious {
         let name = feed.vms.iter().find(|v| v.id == *id).map_or_else(|| id.to_string(), |v| v.name.clone());

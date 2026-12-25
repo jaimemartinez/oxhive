@@ -22,9 +22,11 @@ use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 mod autostart;
+mod away;
 mod backup;
 mod boxes;
 mod brake;
+mod changes;
 mod guest;
 mod ha;
 mod host;
@@ -40,7 +42,11 @@ mod arrive;
 pub mod feed;
 mod put_back;
 mod retain;
+mod far_place;
+mod received;
+mod replicas;
 mod second_copy;
+mod sites;
 mod security;
 mod shared_copy;
 pub mod shared;
@@ -61,6 +67,10 @@ pub(crate) use storage::{aside as apart, is_volume, normal};
 pub use template::NewClone;
 pub(crate) use template::backing;
 pub use trial::TrialPolicy;
+pub use far_place::Destination;
+pub use received::Sender;
+pub use replicas::ReplicaRule;
+pub use sites::{Plan, PlanRun};
 pub use vault::{Place, Places};
 use guest::{Resting, describe_rest};
 use vault::Vault;
@@ -241,10 +251,12 @@ pub type Release = Arc<dyn Fn(u32) -> Result<()> + Send + Sync>;
 pub struct Manager {
     pub data: PathBuf,
     first: Arc<Vault>,
-    second: Option<Arc<Vault>>,
+    second: RwLock<Option<Arc<Vault>>>,
     copies: second_copy::Copies,
     trials: trial::Trials,
     backup_turn: tokio::sync::Mutex<()>,
+    replicating: replicas::Replicating,
+    sites: sites::Sites,
     /// Held while the rules of the backups are changed.
     rules_turn: Mutex<()>,
     copy_turn: tokio::sync::Mutex<()>,
@@ -393,8 +405,10 @@ impl Manager {
             trials: trial::Trials::load(&data),
             data,
             first,
-            second,
+            second: second.into(),
             backup_turn: Default::default(),
+            replicating: Default::default(),
+            sites: Default::default(),
             rules_turn: Default::default(),
             copy_turn: Default::default(),
             readers: files::readers(),
@@ -931,6 +945,7 @@ impl Manager {
         }
         e.require_ours()?;
         e.require_sole()?;
+        self.require_not_away(&e).await?;
         self.bring_up(&e, None).await
     }
 

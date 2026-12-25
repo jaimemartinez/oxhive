@@ -117,7 +117,7 @@ impl Manager {
     /// What is written about backups that are not there any more. The second repository keeps what
     /// the first deletes, so with one nothing is forgotten.
     pub(super) fn forget_gone(&self, left: &[Listed], unreadable: &[String]) -> anyhow::Result<()> {
-        if self.second.is_some() || !unreadable.is_empty() {
+        if self.second_place().is_some() || !unreadable.is_empty() {
             return Ok(());
         }
         let known = self.known()?;
@@ -248,7 +248,7 @@ mod tests {
                 meta.config.as_object_mut().unwrap().remove("identity");
                 let d = &l.backup.disks[0];
                 let data = oxhive_backup::Reader::open(&r, &l.backup, &d.name)?;
-                let disk = oxhive_backup::Source { name: d.name.clone(), size: d.size, zeros: data.zeros(), read: Box::new(move |at, b| data.read(at, b)) };
+                let disk = oxhive_backup::Source { name: d.name.clone(), size: d.size, zeros: data.zeros(), base: None, read: Box::new(move |at, b| data.read(at, b)) };
                 let new = r.create(meta, vec![disk], &mut |_| Ok(()))?;
                 r.verify(&new.id, &mut |_| Ok(()))?;
                 r.delete(&l.backup.id)?;

@@ -147,6 +147,8 @@ impl Manager {
     pub(super) fn release_backups(&self, vm: &Vm) -> Result<()> {
         self.remember_gone(vm)?;
         let Some(uid) = &vm.identity else { return Ok(()) };
+        self.forget_replica(vm.id, uid)?;
+        self.forget_away(uid)?;
         self.change_rules(|all| _ = all.machines.remove(uid))
     }
 
@@ -159,7 +161,7 @@ impl Manager {
 
     /// What happens to the backups of one machine with this rule.
     fn fates(id: u32, all: &[Listed], keep: &Keep, owners: &Owners) -> Vec<(Candidate, Fate)> {
-        let mine = all.iter().filter(|l| owners.is_own(&l.backup, id));
+        let mine = all.iter().filter(|l| owners.is_own(&l.backup, id) && !replicas::is_point(&l.backup));
         let candidate = |l: &Listed| Candidate {
             id: l.backup.id.clone(),
             created: l.backup.created,

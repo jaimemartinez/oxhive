@@ -35,9 +35,11 @@ Chunks full of zeros are not stored. The list of chunks of each disk is stored a
 - **A machine that is held loses no backup by a rule.** The mark is beside the backups, so that every
   server that uses the repository respects it. The rules are of those servers: this library only keeps
   the mark, and versions of the server from before it do not know it.
-- **Every backup is complete.** All the data in use is read each time; only what is missing is
-  stored. There is no changed-block tracking to go wrong, and no chain: any backup can be
-  deleted without affecting the others. The price is reading more.
+- **Every backup is complete.** Only what is missing is stored, and there is no chain: any backup
+  can be deleted without affecting the others. The library can be told which parts changed since
+  another backup, and then takes the rest from it without reading it; it can also read everything
+  and fail if something else had changed. When `oxhive-vm` trusts those notes is in
+  [PROTECTION.md](../../docs/PROTECTION.md#only-what-changed).
 - **A backup exists only when it is whole.** Its record is written after everything it needs
   has been fsynced. After a power cut there are leftovers, never a half backup.
 - **Leftovers are not trusted.** Only chunks used by finished backups are reused. A copy also
@@ -114,3 +116,32 @@ An unencrypted repository put in place of the encrypted one is rejected whenever
 
 Cleaning a shared folder from one machine while another writes relies on the locks of the
 network file system. If in doubt, clean only when nobody is copying.
+
+## In S3-compatible storage
+
+Where the command takes a folder, it also takes a JSON file that says how to reach a bucket:
+
+```json
+{
+  "url": "https://s3.example.com",
+  "bucket": "copies",
+  "folder": "node-1",
+  "region": "us-east-1",
+  "key": "KEY",
+  "secret": "SECRET",
+  "limit": 4096
+}
+```
+
+`limit` is in KiB per second and can be left out. `ca` takes the certificate of the server, in PEM, if
+no known authority signed it. The file has a secret in it: keep it readable only by its user.
+
+- The files are the same as in a folder, so either can be copied into the other with any tool.
+- It has to be encrypted. An unencrypted one is refused.
+- The storage must understand "write it only if there is none" (`If-None-Match: *`). That is tried
+  before it is used.
+- There are no locks, so whoever uses it leaves an object in `locks/` and renews it every 5 minutes.
+  One that has not been renewed for 30, by the clock of the storage, counts for nothing; whoever
+  cannot renew its own stops writing after 20.
+- [`oxhive-far`](../oxhive-far/README.md) gives the same from a server of your own, with keys that
+  cannot delete.

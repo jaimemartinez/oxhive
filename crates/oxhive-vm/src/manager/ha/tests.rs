@@ -383,3 +383,38 @@ async fn a_disk_is_not_moved_while_its_machine_gets_protected() {
     m.clean_leftovers().await;
     assert!(m.disk_file(&e.vm(), 0).unwrap().exists());
 }
+
+#[tokio::test]
+async fn what_the_other_site_may_have_is_not_protected_nor_moved() {
+    let p = Pair::new("bios").await;
+    let (m, id, soon) = (&p.a, p.identity(), || guard::now() + 60_000);
+    let (e, file) = (m.entry(VM).unwrap(), m.data.join("replicas.json"));
+    let copied = || std::fs::write(&file, json!({ &id: { "number": VM, "max_lag_minutes": 10, "since": 1 } }).to_string()).unwrap();
+    copied();
+    assert!(said(m.ha_start(VM, &id, 1, soon()).await).contains("copied to the other site"));
+    assert!(said(m.may_leave(&e).await).contains("copied to the other site"));
+    assert!(e.runtime().is_none() && state(m)["marked"] == false);
+    // A node that does not have the machine asks its own files too.
+    std::fs::write(p.b.data.join("replicas.json"), std::fs::read(&file).unwrap()).unwrap();
+    assert!(p.b.objection_of(&id).is_some());
+    m.start(VM).await.unwrap();
+    assert!(said(m.ha_extend(VM, 2, soon()).await).contains("copied to the other site"));
+    std::fs::write(&file, "{").unwrap();
+    assert!(said(m.ha_extend(VM, 3, soon()).await).contains("not known"));
+    std::fs::remove_file(&file).unwrap();
+    m.ha_extend(VM, 4, soon()).await.unwrap();
+    // Once it is protected, a doubt about those files does not keep it off.
+    assert!(m.ha_stop(VM, 4).await.unwrap());
+    std::fs::write(&file, "{").unwrap();
+    m.ha_start(VM, &id, 5, soon()).await.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    // Without protection for a moment, because maintenance is moving it: no copy can be set.
+    m.ha_free(VM, 5).await.unwrap();
+    until("released", async || e.require_ours().is_ok() && !e.ha.is_unsure()).await;
+    e.ha.departing.store(true, Ordering::SeqCst);
+    let rule = || Some(serde_json::from_value(json!({ "max_lag_minutes": 10 })).unwrap());
+    assert!(said(m.set_replica(VM, rule()).await).contains("being moved"));
+    e.ha.departing.store(false, Ordering::SeqCst);
+    assert!(!said(m.set_replica(VM, rule()).await).contains("being moved"));
+    m.stop(VM).await.unwrap();
+}

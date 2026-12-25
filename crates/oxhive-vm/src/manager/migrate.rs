@@ -947,6 +947,7 @@ impl Manager {
         if let Err(e) = e.require_arrived() {
             no.push(e.message);
         }
+        no.extend(self.site_objection(vm.id));
         if e.restored.read().unwrap().is_some() {
             no.push("It was restored from a backup and what it had before is still kept here: say first whether you keep the restored one or go back".into());
         }

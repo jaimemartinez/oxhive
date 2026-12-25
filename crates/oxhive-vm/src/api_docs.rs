@@ -62,9 +62,20 @@ const ABOUT: &[(&str, &str)] = &[
     ("POST /vms/{id}/backups/claim", "Say that the backups of this number made before machines had an identity are of the machine that has it now"),
     ("GET /vms/{id}/looks", "What was found in each good backup of the machine that ransomware would leave, since when, and what was not looked at"),
     ("GET /backups/copy", "The second copies of the backups"),
+    ("GET /backups/received", "The servers that keep their backups in this node"),
+    ("POST /backups/received", "Accept the backups of another server. The answer has, only this time, the code to paste there"),
+    ("PUT /backups/copy/place", "Copy the backups to S3-compatible storage or to another server. It is tried first, and the answer says what the key can do there and whether there is a repository already"),
     ("POST /backups/policy/preview", "Which backups a rule would delete and which stay, and why, without changing anything"),
     ("POST /vms/{id}/backups/policy/preview", "The same for one machine"),
+    ("GET /sites", "The other servers whose copies are here, their machines and how old the last copy of each is, the plans, and what each run of a plan did"),
+    ("PUT /sites/{name}/key", "Give the recovery key of the copies of another server, so that its machines can start here"),
+    ("PUT /plans/{name}", "Which machines of the other site go on here, in what order and with which networks"),
+    ("POST /plans/{name}/run", "Rehearse the plan without network, move the machines without losing anything, or take them over if the other site is gone"),
+    ("POST /sites/{name}/machines/{identity}/give-back", "Let the other site start the machine again. Refused while it is a machine here"),
+    ("POST /vms/{id}/start-anyway", "Start a machine that the other site could have, without asking it"),
+    ("PUT /vms/{id}/replica", "Copy the machine to the place of the second copy all the time, with a limit on how far behind the copy may be. `GET /backups` says how far it is"),
     ("GET /backups/{backup}/trial/screen", "The screen of the test of a backup, as a PNG image"),
+    ("GET /sites", "The other sites whose copies are here, their machines, the plans to go on here and how the last ones went"),
     ("GET /isos", "The ISO images"),
     ("GET /containers", "The containers: `state` is `ok` and `data` has them, `absent` if the module is not on this node, or `error` with a `message`"),
     ("GET /containers/status", "Whether containers can run on this node and, if not, why; the free space and the download under way"),
@@ -89,6 +100,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Machines", &["/vms"]),
     ("Containers", &["/containers"]),
     ("Backups", &["/backups"]),
+    ("Other sites", &["/sites", "/plans"]),
     ("Images", &["/isos", "/imports"]),
     ("Storage and networks", &["/storage", "/networks"]),
     ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/cluster", "/ha", "/openapi.json"]),
@@ -344,7 +356,7 @@ impl Code {
     fn handler(&self, call: &str, file: &str) -> (Handler, String) {
         if let Some(rest) = call.trim().strip_prefix("async |") {
             let (takes, body) = rest.split_once('|').unwrap();
-            let status = if body.contains("NO_CONTENT") { 204 } else if body.contains("ask(") || body.contains("change(") { 202 } else { 200 };
+            let status = if body.contains("NO_CONTENT") { 204 } else if ["ask(", "change(", "a.run("].iter().any(|w| body.contains(w)) { 202 } else { 200 };
             return (Handler { status, ..takes_of(takes) }, file.into());
         }
         if call.contains('|') || call.trim().is_empty() {
@@ -439,6 +451,10 @@ impl Book<'_> {
     /// How a type is written in JSON, for a program.
     fn schema(&mut self, kind: &str, file: &str) -> Value {
         if let Some((outer, _)) = kind.split_once('<') {
+            if outer == "BTreeMap" {
+                let value = self.schema(&split(inside(&kind[outer.len()..]))[1], file);
+                return json!({ "type": "object", "additionalProperties": value });
+            }
             let inner = self.schema(inside(&kind[outer.len()..]), file);
             return match outer {
                 "Option" => match inner["type"].as_str() {
@@ -536,6 +552,10 @@ impl Book<'_> {
     /// The same for a person.
     fn words(&self, kind: &str) -> String {
         if let Some((outer, _)) = kind.split_once('<') {
+            if outer == "BTreeMap" {
+                let both = split(inside(&kind[outer.len()..]));
+                return format!("for each {}, {}", self.words(&both[0]), self.words(&both[1]));
+            }
             let inner = self.words(inside(&kind[outer.len()..]));
             return if outer == "Option" { format!("{inner} or null") } else { format!("list of {inner}") };
         }

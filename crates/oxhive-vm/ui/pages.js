@@ -30,6 +30,7 @@ import { nodesPage, pair } from "./migrate.js";
 import { networksPage } from "./networks.js";
 import { companyPage } from "./oidc.js";
 import { overviewPage } from "./overview.js";
+import { sitesPage } from "./sites.js";
 import { addLocation, storagePage } from "./storage.js";
 import { importsPage } from "./templates.js";
 import { accountPage, usersPage } from "./users.js";
@@ -54,6 +55,7 @@ export const PAGES = [
   { path: "/backups", label: "Backups", icon: "past", group: 2, needs: anyone, make: (N) => backupsPage(N, (id) => nameOf(id, N)), find: "restore copy schedule encryption",
     acts: (N) => acts({ label: "Automatic backups…", find: "schedule keep policy", run: () => editPolicy(N) })() },
   { path: "/backups/copy", label: "Second copy", under: "/backups", hidden: true, needs: all, make: copiesPage },
+  { path: "/backups/sites", label: "Other sites", under: "/backups", needs: here(admin), make: sitesPage, find: "disaster recovery plan rehearsal failover replica site" },
   { path: "/backups/files", match: /^\/backups\/([\w.-]+)\/files$/, label: "Files", under: "/backups", hidden: true, needs: () => can("operator"), make: filesPage },
   { path: "/backups/signs", match: /^\/backups\/signs\/(\d+)$/, label: "Signs of an attack", under: "/backups", hidden: true, needs: () => can("operator"), make: (N, id) => looksPage(N, Number(id)) },
   { path: "/availability", label: "Availability", icon: "shield", group: 2, needs: all, make: haPage, sign: (N) => haSign(N), load: loadHa, every: 20, find: "high availability ha failover maintenance protect" },

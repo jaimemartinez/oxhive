@@ -180,6 +180,18 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("PUT", "/backups/policy", Node(Administrator)),
     ("POST", "/backups/policy/preview", Node(Administrator)),
     ("PUT", "/vms/{id}/backups/policy", Vm(Administrator)),
+    ("PUT", "/vms/{id}/replica", Vm(Administrator)),
+    ("POST", "/vms/{id}/start-anyway", Vm(Administrator)),
+    // All the machines of another server, and everything that is in them.
+    ("GET", "/sites", Need::Users),
+    ("PUT", "/sites/{name}/key", Need::Users),
+    ("DELETE", "/sites/{name}/key", Need::Users),
+    ("POST", "/sites/{name}/machines/{identity}/give-back", Need::Users),
+    ("PUT", "/plans/{name}", Need::Users),
+    ("DELETE", "/plans/{name}", Need::Users),
+    ("POST", "/plans/{name}/run", Need::Users),
+    ("POST", "/plans/{name}/cancel", Need::Users),
+    ("DELETE", "/vms/{id}/replica", Vm(Administrator)),
     ("POST", "/vms/{id}/backups/policy/preview", Vm(Administrator)),
     // It cannot be undone, and it takes space.
     ("PUT", "/backups/{backup}/protection", Backup(Administrator)),
@@ -214,6 +226,11 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/backups/copy", Node(Viewer)),
     ("POST", "/backups/copy", Node(Operator)),
     ("POST", "/backups/copy/cancel", Node(Operator)),
+    ("PUT", "/backups/copy/place", Need::Users),
+    ("DELETE", "/backups/copy/place", Need::Users),
+    ("GET", "/backups/received", Need::Users),
+    ("POST", "/backups/received", Need::Users),
+    ("DELETE", "/backups/received/{name}", Need::Users),
     ("DELETE", "/backups/copy/{backup}", Node(Administrator)),
     ("POST", "/backups/copy/{backup}/verify", Node(Operator)),
     ("POST", "/backups/copy/{backup}/restore", Node(Operator)),
@@ -480,11 +497,13 @@ pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
         if v.get("error").is_some() {
             v["error"] = json!("The backups are not available now");
         }
-        for of in ["own_rules", "held"] {
+        for of in ["own_rules", "held", "replicas", "away"] {
             if let Some(all) = v[of].as_object_mut() {
                 all.retain(|id, _| id.parse().is_ok_and(|id| access.sees(id)));
             }
         }
+        // The reason is about the other place.
+        v["replicas"].as_object_mut().into_iter().flat_map(|r| r.values_mut()).for_each(|r| r["error"] = Value::Null);
         if let Some(items) = v["items"].as_array_mut() {
             items.retain(|b| own_machine(b).is_some_and(|id| access.sees(id)));
             // What was not added is already in the backup of someone else.

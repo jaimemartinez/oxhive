@@ -1,0 +1,298 @@
+//! Where the files of a repository are: a folder, or something far away. A repository only needs
+//! what is here. Names always go with `/` and start at the repository: `backups/ID.json`.
+
+use crate::far::{self, Far, Post};
+use crate::s3::Object;
+use crate::key::{hex, random};
+use anyhow::{Context, Result};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) const CHUNKS: &str = "chunks";
+/// Written before chunks are deleted, so that whoever remembers what there was asks again.
+pub(crate) const CLEANED: &str = "cleaned";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Lock {
+    /// Whoever adds or reads.
+    Use,
+    /// Whoever deletes chunks. Never waits.
+    Clean,
+    /// Whoever changes what protects the backups.
+    Guards,
+    /// Whoever changes the passphrase.
+    Keys,
+}
+
+/// A lock, until it is dropped.
+pub(crate) trait Held: Send + Sync {
+    /// Far away it can be lost while the network is down. Before writing a record or deleting.
+    fn check(&self) -> Result<()>;
+}
+
+pub(crate) trait Place: Send + Sync {
+    fn read(&self, name: &str) -> io::Result<Vec<u8>>;
+    fn exists(&self, name: &str) -> io::Result<bool>;
+    /// Durable and atomic: afterwards there is either the old file or the whole new one.
+    fn write(&self, name: &str, data: &[u8]) -> Result<()>;
+    /// The same, but false if there is already one with that name, which stays.
+    fn write_new(&self, name: &str, data: &[u8]) -> Result<bool>;
+    /// Not durable until `settle`, and it may fail there. `batch` tells apart those who write.
+    fn store(&self, batch: u64, name: &str, data: Vec<u8>) -> Result<()>;
+    /// All that was stored is durable, `names` too.
+    fn settle(&self, batch: u64, names: &[String]) -> Result<()>;
+    /// The last part of each name, and its size. All the chunks at once.
+    fn list(&self, folder: &str) -> Result<Vec<(String, u64)>>;
+    fn remove(&self, name: &str) -> io::Result<()>;
+    /// So that the next backup with the same data stores this chunk again.
+    fn set_aside(&self, chunk: &str, id: &str);
+    /// None if somebody has it, for those that do not wait.
+    fn lock(&self, what: Lock) -> Result<Option<Box<dyn Held>>>;
+    /// With the lock to clean, before the first one is deleted.
+    fn cleaning(&self) -> Result<()>;
+    /// What was left halfway. Only while nobody writes.
+    fn sweep(&self) -> Result<()>;
+    /// Far away: many things at once, and an error may be only of the network.
+    fn far(&self) -> bool;
+}
+
+/// A file that says how to reach a bucket, or a folder.
+pub(crate) fn place(at: &Path) -> Result<Box<dyn Place>> {
+    if !at.is_file() {
+        return Ok(Box::new(Folder(at.into())));
+    }
+    let b = serde_json::from_slice(&fs::read(at)?).with_context(|| format!("{} does not say where a repository is", at.display()))?;
+    Ok(Box::new(Far::new(b)?))
+}
+
+/// So that a rename survives a power cut. Windows offers nothing equivalent.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    if cfg!(unix) {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(crate) struct Folder(pub PathBuf);
+
+impl Folder {
+    /// Other servers use it through `oxhive-far`, which does not see the locks of this system.
+    fn door(&self) -> Option<Door> {
+        self.0.join("locks").is_dir().then(|| Door(Folder(self.0.clone())))
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn tmp(&self) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        // Several machines may share the folder, so the process number is not enough.
+        static PROCESS: OnceLock<String> = OnceLock::new();
+        let process = PROCESS.get_or_init(|| random::<8>().map_or_else(|_| std::process::id().to_string(), |r| hex(&r)));
+        self.0.join("tmp").join(format!("{process}-{}", N.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    fn written(&self, data: &[u8]) -> Result<PathBuf> {
+        let tmp = self.tmp();
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(tmp)
+    }
+
+    /// Repositories of earlier versions lack some. Not its parents: if the drive is gone, they
+    /// must not appear where it was mounted.
+    fn folder_of(path: &Path) -> io::Result<()> {
+        match fs::create_dir(path.parent().expect("always inside the repository")) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A lock of this system and, if other servers come in through `oxhive-far`, one that they see.
+struct Both(#[allow(dead_code)] File, Option<Box<dyn Held>>);
+
+impl Held for Both {
+    fn check(&self) -> Result<()> {
+        self.1.as_ref().map_or(Ok(()), |h| h.check())
+    }
+}
+
+/// The folder as those who come from outside see it.
+struct Door(Folder);
+
+impl Post for Door {
+    fn put(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        let tmp = self.0.tmp();
+        fs::write(&tmp, data)?;
+        fs::rename(&tmp, self.0.at(name))
+    }
+
+    fn delete(&self, name: &str) -> io::Result<()> {
+        fs::remove_file(self.0.at(name))
+    }
+
+    fn list(&self, prefix: &str) -> io::Result<(Vec<Object>, u64)> {
+        let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut all = vec![];
+        for f in fs::read_dir(self.0.at(prefix.trim_end_matches('/')))? {
+            let f = f?;
+            match f.metadata() {
+                Ok(m) => all.push(Object { name: format!("{prefix}{}", f.file_name().to_string_lossy()), size: m.len(), modified: secs(m.modified()?) }),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((all, secs(SystemTime::now())))
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent().expect("always inside the repository")
+}
+
+impl Place for Folder {
+    fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        fs::read(self.at(name))
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        // That it cannot be known is not that it is not there.
+        match fs::metadata(self.at(name)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            m => Ok(m?.is_file()),
+        }
+    }
+
+    fn write(&self, name: &str, data: &[u8]) -> Result<()> {
+        let (path, tmp) = (self.at(name), self.written(data)?);
+        if !parent(&path).exists() {
+            Self::folder_of(&path)?;
+            sync_dir(&self.0)?;
+        }
+        fs::rename(&tmp, &path)?;
+        sync_dir(parent(&path))
+    }
+
+    fn write_new(&self, name: &str, data: &[u8]) -> Result<bool> {
+        let (path, tmp) = (self.at(name), self.written(data)?);
+        let new = match fs::hard_link(&tmp, &path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+            Err(_) if path.exists() => false,
+            // This file system has no links: the random part of the name is what is left.
+            Err(_) => {
+                fs::rename(&tmp, &path)?;
+                sync_dir(parent(&path))?;
+                return Ok(true);
+            }
+        };
+        fs::remove_file(&tmp)?;
+        sync_dir(parent(&path))?;
+        Ok(new)
+    }
+
+    fn store(&self, _: u64, name: &str, data: Vec<u8>) -> Result<()> {
+        let (path, tmp) = (self.at(name), self.tmp());
+        fs::write(&tmp, &data)?;
+        Self::folder_of(&path)?;
+        Ok(fs::rename(&tmp, &path)?)
+    }
+
+    /// All together, which is much faster than one by one.
+    fn settle(&self, _: u64, names: &[String]) -> Result<()> {
+        std::thread::scope(|s| {
+            let sync = |part: &[String]| part.iter().try_for_each(|n| OpenOptions::new().write(true).open(self.at(n))?.sync_all());
+            let jobs: Vec<_> = names.chunks(names.len().div_ceil(8).max(1)).map(|part| s.spawn(move || sync(part))).collect();
+            jobs.into_iter().try_for_each(|j| j.join().expect("only does I/O"))
+        })
+        .context("cannot save the backup to disk")?;
+        let paths: Vec<PathBuf> = names.iter().map(|n| self.at(n)).collect();
+        let dirs: HashSet<&Path> = paths.iter().map(|p| parent(p)).collect();
+        dirs.into_iter().try_for_each(sync_dir)?;
+        sync_dir(&self.0.join(CHUNKS))
+    }
+
+    fn list(&self, folder: &str) -> Result<Vec<(String, u64)>> {
+        let files = |dir: &Path| -> Result<Vec<(String, u64)>> {
+            let mut all = vec![];
+            for f in fs::read_dir(dir)? {
+                let f = f?;
+                match f.metadata() {
+                    Ok(m) => all.push((f.file_name().to_string_lossy().into_owned(), m.len())),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(all)
+        };
+        let dir = self.0.join(folder);
+        if folder != CHUNKS {
+            return files(&dir);
+        }
+        let mut all = vec![];
+        for shard in fs::read_dir(dir)? {
+            all.extend(files(&shard?.path())?);
+        }
+        Ok(all)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        let path = self.at(name);
+        fs::remove_file(&path)?;
+        // Chunks that come back after a power cut hurt nobody.
+        if name.starts_with(CHUNKS) { Ok(()) } else { sync_dir(parent(&path)).map_err(io::Error::other) }
+    }
+
+    fn set_aside(&self, chunk: &str, id: &str) {
+        let _ = fs::rename(self.at(chunk), self.0.join("damaged").join(id));
+    }
+
+    fn lock(&self, what: Lock) -> Result<Option<Box<dyn Held>>> {
+        let name = match what {
+            Lock::Use | Lock::Clean => "lock",
+            Lock::Guards => "guards.lock",
+            Lock::Keys => "keys.lock",
+        };
+        let f = OpenOptions::new().create(true).truncate(false).write(true).open(self.at(name))?;
+        match what {
+            Lock::Use => f.lock_shared().context("cannot lock the repository")?,
+            Lock::Guards => f.lock().context("cannot lock the protection of the backups")?,
+            Lock::Keys => f.lock().context("cannot lock the keys")?,
+            Lock::Clean => match f.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e).context("cannot lock the repository"),
+            },
+        }
+        let Some(door) = self.door() else { return Ok(Some(Box::new(Both(f, None)))) };
+        fs::create_dir_all(self.0.join("tmp"))?;
+        let at: Arc<dyn Post> = Arc::new(door);
+        Ok(far::lock(&at, what)?.map(|l| Box::new(Both(f, Some(l))) as Box<dyn Held>))
+    }
+
+    fn cleaning(&self) -> Result<()> {
+        if self.door().is_some() { self.write(CLEANED, hex(&random::<8>()?).as_bytes()) } else { Ok(()) }
+    }
+
+    fn sweep(&self) -> Result<()> {
+        if let Some(d) = self.door() {
+            far::sweep(&d)?;
+        }
+        for f in fs::read_dir(self.0.join("tmp"))? {
+            fs::remove_file(f?.path())?;
+        }
+        Ok(())
+    }
+
+    fn far(&self) -> bool {
+        false
+    }
+}

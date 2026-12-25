@@ -189,7 +189,7 @@ impl Entry {
         }
     }
 
-    fn is_leaving(&self) -> bool {
+    pub(super) fn is_leaving(&self) -> bool {
         self.ha.departing.load(Ordering::SeqCst) || self.require_here().is_err()
     }
 }
@@ -354,6 +354,10 @@ impl Manager {
         self.require_number(id, identity, e.as_ref())?;
         // First that it is protected, and only then anything that could make it run.
         let old = self.ha.of(id, Some(identity));
+        // If it was marked, no copy could be set, and a doubt must not keep it off.
+        if !old.marked && let Some(why) = self.objection_of(identity) {
+            return Err(Error::conflict(why));
+        }
         self.ha.save(id, Record { marked: true, epoch, note: String::new(), leaving: None, moved: None, ..old })?;
         let e = match found {
             Found::Here(e) => e,
@@ -444,6 +448,9 @@ impl Manager {
         // The other nodes would be told of the place that it is about to leave.
         if e.busy.lock().unwrap().as_ref().is_some_and(|b| b.job == backup::Job::Move) {
             return Err(Error::conflict("A disk of this machine is being moved: it is protected as soon as it ends"));
+        }
+        if let Some(why) = self.site_objection(id) {
+            return Err(Error::conflict(why));
         }
         let _told = self.announce(&e, epoch).await;
         // What other nodes read has to be right before any of them may use it.
@@ -618,6 +625,9 @@ impl Manager {
     pub(super) async fn may_leave(&self, e: &Entry) -> Result<()> {
         if e.ha.is_marked() {
             return Err(Error::conflict("This machine is protected by high availability: move it by putting this node in maintenance, or remove its protection first"));
+        }
+        if let Some(why) = self.site_objection(e.vm().id) {
+            return Err(Error::conflict(why));
         }
         self.withdraw(e).await
     }

@@ -191,10 +191,17 @@ fn main() -> Result<()> {
             println!("Deleted. Its space is freed with clean");
         }
         Command::Release { id, user } => repo.leave(&id, &user)?,
-        Command::Clean => match repo.clean()? {
-            Some(n) => println!("{n} bytes freed"),
-            None => bail!("the repository is in use; try again later"),
-        },
+        Command::Clean => {
+            let begun = std::time::Instant::now();
+            // A program that starts another one still has the lock for an instant.
+            let freed = loop {
+                match repo.clean()? {
+                    None if begun.elapsed().as_secs() < 3 => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    done => break done,
+                }
+            };
+            println!("{} bytes freed", freed.context("the repository is in use; try again later")?);
+        }
     }
     Ok(())
 }

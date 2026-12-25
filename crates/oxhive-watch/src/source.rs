@@ -81,6 +81,16 @@ pub struct Backups {
     /// Machines whose last backups look like an attack, and why.
     #[serde(default)]
     pub suspicious: BTreeMap<u32, String>,
+    /// Anything else that the server has to say of them, already in words.
+    #[serde(default)]
+    pub notices: Vec<Notice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Notice {
+    pub subject: String,
+    pub title: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]

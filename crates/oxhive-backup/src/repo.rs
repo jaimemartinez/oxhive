@@ -2,12 +2,13 @@ use crate::guard::{Guard, LONGEST, steady};
 use crate::key::{Confirmed, Cost, Header, Keys, Secret, hex, random};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use crate::far::HANDS;
+use std::collections::{HashMap, HashSet, VecDeque};
+use crate::place::{CHUNKS, Folder, Held, Lock, Place, place};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CHUNK: usize = 1 << 20;
@@ -76,7 +77,7 @@ pub struct Backup {
     #[serde(flatten)]
     pub meta: Meta,
     pub disks: Vec<Disk>,
-    /// Bytes read from the disks, not counting empty areas.
+    /// Bytes that the disks have, not counting empty areas.
     pub read: u64,
     /// Bytes this backup added to the repository.
     pub added: u64,
@@ -90,6 +91,9 @@ pub struct Verified {
     /// Unix seconds.
     pub at: u64,
     pub damaged: u64,
+    /// What it shares with the backup before was not read this time but then, or even earlier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -116,12 +120,44 @@ pub struct Report {
 
 type Read<'a> = Box<dyn FnMut(u64, &mut [u8]) -> Result<()> + Send + 'a>;
 
+/// An earlier backup of the same disk, and all that changed since then.
+#[derive(Clone, Debug)]
+pub struct Base {
+    pub disk: Disk,
+    /// Sorted ranges (start, end). What is outside is not read again.
+    pub changed: Vec<(u64, u64)>,
+    /// Read everything all the same, and fail if something changed that is not in `changed`.
+    pub check: bool,
+}
+
+/// Whether some of the sorted `ranges` touches this one.
+fn touches(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
+    ranges.get(ranges.partition_point(|r| r.1 <= start)).is_some_and(|r| r.0 < end)
+}
+
+/// `check` found that what was said to have changed is not all that changed.
+#[derive(Debug)]
+pub struct Untold {
+    pub disk: String,
+    pub at: u64,
+}
+
+impl std::fmt::Display for Untold {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} changed at {} without being noted", self.disk, self.at)
+    }
+}
+
+impl std::error::Error for Untold {}
+
 /// What is going to be saved.
 pub struct Source<'a> {
     pub name: String,
     pub size: u64,
     /// Sorted ranges (start, end) known to be zero, so that they are not even read.
     pub zeros: Vec<(u64, u64)>,
+    /// With it only what changed is read.
+    pub base: Option<Base>,
     pub read: Read<'a>,
 }
 
@@ -151,22 +187,17 @@ pub(crate) fn safe(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// So that a rename survives a power cut. Windows offers nothing equivalent.
-pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
-    if cfg!(unix) {
-        File::open(dir)?.sync_all()?;
-    }
-    Ok(())
-}
-
 /// Can be kept open and shared between threads.
 pub struct Repo {
     pub(crate) dir: PathBuf,
+    pub(crate) at: Box<dyn Place>,
     pub(crate) keys: Option<Keys>,
+    indexes: Mutex<HashMap<Id, Vec<u8>>>,
+    records: Mutex<HashMap<String, Vec<u8>>>,
 }
 
-fn header(path: &Path) -> Result<Header> {
-    let h: Header = serde_json::from_slice(&fs::read(path)?)?;
+fn header(at: &dyn Place, name: &str) -> Result<Header> {
+    let h: Header = serde_json::from_slice(&at.read(name)?)?;
     ensure!(h.format == ENCRYPTED, "unknown format");
     Ok(h)
 }
@@ -174,65 +205,100 @@ fn header(path: &Path) -> Result<Header> {
 impl Repo {
     /// Opens an unencrypted repository, creating it if the folder is missing or empty.
     pub fn open(dir: &Path) -> Result<Self> {
+        ensure!(!dir.is_file(), "what leaves for another place must be encrypted");
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         if dir.join(MARK).exists() {
             return Self::open_existing(dir, None);
         }
         ensure!(!dir.join("backups").exists(), "{} has backups but no format.json", dir.display());
-        let repo = Self { dir: dir.to_path_buf(), keys: None };
+        let repo = Self { dir: dir.to_path_buf(), at: Box::new(Folder(dir.into())), keys: None, indexes: Default::default(), records: Default::default() };
         for d in DIRS {
             fs::create_dir_all(dir.join(d))?;
         }
-        repo.write(&dir.join(MARK), &serde_json::to_vec(&serde_json::json!({ "format": PLAIN }))?)?;
+        repo.at.write(MARK, &serde_json::to_vec(&serde_json::json!({ "format": PLAIN }))?)?;
         Ok(repo)
     }
 
-    /// Opens a repository that must be there, and never creates anything: an empty folder is
+    /// Opens a repository that must be there, and never creates one: an empty folder is
     /// probably a drive that is not mounted. `secret` says whether it has to be encrypted, so
     /// nobody can put an unencrypted one in its place and receive the next backups.
     pub fn open_existing(dir: &Path, secret: Option<&Secret>) -> Result<Self> {
-        let (mark, spare) = (dir.join(MARK), dir.join(SPARE));
-        let format = match fs::read(&mark) {
+        let at = place(dir)?;
+        let spare = || at.exists(SPARE);
+        let format = match at.read(MARK) {
             Ok(b) => serde_json::from_slice::<serde_json::Value>(&b).ok().and_then(|v| v["format"].as_u64()),
-            Err(e) if e.kind() == ErrorKind::NotFound && !spare.exists() => {
+            Err(e) if e.kind() == ErrorKind::NotFound && !spare()? => {
                 bail!("{} is not a backup repository: is its drive connected?", dir.display())
             }
             Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", mark.display())),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {MARK} in {}", dir.display())),
         };
-        let encrypted = format == Some(ENCRYPTED.into()) || (format.is_none() && spare.exists());
+        let encrypted = format == Some(ENCRYPTED.into()) || (format.is_none() && spare()?);
         ensure!(encrypted || format.is_some(), "damaged format.json");
         ensure!(encrypted || format == Some(PLAIN.into()), "this repository uses a format that this version does not know");
+        ensure!(encrypted || !at.far(), "what is there is not encrypted, so it is not the repository of this server");
         let keys = match (encrypted, secret) {
             (false, None) => None,
             (false, Some(_)) => bail!("{} is not encrypted, but a key was given for it", dir.display()),
             (true, None) => bail!("{} is encrypted: its passphrase or its recovery key is needed", dir.display()),
-            (true, Some(secret)) => match header(&mark).context("damaged format.json").and_then(|h| h.unlock(secret)) {
+            (true, Some(secret)) => match header(&*at, MARK).context("damaged format.json").and_then(|h| h.unlock(secret)) {
                 Ok(keys) => Some(keys),
-                Err(_) if header(&spare).and_then(|h| h.unlock(secret)).is_ok() => {
+                Err(_) if header(&*at, SPARE).and_then(|h| h.unlock(secret)).is_ok() => {
                     bail!("format.json is damaged or out of date, but {SPARE} works: copy it over format.json")
                 }
                 Err(e) => return Err(e),
             },
         };
-        Ok(Self { dir: dir.to_path_buf(), keys })
+        // One that came through the network only has the folders of what was sent. If this is not
+        // allowed to write here, whoever tries later is told.
+        if !at.far() {
+            for d in DIRS {
+                let _ = fs::create_dir(dir.join(d));
+            }
+        }
+        Ok(Self { dir: dir.to_path_buf(), at, keys, indexes: Default::default(), records: Default::default() })
     }
 
     /// Creates an encrypted repository, never over another one. Without the passphrase and
     /// without the recovery key nobody can ever read it, hence the proof that it was kept.
     pub fn create_encrypted(dir: &Path, passphrase: &Secret, recovery: &Confirmed, cost: Cost) -> Result<Self> {
-        ensure!(![MARK, SPARE].iter().any(|f| dir.join(f).exists()), "there is already a repository in {}", dir.display());
+        let at = place(dir)?;
+        for f in [MARK, SPARE] {
+            ensure!(!at.exists(f)?, "there is already a repository in {}", dir.display());
+        }
         let keys = Keys::generate()?;
         let header = Header::new(ENCRYPTED, &keys, passphrase, recovery, cost)?;
+        if at.far() {
+            // Of two at once only one goes on.
+            ensure!(at.write_new(SPARE, &serde_json::to_vec_pretty(&header)?)?, "somebody else has just created a repository there");
+            let repo = Self { dir: dir.to_path_buf(), at, keys: Some(keys), indexes: Default::default(), records: Default::default() };
+            repo.write_header(&header)?;
+            return Ok(repo);
+        }
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         // Fails if it exists, so of two at once only one goes on.
         fs::create_dir(dir.join("backups")).with_context(|| format!("{} is already in use", dir.display()))?;
         for d in DIRS {
             fs::create_dir_all(dir.join(d))?;
         }
-        let repo = Self { dir: dir.to_path_buf(), keys: Some(keys) };
+        let repo = Self { dir: dir.to_path_buf(), at, keys: Some(keys), indexes: Default::default(), records: Default::default() };
         repo.write_header(&header)?;
         Ok(repo)
+    }
+
+    /// The header of what there is in a folder, or in the place that a file says. It changes with
+    /// the keys. An error of kind `NotFound` means that there is no repository.
+    pub fn header(at: &Path) -> std::io::Result<Vec<u8>> {
+        let at = place(at).map_err(std::io::Error::other)?;
+        match at.read(MARK) {
+            Err(e) if e.kind() == ErrorKind::NotFound => at.read(SPARE),
+            done => done,
+        }
+    }
+
+    /// Not in a folder of this system.
+    pub fn far(&self) -> bool {
+        self.at.far()
     }
 
     pub fn encrypted(&self) -> bool {
@@ -242,17 +308,17 @@ impl Repo {
     /// The copy goes first: at any moment at least one of the two is whole.
     fn write_header(&self, h: &Header) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(h)?;
-        self.write(&self.dir.join(SPARE), &bytes)?;
-        self.write(&self.dir.join(MARK), &bytes)
+        self.at.write(SPARE, &bytes)?;
+        self.at.write(MARK, &bytes)
     }
 
     fn change_header(&self, change: impl FnOnce(&mut Header, &Keys) -> Result<()>) -> Result<()> {
         let keys = self.keys.as_ref().context("this repository is not encrypted")?;
         self.present()?;
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("keys.lock"))?;
-        lock.lock().context("cannot lock the keys")?;
-        let mut h = header(&self.dir.join(MARK)).context("damaged format.json")?;
+        let lock = self.held(Lock::Keys)?;
+        let mut h = header(&*self.at, MARK).context("damaged format.json")?;
         change(&mut h, keys)?;
+        lock.check()?;
         self.write_header(&h)
     }
 
@@ -276,49 +342,41 @@ impl Repo {
 
     /// The drive may have been unmounted since the repository was opened.
     pub(crate) fn present(&self) -> Result<()> {
-        ensure!(self.dir.join(MARK).is_file(), "the repository is no longer in {}: is its drive connected?", self.dir.display());
+        ensure!(self.at.exists(MARK)?, "the repository is no longer in {}: is its drive connected?", self.dir.display());
         Ok(())
     }
 
-    /// Shared by whoever adds or reads; exclusive for whoever deletes chunks.
-    fn lock_file(&self) -> Result<File> {
+    /// Of a folder that is only made when there is something to put in it.
+    pub(crate) fn list_if_any(&self, folder: &str) -> Result<Vec<(String, u64)>> {
         self.present()?;
-        Ok(OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("lock"))?)
+        match self.at.list(folder) {
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(vec![]),
+            all => all,
+        }
     }
 
-    pub(crate) fn shared(&self) -> Result<File> {
-        let f = self.lock_file()?;
-        f.lock_shared().context("cannot lock the repository")?;
-        Ok(f)
+    /// Waits for it.
+    pub(crate) fn held(&self, what: Lock) -> Result<Box<dyn Held>> {
+        self.at.lock(what)?.context("the repository is in use")
     }
 
-    fn tmp(&self) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        // Several machines may share the folder, so the process number is not enough.
-        static PROCESS: OnceLock<String> = OnceLock::new();
-        let process = PROCESS.get_or_init(|| random::<8>().map_or_else(|_| std::process::id().to_string(), |r| hex(&r)));
-        self.dir.join("tmp").join(format!("{process}-{}", N.fetch_add(1, Ordering::Relaxed)))
+    /// For whoever adds or reads: nobody deletes chunks meanwhile.
+    pub(crate) fn shared(&self) -> Result<Box<dyn Held>> {
+        self.present()?;
+        self.held(Lock::Use)
     }
 
-    /// Durable and atomic: afterwards there is either the old file or the whole new one.
-    pub(crate) fn write(&self, path: &Path, data: &[u8]) -> Result<()> {
-        let tmp = self.tmp();
-        let mut f = File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
-        sync_dir(path.parent().expect("always inside the repository"))
-    }
-
-    pub(crate) fn chunk_path(&self, id: &Id) -> PathBuf {
+    pub(crate) fn chunk_name(id: &Id) -> String {
         let hex = id.hex();
-        self.dir.join("chunks").join(&hex[..2]).join(hex)
+        format!("{CHUNKS}/{}/{hex}", &hex[..2])
     }
 
     /// Reads a chunk and checks that it is exactly what was saved.
     pub(crate) fn load(&self, id: &Id) -> Result<Vec<u8>> {
-        let mut stored = fs::read(self.chunk_path(id))?;
+        self.unpack(id, self.at.read(&Self::chunk_name(id))?)
+    }
+
+    fn unpack(&self, id: &Id, mut stored: Vec<u8>) -> Result<Vec<u8>> {
         if let Some(k) = &self.keys {
             stored = k.open_chunk(&id.0, &stored)?;
         }
@@ -331,19 +389,78 @@ impl Repo {
         Ok(data)
     }
 
+    /// In order, and many at once if they are far. `each` can stop it.
+    pub(crate) fn load_all<T: Copy + Sync>(&self, all: &[(T, Id)], each: &mut dyn FnMut(T, Id, Result<Vec<u8>>) -> Result<()>) -> Result<()> {
+        if !self.far() {
+            return all.iter().try_for_each(|(t, id)| each(*t, *id, self.load(id)));
+        }
+        std::thread::scope(|s| {
+            let mut coming = VecDeque::new();
+            let mut left = all.iter();
+            loop {
+                while coming.len() < HANDS && let Some((t, id)) = left.next() {
+                    coming.push_back((*t, *id, s.spawn(move || self.load(id))));
+                }
+                let Some((t, id, got)) = coming.pop_front() else { return Ok(()) };
+                each(t, id, got.join().expect("only reads"))?;
+            }
+        })
+    }
+
+    /// Far away, not being able to read is not being damaged.
+    fn is_away(&self, e: &anyhow::Error) -> bool {
+        self.far() && e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() != ErrorKind::NotFound)
+    }
+
+    /// The lists of chunks of far away are remembered: each copy needs those of all the backups.
+    fn load_index(&self, id: &Id) -> Result<Vec<u8>> {
+        if !self.far() {
+            return self.load(id);
+        }
+        if let Some(b) = self.indexes.lock().unwrap().get(id) {
+            return Ok(b.clone());
+        }
+        let b = self.load(id)?;
+        let mut all = self.indexes.lock().unwrap();
+        if all.len() >= 256 {
+            all.clear();
+        }
+        all.insert(*id, b.clone());
+        Ok(b)
+    }
+
     pub(crate) fn index(&self, disk: &Disk) -> Result<Vec<Id>> {
         let mut ids = Vec::new();
         for id in &disk.index {
-            let block = self.load(id).with_context(|| format!("the index of {} is damaged", disk.name))?;
+            let block = self.load_index(id).with_context(|| format!("the index of {} is damaged", disk.name))?;
             ids.extend(block.as_chunks::<32>().0.iter().map(|c| Id(*c)));
         }
         ensure!(ids.len() as u64 == disk.size.div_ceil(CHUNK as u64), "the index of {} is incomplete", disk.name);
         Ok(ids)
     }
 
-    pub(crate) fn manifest_path(&self, id: &str) -> Result<PathBuf> {
+    pub(crate) fn record_name(id: &str) -> Result<String> {
         ensure!(safe(id), "invalid backup id");
-        Ok(self.dir.join("backups").join(format!("{id}.json")))
+        Ok(format!("backups/{id}.json"))
+    }
+
+    fn forget(&self) {
+        self.indexes.lock().unwrap().clear();
+        self.records.lock().unwrap().clear();
+    }
+
+    /// A record never changes, so one of far away is only read once.
+    fn read_record(&self, id: &str) -> Result<Vec<u8>> {
+        let read = || self.at.read(&Self::record_name(id)?).with_context(|| format!("backup {id} does not exist"));
+        if !self.far() {
+            return read();
+        }
+        if let Some(b) = self.records.lock().unwrap().get(id) {
+            return Ok(b.clone());
+        }
+        let b = read()?;
+        self.records.lock().unwrap().insert(id.into(), b.clone());
+        Ok(b)
     }
 
     pub fn get(&self, id: &str) -> Result<Backup> {
@@ -351,8 +468,8 @@ impl Repo {
     }
 
     /// A backup and its origin, which tells it apart from any other in any repository.
-    pub(crate) fn record(&self, id: &str) -> Result<(Backup, String)> {
-        let stored = fs::read(self.manifest_path(id)?).with_context(|| format!("backup {id} does not exist"))?;
+    pub fn record(&self, id: &str) -> Result<(Backup, String)> {
+        let stored = self.read_record(id)?;
         let body = match &self.keys {
             Some(k) => k.open_record("backups", id, &stored).with_context(|| format!("the record of backup {id} is damaged"))?,
             None => {
@@ -370,7 +487,8 @@ impl Repo {
 
     /// Everything the backup needs must be safely on disk already.
     pub(crate) fn write_record(&self, b: &Backup) -> Result<()> {
-        self.write(&self.manifest_path(&b.id)?, &self.record_bytes(b)?)
+        self.records.lock().unwrap().remove(&b.id);
+        self.at.write(&Self::record_name(&b.id)?, &self.record_bytes(b)?)
     }
 
     fn record_bytes(&self, b: &Backup) -> Result<Vec<u8>> {
@@ -383,22 +501,11 @@ impl Repo {
 
     /// The same, but never in the place of another. False if there is one with that name.
     fn write_new_record(&self, b: &Backup) -> Result<bool> {
-        let (path, whole) = (self.manifest_path(&b.id)?, self.tmp());
-        self.write(&whole, &self.record_bytes(b)?)?;
-        let done = match fs::hard_link(&whole, &path) {
-            Ok(()) => true,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
-            // This file system has no links: the random part of the name is what is left.
-            Err(_) if path.exists() => false,
-            Err(_) => return fs::rename(&whole, &path).map_err(Into::into).and_then(|()| sync_dir(&self.dir.join("backups"))).map(|()| true),
-        };
-        fs::remove_file(&whole)?;
-        sync_dir(&self.dir.join("backups"))?;
-        Ok(done)
+        self.at.write_new(&Self::record_name(&b.id)?, &self.record_bytes(b)?)
     }
 
     fn verified(&self, id: &str) -> Option<Verified> {
-        let mut b = fs::read(self.dir.join("verified").join(format!("{id}.json"))).ok()?;
+        let mut b = self.at.read(&format!("verified/{id}.json")).ok()?;
         if let Some(k) = &self.keys {
             b = k.open_record("verified", id, &b).ok()?;
         }
@@ -406,13 +513,13 @@ impl Repo {
     }
 
     pub(crate) fn ids(&self) -> Result<Vec<String>> {
-        let mut ids = vec![];
-        for e in fs::read_dir(self.dir.join("backups"))? {
-            let name = e?.file_name().to_string_lossy().into_owned();
-            ids.extend(name.strip_suffix(".json").map(str::to_owned));
-        }
+        let mut ids: Vec<String> = self.at.list("backups")?.iter().filter_map(|(n, _)| n.strip_suffix(".json").map(str::to_owned)).collect();
         ids.sort();
         Ok(ids)
+    }
+
+    pub(crate) fn has(&self, id: &str) -> Result<bool> {
+        Ok(self.at.exists(&Self::record_name(id)?)?)
     }
 
     /// Newest first, and apart, the ids whose record cannot be read.
@@ -426,7 +533,7 @@ impl Repo {
                     good.push(Listed { backup, verified, origin, guard });
                 }
                 // Deleted while we were listing.
-                Err(_) if !self.manifest_path(&id)?.exists() => {}
+                Err(_) if !self.has(&id)? => {}
                 Err(_) => bad.push(id),
             }
         }
@@ -462,13 +569,26 @@ impl Repo {
         ensure!(safe(&meta.owner), "invalid owner");
         ensure!(protect.is_none_or(|p| p <= LONGEST), "a backup can be protected for ten years at most");
         let _lock = self.shared()?;
-        let mut w = Writer { repo: self, known: self.referenced(false)?, listed: false, new: vec![], added: 0 };
+        // Asking one by one would take too long if it is far.
+        let known = if self.far() { self.usable()? } else { self.referenced(false)? };
+        let mut w = Writer { repo: self, known, listed: self.far(), new: vec![], batch: batch()?, added: 0 };
         let (mut read, mut disks) = (0, vec![]);
         let mut buf = vec![0; CHUNK];
         for mut s in sources {
+            // One that is damaged or of another size does not serve: then everything is read.
+            let base = s.base.take().filter(|b| b.disk.size == s.size).and_then(|b| Some((self.index(&b.disk).ok()?, b.changed, b.check)));
             let mut ids = Vec::with_capacity(s.size.div_ceil(CHUNK as u64) as usize * 32);
-            for (start, end) in chunks(s.size) {
-                let id = if s.is_zero(start, end) {
+            for (n, (start, end)) in chunks(s.size).enumerate() {
+                let same = base.as_ref().filter(|b| !touches(&b.1, start, end)).map(|b| (b.0[n], b.2));
+                let id = if let Some((id, false)) = same
+                    && (id == Id::ZERO || w.has(&id)?)
+                {
+                    if id != Id::ZERO {
+                        read += end - start;
+                        progress(read)?;
+                    }
+                    id
+                } else if s.is_zero(start, end) {
                     Id::ZERO
                 } else {
                     let buf = &mut buf[..(end - start) as usize];
@@ -477,6 +597,11 @@ impl Repo {
                     progress(read)?;
                     if buf.iter().all(|b| *b == 0) { Id::ZERO } else { w.put(buf)? }
                 };
+                if let Some((before, true)) = same
+                    && before != id
+                {
+                    return Err(Untold { disk: s.name.clone(), at: start }.into());
+                }
                 ids.extend_from_slice(&id.0);
             }
             let index = ids.chunks(CHUNK).map(|c| w.put(c)).collect::<Result<_>>()?;
@@ -492,7 +617,7 @@ impl Repo {
             let tail = format!("{:08x}{}", at.subsec_nanos(), hex(&random::<4>()?));
             // The name of a file cannot be encrypted, so it must not tell whose backup it is.
             b.id = if self.encrypted() { format!("{created}-{tail}") } else { format!("{}-{created}-{tail}", b.meta.owner) };
-            if self.manifest_path(&b.id)?.exists() {
+            if self.has(&b.id)? {
                 continue;
             }
             // Before the record: there is no moment in which it exists without its protection.
@@ -507,59 +632,81 @@ impl Repo {
     /// Reads the whole backup again and records the result. Damaged chunks are set aside, so
     /// the next backup that contains the same data stores them again and repairs this one.
     pub fn verify(&self, id: &str, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Report> {
+        self.verify_after(id, None, progress)
+    }
+
+    /// Reads back only what the backup `before` does not have, if that one was good. The result
+    /// says since when the rest was not read.
+    pub fn verify_new(&self, id: &str, before: &str, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Report> {
+        let good = self.verified(before).filter(|v| v.damaged == 0);
+        self.verify_after(id, good.map(|v| (before, v.rest_at.unwrap_or(v.at))), progress)
+    }
+
+    fn verify_after(&self, id: &str, before: Option<(&str, u64)>, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Report> {
         let _lock = self.shared()?;
+        // From there, and not from what is remembered.
+        self.forget();
         let b = self.get(id)?;
         let (mut damage, mut done) = (vec![], 0);
-        let mut seen: HashSet<Id> = HashSet::new();
+        let (mut seen, mut again): (HashSet<Id>, HashSet<Id>) = Default::default();
+        let mut rest_at = None;
+        if let Some((before, at)) = before
+            && let Ok(ids) = self.get(before).and_then(|b| b.disks.iter().map(|d| self.index(d)).collect::<Result<Vec<_>>>())
+        {
+            (seen, rest_at) = (ids.into_iter().flatten().collect(), Some(at));
+        }
         for d in &b.disks {
             let ids = match self.index(d) {
                 Ok(ids) => ids,
+                Err(e) if self.is_away(&e) => return Err(e.context("the repository cannot be read now, so nothing is said of this backup")),
                 Err(_) => {
                     d.index.iter().for_each(|id| self.set_aside(id));
                     damage.push(Damage { disk: d.name.clone(), offset: 0 });
                     continue;
                 }
             };
-            for ((start, end), id) in chunks(d.size).zip(ids) {
-                if id == Id::ZERO || !seen.insert(id) {
-                    continue;
-                }
-                if !self.load(&id).is_ok_and(|data| data.len() as u64 == end - start) {
-                    self.set_aside(&id);
-                    damage.push(Damage { disk: d.name.clone(), offset: start });
-                    seen.remove(&id);
+            let wanted: Vec<((u64, u64), Id)> = chunks(d.size).zip(ids).filter(|(_, id)| *id != Id::ZERO && seen.insert(*id)).collect();
+            self.load_all(&wanted, &mut |(start, end), id, data| {
+                match data {
+                    Err(e) if self.is_away(&e) => return Err(e.context("the repository cannot be read now, so nothing is said of this backup")),
+                    Ok(data) if data.len() as u64 == end - start => {}
+                    _ => {
+                        self.set_aside(&id);
+                        damage.push(Damage { disk: d.name.clone(), offset: start });
+                        again.insert(id);
+                    }
                 }
                 done += end - start;
-                progress(done)?;
-            }
+                progress(done)
+            })?;
+            // Those are counted in each disk that has them.
+            seen.retain(|id| !again.contains(id));
         }
-        let v = Verified { at: now(), damaged: damage.len() as u64 };
+        let v = Verified { at: now(), damaged: damage.len() as u64, rest_at };
         let mut bytes = serde_json::to_vec(&v)?;
         if let Some(k) = &self.keys {
             bytes = k.seal_record("verified", id, &bytes)?;
         }
-        self.write(&self.dir.join("verified").join(format!("{id}.json")), &bytes)?;
+        self.at.write(&format!("verified/{id}.json"), &bytes)?;
         Ok(Report { damage })
     }
 
     /// Only if it is really damaged: `index` fails as a whole, and most of its chunks may be fine.
     fn set_aside(&self, id: &Id) {
-        if self.load(id).is_err() {
-            let _ = fs::rename(self.chunk_path(id), self.dir.join("damaged").join(id.hex()));
+        if self.load(id).is_err_and(|e| !self.is_away(&e)) {
+            self.at.set_aside(&Self::chunk_name(id), &id.hex());
         }
     }
 
     /// Hands over every chunk that is not zero, already checked.
     pub fn restore(&self, disk: &Disk, write: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
         let _lock = self.shared()?;
-        for ((start, end), id) in chunks(disk.size).zip(self.index(disk)?) {
-            if id != Id::ZERO {
-                let data = self.load(&id).with_context(|| format!("{} is damaged at {start}", disk.name))?;
-                ensure!(data.len() as u64 == end - start, "{} is damaged at {start}", disk.name);
-                write(start, &data)?;
-            }
-        }
-        Ok(())
+        let wanted: Vec<((u64, u64), Id)> = chunks(disk.size).zip(self.index(disk)?).filter(|(_, id)| *id != Id::ZERO).collect();
+        self.load_all(&wanted, &mut |(start, end), _, data| {
+            let data = data.with_context(|| format!("{} is damaged at {start}", disk.name))?;
+            ensure!(data.len() as u64 == end - start, "{} is damaged at {start}", disk.name);
+            write(start, &data)
+        })
     }
 
     /// A small file kept as a disk.
@@ -576,28 +723,21 @@ impl Repo {
     /// Deletes the chunks nobody uses and returns the bytes freed, or `None` if the repository
     /// is in use: then nothing is touched and the next cleanup will do it.
     pub fn clean(&self) -> Result<Option<u64>> {
-        let lock = self.lock_file()?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(fs::TryLockError::Error(e)) => return Err(e).context("cannot lock the repository"),
-        }
+        self.present()?;
+        let Some(lock) = self.at.lock(Lock::Clean)? else { return Ok(None) };
         // Before deleting anything: with a single unreadable backup we cannot know what is unused.
         let used = self.referenced(true)?;
         let mut freed = 0;
-        for shard in fs::read_dir(self.dir.join("chunks"))? {
-            for f in fs::read_dir(shard?.path())? {
-                let f = f?;
-                let id = blake3::Hash::from_hex(f.file_name().to_string_lossy().as_bytes()).map(|h| Id(*h.as_bytes()));
-                if id.is_ok_and(|id| !used.contains(&id)) {
-                    freed += f.metadata()?.len();
-                    fs::remove_file(f.path())?;
-                }
+        let stored = self.stored()?;
+        self.at.cleaning()?;
+        for (id, size) in stored {
+            if !used.contains(&id) {
+                lock.check()?;
+                self.at.remove(&Self::chunk_name(&id))?;
+                freed += size;
             }
         }
-        for f in fs::read_dir(self.dir.join("tmp"))? {
-            fs::remove_file(f?.path())?;
-        }
+        self.at.sweep()?;
         self.clean_guards()?;
         Ok(Some(freed))
     }
@@ -613,7 +753,25 @@ impl Repo {
             }
         }
         // One that is missing takes no space.
-        Ok(theirs.difference(&others).filter_map(|id| fs::metadata(self.chunk_path(id)).ok()).map(|m| m.len()).sum())
+        let stored = self.stored()?;
+        Ok(theirs.difference(&others).filter_map(|id| stored.get(id)).sum())
+    }
+
+    /// The chunks that are there and need not be written. Far away also those that an attempt that
+    /// was cut left behind: there they arrive whole or not at all, and sending them again to be told
+    /// that they are there would be sending everything.
+    pub(crate) fn usable(&self) -> Result<HashSet<Id>> {
+        let stored = self.stored()?;
+        if self.far() {
+            return Ok(stored.into_keys().collect());
+        }
+        Ok(self.referenced(false)?.into_iter().filter(|id| stored.contains_key(id)).collect())
+    }
+
+    /// The chunks that have a file, and its size. Much faster than asking one by one over a network.
+    pub(crate) fn stored(&self) -> Result<HashMap<Id, u64>> {
+        let id = |n: &str| blake3::Hash::from_hex(n.as_bytes()).ok().map(|h| Id(*h.as_bytes()));
+        Ok(self.at.list(CHUNKS)?.iter().filter_map(|(n, size)| Some((id(n)?, *size))).collect())
     }
 }
 
@@ -624,20 +782,30 @@ pub(crate) struct Writer<'a> {
     /// For copies: `known` was compared with the files that exist, and the remains of a previous
     /// attempt are used if they read back well.
     pub listed: bool,
-    pub new: Vec<PathBuf>,
+    pub new: Vec<String>,
+    pub batch: u64,
     pub added: u64,
 }
 
+pub(crate) fn batch() -> Result<u64> {
+    Ok(u64::from_le_bytes(random()?))
+}
+
 impl Writer<'_> {
+    /// It is there and may be used. Verification sets the damaged ones aside.
+    fn has(&self, id: &Id) -> Result<bool> {
+        Ok(self.known.contains(id) && (self.listed || self.repo.at.exists(&Repo::chunk_name(id))?))
+    }
+
     pub fn put(&mut self, data: &[u8]) -> Result<Id> {
         let id = self.repo.name(data);
-        let path = self.repo.chunk_path(&id);
-        // It must also be there: verification sets the damaged ones aside.
-        if self.known.contains(&id) && (self.listed || path.is_file()) {
+        let name = Repo::chunk_name(&id);
+        if self.has(&id)? {
             return Ok(id);
         }
-        if self.listed && self.repo.load(&id).is_ok() {
-            self.new.push(path);
+        // Far away they arrive whole or not at all.
+        if self.listed && !self.repo.far() && self.repo.load(&id).is_ok() {
+            self.new.push(name);
             self.known.insert(id);
             return Ok(id);
         }
@@ -647,36 +815,15 @@ impl Writer<'_> {
         if let Some(k) = &self.repo.keys {
             body = k.seal_chunk(&id.0, &body)?;
         }
-        let tmp = self.repo.tmp();
-        fs::write(&tmp, &body)?;
-        // Not its parents: if the drive is gone, they must not appear where it was mounted.
-        match fs::create_dir(path.parent().expect("chunks have a folder")) {
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
-            _ => {}
-        }
-        fs::rename(&tmp, &path)?;
         self.added += body.len() as u64;
-        self.new.push(path);
+        self.repo.at.store(self.batch, &name, body)?;
+        self.new.push(name);
         self.known.insert(id);
         Ok(id)
     }
 
-    /// All the new chunks reach the disk together, which is much faster than one by one.
     pub fn sync(&mut self) -> Result<()> {
-        std::thread::scope(|s| {
-            let jobs: Vec<_> = self
-                .new
-                .chunks(self.new.len().div_ceil(8).max(1))
-                .map(|part| {
-                    s.spawn(move || part.iter().try_for_each(|p| OpenOptions::new().write(true).open(p)?.sync_all()))
-                })
-                .collect();
-            jobs.into_iter().try_for_each(|j| j.join().expect("only does I/O"))
-        })
-        .context("cannot save the backup to disk")?;
-        let dirs: HashSet<_> = self.new.iter().filter_map(|p| p.parent()).collect();
-        dirs.into_iter().try_for_each(sync_dir)?;
-        sync_dir(&self.repo.dir.join("chunks"))?;
+        self.repo.at.settle(self.batch, &self.new)?;
         self.new.clear();
         Ok(())
     }

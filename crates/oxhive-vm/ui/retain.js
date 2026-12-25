@@ -18,13 +18,17 @@ export function keepText(of) {
 }
 export const protectText = (days) => (days ? `, protected for ${plural(days, "day")}` : "");
 
-const readKeep = (f) => Object.fromEntries(KINDS.map(([k]) => [k, Number(f.get(k) || 0)]));
+export const readKeep = (f) => Object.fromEntries(KINDS.map(([k]) => [k, Number(f.get(k) || 0)]));
 const readProtect = (f) => (f.get("protect") ? Number(f.get("protect")) : null);
+
+const count = (keep) => (k, label, unit) => field(label, k, { type: "number", min: 0, max: 1000, required: false, value: keep[k] || "", placeholder: "0" }, unit);
+export function keepFields(of) {
+  const one = count(whole(of));
+  return [one("last", "Keep the newest"), one("daily", "One a day for", "days"), one("weekly", "One a week for", "weeks"), one("monthly", "One a month for", "months"), one("yearly", "One a year for", "years")];
+}
 
 /** The numbers, and below them what they would do to the backups that there are now. */
 function ruleFields(of, protect, previewUrl, nameOf) {
-  const keep = whole(of);
-  const count = (k, label, unit) => field(label, k, { type: "number", min: 0, max: 1000, required: false, value: keep[k] || "", placeholder: "0" }, unit);
   const result = h("div", { class: "preview", role: "status" });
   let turn = 0, timer;
   const look = async () => {
@@ -43,13 +47,12 @@ function ruleFields(of, protect, previewUrl, nameOf) {
     const go = p.items.filter((i) => i.fate === "goes"), stay = p.items.filter((i) => i.fate !== "goes");
     const freed = p.freed === null ? "" : `, which frees ${bytes(p.freed)}`;
     result.replaceChildren(...[
-      h("p", {}, !p.items.length ? "There are no backups yet." : go.length ? h("b", {}, `${plural(go.length, "backup")} of ${p.items.length} would go${freed}.`) : `Nothing would go: the ${p.items.length} there are now stay.`),
+      h("p", {}, !p.items.length ? "There are no backups yet." : go.length ? h("b", {}, `${plural(go.length, "backup")} of ${p.items.length} would go${freed}.`) : `Nothing would go: ${p.items.length === 1 ? "the only one stays" : `the ${p.items.length} there are now stay`}.`),
       go.length > 0 && h("p", { class: "muted" }, "Not when you save, but after the next automatic backup of each machine."),
       list("What would go", go, go.length < 8), list("What stays, and why", stay, false),
     ].filter(Boolean));
   };
-  const box = h("fieldset", { oninput: () => { clearTimeout(timer); timer = setTimeout(look, 250); } },
-    count("last", "Keep the newest"), count("daily", "One a day for", "days"), count("weekly", "One a week for", "weeks"), count("monthly", "One a month for", "months"), count("yearly", "One a year for", "years"));
+  const box = h("fieldset", { oninput: () => { clearTimeout(timer); timer = setTimeout(look, 250); } }, keepFields(of));
   setTimeout(look);
   return [box,
     h("p", { class: "muted" }, "A backup stays if any line wants it. Only verified ones count, only automatic ones go, and days begin at 00:00 UTC."), result,

@@ -23,6 +23,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
 | `oxhive-box` | Runs Linux containers for `oxhive-vm`, with images from registries, volumes, terminals and limits (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
+| `oxhive-far` | Keeps the encrypted backups of other servers, with keys that cannot delete ([README](../crates/oxhive-far/README.md)) | `oxhive-backup` |
 | `oxhive-files` | Reads the files inside a disk without mounting it: ext2 to ext4, XFS, NTFS and FAT, in a process with nothing but a pipe | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
 | `oxhive-advice` | When things run out, what is wasted, what if and what each machine costs. It only reads ([design](ADVICE.md)) | `oxhive-placement` |
@@ -85,7 +86,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Protection | Rules and dates for the backups | By day, week, month and year, for all or for one machine, with a preview; protected until a date that nobody can bring forward, except whoever can write in the folder ([how](PROTECTION.md)) | 4 | Done |
 | Protection | Files inside a backup, restoring over the machine, starting from a backup | Nothing is mounted. What the machine had is kept until somebody decides, and it waits if the repository goes away ([how](PROTECTION.md)) | 4 | Done; not yet tried with a real guest |
 | Protection | Clean room | Says since when the backups look encrypted, and what was not looked at. The chosen one starts without network until a person connects it ([how](PROTECTION.md#clean-room)) | 4 | Done; not yet tried with real ransomware |
-| Protection | Replication to another site | Asynchronous, with a declared maximum lag | 6 | Pending |
+| Protection | Backups in S3 or on another server | Encrypted before leaving, with keys that cannot delete ([how](PROTECTION.md#copies-far-away)) | 6 | In progress: written, not yet tried |
+| Protection | Replication to another site and recovery plans | The maximum loss is declared and measured. Rehearsed without touching production, and never two on the network without a person saying that the other is off ([how](PROTECTION.md#machines-copied-to-another-site)) | 6 | In progress: written, not yet tried |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place; a route without a declared permission is refused | 5 | Done |
 | Administration | Built-in HTTPS | Remote access without a separate proxy; own certificate, reloaded when it changes, or a self-signed one that renews itself | 5 | Done |
 | Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design. Nothing is destroyed without a record; each record is chained to the one before ([what it proves](AUDIT.md)) | 5 | Done; not yet tried with a disk that is really full |
@@ -110,8 +112,6 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 1 | An ISO image that installs Oxhive on an empty server | A few questions (drive, network, password), and the page is open at the end. It shows what it will erase before erasing, can also be answered from a file, and what it installs is updated like any other node |
 | 1 | Linux containers | A machine like the others for whoever uses it: same page, networks, backups and permissions. Unprivileged always; also from OCI images |
 | 1 | Command line, and machines described in a file | One program for everything, with only the public API. The file says what must exist; it shows the difference first, and never deletes by surprise |
-| 1 | Backups in S3 or on another server | Encrypted before leaving, with credentials that cannot delete |
-| 1 | Replication to another site and recovery plans | The maximum loss is declared, and measured. A plan is rehearsed without touching production, and says how long it took |
 | 2 | Change a running machine: processors, memory, disks, cards, ISO image. Remove a disk and attach it again | It says what applies now and what waits for a restart, with nothing lost in between |
 | 2 | Limits, guarantees and shares of processor, memory, disk and network; memory returned by the guest | By purpose (critical, normal, background) with numbers for whoever wants them. A guarantee that cannot be kept is refused |
 | 2 | GPU, PCI and USB devices | Chosen by name and by what they do, with what is lost (migration, snapshots) said before |

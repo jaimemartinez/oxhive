@@ -1,0 +1,27 @@
+[package]
+name = "oxhive-far"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keeps the encrypted backups of other servers, without letting them delete"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+fs4 = { version = "1", default-features = false, features = ["sync"] }
+getrandom = "0.3"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+oxhive-backup = { path = "../oxhive-backup" }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+
+[dev-dependencies]
+blake3 = "1"

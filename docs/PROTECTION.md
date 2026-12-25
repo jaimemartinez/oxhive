@@ -154,8 +154,9 @@ comparison cannot be made, nothing is deleted that time either.
 
 That is written beside the backups, not in the node. So it holds in every node that keeps its backups
 in the same place, also after the machine moves to one of them, and saying in one that it was not an
-attack is enough for all. Copies of the backups in another place carry the mark too. Versions from
-before this do not know it: update every server that shares a place for backups.
+attack is enough for all. The second copy carries the mark too, and a node that keeps its backups
+somewhere else takes it from there when the machine moves to it. Versions from before this do not know
+it: update every server that shares a place for backups.
 
 **Do not count on this alone: a slow or small attack does not stop the rule.** It stops only when,
 since the backup before,
@@ -176,6 +177,111 @@ which nobody can delete them.
 **Start without network** runs any backup as a new machine with its network cards taken away. They
 are kept apart, and nothing gives them back but **Connect to its networks**, on its page, with the
 machine off. Changing its settings does not connect it by the way.
+
+## Copies far away
+
+The second copy can be in S3-compatible storage or in another Oxhive server. It is the same
+repository as in a folder, always encrypted here before it leaves, and the passphrase stays here.
+
+| Usual problem | Here |
+|---|---|
+| The stolen server deletes its copies too | A place in another Oxhive server can be given with a key that only adds: it neither deletes nor replaces a backup. What the key can really do is tried when it is set, and the page shows what was seen |
+| A cut in the middle leaves half a copy that looks whole | The record goes last. What had arrived is used when it goes on |
+| Two servers clean and write at once, without locks in the storage | Each one leaves a mark that says what it does and renews it. One that cannot renew it stops long before the others take it for dead |
+| The copies take the whole connection | A limit in KiB per second, for both directions |
+
+To use another Oxhive server, its administrator chooses **Keep the copies of another server** and
+gives the code that appears to the first one, which pastes it. The server that keeps them cannot
+read them.
+
+What it does not solve:
+
+- With a key that cannot delete, old copies pile up until somebody deletes them on the other side.
+- A lock of the whole bucket (object lock) stops what is written from being deleted. Data that a
+  later backup uses again is not protected for longer, so its date must have room to spare.
+- There is one second place, not several.
+
+## Only what changed
+
+While a machine runs, QEMU notes which parts of its disks are written, and the next backup reads
+only those. Every backup is still complete: the rest is taken from the one before, and any of them
+can be deleted without touching the others.
+
+Elsewhere, notes of this kind have missed changes, and it was known when restoring
+([lesson 9](LESSONS.md)). So the notes are used only while nothing makes them doubtful: with another
+QEMU, another disk, another size or a clock that jumped, everything is read. And every seven days
+everything is read anyway and compared with them. If something changed and had not been noted, the
+notes are never used again with that machine, an alert is raised, and its rule deletes nothing until
+somebody looks.
+
+The notes are in the memory of QEMU: after the machine has been off, the next backup reads
+everything.
+
+## Machines copied to another site
+
+**Copy to the other site** asks for one thing: how many minutes of work may be lost at most, from 2
+minutes to a week. From then on the server takes points of the machine, all its disks at the same
+instant, and sends them to the second place, soon enough for each one to be there in time.
+
+What the page shows is how far behind the copy is: the time since the instant of the last point that
+is **whole there**. One that is on its way does not count. If it goes over the maximum, it says so
+and an alert is raised. The last 12 points of each machine stay, apart from its backups, so they do
+not use up the rule of these.
+
+It is not a mirror: what was done after the last point is lost if the site is lost. Machines
+protected by high availability cannot be copied this way yet. The setting is of the node: if the
+machine moves to another one, it has to be set there. Signs of an attack are not looked for in the
+points.
+
+## Going on in another site
+
+It needs the second place to be another Oxhive server. There, **Machines of other sites** opens the
+copies with their recovery key. Do it before it is needed: on the day of a disaster the key may be in
+the site that is gone.
+
+A plan says which machines, in which order, how long to wait between them, and which network of here
+is each one of there. A machine with a network that the plan does not mention does not start. It can
+be carried out in three ways:
+
+| | What it does | What is lost |
+|---|---|---|
+| **Rehearse** | Starts the machines from their last copies without any network, measures it, and deletes them. Production does not notice | Nothing |
+| **Move here** | The other site shuts each machine down, sends its last changes, and only then it starts here. Those of a step shut down at the same time, the last step first, and the page says which ones it waits for and since when. If one cannot be handed over (its guest has 3 minutes), all go on there | Nothing. They are off meanwhile |
+| **Take over** | For when the other site is gone. They start from their last copies | What they did after them |
+
+A rehearsal says that they start and how long it takes. It does not say that people can reach them.
+
+### Never both at once
+
+Two copies of a machine on the network, with the same addresses and data that go apart, are worse
+than none. So:
+
+- Before a takeover starts anything, the other site has to confirm that it cut the network of its
+  machine. If it does not answer within a minute, nothing starts.
+- If it is known that the other site is off, a person can say so. **That is the one point where a
+  mistake gives two**, and the page says it there.
+- A machine that the other site can start asks before it starts. If the other site cannot be asked,
+  it does not start, and an administrator can start it anyway. A server that comes back after a
+  disaster therefore does not bring back the machines that already went on in the other.
+- Either server may end in the middle of a move. What each one decides is written before it is done,
+  and the next one goes on from there by itself. It does not if the plan was cancelled, if more than
+  an hour went by, or if the server stopped four times with it: what was decided then may not be what
+  is wanted now. The machines that had not been taken yet then go on where they were. If one is
+  left off in both sites, the page names it and has the buttons to go on or to give it back.
+- After a cut, that the other site is off is not taken for true again for a machine that had not
+  been taken yet: it could have started there meanwhile, so its site has to confirm it.
+- If a site cannot give back what it asked for, it says so and goes on trying.
+
+A machine that was already running when both sites lose sight of each other goes on running. If
+somebody says then that its server is off, and it is not, there are two until they see each other
+again; then the first one loses its network.
+
+### Coming back
+
+It is the same way in the opposite direction: the second site copies the machine to the first, and
+the first one asks for it. The first copy is whole. It arrives as a new machine beside the old one,
+which stays off until somebody deletes it. If what was done in the second site does not matter,
+delete the machine there and **give it back**: the first one can start it with what it had.
 
 ## What has not been tried
 

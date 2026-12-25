@@ -21,7 +21,7 @@ const RETRY: Duration = Duration::from_secs(3600);
 
 /// The state of the copies the last time the second repository was seen.
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Known {
+pub(super) struct Known {
     location: PathBuf,
     /// When everything was copied without failures.
     at: Option<u64>,
@@ -60,19 +60,19 @@ impl Drop for Turn<'_> {
 
 #[derive(Default)]
 pub(super) struct Copies {
-    known: Mutex<Known>,
+    pub(super) known: Mutex<Known>,
     /// State of the second repository, reason, free bytes and whether it shares the drive of the first.
-    seen: Mutex<Value>,
+    pub(super) seen: Mutex<Value>,
     copying: Slot,
     bringing: Slot,
-    turn: tokio::sync::Mutex<()>,
+    pub(super) turn: tokio::sync::Mutex<()>,
     pub(super) wake: tokio::sync::Notify,
 }
 
 impl Copies {
     pub(super) fn load(data: &Path, second: Option<&Vault>) -> Self {
         let known: Option<Known> = std::fs::read(data.join("backup-copy.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        let known = known.filter(|k| second.is_some_and(|s| s.dir == k.location)).unwrap_or_default();
+        let known = known.filter(|k| second.is_some_and(|s| s.location() == k.location)).unwrap_or_default();
         Self { known: Mutex::new(known), seen: Mutex::new(json!({ "state": "checking" })), ..Default::default() }
     }
 
@@ -108,7 +108,8 @@ fn copy(from: &Repo, to: &Repo, to_dir: &Path, r: &Running) -> anyhow::Result<Sy
             r.busy.done.store(s.done, Ordering::Relaxed);
             r.busy.total.store(s.total, Ordering::Relaxed);
         }
-        if steps.is_multiple_of(64) {
+        // Far away it is the storage that says when it is full.
+        if !to.far() && steps.is_multiple_of(64) {
             ensure!(free_space(to_dir)? >= RESERVE, "there is not enough free space in the destination: delete old copies there or use a bigger drive");
         }
         steps += 1;
@@ -125,8 +126,13 @@ fn all_copied(s: &Synced) -> Result<()> {
 }
 
 impl Manager {
+    /// The one there is now: somebody can change it at any moment.
+    pub(super) fn second_place(&self) -> Option<Arc<Vault>> {
+        self.second.read().unwrap().clone()
+    }
+
     fn second(&self) -> Result<Arc<Vault>> {
-        self.second.clone().ok_or_else(|| Error::bad("The server has no second repository: give it one with --backup-copy-dir"))
+        self.second_place().ok_or_else(|| Error::bad("There is no second repository yet: choose where to copy the backups in \"Backups\""))
     }
 
     pub(super) fn vault(&self, place: Place) -> Result<Arc<Vault>> {
@@ -139,10 +145,24 @@ impl Manager {
         let (mine, unreadable) = from.list()?;
         let mut k = self.copies.known.lock().unwrap();
         change(&mut k);
-        k.location = self.second.as_ref().map(|s| s.dir.clone()).unwrap_or_default();
+        k.location = self.second_place().map(|s| s.location()).unwrap_or_default();
         k.copied = mine.iter().filter(|l| there.contains(&l.origin)).map(|l| l.backup.id.clone()).collect();
         let Known { failed, copied, .. } = &mut *k;
         failed.retain(|id, _| !copied.contains(id) && (unreadable.contains(id) || mine.iter().any(|l| l.backup.id == *id)));
+        write_atomic(&self.data.join("backup-copy.json"), &serde_json::to_vec(&*k)?)
+    }
+
+    /// One that arrived outside of `copy_backups`, and those that are not here any more.
+    pub(super) fn note_copied(&self, id: &str, gone: &[String]) -> anyhow::Result<()> {
+        let mut k = self.copies.known.lock().unwrap();
+        // Of a new place only this is known. Whoever looks at it finds the rest.
+        let here = self.second_place().map(|s| s.location()).unwrap_or_default();
+        if here != k.location {
+            *k = Known { location: here, ..Default::default() };
+        }
+        k.copied.insert(id.into());
+        k.failed.remove(id);
+        k.copied.retain(|i| !gone.contains(i));
         write_atomic(&self.data.join("backup-copy.json"), &serde_json::to_vec(&*k)?)
     }
 
@@ -154,6 +174,7 @@ impl Manager {
         let (this, r) = (self.clone(), turn.1.clone());
         let done = blocking(move || {
             let (from, to) = (this.first.get()?, second.get()?);
+            this.match_holds(&from, &to)?;
             let done = copy(&from, &to, &second.dir, &r);
             let cancelled = r.busy.cancelled();
             // The drive may be gone by now, and that must not hide the first error.
@@ -176,6 +197,7 @@ impl Manager {
             });
             let done = done?;
             noted?;
+            this.tidy_copies(&from, &to)?;
             Ok(done)
         })
         .await;
@@ -240,7 +262,7 @@ impl Manager {
     // ---- What the interface shows ----
 
     pub(super) fn copy_state(&self, id: &str) -> Value {
-        if self.second.is_none() {
+        if self.second_place().is_none() {
             return Value::Null;
         }
         let k = self.copies.known.lock().unwrap();
@@ -255,10 +277,11 @@ impl Manager {
     pub async fn repositories(self: &Arc<Self>) -> Result<Value> {
         let first = self.first.clone();
         let (state, free, previous) = blocking(move || Ok((first.state(), first.free(), first.previous()))).await?;
-        let copy = self.second.as_ref().map(|s| {
+        let copy = self.second_place().map(|s| {
             let mut v = self.copies.seen.lock().unwrap().clone();
             let k = self.copies.known.lock().unwrap();
-            (v["location"], v["last"], v["error"], v["running"]) = (json!(s.dir), json!(k.at), json!(k.error), json!(progress(&self.copies.copying)));
+            (v["location"], v["last"], v["error"], v["running"]) = (json!(s.location()), json!(k.at), json!(k.error), json!(progress(&self.copies.copying)));
+            v["far"] = self.destination();
             v
         });
         Ok(json!({
@@ -270,7 +293,7 @@ impl Manager {
     /// The backups in the second repository, whoever they belong to.
     pub async fn copies(self: &Arc<Self>) -> Result<Value> {
         let second = self.second()?;
-        let location = second.dir.clone();
+        let location = second.location();
         let (good, unreadable) = blocking(move || second.get()?.list()).await?;
         let items: Vec<Value> = { let o = self.owners(); good.into_iter().map(|l| item(l, &o)).collect() };
         Ok(json!({ "location": location, "unreadable": unreadable, "items": items }))
@@ -297,18 +320,18 @@ impl Manager {
     // ---- In the background ----
 
     /// Whether the second repository can be used now.
-    async fn look_at_second(self: &Arc<Self>) -> bool {
-        let Some(second) = self.second.clone() else { return false };
+    pub(super) async fn look_at_second(self: &Arc<Self>) -> bool {
+        let Some(second) = self.second_place() else { return false };
         let first = self.first.dir.clone();
         let mut look = tokio::task::spawn_blocking(move || {
             let (state, message) = second.state();
-            json!({ "state": state, "message": message, "free": second.free(), "same_drive": same_drive(&first, &second.dir) })
+            json!({ "state": state, "message": message, "free": second.free(), "same_drive": !second.is_far() && same_drive(&first, &second.dir) })
         });
         // A network drive may hang instead of failing. The same thread is waited for, not another.
         let seen = loop {
             match tokio::time::timeout(PATIENCE, &mut look).await {
                 Ok(v) => break v.unwrap_or_else(|_| json!({ "state": "error", "message": "internal failure" })),
-                Err(_) => *self.copies.seen.lock().unwrap() = json!({ "state": "absent", "message": "The drive of the second copy does not answer" }),
+                Err(_) => *self.copies.seen.lock().unwrap() = json!({ "state": "absent", "message": "The second copy does not answer" }),
             }
         };
         let ready = seen["state"] == "ready";
@@ -321,7 +344,7 @@ impl Manager {
         let pending = blocking(move || {
             let from = this.first.get()?;
             if look {
-                let second = this.second.as_ref().context("there is no second repository")?;
+                let second = this.second_place().context("there is no second repository")?;
                 this.refresh_copies(&from, &*second.get()?, |_| {})?;
             }
             let k = this.copies.known.lock().unwrap();
@@ -332,11 +355,17 @@ impl Manager {
 
     /// Copies after each backup, when the drive comes back and, after a failure, every hour.
     pub async fn keep_copies(self: Arc<Self>, tasks: Arc<Tasks>) {
-        if self.second.is_none() {
-            return;
-        }
+        let mut place = None;
         let (mut was_ready, mut woken, mut tried) = (false, false, Instant::now());
         loop {
+            let now = self.second_place().map(|s| s.location());
+            if now != place {
+                (place, was_ready) = (now, false);
+            }
+            if place.is_none() {
+                self.copies.wake.notified().await;
+                continue;
+            }
             let ready = self.look_at_second().await;
             if ready && self.pending_copies(!was_ready).await && (woken || !was_ready || tried.elapsed() >= RETRY) {
                 let this = self.clone();
@@ -351,12 +380,12 @@ impl Manager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
 
     /// The same machines with a server that has these repositories, each with its key.
-    fn serve(lab: &mut Lab, first: Option<&str>, second: bool) {
+    pub fn serve(lab: &mut Lab, first: Option<&str>, second: bool) {
         let key = |name: &str| {
             let f = lab.1.join(format!("{name}.key"));
             if !f.exists() {
@@ -374,7 +403,7 @@ mod tests {
         lab.0 = Manager::with_backups(lab.1.clone(), places, Tools::find(None).unwrap(), vec!["tcg".into()]).unwrap();
     }
 
-    async fn create(m: &Arc<Manager>, place: Place) {
+    pub async fn create(m: &Arc<Manager>, place: Place) {
         let key = m.offer_key(place, "me".into(), false).await.unwrap();
         m.create_repository(place, "me".into(), key, false).await.unwrap();
     }
@@ -393,12 +422,12 @@ mod tests {
         lab.0.stop(100).await.unwrap();
     }
 
-    fn unplug(lab: &Lab, name: &str) {
+    pub fn unplug(lab: &Lab, name: &str) {
         std::fs::rename(lab.1.join(name), lab.1.join("unplugged")).unwrap();
         std::fs::create_dir(lab.1.join(name)).unwrap(); // an empty mount point
     }
 
-    fn plug(lab: &Lab, name: &str) {
+    pub fn plug(lab: &Lab, name: &str) {
         std::fs::remove_dir(lab.1.join(name)).expect("nothing was written where it was mounted");
         std::fs::rename(lab.1.join("unplugged"), lab.1.join(name)).unwrap();
     }

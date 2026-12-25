@@ -80,6 +80,9 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/backups` | Back up machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/backups/cancel` | Cancel the backup of machine `id` | Operator of the machine |  | `204` |
 | `PUT /vms/{id}/backups/policy` | Change how long the backups of machine `id` stay | Administrator of the machine | [OneRule](#onerule) | `202`, a task |
+| `PUT /vms/{id}/replica` | Copy the machine to the place of the second copy all the time, with a limit on how far behind the copy may be. `GET /backups` says how far it is | Administrator of the machine | [ReplicaRule](#replicarule) | `202`, a task |
+| `POST /vms/{id}/start-anyway` | Start a machine that the other site could have, without asking it | Administrator of the machine |  | `202`, a task |
+| `DELETE /vms/{id}/replica` | Stop copying machine `id` to the other site | Administrator of the machine |  | `202`, a task |
 | `POST /vms/{id}/backups/policy/preview` | The same for one machine | Administrator of the machine | [RulePreview](#rulepreview) | `200` |
 | `GET /vms/{id}/looks` | What was found in each good backup of the machine that ransomware would leave, since when, and what was not looked at | Operator of the machine |  | `200` |
 | `POST /vms/{id}/looks` | Look for signs of an attack in the backups of machine `id` | Operator of the machine |  | `202`, a task |
@@ -152,11 +155,29 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /backups/copy` | The second copies of the backups | Viewer of all |  | `200` |
 | `POST /backups/copy` | Copy the backups to the second repository | Operator of all |  | `202`, a task |
 | `POST /backups/copy/cancel` | Cancel the copies | Operator of all |  | `204` |
+| `PUT /backups/copy/place` | Copy the backups to S3-compatible storage or to another server. It is tried first, and the answer says what the key can do there and whether there is a repository already | Administrator, only from the browser | [Destination](#destination) | `200` |
+| `DELETE /backups/copy/place` | Stop copying the backups far away | Administrator, only from the browser |  | `202`, a task |
+| `GET /backups/received` | The servers that keep their backups in this node | Administrator, only from the browser |  | `200` |
+| `POST /backups/received` | Accept the backups of another server. The answer has, only this time, the code to paste there | Administrator, only from the browser | [Sender](#sender) | `200` |
+| `DELETE /backups/received/{name}` | Stop accepting the backups of key `name` | Administrator, only from the browser |  | `204` |
 | `DELETE /backups/copy/{backup}` | Delete the second copy `backup` | Administrator of all |  | `202`, a task |
 | `POST /backups/copy/{backup}/verify` | Verify the second copy `backup` | Operator of all |  | `202`, a task |
 | `POST /backups/copy/{backup}/restore` | Restore the second copy `backup` | Operator of all | [Restore](#restore) | `202`, a task |
 | `POST /backups/key/{place}` | See a new recovery key for the backups (`place`) | Administrator, only from the browser | [NewRepository](#newrepository) | `200` |
 | `PUT /backups/key/{place}` | Create an encrypted repository (`place`) | Administrator, only from the browser | [NewRepository](#newrepository) | `202`, a task |
+
+## Other sites
+
+| Route | | Needs | Sends | Answers |
+|---|---|---|---|---|
+| `GET /sites` | The other servers whose copies are here, their machines and how old the last copy of each is, the plans, and what each run of a plan did | Administrator, only from the browser |  | `200` |
+| `PUT /sites/{name}/key` | Give the recovery key of the copies of another server, so that its machines can start here | Administrator, only from the browser | [SiteKey](#sitekey) | `204` |
+| `DELETE /sites/{name}/key` | Close the copies of site `name` | Administrator, only from the browser |  | `204` |
+| `POST /sites/{name}/machines/{identity}/give-back` | Let the other site start the machine again. Refused while it is a machine here | Administrator, only from the browser |  | `202`, a task |
+| `PUT /plans/{name}` | Which machines of the other site go on here, in what order and with which networks | Administrator, only from the browser | [Plan](#plan) | `204` |
+| `DELETE /plans/{name}` | Delete the plan `name` | Administrator, only from the browser |  | `204` |
+| `POST /plans/{name}/run` | Rehearse the plan without network, move the machines without losing anything, or take them over if the other site is gone | Administrator, only from the browser | [PlanRun](#planrun) | `202`, a task |
+| `POST /plans/{name}/cancel` | Cancel the plan `name` | Administrator, only from the browser |  | `204` |
 
 ## Images
 
@@ -451,6 +472,23 @@ A network card.
 | Field | Type | |
 |---|---|---|
 | `here` | yes or no | Required. The machine stays on this node; otherwise, its copy here is deleted. |
+
+### Destination
+
+Where to copy the backups, as somebody writes it.
+
+| Field | Type | |
+|---|---|---|
+| `url` | text | Required. With `https://`, or `http://` in a network that nobody else can touch. |
+| `bucket` | text | Required. |
+| `folder` | text | Inside the bucket, so that several servers can share it. |
+| `region` | text or null |  |
+| `key` | text or null | Without it, the ones that it has now, while the address and the bucket are the same. |
+| `secret` | text or null |  |
+| `limit` | number or null | KiB each second; null for all that there is. |
+| `ca` | text or null | Certificate of that server, in PEM, if no known authority signed it. |
+| `opens` | text or null | Passphrase or recovery key of the repository that is already there. |
+| `keep` | [Keep](#keep) or null | How many copies stay of what is deleted here; null keeps all of them. |
 
 ### Edit
 
@@ -787,6 +825,29 @@ What one machine does differently.
 | `fingerprint` | text | Required. SHA-256 of its certificate, in hexadecimal: this is its identity. |
 | `address` | text or null | Where it listens. Without one it can send machines to this node but not receive them. |
 
+### Plan
+
+| Field | Type | |
+|---|---|---|
+| `site` | text | Required. |
+| `steps` | list of [PlanStep](#planstep) | Required. |
+| `networks` | for each text, text | Networks of there, and which ones they are here. Empty is no network. |
+
+### PlanRun
+
+| Field | Type | |
+|---|---|---|
+| `way` | [Way](#way) | Required. |
+| `other_is_off` | yes or no | Somebody knows that the machines are not running there. Only to take them. |
+
+### PlanStep
+
+| Field | Type | |
+|---|---|---|
+| `machines` | list of text | Required. Identities of the machines, which start one after another. |
+| `wait_seconds` | number | Before the next step. |
+| `wait_guest` | yes or no | Wait also until their guests answer. |
+
 ### Pointer
 
 - `tablet`: Knows where it is, over USB.
@@ -867,6 +928,13 @@ Over the machine that it was made from.
 | Field | Type | |
 |---|---|---|
 | `range` | text | Required. `hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now. |
+
+### ReplicaRule
+
+| Field | Type | |
+|---|---|---|
+| `max_lag_minutes` | number | Required. How far behind the copy may be, at most. |
+| `hands_over` | yes or no | The other site can ask for the machine: then it shuts down here, sends its last changes and does not start here again. |
 
 ### Reread
 
@@ -950,6 +1018,18 @@ What a machine is seen and used with. Without it, what machines had before it co
 | `tools` | yes or no | Required. A port for the tools that systems have for the clipboard and the size of the screen. |
 | `sound` | yes or no | Required. A sound card, heard in the page by whoever asks. |
 
+### Sender
+
+Another server that will send its backups here.
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. Its folder: lowercase letters, digits and hyphens. |
+| `deletes` | yes or no | It may delete and replace too. Without it, nobody destroys from there what is already here. |
+| `most_gib` | number or null |  |
+| `address` | text or null | Name or address by which that server finds this node. Without it, the last one. |
+| `port` | number or null |  |
+
 ### Settings
 
 The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).
@@ -1005,6 +1085,12 @@ What a person may change.
 | `target` | text | Required. |
 | `minutes` | number | Required. |
 | `reason` | text |  |
+
+### SiteKey
+
+| Field | Type | |
+|---|---|---|
+| `secret` | text | Required. The recovery key or the passphrase of its copies. |
 
 ### Source
 
@@ -1087,3 +1173,9 @@ What a person may change.
 - `standard`: Any system shows something with it.
 - `virtio`: Takes the size of the window. Linux has its driver; Windows, in the VirtIO disc.
 - `cirrus`: For systems older than 2000.
+
+### Way
+
+- `rehearse`
+- `move`
+- `take`

@@ -2,7 +2,6 @@
 
 use crate::repo::{Backup, CHUNK, Id, Repo, chunks};
 use anyhow::{Context, Result, ensure};
-use std::fs::File;
 use std::sync::{Arc, Mutex};
 
 /// Pieces that are kept in memory for each disk.
@@ -16,7 +15,7 @@ pub struct Reader {
     /// The last ones, the most recent at the end.
     kept: Mutex<Vec<(usize, Arc<Vec<u8>>)>>,
     /// Nothing that is being read is cleaned meanwhile.
-    _lock: File,
+    _lock: Box<dyn crate::place::Held>,
 }
 
 impl Reader {

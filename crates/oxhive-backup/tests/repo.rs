@@ -35,7 +35,7 @@ fn known_empty_areas_are_not_read() {
     // The second range does not cover its chunk, so that one must be read.
     let zeros = vec![(0, 2 * c), (3 * c, 4 * c - 1)];
     let mut asked = vec![];
-    let s = Source { name: "x".into(), size: 4 * c, zeros, read: Box::new(|at, b| { asked.push(at); b.fill(1); Ok(()) }) };
+    let s = Source { name: "x".into(), size: 4 * c, zeros, base: None, read: Box::new(|at, b| { asked.push(at); b.fill(1); Ok(()) }) };
     assert_eq!(s.data(), 2 * c);
     let b = r.create(meta(), vec![s], &mut |_| Ok(())).unwrap();
     assert_eq!(asked, [2 * c, 3 * c]);
@@ -453,4 +453,67 @@ fn speed() {
         verify(&r, &b.id);
     }
     println!("{:.1} ms for each backup of 6 MiB, read back", start.elapsed().as_secs_f64() * 1000.0 / 60.0);
+}
+
+/// The same as reading everything, reading only what changed; and what was not noted is found.
+#[test]
+fn only_what_changed_is_read() {
+    use oxhive_backup::{Base, Untold};
+    let d = Dir::new("changed");
+    let r = open(&d.0);
+    let mut data = noise(20, 1);
+    data[5 * CHUNK..8 * CHUNK].fill(0);
+    data.extend([9; 700]);
+    let first = save(&r, &data);
+    verify(&r, &first.id);
+    data[2 * CHUNK + 5..2 * CHUNK + 9].fill(1);
+    data[6 * CHUNK..6 * CHUNK + 4].fill(2);
+    data[10 * CHUNK..12 * CHUNK].fill(0);
+    let changed = vec![(2 * CHUNK as u64, 2 * CHUNK as u64 + 65536), (6 * CHUNK as u64, 6 * CHUNK as u64 + 512), (10 * CHUNK as u64, 12 * CHUNK as u64)];
+    let mut asked = vec![];
+    let from = |changed: &[(u64, u64)], check, asked: &mut Vec<u64>| {
+        let source = Source {
+            name: "disk-0".into(),
+            size: data.len() as u64,
+            zeros: vec![],
+            base: Some(Base { disk: first.disks[0].clone(), changed: changed.to_vec(), check }),
+            read: Box::new(|at, b| { asked.push(at / CHUNK as u64); b.copy_from_slice(&data[at as usize..at as usize + b.len()]); Ok(()) }),
+        };
+        r.create(meta(), vec![source], &mut |_| Ok(()))
+    };
+    let b = from(&changed, false, &mut asked).unwrap();
+    assert_eq!(asked, [2, 6, 10, 11]);
+    // As when the image says where it has nothing: that is not data that it has.
+    let empty = |at: usize| ((at * CHUNK) as u64, ((at + 1) * CHUNK) as u64);
+    let whole = r.create(meta(), vec![Source { zeros: vec![empty(5), empty(7)], ..source(&data) }], &mut |_| Ok(())).unwrap();
+    let pieces = |b: &oxhive_backup::Backup| serde_json::to_value(&b.disks[0]).unwrap();
+    assert_eq!((pieces(&b), b.read), (pieces(&whole), whole.read));
+    assert_eq!(r.read_all(&b.disks[0]).unwrap(), data);
+    r.verify_new(&b.id, &first.id, &mut |_| Ok(())).unwrap();
+    let v = r.list().unwrap().0.into_iter().find(|l| l.backup.id == b.id).unwrap().verified.unwrap();
+    assert!(v.damaged == 0 && v.rest_at.is_some());
+    // Reading everything to check it.
+    asked.clear();
+    from(&changed, true, &mut asked).unwrap();
+    assert_eq!(asked.len(), 21);
+    let e = from(&changed[1..], true, &mut asked).unwrap_err();
+    assert_eq!(e.downcast_ref::<Untold>().unwrap().at, 2 * CHUNK as u64);
+    // A chunk that is damaged is read again, although it did not change.
+    // All of them, also the small ones, but not the lists of which ones there are.
+    let lists: Vec<String> = r.list().unwrap().0.iter().flat_map(|l| serde_json::to_value(&l.backup.disks[0]).unwrap()["index"].as_array().unwrap().clone()).map(|i| i.as_str().unwrap().into()).collect();
+    let data_of = d.chunks().into_iter().filter(|p| !lists.iter().any(|l| p.ends_with(l)));
+    assert_eq!(data_of.map(|f| flip(&f, 50)).count(), 18 + 2);
+    assert!(verify(&r, &first.id) > 0);
+    asked.clear();
+    let b = from(&changed, false, &mut asked).unwrap();
+    assert!(asked.len() > 4);
+    // What only other backups have was not looked at, so it was taken for good. Reading back the
+    // new one finds it, never says that it is good, and the next one is whole.
+    assert_eq!(r.verify_new(&b.id, &first.id, &mut |_| Ok(())).unwrap().damage.len(), 2);
+    assert_eq!(r.list().unwrap().0.into_iter().find(|l| l.backup.id == b.id).unwrap().verified.unwrap().damaged, 2);
+    let c = from(&changed, false, &mut asked).unwrap();
+    assert_eq!(r.verify_new(&c.id, &b.id, &mut |_| Ok(())).unwrap().damage.len(), 0);
+    for b in [b, c] {
+        assert_eq!((verify(&r, &b.id), r.read_all(&b.disks[0]).unwrap() == data), (0, true));
+    }
 }

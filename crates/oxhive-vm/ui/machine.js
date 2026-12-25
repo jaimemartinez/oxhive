@@ -13,6 +13,7 @@ import { systemLines } from "./guest.js";
 import { guestLines } from "./templates.js";
 import { canMove, cure, diskMoveProgress, diskPlace, moveDisk, readyStorage } from "./storage.js";
 import { confinementLines, securityLines, snapshotNote } from "./security.js";
+import { awayNote, awayText, editReplica, lagState } from "./replicas.js";
 import { backupMenu, checked, claim, earlierBackups, ownBackups, progress, unknownBackups } from "./backups.js";
 import { isolatedNotes } from "./looks.js";
 import { restoredKey, restoredNotes } from "./putback.js";
@@ -28,6 +29,8 @@ function restPanel(S, url) {
   const by = (t) => `by ${t.user}, ${date(t.ended)}`;
   function why(vm, t) {
     if (vm.template) return ["It is a template", "It does not start: new machines are made from it."];
+    const away = awayText(S, vm.id);
+    if (away) return ["Off in this site", away];
     if (waiting(vm)) return ["It starts by itself soon", "Its turn in the automatic start has not come yet."];
     if (t?.state === "error" && ["start", "restart"].includes(t.action)) return ["It could not start", t.message];
     if (t?.action === "shut down") return ["Shut down", `Asked for ${by(t)}.`];
@@ -39,7 +42,7 @@ function restPanel(S, url) {
   }
   return { el, update(vm) {
     const t = S.tasks.find((x) => x.vm === vm.id && x.ended && ["start", "restart", "resume", "shut down", "force stop"].includes(x.action));
-    const last = ownBackups(vm)[0], doubt = unknownBackups(vm).length;
+    const last = ownBackups(vm).find((b) => !b.point), doubt = unknownBackups(vm).length;
     // When it was last measured says when it was on, also if nobody remembers why it stopped.
     const run = `${vm.id} ${t?.id}`;
     if (asked !== run) { asked = run; (async () => { for (const r of ["day", "year"]) { const d = await api(`${url}/metrics?range=${r}`), i = d.series?.cpu?.average.findLastIndex((v) => v !== null) ?? -1; if (i >= 0) { seen = { at: d.from + i * d.step, rough: d.step > 3600 }; key = ""; return; } } seen = false; key = ""; })().catch(() => {}); }
@@ -136,8 +139,8 @@ export function vmPage(S, id, show) {
   }
 
   function drawCopies(vm) {
-    const mine = ownBackups(vm), doubt = unknownBackups(vm).length, before = earlierBackups(vm).length, b = vm.backup;
-    const key = JSON.stringify([b, mine.map((x) => [x.id, x.verified, x.trial?.outcome, x.copy, x.protected_until, x.kept_because]), doubt, before, vm.disks.length]);
+    const mine = ownBackups(vm).filter((x) => !x.point), copied = S.backups.replicas?.[id], place = S.backups.repositories?.copy, doubt = unknownBackups(vm).length, before = earlierBackups(vm).length, b = vm.backup;
+    const key = JSON.stringify([b, S.backups.away?.[id], vm.status, copied, place?.location, mine.map((x) => [x.id, x.verified, x.trial?.outcome, x.copy, x.protected_until, x.kept_because]), doubt, before, vm.disks.length]);
     if (key === copiesKey) return;
     const focused = copies.contains(document.activeElement);
     copiesKey = key;
@@ -147,6 +150,8 @@ export function vmPage(S, id, show) {
       mine.length ? h("ul", {}, mine.slice(0, 6).map((c) => h("li", {}, h("span", { class: "grow" }, date(c.created), h("small", {}, checked(c))), menuButton(() => backupMenu(c, S), `Actions for ${c.id}`))))
         : b || doubt ? "" : h("p", { class: "muted" }, "None yet"),
       mine.length > 6 ? h("p", {}, h("a", { href: `${S.link}/backups` }, `All ${mine.length}`)) : "",
+      !copied?.there && (copied || place) ? h("p", {}, copied ? lagState(copied) : "Not copied to the other site all the time", " ", everywhere("administrator") && reached(S) && btn(copied ? "Change…" : "Copy it…", () => editReplica(S, id, vm.settings.name), "plain")) : "",
+      awayNote(S, id, vm),
       doubt ? h("p", { class: "muted" }, `${doubt}${mine.length ? " more" : ""} may be of an earlier machine ${id}. `, everywhere("administrator") && reached(S) && btn("Say whose they are…", () => claim(vm), "plain")) : "",
       before ? h("p", { class: "muted" }, h("a", { href: `${S.link}/backups` }, `${before} of another machine ${id}`)) : "");
     if (focused) copies.querySelector("button")?.focus();

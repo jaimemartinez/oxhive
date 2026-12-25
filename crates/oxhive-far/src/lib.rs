@@ -1,0 +1,178 @@
+//! Keeps the backups of other servers. It speaks the part of S3 that a repository needs, so the
+//! servers do the same with this as with any storage, and each key may have the right to add
+//! without that of deleting. What arrives is encrypted: here nobody can read it.
+
+mod keys;
+mod shelf;
+pub mod tls;
+
+pub use keys::{Address, Key, Keys, May, code};
+pub use shelf::Shelf;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use oxhive_backup::s3::{Signed, query as signed_query, sha256, sign, stamp, unstamp};
+use shelf::Refusal;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The largest object that a repository has is a little over 1 MiB. There is some room.
+const MOST: usize = 65 << 20;
+const PAGE: usize = 1000;
+/// What S3 allows between the two clocks.
+const SKEW: u64 = 15 * 60;
+
+pub struct Far {
+    pub keys: Keys,
+    /// Requests with a body at the same time, for the memory.
+    pub turns: tokio::sync::Semaphore,
+}
+
+impl Far {
+    pub fn new(keys: Keys) -> Arc<Self> {
+        Arc::new(Self { keys, turns: tokio::sync::Semaphore::new(32) })
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+struct Failure(StatusCode, &'static str);
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        (self.0, [(header::CONTENT_TYPE, "application/xml")], format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{}</Code></Error>", self.1)).into_response()
+    }
+}
+
+const DENIED: Failure = Failure(StatusCode::FORBIDDEN, "AccessDenied");
+const BAD: Failure = Failure(StatusCode::BAD_REQUEST, "InvalidRequest");
+
+impl From<Refusal> for Failure {
+    fn from(r: Refusal) -> Self {
+        match r {
+            Refusal::Missing => Failure(StatusCode::NOT_FOUND, "NoSuchKey"),
+            Refusal::Exists => Failure(StatusCode::PRECONDITION_FAILED, "PreconditionFailed"),
+            Refusal::Denied => DENIED,
+            Refusal::Name => Failure(StatusCode::BAD_REQUEST, "InvalidArgument"),
+            Refusal::Full => Failure(StatusCode::INSUFFICIENT_STORAGE, "InsufficientStorage"),
+            Refusal::Io(e) => {
+                eprintln!("Error: {e}");
+                Failure(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+            }
+        }
+    }
+}
+
+/// Without `%`, or nothing if it is not text.
+fn decode(s: &str) -> Option<String> {
+    let mut out = vec![];
+    let mut b = s.bytes();
+    while let Some(c) = b.next() {
+        out.push(if c == b'%' { u8::from_str_radix(std::str::from_utf8(&[b.next()?, b.next()?]).ok()?, 16).ok()? } else { c });
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Takes the same time whatever they are.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name)?.to_str().ok()
+}
+
+/// Whose key signed the request, and the hash that the body must have.
+fn signer(far: &Far, method: &Method, path: &str, query: &[(String, String)], h: &HeaderMap) -> Result<(Key, String), Failure> {
+    let find = || {
+        let (mut credential, mut names, mut signature) = (None, None, None);
+        for part in header(h, "authorization")?.strip_prefix("AWS4-HMAC-SHA256 ")?.split(',') {
+            let (k, v) = part.trim().split_once('=')?;
+            *match k { "Credential" => &mut credential, "SignedHeaders" => &mut names, "Signature" => &mut signature, _ => return None } = Some(v);
+        }
+        let c: Vec<&str> = credential?.split('/').collect();
+        let [key, day, region, "s3", "aws4_request"] = c[..] else { return None };
+        let (at, hash) = (header(h, "x-amz-date")?, header(h, "x-amz-content-sha256")?);
+        let names: Vec<&str> = names?.split(';').collect();
+        // Everything that changes the meaning has to be signed.
+        let must = ["host", "x-amz-content-sha256", "x-amz-date"];
+        if !must.iter().all(|m| names.contains(m)) || h.contains_key("if-none-match") && !names.contains(&"if-none-match") || !at.starts_with(day) || day.len() != 8 {
+            return None;
+        }
+        let headers = names.iter().map(|n| Some((n.to_string(), header(h, n)?.to_string()))).collect::<Option<Vec<_>>>()?;
+        let k = far.keys.find(key)?;
+        let pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (&**k, &**v)).collect();
+        let good = sign(&k.secret, region, at, &Signed { method: method.as_str(), path, query: &signed_query(&pairs), headers: &headers, hash });
+        same(&good, signature?).then(|| (k, hash.to_string(), unstamp(at)))
+    };
+    let (key, hash, at) = find().ok_or(Failure(StatusCode::FORBIDDEN, "SignatureDoesNotMatch"))?;
+    if at.is_none_or(|t| t.abs_diff(now()) > SKEW) {
+        return Err(Failure(StatusCode::FORBIDDEN, "RequestTimeTooSkewed"));
+    }
+    Ok((key, hash))
+}
+
+async fn work<T: Send + 'static>(f: impl FnOnce() -> Result<T, Refusal> + Send + 'static) -> Result<T, Failure> {
+    Ok(tokio::task::spawn_blocking(f).await.map_err(|_| Failure(StatusCode::INTERNAL_SERVER_ERROR, "InternalError"))??)
+}
+
+async fn answer(far: &Far, req: Request) -> Result<Response, Failure> {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path().to_string();
+    let query: Vec<(String, String)> = parts.uri.query().unwrap_or("").split('&').filter(|p| !p.is_empty())
+        .map(|p| { let (k, v) = p.split_once('=').unwrap_or((p, "")); Some((decode(k)?, decode(v)?)) }).collect::<Option<_>>().ok_or(BAD)?;
+    // Before anything is read: without a key nobody takes our memory.
+    let (key, hash) = signer(far, &parts.method, &path, &query, &parts.headers)?;
+    let _turn = far.turns.acquire().await.map_err(|_| BAD)?;
+    let body = tokio::time::timeout(Duration::from_secs(300), to_bytes(body, MOST)).await.map_err(|_| Failure(StatusCode::REQUEST_TIMEOUT, "RequestTimeout"))?.map_err(|_| BAD)?;
+    if sha256(&body) != hash {
+        return Err(Failure(StatusCode::BAD_REQUEST, "XAmzContentSHA256Mismatch"));
+    }
+    let path = decode(&path).ok_or(BAD)?;
+    let (bucket, name) = path.trim_start_matches('/').split_once('/').unwrap_or((path.trim_start_matches('/'), ""));
+    if bucket != key.bucket {
+        return Err(DENIED);
+    }
+    let shelf = far.keys.shelf(&key);
+    let name = name.to_string();
+    let get = |k: &str| query.iter().find(|q| q.0 == k).map(|q| q.1.clone());
+    let ok = |s: StatusCode| s.into_response();
+    match parts.method {
+        Method::GET if name.is_empty() => {
+            if get("list-type").as_deref() != Some("2") {
+                return Err(Failure(StatusCode::NOT_IMPLEMENTED, "NotImplemented"));
+            }
+            let (prefix, after) = (get("prefix").unwrap_or_default(), get("continuation-token"));
+            let (found, more) = work(move || shelf.list(&prefix, after.as_deref(), PAGE)).await?;
+            let mut out = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>{more}</IsTruncated>");
+            if more && let Some(last) = found.last() {
+                out += &format!("<NextContinuationToken>{}</NextContinuationToken>", last.name);
+            }
+            // The names only have characters that mean nothing in XML.
+            for f in found {
+                let t = stamp(f.modified);
+                let t = format!("{}-{}-{}T{}:{}:{}.000Z", &t[..4], &t[4..6], &t[6..8], &t[9..11], &t[11..13], &t[13..15]);
+                out += &format!("<Contents><Key>{}</Key><LastModified>{t}</LastModified><Size>{}</Size></Contents>", f.name, f.size);
+            }
+            Ok(([(header::CONTENT_TYPE, "application/xml")], out + "</ListBucketResult>").into_response())
+        }
+        Method::GET => Ok(Body::from(work(move || shelf.read(&name)).await?).into_response()),
+        Method::HEAD => work(move || shelf.has(&name)).await.map(|()| ok(StatusCode::OK)),
+        Method::PUT => {
+            let new = parts.headers.contains_key("if-none-match");
+            work(move || shelf.write(&name, &body, new)).await.map(|()| ok(StatusCode::OK))
+        }
+        Method::DELETE => work(move || shelf.delete(&name)).await.map(|()| ok(StatusCode::NO_CONTENT)),
+        _ => Err(Failure(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed")),
+    }
+}
+
+pub async fn handle(State(far): State<Arc<Far>>, req: Request) -> Response {
+    let mut res = answer(&far, req).await.unwrap_or_else(IntoResponse::into_response);
+    res.headers_mut().insert(header::SERVER, HeaderValue::from_static("oxhive-far"));
+    res
+}

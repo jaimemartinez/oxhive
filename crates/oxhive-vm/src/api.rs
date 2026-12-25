@@ -7,7 +7,7 @@ use crate::auth::{Auth, Login, SESSION_SECS};
 use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
-use crate::manager::{Download, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
+use crate::manager::{Destination, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
@@ -123,6 +123,14 @@ pub fn router(app: App) -> Router {
         .route("/at/{node}/{*path}", get(remote::proxy).post(remote::proxy).put(remote::proxy).delete(remote::proxy))
         .route("/moves/{id}/decide", post(decide_move))
         .route("/vms/{id}/backups/policy", put(own_rule))
+        .route("/vms/{id}/start-anyway", post(async |State(a): State<App>, Path(id): Path<u32>| a.run("start without asking the other site", Some(id), move |m| async move { m.start_anyway(id).await })))
+        .route("/sites", get(async |State(a): State<App>| a.manager.sites_page().await.map(Json)))
+        .route("/sites/{name}/key", put(open_site).delete(close_site))
+        .route("/sites/{name}/machines/{identity}/give-back", post(async |State(a): State<App>, Path((site, i)): Path<(String, String)>| a.run("give a machine back to its site", None, move |m| async move { m.give_back(site, i).await })))
+        .route("/plans/{name}", put(async |State(a): State<App>, Path(name): Path<String>, Json(p): Json<Plan>| a.manager.set_plan(&name, Some(p)).map(|_| StatusCode::NO_CONTENT)).delete(async |State(a): State<App>, Path(name): Path<String>| a.manager.set_plan(&name, None).map(|_| StatusCode::NO_CONTENT)))
+        .route("/plans/{name}/run", post(async |State(a): State<App>, Path(name): Path<String>, Json(how): Json<PlanRun>| a.run(&format!("carry out the plan {name}"), None, move |m| async move { m.run_plan(name, how).await })))
+        .route("/plans/{name}/cancel", post(async |State(a): State<App>, Path(_): Path<String>| a.manager.cancel_plan().map(|_| StatusCode::NO_CONTENT)))
+        .route("/vms/{id}/replica", put(set_replica).delete(stop_replica))
         .route("/vms/{id}/backups/policy/preview", post(preview_own_rule))
         .route("/backups", get(users_api::backups))
         .route("/backups/policy", put(backup_policy))
@@ -150,6 +158,9 @@ pub fn router(app: App) -> Router {
         .route("/backups/previous", post(bring_backups).delete(leave_previous))
         .route("/backups/copy", get(async |State(a): State<App>| a.manager.copies().await.map(Json)).post(copy_backups))
         .route("/backups/copy/cancel", post(async |State(a): State<App>| a.manager.cancel_copies().map(|_| StatusCode::NO_CONTENT)))
+        .route("/backups/copy/place", put(set_destination).delete(forget_destination))
+        .route("/backups/received", get(async |State(a): State<App>| a.manager.senders().await.map(Json)).post(async |State(a): State<App>, Json(s): Json<Sender>| a.manager.add_sender(s).map(Json)))
+        .route("/backups/received/{name}", delete(async |State(a): State<App>, Path(key): Path<String>| a.manager.remove_sender(&key).map(|_| StatusCode::NO_CONTENT)))
         .route("/backups/copy/{backup}", delete(delete_copy))
         .route("/backups/copy/{backup}/verify", post(verify_copy))
         .route("/backups/copy/{backup}/restore", post(restore_copy))
@@ -233,6 +244,9 @@ pub fn router(app: App) -> Router {
         .route("/files.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/files.js"))))
         .route("/putback.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/putback.js"))))
         .route("/looks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/looks.js"))))
+        .route("/sites.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/sites.js"))))
+        .route("/replicas.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/replicas.js"))))
+        .route("/far.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/far.js"))))
         .route("/retain.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/retain.js"))))
         .route("/backups.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/backups.js"))))
         .route("/console.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/console.js"))))
@@ -515,6 +529,14 @@ async fn copy_backups(State(app): State<App>) -> Accepted {
     app.run("copy backups to the second repository", None, |m| async move { m.copy_backups().await })
 }
 
+async fn set_destination(State(app): State<App>, Json(d): Json<Destination>) -> Result<Json<Value>> {
+    app.manager.set_destination(d).await.map(Json)
+}
+
+async fn forget_destination(State(app): State<App>) -> Accepted {
+    app.run("stop copying the backups far away", None, |m| async move { m.forget_destination() })
+}
+
 async fn verify_copy(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
     app.run(&format!("verify second copy {backup}"), None, |m| async move { m.verify_backup(Place::Copy, backup).await })
 }
@@ -567,6 +589,29 @@ struct OneRule {
 
 async fn own_rule(State(app): State<App>, Path(id): Path<u32>, Json(b): Json<OneRule>) -> Accepted {
     app.run("change how long the backups stay", Some(id), |m| async move { m.set_own_rule(id, b.rule) })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteKey {
+    /// The recovery key or the passphrase of its copies.
+    secret: String,
+}
+
+async fn open_site(State(app): State<App>, Path(name): Path<String>, Json(k): Json<SiteKey>) -> Result<StatusCode> {
+    app.manager.open_site(name, k.secret).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn close_site(State(app): State<App>, Path(name): Path<String>) -> Result<StatusCode> {
+    app.manager.close_site(name).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn set_replica(State(app): State<App>, Path(id): Path<u32>, Json(r): Json<ReplicaRule>) -> Accepted {
+    app.run("copy to the other site all the time", Some(id), move |m| async move { m.set_replica(id, Some(r)).await })
+}
+
+async fn stop_replica(State(app): State<App>, Path(id): Path<u32>) -> Accepted {
+    app.run("stop copying to the other site", Some(id), move |m| async move { m.set_replica(id, None).await })
 }
 
 /// Nothing is changed by asking.

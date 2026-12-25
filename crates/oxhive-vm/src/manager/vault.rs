@@ -2,9 +2,12 @@
 //! its own when its drive is not there.
 
 use super::*;
+use super::far_place;
 use anyhow::{bail, ensure};
 use oxhive_backup::{Cost, RecoveryKey, Repo, Secret};
 
+/// How long what was seen far away is taken for what there is.
+const SEEN: Duration = Duration::from_secs(45);
 const FORMAT: &str = "format.json";
 /// Time to print or write down a recovery key before typing it back.
 const OFFER: Duration = Duration::from_secs(1800);
@@ -33,7 +36,11 @@ struct Offer {
 }
 
 pub(super) struct Vault {
+    /// A folder, or the file that says how to reach a place far away.
     pub(super) dir: PathBuf,
+    /// For people, of a place far away.
+    far: Option<String>,
+    seen: Mutex<Option<(Instant, Vec<u8>)>>,
     key_file: Option<PathBuf>,
     /// Folders where the key must not be.
     repos: Vec<PathBuf>,
@@ -72,21 +79,89 @@ pub(super) fn same_drive(a: &Path, b: &Path) -> bool {
 impl Vault {
     /// The first repository and, if there is one, the second.
     pub fn both(data: &Path, p: Places) -> anyhow::Result<(Arc<Self>, Option<Arc<Self>>)> {
+        let saved = if p.second.is_none() { far_place::saved(data) } else { None };
         let repos: Vec<PathBuf> = [Some(&p.first), p.second.as_ref().map(|s| &s.0)].into_iter().flatten().cloned().collect();
         if let [a, b] = &repos[..] {
             ensure!(!a.starts_with(b) && !b.starts_with(a), "the second copy of the backups needs a folder apart from the first, better on another drive");
         }
         let new = |dir, key_file, mark, previous| {
             let previous = Option::map(previous, |f: &str| data.join(f));
-            Arc::new(Self { dir, key_file, repos: repos.clone(), mark: data.join(mark), previous, open: Default::default(), offer: Default::default() })
+            Arc::new(Self { dir, far: None, seen: Default::default(), key_file, repos: repos.clone(), mark: data.join(mark), previous, open: Default::default(), offer: Default::default() })
         };
         let first = new(p.first, p.first_key, "backup-location", Some("backup-previous"));
-        Ok((first, p.second.map(|(dir, key)| new(dir, Some(key), "backup-copy-location", None))))
+        let second = p.second.map(|(dir, key)| new(dir, Some(key), "backup-copy-location", None));
+        Ok((first, second.or_else(|| saved.map(|s| Self::far_away(data, s)))))
+    }
+
+    pub(super) fn far_away(data: &Path, s: far_place::Saved) -> Arc<Self> {
+        Arc::new(Self {
+            repos: vec![s.file.clone()],
+            dir: s.file,
+            far: Some(s.name),
+            seen: Default::default(),
+            key_file: Some(s.key_file),
+            mark: data.join("backup-copy-location"),
+            previous: None,
+            open: Default::default(),
+            offer: Default::default(),
+        })
+    }
+
+    /// The repository of another server that is kept in this one.
+    pub(super) fn site(data: &Path, name: &str, dir: PathBuf, key_file: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            repos: vec![dir.clone()],
+            dir,
+            far: None,
+            seen: Default::default(),
+            key_file: Some(key_file),
+            mark: data.join(format!("site-{name}-location")),
+            previous: None,
+            open: Default::default(),
+            offer: Default::default(),
+        })
+    }
+
+    /// What tells it apart from others, also for people.
+    pub(super) fn location(&self) -> PathBuf {
+        self.far.as_ref().map_or_else(|| self.dir.clone(), PathBuf::from)
+    }
+
+    pub(super) fn is_far(&self) -> bool {
+        self.far.is_some()
+    }
+
+    fn header(&self) -> std::io::Result<Vec<u8>> {
+        if self.far.is_none() {
+            return std::fs::read(self.dir.join(FORMAT));
+        }
+        let mut seen = self.seen.lock().unwrap();
+        if let Some((at, b)) = &*seen
+            && at.elapsed() < SEEN
+        {
+            return Ok(b.clone());
+        }
+        *seen = None;
+        let b = Repo::header(&self.dir)?;
+        *seen = Some((Instant::now(), b.clone()));
+        Ok(b)
+    }
+
+    /// An error if the place cannot be reached: that is not the same as having nothing.
+    fn has_repo(&self) -> anyhow::Result<bool> {
+        if self.far.is_none() {
+            return Ok(has_repo(&self.dir));
+        }
+        match self.header() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => bail!("{} cannot be used now: {e}", self.location().display()),
+        }
     }
 
     /// It existed here the last time we looked.
     fn known(&self) -> bool {
-        read_path(&self.mark).is_some_and(|p| p == self.dir)
+        read_path(&self.mark).is_some_and(|p| p == self.location())
     }
 
     fn secret(&self) -> anyhow::Result<Option<Secret>> {
@@ -103,23 +178,32 @@ impl Vault {
         {
             write_atomic(file, old.to_string_lossy().as_bytes())?;
         }
-        write_atomic(&self.mark, self.dir.to_string_lossy().as_bytes())
+        write_atomic(&self.mark, self.location().to_string_lossy().as_bytes())
     }
 
     /// Opens it, or gives the one already open if it is still there. If it existed and is gone,
     /// its drive is probably not connected: creating another in its place would hide the problem.
     pub fn get(&self) -> anyhow::Result<Arc<Repo>> {
         let mut open = self.open.lock().unwrap();
-        let format = std::fs::read(self.dir.join(FORMAT));
+        let format = self.header();
         // The contents also tell whether another repository, or another key, took its place.
         if let (Some((before, repo)), Ok(now)) = (&*open, &format)
             && before == now
         {
             return Ok(repo.clone());
         }
+        // Without reaching it nothing says that it changed, but nothing can be done with it either.
+        if let Err(e) = &format
+            && self.is_far()
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            bail!("{} cannot be used now: {e}", self.location().display());
+        }
         *open = None;
-        let at = self.dir.display();
-        if !has_repo(&self.dir) {
+        let (at, far) = (self.location(), self.is_far());
+        let at = at.display();
+        if !self.has_repo()? {
+            ensure!(!self.known() || !far, "The backups are no longer in {at}: somebody deleted them, or the storage lost them");
             ensure!(!self.known(), "The backups are not in {at}: is that drive connected?");
             ensure!(self.key_file.is_none(), "There is no encrypted repository in {at} yet: create it in \"Backups\"");
         }
@@ -132,7 +216,7 @@ impl Vault {
         };
         let repo = Arc::new(repo);
         self.note()?;
-        *open = Some((format.or_else(|_| std::fs::read(self.dir.join(FORMAT)))?, repo.clone()));
+        *open = Some((format.or_else(|_| self.header())?, repo.clone()));
         Ok(repo)
     }
 
@@ -151,11 +235,16 @@ impl Vault {
 
     /// `plain`, `ready`, `new` (nothing created yet), `absent` (it was there) or `error`.
     pub fn state(&self) -> (&'static str, Option<String>) {
+        if self.is_far()
+            && let Err(e) = self.has_repo()
+        {
+            return ("absent", Some(format!("{e:#}")));
+        }
         let e = match self.get() {
             Ok(repo) => return (if repo.encrypted() { "ready" } else { "plain" }, None),
             Err(e) => e,
         };
-        if has_repo(&self.dir) {
+        if self.has_repo().unwrap_or(true) {
             return ("error", Some(format!("{e:#}")));
         }
         if self.known() {
@@ -167,7 +256,11 @@ impl Vault {
         }
     }
 
+    /// Nobody says it of a place far away.
     pub fn free(&self) -> Option<u64> {
+        if self.is_far() {
+            return None;
+        }
         self.dir.ancestors().find(|p| p.is_dir()).and_then(|p| free_space(p).ok())
     }
 
@@ -183,8 +276,9 @@ impl Vault {
 
     /// `again` accepts that the one there was before is lost.
     fn creatable(&self, again: bool) -> Result<Secret> {
-        let at = self.dir.display();
-        if has_repo(&self.dir) {
+        let at = self.location();
+        let at = at.display();
+        if self.has_repo()? {
             return Err(Error::conflict(format!("There is already a repository in {at}")));
         }
         if self.known() && !again {

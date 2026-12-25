@@ -87,17 +87,29 @@ impl Client {
     }
 }
 
+/// QEMU has one place for whoever waits while it serves another, such as a server that is ending.
+/// The system says at once that it is taken (EAGAIN) instead of waiting. Whoever calls has a limit.
+#[cfg(unix)]
+async fn patient(path: &str) -> std::io::Result<tokio::net::UnixStream> {
+    loop {
+        match tokio::net::UnixStream::connect(path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => tokio::time::sleep(Duration::from_millis(50)).await,
+            done => return done,
+        }
+    }
+}
+
 async fn connect(ep: &Endpoint) -> Result<Client> {
     let stream: Box<dyn Stream> = match ep {
         Endpoint::Tcp(port) => Box::new(tokio::net::TcpStream::connect(("127.0.0.1", *port)).await?),
         #[cfg(target_os = "linux")]
         Endpoint::Unix(path) => {
-            let s = tokio::net::UnixStream::connect(path).await?;
+            let s = patient(path).await?;
             let sockets = Some(sockets::Sockets::new(&s)?);
             return Ok(Client { sockets, ..Client::new(Box::new(s)).await? });
         }
         #[cfg(all(unix, not(target_os = "linux")))]
-        Endpoint::Unix(path) => Box::new(tokio::net::UnixStream::connect(path).await?),
+        Endpoint::Unix(path) => Box::new(patient(path).await?),
         #[cfg(not(unix))]
         Endpoint::Unix(_) => bail!("Unix sockets are not available on this system"),
     };
@@ -177,6 +189,44 @@ mod tests {
     async fn skips_events_before_the_reply() {
         let r = fake("{\"event\":\"RESUME\"}\n{\"return\":{\"status\":\"running\"}}\n").await.unwrap().unwrap();
         assert_eq!(r["status"], "running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waits_for_its_turn_when_the_only_place_is_taken() {
+        let path = std::env::temp_dir().join(format!("oxhive-qmp-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let s = tokio::net::UnixSocket::new_stream().unwrap();
+        s.bind(&path).unwrap();
+        let l = s.listen(1).unwrap();
+        let mut others = vec![];
+        let e = loop {
+            assert!(others.len() < 100, "there was always room");
+            match tokio::net::UnixStream::connect(&path).await {
+                Ok(c) => others.push(c),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(e.raw_os_error(), Some(11));
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(others);
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (rx, mut tx) = tokio::io::split(s);
+                    let mut rx = BufReader::new(rx).lines();
+                    let _ = tx.write_all(b"{\"QMP\":{}}\n").await;
+                    while let Ok(Some(_)) = rx.next_line().await {
+                        let _ = tx.write_all(b"{\"return\":{\"status\":\"running\"}}\n").await;
+                    }
+                });
+            }
+        });
+        let ep = Endpoint::Unix(path.to_string_lossy().into_owned());
+        assert_eq!(Connection::default().execute(&ep, "query-status", None).await.unwrap()["status"], "running");
+        server.abort();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

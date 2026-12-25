@@ -116,6 +116,7 @@ async fn backups(app: &App, pending: &Pending) -> Result<(Value, Option<Value>)>
         tokio::spawn(async move {
             let mut all = m.backups().await?;
             all["held"] = m.held_reasons();
+            all["notices"] = json!(m.backup_notices().await);
             let (dir, data) = (m.backup_dir(), m.data.clone());
             let drive = tokio::task::spawn_blocking(move || (!same_drive(&dir, &data)).then(|| space("backups", dir)).flatten()).await?;
             Ok((summary(&all), drive))
@@ -146,7 +147,7 @@ fn summary(all: &Value) -> Value {
             v["last_good"] = b["created"].clone();
         }
     }
-    json!({ "every_hours": all["policy"]["every_hours"], "unreadable": all["unreadable"].as_array().map_or(0, Vec::len), "vms": vms, "suspicious": all["held"] })
+    json!({ "every_hours": all["policy"]["every_hours"], "unreadable": all["unreadable"].as_array().map_or(0, Vec::len), "vms": vms, "suspicious": all["held"], "notices": all["notices"] })
 }
 
 // ---- What the interface shows ----

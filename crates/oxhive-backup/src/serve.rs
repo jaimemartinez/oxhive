@@ -322,7 +322,7 @@ mod tests {
     fn made(dir: &Path) -> (Arc<Repo>, crate::Backup) {
         let repo = Arc::new(Repo::open(dir).unwrap());
         let data = content();
-        let source = Source { name: "disk-0".into(), size: data.len() as u64, zeros: vec![], read: Box::new(move |at, buf| { buf.copy_from_slice(&data[at as usize..][..buf.len()]); Ok(()) }) };
+        let source = Source { name: "disk-0".into(), size: data.len() as u64, zeros: vec![], base: None, read: Box::new(move |at, buf| { buf.copy_from_slice(&data[at as usize..][..buf.len()]); Ok(()) }) };
         let meta = Meta { owner: "100".into(), label: "a".into(), automatic: false, config: Default::default() };
         let b = repo.create(meta, vec![source], &mut |_| Ok(())).unwrap();
         (repo, b)

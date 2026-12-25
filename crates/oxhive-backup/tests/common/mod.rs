@@ -57,6 +57,18 @@ impl Drop for Dir {
     }
 }
 
+/// A test beside this one that starts a process keeps for an instant the locks that were open.
+pub fn cleaned(r: &Repo) -> u64 {
+    let start = std::time::Instant::now();
+    loop {
+        match r.clean().unwrap() {
+            Some(n) => return n,
+            None => assert!(start.elapsed().as_secs() < 10, "somebody uses it"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 pub fn meta() -> Meta {
     Meta { owner: "100".into(), label: "test".into(), automatic: false, config: serde_json::json!({ "a": 1 }) }
 }
@@ -66,6 +78,7 @@ pub fn source(data: &[u8]) -> Source<'_> {
         name: "disk-0".into(),
         size: data.len() as u64,
         zeros: vec![],
+        base: None,
         read: Box::new(move |at, buf| {
             buf.copy_from_slice(&data[at as usize..at as usize + buf.len()]);
             Ok(())

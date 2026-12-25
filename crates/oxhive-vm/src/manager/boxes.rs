@@ -621,7 +621,7 @@ impl Manager {
             let mut sources = vec![];
             for (index, size) in a.sizes.iter().enumerate() {
                 let disk = client::ask_with_file::<()>(&socket, &Ask::BackupDisk { id, index }, Duration::from_secs(30))?.1.context("the module did not give the disk")?;
-                sources.push(Source { name: format!("disk-{index}"), size: *size, zeros: vec![], read: Box::new(move |at, buf| read_at(&disk, at, buf)) });
+                sources.push(Source { name: format!("disk-{index}"), size: *size, zeros: vec![], base: None, read: Box::new(move |at, buf| read_at(&disk, at, buf)) });
             }
             busy.total.store(a.sizes.iter().sum(), std::sync::atomic::Ordering::Relaxed);
             repo.create(meta, sources, &mut |done| busy.step(done))

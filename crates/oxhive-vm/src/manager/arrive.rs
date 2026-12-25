@@ -51,6 +51,9 @@ pub(super) struct Note {
     tag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     port: Option<u16>,
+    /// The site whose backup it is, if it is not one of this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) site: Option<String>,
 }
 
 #[derive(Default)]
@@ -204,7 +207,7 @@ impl Manager {
         for i in &images {
             self.set_mark(i, true).await?;
         }
-        let note = Note { backup, created, since: now(), left: which, whole: vec![], tag: crate::auth::random_hex(16)?, port: None };
+        let note = Note { backup, created, since: now(), left: which, whole: vec![], tag: crate::auth::random_hex(16)?, port: None, site: None };
         write_atomic(&dir.join(JOURNAL), &serde_json::to_vec(&note)?)?;
         // Until here they kept what they read from being cleaned.
         drop(readers);
@@ -228,25 +231,43 @@ impl Manager {
         if let Some(id) = id {
             self.pick_id(Some(id))?;
         }
-        let (repo, b, readers) = self.open_backup(backup).await?;
-        let mut vm = self.machine_in(&b, new_address)?;
-        if isolated {
-            Self::isolate(&mut vm);
-        }
-        storage::check_choice(&locations, vm.disks.len())?;
-        let dir = self.building()?;
-        let mut files = vec![];
-        self.promise_disks(&dir.0, readers, repo, &b, &mut vm, &locations, &[], &mut files).await?;
-        let id = self.adopt_restored(&dir.0, vm, id).await?;
+        let id = self.arrive_from(None, backup, id, new_address, locations, |vm, _| {
+            if isolated {
+                Self::isolate(vm);
+            }
+            Ok(())
+        }).await?;
         if start {
             self.start(id).await.map_err(|e| Error { message: format!("The machine was created with number {id}, but it did not start: {}", e.message), ..e })?;
         }
         Ok(id)
     }
 
-    /// The disks, open: while they are, nothing of the repository is cleaned.
+    /// Without starting it. `change` prepares the machine and may leave something in its folder
+    /// before it exists.
+    pub(super) async fn arrive_from(self: &Arc<Self>, site: Option<&str>, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>, change: impl FnOnce(&mut Vm, &Path) -> Result<()>) -> Result<u32> {
+        let (repo, b, readers) = self.open_backup_of(site, backup).await?;
+        let mut vm = self.machine_in(&b, new_address)?;
+        let dir = self.building()?;
+        change(&mut vm, &dir.0)?;
+        storage::check_choice(&locations, vm.disks.len())?;
+        let mut files = vec![];
+        self.promise_disks(&dir.0, readers, repo, &b, &mut vm, &locations, &[], &mut files).await?;
+        if let Some(s) = site {
+            let mut note = read(&dir.0).context("nothing is arriving")?.note;
+            note.site = Some(s.into());
+            write_atomic(&dir.0.join(JOURNAL), &serde_json::to_vec(&note)?)?;
+        }
+        self.adopt_restored(&dir.0, vm, id).await
+    }
+
     pub(super) async fn open_backup(self: &Arc<Self>, backup: String) -> anyhow::Result<(Arc<Repo>, Backup, Vec<Reader>)> {
-        let v = self.first.clone();
+        self.open_backup_of(None, backup).await
+    }
+
+    /// The disks, open: while they are, nothing of the repository is cleaned.
+    async fn open_backup_of(self: &Arc<Self>, site: Option<&str>, backup: String) -> anyhow::Result<(Arc<Repo>, Backup, Vec<Reader>)> {
+        let v = self.vault_of(site).map_err(|e| anyhow::anyhow!(e.message))?;
         blocking(move || {
             let repo = v.get()?;
             let b = repo.get(&backup)?;
@@ -260,7 +281,8 @@ impl Manager {
     pub(super) async fn enter_backup(self: &Arc<Self>, id: u32, dir: &Path) -> anyhow::Result<()> {
         let Some(a) = read(dir) else { return Ok(()) };
         let user = self.user_of(id);
-        self.repo(move |r| r.enter(&a.note.backup, &user)).await
+        let v = self.vault_of(a.note.site.as_deref()).map_err(|e| anyhow::anyhow!(e.message))?;
+        blocking(move || v.get()?.enter(&a.note.backup, &user)).await
     }
 
     fn save_note(&self, e: &Entry, note: Note) -> anyhow::Result<()> {
@@ -304,9 +326,12 @@ impl Manager {
             return Ok(());
         }
         { let (dir, note) = (dir.clone(), note.clone()); blocking(move || { Self::end_feed(&dir, &note); Ok(()) }).await?; }
-        let mut from = vec![Source { dir: self.first.dir.clone(), key: self.first.key_file().cloned(), backup: note.backup.clone() }];
-        from.extend(self.copy_of(note.backup.clone()).await);
-        let feed = Feed { state: dir.join(STATE), note: dir.join(JOURNAL), socket: cfg!(unix).then(|| dir.join(SOCKET)), port: note.port, repos: self.first.repos().to_vec(), from, exports: note.left.iter().map(|i| (note.export(*i), format!("disk-{i}"))).collect() };
+        let v = self.vault_of(note.site.as_deref()).map_err(|e| anyhow::anyhow!(e.message))?;
+        let mut from = vec![Source { dir: v.dir.clone(), key: v.key_file().cloned(), backup: note.backup.clone() }];
+        if note.site.is_none() {
+            from.extend(self.copy_of(note.backup.clone()).await);
+        }
+        let feed = Feed { state: dir.join(STATE), note: dir.join(JOURNAL), socket: cfg!(unix).then(|| dir.join(SOCKET)), port: note.port, repos: v.repos().to_vec(), from, exports: note.left.iter().map(|i| (note.export(*i), format!("disk-{i}"))).collect() };
         let mut cmd = Command::new(files::own_program()?);
         let log = std::fs::File::create(dir.join("arrive.log"))?;
         cmd.arg("feed").arg(serde_json::to_string(&feed)?).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
@@ -340,7 +365,7 @@ impl Manager {
 
     /// The same backup in the second copy, for what is damaged or missing in the first.
     async fn copy_of(self: &Arc<Self>, backup: String) -> Option<Source> {
-        let (first, second) = (self.first.clone(), self.second.clone()?);
+        let (first, second) = (self.first.clone(), self.second_place()?);
         let found = blocking(move || {
             let origin = first.get()?.list()?.0.into_iter().find(|l| l.backup.id == backup).context("not there")?.origin;
             let copy = second.get()?.list()?.0.into_iter().find(|l| l.origin == origin).context("not copied")?;
@@ -418,7 +443,11 @@ impl Manager {
         *e.arriving.write().unwrap() = None;
         let user = self.user_of(id);
         // Without the repository, `sweep_arrivals` does it later.
-        if let Err(err) = self.repo(move |r| r.leave(&a.note.backup, &user)).await {
+        let left = match self.vault_of(a.note.site.as_deref()) {
+            Ok(v) => blocking(move || v.get()?.leave(&a.note.backup, &user)).await,
+            Err(e) => Err(anyhow::anyhow!(e.message)),
+        };
+        if let Err(err) = left {
             eprintln!("Backup of machine {id} could not be released yet: {err:#}");
         }
         Ok(true)
@@ -576,9 +605,21 @@ impl Manager {
 
     /// Releases the backups that were held for machines that no longer need them.
     pub(super) async fn sweep_arrivals(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.sweep_in(self.first.clone()).await?;
+        for k in self.received()?.list()? {
+            // One that nobody opened has nothing of ours.
+            if let Ok(v) = self.vault_of(Some(&k.bucket)) {
+                self.sweep_in(v).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn sweep_in(self: &Arc<Self>, v: Arc<Vault>) -> anyhow::Result<()> {
         let mine = format!("({})", self.storage.server_id());
         let this = self.clone();
-        self.repo(move |r| {
+        blocking(move || {
+            let r = v.get()?;
             for l in r.list()?.0 {
                 for user in l.guard.users.keys().filter(|u| u.ends_with(&mine)) {
                     let id = user.split(' ').nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);

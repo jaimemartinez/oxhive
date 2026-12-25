@@ -14,6 +14,7 @@ use oxhive_files::survey::Survey;
 use oxhive_files::wire::What;
 
 const FOLDER: &str = "looks";
+const DECIDED: &str = "released.json";
 const HELD: &str = "held.json";
 /// Pieces of 1 MiB read of each of two backups.
 const PIECES: usize = 400;
@@ -61,10 +62,11 @@ pub(super) struct Look {
 /// all the servers that use it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Held {
-    backup: String,
-    created: u64,
-    at: u64,
-    reasons: Vec<String>,
+    /// The one that looks like an attack. Empty if it is for another reason.
+    pub(super) backup: String,
+    pub(super) created: u64,
+    pub(super) at: u64,
+    pub(super) reasons: Vec<String>,
 }
 
 fn share(part: u64, of: u64) -> u64 {
@@ -160,7 +162,7 @@ impl Manager {
         let this = self.clone();
         let all = self.repo(move |r| { this.see_holds(r)?; Ok(r.list()?.0) }).await?;
         let owners = self.owners();
-        let mine = all.into_iter().filter(|l| is_good(&l.verified) && owners.is_own(&l.backup, id));
+        let mine = all.into_iter().filter(|l| is_good(&l.verified) && !replicas::is_point(&l.backup) && owners.is_own(&l.backup, id));
         let mut mine: Vec<_> = mine.map(|l| (l.backup.id, l.backup.created)).collect();
         mine.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
         Ok(mine)
@@ -221,6 +223,56 @@ impl Manager {
         write_atomic(&self.data.join(HELD), &serde_json::to_vec_pretty(&all)?)
     }
 
+    /// Together with what was already said of it, if it was for another reason.
+    pub(super) async fn stop_rule(self: &Arc<Self>, id: u32, mut new: Held) -> anyhow::Result<()> {
+        let uid = self.uid_of(id)?;
+        self.repo(move |r| {
+            r.change_hold(&uid, |old| {
+                let old: Option<Held> = old.and_then(|o| serde_json::from_value(o).ok());
+                Ok(json!(match old {
+                    None => new,
+                    // The first attack says since when.
+                    Some(o) if !o.backup.is_empty() && !new.backup.is_empty() => o,
+                    Some(mut o) if new.backup.is_empty() => {
+                        o.at = new.at;
+                        o.reasons.append(&mut new.reasons);
+                        o
+                    }
+                    Some(mut o) => {
+                        new.reasons.append(&mut o.reasons);
+                        new
+                    }
+                }))
+            })
+        })
+        .await
+    }
+
+    /// The machines that a person released here, and when.
+    fn decided(&self) -> BTreeMap<String, u64> {
+        std::fs::read(self.data.join(DECIDED)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// With the second place at hand. A machine that is held there and not here was held by the
+    /// node that had it before, so its rule stops here too, unless a person decided later.
+    pub(super) fn match_holds(&self, from: &Repo, to: &Repo) -> anyhow::Result<()> {
+        let decided = self.decided();
+        for uid in self.entries().iter().filter_map(|e| e.vm().identity) {
+            if !to.is_held(&uid)? || from.is_held(&uid)? {
+                continue;
+            }
+            let why = to.holds()?.remove(&uid).flatten();
+            let at = why.as_ref().and_then(|w| w["at"].as_u64()).unwrap_or(0);
+            if decided.get(&uid).is_none_or(|d| *d < at) {
+                from.hold(&uid, &why)?;
+            } else if let Err(e) = to.release_hold(&uid) {
+                // A key that only adds cannot. Nothing is deleted there anyway.
+                eprintln!("The mark of a machine could not be taken away from the second copy: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
     /// What the alerts and the page of the backups say of each machine.
     pub(super) fn held_view(&self) -> Value {
         match self.held() {
@@ -229,10 +281,10 @@ impl Manager {
         }
     }
 
-    /// The same in a line for each machine.
+    /// Of those that look like an attack, a line for each machine.
     pub fn held_reasons(&self) -> Value {
         let line = |v: &Value| v["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(". ");
-        self.held_view().as_object().map(|h| h.iter().map(|(id, v)| (id.clone(), json!(line(v)))).collect::<serde_json::Map<_, _>>()).into()
+        self.held_view().as_object().map(|h| h.iter().filter(|(_, v)| v["backup"] != "").map(|(id, v)| (id.clone(), json!(line(v)))).collect::<serde_json::Map<_, _>>()).into()
     }
 
     /// After an automatic backup: whether its rule may delete older ones. An error means no too.
@@ -248,8 +300,7 @@ impl Manager {
                 eprintln!("The last backup of machine {id} looks like an attack: {}. No backup of it is deleted by its rule until somebody says so", look.reasons.join(". "));
                 let held = Held { backup: all[n].0.clone(), created: look.created, at: look.at, reasons: look.reasons.clone() };
                 // The first one says since when.
-                let uid = self.uid_of(id)?;
-                self.repo(move |r| r.hold(&uid, &held)).await?;
+                self.stop_rule(id, held).await?;
             }
             // Afterwards, so that it is never taken for looked at without having stopped the rule.
             self.note_look(&all[n].0, &look)?;
@@ -293,6 +344,12 @@ impl Manager {
         let was = self.repo(move |r| {
             let Some(uid) = uid else { return Ok(false) };
             let was = r.is_held(&uid)?;
+            if was {
+                // First, or the second copy would bring it back.
+                let mut all = this.decided();
+                all.insert(uid.clone(), now());
+                write_atomic(&this.data.join(DECIDED), &serde_json::to_vec(&all)?)?;
+            }
             r.release_hold(&uid)?;
             this.see_holds(r)?;
             Ok(was)
@@ -322,6 +379,9 @@ impl Manager {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
         e.require_not_handed()?;
+        if self.is_rehearsal(id) {
+            return Err(Error::conflict("This machine is of a rehearsal: the real one may be running in the other site, and this one is deleted at the end"));
+        }
         let mut vm = e.vm();
         let Some(cards) = vm.isolated.take() else { return Err(Error::conflict("This machine is not isolated")) };
         if e.runtime().is_some() {
@@ -453,6 +513,38 @@ mod tests {
         assert!(a.0.backups_page().await.unwrap()["held"].as_object().unwrap().is_empty());
         other.backup(100, true).await.unwrap();
         assert_eq!(count().await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_mark_comes_back_from_the_second_copy_until_somebody_decides() {
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        m.backup(100, true).await.unwrap();
+        let uid = m.uid_of(100).unwrap();
+        let place = lab.1.join("another");
+        let said = |at| Held { backup: "b".into(), created: 1, at, reasons: vec!["x".into()] };
+        // The node that had it before left it there.
+        Repo::open(&place).unwrap().hold(&uid, &said(5)).unwrap();
+        let matched = || {
+            let (m, place) = (m.clone(), place.clone());
+            async move { let this = m.clone(); m.repo(move |r| this.match_holds(r, &Repo::open(&place)?)).await.unwrap() }
+        };
+        matched().await;
+        assert!(!m.may_prune(100).await.unwrap(), "its rule stops here too");
+        m.accept_looks(100).await.unwrap();
+        matched().await;
+        assert!(m.may_prune(100).await.unwrap() && !Repo::open(&place).unwrap().is_held(&uid).unwrap(), "what was decided goes there");
+        // The other node still says the same, and then something that happened later.
+        Repo::open(&place).unwrap().hold(&uid, &said(5)).unwrap();
+        matched().await;
+        assert!(m.may_prune(100).await.unwrap());
+        Repo::open(&place).unwrap().hold(&uid, &said(now() + 60)).unwrap();
+        matched().await;
+        assert!(!m.may_prune(100).await.unwrap());
+        // For two reasons, it keeps both.
+        m.stop_rule(100, Held { backup: String::new(), created: 1, at: 9, reasons: vec!["y".into()] }).await.unwrap();
+        m.backups().await.unwrap();
+        assert_eq!(m.held().unwrap()[&100].reasons, ["x", "y"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -3,6 +3,8 @@
 import { api, ask, attempt, btn, bytes, date, field, h, icon, openDialog, pct, plural, run, select, state } from "./lib.js";
 import { editOwnRule, editPolicy, keepText, protect, protectText } from "./retain.js";
 export { editPolicy };
+import { replicasText } from "./replicas.js";
+import { chooseKind, choosePlace, leavePlace, placeText, received } from "./far.js";
 import { heldNotes, isolate } from "./looks.js";
 import { putBack } from "./putback.js";
 import { restoreNote } from "./security.js";
@@ -34,6 +36,22 @@ const origin = (b, now) => {
   if (!now) return `${it[0].toUpperCase()}${it.slice(1)}, ${b.deleted ? `deleted on ${date(b.deleted)}` : "not here any more"}`;
   return whose(b) === "unknown" ? `May be of an earlier ${it}` : null;
 };
+
+/** The points of the copy to another site are many and not what one looks for, so they are apart. A damaged one is always seen. */
+function pointsApart(draw) {
+  let on = false, last = "";
+  const el = h("p", { class: "muted", hidden: true });
+  return { el, rows(items) {
+    const n = items.filter((b) => b.point && !b.verified?.damaged).length, now = `${n} ${on}`;
+    if (now !== last) {
+      last = now;
+      el.hidden = !n;
+      el.replaceChildren(on ? "With the points of the copy to the other site. " : `Apart from ${n === 1 ? "one point" : `${n} points`} of the copy to the other site. `, btn(on ? "Hide them" : "Show them", () => { on = !on; draw(); el.querySelector("button").focus(); }, "plain"));
+    }
+    return on ? items : items.filter((b) => !b.point || b.verified?.damaged);
+  } };
+}
+
 /** Those of a machine that is not here, or that may not be, in one row that opens. `draw` is called when one does. */
 function folded(draw, from) {
   const open = new Set();
@@ -91,7 +109,7 @@ export function backupSigns(N) {
   const of = (list) => [...new Set(list.map((x) => x.name))].join(", ");
   return [
     ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.", again(bad))] : []),
-    ...Object.entries(b.held ?? {}).map(([id, x]) => one(`backups:held:${id}`, "bad", Number(id) ? `The last backup of ${nameOf(Number(id), N) ?? `machine ${id}`} looks like an attack` : "It is not known whether some backup looks like an attack", `${x.reasons.join(". ")}. No old backup is deleted by its rule until somebody decides.`, Number(id) && Number(id) <= 1_000_000 ? { act: { label: "See the signs", href: `${N.link}/backups/signs/${id}` }, also: act } : {})),
+    ...Object.entries(b.held ?? {}).map(([id, x]) => one(`backups:held:${id}`, "bad", Number(id) ? x.backup ? `The last backup of ${nameOf(Number(id), N) ?? `machine ${id}`} looks like an attack` : `Some backups of ${nameOf(Number(id), N) ?? `machine ${id}`} may lack something` : "It is not known whether some backup looks like an attack", `${x.reasons.join(". ")}. No old backup is deleted by its rule until somebody decides.`, Number(id) && Number(id) <= 1_000_000 ? { act: { label: "See the signs", href: `${N.link}/backups/signs/${id}` }, also: act } : {})),
     ...(b.unreadable.length ? [one("backups:unreadable", "warn", `The record of ${plural(b.unreadable.length, "backup")} cannot be read`, "Nothing old is cleaned up until it is deleted.")] : []),
     ...(dead.length ? [one("backups:trial", "bad", `A restored copy of ${of(dead)} did not start`, "It was tried without network. The original machine is not affected.")] : []),
     ...(copy && ["absent", "error"].includes(copy.state) ? [one("backups:copy", "warn", "The second copy of the backups is not available", copy.message)] : copy?.error || late.length ? [one("backups:copy", "warn", "The second copy of the backups is not complete", copy?.error ?? `Of ${of(late)}`)] : []),
@@ -174,8 +192,9 @@ const LOSE = "If you lose both the passphrase and the recovery key, the backups 
 
 /** The recovery key is shown once, and nothing exists until it is typed back. */
 const create = (place, repo, again) => openDialog(place === "copy" ? "Create the second repository" : "Create an encrypted repository", [
-  h("p", {}, `It is created in ${repo.location}${repo.free === null ? "" : `, with ${bytes(repo.free)} free`}. Make sure that its drive is connected.`),
-  h("p", {}, "It is encrypted with the passphrase in the file that the server was given. A recovery key is made as well, for the day that file is lost."),
+  h("p", {}, `It is created in ${repo.location}${repo.free === null ? "" : `, with ${bytes(repo.free)} free`}. ${repo.far ? "" : "Make sure that its drive is connected."}`),
+  h("p", {}, repo.far ? "It is encrypted with a passphrase that only this node has. A recovery key is made as well, for the day this node is lost: without it, nobody could read the copies then."
+    : "It is encrypted with the passphrase in the file that the server was given. A recovery key is made as well, for the day that file is lost."),
   h("p", {}, h("b", {}, LOSE)),
   again && h("p", {}, "There was already a repository there. If its drive is only disconnected, cancel and connect it: the new one starts without any of its backups."),
 ], "Show the recovery key", async () => {
@@ -221,7 +240,8 @@ export function backupsPage(S, nameOf) {
     ], "Save", (f) => run(`${S.base}/backups/trials`, { method: "PUT", body: { every_days: f.get("every") ? Number(f.get("every")) : null } }));
   };
 
-  const groups = folded(() => list.set(groups.rows(S.backups.items)), (b) => origin(b, nameOf(b.vm)));
+  const draw = () => list.set(groups.rows(points.rows(S.backups.items))), points = pointsApart(draw);
+  const groups = folded(draw, (b) => origin(b, nameOf(b.vm)));
   const list = table({
     label: "Backups", id: (b) => b.id, menu: (b) => backupMenu(b, S), inside: groups.inside,
     columns: groups.columns([
@@ -231,7 +251,7 @@ export function backupsPage(S, nameOf) {
       { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.protected_until} ${b.kept_because}`, cell: checked },
       { id: "copy", label: "Second copy", hide: "medium", value: (b) => b.copy?.state ?? "", cell: (b) => (b.copy ? state(...{ copied: ["running", "Copied"], pending: ["stopped", "Pending"], failed: ["failed", "Failed"] }[b.copy.state]) : "–") },
       { id: "trial", label: "Test restore", hide: "narrow", value: (b) => b.trial?.outcome ?? "", sig: (b) => (b.trial ? `${b.trial.outcome} ${Math.round(progress(b.trial))}` : ""), cell: (b) => trialState(b.trial) || "–" },
-      { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.automatic ? "Automatic" : "Manual") },
+      { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.point ? "Copy point" : b.automatic ? "Automatic" : "Manual") },
       { id: "size", label: "Disks", num: true, hide: "wide", value: (b) => b.size, cell: (b) => bytes(b.size) },
       { id: "read", label: "Data", num: true, hide: "medium", value: (b) => b.read, cell: (b) => bytes(b.read) },
       { id: "added", label: "Space added", num: true, hide: "wide", value: (b) => b.added, cell: (b) => (b.added === null ? "" : bytes(b.added)) },
@@ -241,7 +261,10 @@ export function backupsPage(S, nameOf) {
   });
 
   const everyone = () => S.vms.filter((v) => !v.template && !v.backup && !actions(v).backup.why);
-  const row = (title, text, ...tools) => h("div", {}, h("h2", {}, title), h("span", { class: "grow" }, text), tools);
+  const row = (title, text, ...tools) => {
+    const all = tools.flat(3).filter(Boolean);
+    return h("div", {}, h("h2", {}, title), h("span", { class: "grow" }, text), all.length > 0 && h("span", { class: "line" }, all));
+  };
   const running = (p) => h("span", { class: "use" }, `${p.backup || "Preparing"}, ${bytes(p.done)} of ${bytes(p.total)}`, meter(progress(p), true));
   const cancel = () => btn("Cancel", () => attempt(api(`${S.base}/backups/copy/cancel`, { method: "POST" })), "plain");
 
@@ -253,15 +276,20 @@ export function backupsPage(S, nameOf) {
       admin && !S.base && ["new", "absent"].includes(first.state) && first.encrypted && btn(again ? "Create another…" : "Create…", () => create("first", { ...first, location: S.backups.location }, again), "plain"));
   }
   function second(copy, items) {
-    if (!copy) return row("Second copy", "None. Whatever destroys this folder takes every backup", admin && btn("Set up…", () => howToCopy(S), "plain"));
+    if (!copy) return row("Second copy", "None. Whatever destroys this folder takes every backup", admin && !S.base && btn("Set up…", () => chooseKind(S, () => howToCopy(S), chosen), "plain"));
     if (copy.running) return row("Second copy", running(copy.running), everywhere("operator") && cancel());
+    items = items.filter((b) => !b.point);
     const done = items.filter((b) => b.copy?.state === "copied").length;
-    const text = { ready: `${S.backups.error ? "Connected, in" : `${done} of ${items.length} copied to`} ${copy.location}${copy.free === null ? "" : `, ${bytes(copy.free)} free`}${copy.last ? `, up to date on ${date(copy.last)}` : ""}`,
+    const text = { ready: `${S.backups.error ? "Connected, in" : items.length ? `${done} of ${items.length} copied to` : "Nothing to copy yet. The place is"} ${copy.location}${copy.free === null ? "" : `, ${bytes(copy.free)} free`}${copy.last ? `, up to date on ${date(copy.last)}` : ""}`,
       new: "Ready to start: its repository has not been created yet", absent: S.backups.error ? "Not connected" : `Not connected. ${done} of ${items.length} were copied`, error: "It cannot be opened", checking: "Checking" }[copy.state];
-    return row("Second copy", `${text}${there(copy.state)}`,
+    const far = copy.far && admin && !S.base && [btn("Change…", () => choosePlace(S, copy, chosen), "plain"), btn("Stop…", () => leavePlace(copy), "plain")];
+    return row("Second copy", [`${text}${there(copy.state)}`, copy.far && h("small", {}, `${placeText(copy.far)}.`)],
       copy.state === "ready" && [everywhere("operator") && btn("Copy now", () => attempt(post(`${S.base}/backups/copy`)), "plain"), h("a", { class: "btn plain", href: `${S.link}/backups/copy` }, "Open")],
-      admin && !S.base && ["new", "absent"].includes(copy.state) && btn(copy.state === "new" ? "Create…" : "Create another…", () => create("copy", copy, copy.state === "absent"), "plain"));
+      admin && !S.base && (copy.state === "new" || copy.state === "absent" && !copy.far) && btn(copy.state === "new" ? "Create…" : "Create another…", () => create("copy", copy, copy.state === "absent"), "plain"), far);
   }
+  /** A new place has no repository yet: its recovery key comes next. */
+  const chosen = (r) => { if (!r.exists) create("copy", { ...S.backups.repositories?.copy, location: "the place that you chose", free: null, far: r }, false); };
+  const others = admin && !S.base ? received(S, row) : null;
   function previous(first) {
     if (first.bringing) return row("Previous backups", running(first.bringing), admin && cancel());
     if (!first.previous || first.state !== "ready") return null;
@@ -284,7 +312,7 @@ export function backupsPage(S, nameOf) {
 
   let key = "";
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Backups"), detail)), notes, rules, list.el],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Backups"), detail)), notes, rules, points.el, list.el],
     update() {
       const b = S.backups, r = b.repositories, copy = r?.copy, own = Object.keys(b.own_rules ?? {}).length;
       detail.textContent = b.location ? `Stored in ${b.location}` : b.error ? "Not available" : "Of the machines you can use";
@@ -295,20 +323,20 @@ export function backupsPage(S, nameOf) {
         ...(copy && ["absent", "error"].includes(copy.state) ? [`Second copy: ${copy.message}`] : copy?.error ? [`Second copy: ${copy.error}`] : []),
         ...(copy?.same_drive ? ["The second copy is on the same drive as the first, or its drive is not mounted: a broken drive would take both."] : []),
         ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
-      const now = JSON.stringify([warnings, S.containers.data?.length > 0, b.held, r, b.policy, own, b.trials, b.items.map((x) => x.copy?.state), doubtful().map((v) => [v.id, v.settings.name, unknownBackups(v).length]), staying().map(whose)]);
+      const now = JSON.stringify([warnings, S.containers.data?.length > 0, b.held, b.replicas, r, b.policy, own, b.trials, b.items.map((x) => x.copy?.state), doubtful().map((v) => [v.id, v.settings.name, unknownBackups(v).length]), staying().map(whose)]);
       if (now !== key) {
         const at = [...rules.querySelectorAll(".btn")].indexOf(document.activeElement);
         key = now;
         notes.replaceChildren(...heldNotes(S, nameOf), ...warnings.map((w) => h("li", {}, h("div", { class: "line" }, w))));
         rules.replaceChildren(...[
           row("Automatic", b.policy.every_hours ? `Every machine${S.containers.data?.length ? " and container" : ""}, ${every(b.policy.every_hours)}, keeping ${keepText(b.policy.keep)}${protectText(b.policy.protect_days)}${own ? `. ${plural(own, "machine")} with a rule of ${own === 1 ? "its" : "their"} own` : ""}` : "Off", admin && btn("Change", edit, "plain")),
-          r && encryption(r.first), r && previous(r.first), r && second(copy, b.items),
+          r && encryption(r.first), r && previous(r.first), r && second(copy, b.items), replicasText(S, nameOf) && row("The other site", replicasText(S, nameOf)), others?.el,
           staying().length > 0 && unruled(staying(), doubtful()),
           b.trials && row("Test restores", b.trials.every_days ? `Each machine, ${every(b.trials.every_days * 24)}` : "Only by hand", admin && btn("Change", editTrials, "plain")),
         ].filter(Boolean));
         if (at >= 0) rules.querySelectorAll(".btn")[at]?.focus();
       }
-      list.set(groups.rows(b.items));
+      draw();
     },
   };
 }
@@ -327,7 +355,8 @@ export function copiesPage(S) {
   ];
   let place = "";
   let copied = [];
-  const groups = folded(() => list.set(groups.rows(copied)), (b) => (whose(b) === "earlier" ? origin(b, true) : null));
+  const draw = () => list.set(groups.rows(points.rows(copied))), points = pointsApart(draw);
+  const groups = folded(draw, (b) => (whose(b) === "earlier" ? origin(b, true) : null));
   const list = table({
     label: "Second copies", id: (b) => b.id, menu, inside: groups.inside,
     columns: groups.columns([
@@ -348,12 +377,12 @@ export function copiesPage(S) {
     detail.textContent = `Stored in ${c.location}`;
     notes.replaceChildren(...c.unreadable.map((id) => h("li", {}, `The record of ${id} cannot be read. The next copy repairs it if the first repository still has it.`)));
     copied = c.items;
-    list.set(groups.rows(copied));
+    draw();
   }
   let first = true;
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Second copy of the backups"), detail), h("div", { class: "tools" }, h("a", { class: "btn", href: `${S.link}/backups` }, "Back"))),
-      notes, h("p", { class: "muted" }, `${SPACE} A copy is only read back when you verify it.`), list.el],
+      notes, h("p", { class: "muted" }, `${S.backups.repositories?.copy?.far ? "What is deleted here stays there, unless the place has a rule of its own." : SPACE} A copy is only read back when you verify it.`), points.el, list.el],
     async update() { if (first) { first = false; await load(); } },
   };
 }

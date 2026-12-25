@@ -112,6 +112,14 @@ impl Entry {
         Ok((ep, line.map_err(|_| "its guest agent is busy".to_string())?))
     }
 
+    /// Whether a guest agent answers in it now.
+    pub(super) async fn guest_speaks(&self, dir: &Path) -> bool {
+        match self.agent(dir).await {
+            Ok((ep, mut c)) => c.call(&ep, "guest-ping", None, QUICK).await.is_ok(),
+            Err(_) => false,
+        }
+    }
+
     /// Its process is another one, or there is none.
     pub(super) fn forget_guest(&self) {
         self.guest.frozen.store(false, Ordering::SeqCst);

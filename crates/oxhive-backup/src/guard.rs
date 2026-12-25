@@ -5,13 +5,12 @@
 //! this library: the server, its accounts, its retention and the command. It does not stop
 //! somebody who can delete files in the folder; see README.md.
 
-use crate::repo::{Repo, now, sync_dir};
+use crate::place::{Held, Lock};
+use crate::repo::{Repo, now};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -68,21 +67,19 @@ fn slower(now: u64, start: u64, elapsed: u64) -> u64 {
 }
 
 impl Repo {
-    fn guard_path(&self, id: &str) -> Result<PathBuf> {
-        self.manifest_path(id)?;
-        Ok(self.dir.join("guards").join(format!("{id}.json")))
+    fn guard_name(id: &str) -> Result<String> {
+        Self::record_name(id)?;
+        Ok(format!("guards/{id}.json"))
     }
 
     /// One at a time, also among processes: nobody deletes what another is protecting.
-    pub(crate) fn guarding(&self) -> Result<File> {
+    pub(crate) fn guarding(&self) -> Result<Box<dyn Held>> {
         self.present()?;
-        let f = OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("guards.lock"))?;
-        f.lock().context("cannot lock the protection of the backups")?;
-        Ok(f)
+        self.held(Lock::Guards)
     }
 
     pub fn guard(&self, id: &str) -> Result<Guard> {
-        let stored = match fs::read(self.guard_path(id)?) {
+        let stored = match self.at.read(&Self::guard_name(id)?) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Guard::default()),
             Err(e) => return Err(e).context("cannot read the protection of the backup"),
@@ -96,18 +93,11 @@ impl Repo {
     }
 
     fn write_guard(&self, id: &str, g: &Guard) -> Result<()> {
-        let path = self.guard_path(id)?;
         let mut bytes = serde_json::to_vec(g)?;
         if let Some(k) = &self.keys {
             bytes = k.seal_record("guards", id, &bytes)?;
         }
-        // Repositories of earlier versions do not have the folder.
-        match fs::create_dir(self.dir.join("guards")) {
-            Ok(()) => sync_dir(&self.dir)?,
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
-            _ => {}
-        }
-        self.write(&path, &bytes)
+        self.at.write(&Self::guard_name(id)?, &bytes)
     }
 
     /// Before the backup has a record. A date that has passed needs nothing.
@@ -122,7 +112,7 @@ impl Repo {
         ensure!(until <= steady() + LONGEST, "a backup can be protected for ten years at most");
         ensure!(until > steady(), "that date has already passed");
         let _one = self.guarding()?;
-        ensure!(self.manifest_path(id)?.exists(), "backup {id} does not exist");
+        ensure!(self.has(id)?, "backup {id} does not exist");
         let g = self.guard(id)?;
         ensure!(g.until.is_none_or(|t| until >= t), "it is already protected for longer, and that cannot be shortened");
         self.write_guard(id, &Guard { until: Some(until), unreadable: false, ..g })
@@ -137,7 +127,7 @@ impl Repo {
     /// Notes that `user` needs the backup, until `leave`.
     pub fn enter(&self, id: &str, user: &str) -> Result<()> {
         let _one = self.guarding()?;
-        ensure!(self.manifest_path(id)?.exists(), "backup {id} does not exist");
+        ensure!(self.has(id)?, "backup {id} does not exist");
         let mut g = self.guard(id)?;
         ensure!(!g.unreadable, "the protection of backup {id} cannot be read");
         if g.users.insert(user.into(), now()).is_some() {
@@ -156,7 +146,7 @@ impl Repo {
     }
 
     fn drop_guard(&self, id: &str) -> Result<()> {
-        match fs::remove_file(self.guard_path(id)?) {
+        match self.at.remove(&Self::guard_name(id)?) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
@@ -164,25 +154,24 @@ impl Repo {
 
     /// Deletes the record, unless something forbids it. What only it used is freed by `clean`.
     pub fn delete(&self, id: &str) -> Result<()> {
-        let path = self.manifest_path(id)?;
-        let _one = self.guarding()?;
+        let name = Self::record_name(id)?;
+        let one = self.guarding()?;
         if let Some(why) = self.guard(id)?.reason() {
             bail!("Backup {id} cannot be deleted: {why}");
         }
-        fs::remove_file(&path).with_context(|| format!("cannot delete backup {id}"))?;
-        sync_dir(&self.dir.join("backups"))?;
-        let _ = fs::remove_file(self.dir.join("verified").join(format!("{id}.json")));
+        one.check()?;
+        self.at.remove(&name).with_context(|| format!("cannot delete backup {id}"))?;
+        let _ = self.at.remove(&format!("verified/{id}.json"));
         self.drop_guard(id)
     }
 
     /// Those of backups that were never finished. Only while nobody makes one.
     pub(crate) fn clean_guards(&self) -> Result<()> {
         let _one = self.guarding()?;
-        let Ok(all) = fs::read_dir(self.dir.join("guards")) else { return Ok(()) };
-        for f in all {
-            let f = f?;
-            if !self.dir.join("backups").join(f.file_name()).exists() {
-                fs::remove_file(f.path())?;
+        let kept: HashSet<String> = self.ids()?.into_iter().collect();
+        for (name, _) in self.at.list("guards").unwrap_or_default() {
+            if name.strip_suffix(".json").is_none_or(|id| !kept.contains(id)) {
+                self.at.remove(&format!("guards/{name}"))?;
             }
         }
         Ok(())

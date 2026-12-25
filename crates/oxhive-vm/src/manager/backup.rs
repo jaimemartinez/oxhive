@@ -4,6 +4,7 @@
 //! guest overwrites (`copy-before-write`) and, if that fails or takes too long, what breaks is
 //! the backup, not the guest's write. A stopped machine is read through an auxiliary QEMU.
 
+use super::changes::Since;
 use super::guest::Rest;
 use super::identity::{Of, Owners};
 use super::*;
@@ -12,7 +13,7 @@ use crate::confine::Reach;
 use crate::tasks::{Tasks, now};
 use anyhow::{bail, ensure};
 use futures_util::future::try_join_all;
-use oxhive_backup::{Backup, Listed, Meta, Repo, Report, Source, Verified, nbd};
+use oxhive_backup::{Backup, Listed, Meta, Repo, Report, Source, Untold, Verified, nbd};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -23,6 +24,15 @@ const TPM: &str = "tpm-state";
 /// In the configuration kept with the backup of a running machine: whether its file systems were at rest.
 pub(super) const AT_REST: &str = "at_rest";
 const RETRY: Duration = Duration::from_secs(3600);
+
+/// Why a backup is made.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Kind {
+    ByHand,
+    Automatic,
+    /// Of a machine that is copied to the other site all the time.
+    Point,
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum Job {
@@ -183,6 +193,15 @@ pub(super) fn share_commands(address: &nbd::Address, nodes: &[String], writable:
     out
 }
 
+/// A disk that `share_commands` shares, for qemu-img.
+fn shared_image(address: &nbd::Address, disk: usize) -> String {
+    let server = match address {
+        nbd::Address::Tcp(port) => format!("server.type=inet,server.host=127.0.0.1,server.port={port}"),
+        nbd::Address::Unix(path) => format!("server.type=unix,server.path={}", qemu::esc(path)),
+    };
+    format!("driver=nbd,{server},export=disk{disk}")
+}
+
 impl Helper {
     pub(super) async fn exec(&mut self, cmd: &str, args: Option<Value>) -> anyhow::Result<Value> {
         self.qmp.execute(&self.endpoint, cmd, args).await
@@ -228,6 +247,7 @@ pub(super) fn item(l: Listed, owners: &Owners) -> Value {
     json!({
         "id": b.id, "vm": vm, "of": of, "deleted": deleted, "name": b.meta.label, "created": b.created,
         "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
+        "point": replicas::is_point(&b),
         "tpm": b.disks.iter().any(|d| d.name == TPM), "at_rest": b.meta.config[AT_REST], "container": is_of_box(&b),
         "protected_until": l.guard.until, "kept_because": kept,
     })
@@ -239,7 +259,7 @@ fn bytes_source(name: &str, data: Vec<u8>) -> Source<'static> {
         buf.copy_from_slice(&data[at as usize..at as usize + buf.len()]);
         Ok(())
     };
-    Source { name: name.into(), size, zeros: vec![], read: Box::new(read) }
+    Source { name: name.into(), size, zeros: vec![], base: None, read: Box::new(read) }
 }
 
 impl Entry {
@@ -303,6 +323,8 @@ impl Manager {
         (v["policy"], v["trials"]) = (json!(self.backup_policy()), json!(self.trial_policy()));
         v["own_rules"] = json!(self.own_rules());
         v["held"] = self.held_view();
+        v["away"] = self.away_view();
+        v["replicas"] = self.replicas_view().await.unwrap_or_else(|e| json!({ "0": { "max_lag_minutes": 0, "lag": null, "late": true, "error": e.message } }));
         // How many of each number wait for somebody to say whether they are of its machine.
         let mut unknown: BTreeMap<u64, u64> = BTreeMap::new();
         for id in v["items"].as_array().into_iter().flatten().filter(|b| b["of"] == "unknown").filter_map(|b| b["vm"].as_u64()) {
@@ -424,10 +446,16 @@ impl Manager {
 
     /// Freezes the current contents of every disk, all at the same instant, and shares them.
     /// Whatever happens, `release` must be called afterwards. Also says whether the guest was at rest.
+    #[cfg(test)]
     pub(super) async fn tap(&self, e: &Entry) -> Result<(nbd::Address, Rest)> {
+        self.tap_noting(e, &mut None, false).await
+    }
+
+    /// With `note` it also begins new notes of what changes, and `since` says what the old ones had.
+    pub(super) async fn tap_noting(&self, e: &Entry, since: &mut Option<Since>, note: bool) -> Result<(nbd::Address, Rest)> {
         self.release(e).await?;
         let vm = e.vm();
-        let mut taps = Tapped { disks: vec![], resume: false };
+        let (mut taps, mut sizes) = (Tapped { disks: vec![], resume: false }, vec![]);
         // One started by an older version does not have it.
         std::fs::create_dir_all(reach::aside(&self.vm_dir(vm.id)))?;
         for d in e.block_devices(vm.disks.len()).await? {
@@ -435,11 +463,15 @@ impl Manager {
             let file = self.fleece(vm.id, taps.disks.len());
             qemu::img(&self.tools, ["create".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), file.as_os_str(), size.as_ref()]).await?;
             taps.disks.push(Tap { device: d.qdev, node: d.node });
+            sizes.push(d.size);
         }
         // One disk switches in a single step; several need the guest to hold still for a moment.
         let running = e.qmp("query-status", None).await?["status"] == "running";
         taps.resume = running && taps.disks.len() > 1;
         self.save_taps(vm.id, &taps)?;
+        if note {
+            *since = Some(self.begin_notes(e, taps.disks.iter().map(|t| t.node.clone()).collect()).await?);
+        }
         // Everything slow is done already: from here until the filters are in place it holds still.
         let resting = Resting::new(e, &self.vm_dir(vm.id)).await;
         if taps.resume {
@@ -475,6 +507,18 @@ impl Manager {
         'port: loop {
             let address = share_address(&self.vm_dir(vm.id))?;
             for (cmd, args) in share_commands(&address, &nodes, false) {
+                let disk = nodes.iter().position(|n| args["node-name"] == **n);
+                if let (Some(s), Some(i)) = (since.as_mut(), disk)
+                    && let Some(notes) = s.notes(i)
+                {
+                    let mut with = args.clone();
+                    with["bitmaps"] = json!([{ "node": taps.disks[i].node, "name": notes }]);
+                    // If they are not there it is shared without them, and read whole.
+                    if e.qmp(cmd, Some(with)).await.is_ok() {
+                        s.changed[i] = self.read_notes(&shared_image(&address, i), &notes, sizes[i]).await;
+                        continue;
+                    }
+                }
                 match e.qmp(cmd, Some(args)).await {
                     Err(err) if port_taken(&err.message) && tries < 4 => {
                         tries += 1;
@@ -529,11 +573,7 @@ impl Manager {
             length: u64,
             zero: bool,
         }
-        let server = match address {
-            nbd::Address::Tcp(port) => format!("server.type=inet,server.host=127.0.0.1,server.port={port}"),
-            nbd::Address::Unix(path) => format!("server.type=unix,server.path={}", qemu::esc(path)),
-        };
-        let image = format!("driver=nbd,{server},export=disk{disk}");
+        let image = shared_image(address, disk);
         let out = qemu::img(&self.tools, ["map", "--output=json", "--image-opts", &image]).await?;
         let mut zeros: Vec<(u64, u64)> = vec![];
         for a in serde_json::from_str::<Vec<Area>>(&out)?.into_iter().filter(|a| a.zero) {
@@ -567,18 +607,22 @@ impl Manager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, extra: Vec<(&'static str, Vec<u8>)>, rest: Option<&Rest>, automatic: bool, protect: Option<u64>, busy: Arc<Busy>) -> anyhow::Result<Backup> {
+    async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, extra: Vec<(&'static str, Vec<u8>)>, rest: Option<&Rest>, since: Option<Arc<Since>>, kind: Kind, protect: Option<u64>, busy: Arc<Busy>) -> anyhow::Result<Backup> {
         let zeros = try_join_all((0..vm.disks.len()).map(|i| self.zeros(&address, i))).await?;
         let mut config = serde_json::to_value(vm)?;
         if let Some(r) = rest {
             config[AT_REST] = json!(r.is_ok());
         }
-        let meta = Meta { owner: vm.id.to_string(), label: vm.settings.name.clone(), automatic, config };
+        if kind == Kind::Point {
+            replicas::mark_point(&mut config);
+        }
+        let meta = Meta { owner: vm.id.to_string(), label: vm.settings.name.clone(), automatic: kind != Kind::ByHand, config };
         self.repo(move |repo| {
             let mut sources = vec![];
+            let mut bases = since.map(|s| s.bases(repo)).unwrap_or_default().into_iter();
             for (i, zeros) in zeros.into_iter().enumerate() {
                 let mut c = nbd::Client::connect(&address, &format!("disk{i}"))?;
-                sources.push(Source { name: format!("disk-{i}"), size: c.size, zeros, read: Box::new(move |at, buf| c.read(at, buf)) });
+                sources.push(Source { name: format!("disk-{i}"), size: c.size, zeros, base: bases.next().flatten(), read: Box::new(move |at, buf| c.read(at, buf)) });
             }
             sources.extend(extra.into_iter().map(|(name, v)| bytes_source(name, v)));
             busy.total.store(sources.iter().map(Source::data).sum(), Ordering::Relaxed);
@@ -598,9 +642,7 @@ impl Manager {
             return self.backup_box(id, automatic).await;
         }
         let e = self.entry(id)?;
-        let (backup, rest) = self.copy(&e, automatic).await?;
-        let bid = backup.id.clone();
-        self.verify_backup(Place::First, bid).await?;
+        let (_, rest) = self.make_backup(&e, if automatic { Kind::Automatic } else { Kind::ByHand }).await?;
         self.copies.wake.notify_one();
         if automatic {
             match self.may_prune(id).await {
@@ -625,7 +667,34 @@ impl Manager {
         self.save(e, Vm { identity: Some(crate::auth::random_hex(16)?), ..vm })
     }
 
-    async fn copy(self: &Arc<Self>, e: &Arc<Entry>, automatic: bool) -> Result<(Backup, Option<Rest>)> {
+    /// One that was read back, in the first repository.
+    pub(super) async fn make_backup(self: &Arc<Self>, e: &Arc<Entry>, kind: Kind) -> Result<(Backup, Option<Rest>)> {
+        let id = e.vm().id;
+        let trusted = !self.distrusted(id);
+        let (backup, rest, since) = match self.copy(e, kind).await {
+            // Not all that changed was noted: once more, without the notes.
+            Err(_) if trusted && self.distrusted(id) => self.copy(e, kind).await?,
+            done => done?,
+        };
+        let (bid, before) = (backup.id.clone(), since.as_ref().and_then(|s| s.before()).map(str::to_owned));
+        let first = self.first.clone();
+        blocking(move || {
+            let r = first.get()?;
+            damage(&match before {
+                Some(b) => r.verify_new(&bid, &b, &mut |_| Ok(()))?,
+                None => r.verify(&bid, &mut |_| Ok(()))?,
+            })
+        })
+        .await?;
+        if let Some(s) = since
+            && let Err(err) = self.keep_notes(e, &s, &backup.id).await
+        {
+            eprintln!("The next backup of machine {id} will read everything: {err:#}");
+        }
+        Ok((backup, rest))
+    }
+
+    async fn copy(self: &Arc<Self>, e: &Arc<Entry>, kind: Kind) -> Result<(Backup, Option<Rest>, Option<Arc<Since>>)> {
         let op = self.turn_of(e).await?;
         e.require_idle()?;
         self.give_identity(e)?;
@@ -633,7 +702,7 @@ impl Manager {
         if vm.disks.is_empty() {
             return Err(Error::bad("The machine has no disks to back up"));
         }
-        let protect = self.protection_of(vm.id)?;
+        let protect = if kind == Kind::Point { None } else { self.protection_of(vm.id)? };
         let (_occupied, busy) = Occupied::new(e, Job::Backup);
         let dir = self.vm_dir(vm.id);
         let vars = std::fs::read(qemu::vars_path(&dir)).ok().filter(|_| vm.settings.firmware == Firmware::Uefi);
@@ -647,20 +716,28 @@ impl Manager {
             drop(op);
             let images: Vec<_> = self.drives(&vm).await?.into_iter().map(|d| d.path).collect();
             let (helper, address) = self.helper(&dir, &images, false).await?;
-            let saved = self.save_disks(&vm, address, extra, None, automatic, protect, busy).await;
+            let saved = self.save_disks(&vm, address, extra, None, None, kind, protect, busy).await;
             let closed = helper.close().await;
             let saved = saved?;
             closed?;
-            return Ok((saved, None));
+            return Ok((saved, None, None));
         };
-        let tapped = self.tap(e).await;
+        let mut since = None;
+        let tapped = self.tap_noting(e, &mut since, true).await;
+        let since = since.map(Arc::new);
         // From here on the machine can be shut down or stopped as usual.
         drop(op);
         let saved = match tapped {
-            Ok((address, rest)) => match self.save_disks(&vm, address.clone(), extra, Some(&rest), automatic, protect, busy.clone()).await {
-                Ok(b) => Ok((b, Some(rest))),
+            Ok((address, rest)) => match self.save_disks(&vm, address.clone(), extra, Some(&rest), since.clone(), kind, protect, busy.clone()).await {
+                Ok(b) => Ok((b, Some(rest), since)),
                 Err(err) if !busy.cancelled() && self.lost_its_place(&address, vm.disks.len()).await => Err(self.set_aside_failed(&dir, &err)),
-                Err(err) => Err(err.into()),
+                Err(err) => {
+                    let unsaid = match err.downcast_ref::<Untold>().map(ToString::to_string) {
+                        Some(u) => self.untold(vm.id, u).await.err(),
+                        None => None,
+                    };
+                    Err(unsaid.unwrap_or(err).into())
+                }
             },
             Err(err) => Err(err),
         };
@@ -827,7 +904,7 @@ impl Manager {
     pub async fn due(self: &Arc<Self>) -> anyhow::Result<Vec<u32>> {
         let Some(hours) = self.backup_policy().every_hours else { return Ok(vec![]) };
         let (mut last, owners): (HashMap<u32, u64>, _) = (HashMap::new(), self.owners());
-        for l in self.repo(Repo::list).await?.0.into_iter().filter(|l| is_good(&l.verified)) {
+        for l in self.repo(Repo::list).await?.0.into_iter().filter(|l| is_good(&l.verified) && !replicas::is_point(&l.backup)) {
             if let (Some(id), Of::Own) = owners.of(&l.backup) {
                 let t = last.entry(id).or_default();
                 *t = (*t).max(l.backup.created);
