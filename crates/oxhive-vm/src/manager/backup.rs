@@ -322,8 +322,7 @@ impl Manager {
             Ok(v) => v,
             Err(e) => json!({ "error": e.message, "unreadable": [], "items": [] }),
         };
-        let dir = &self.first.dir;
-        (v["location"], v["beside_machines"]) = (json!(dir), json!(dir.starts_with(&self.data)));
+        v["location"] = json!(self.first.dir);
         (v["policy"], v["trials"]) = (json!(self.backup_policy()), json!(self.trial_policy()));
         v["own_rules"] = json!(self.own_rules());
         v["held"] = self.held_view();
@@ -338,6 +337,7 @@ impl Manager {
         unknown.retain(|id, _| self.entry(*id as u32).is_ok());
         v["unknown"] = json!(unknown);
         v["repositories"] = self.repositories().await?;
+        v["beside_machines"] = v["repositories"]["first"]["beside_machines"].clone();
         Ok(v)
     }
 
@@ -679,6 +679,12 @@ impl Manager {
     /// One that was read back, in the first repository.
     pub(super) async fn make_backup(self: &Arc<Self>, e: &Arc<Entry>, kind: Kind) -> Result<(Backup, Option<Rest>)> {
         let id = e.vm().id;
+        let first = self.first.clone();
+        blocking(move || {
+            first.wait_for_its_drive();
+            Ok(())
+        })
+        .await?;
         let trusted = !self.distrusted(id);
         let (backup, rest, since) = match self.copy(e, kind).await {
             // Not all that changed was noted: once more, without the notes.

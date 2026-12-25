@@ -40,6 +40,7 @@ mod import;
 mod limits;
 mod measure;
 mod migrate;
+mod mounts;
 mod move_disk;
 mod clean_room;
 mod files;

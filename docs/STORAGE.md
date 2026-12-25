@@ -27,7 +27,8 @@ oxhive-machines/              copy of the configuration of protected machines
 - A location without disks can be removed. The folder is left as it is.
 - With the package, the service can only write in its own folder and in the network drives added from the page. For any other folder, add the location with
   `sudo systemctl edit oxhive`: `[Service]` and `ReadWritePaths=-/mnt/disks`. The hyphen lets the
-  service start when the folder is not there. The folder has to belong to `oxhive`, and not be in `/home`.
+  service start when the folder is not there. Write the place where the drive is mounted, and not a folder inside it:
+  otherwise a drive that is pulled out and connected again is not seen until Oxhive restarts. The folder has to belong to `oxhive`, and not be in `/home`.
 - To unmount the drive, stop its machines and Oxhive first: both have files open in it.
 
 ## Network drives from the page

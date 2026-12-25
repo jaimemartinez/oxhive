@@ -5128,7 +5128,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "The backups and how they are made",
+        "summary": "The backups and how they are made. `repositories.drives` has the drives that the system mounts, with their units, and in `hard_lines` the lines of the service that keep it from starting without the drive of the backups",
         "tags": [
           "Backups"
         ]

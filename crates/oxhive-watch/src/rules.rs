@@ -45,7 +45,7 @@ impl Rule {
             Rule::VmStopped => ("vm_stopped", "Machine stopped without being asked to", true, 30, 30),
             Rule::DiskSpace => ("disk_space", "Disk space running out", true, 300, 600),
             Rule::Backup => ("backup", "Backup missing or damaged", false, 60, 60),
-            Rule::BackupStore => ("backup_store", "Backups cannot be read", false, 600, 60),
+            Rule::BackupStore => ("backup_store", "Backups cannot be read", false, 60, 60),
             Rule::Attack => ("attack", "Backups look like an attack", true, 0, 60),
             Rule::Module => ("module", "Module keeps failing", false, 60, 300),
             Rule::Node => ("node", "Node does not answer", true, 120, 60),

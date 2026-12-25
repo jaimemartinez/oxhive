@@ -387,6 +387,10 @@ impl Manager {
                 out.push(json!({ "subject": format!("late-{id}"), "title": format!("The copy of machine {} in the other site is late", name(id)), "detail": detail }));
             }
         }
+        let copy = self.copies.seen.lock().unwrap().clone();
+        if self.second_place().is_some() && ["absent", "error"].iter().any(|s| copy["state"] == *s) {
+            out.push(json!({ "subject": "second-copy", "title": "The second copy of the backups is not available", "detail": copy["message"].as_str().unwrap_or("The reason is not known") }));
+        }
         for (id, h) in self.held().unwrap_or_default().into_iter().filter(|(_, h)| h.backup.is_empty()) {
             let id = id.to_string();
             out.push(json!({ "subject": format!("lacks-{id}"), "title": format!("Some backups of machine {} may lack something", name(&id)), "detail": format!("{}.", h.reasons.join(". ")) }));

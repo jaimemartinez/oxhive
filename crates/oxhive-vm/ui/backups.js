@@ -13,7 +13,7 @@ import { copiedField, readCopied, readyStorage } from "./storage.js";
 import { beyond, can, everywhere, me } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 import { actions, nameOf, placeOf } from "./machines.js";
-import { guide, onLinux, withOptions } from "./steps.js";
+import { driveOf, guide, onLinux, withOptions } from "./steps.js";
 
 const post = (path, body) => run(path, { method: "POST", body });
 export const backUp = (vm) => attempt(post(`${vm.url}/backups`));
@@ -107,12 +107,14 @@ export function backupSigns(N) {
   const one = (key, level, title, detail, more) => ({ key, level, path: "/backups", title, detail, act, ...more });
   // Slow is not broken: the page itself says it.
   if (b.late) return [];
-  if (b.error) return [one("backups", b.repositories?.first.state === "new" ? "warn" : "bad", b.repositories?.first.state === "new" ? "The backup repository has not been created yet" : "Backups are not available", b.error)];
+  const hard = b.repositories?.drives?.hard_lines?.length ? [one("backups:drive", "warn", "Without the drive of the backups, no machine would start with the node", "Its service waits for that drive. The page has the lines to change.")] : [];
+  if (b.error) return [...hard, one("backups", b.repositories?.first.state === "new" ? "warn" : "bad", b.repositories?.first.state === "new" ? "The backup repository has not been created yet" : "Backups are not available", b.error)];
   const bad = b.items.filter((x) => x.verified?.damaged), dead = b.items.filter((x) => x.trial?.outcome === "failed"), late = b.items.filter((x) => x.copy?.state === "failed");
   /** Another copy of the machines of these, if they are still here. */
   const again = (list) => { const vms = N.vms.filter((v) => list.some((x) => x.vm === v.id && whose(x) === "own") && !actions(v).backup.why && !v.backup); return vms.length ? { act: { label: "Back up now", run: () => vms.forEach(backUp) }, also: act } : {}; };
   const of = (list) => [...new Set(list.map((x) => x.name))].join(", ");
   return [
+    ...hard,
     ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.", again(bad))] : []),
     ...Object.entries(b.last_whole ?? {}).map(([id, x]) => one(`backups:last:${id}`, "warn", `The only whole backup of ${nameOf(Number(id), N) ?? `machine ${id}`} is from ${date(x.created)}`, "Those made after it are damaged or nobody has read them, so its rule keeps it although it is old. Make another one.", again([{ vm: Number(id), of: "own" }]))),
     ...Object.entries(b.held ?? {}).map(([id, x]) => one(`backups:held:${id}`, "bad", Number(id) ? x.backup ? `The last backup of ${nameOf(Number(id), N) ?? `machine ${id}`} looks like an attack` : `Some backups of ${nameOf(Number(id), N) ?? `machine ${id}`} may lack something` : "It is not known whether some backup looks like an attack", `${x.reasons.join(". ")}. No old backup is deleted by its rule until somebody decides.`, Number(id) && Number(id) <= 1_000_000 ? { act: { label: "See the signs", href: `${N.link}/backups/signs/${id}` }, also: act } : {})),
@@ -222,14 +224,21 @@ const create = (place, repo, again) => openDialog(place === "copy" ? "Create the
 
 /** The passphrase is written by the person on the node: it never passes through the browser. */
 const passphrase = (N, file) => (onLinux(N) ? [`Write a long passphrase, in a single line, in a file that only the service can read. Run this, type it, and press Enter and Ctrl+D.`, `sudo install -o oxhive -g oxhive -m 400 /dev/stdin ${file}`] : [`Write a long passphrase, in a single line, in the file ${file}. Only the user of the server should be able to read it.`]);
+const mounted = (N, folder) => onLinux(N) && driveOf(N, folder) === null && [`This node has no drive in ${folder} yet, so the backups would go to the drive of the system. Connect the drive and mount it first, with a line in /etc/fstab that has the option nofail: with it, the node also starts when the drive is missing. Then open these steps again.`];
 const own = (N, folder) => onLinux(N) && ["Make the folder on that drive, which has to be mounted, and give it to the service.", `sudo install -d -o oxhive -g oxhive -m 700 ${folder}`];
 const place = (N, name) => (onLinux(N) ? `/mnt/${name}` : `D:\\${name}`), keyFile = (N, name) => (onLinux(N) ? `/etc/oxhive/${name}.key` : `C:\\ProgramData\\oxhive\\${name}.key`);
 const howToMove = (N) => guide("Keep the backups on another drive", ["Where they are now, a broken drive would take the machines and their backups at once. The ones already made stay in the old folder, and this page then offers to bring them."],
-  [["New folder", "folder", place(N, "backups")]], ({ folder }) => [own(N, folder), ...withOptions(N, ["--backup-dir", folder], folder)]);
+  [["New folder", "folder", place(N, "backups")]], ({ folder }) => [mounted(N, folder), own(N, folder), ...withOptions(N, ["--backup-dir", folder], folder)]);
 const howToEncrypt = (N) => guide("Encrypt the backups", ["An encrypted repository is a new one, in another folder. This page then offers to create it and to bring these backups to it.", `${LOSE} Keep a copy of both away from this machine.`],
-  [["New folder", "folder", place(N, "backups")], ["Passphrase file", "key", keyFile(N, "backups")]], ({ folder, key }) => [own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-dir", folder, "--backup-key-file", key], folder)]);
+  [["New folder", "folder", place(N, "backups")], ["Passphrase file", "key", keyFile(N, "backups")]], ({ folder, key }) => [mounted(N, folder), own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-dir", folder, "--backup-key-file", key], folder)]);
 const howToCopy = (N) => guide("Keep a second copy", ["Each backup is copied, encrypted, to another drive or to a network share that the system has mounted. If that drive is missing, the first backups go on as usual and this page says so.", SPACE],
-  [["Folder", "folder", place(N, "second-copy")], ["Passphrase file", "key", keyFile(N, "second-copy")]], ({ folder, key }) => [own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-copy-dir", folder, "--backup-copy-key-file", key], folder)]);
+  [["Folder", "folder", place(N, "second-copy")], ["Passphrase file", "key", keyFile(N, "second-copy")]], ({ folder, key }) => [mounted(N, folder), own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-copy-dir", folder, "--backup-copy-key-file", key], folder)]);
+/** What earlier versions told to write. Oxhive does not change its own service: a person does. */
+const howToFree = (N, list) => guide("Start without the drive of the backups", ["The service of Oxhive has lines that make it wait for that drive. If the drive is missing when this node starts, Oxhive does not start, and none of the machines does.", "Change only these lines. It counts from the next start of the node, and nothing has to be restarted now."], [], () => [
+  ...[...new Set(list.map((x) => x.file))].flatMap((file) => [
+    ["Open the lines of the service.", file.endsWith("/override.conf") ? "sudo systemctl edit oxhive" : `sudoedit ${file}`],
+    ...list.filter((x) => x.file === file).map((x) => (x.then ? ["In the place of the first one, write the second.", x.now, x.then] : ["Delete this line.", x.now])),
+    !file.endsWith("/override.conf") && ["Let the system read it again.", "sudo systemctl daemon-reload"]])]);
 const SPACE = "Nothing is ever deleted there automatically, not even what is deleted here, because the folder may be shared with other servers. When space runs short, delete old copies by hand.";
 
 // ---- Pages ----
@@ -330,6 +339,7 @@ export function backupsPage(S, nameOf) {
       const warnings = [
         ...(b.error && r?.first.state !== "new" ? [b.error] : []),
         ...(b.error && copy?.state === "ready" ? ["The second copy is connected: machines can be restored from it."] : []),
+        ...(r?.drives?.hard_lines?.length ? [["Without the drive of the backups, this node would start none of its machines.", admin && btn("See what to change…", () => howToFree(S, r.drives.hard_lines), "plain")]] : []),
         ...(b.beside_machines ? [["The backups are on the same drive as the machines: if it broke, both would be lost.", admin && btn("Use another drive…", () => howToMove(S), "plain")]] : []),
         ...(copy && ["absent", "error"].includes(copy.state) ? [`Second copy: ${copy.message}`] : copy?.error ? [`Second copy: ${copy.error}`] : []),
         ...(copy?.same_drive ? ["The second copy is on the same drive as the first, or its drive is not mounted: a broken drive would take both."] : []),

@@ -62,6 +62,42 @@ nothing to compare it with, and the clock of the system is believed.
 
 If the file that says until when cannot be read, the backup counts as protected.
 
+## Without the drive of the backups
+
+- **Oxhive starts without it, and so do the machines.** The backups fail, and the page and the alerts say that the
+  drive is not there. The same goes for the drive of the second copy, without which the first backups go on.
+- **Nothing is written in the empty folder** of a drive that is not mounted. Oxhive knows that there should be one
+  because `/etc/fstab` says so, or because the last time the repository was on a drive mounted there, which it
+  notes in its data folder (`backup-location-drive`, and `backup-copy-location-drive` for the second copy). It is looked at
+  before each operation, so it is the same at the start and while it works.
+- What cannot be known: a new folder on a drive that is not in `/etc/fstab` and has never been mounted there while
+  Oxhive used it. Then the page says that the backups are on the same drive as the machines.
+- With `x-systemd.automount` the system mounts the drive when somebody looks. Without the drive there is nowhere to
+  write. The system takes a minute and a half to give up, or what `x-systemd.device-timeout` says. Only one look
+  waits for it: the page waits 3 seconds at most, and a backup up to 2 minutes, because a drive may take a while to
+  begin. After that it is said at once that the drive is not there, and it is looked at again every 20 seconds, when
+  somebody asks.
+- When the drive is mounted again, the backups go on without restarting Oxhive.
+
+The lines of the service are those of **Use another drive…**. In a node with the drive mounted in `/mnt/backups`:
+
+```ini
+[Unit]
+After=mnt-backups.mount
+[Service]
+ReadWritePaths=-/mnt/backups
+```
+
+### If you followed the steps of an earlier version
+
+They told to write `RequiresMountsFor=/mnt/backups` and `ReadWritePaths=/mnt/backups`, without a hyphen. With those, a node
+that starts without the drive starts neither Oxhive nor any machine, and systemd marks nothing as failed. The page
+*Backups* says whether the service has them, and gives the lines to change. Oxhive never changes its own service.
+
+Run `sudo systemctl edit oxhive`, write the four lines above in the place of those, with the unit of your drive, and leave
+the others as they are. Nothing has to be restarted: it counts from the next start. The line of the drive in `/etc/fstab`
+should have `nofail`.
+
 ## Files inside a backup
 
 **Backups, Browse files** shows the disks of a backup and downloads files, or folders as a zip,
