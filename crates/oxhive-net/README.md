@@ -176,8 +176,22 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 
 - Removing a rule does not cut connections already established.
 - A manual edit of the filter that keeps the number of rules is not detected.
-- With `br_netfilter` active (Docker usually enables it), the host's IP firewall also filters
-  traffic between VMs. You get a warning, but it is not changed.
+- Another firewall of the node can stop what crosses it: containers with NAT, remote access and,
+  with `br_netfilter` active, the traffic between the VMs of a network. `GET /v1/vm/state` says so in
+  `crossing`, with the lines that let it through, but it is never changed. If one of its rules asks
+  something that is not known here, it says that it may. Rules of `iptables-legacy` are only told to
+  be there, since the service may not read them.
+
+  Lines typed in Docker's chain are lost when the node starts again. To keep them, write each one in
+  `/etc/systemd/system/docker.service.d/oxhive.conf`, and then `sudo systemctl daemon-reload`:
+
+  ```ini
+  [Service]
+  ExecStartPost=/bin/sh -c '/usr/sbin/iptables -C DOCKER-USER -i oxc-+ -j ACCEPT 2>/dev/null || /usr/sbin/iptables -I DOCKER-USER -i oxc-+ -j ACCEPT'
+  ExecStartPost=/bin/sh -c '/usr/sbin/iptables -C DOCKER-USER -o oxc-+ -j ACCEPT 2>/dev/null || /usr/sbin/iptables -I DOCKER-USER -o oxc-+ -j ACCEPT'
+  ```
+
+  Those of `ufw` and firewalld stay by themselves.
 - `explain` answers about IPv4 addresses and machines, not about IPv6 addresses.
 - Except for the networks between paired nodes, each node has its own declaration. VXLAN networks have to be created on each one, and
   groups only cover VMs of the same node; for those of others, write rules from a CIDR.

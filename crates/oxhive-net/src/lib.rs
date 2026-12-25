@@ -5,6 +5,7 @@ pub mod api;
 pub mod cards;
 pub mod clash;
 pub mod compile;
+pub mod crossing;
 pub mod door;
 pub mod engine;
 pub mod error;

@@ -190,7 +190,7 @@ fn data_dir(data: Option<PathBuf>) -> Result<PathBuf> {
 fn run(cli: Cli) -> Result<ExitCode> {
     let engine = |node: String| -> Result<Engine<DynHost>> {
         let dir = data_dir(cli.data.clone())?;
-        Ok(Engine { host: Box::new(SystemHost { key: Engine::<DynHost>::key_file(&dir) }), dir, node })
+        Ok(Engine { host: Box::new(SystemHost { key: Engine::<DynHost>::key_file(&dir), crossed: Default::default() }), dir, node })
     };
     match cli.command {
         Cmd::Validate { file } => {

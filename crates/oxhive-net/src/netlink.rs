@@ -43,6 +43,7 @@ pub struct Socket(File);
 pub enum With {
     Links,
     Modules,
+    Filter,
 }
 
 impl Socket {
@@ -51,6 +52,7 @@ impl Socket {
         let protocol = match with {
             With::Links => None, // it is the first one, NETLINK_ROUTE
             With::Modules => Some(netlink::GENERIC),
+            With::Filter => Some(netlink::NETFILTER),
         };
         let fd = socket_with(AddressFamily::NETLINK, SocketType::RAW, SocketFlags::CLOEXEC, protocol).map_err(fail)?;
         sockopt::set_socket_timeout(&fd, sockopt::Timeout::Recv, Some(Duration::from_secs(5))).map_err(fail)?;

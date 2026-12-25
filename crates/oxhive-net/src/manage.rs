@@ -4,6 +4,7 @@
 //! here lets it name an interface to create, choose who may open one or touch what is foreign.
 
 use crate::cards::Facts;
+use crate::crossing::Crossing;
 use crate::compile::compile;
 use crate::engine::{now, Applied, Engine, Guard, Options, Pending, Saved, check};
 use crate::error::{Error, Result};
@@ -295,6 +296,8 @@ pub struct Overview {
     /// Of the node as a whole.
     pub problems: Vec<String>,
     pub warnings: Vec<String>,
+    /// Another firewall of the node that stops, or may stop, what is ours.
+    pub crossing: Option<Crossing>,
     pub ports: Vec<PortState>,
     pub interfaces: Vec<Interface>,
     pub addresses: Vec<Ipv4Addr>,
@@ -843,6 +846,7 @@ impl<H: Host> Engine<H> {
             networks,
             problems,
             warnings,
+            crossing: self.host.crossing(),
             ports,
             interfaces,
             addresses: env.addresses.keys().copied().collect(),

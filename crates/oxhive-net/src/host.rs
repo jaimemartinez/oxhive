@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::cards::Facts;
+use crate::crossing::Crossing;
 use crate::door::{Door, Seen};
 use crate::model::{BOND, BRIDGE, BondMode, DOOR, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
 use crate::plan::{ALIAS, Filter, Joined, Link, LinkKind, Mesh, NodeState, Step};
@@ -60,6 +61,10 @@ pub trait Host: Send + Sync {
     /// What was counted, as nft writes it.
     fn looked(&self) -> Result<String> {
         self.look(false).map(|()| String::new())
+    }
+    /// What another firewall of the node does with what is ours and crosses it.
+    fn crossing(&self) -> Option<Crossing> {
+        None
     }
     /// Lets in these devices and no other, or takes everything away. Returns what is known of them
     /// and what does not work.
@@ -309,6 +314,9 @@ fn parse_filter(raw: &Raw, env: &mut Env) -> Result<Option<Filter>> {
 }
 
 impl Host for Box<dyn Host> {
+    fn crossing(&self) -> Option<Crossing> {
+        (**self).crossing()
+    }
     fn read(&self, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         (**self).read(mine)
     }
@@ -381,6 +389,8 @@ impl Host for Simulated {
 pub struct SystemHost {
     /// File with the private key of the node; only read when it has to go to the kernel.
     pub key: PathBuf,
+    /// The last time that the firewalls were read.
+    pub crossed: std::sync::Mutex<Option<crate::crossing::Known>>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -507,13 +517,11 @@ pub(crate) mod linux {
                 }
             }
             env.keepers = crate::cards::keepers(std::path::Path::new("/"), &numbers);
-            if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables").is_ok_and(|s| s.trim() == "1") {
-                env.warnings.push(
-                    "br_netfilter is active (Docker usually enables it): the host's IP firewall also filters traffic between machines and may block it."
-                        .into(),
-                );
-            }
             Ok((state, env))
+        }
+
+        fn crossing(&self) -> Option<Crossing> {
+            crate::crossing::now(&self.crossed)
         }
 
         fn run(&self, steps: &[Step]) -> Result<()> {

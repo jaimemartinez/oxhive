@@ -82,6 +82,20 @@ function doorFor(cidr, taken) {
   throw new Error("The network has no free address for remote access");
 }
 
+/** Also while this page is not open: another firewall can appear at any time. */
+export async function loadCrossing(N) {
+  const v = await api(`${N.base}/networks`).catch(() => null);
+  N.crossing = v?.state === "ok" ? v.data.crossing ?? null : null;
+}
+
+export const crossingSign = (N) => (N.crossing ? { level: "warn", title: "Another firewall is in the way of what Oxhive connects", detail: `${N.crossing.text}.`, act: { label: "See how to let it through", href: `${N.link}/networks` } } : []);
+
+/** What it stops, and what to type in the node: it is not ours to change. */
+const crossingNote = (c) => h("li", {}, h("b", {}, `${c.text}.`),
+  c.lines.length ? [h("p", {}, "To let it through, in a terminal of the node:"), h("pre", { class: "code" }, c.lines.join("\n")),
+    c.lines.some((l) => l.includes("DOCKER-USER")) && h("p", {}, "They are lost when the node starts again. The README of oxhive-net says how to keep them.")] : h("p", {}, "Its rules are of whoever put them there: ask them to let through what is ours."),
+  h("p", {}, "To see what it does: ", h("code", {}, c.look)));
+
 export function networksPage(S) {
   const admin = everywhere("administrator", "networks-manage"), lacks = lessHere("administrator", "networks-manage");
   const out = h("div"), pending = h("ul", { class: "notes" }), notes = h("ul", { class: "notes" });
@@ -102,6 +116,7 @@ export function networksPage(S) {
     const v = await api(`${S.base}/networks`);
     if (stopped) return;
     N = v.state === "ok" ? v.data : null;
+    S.crossing = N?.crossing ?? null;
     draw(v);
   }
 
@@ -390,11 +405,12 @@ export function networksPage(S) {
     const wrong = [...N.networks.flatMap((n) => (n.here ? n.problems.map((p) => `${n.name}: ${p}`) : [])), ...N.problems];
     // Of any machine, also one that waits for its next start.
     const open = admin ? S.vms.flatMap((v) => [...new Set([v.settings, v.next].flatMap((s) => s?.networks ?? []).filter((c) => c.any_address || c.dhcp_server).map((c) => `${c.network}: ${[c.any_address && "spoofing protection off", c.dhcp_server && "may serve DHCP"].filter(Boolean).join(", ")}`))].map((what) => ({ v, what }))) : [];
-    const key = JSON.stringify([wrong, N.warnings, S.vms.map((v) => v.settings.name), open.map((o) => o.what)]);
+    const key = JSON.stringify([wrong, N.warnings, N.crossing, S.vms.map((v) => v.settings.name), open.map((o) => o.what)]);
     if (key !== noteKey) {
       noteKey = key;
       notes.replaceChildren(...(wrong.length ? [h("li", {}, h("div", { class: "line" }, h("b", { class: "grow" }, "The node is not as it was decided"),
         admin && btn("Repair", () => attempt(propose("Repair the networks", () => {})), "plain")), h("ul", { class: "steps" }, wrong.map((p) => h("li", {}, named(p)))))] : []),
+      ...(N.crossing ? [crossingNote(N.crossing)] : []),
       ...N.warnings.map((w) => h("li", {}, named(w))),
       ...(open.length ? [h("li", { class: "plain" }, h("b", {}, "Cards that can affect the other machines of their network"),
         h("p", {}, "It is what a router or a DHCP server needs. If one of these is neither, turn it off in its settings."),
