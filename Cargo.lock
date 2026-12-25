@@ -1921,21 +1921,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxhive-folders"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "getrandom 0.3.4",
- "landlock",
- "libc",
- "rustix",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
 name = "oxhive-ha"
 version = "0.1.0"
 dependencies = [
@@ -2006,17 +1991,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxhive-shares"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "rustix",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "oxhive-store"
 version = "0.1.0"
 dependencies = [
@@ -2084,10 +2058,8 @@ dependencies = [
  "oxhive-box",
  "oxhive-far",
  "oxhive-files",
- "oxhive-folders",
  "oxhive-net",
  "oxhive-node",
- "oxhive-shares",
  "oxhive-store",
  "oxhive-update",
  "oxhive-volumes",

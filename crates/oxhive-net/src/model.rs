@@ -24,9 +24,6 @@ pub const BOND: &str = "oxn-";
 pub const MESH: &str = "oxw-nodes";
 pub const TUNNEL: &str = "oxp";
 pub const GIVER: &str = "oxd-";
-/// Cable by which the devices of people get into a network: its end in the switch, and that of the node.
-pub const DOOR: &str = "oxr-";
-pub const DOOR_FAR: &str = "oxs-";
 /// The only one that the nodes have to open to each other, UDP.
 pub const MESH_PORT: u16 = 14790;
 /// These two only exist inside the encrypted interface.
@@ -424,9 +421,6 @@ pub struct Network {
     /// on the others somebody else already does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhcp: Option<Dhcp>,
-    /// The devices of people may be let in, and its machines see them all at this address.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub door: Option<Ipv4Addr>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -652,22 +646,8 @@ impl Network {
         let block = self.cidrs.first()?;
         let (first, last) = (u32::from(block.base), u32::from(block.last()));
         let middle = first + (last - first) / 2 + 1;
-        let own = [self.gateway, self.giver().map(|g| g.1), self.door];
-        (middle..last).chain(first + 1..middle).map(Ipv4Addr::from).find(|ip| !taken.contains(ip) && !own.contains(&Some(*ip)))
-    }
-
-    /// The card and the address of the door. The card never changes, so machines find it at once.
-    pub fn door(&self) -> Option<(Mac, Ipv4Addr)> {
-        let [.., a, b, c] = fnv(&[&self.name]).to_be_bytes();
-        Some((Mac([2, 0x6f, 0x7a, a, b, c]), self.door?))
-    }
-
-    pub fn door_link(&self) -> String {
-        format!("{DOOR}{}", self.name)
-    }
-
-    pub fn door_far(&self) -> String {
-        format!("{DOOR_FAR}{}", self.name)
+        let giver = self.giver().map(|g| g.1);
+        (middle..last).chain(first + 1..middle).map(Ipv4Addr::from).find(|ip| !taken.contains(ip) && self.gateway != Some(*ip) && giver != Some(*ip))
     }
 
     pub fn has_names(&self) -> bool {
@@ -1012,21 +992,6 @@ impl Desired {
             if n.cidrs.is_empty() {
                 e.push(format!("Network {name} needs at least one CIDR"));
             }
-            if let Some(ip) = n.door {
-                // Two nodes would answer for the same address.
-                if n.shared().is_some() || n.nodes().len() > 1 {
-                    e.push(format!("Remote access only reaches networks of one node, and {name} is on several"));
-                }
-                if !n.cidrs.iter().any(|c| c.is_host(ip)) {
-                    e.push(format!("The address for remote access, {ip}, is not one of network {name}"));
-                }
-                if n.gateway == Some(ip) || n.giver().is_some_and(|g| g.1 == ip) {
-                    e.push(format!("{ip} is already taken in {name}: choose another one for remote access"));
-                }
-                if self.nodes.iter().any(|m| m.ip == ip) {
-                    e.push(format!("{ip} is the address of the node: choose another one for the remote access of {name}"));
-                }
-            }
             if let Some(s) = &n.ipv6 {
                 if s.cidr.len != 64 || s.cidr.base.is_multicast() || s.cidr.base.is_unspecified() || s.cidr.overlaps(Cidr6::LINK) || u128::from(s.cidr.base) >> 64 == 0 {
                     e.push(format!("{} is not usable for the IPv6 of {name}: it has to be a /64 of its own", s.cidr));
@@ -1130,11 +1095,6 @@ impl Desired {
             {
                 e.push(format!("{ip} is taken in {}: it is where machines ask for their addresses", net.name));
             }
-        }
-        if let Some((mac, ip)) = net.door()
-            && (p.ips.contains(&ip) || p.mac == mac)
-        {
-            e.push(format!("{ip} is taken in {}: it is the address of remote access", net.name));
         }
         for ip in &p.ips {
             match net.cidrs.iter().find(|c| c.contains((*ip).into())) {

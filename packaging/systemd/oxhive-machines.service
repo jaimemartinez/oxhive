@@ -9,7 +9,7 @@ Documentation=file:///usr/share/doc/oxhive/README.md
 # then this one, with the network, the disks and D-Bus still there for the guests. The same for LVM and ZFS:
 # blk-availability.service closes on its way out the volumes that nobody uses.
 Before=oxhive.service
-After=network.target network-online.target remote-fs.target dbus.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service blk-availability.service zfs.target
+After=network.target network-online.target remote-fs.target dbus.service oxhive-net.service oxhive-volumes.service blk-availability.service zfs.target
 RequiresMountsFor=/var/lib/oxhive
 # Going to rescue mode does not switch anything off.
 IgnoreOnIsolate=yes

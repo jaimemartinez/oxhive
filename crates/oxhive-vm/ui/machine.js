@@ -7,21 +7,17 @@ import { usagePanel } from "./usage.js";
 import { createConsole } from "./console.js";
 import { beyond, can, everywhere } from "./users.js";
 import { movePanel } from "./migrate.js";
-import { folderPanel } from "./folders.js";
 import { adopt, reached, whereItWent } from "./nodes.js";
 import { cardLines } from "./networks.js";
 import { systemLines } from "./guest.js";
 import { isWindows, preparedLines } from "./guest-tools.js";
 import { guestLines } from "./templates.js";
 import { canMove, cure, diskMoveProgress, diskPlace, moveDisk, readyStorage } from "./storage.js";
-import { confinementLines, securityLines } from "./security.js";
-import { snapshotsPanel } from "./snapshots.js";
+import { confinementLines, securityLines, snapshotNote } from "./security.js";
 import { awayNote, awayText, editReplica, lagState } from "./replicas.js";
 import { backupMenu, checked, claim, earlierBackups, ownBackups, progress, unknownBackups } from "./backups.js";
-import { attachDisk, attachTo, deleteDetached, detachDisk, discDialog, diskNumber, takers, unsettledNotes } from "./change.js";
 import { isolatedNotes } from "./looks.js";
 import { restoredKey, restoredNotes } from "./putback.js";
-import { resourcePanel } from "./resources.js";
 import { NAME, changes, diskFields, dropNext, editVm, post, readDisk } from "./settings.js";
 import { actions, go, leaving, mainAction, nameOf, network, networks, returning, startRule, vmLabel, vmMenu, waiting } from "./machines.js";
 
@@ -39,7 +35,6 @@ function restPanel(S, url) {
     if (waiting(vm)) return ["It starts by itself soon", "Its turn in the automatic start has not come yet."];
     if (t?.state === "error" && ["start", "restart"].includes(t.action)) return ["It could not start", t.message];
     if (t?.action === "shut down") return ["Shut down", `Asked for ${by(t)}.`];
-    if (vm.ended) return ["The system ended it", vm.ended];
     if (t?.action === "force stop") return ["Stopped by force", `Asked for ${by(t)}. The system had no time to close its files.`];
     if (t && ["start", "restart", "resume"].includes(t.action)) return ["It stopped by itself", `Nobody asked for it here after it was started ${by(t)}. It was shut down from inside, or it failed.`];
     if (!vm.security_fixed && vm.settings.firmware === "uefi") return ["It has never been started", vm.settings.iso ? `It will boot from ${vm.settings.iso}.` : vm.guest ? "Its system configures itself the first time." : "There is no disc in its drive. Put one in with Edit, or it finds nothing to boot from."];
@@ -89,11 +84,11 @@ export function vmPage(S, id, show) {
   const copies = h("section", { class: "panel" });
   let copiesKey = "";
   const diskMove = h("div"), why = h("ul", { class: "notes" });
-  const move = movePanel(), part = resourcePanel(() => find()), shared = folderPanel(() => find());
+  const move = movePanel();
   const system = h("section", { class: "panel" });
   let systemKey = "";
-  const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = snapshotsPanel(S, id);
-  let last = "", links = null, linkKey = "";
+  const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = h("section", { class: "panel" });
+  let last = "", snapKey = "", list = [], links = null, linkKey = "";
   const find = () => S.vms.find((v) => v.id === id);
   const panel = (title, action) => h("header", {}, h("h2", {}, title), action);
   const lines = (pairs) => h("dl", {}, pairs.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v))));
@@ -105,15 +100,15 @@ export function vmPage(S, id, show) {
     title.textContent = s.name;
     status.replaceChildren(vmLabel(vm));
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm, false)));
-    const fix = vm.problem && cure(vm), next = changes(vm), whys = [...(vm.problem ? [h("li", { class: "bad" }, vm.problem, fix && h("div", { class: "line" }, btn(fix.label, fix.run, "", { why: fix.why })))] : []), ...(vm.unread ? [h("li", { class: "bad" }, h("p", {}, `${vm.unread.why}.`), h("p", {}, `${vm.unread.cure}. Until then ${off ? "it does not start" : "it goes on running"}, and nothing of it is changed or deleted. It comes back by itself once its files can be read.`), h("p", {}, h("code", {}, vm.unread.file)), h("p", {}, "What is shown here is what could be known of it."))] : []), ...(next.length ? [h("li", { class: "plain" }, h("p", {}, `${off ? "It will start with" : "From its next start"}: ${next.join(", ")}.`),
-      h("div", { class: "line" }, !off && btn("Restart now", () => ask(`Restart ${s.name}`, "Its system is asked to shut down, and it starts again with the new settings.", "Restart", a.reboot.run), "plain", { why: a.reboot?.why ?? (!a.reboot && "Resume it first") }), btn("Forget the change", () => attempt(dropNext(vm)), "plain", { why: a.edit.why })))] : []), ...unsettledNotes(vm)];
+    const fix = vm.problem && cure(vm), next = changes(vm), whys = [...(vm.problem ? [h("li", { class: "bad" }, vm.problem, fix && h("div", { class: "line" }, btn(fix.label, fix.run)))] : []), ...(next.length ? [h("li", { class: "plain" }, h("p", {}, `${off ? "It will start with" : "From its next start"}: ${next.join(", ")}.`),
+      h("div", { class: "line" }, !off && btn("Restart now", () => ask(`Restart ${s.name}`, "Its system is asked to shut down, and it starts again with the new settings.", "Restart", a.reboot.run), "plain", { why: a.reboot?.why ?? (!a.reboot && "Resume it first") }), btn("Forget the change", () => attempt(dropNext(vm)), "plain", { why: a.edit.why })))] : [])];
     why.replaceChildren(...whys, ...isolatedNotes(vm), ...restoredNotes(vm));
     note.hidden = !s.note;
     note.replaceChildren(panel("Note"), h("p", { class: "note" }, s.note ?? ""));
     about.textContent = [`Machine ${id}${S.base ? ` on ${S.name}` : ""}`, ...(s.tags ?? [])].join(", ");
     hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(find() ?? vm), "plain", { why: a.edit.why })), lines([
       ["Processor", isArm(s) ? [plural(s.cores, "core"), h("small", {}, PROCESSORS.aarch64)] : plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"], ...preparedLines(vm), ...securityLines(vm), ...confinementLines(vm),
-      ["Disc in the drive", [s.iso ?? "None", " ", btn(s.iso ? "Change or eject…" : "Insert…", () => discDialog(find() ?? vm), "plain", { why: a.edit.why })]], ["Boots from", s.boot === "disk" ? "Disk" : "Installation disc"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
+      ["Disc in the drive", s.iso ?? "None"], ["Boots from", s.boot === "disk" ? "Disk" : "Installation disc"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
       ...s.networks.flatMap((c, i) => [
         [s.networks.length > 1 ? `Network card ${i + 1}` : "Network", [network(c), h("small", { class: "num" }, vm.macs[i])]],
@@ -121,28 +116,18 @@ export function vmPage(S, id, show) {
       ...guestLines(vm, links, (x) => nameOf(x, S)),
     ]));
     const add = () => attempt((async () => { await readyStorage(S); const { form } = openDialog("Add disk", diskFields(S, 16), "Add", (f) => post(`${url}/disks`, readDisk(f))); if (isArm(s)) fitTo(form, true); })());
-    const n = (i) => diskNumber(vm, i), older = !vm.numbers && !off && "Shut it down first";
-    const grow = (d, i) => openDialog(`Grow disk ${n(i)}`, [h("p", {}, "Afterwards, grow the partition from inside the machine."),
+    const grow = (d, i) => openDialog(`Grow disk ${i}`, [h("p", {}, "Afterwards, grow the partition from inside the machine."),
       field("New size", "size", { type: "number", min: d.size_gib + 1, max: 16384, value: d.size_gib + 10 }, "GiB")], "Grow",
-    (f) => post(`${url}/disks/${n(i)}/resize`, { size_gib: Number(f.get("size")) }));
-    const diskBusy = (v) => (!reached(S) ? `${S.name} does not answer` : v.unread ? "Its files cannot be read" : v.disk_move ? "Wait until its disk is moved" : v.migration && "It is being moved to another node");
+    (f) => post(`${url}/disks/${i}/resize`, { size_gib: Number(f.get("size")) }));
+    const diskBusy = (v) => (!reached(S) ? `${S.name} does not answer` : v.disk_move ? "Wait until its disk is moved" : v.migration && "It is being moved to another node");
     const small = (d) => [d.bus === "sata" ? "SATA" : "VirtIO", diskPlace(S, d)].filter(Boolean).join(", ");
     const diskMenu = (d, i) => [
-      { label: "Grow…", icon: "plus", why: diskBusy(vm) || (vm.template ? "Turn it back into a machine first" : older), run: () => grow(d, i) },
+      { label: "Grow…", icon: "plus", why: diskBusy(vm) || (vm.template ? "Turn it back into a machine first" : !off && "Shut it down first"), run: () => grow(d, i) },
       { label: "Move…", icon: "open", why: diskBusy(vm) || (!canMove(S) && "There is only one storage location. Add another in Storage"), run: () => attempt(moveDisk(vm, i)) },
-      vm.numbers && { label: "Detach…", icon: "stop", why: diskBusy(vm) || (vm.template && "Turn it back into a machine first"), run: () => detachDisk(vm, i) },
-    ].filter(Boolean);
-    const looseMenu = (x) => [
-      { label: `Attach to ${s.name}`, icon: "plus", why: diskBusy(vm) || (vm.template && "Turn it back into a machine first"), run: () => attachDisk(vm, x) },
-      { label: "Attach to another…", icon: "open", why: diskBusy(vm) || (!takers(vm).length && "There is no other machine on this node whose disks you may change"), run: () => attachTo(vm, x) },
-      { label: "Delete…", icon: "trash", danger: true, why: diskBusy(vm), run: () => deleteDetached(vm, x) },
     ];
-    const loose = vm.detached ?? [];
-    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { why: !can("administrator", "vm-configure", id) ? beyond("administrator") : vm.unread ? "Its files cannot be read" : vm.template ? "Turn it back into a machine first" : (!off && isArm(s) && "Shut it down first: machines for ARM only change this when they start") || older || vm.disks.length >= 5 && "It already has 5 disks, the most a machine can have" })),
-      vm.disks.length ? h("ul", {}, vm.disks.map((d, i) => h("li", {}, h("span", { class: "grow" }, `Disk ${n(i)}`, h("small", {}, small(d))), h("span", { class: "num" }, `${d.size_gib} GiB`),
-        can("administrator", "vm-configure", id) && menuButton(() => diskMenu(d, i), `Actions for disk ${n(i)}`)))) : h("p", { class: "muted" }, "No disks"),
-      ...(loose.length ? [h("h3", {}, "Detached disks"), h("ul", {}, loose.map((x) => h("li", {}, h("span", { class: "grow" }, `Disk ${x.disk.number}`, h("small", {}, [small(x.disk), `since ${date(x.since)}`].join(", "))), h("span", { class: "num" }, `${x.disk.size_gib} GiB`),
-        can("administrator", "vm-configure", id) && menuButton(() => looseMenu(x), `Actions for detached disk ${x.disk.number}`))))] : []), diskMove);
+    disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { why: !can("administrator", "vm-configure", id) ? beyond("administrator") : vm.template ? "Turn it back into a machine first" : !off ? "Shut it down first" : vm.disks.length >= 5 && "It already has 5 disks, the most a machine can have" })),
+      vm.disks.length ? h("ul", {}, vm.disks.map((d, i) => h("li", {}, h("span", { class: "grow" }, `Disk ${i}`, h("small", {}, small(d))), h("span", { class: "num" }, `${d.size_gib} GiB`),
+        can("administrator", "vm-configure", id) && menuButton(() => diskMenu(d, i), `Actions for disk ${i}`)))) : h("p", { class: "muted" }, "No disks"), diskMove);
   }
 
   function drawSystem(vm) {
@@ -173,6 +158,21 @@ export function vmPage(S, id, show) {
     if (focused) copies.querySelector("button")?.focus();
   }
 
+  function drawSnaps(vm) {
+    const off = vm.status === "stopped" && !vm.template, no = !reached(S) ? `${S.name} does not answer` : !can("operator", "vm-snapshot", id) && beyond("operator");
+    const add = () => openDialog("Take snapshot", field("Name", "name", { maxlength: 40, ...NAME, placeholder: "before-upgrade", autocomplete: "off" }), "Take", (f) => post(`${url}/snapshots`, { name: f.get("name") }));
+    const items = (x) => {
+      const one = `${url}/snapshots/${encodeURIComponent(x.name)}`;
+      return [
+        { label: "Restore…", icon: "reset", why: no || (vm.template ? "Turn it back into a machine first" : !off && "Shut it down first"), run: () => ask(`Restore ${x.name}`, `The disks return to that point and everything written since then is lost.${snapshotNote(vm)}`, "Restore", () => post(`${one}/rollback`)) },
+        { label: "Delete…", icon: "trash", danger: true, why: no || (vm.template && "Turn it back into a machine first"), run: () => ask(`Delete ${x.name}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(one, { method: "DELETE" })) },
+      ];
+    };
+    snaps.replaceChildren(panel("Snapshots", btn("Take", add, "plain", { why: no || (vm.template ? "Turn it back into a machine first" : !vm.disks.length && "It has no disks") })),
+      list.length ? h("ul", {}, list.map((x) => h("li", {}, h("span", { class: "grow" }, x.name, h("small", {}, date(x.created))), menuButton(() => items(x), `Actions for ${x.name}`))))
+        : h("p", { class: "muted" }, "None yet"));
+  }
+
   /** It is no longer here: if it was moved, the page goes with it. */
   async function follow() {
     // What was asked before it was made does not have it.
@@ -193,7 +193,7 @@ export function vmPage(S, id, show) {
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), about), tools), why,
-      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, part.el, shared.el, disks, snaps.el, copies))],
+      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, disks, snaps, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
@@ -212,15 +212,17 @@ export function vmPage(S, id, show) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`${url}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.unread, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, vm.numbers, vm.detached, vm.changes, vm.unsettled, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawSystem(vm);
-      part.update(vm, reached(S));
-      shared.update(vm, reached(S));
       drawCopies(vm);
       move.update(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;
-      await snaps.update(vm, `${key} ${tasks}`);
+      const now = `${key} ${tasks}`;
+      if (now === snapKey) return;
+      snapKey = now;
+      list = vm.disks.length ? await api(`${url}/snapshots`).catch(() => { snapKey = ""; return list; }) : [];
+      drawSnaps(vm);
     },
   };
 }

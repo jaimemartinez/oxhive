@@ -3,7 +3,7 @@
 import { api, btn, bytes, h, head, icon, openDialog, plural } from "./lib.js";
 import { copyText } from "./steps.js";
 
-const NAMES = { activity: "Activity", advice: "Capacity", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-machines": "Machine shutdown", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-update": "Updates", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
+const NAMES = { activity: "Activity", advice: "Capacity", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-machines": "Machine shutdown", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-update": "Updates", "oxhive-volumes": "Volumes" };
 const day = (ms) => new Date(ms).toLocaleDateString("en", { weekday: "short", year: "numeric", month: "short", day: "numeric" });
 const time = (ms) => new Date(ms).toLocaleTimeString("en", { hour12: false });
 

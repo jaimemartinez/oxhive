@@ -5,7 +5,10 @@
 
 Needs KVM, qemu-system-x86, ovmf, xorriso, lvm2 and root, to look at the virtual drives. Only for a computer that is
 thrown away after."""
-import argparse, contextlib, hashlib, http.client, json, os, re, secrets, shutil, socket, ssl, subprocess, sys, threading, time
+import argparse, contextlib, glob, hashlib, http.client, json, os, random, re, secrets, shutil, socket, ssl, struct, subprocess, sys, threading, time
+
+sys.dont_write_bytecode = True
+import thin
 
 GIB = 1 << 30
 PASSWORD = "trial-" + secrets.token_hex(8)
@@ -93,11 +96,24 @@ class Page:
         return wait(lambda: {"vm", "watch", "advice", "far"} <= (of := self.modules()).keys() and set(of.values()) == {"running"}, seconds)
 
 
+# How a drive is connected: what it hangs from, and itself.
+HOW = {
+    "sata": (None, "ide-hd,bus=ide.{n}"),
+    "nvme": (None, "nvme"),
+    "virtio": (None, "virtio-blk-pci"),
+    "sas": ("mptsas1068,id=sas", "scsi-hd,bus=sas.0,scsi-id={n}"),
+    "raid": ("megasas,id=raid", "scsi-hd,bus=raid.0,scsi-id={n}"),
+    "usb": ("qemu-xhci,id=usb", "usb-storage,bus=usb.0"),
+}
+LARGE = ",logical_block_size=4096,physical_block_size=4096"
+
+
 class Machine(Page):
-    """A computer with its drives, as [(file, serial number)]. Its card is alone with this computer, or in the network
+    """A computer with its drives, as [(file, serial number, how)]. `how` is one of HOW, SATA if it is not said, with "4k" after it
+    for sectors of 4096 bytes. `log`: what is written to the first one goes there too, in its order. Its card is alone with this computer, or in the network
     of the interface `tap`, with that address."""
 
-    def __init__(self, name, disks, firmware="bios", image=None, answers=None, cable=True, answers_serial=None, vga="std", tap=None):
+    def __init__(self, name, disks, firmware="bios", image=None, answers=None, cable=True, answers_serial=None, vga="std", tap=None, stick=False, log=None):
         super().__init__(*((tap[1], 8443) if tap else ("127.0.0.1", free_port())), PASSWORD)
         self.name = name
         self.serial, path = f"{WORK}/{name}.log", f"{WORK}/qmp"
@@ -118,9 +134,24 @@ class Machine(Page):
             a += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M{code}.fd", "-drive", f"if=pflash,format=raw,unit=1,file={kept}"]
             if firmware == "secure":
                 a += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
-        for n, (f, serial) in enumerate(disks):
-            a += ["-drive", f"file={f},format=raw,if=none,id=d{n},cache=writeback,discard=unmap", "-device", f"ide-hd,bus=ide.{n},drive=d{n},serial={serial},bootindex={2 + n}"]
-        if image:
+        hubs = ["qemu-xhci,id=usb"] if image and stick else []
+        for n, (f, serial, *how) in enumerate(disks):
+            how = how[0] if how else "sata"
+            hub, device = HOW[how.removesuffix("4k")]
+            if hub and hub not in hubs:
+                hubs.append(hub)
+            if log and n == 0:
+                open(log, "w").close()
+                a += ["-drive", f"driver=blklogwrites,if=none,id=d0,cache=writeback,discard=unmap,file.driver=raw,file.file.driver=file,file.file.filename={f},log.driver=file,log.filename={log},log-sector-size=512"]
+            else:
+                a += ["-drive", f"file={f},format=raw,if=none,id=d{n},cache=writeback,discard=unmap"]
+            a += ["-device", f"{device.format(n=n)},drive=d{n},serial={serial},bootindex={2 + n}{LARGE if how.endswith('4k') else ''}"]
+        # Before what hangs from them.
+        at = a.index("-S") + 1
+        a[at:at] = [x for h in hubs for x in ("-device", h)]
+        if image and stick:
+            a += ["-drive", f"file={image},format=raw,snapshot=on,if=none,id=i", "-device", "usb-storage,bus=usb.0,drive=i,serial=STICK,bootindex=1"]
+        elif image:
             a += ["-drive", f"file={image},format=raw,media=cdrom,readonly=on,if=none,id=i", "-device", "scsi-cd,bus=scsi.0,drive=i,bootindex=1"]
         if answers is not None:
             at = f"{WORK}/{name}-answers"
@@ -271,9 +302,9 @@ def tail(m, lines=40):
     print("\n".join("    | " + x for x in m.text().replace(PASSWORD, "(password)").splitlines()[-lines:]), flush=True)
 
 
-def installs(name, disks, firmware="bios", erase=False, cable=True, **more):
+def installs(name, disks, firmware="bios", erase=False, cable=True, stick=False, log=None, **more):
     """Installs with the file of answers until it turns itself off."""
-    m = Machine(name, disks, firmware, image=IMAGE, answers=answers(erase=erase, **more), cable=cable)
+    m = Machine(name, disks, firmware, image=IMAGE, answers=answers(erase=erase, **more), cable=cable, stick=stick, log=log)
     try:
         t = time.time()
         r = m.until(["OXHIVE-INSTALL done", "OXHIVE-INSTALL stopped"], 1200)
@@ -321,9 +352,9 @@ def works(name, disks, firmware="bios", machine=True, called="trial1"):
         m.cut()
 
 
-def inside(name, path):
+def inside(name, path, sector=512):
     """What is on the drive: what has to be there, what must not, and what no other node may have."""
-    loop, at, group = sh("losetup", "--find", "--show", "-P", path), f"{WORK}/mnt", None
+    loop, at, group = sh("losetup", "--find", "--show", "-P", "--sector-size", str(sector), path), f"{WORK}/mnt", None
     os.makedirs(at, exist_ok=True)
     try:
         sh("udevadm", "settle")
@@ -345,6 +376,11 @@ def inside(name, path):
         r = sh("chroot", at, "dpkg-query", "-W", "-f", "${Package} ${Section}\\n")
         other = sorted(x.split()[0] for x in r.splitlines() if re.search(r" (contrib|non-free)", x))
         check(other == ["firmware-bnx2", "firmware-bnx2x", "firmware-qlogic", "firmware-realtek"], name, "of what is not free, only the four of firmware", other)
+        kernels = [os.path.basename(f) for f in glob.glob(f"{at}/boot/vmlinuz-*") + glob.glob(f"{at}/boot/initrd.img-*")]
+        version = kernels[0].split("-", 1)[1] if kernels else "none"
+        check(sorted(kernels) == [f"initrd.img-{version}", f"vmlinuz-{version}"], name, "it has its own kernel, and what it starts with", kernels)
+        check(not (bad := list(thin.verify(at, f"linux-image-{version}", "shim-signed", "grub-efi-amd64-signed"))), name, "the kernel and the loaders are those of their packages", bad[:5])
+        check(not (bad := list(thin.there(at, thin.rules()))), name, "what is left out is not there", len(bad), bad[:3])
         log = read("var/log/oxhive-install.log")
         check(PASSWORD not in log and HASH not in log, name, "neither the password nor its hash is in the log")
         return {f: hashlib.sha256(read(f).encode()).hexdigest() for f in ("etc/machine-id", "etc/ssh/ssh_host_ed25519_key.pub")}
@@ -371,6 +407,279 @@ def normal(firmware):
     check(digest(other) == before, firmware, "the other drive is the same")
     nowhere(firmware, d)
     return one
+
+
+def drives(firmware, *hows):
+    """The image on a USB stick, and the drive connected in each way, with another one that has something."""
+    for how in hows:
+        name = f"{firmware}-{how}"
+        d, other = disk(name), disk(name + "-other", 2 * GIB)
+        put(other)
+        before, disks = digest(other), [(d, "DISK1", how), (other, "OTHER", "usb" if how == "sata" else "sata")]
+        if installs(name, disks, firmware, stick=True):
+            inside(name, d, 4096 if how.endswith("4k") else 512)
+            works(name + "-node", disks, firmware)
+            check(digest(other) == before, name, "the other drive is the same")
+        for f in (d, other):
+            os.remove(f)
+
+
+def cannot():
+    """What this computer could not start from, or is the image itself, is refused with nothing written."""
+    for name, how, serial, why in (("nvme4k", "nvme4k", "DISK1", "cannot start from it"), ("sas4k", "sas4k", "DISK1", "cannot start from it"), ("stick", "sata", "STICK", "the installer started from it")):
+        d = disk("cannot")
+        before = digest(d)
+        m = Machine("cannot-" + name, [(d, "DISK1", how)], image=IMAGE, answers=answers(serial, True), stick=True)
+        r = m.until(["OXHIVE-INSTALL stopped", "OXHIVE-INSTALL done"], 300)
+        time.sleep(1)
+        if not check(r == "OXHIVE-INSTALL stopped" and why in m.text(), "cannot", name, r, (re.findall(r"stopped: (.*)", m.text()) or [""])[0]):
+            tail(m)
+        m.cut()
+        check(digest(d) == before, "cannot", name, "the drive has not changed")
+
+
+def two(firmware="uefi"):
+    """Oxhive on both drives of the same computer: each one starts by itself, with the other there or not, and does not touch it."""
+    a, b = (disk("two-a"), "DISK1", "sata"), (disk("two-b"), "DISK2", "nvme")
+    if not installs("two-a", [a, b], firmware):
+        return
+    before = digest(a[0])
+    if not installs("two-b", [b, a], firmware, drive="DISK2"):
+        return
+    check(digest(a[0]) == before, "two", "installing on the second one does not change the first one")
+    for one, other, called in ((a, b, "first"), (b, a, "second")):
+        before = digest(other[0])
+        works(f"two-{called}", [one, other], firmware)
+        check(digest(other[0]) == before, "two", called, "the other drive is the same")
+        works(f"two-{called}-alone", [one], firmware, machine=False)
+
+
+# ---- Drives that say that they saved something and did not ----
+
+
+class Made:
+    """A drive made by the device mapper over a file. `table` is written with {0} for the file."""
+
+    def __init__(self, name, path, *table):
+        self.name, self.loop = f"oxhive-trial-{name}", sh("losetup", "--find", "--show", path)
+        self.path = f"/dev/mapper/{self.name}"
+        sh("dmsetup", "create", self.name, input=self.lines(table))
+
+    def lines(self, table):
+        out, at = "", 0
+        for size, what in table:
+            out += f"{at} {size // 512} {what.format(self.loop)}\n"
+            at += size // 512
+        return out
+
+    def becomes(self, *table):
+        sh("dmsetup", "suspend", self.name)
+        sh("dmsetup", "load", self.name, input=self.lines(table))
+        sh("dmsetup", "resume", self.name)
+
+    def gone(self):
+        sh("udevadm", "settle")
+        sh("dmsetup", "remove", "--retry", self.name)
+        sh("losetup", "-d", self.loop)
+
+
+WHOLE = "linear {0} 0"
+# It answers that everything was written, and keeps nothing from then on.
+KEEPS_NOTHING = "flakey {0} 0 0 1 1 drop_writes"
+
+
+def lies():
+    """The installer never says that it is done over a drive that did not keep what it was given."""
+    size = 24 * GIB
+    for name, *table in (
+        ("it has 6 GiB and says 24", (6 * GIB, WHOLE), (18 * GIB, "zero")),
+        ("it has 20 GiB and says 24", (20 * GIB, WHOLE), (4 * GIB, "zero")),
+        ("it has 16 GiB, says 24 and begins again", (16 * GIB, WHOLE), (8 * GIB, WHOLE)),
+        ("it keeps nothing", (size, "zero")),
+        ("a part of it gives errors", (10 * GIB, WHOLE), (4 * GIB, "error"), (10 * GIB, "linear {0} " + str(14 * GIB // 512))),
+    ):
+        d = Made("lies", disk("lies", size), *table)
+        # One that gives errors is not known to be empty.
+        m = Machine("lies", [(d.path, "DISK1")], image=IMAGE, answers=answers(erase=True))
+        r = m.until(["OXHIVE-INSTALL done", "OXHIVE-INSTALL stopped"], 1200)
+        time.sleep(1)
+        why = (re.findall(r"stopped: (.*)", m.text()) or [""])[0]
+        if not check(r == "OXHIVE-INSTALL stopped" and ("did not keep" in why or "cannot be written or read" in why), "lies", name, why or r):
+            tail(m)
+        m.cut()
+        d.gone()
+    if subprocess.run(["modprobe", "dm-flakey"]).returncode:
+        return check(False, "lies", "this kernel has no dm-flakey: install linux-modules-extra")
+    for step, after in (("Copying the system", 1), ("Copying the system", 15), ("Setting it up", 0), ("Setting it up", 4), ("Making it able to start", 0), ("Making it able to start", 3), ("Making it able to start", 6)):
+        name = f"it keeps nothing from {after} s after '{step}'"
+        d = Made("lies", disk("lies", size), (size, WHOLE))
+        m = Machine("lies", [(d.path, "DISK1")], image=IMAGE, answers=answers())
+        began = m.until([step, "OXHIVE-INSTALL stopped"], 600) == step
+        time.sleep(after)
+        early = "OXHIVE-INSTALL done" not in m.text()
+        d.becomes((size, KEEPS_NOTHING))
+        r = m.until(["OXHIVE-INSTALL done", "OXHIVE-INSTALL stopped"], 1200)
+        time.sleep(1)
+        if not check(began and (r == "OXHIVE-INSTALL stopped" or not early), "lies", name, r if early else "it had ended before", (re.findall(r"stopped: (.*)", m.text()) or [""])[0]):
+            tail(m)
+        m.cut()
+        d.gone()
+
+
+class Written:
+    """What a computer wrote to its drive, in its order, as QEMU keeps it (the format of dm-log-writes). A drive has a memory
+    of its own, that it only has to empty when it is told: the power may take away anything written after that."""
+
+    SECTOR, FLUSH, FUA, DISCARD = 512, 1, 2, 4
+
+    def __init__(self, path):
+        self.path, self.all = path, []
+        with open(path, "rb") as f:
+            end, at = os.fstat(f.fileno()).st_size, self.SECTOR
+            while at + self.SECTOR <= end:
+                f.seek(at)
+                sector, n, flags, _ = struct.unpack("<QQQQ", f.read(32))
+                data = 0 if flags & self.DISCARD else n * self.SECTOR
+                if at + self.SECTOR + data > end:
+                    break
+                self.all.append((at + self.SECTOR, sector * self.SECTOR, data, flags))
+                at += self.SECTOR + data
+
+    def until(self, size):
+        """How many of them there were when the file had that size."""
+        return sum(at + data <= size for at, _, data, _ in self.all)
+
+    def safe(self, count):
+        """How many of the first ones were there when the drive was last told to empty its memory."""
+        return max((k + 1 for k in range(count) if self.all[k][3] & self.FLUSH), default=0)
+
+    def put(self, disk, some, stays=lambda: True):
+        """Writes them, in pieces of 4 KiB: those that stay, and those that were sent past the memory of the drive."""
+        with open(self.path, "rb") as f, open(disk, "r+b") as d:
+            for at, where, data, flags in some:
+                f.seek(at)
+                for k in range(0, data, 4096):
+                    b = f.read(min(4096, data - k))
+                    if flags & self.FUA or stays():
+                        d.seek(where + k)
+                        d.write(b)
+
+
+def after_power(w, base, done, count, to, luck):
+    """The drive as it could be if the power went after `count` of them. `base` has the first `done`. Returns how many it has now.
+    Without `luck`, the worst: nothing that it had not been told to keep."""
+    safe = max(w.safe(count), done)
+    w.put(base, w.all[done:safe])
+    sh("cp", "--sparse=always", base, to)
+    w.put(to, w.all[safe:count], (lambda: luck.random() < 0.5) if luck else (lambda: False))
+    return safe
+
+
+def washed():
+    """The power goes while it installs, and with it what the drive had only in its memory."""
+    d, log = disk("washed"), f"{WORK}/washed.written"
+    m = Machine("washed", [(d, "DISK1")], image=IMAGE, answers=answers(), log=log)
+    good = m.until(["OXHIVE-INSTALL done", "OXHIVE-INSTALL stopped"], 1800) == "OXHIVE-INSTALL done"
+    size = os.path.getsize(log)
+    if not check(good, "washed", "it installs"):
+        tail(m)
+        return m.cut()
+    m.cut()
+    w = Written(log)
+    end, seed = w.until(size), secrets.randbits(32)
+    print(f"     {end} writes, {sum(x[3] & w.FLUSH for x in w.all[:end])} orders to keep them, seed {seed}", flush=True)
+    luck = random.Random(seed)
+    base, to, done, started = disk("washed-base"), disk("washed-after"), 0, 0
+    os.truncate(base, 24 * GIB)
+    for x in (0.02, 0.2, 0.5, 0.8, 0.9, 0.95, 0.97, 0.98, 0.985, 0.99, 0.993, 0.996, 0.998, 0.999):
+        done = after_power(w, base, done, int(end * x), to, luck)
+        m = Machine("washed-after", [(to, "DISK1")])
+        if m.until(["Linux version"], 40):
+            started += 1
+            if not check(m.login(300), "washed", f"after {x:.1%} of what it wrote", "it starts, so it has to work"):
+                tail(m, 60)
+        else:
+            check(True, "washed", f"after {x:.1%} of what it wrote", "it does not start")
+        m.cut()
+    print(f"     after {started} it started")
+    # Once it says that it is done, nothing may be missing.
+    after_power(w, base, done, end, to, None)
+    works("washed-done", [(to, "DISK1")])
+    for f in (log, base, to):
+        os.remove(f)
+
+
+def woken():
+    """The power goes in the first start, while the keys are made, and with it what the drive had only in its memory."""
+    d, log = disk("woken"), f"{WORK}/woken.written"
+    if not installs("woken", [(d, "DISK1")]):
+        return
+    base, to = f"{WORK}/woken-base.img", f"{WORK}/woken-after.img"
+    sh("cp", "--sparse=always", d, base)
+    m = Machine("woken-whole", [(d, "DISK1")], log=log)
+    good = check(m.login(300), "woken", "the page answers")
+    size = os.path.getsize(log)
+    m.cut()
+    if not good:
+        return tail(m)
+    w, done, seed = Written(log), 0, secrets.randbits(32)
+    end, luck = w.until(size), random.Random(seed)
+    print(f"     {end} writes, {sum(x[3] & w.FLUSH for x in w.all[:end])} orders to keep them, seed {seed}", flush=True)
+    for n in range(1, 13):
+        count = end * n // 12
+        for how, chance in (("nothing more", None), ("some more", luck)):
+            done = after_power(w, base, done, count, to, chance)
+            # The screen shows the fingerprint of the certificate that the page gives, so the keys are whole.
+            works(f"woken-{n}-{how.split()[0]}", [(to, "DISK1")], machine=n % 4 == 0)
+    for f in (log, base, to):
+        os.remove(f)
+
+
+def kept():
+    """What the page says that is done has to be there after the power goes, with what the drive had only in its memory lost."""
+    d, log = disk("kept"), f"{WORK}/kept.written"
+    if not installs("kept", [(d, "DISK1")]):
+        return
+    base, to = f"{WORK}/kept-base.img", f"{WORK}/kept-after.img"
+    sh("cp", "--sparse=always", d, base)
+    m = Machine("kept-node", [(d, "DISK1")], log=log)
+    if not check(m.login(300), "kept", "the page answers"):
+        tail(m)
+        return m.cut()
+    small = lambda n: {"id": n, "settings": {"name": f"vm{n}", "cores": 1, "memory_mib": 256}, "disks": [{"size_gib": 1}]}
+    has = lambda p, n: p.api("GET", f"/vms/{n}")[0] == 200
+    snaps = lambda p: json.dumps(p.api("GET", "/vms/101/snapshots")[1])
+    acts = (
+        ("a machine is made", ("POST", "/vms", small(101)), lambda p: has(p, 101)),
+        ("another one is made", ("POST", "/vms", small(102)), lambda p: has(p, 102)),
+        ("a snapshot is taken", ("POST", "/vms/101/snapshots", {"name": "one"}), lambda p: "one" in snaps(p)),
+        ("one is deleted", ("DELETE", "/vms/102", None), lambda p: not has(p, 102)),
+        ("another snapshot is taken", ("POST", "/vms/101/snapshots", {"name": "two"}), lambda p: "two" in snaps(p) and "one" in snaps(p)),
+        ("the first one is deleted", ("DELETE", "/vms/101/snapshots/one", None), lambda p: "two" in snaps(p) and '"one"' not in snaps(p)),
+    )
+    sizes = []
+    for what, ask, there in acts:
+        good, v = m.task(*ask)
+        sizes.append(os.path.getsize(log))
+        if not check(good and there(m), "kept", what, "" if good else v):
+            return m.cut()
+        time.sleep(1)
+    m.cut()
+    w, done, seed = Written(log), 0, secrets.randbits(32)
+    print(f"     {len(w.all)} writes, seed {seed}", flush=True)
+    luck = random.Random(seed)
+    for (what, _, there), size in zip(acts, sizes):
+        for how, chance in (("nothing more", None), ("some more", luck)):
+            done = after_power(w, base, done, w.until(size), to, chance)
+            m = Machine("kept-after", [(to, "DISK1")])
+            if not check(m.login(300), "kept", f"{what}, the power goes with {how} written", "the node starts") or not check(there(m), "kept", what, "and it is there"):
+                tail(m, 60)
+            else:
+                good, v = m.task("POST", "/vms/101/power/start")
+                check(good, "kept", what, "and the machine starts", "" if good else v)
+            m.cut()
+    for f in (log, base, to):
+        os.remove(f)
 
 
 def bios():
@@ -557,6 +866,52 @@ WITH_GRAPHICS = (
 )
 
 
+# What dpkg would bring back if it did not have the list.
+BACK = """find /usr/share/man /usr/share/info /usr/share/locale /usr/lib/modules/*/kernel/sound/pci /usr/lib/modules/*/kernel/drivers/net/wireless /usr/lib/firmware/rtw89 -type f 2>/dev/null | grep -v locale.alias | head -5"""
+
+
+def kernel():
+    """The packages are updated as whoever has the node would do it, with those of today. With Secure Boot, which has to accept
+    the kernel that comes."""
+    name, d = "kernel", disk("kernel")
+    if not installs(name, [(d, "DISK1")], "secure", more=as_root()):
+        return
+    m = Machine(name + "-updates", [(d, "DISK1")], "secure")
+    try:
+        if not check(m.login(300) and m.root(), name, "root comes in by the console"):
+            return tail(m)
+        run = lambda c, s=60: m.run("export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8; " + c, s)
+        before = run("uname -r")[1]
+        if not check(wait(lambda: run("apt-get -qq update", 200)[0] == 0, 300, 5), name, "the lists of packages come"):
+            return tail(m)
+        code, said = run("apt-get -qy -o Dpkg::Options::=--force-confold dist-upgrade", 1500)
+        check(code == 0, name, "everything is updated", *([] if code == 0 else [said[-1500:]]))
+        newest = run("ls -v /boot/vmlinuz-* | tail -1")[1].split("vmlinuz-")[-1]
+        print(f"     {before} -> {newest}", flush=True)
+        # If there was nothing newer, the same one again. And a package that has a manual, documents and translations.
+        code, said = run(f"apt-get -qy install --reinstall {'' if newest != before else 'linux-image-' + newest} nano", 900)
+        check(code == 0, name, "the packages are installed again", *([] if code == 0 else [said[-1500:]]))
+        code, said = run(BACK)
+        check(not said, name, "what is left out did not come back", said)
+        code, said = run("test -s /usr/share/doc/nano/copyright && dpkg --audit")
+        check(code == 0 and not said, name, "with the licences, and nothing halfway", said)
+        code, said = run(f"dpkg --verify linux-image-{newest} | grep -v ^missing", 120)
+        check(not said, name, "the kernel is that of its package", said)
+        code, said = run(f"test -s /boot/initrd.img-{newest} && modprobe -n vfio-pci && modprobe -n kvm && depmod -n >/dev/null")
+        check(code == 0, name, "the drivers are there", said)
+        m.qmp("system_powerdown")
+        check(m.ended(240), name, "it turns off in order")
+    finally:
+        m.cut()
+    works(name + "-node", [(d, "DISK1")], "secure")
+    m = Machine(name + "-after", [(d, "DISK1")], "secure")
+    try:
+        if check(m.login(300) and m.root(), name, "root comes in again"):
+            check(m.run("uname -r")[1] == newest, name, "it starts with the kernel that came")
+    finally:
+        m.cut()
+
+
 def blind():
     """Without a screen that can be drawn on, the questions are in text by themselves."""
     d = disk("blind")
@@ -700,7 +1055,9 @@ def everything(cases, known):
     sys.exit(bool(failed))
 
 
-CASES = {"bios": bios, "uefi": lambda: normal("uefi"), "secure": lambda: normal("secure"), "refused": refused, "offline": offline, "asked": asked, "uefi-asked": lambda: asked("uefi-asked", "uefi"), "text": lambda: asked("text", steps=IN_TEXT, pick=1), "blind": blind, "serial": serial, "cuts": cuts, "first": first}
+CASES = {"bios": bios, "uefi": lambda: normal("uefi"), "secure": lambda: normal("secure"), "refused": refused, "offline": offline, "asked": asked, "uefi-asked": lambda: asked("uefi-asked", "uefi"), "text": lambda: asked("text", steps=IN_TEXT, pick=1), "blind": blind, "serial": serial, "cuts": cuts, "first": first, "kernel": kernel,
+         "bios-drives": lambda: drives("bios", "nvme", "sas", "raid", "usb", "virtio"), "uefi-drives": lambda: drives("uefi", "nvme", "sas", "usb", "nvme4k", "sas4k"), "secure-drives": lambda: drives("secure", "nvme4k", "usb"),
+         "cannot": cannot, "two": two, "lies": lies, "washed": washed, "woken": woken, "kept": kept}
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

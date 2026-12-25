@@ -8,7 +8,7 @@
 use super::shared_copy::Found;
 use super::*;
 use crate::audit::{Actor, Audit, Draft, Outcome, actions};
-use crate::guard::{self, Held};
+use crate::guard;
 use crate::tasks::Tasks;
 
 /// For who has to wait for something else about the same machine.
@@ -59,8 +59,6 @@ pub(super) struct Record {
 pub(super) struct Ha {
     folder: PathBuf,
     records: Mutex<BTreeMap<u32, Record>>,
-    /// The records that cannot be read. They are left as they are, and so are their machines.
-    lost: Mutex<BTreeMap<u32, unread::Unread>>,
     /// The machines that a previous server left have been looked at.
     pub(super) ready: AtomicBool,
     /// Orders about each machine, one at a time.
@@ -76,8 +74,6 @@ pub(super) struct Mine {
     pub(super) marked: AtomicBool,
     /// Deadline that its guard has.
     until: Mutex<Option<u64>>,
-    /// Its process, as its guard tells it, while `runtime.json` cannot be read.
-    hidden: Mutex<Option<Held>>,
     /// Why nobody may touch it here while it is off.
     held: Mutex<Option<String>>,
     /// Why it is going to be off, if somebody knows.
@@ -95,42 +91,16 @@ impl Ha {
     pub(super) fn load(data: &Path) -> anyhow::Result<Self> {
         let folder = data.join("protected");
         std::fs::create_dir_all(&folder)?;
-        let (mut records, mut lost) = (BTreeMap::new(), BTreeMap::new());
+        let mut records = BTreeMap::new();
         for f in std::fs::read_dir(&folder)? {
             let path = f?.path();
             let id = path.file_stem().and_then(|n| n.to_str()).and_then(|n| n.parse::<u32>().ok());
             let Some(id) = id.filter(|_| path.extension().is_some_and(|x| x == "json")) else { continue };
-            // Without it, a machine that may run elsewhere would start here: that one waits.
-            match serde_json::from_slice(&std::fs::read(&path)?) {
-                Ok(r) => _ = records.insert(id, r),
-                Err(e) => _ = lost.insert(id, unread::of_json(&path, &e, false)),
-            }
+            // Without it, a machine that may run elsewhere would start here.
+            let r = serde_json::from_slice(&std::fs::read(&path)?).with_context(|| format!("damaged record of a protected machine: {}", path.display()))?;
+            records.insert(id, r);
         }
-        Ok(Self { folder, records: Mutex::new(records), lost: Mutex::new(lost), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default() })
-    }
-
-    pub(super) fn lost(&self, id: u32) -> Option<unread::Unread> {
-        self.lost.lock().unwrap().get(&id).cloned()
-    }
-
-    /// Somebody may have repaired it.
-    pub(super) fn read_again(&self, id: u32) {
-        if self.lost(id).is_none() {
-            return;
-        }
-        let r = match std::fs::read(self.folder.join(format!("{id}.json"))) {
-            Ok(b) => serde_json::from_slice(&b).ok(),
-            Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(Record::default),
-        };
-        if let Some(r) = r {
-            self.records.lock().unwrap().insert(id, r);
-            self.lost.lock().unwrap().remove(&id);
-        }
-    }
-
-    /// Of the machine that had this number when something was last written about it.
-    pub(super) fn identity(&self, id: u32) -> Option<String> {
-        self.records.lock().unwrap().get(&id).map(|r| r.identity.clone()).filter(|i| !i.is_empty())
+        Ok(Self { folder, records: Mutex::new(records), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default() })
     }
 
     pub(super) fn attach(&self, vms: &BTreeMap<u32, Arc<Entry>>) {
@@ -153,19 +123,13 @@ impl Ha {
 
     /// On disk before anything is done about it.
     pub(super) fn save(&self, id: u32, r: Record) -> Result<()> {
-        self.require_read(id)?;
         let mut all = self.records.lock().unwrap();
         write_atomic(&self.folder.join(format!("{id}.json")), &serde_json::to_vec_pretty(&r)?)?;
         all.insert(id, r);
         Ok(())
     }
 
-    fn require_read(&self, id: u32) -> Result<()> {
-        self.lost(id).map_or(Ok(()), |u| Err(Error::conflict(format!("What is known of machine {id} for high availability cannot be read. {u}"))))
-    }
-
     async fn turn(&self, id: u32) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        self.require_read(id)?;
         let turn = self.turns.lock().unwrap().entry(id).or_default().clone();
         // Nothing has been done yet, and nothing will.
         tokio::time::timeout(TURN, turn.lock_owned()).await.map_err(|_| Error::conflict("Something else asked about this machine is still being done"))
@@ -295,7 +259,6 @@ impl Manager {
 
     pub fn ha_list(&self) -> Value {
         let mut out = vec![];
-        let drives = self.drives_of_nfs();
         for e in self.entries() {
             let Some(identity) = self.identify(&e) else { continue };
             let (vm, r) = (e.vm(), self.record_of(&e));
@@ -303,19 +266,14 @@ impl Manager {
                 json!({ "state": "moved", "to": t.to })
             } else if e.is_leaving() {
                 json!({ "state": "moving" })
-            } else if e.runtime().is_some() || self.is_hidden(&e) {
+            } else if e.runtime().is_some() {
                 json!({ "state": "running", "until": *e.ha.until.lock().unwrap() })
-            } else if e.require_read().is_err() {
-                // Not off, or it would be started, here or on another node: a person has to look at it.
-                json!({ "state": "moving" })
             } else {
                 json!({ "state": "off", "why": r.why })
             };
             (v["id"], v["identity"], v["name"]) = (json!(vm.id), json!(identity), json!(vm.settings.name));
             (v["cpu"], v["memory_mib"]) = (json!(vm.settings.cores), json!(vm.settings.memory_mib));
-            (v["marked"], v["epoch"], v["note"]) = (json!(r.marked), json!(r.epoch), json!(e.unread().map_or(r.note, |u| u.to_string())));
-            let marks = vm.disks.iter().filter_map(|d| Some(self.storage.site(Some(&d.place.as_ref()?.location)).ok()?.mark().to_string()));
-            v["drives"] = json!(marks.filter(|m| drives.contains_key(m)).collect::<std::collections::BTreeSet<_>>());
+            (v["marked"], v["epoch"], v["note"]) = (json!(r.marked), json!(r.epoch), json!(r.note));
             out.push(v);
         }
         for (id, r) in self.ha.records.lock().unwrap().iter() {
@@ -325,7 +283,7 @@ impl Manager {
             }
         }
         // Read last: a deadline that has passed by now is not told as if it had not.
-        json!({ "now": guard::now(), "machines": out, "drives": drives })
+        json!({ "now": guard::now(), "machines": out })
     }
 
     pub async fn ha_can_start(self: &Arc<Self>, id: u32, identity: &str) -> Value {
@@ -465,9 +423,6 @@ impl Manager {
         if !guard::available() {
             return Err(Error::conflict(guard::MISSING));
         }
-        if self.ha.lost(id).is_some() || self.entry(id).is_ok_and(|e| self.not_known(&e)) {
-            return self.keep_alive(id, identity, epoch, until).await;
-        }
         let _turn = self.ha.turn(id).await?;
         let e = self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
         e.require_identity(identity)?;
@@ -507,10 +462,6 @@ impl Manager {
         if let Some(why) = self.site_objection(id) {
             return Err(Error::conflict(why));
         }
-        let vm = e.vm();
-        if let Some(f) = vm.settings.folders.iter().chain(vm.next.iter().filter_map(|n| n.folders.as_ref())).flatten().next() {
-            return Err(Error::conflict(format!("It sees the folder {} of this node, which other nodes do not have: take its folders away first", f.name)));
-        }
         let _told = self.announce(&e, epoch).await;
         // What other nodes read has to be right before any of them may use it.
         self.publish(&e, epoch).await.map_err(|e| Error::conflict(e.message))?;
@@ -520,95 +471,6 @@ impl Manager {
         self.change_record(&e, |r| (r.marked, r.epoch, r.leaving, r.moved) = (true, epoch, None, None))?;
         self.cancel_autostart(id);
         Ok(())
-    }
-
-    /// Its record cannot be read, or which process it is, but whoever asks knows that it is protected here and
-    /// its guard says so too: what runs goes on running.
-    async fn keep_alive(&self, id: u32, identity: Option<&str>, epoch: u64, until: Option<u64>) -> Result<()> {
-        let e = self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
-        e.require_identity(identity)?;
-        let lost = self.ha.require_read(id);
-        if lost.is_ok() {
-            Self::open_epoch(&self.record_of(&e), epoch)?;
-        }
-        let Some(until) = until else { return lost.and(e.require_read()) };
-        if guard::now() >= until {
-            return Err(Error::conflict("That deadline has already passed"));
-        }
-        let dir = self.vm_dir(id);
-        match (e.runtime().map(|r| r.pid), guard::ask(&dir, guard::Ask::Extend { until }).await?) {
-            (pid, Some(told)) if pid.is_none_or(|p| p == told.pid) => *e.ha.until.lock().unwrap() = Some(told.until),
-            // It had not been given one yet when its record was damaged.
-            (Some(pid), None) => self.guard(&e, &dir, pid, until).await?,
-            _ => return lost.and(e.require_read()).and(Err(Error::conflict("It has no guard, so it is ending"))),
-        }
-        Ok(())
-    }
-
-    /// Something may run that `runtime.json` cannot name.
-    fn not_known(&self, e: &Entry) -> bool {
-        e.runtime().is_none() && (e.ha.hidden.lock().unwrap().is_some() || super::unread::ran(&self.vm_dir(e.vm().id)).is_some())
-    }
-
-    /// It runs, and only its guard could say which process it is.
-    pub(super) fn is_hidden(&self, e: &Entry) -> bool {
-        e.runtime().is_none() && e.ha.hidden.lock().unwrap().as_ref().is_some_and(Held::runs)
-    }
-
-    /// Its guard also knows which process it is, and once that one is gone it is known that it does not run.
-    pub(super) async fn look_for_hidden(&self, e: &Entry) {
-        if !self.not_known(e) || self.is_hidden(e) {
-            return;
-        }
-        let dir = self.vm_dir(e.vm().id);
-        if e.ha.hidden.lock().unwrap().is_none() {
-            if let Ok(Some((held, until))) = guard::hold(&dir).await {
-                *e.ha.until.lock().unwrap() = Some(until);
-                *e.ha.hidden.lock().unwrap() = Some(held);
-            }
-            return;
-        }
-        // That file may be gone already: what counts is the process.
-        if let Err(err) = std::fs::remove_file(dir.join("runtime.json"))
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("Warning: machine {}: {err}", e.vm().id);
-            return;
-        }
-        *e.ha.hidden.lock().unwrap() = None;
-        self.has_ended(e);
-    }
-
-    /// Whether there was something to end.
-    async fn end_whatever_runs(&self, e: &Entry) -> Result<bool> {
-        if let Some(rt) = e.runtime() {
-            e.ha.expect(Some(Off::Ended));
-            return self.end_now(e, rt.pid).await.map(|()| true);
-        }
-        if !self.is_hidden(e) {
-            return Ok(false);
-        }
-        e.ha.expect(Some(Off::Ended));
-        if let Some(h) = &*e.ha.hidden.lock().unwrap() {
-            h.kill();
-        }
-        for _ in 0..100 {
-            if !self.is_hidden(e) {
-                self.look_for_hidden(e).await;
-                return Ok(true);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Err(anyhow::anyhow!("QEMU does not exit").into())
-    }
-
-    /// The order comes from who has the last word. It is not done until its epoch can be written, but what
-    /// runs is not left running for that.
-    async fn end_unread(&self, id: u32, identity: Option<&str>) -> Result<bool> {
-        if let Some(e) = self.entry(id).ok().filter(|e| e.require_identity(identity).is_ok() && !e.is_leaving()) {
-            self.end_whatever_runs(&e).await?;
-        }
-        self.ha.require_read(id).map(|()| false)
     }
 
     /// Tells the other nodes whose cards those of this machine are before it counts as protected.
@@ -646,9 +508,6 @@ impl Manager {
     /// Once it answers, it is off, and no order of that epoch or a lower one will start it. If its
     /// number is another machine's, that one goes on, but the epoch is closed all the same.
     pub async fn ha_stop(&self, id: u32, identity: Option<&str>, epoch: u64) -> Result<bool> {
-        if self.ha.lost(id).is_some() {
-            return self.end_unread(id, identity).await;
-        }
         let _turn = self.ha.turn(id).await?;
         let Some(e) = self.entry(id).ok().filter(|e| e.require_identity(identity).is_ok()) else {
             // It may run here in a moment, without any order.
@@ -678,10 +537,10 @@ impl Manager {
         let mut ended = false;
         // A person may be starting it, if it was not marked. That ends sooner or later.
         for _ in 0..3 {
-            ended |= self.end_whatever_runs(&e).await?;
-            self.look_for_hidden(&e).await;
-            if self.not_known(&e) {
-                e.require_read()?;
+            if let Some(rt) = e.runtime() {
+                e.ha.expect(Some(Off::Ended));
+                self.end_now(&e, rt.pid).await?;
+                ended = true;
             }
             if let Ok(_op) = tokio::time::timeout(TURN, e.op.lock()).await
                 && e.runtime().is_none()
@@ -726,10 +585,6 @@ impl Manager {
             }
             return Ok(false);
         };
-        if self.not_known(&e) {
-            // Its guard would go on, and nobody would tell it anything.
-            e.require_read()?;
-        }
         // If this ends halfway, it is off sooner than expected, and not the other way round.
         self.change_record(&e, |r| (r.marked, r.epoch) = (false, epoch))?;
         let dir = self.vm_dir(id);
@@ -849,7 +704,7 @@ impl Manager {
 
     /// Of a machine that a previous server left running.
     pub(super) async fn adopt_guard(&self, e: &Entry) {
-        let (Some(rt), dir) = (e.runtime(), self.vm_dir(e.vm().id)) else { return self.look_for_hidden(e).await };
+        let (Some(rt), dir) = (e.runtime(), self.vm_dir(e.vm().id)) else { return };
         for _ in 0..3 {
             match guard::ask(&dir, guard::Ask::Status).await {
                 Ok(Some(t)) if t.pid == rt.pid => {

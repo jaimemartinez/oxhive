@@ -14,7 +14,7 @@ page *Availability* before anything else, with its reason:
 |---|---|
 | All its disks are in a location that another node sees now | It starts there |
 | Any of its disks is in the data folder of its node, on a volume of LVM or ZFS, or depends on a template | It is not started anywhere else. It says so from the first day, not on the day of the failure |
-| It has a TPM | The same: if its node dies, nobody else has its keys. It can only be started again where it is. It can be [moved](MIGRATION.md#machines-with-a-tpm) by hand, off or running |
+| It has a TPM | The same: its keys never leave its node. It can only be started again where it is |
 | The machine stops by itself and its node is fine | It starts again on the same node, wherever its disks are |
 | Maintenance, with all nodes well | It is moved live ([how](MIGRATION.md)) if its node and the target are paired **with the same names as in the cluster**; if it cannot be, it is shut down and started there, but only if the plan that was accepted said so or a person accepts it later |
 | The node runs Windows | Nothing can be protected there: deadlines are only available on Linux |
@@ -48,15 +48,7 @@ changed them since they were read.
 - **Lease of a node** (`ha-node-2`): renewed only while its VM manager answers. When it stops being
   renewed, the node is considered gone.
 - **Lease of the coordinator**: one node decides where machines go. It is only there to avoid useless
-  work: with two coordinators, the records would still allow only one decision. It decides nothing until
-  it has read all that was written before it got the lease: a node that has just come back would take the
-  others for gone. If it does not manage to, or later stops seeing its own renewals in what it reads, it
-  lets the lease lapse and another node takes it. What a node is given and does not begin with in 100 s,
-  although it renews its lease, goes to another: its disk may hang, and then it reads nothing new. A slow
-  start is not cut short, because the lease of the machine is held meanwhile. A node that reads nothing for
-  15 s goes on with the machines that run on it and lets the leases of the others lapse, so one that stops
-  there starts on another node some 40 s after its last renewal. It says so to the others with a lease of
-  its own (`ha-deaf-2`), and is given nothing while it lasts.
+  work: with two coordinators, the records would still allow only one decision.
 
 Each running protected machine has a **deadline** that its host enforces: if nobody extends it, the
 machine is killed, even if the VM manager and this module are dead. This is what makes it possible
@@ -86,7 +78,7 @@ from *after* seeing it. So network delays, a slow disk or a paused process only 
    with that epoch, or a lower one, can start it any more.
 4. A machine is `armed` only after its deadline is in place. Only armed machines can be started
    elsewhere. If it is off, its mark is enough: nobody starts it there without a later lease. That is how
-   a node with the flag of maintenance, which gets no lease, lets others start what a failed move left off on it.
+   a node in maintenance, which gets no lease, lets others start what a failed move left off on it.
 5. To remove the deadline (when unprotecting it or moving it live), first `armed` is removed for
    everyone, and only then the deadline.
 6. To unprotect a machine on behalf of a node that is gone, its lease has to be obtained first.
@@ -150,8 +142,6 @@ pending writes, and when it is resumed nobody knows whether another copy has alr
 | The host dies | | After 22 s, those of its machines that can start elsewhere do so |
 | The network is cut | Protected machines killed at 17 s; the others go on | The majority starts them after 22 s |
 | The network comes back | It sees that they belong to others. Nothing comes back by itself | It is given nothing until it has been present for 60 s, doubled each time it has disappeared in the last hour |
-| The leader takes the node for gone, but the lease of a machine never ended | If no other node has begun to start it, it goes on running and the node takes it back in the record. If one has, or the node still has no lease of its own, it is shut down there | The node it was given to cannot start it without that lease |
-| It is to be shut down to start on another node, and before that the other node says that it cannot, or stops answering | It goes on running where it is, and *Availability* gives the reason | It starts nothing |
 | `oxhive-ha` dies | They go on. If it is back in less than about 15 s, it continues with the same epochs | Otherwise, as if the node were gone |
 | `oxhive-cluster` dies on one node | As with `oxhive-ha` | The same |
 | The VM manager dies | The same: without it nobody can extend deadlines | The same |
@@ -161,15 +151,14 @@ pending writes, and when it is resumed nobody knows whether another copy has alr
 | QEMU crashes | It is started again, after 10 s, 20 s, 40 s… up to 5 min | After three failures, on another node |
 | It cannot start | Another node is tried | After five attempts it gives up until a person asks |
 | Its node dies again and again | Each time it starts on another node. The attempt is not counted if it had been running there for `--stable-secs` (60 s), or if it had been moved since it started | If its nodes always die sooner than that, it may be the cause: after five attempts it gives up |
-| A move fails while a node is emptied | The machine goes on running there and is protected again within seconds. Another node is tried at once, and the same one after 10 s, 20 s, 40 s… up to 5 min | If that node dies once it is protected again, it starts on another node. Before that, it is as in the next row |
+| A move fails while a node is emptied | The machine goes on running there, **without protection**: a node in maintenance gets no lease. Another node is tried at once, and the same one after 10 s, 20 s, 40 s… up to 5 min | If that node dies meanwhile, it is as in the next row |
 | The node being emptied dies while it moves a machine, and comes back | The machine is off there, and does not start with its node even if it is set to: it would run without protection until it could leave. It is marked and left to the others | One of them starts it, protected from the beginning |
 | The same, and it comes back without the storage of the machine | It cannot write there that the machine is no longer its own, so **nobody starts it**. *Availability* says so on every node, with the reason. A person has to make that storage reachable from that node again; then it starts by itself. If that node does not come back at all, nobody starts it either until it does | It may have been running, so they wait |
 | QEMU does not die when killed (blocked on a disk that does not answer) | **Not covered**: the guard cannot end it in time | It could write if the disk came back. It needs storage that rejects old epochs |
 
 There are no avalanches: each node starts two machines at a time, in the order asked for (one that
-goes later waits up to a minute for the first attempt of those before it, and no longer once that has
-failed), and only where memory and processors allow, as decided by `oxhive-placement`. A start that gets
-no answer is asked for once more on the same node before it counts as failed. Attempts are forgotten after five minutes running well.
+goes later waits up to a minute for those before it), and only where memory and processors allow, as
+decided by `oxhive-placement`. Attempts are forgotten after five minutes running well.
 
 ## Maintenance
 
@@ -186,11 +175,7 @@ no answer is asked for once more on the same node before it counts as failed. At
    the others that can leave do, and *Availability* offers to wait, to shut that one down and start it
    elsewhere, or to end the maintenance. The state is in the cluster, so it goes on after restarting
    the module or the node.
-   Nothing new arrives or starts there from the first moment, because its record in the cluster says so. The node still gets
-   leases, so what it has not moved yet keeps its protection.
-4. **Ready**: nothing runs on the node. Only now does it get the flag of maintenance of the cluster, with which
-   it gets no lease. If something runs on it again, the flag goes away until it leaves. While a node of the cluster has an
-   earlier version of this module, which only looks at the flag, the flag comes first, and a machine whose move fails goes on without protection.
+4. **Ready**: nothing runs on the node. Nothing new arrives while it lasts.
    **[Containers](CONTAINERS.md) do not move.** They are not stopped either: the plan names those that run, it has
    to be accepted, and while one runs the node does not say that it can be switched off.
 5. **End**, or cancel halfway: whatever is moving is allowed to finish, and what was already moved
@@ -207,7 +192,7 @@ was not done **and never will be**; anything else, that it is not known.
 
 | Request | Body | What it has to guarantee |
 |---|---|---|
-| `GET /ha/machines` | | `{"now", "machines": [...], "drives": {...}}`. `now`: its clock in ms, `CLOCK_BOOTTIME`. `drives`: who the node is for the server of each location on NFS |
+| `GET /ha/machines` | | `{"now", "machines": [...]}`. `now`: its clock in ms, `CLOCK_BOOTTIME` |
 | `POST /ha/machines/{id}/can-start` | `{"identity"}` | `{"yes", "why"}`: disk and configuration within reach, with current data and the same identity |
 | `POST …/can-move` | `{"to":{"id","name"}}` | `{"yes", "why"}`: the prior check of a live migration |
 | `POST …/start` | `{"identity","epoch","until"}` | Starts it with a deadline. Refused if `epoch` is not above the last one, or if `until` has passed, which is checked last |
@@ -318,13 +303,6 @@ barrier**, and how much it is worth depends on where they are:
   removes it on the server. The machine **may not start by itself**. Use NFS 4.
 - **NFS with `nolock` or `local_lock`**, or a file system without locks between nodes: there is no
   second barrier. Do not use it.
-- **Two nodes with the same host name** are one computer for an NFS 4 server, and each takes away the
-  locks of the other: there is no second barrier. A machine with its disks there cannot be protected, and
-  one that already is does not start on the other node: both say it, with the two names. That does not
-  prevent the first harm: in a trial with two kernels, the machine of one node could not write any more as
-  soon as the other one mounted the drive, before opening any disk. Give each node a host name of its own
-  **before it mounts the drive** for the first time, or restart it afterwards. If only `/sys/fs/nfs/net/nfs_client/identifier` is changed, what
-  was mounted before goes on with the old one, and Oxhive cannot see that.
 - With `soft` mounts, a write that takes too long is given to the guest as an error. With `hard`, QEMU
   may not die while the server does not answer: see the last row of the table above.
 

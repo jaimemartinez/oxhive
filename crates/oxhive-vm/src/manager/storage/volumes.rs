@@ -166,7 +166,7 @@ impl Manager {
         if let Some(s) = sites.iter().find(|x| x.spec.id == s.id || x.spec.path == s.folder) {
             return Err(Error::conflict(format!("That pool is already location {}", s.spec.name)));
         }
-        self.keep_location(Spec { name: name.into(), path: s.folder, id: s.id, pool: Some(found), safe_writes: Default::default() }).await
+        self.keep_location(Spec { name: name.into(), path: s.folder, id: s.id, pool: Some(found) }).await
     }
 
     pub(super) async fn allot_volume(self: &Arc<Self>, site: &Arc<Site>, index: usize, name: &str, size_gib: u64) -> Result<NewFile> {
@@ -260,9 +260,6 @@ impl Manager {
             return Err(Error::conflict("That volume belongs to another Oxhive server. If it is no longer in use, delete it with the tools of the system"));
         }
         let _one = self.create.lock().await;
-        if let Some(why) = self.unsure_of_disks() {
-            return Err(Error::conflict(format!("{why}: it may be this volume")));
-        }
         if self.is_wanted(&spot) {
             return Err(Error::conflict("That volume is in use"));
         }

@@ -116,7 +116,7 @@ fn uptime() -> Option<u64> {
 }
 
 /// Atomic replacement: after a power cut there is the old file or the new one, never half.
-pub(crate) fn write_atomic(path: &Path, v: &impl Serialize) -> Result<()> {
+fn write_atomic(path: &Path, v: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = File::create(&tmp)?;
     std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(v)?)?;
@@ -130,7 +130,7 @@ pub(crate) fn write_atomic(path: &Path, v: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match std::fs::read(path) {
         Ok(b) => serde_json::from_slice(&b)
             .map(Some)
@@ -177,7 +177,7 @@ pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>>
     let mut missing_ip = Vec::new();
     for l in want.links.values() {
         match &l.kind {
-            LinkKind::Bridge | LinkKind::Bond { .. } | LinkKind::Tap { .. } | LinkKind::Cable | LinkKind::Door | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
+            LinkKind::Bridge | LinkKind::Bond { .. } | LinkKind::Tap { .. } | LinkKind::Cable | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
             LinkKind::Vlan { parent: p, .. } => parent(p, l.mtu),
             LinkKind::Vxlan { local, .. } => match env.addresses.get(local) {
                 Some(i) => parent(i, l.mtu + VXLAN_OVERHEAD),
@@ -246,10 +246,7 @@ impl<H: Host> Engine<H> {
 
     /// Public key by which the other nodes know this one. The first time, it is made.
     pub fn key(&self) -> Result<Key> {
-        Self::key_at(&Self::key_file(&self.dir))
-    }
-
-    pub(crate) fn key_at(path: &Path) -> Result<Key> {
+        let path = Self::key_file(&self.dir);
         if !path.exists() {
             let mut private = [0; 32];
             getrandom::fill(&mut private).map_err(|e| Error::internal(e.to_string()))?;
@@ -263,11 +260,11 @@ impl<H: Host> Engine<H> {
             f.sync_all()?;
             drop(f);
             // If another process made one meanwhile, that one stays.
-            let made = std::fs::hard_link(&tmp, path);
+            let made = std::fs::hard_link(&tmp, &path);
             std::fs::remove_file(&tmp)?;
             made.or_else(|e| if path.exists() { Ok(()) } else { Err(e) })?;
         }
-        Ok(read_key(path)?.1)
+        Ok(read_key(&path)?.1)
     }
 
     /// One change at a time, across processes too.

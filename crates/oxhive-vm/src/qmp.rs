@@ -1,12 +1,10 @@
 //! Minimal client for QMP, the QEMU control protocol (line-delimited JSON).
 //! One connection is kept per VM, because QEMU serves only one client at a time.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf};
 
 #[cfg(target_os = "linux")]
@@ -18,9 +16,6 @@ const QUICK: Duration = Duration::from_secs(5);
 const QUICK_COMMANDS: [&str; 7] = ["query-status", "query-name", "query-blockstats", "query-chardev", "screendump", "input-send-event", "quit"];
 /// Anything else may have to wait for the disks, which on a busy node take their time.
 const PATIENT: Duration = Duration::from_secs(60);
-/// They go over the tables of the whole disk: some seconds for each 100 GiB that it has.
-const LONG: Duration = Duration::from_secs(900);
-const LONG_COMMANDS: [&str; 2] = ["transaction", "blockdev-snapshot-delete-internal-sync"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,12 +24,6 @@ pub enum Endpoint {
     Tcp(u16),
     /// Unix socket inside the data folder.
     Unix(String),
-}
-
-const CLOSED: &str = "QEMU closed the connection";
-
-fn gone(e: std::io::Error) -> anyhow::Error {
-    if crate::nodes::is_cut(&e) { anyhow::anyhow!(CLOSED) } else { e.into() }
 }
 
 trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -47,30 +36,14 @@ struct Client {
     sockets: Option<sockets::Sockets>,
     /// It said that its guest or a person switched it off.
     off: bool,
-    /// It said that a device is no longer there, or that its guest took or gave back memory.
-    unplugged: bool,
-    /// Of what was asked last. QEMU gives whoever connects next the answer that somebody who left
-    /// was waiting for, and from then on each one would be taken for that of the next question.
-    asked: String,
-}
-
-/// Never the same, not even in another server.
-fn number() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    static START: LazyLock<u128> = LazyLock::new(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-    format!("{}-{:x}-{}", std::process::id(), *START, NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 impl Client {
     async fn new(stream: Box<dyn Stream>) -> Result<Self> {
         let (rx, tx) = tokio::io::split(stream);
-        let mut c = Self { lines: BufReader::new(rx).lines(), tx, #[cfg(target_os = "linux")] sockets: None, off: false, unplugged: false, asked: String::new() };
-        loop {
-            let m = c.read().await?;
-            if m.get("QMP").is_some() {
-                break;
-            }
-            ensure!(m.get("id").is_some(), "unexpected QMP greeting");
+        let mut c = Self { lines: BufReader::new(rx).lines(), tx, #[cfg(target_os = "linux")] sockets: None, off: false };
+        if c.read().await?.get("QMP").is_none() {
+            bail!("unexpected QMP greeting");
         }
         if let Err(e) = c.execute("qmp_capabilities", None).await? {
             bail!("QMP refused the connection: {e}");
@@ -79,10 +52,9 @@ impl Client {
     }
 
     async fn read(&mut self) -> Result<Value> {
-        let line = self.lines.next_line().await.map_err(gone)?.context(CLOSED)?;
+        let line = self.lines.next_line().await?.context("QEMU closed the connection")?;
         let msg: Value = serde_json::from_str(&line)?;
         self.off |= msg["event"] == "SHUTDOWN" && msg["data"]["reason"] != "guest-panic" && msg["data"]["reason"] != "host-error";
-        self.unplugged |= msg["event"] == "DEVICE_DELETED" && msg["data"]["device"].is_string() || msg["event"] == "MEMORY_DEVICE_SIZE_CHANGE";
         Ok(msg)
     }
 
@@ -93,25 +65,17 @@ impl Client {
 
     /// Outer error: broken transport. Inner error: QEMU rejected the command.
     async fn execute(&mut self, cmd: &str, args: Option<Value>) -> Result<Result<Value, String>> {
-        let mut req = self.question(cmd);
+        let mut req = json!({ "execute": cmd });
         if let Some(a) = args {
             req["arguments"] = a;
         }
-        self.tx.write_all(format!("{req}\n").as_bytes()).await.map_err(gone)?;
+        self.tx.write_all(format!("{req}\n").as_bytes()).await?;
         self.reply().await
-    }
-
-    fn question(&mut self, cmd: &str) -> Value {
-        self.asked = number();
-        json!({ "execute": cmd, "id": self.asked })
     }
 
     async fn reply(&mut self) -> Result<Result<Value, String>> {
         loop {
             let mut msg = self.read().await?;
-            if msg.get("id").is_some_and(|id| *id != self.asked) {
-                continue;
-            }
             if let Some(e) = msg.get("error") {
                 return Ok(Err(e["desc"].as_str().unwrap_or("QEMU error").into()));
             }
@@ -154,14 +118,14 @@ async fn connect(ep: &Endpoint) -> Result<Client> {
 
 /// Reusable connection. After a transport failure it is dropped and the next command reconnects.
 #[derive(Default)]
-pub struct Connection(Option<Client>, bool, bool);
+pub struct Connection(Option<Client>, bool);
 
 impl Connection {
     pub async fn execute(&mut self, ep: &Endpoint, cmd: &str, args: Option<Value>) -> Result<Value> {
         // Taken out of `self` while in use: if the request is cancelled halfway, the connection
         // is closed instead of being left with a pending reply.
         let mut client = self.0.take();
-        let limit = if QUICK_COMMANDS.contains(&cmd) { QUICK } else if LONG_COMMANDS.contains(&cmd) { LONG } else { PATIENT };
+        let limit = if QUICK_COMMANDS.contains(&cmd) { QUICK } else { PATIENT };
         let reply = tokio::time::timeout(limit, async {
             let c = match &mut client {
                 Some(c) => c,
@@ -184,15 +148,9 @@ impl Connection {
             c.drain().await;
         }
         self.1 |= client.as_ref().is_some_and(|c| c.off);
-        self.2 |= client.as_mut().is_some_and(|c| std::mem::take(&mut c.unplugged));
-        let reply = reply.map_err(|_| anyhow::anyhow!("QEMU did not answer {cmd} in time"))??;
+        let reply = reply.with_context(|| format!("QEMU did not answer {cmd} in time"))??;
         self.0 = client;
         reply.map_err(|e| anyhow::anyhow!("{cmd}: {e}"))
-    }
-
-    /// Whether a device has gone, or its memory has changed, since the last time this was asked.
-    pub fn unplugged(&mut self) -> bool {
-        std::mem::take(&mut self.2)
     }
 
     /// Of a QEMU that has ended: whether it said that it was being switched off.
@@ -231,24 +189,6 @@ mod tests {
     async fn skips_events_before_the_reply() {
         let r = fake("{\"event\":\"RESUME\"}\n{\"return\":{\"status\":\"running\"}}\n").await.unwrap().unwrap();
         assert_eq!(r["status"], "running");
-    }
-
-    #[tokio::test]
-    async fn the_answer_to_somebody_who_left_is_not_ours() {
-        let (client, server) = tokio::io::duplex(4096);
-        tokio::spawn(async move {
-            let (rx, mut tx) = tokio::io::split(server);
-            let mut rx = BufReader::new(rx).lines();
-            tx.write_all(b"{\"return\":1,\"id\":\"old\"}\n{\"QMP\":{}}\n{\"error\":{\"desc\":\"old\"},\"id\":\"old\"}\n").await.unwrap();
-            while let Ok(Some(line)) = rx.next_line().await {
-                let q: Value = serde_json::from_str(&line).unwrap();
-                tx.write_all(format!("{}\n", json!({ "return": q["execute"], "id": q["id"] })).as_bytes()).await.unwrap();
-            }
-        });
-        let mut c = Client::new(Box::new(client)).await.unwrap();
-        for cmd in ["query-status", "query-name"] {
-            assert_eq!(c.execute(cmd, None).await.unwrap().unwrap(), cmd);
-        }
     }
 
     #[cfg(unix)]

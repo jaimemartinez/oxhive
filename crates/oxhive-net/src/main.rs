@@ -257,7 +257,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if !simulate {
                 oxhive_net::service::run(engine.clone());
                 oxhive_net::cards::watch();
-                oxhive_net::door::watch(engine.clone());
                 let e = engine.clone();
                 std::thread::spawn(move || e.watch_looking());
             }

@@ -1,8 +1,5 @@
 //! Maintenance: the plan to empty this node, and carrying it out one machine at a time. Before
 //! each step the plan is made again, so what happens meanwhile is taken into account.
-//!
-//! Its record closes the node to whatever could arrive. The flag of the cluster comes at the end, because
-//! with it the node gets no lease: a machine whose move fails would go on without protection.
 
 use super::*;
 use crate::plan::{self, How, Mover, Plan};
@@ -120,7 +117,7 @@ impl Core {
             self.ask_moves(now);
         }
         // A node that is gone cannot end its own maintenance.
-        if self.coordinates(now) {
+        if self.holds(COORDINATOR, now).is_some() {
             let ending = self.maintenance.iter().filter(|(_, (m, _))| m.phase == Phase::Ending).map(|(n, _)| *n);
             for n in ending.collect::<Vec<_>>() {
                 if n != me && !self.alive(n, now) {
@@ -128,11 +125,7 @@ impl Core {
                 }
             }
         }
-        let found = self.maintenance.get(&me).cloned();
-        if found.as_ref().is_none_or(|(m, _)| m.phase == Phase::Ending) {
-            self.goes_on = false;
-        }
-        let Some((m, version)) = found else { return };
+        let Some((m, version)) = self.maintenance.get(&me).cloned() else { return };
         if !self.read_since_written(&maintenance_key(me)) || !self.healthy(now) {
             return;
         }
@@ -140,11 +133,15 @@ impl Core {
             || self.machines.values().any(|(m, _)| m.target == Some(me) && m.moving.is_some())
             || self.local.values().any(|l| l.state == State::Moving);
         if m.phase == Phase::Ending {
-            // What was on its way is not cut in half, and its flag would stay there without a record.
-            let flag = self.busy.contains(&Lane::Flag) || self.flag_told > self.snap_at || self.flag_late.is_some_and(|t| now < t);
-            if !moving && (!flag || self.flagged(me)) {
+            // What was on its way is not cut in half.
+            if !moving {
                 self.end_maintenance(me, now);
             }
+            return;
+        }
+        if !self.flagged(me) {
+            // First, so that nothing new arrives.
+            self.try_shared(Say::Flag { node: me, active: true }, "flag", now);
             return;
         }
         let note = |this: &mut Self, phase: Phase, note: String| {
@@ -154,20 +151,7 @@ impl Core {
             }
         };
         let left = self.running_here().count();
-        let empty = left == 0 && !moving && !self.expects(now);
-        // For a node that does not know what the record means, only the flag closes this one.
-        let flag = empty || !self.all_know(now) || weak!(self, FlagBeforeEmpty) || weak!(self, EarlierVersion);
-        // RULE: the flag has no condition, so first the record is written again. If this one is old, because the
-        // node has just returned, that is refused: the maintenance may be over, and nobody would take the flag away.
-        if flag && !self.flagged(me) && !self.goes_on && !weak!(self, FlagFromAnOldRecord) && !weak!(self, EarlierVersion) {
-            self.put(maintenance_key(me), Some(&m), version, now);
-            return;
-        }
-        if self.flagged(me) != flag {
-            self.try_shared(Say::Flag { node: me, active: flag }, "flag", now);
-            return;
-        }
-        if empty {
+        if left == 0 && !moving {
             return note(self, Phase::Ready, "nothing runs on it: it can be switched off".into());
         }
         if m.phase == Phase::Ready {
@@ -180,11 +164,6 @@ impl Core {
             return;
         }
         if let Some((id, since)) = self.stepping {
-            // Until its record is read again it seems to go on here. If the next one were sent now, this one,
-            // already off, could have to wait for it: the order of start is not the one of leaving.
-            if !self.read_since_written(&machine_key(id)) {
-                return;
-            }
             let off = !self.running_here().any(|l| l.id == id && !self.is_other(l));
             let waiting = off && self.machines.get(&id).is_some_and(|(m, _)| m.wanted == Wanted::Running && !m.gave_up && m.running.is_none());
             if waiting && now < since + STEP_PATIENCE {
@@ -215,20 +194,6 @@ impl Core {
         self.take(step, now);
     }
 
-    /// Whether something that was decided before this node was closed may still arrive or start here.
-    fn expects(&self, now: Ms) -> bool {
-        let me = Some(self.me());
-        self.machines.values().any(|(m, _)| {
-            m.target == me && m.armed && m.claim.is_some() && m.running.is_none()
-                || m.moving == me && m.target.is_some_and(|t| self.alive(t, now))
-        })
-    }
-
-    /// Whether every node gives nothing to one that is being emptied, although it has no flag. One that is off may return.
-    fn all_know(&self, now: Ms) -> bool {
-        self.snap.nodes.iter().all(|n| n.id == self.me() || self.reports.get(&n.id).map_or(!self.alive(n.id, now), |(r, _)| r.knows >= 1))
-    }
-
     fn end_maintenance(&mut self, node: u64, now: Ms) {
         if self.flagged(node) {
             self.try_shared(Say::Flag { node, active: false }, "flag", now);
@@ -251,8 +216,7 @@ impl Core {
             return;
         }
         let own = self.holds(&machine_key(id), now).map(|o| o.epoch);
-        let me = self.me();
-        let (here, there) = (self.name(me), self.name(to));
+        let (here, there) = (self.name(self.me()), self.name(to));
         let still_armed = weak!(self, MoveWhileArmed);
         match step.how {
             How::Live => {
@@ -284,7 +248,7 @@ impl Core {
             How::Restart => {
                 let sent = self.change(id, now, |m| {
                     m.excuse();
-                    (m.target, m.claim, m.running, m.left) = (Some(to), None, None, Some(Left { node: me, to: Some(to) }));
+                    (m.target, m.claim, m.running) = (Some(to), None, None);
                     m.note = format!("restarted on {there} because {here} enters maintenance");
                 });
                 if sent {

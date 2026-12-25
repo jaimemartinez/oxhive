@@ -4,7 +4,7 @@
 Nothing is written to a drive before everything is known, checked and accepted. When in doubt it stops.
 
 It asks in text by itself, or through a program that only asks and shows (talk.py). What is decided is here."""
-import dataclasses, errno, ipaddress, json, os, re, secrets, shutil, stat, subprocess, sys, tomllib
+import dataclasses, errno, hashlib, ipaddress, json, os, re, secrets, shutil, stat, subprocess, sys, tomllib
 
 from spanish import ES
 
@@ -209,7 +209,7 @@ def tree(node):
         yield from tree(c)
 
 
-def judge(node, started_from, blank):
+def judge(node, started_from, blank, uefi=True):
     """`started_from`: the drives that the installer needs. None if that is not known."""
     names = {n["path"] for n in tree(node)}
     mounted = [m for n in tree(node) for m in n.get("mountpoints") or [] if m]
@@ -224,8 +224,14 @@ def judge(node, started_from, blank):
         why = Said("it is in use")
     elif node["size"] < SMALLEST:
         why = Said("it is too small: {size} are needed", size=Size(SMALLEST))
+    elif not uefi and node.get("log-sec", 512) != 512:
+        why = Said("its sectors are of {size} bytes, and a computer that starts with BIOS cannot start from it. If yours has UEFI, turn it on", size=node["log-sec"])
     clean = lambda k: re.sub(r"[^\x20-\x7e]", "", str(node.get(k) or "")).strip()
     return Drive(node["path"], node["size"], clean("model"), clean("serial"), clean("tran"), holds(node, blank), why, parts(node))
+
+
+def has_uefi():
+    return os.path.isdir("/sys/firmware/efi")
 
 
 def sources():
@@ -242,11 +248,11 @@ def sources():
 
 def drives():
     run("udevadm", "settle")
-    all_ = json.loads(run("lsblk", "-Jbo", "PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,RO,FSTYPE,LABEL,PTTYPE,MOUNTPOINTS", quiet=True))["blockdevices"]
+    all_ = json.loads(run("lsblk", "-Jbo", "PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,RO,FSTYPE,LABEL,PTTYPE,MOUNTPOINTS,LOG-SEC", quiet=True))["blockdevices"]
     started = sources()
     # Linux gives the names as they answer, each time in another order.
     all_.sort(key=lambda d: tuple(d[k] or "" for k in ("tran", "model", "serial", "path")))
-    return [judge(d, started, is_blank(d["path"], d["size"])) for d in all_ if d["type"] == "disk" and d["size"] and not re.match(r"/dev/(zram|nbd|ram|fd)", d["path"])]
+    return [judge(d, started, is_blank(d["path"], d["size"]), has_uefi()) for d in all_ if d["type"] == "disk" and d["size"] and not re.match(r"/dev/(zram|nbd|ram|fd)", d["path"])]
 
 
 def cards():
@@ -656,18 +662,107 @@ def compare(source, target, step, forget=forget):
                     step("check", done, total)
 
 
+def keeps(path, size, forget=forget):
+    """Some drives say that they are larger than they are, and lose what is written beyond, or put it over what was before.
+    A mark of its own in many places, and all of them read when the last one is written."""
+    block, own = 4096, secrets.token_bytes(16)
+    mark = lambda at: hashlib.sha512(own + at.to_bytes(8, "big")).digest() * (block // 64)
+    # What they really have is usually a power of two.
+    places = sorted({at // block * block for at in [k * (size // 64) for k in range(64)] + [1 << k for k in range(26, 63)] + [size - block] if at <= size - block})
+    at = 0
+    try:
+        with open(path, "r+b", buffering=0) as f:
+            for at in places:
+                f.seek(at)
+                f.write(mark(at))
+            os.fsync(f.fileno())
+        forget()
+        with open(path, "rb", buffering=0) as f:
+            for at in places:
+                f.seek(at)
+                if f.read(block) != mark(at):
+                    raise Stop("The drive says that it has {size}, but it did not keep what was written {at} from its beginning. It is failing, or it is smaller than it says", size=Size(size), at=Size(at))
+    except OSError as e:
+        raise Stop("The drive cannot be written or read {at} from its beginning: {why}", at=Size(at), why=e.strerror) from None
+
+
+# What is made in the drive after comparing what was copied.
+MADE = ("boot", "etc", "var/lib/dpkg", "var/lib/oxhive")
+
+
+def digests(root, folders=MADE):
+    """What each file is, by its path."""
+    out = {}
+
+    def raising(e):
+        raise e
+
+    for folder in folders:
+        for at, _, files in os.walk(f"{root}/{folder}", onerror=raising):
+            for n in files:
+                p = os.path.join(at, n)
+                if os.path.islink(p):
+                    out[p[len(root):]] = os.readlink(p)
+                elif os.path.isfile(p):
+                    with open(p, "rb") as f:
+                        out[p[len(root):]] = hashlib.file_digest(f, "sha256").hexdigest()
+    return out
+
+
+def same_as(before, now):
+    """`now()` reads it again from the drive."""
+    try:
+        after = now()
+    except OSError as e:
+        raise Stop("The drive did not keep what was written to it: {path}: {why}", path=e.filename or "?", why=e.strerror or str(e)) from None
+    for p in sorted(before.keys() | after.keys()):
+        if before.get(p) != after.get(p):
+            raise Stop("The drive did not keep what was written to it: {path} is not the same. It may be failing", path=p)
+
+
+def beginning(d):
+    """Where BIOS begins: the first sector and the partition of the loader."""
+    with open(d, "rb") as f:
+        return {"the beginning of the drive": hashlib.sha256(f.read(2 << 20)).hexdigest()}
+
+
+def kernel(source, target, forget=forget):
+    """It is in the image only once, outside of the system, with what it starts with."""
+    try:
+        names = sorted(os.listdir(source))
+        if [n.split("-")[0] for n in names] != ["initrd.img", "vmlinuz"]:
+            raise OSError(errno.ENOENT, os.strerror(errno.ENOENT))
+        for n in names:
+            with open(f"{source}/{n}", "rb") as f:
+                what, mode = f.read(), stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+            its = f"{target}/{n}"
+            try:
+                with open(its, "wb") as f:
+                    f.write(what)
+                # As it is in the image, only to compare it.
+                os.chmod(its, mode)
+            except OSError as e:
+                raise Stop("The drive did not keep what was written to it: {path}: {why}", path=its, why=str(e)) from None
+    except OSError as e:
+        raise Stop("What this installer started from cannot be read: {path}: {why}. It may be damaged, so this drive was left without a system", path=source, why=str(e)) from None
+    compare(source, target, lambda *_: None, forget)
+    for n in names:
+        os.chmod(f"{target}/{n}", 0o644)
+
+
 def install(plan, step):
     """`step(name, done, of)` hears how it goes, in bytes when they are known."""
     # It is looked at again: between the question and now, somebody can have changed a cable.
     if plan.drive not in drives():
         raise Stop("The drive that was chosen is not the same as before, or what is on it has changed. Nothing was erased")
     d, image = plan.drive.path, f"{MEDIUM}/{medium()}"
-    uefi = os.path.isdir("/sys/firmware/efi")
+    uefi = has_uefi()
     log(plan.text())
     step("prepare")
     for p in sorted((x["path"] for x in tree(json.loads(run("lsblk", "-Jo", "PATH", d, quiet=True))["blockdevices"][0]) if x["path"].startswith(d)), reverse=True):
         run("wipefs", "-af", p)
     run("sgdisk", "--zap-all", d)
+    keeps(d, plan.drive.size)
     # Both ways of starting, so that the drive can go to another computer.
     run("sgdisk", "-n1:0:+1M", "-t1:ef02", "-n2:0:+512M", "-t2:ef00", "-n3:0:0", "-t3:8e00", d)
     run("partprobe", d)
@@ -699,6 +794,7 @@ def install(plan, step):
     run("mount", "-t", "squashfs", "-o", "ro,loop", f"{image}/filesystem.squashfs", source)
     compare(source, TARGET, step)
     run("umount", source)
+    kernel(f"{image}/boot", f"{TARGET}/boot")
     data = f"{TARGET}/var/lib/oxhive"
     os.makedirs(data, exist_ok=True)
     run("mount", f"/dev/{group}/data", data)
@@ -771,13 +867,28 @@ def install(plan, step):
         inside("grub-install", "--target=i386-pc", d)
     shutil.copy(LOG, f"{TARGET}/var/log/oxhive-install.log")
     os.sync()
+    made = digests(TARGET)
     for m in ("boot/efi", "var/lib/oxhive"):
         run("umount", f"{TARGET}/{m}")
     for m in ("dev", "proc", "sys", "run"):
         run("umount", "-Rl", f"{TARGET}/{m}")
     run("umount", TARGET)
     os.sync()
-    run("e2fsck", "-fn", f"/dev/{group}/system")
+    for v in ("system", "data"):
+        run("e2fsck", "-fn", f"/dev/{group}/{v}")
+    # And what was made after comparing, from the drive too.
+    made |= beginning(d)
+    forget()
+    run("blockdev", "--flushbufs", d)
+    places = ((f"/dev/{group}/system", TARGET), (f"/dev/{group}/data", data), (esp, f"{TARGET}/boot/efi"))
+    try:
+        for dev, at in places:
+            run("mount", "-o", "ro", dev, at)
+    except Stop as e:
+        raise Stop("The drive did not keep what was written to it: {path}: {why}", path=d, why=e.said) from None
+    same_as(made, lambda: digests(TARGET) | beginning(d))
+    for _, at in reversed(places):
+        run("umount", at)
 
 
 def by_id(d):

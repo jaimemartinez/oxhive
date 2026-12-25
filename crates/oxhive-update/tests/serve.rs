@@ -32,7 +32,7 @@ fn me() -> u32 {
 
 #[test]
 fn takes_nothing_that_nobody_signed() {
-    let done = Job { phase: Phase::Done, from: Some(Release { version: "0.0.1".into(), data: 1, ..Default::default() }), to: Some(Release { version: "0.0.2".into(), data: 1, ..Default::default() }), ..Job::default() };
+    let done = Job { phase: Phase::Done, from: Some(Release { version: "0.0.1".into(), data: 1 }), to: Some(Release { version: "0.0.2".into(), data: 1 }), ..Job::default() };
     let dir = start("put", me(), Some(&done));
     let socket = dir.join("vm.sock");
     let s: Status = ask(&socket, &Ask::Status {}, &mut std::io::empty(), LIMIT).unwrap();

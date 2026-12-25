@@ -9,7 +9,7 @@ fail() { echo "FAIL $1"; wrong+=("$1"); }
 
 look() {
     local said all=("$@")
-    [ $# != 0 ] || all=(not_mounted nothing_of_the_build nothing_of_the_computer no_policy no_password only_that_firmware licences no_zfs unchanged signed starts capabilities ours sources)
+    [ $# != 0 ] || all=(not_mounted nothing_of_the_build nothing_of_the_computer no_policy no_password only_that_firmware licences no_zfs thin unchanged signed starts capabilities ours sources)
     for c in "${all[@]}"; do
         said=$("$c" 2>&1) || said="${said:-it ended with an error and said nothing}"
         if [ -z "$said" ]; then echo "ok   $c"; else fail "$c: $(head -c 1500 <<<"$said")"; fi
@@ -72,7 +72,16 @@ unchanged() {
     local all
     all=$(installed 'linux-image-[0-9]*' shim-signed grub-efi-amd64-signed "${firmware[@]}")
     [ "$(wc -l <<<"$all")" -ge 7 ] || echo "some is missing, there are only: $all"
-    while read -r p; do chroot "$root" dpkg --verify "$p" | sed "s/^/$p: /"; done <<<"$all"
+    # shellcheck disable=SC2086 # one word for each
+    python3 -B "$here/thin.py" verify "$root" $all
+}
+
+# What is left out is not there, dpkg goes on leaving it out, and no driver nor licence asks for it.
+thin() { python3 -B "$here/thin.py" check "$root"; }
+
+# shellcheck disable=SC2154
+light() {
+    python3 -B "$here/thin.py" weigh "$most" "$out/$name" "$root" "$iso/$id/filesystem.squashfs" "$iso/$id/boot/initrd.img-$version" "$iso/$id/boot/$kernel" 2>&1
 }
 
 # Secure Boot needs the signature inside each file. Whether the firmware accepts it is for the trial.

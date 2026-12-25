@@ -396,8 +396,6 @@ impl Manager {
         vm.settings.memory_mib = vm.settings.memory_mib.min(MAX_MEMORY_MIB);
         vm.settings.cores = vm.settings.cores.min(MAX_CORES);
         vm.settings.validate().map_err(|e| anyhow::anyhow!(e.message))?;
-        vm.shape = (vm.settings.arch() != Arch::Aarch64).then(Shape::new);
-        vm.detached.clear();
 
         // Declared before the machine, so that it is deleted after closing it. If we die, the
         // next server closes and deletes both.

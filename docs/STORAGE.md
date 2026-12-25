@@ -1,7 +1,7 @@
 # Storage locations
 
 A **location** is a folder of the node where disks can be: on another drive, or on a network drive
-(NFS, SMB), which can be connected [from the page](#network-drives-from-the-page). The data folder is always there, under no name, and
+(NFS, SMB) that the system has already mounted. The data folder is always there, under no name, and
 machines made before locations existed stay in it without any conversion. Locations are managed in
 "Storage", or in `/api/storage`.
 
@@ -25,74 +25,10 @@ oxhive-machines/              copy of the configuration of protected machines
   protected machine that it has taken over from another node ([how](HA.md#the-copy-of-the-configuration)). Two servers with a copy
   of the same data folder cannot use it at once, because of the lock.
 - A location without disks can be removed. The folder is left as it is.
-- With the package, the service can only write in its own folder and in the network drives added from the page. For any other folder, add the location with
+- With the package, the service can only write in its own folder. Add the location with
   `sudo systemctl edit oxhive`: `[Service]` and `ReadWritePaths=-/mnt/disks`. The hyphen lets the
   service start when the folder is not there. The folder has to belong to `oxhive`, and not be in `/home`.
 - To unmount the drive, stop its machines and Oxhive first: both have files open in it.
-
-## Network drives from the page
-
-*Storage*, *Add location*, NFS or SMB. `oxhive-shares`, a small service with root, mounts the drive in
-`/var/lib/oxhive-shares/at/NAME`, and from then on it is a location like any other, with its identity in the drive: every
-node that connects it, by whatever name or address, sees the same one. Nothing in the drive is erased or formatted.
-
-- **It is not part of `oxhive-volumes`**, because they need opposite things. That one runs without network, with its own view of the
-  files and without secrets. This one needs the network, has to mount where the others see it, and keeps passwords.
-- **What can be asked of it is closed**: connect, disconnect, look. No options of mount, no folders of the node. It answers only to the user of
-  Oxhive. Drives are mounted without devices, setuid or programs (`nodev`, `nosuid`, `noexec`).
-- **Always `hard`**, NFS 4.0 to 4.2 and SMB 3.0 or 3.1.1. NFS 3 needs other services for its locks, and SMB 1 and 2 are not safe: they are refused.
-- **It is connected again** after a restart of the node, or if somebody unmounts it: after 2 seconds, and up to a minute between tries. Meanwhile the
-  page says why it is not. The folder is of root, so nothing can be written by mistake where the drive was.
-- **Two nodes with the same host name** would be one for an NFS server (see "Two computers and the same disk"). So each node gives a name of its own
-  before its first NFS drive, if the administrator did not write another one. It cannot change what this node had already mounted from that server.
-- **Nobody waits for a server.** Each mount runs in a process of its own with a limit; the service answers what it knows without asking the drive.
-- **The password of SMB** goes to the kernel directly: it is in no command line, log or answer. It is kept in
-  `/var/lib/oxhive-shares/private/shares.json`, which only root can read, and **not encrypted**, because the node has to connect by itself after a restart.
-  Use a user that is only for this. To change it, stop the machines that have disks there.
-- **To disconnect it**, no machine can have disks there, and everything is written out first. If its server does not answer, that is refused after some
-  12 seconds and the drive stays connected. It leaves only if nobody touched it since everything was written. If the server falls just after
-  that, it is disconnected, and the page says that something may be missing. If the server is gone for good, it can be left behind, and what had not reached it may be lost. If
-  this node still tries to send it, the page says so: until it ends, the drive must not be used from another node.
-
-### Drives of blocks: iSCSI and NVMe over TCP
-
-A shared folder can be used by several nodes at once. A drive of blocks cannot: it has a file system of its own, and
-two nodes that write in it destroy it. So:
-
-- **One node at a time.** It is prepared with ext4 and its protection against being mounted twice (MMP), which is written in the drive
-  itself. Another node that sees the same drive is refused by the kernel, not by an agreement between nodes. For machines that move
-  between nodes without copying their disks, or for high availability, use NFS.
-- **Nothing is erased without showing what is there.** The page looks at the drive first and says what it holds. Preparing it needs a
-  yes to that, and if something in the places that were read changed since then, it is refused and has to be looked at again. A drive that
-  Oxhive prepared before is connected with what it has.
-- **A node that did not leave it well**, because its power went, keeps its name in the drive. Another node takes it only after
-  somebody says that the first one is off. The kernel still looks at whether that node writes there: some 20 seconds, but up to 12 minutes if the
-  network of that node was slow just before, because the time is written in the drive. The page says at most how long and why, and it can be cancelled.
-  In a trial, after a cut of 35 seconds, it was 256.
-- **To disconnect it**, everything is written and the file system closed, and it is checked that no other program of the node still has the drive. If one
-  does, the page says which, and the drive stays connected. Other drives of the same target go on. If its server is gone for good, what had not
-  reached it is lost. With iSCSI, the empty session goes on trying until the server comes back or the node restarts: `iscsid` does not close it before.
-  Leaving it behind just after the cut can take the kernel some minutes, because it waits first for what it was trying: until then the page says that it has not let go of the drive,
-  and it cannot be connected again.
-  **With NVMe, this node may have to be restarted before it can use the drive again**: in one of two trials on Linux 7.0 the kernel never let go of it. If the server can come
-  back, wait for it: what was waiting is written then.
-- **iSCSI needs the package `open-iscsi`** in the node. Its password (CHAP) is written only in the file of `iscsiadm`, which only
-  root reads. NVMe needs the module `nvme_tcp` of the kernel, in some Ubuntu kernels in `linux-modules-extra`; the service loads it when it starts. Passwords and encryption of NVMe are not supported.
-- **Neither of them encrypts** what goes through the network. Use a network that is only for storage.
-
-### Does the server keep what it confirms?
-
-An NFS server can confirm that something is written before it is on its drive. If its power goes then, machines
-lose what they had already saved, databases included. This was measured with NFS 4.2 on Linux 6.8, with writes like those of QEMU: with
-`sync` on the server its drive had 40 of 40 confirmed writes; with `async`, 0 of 40. The node cannot see which one it is, so the page asks. On a Linux server
-the line of `/etc/exports` has to say it:
-
-```
-/export/machines 192.0.2.0/24(rw,sync,no_subtree_check)
-```
-
-`exportfs -v` shows what is in use. The answer is kept in this node, is `safe_writes` in `GET /storage`, and can be changed later. *No* and *I do not know* leave a
-warning, and forbid nothing. For SMB nothing was measured, so it is always not known, and there is no warning.
 
 ## A network drive that does not answer
 
@@ -103,7 +39,6 @@ there cannot be started or changed meanwhile. The others do not notice, not even
 disk in a location was made from is also written in the configuration, so that it is not asked.
 
 Mount NFS with `hard` (the default). With `soft`, a pause in the network becomes an error.
-With `hard` a cut may still end in one, because the server can forget the locks of the node: see [below](#when-it-fills-up-or-fails).
 
 ## Two computers and the same disk
 
@@ -112,30 +47,6 @@ are seen by other computers with NFS 4, and with NFS 3 if its lock service works
 `local_lock` they are not, and the "Storage" page warns about it. On Windows QEMU does not lock
 disks: there the only protection is the lock of the folder, which does not cover the machines that
 go on running after their server has closed.
-
-**Each node needs a host name of its own.** An NFS 4 server knows a computer by its host name, and
-nodes installed from the same image often have the same one. Then they are one computer for the
-server, and each takes away the locks of the other. In a trial with two kernels (6.8, NFS 4.2), a
-machine was running in the first node, and it stopped writing as soon as the second node mounted the
-drive, before opening anything; then the second node could open the disk of that machine. With two
-different names, the first one went on writing and the second one was refused.
-
-So give each node its name **before the first mount**. Changing it with the drive mounted does not
-help until the drive is mounted again: shut down the machines there, change the name, restart the
-node, and look at the machines that were running, which may have lost what they wrote. If no disk is
-there, there is another way: remove the location, unmount the drive in both nodes (and take it out of
-`/etc/fstab`), and add it from the page as a network drive, which gives each node a name of its own.
-A location with disks cannot change its folder: linked disks have the whole path of their base inside. The "Nodes"
-page says when two servers are called the same, before any of them has a drive. The "Storage" page
-says, next to a drive, when its server knows the node only by its host name (nothing else in
-`/sys/fs/nfs/net/nfs_client/identifier`), and warns when two nodes managed from here are the same one.
-
-**When a node dies, its locks stay for a while.** The NFS server keeps them until the time that it
-gives to its clients (its lease, 90 seconds in Linux) has passed. Measured once, with NFS 4.2 and
-90 seconds: another node could start the machine 103 seconds after the first one was cut off. Until
-then the start is refused because of the lock, which is right, and it has to be tried again. An NFS
-server that has just started also makes everybody wait, for up to the same time, before it gives new
-locks.
 
 ## Settings of the disks
 
@@ -158,14 +69,6 @@ If there is still no space, or the drive returns an error, QEMU **pauses the mac
 request pending: the guest does not see an error, so it does not go on with a damaged file system.
 Its page says which disk it is and what to do. Free some space or move the disk to another
 location, which works with the machine paused, and resume it: the request is repeated.
-
-After an error of the drive, resuming may fail again even if the drive works. An NFS server can forget
-the locks of a node that it does not hear. There is no length of cut that is sure to be harmless: in trials
-with Linux 6.8 on both sides, 30 seconds were enough when another node read the disk meanwhile, or only
-listed its folder, and 240 when nobody touched anything. The file that QEMU has open then gives an error
-for ever. The page says so after the first resume that fails, with a button that stops the machine by
-force and starts it. What its system had not written yet is lost with that, as in a power cut. What is
-already on the drive stays.
 
 The price is that a machine whose drive has an unreadable sector is paused each time it reads it.
 Restore a backup on another drive.
@@ -213,29 +116,7 @@ middle of a move and while Oxhive restarts (it closes in 2 seconds, and the loca
 after the network). A second NFS client, with
 its own network and name but on the same computer, was refused the location and the disk.
 
-iSCSI, with the target of the Linux kernel on the same computer (6.8, `open-iscsi` 2.1.9): a write halfway through a cut of 35 seconds arrived
-whole; a drive was not taken away while another program had a disk open in it, not even in a view of its own; one that another node had not left
-well was taken; and a server that was gone was left behind and connected again when it came back.
-
-SMB 3 (Samba), NFS 4.2 and NVMe over TCP (the target of the Linux kernel), on Linux 7.0 and with the server on the same computer: cuts while something
-was being written, which arrived whole; a disconnection refused while the server does not answer, that changes nothing; and a server that comes back. Those programs held no locks: a machine does, and its
-cuts are in "When it fills up or fails".
-With NFS, one program wrote without rest while the drive was disconnected: that was refused while it was in use, and the 875 files that it had closed were whole.
-
-Not tested: a server that falls in the instant after everything was written out and before its drive is gone, NFS 3 with its lock service, two nodes with the same drive of blocks at once, and two separate computers.
-
-## Encrypted disks (designed, not built)
-
-1. Each disk is a qcow2 with LUKS inside, which QEMU reads by itself: no root, and the same on a folder, NFS, iSCSI or Windows.
-2. Each disk has a random key of its own. It is kept wrapped with the key of its location, never as it is.
-3. The key of the location is not in the location, nor in its backups. The person chooses where it is: a passphrase, the TPM of the node, or another node.
-4. With a passphrase, machines there do not start by themselves after a restart until somebody writes it. The page says so before it is chosen.
-5. With the TPM, they start alone. It protects a drive that is taken away, not a server that is taken away whole.
-6. A recovery key is shown once, and has to be written back before the first disk is encrypted. Without any of the keys, nobody can recover it.
-7. QEMU receives the key by its control socket, never in its command line, a file or a log. It is in its memory while the machine runs.
-8. Snapshots, linked clones and moves keep the key of the disk. A full clone gets a new one. An existing disk is encrypted by moving it.
-9. To another node, the key goes through the paired connection, only if that node can keep it too. High availability needs that before it accepts the machine.
-10. Changing the passphrase wraps the keys again and does not touch the disks. Backups have their own encryption and do not depend on this one.
+Not tested: SMB, NFS 3 with its lock service, and two separate computers.
 
 ## LVM and ZFS volumes
 

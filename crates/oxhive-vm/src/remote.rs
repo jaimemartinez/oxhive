@@ -454,7 +454,7 @@ impl Other {
         if link.0.get_ref().get_ref().1.alpn_protocol() != Some(PROTOCOL) {
             return Err(fault("version", format!("{} runs a version that cannot be managed from another node: update it", peer.name)));
         }
-        let lost = |_: hyper::Error| fault("lost", format!("{}: the connection was lost", peer.name));
+        let lost = |e: hyper::Error| fault("lost", format!("{}: {e}", peer.name));
         let (send, conn) = client::Builder::new().max_buf_size(64 << 10).handshake(TokioIo::new(link.0)).await.map_err(lost)?;
         Ok(Wire { send, task: tokio::spawn(conn.with_upgrades()).abort_handle() })
     }
@@ -506,7 +506,7 @@ impl Other {
                 wire.send.send_request(req).await
             };
             let answer = tokio::select! {
-                r = asked => r.map_err(|_| if used { "the connection was lost".to_string() } else { "it did not accept the connection: is this node paired there too?".to_string() }),
+                r = asked => r.map_err(|e| if used { format!("the connection was lost: {e}") } else { format!("it did not accept the connection: is this node paired there too? ({e})") }),
                 _ = quiet => Err("it does not answer".into()),
             };
             match answer {
@@ -853,29 +853,8 @@ struct MachineShape {
     clone: Option<ProgressShape>,
     migration: Option<MoveShape>,
     disk_move: Option<ProgressShape>,
-    folder_trouble: Option<Vec<String>>,
     problem: Option<String>,
     agent: Option<GuestShape>,
-    // Not from an older one.
-    numbers: Option<Vec<u32>>,
-    changes: Option<Vec<String>>,
-    detached: Option<Vec<DetachedShape>>,
-    unsettled: Option<UnsettledShape>,
-}
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct DetachedShape {
-    disk: DiskShape,
-    since: u64,
-}
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct UnsettledShape {
-    leaving: Vec<String>,
-    absent: Vec<String>,
-    disc_held: bool,
-    memory_mib: Option<u64>,
-    cores: Option<u32>,
 }
 /// What the guest says may be anything, but it has to be this.
 #[derive(Deserialize)]
@@ -897,7 +876,6 @@ struct AddressShape {
 #[allow(dead_code)]
 struct DiskShape {
     size_gib: u64,
-    number: Option<u32>,
     place: Option<PlaceShape>,
 }
 #[derive(Deserialize)]
@@ -912,13 +890,6 @@ struct SettingsShape {
     cores: u32,
     memory_mib: u64,
     networks: Vec<CardShape>,
-    folders: Option<Vec<FolderShape>>,
-}
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct FolderShape {
-    name: String,
-    write: bool,
 }
 #[derive(Deserialize)]
 #[allow(dead_code)]

@@ -69,13 +69,6 @@ cards back only from somebody who may use those networks.
 **Copy a machine to the other site all the time** is a permission of its own, over each machine. Everything
 about [other sites](PROTECTION.md#machines-copied-to-another-site), the other place itself and who may leave copies here takes an administrator of everything, at the browser.
 
-## Remote access
-
-*Connect to machines from their own phone or laptop, over the VPN* is a permission of its own, over each machine, that viewers
-have too. It only counts with [remote access](NETWORKS-ACCESS.md#remote-access) turned on and in the networks that were opened, and
-then it reaches every port of the machine. Turning it on, seeing the devices of others and cutting them takes an administrator of
-everything, at the browser.
-
 ## Containers
 
 [Containers](CONTAINERS.md) have the same permissions as machines and are chosen in the same list, with numbers of their own.
@@ -93,16 +86,9 @@ They have no tags, so they are not in projects: creating or copying one takes th
   one's own can include it: a package is run as root, and whoever puts one can do anything on the node. Updating several
   nodes is only done at the browser or with a token of the node that begins it.
 - **[The drives](DRIVES.md) and their health** are seen with the node, by whoever sees its alerts.
-- **[Images from their address](IMAGES.md)** go with managing images. The places inside the network that they may come from do
-  not: only an administrator of everything, at the browser of that node, writes that list.
 - **Reading the [logs](LOGS.md)** is a permission of its own, for the page and for the report, and is only given over
   everything. A line names machines, people and addresses, whoever it is about, so nobody with some machines reads them,
   not even those about their own. What a container writes is with its console.
-
-## What each machine gets of the node
-
-**[Its importance and its limits](RESOURCES.md)** are a permission of their own, only given over everything: what one machine gets
-the others do not. Whoever may change the settings of a machine can save them, and those stay as they were.
 
 ## A machine that could be running somewhere else
 
@@ -169,22 +155,6 @@ takes them there too. With a role of one's own, other nodes are not shown.
   Knowing why somebody can do something means following it by hand. Here everything adds up, and it is explained.
 - In vSphere a permission on an object replaces the one above it, so adding one can take others away.
 - Tags or attributes that give access, but that whoever manages the machine can write.
-
-## Going back to an earlier version
-
-A version that finds in `access.json` a permission that it does not know does not read the file, and then no group and no
-role gives anything. So that file only has the permissions of its first format. All the later ones are in
-`access-later.json`, beside it, which an earlier version does not look at: there each role gives the rest, and the page says
-before going back what each one would lose.
-
-They come back with the newer version, but only if `access.json` is still, byte by byte, the one that they were written for. An earlier
-version writes it whole, and then a role that stayed cannot be told from one that was deleted and made again with the same
-name. In that case, or if `access-later.json` cannot be read, those permissions are given to nobody, the page says which roles had them
-if it is known, and a person saves each role with what it has to give. The rest of the file counts as always.
-
-`access.json` ends with a line of spaces and tabs chosen at random, so that nobody writes the same file again by chance.
-
-A new permission needs nothing for this: what is not in `FIRST`, in `access.rs`, goes to the file beside.
 
 ## If `access.json` is damaged
 

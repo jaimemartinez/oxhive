@@ -21,9 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod company;
-mod vpn;
 mod grants;
-mod later;
 mod passkeys;
 pub use grants::{Change, GroupChange, PersonChange, ProjectChange, RoleChange};
 pub use company::{By, Entered, Proven, Witness};
@@ -50,7 +48,6 @@ pub struct Auth {
     seal: Vec<u8>,
     pub oidc: Oidc,
     pub directory: Directory,
-    gate: crate::vpn::Gate,
     state: Mutex<State>,
     /// By the tag of each project.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -74,7 +71,6 @@ struct State {
     spent: HashMap<Vec<u8>, u64>,
     /// The newest answer of the directory about each person: one that began before must not undo it.
     looked: HashMap<String, u64>,
-    devices: crate::vpn::Devices,
 }
 
 struct Session {
@@ -84,7 +80,6 @@ struct Session {
     by: Option<By>,
     /// When it was last known to be true. Only the directory is asked again.
     confirmed: u64,
-    began: u64,
 }
 
 impl Session {
@@ -236,7 +231,6 @@ impl State {
         let out = f(&mut next)?;
         users::save(file, &next)?;
         self.users = next;
-        self.devices.changed.notify_one();
         Ok(out)
     }
 
@@ -284,8 +278,8 @@ impl Auth {
             }
         };
         let table_file = data.join("access.json");
-        let state = State { table: grants::load(&table_file, &users), users, sessions: Default::default(), failures: Default::default(), code_failures: Default::default(), enrolling: Default::default(), owners: keys::load(data)?, spent: Default::default(), looked: Default::default(), devices: crate::vpn::Devices::load(data)? };
-        Ok((Self { file, table_file, owners_file: keys::file(data), seal: random(32)?, oidc: Oidc::load(data), directory: Directory::load(data), gate: Default::default(), state: Mutex::new(state), turns: Default::default() }, generated))
+        let state = State { table: grants::load(&table_file, &users), users, sessions: Default::default(), failures: Default::default(), code_failures: Default::default(), enrolling: Default::default(), owners: keys::load(data)?, spent: Default::default(), looked: Default::default() };
+        Ok((Self { file, table_file, owners_file: keys::file(data), seal: random(32)?, oidc: Oidc::load(data), directory: Directory::load(data), state: Mutex::new(state), turns: Default::default() }, generated))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -339,8 +333,7 @@ impl Auth {
         s.users.get(name).filter(|u| !u.disabled).ok_or_else(denied)?;
         let token = random_hex(32)?;
         s.sessions.retain(|_, x| x.open());
-        s.sessions.insert(digest(&token), Session { user: name.into(), expires: now() + secs.min(SESSION_SECS), by, confirmed: now(), began: now() });
-        s.devices.touch(name, |o| o.entered = now());
+        s.sessions.insert(digest(&token), Session { user: name.into(), expires: now() + secs.min(SESSION_SECS), by, confirmed: now() });
         Ok(token)
     }
 
@@ -423,8 +416,6 @@ impl Auth {
             Ok(())
         })?;
         s.end_sessions(&who.user, who.session.as_deref());
-        // Whoever knew the old one could have added one of theirs.
-        s.devices.forget(&who.user)?;
         // Until this is written they are of the old password, and worth nothing.
         if let Some(mut o) = mine {
             passkeys::replaced(&mut o, &hash, keep);
@@ -552,7 +543,6 @@ impl Auth {
         if !s.users.contains_key(name) {
             s.forget_person(&self.table_file, name)?;
             s.forget_passkeys(&self.owners_file, name)?;
-            s.devices.forget(name)?;
         }
         s.edit(&self.file, |users| {
             if users.contains_key(name) {
@@ -586,7 +576,6 @@ impl Auth {
             s.end_sessions(name, None);
         }
         if ends {
-            s.devices.forget(name)?;
             s.drop_passkeys(&self.owners_file, name)?;
         }
         Ok(())
@@ -600,7 +589,6 @@ impl Auth {
         users::check_left(&left)?;
         s.forget_person(&self.table_file, name)?;
         s.forget_passkeys(&self.owners_file, name)?;
-        s.devices.forget(name)?;
         s.edit(&self.file, |users| Ok(users.remove(name)))?;
         s.end_sessions(name, None);
         s.code_failures.remove(name);
@@ -611,7 +599,6 @@ impl Auth {
     pub fn reset_second_factor(&self, name: &str) -> Result<()> {
         let mut s = self.state();
         s.forget_passkeys(&self.owners_file, name)?;
-        s.devices.forget(name)?;
         s.edit(&self.file, |users| {
             let u = user(users, name)?;
             (u.totp, u.recovery) = (None, vec![]);

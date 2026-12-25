@@ -488,7 +488,6 @@ pub(crate) mod fake {
                         { "name": "eth0", "hardware-address": "52:54:00:00:00:64", "ip-addresses": [{ "ip-address": "fe80::1" }, { "ip-address": "fec0::1" }, { "ip-address": "2001:db8::5" }, { "ip-address": "192.0.2.5" }, { "ip-address": "<b>" }] },
                         { "name": "docker0", "hardware-address": "02:42:00:00:00:01", "ip-addresses": [{ "ip-address": "172.17.0.1" }] },
                     ])),
-                    "guest-get-fsinfo" => Ok(json!([{ "name": "vdb1", "mountpoint": "/srv", "type": "ext4", "disk": [{ "serial": "disk2", "bus-type": "virtio" }] }])),
                     "guest-get-time" => Ok(json!(s.time.unwrap_or(0))),
                     "guest-set-time" if s.no_hwclock => Err("this feature or command is not currently supported"),
                     "guest-set-time" => { s.time = v["arguments"]["time"].as_i64(); Ok(json!({})) }

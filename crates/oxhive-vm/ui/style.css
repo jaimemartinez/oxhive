@@ -465,8 +465,6 @@ tr.within .origin { display: none; }
 .choices label { grid-template-columns: 18px minmax(0, 1fr); min-height: 26px; gap: 8px; }
 @media (max-width: 760px) { .choices label { min-height: 44px; } }
 .choices.whole { max-height: none; }
-.folder { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 16px; padding: 4px 0; }
-@media (max-width: 760px) { .folder > :last-child:not(:first-child) { margin-left: 30px; } }
 .given, dialog .panel h2, dialog .rules h2 { padding: 0; }
 .given > .given { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 .found { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 12px; min-height: 36px; }
@@ -515,11 +513,6 @@ tr.within .origin { display: none; }
   .sieve > .btn, .sieve > button { justify-self: start; }
   .day { grid-template-columns: minmax(0, 1fr); }
 }
-dialog h3 { margin: 16px 0 6px; font-size: inherit; font-weight: 600; }
-.next h3, .detail aside h3 { margin-top: 10px; font-size: inherit; font-weight: 600; }
-.next h3:first-child { margin-top: 0; }
-.next > div + div { margin-top: 14px; }
-.next .plan .grow::first-letter { text-transform: uppercase; }
 /* What a rule would do to the backups */
 .preview { display: grid; gap: 6px; padding: 9px 11px; background: var(--fill); }
 .preview ul { max-height: 190px; overflow: auto; margin-top: 4px; list-style: none; }
@@ -565,8 +558,6 @@ dialog h3 { margin: 16px 0 6px; font-size: inherit; font-weight: 600; }
 .facts .state { white-space: normal; }
 .versions h2 { margin: 18px 0 2px; }
 .versions .line { margin: 8px 0; }
-.zone > .scroll:not([hidden]) + .scroll { margin-top: 16px; }
-.fields.inner:empty { display: none; }
 .alert-text.tight { min-width: 90px; }
 
 /* Containers */

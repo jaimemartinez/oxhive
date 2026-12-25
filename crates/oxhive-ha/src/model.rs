@@ -17,11 +17,6 @@ pub fn maintenance_key(id: u64) -> String {
 /// Lease of the node that decides where machines go.
 pub const COORDINATOR: &str = "ha-coordinator";
 
-/// The lease with which a node says that it reads nothing new. A record would need to be read first, and would stay.
-pub fn deaf_key(id: u64) -> String {
-    format!("ha-deaf-{id}")
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Wanted {
@@ -67,17 +62,6 @@ pub struct Machine {
     pub leaving: bool,
     /// Why it is where it is, or what went wrong last.
     pub note: String,
-    /// Until another node begins to start it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left: Option<Left>,
-}
-
-/// The node where it was. It goes on there if it still runs and there is no longer a reason to switch it off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Left {
-    pub node: u64,
-    /// It was sent there on purpose. Without it, `node` did not answer.
-    pub to: Option<u64>,
 }
 
 impl Machine {
@@ -123,18 +107,7 @@ pub struct Report {
     pub machines: Vec<Listed>,
     /// Whether each protected machine that is not running here could start here.
     pub can_start: BTreeMap<u32, Answer>,
-    /// What its module knows: see `KNOWS`. The first versions did not say it.
-    #[serde(default)]
-    pub knows: u32,
-    /// Who it is for the server of each drive of NFS, by the mark of its location. Two nodes that are the same
-    /// one for it take away the locks of each other.
-    #[serde(default)]
-    pub drives: BTreeMap<String, String>,
 }
-
-/// 1: a node that is being emptied receives nothing, although the cluster does not say that it is in
-/// maintenance until it is empty.
-pub const KNOWS: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,8 +120,7 @@ pub enum Phase {
     Ending,
 }
 
-/// Progress of the maintenance of a node. From when it begins until it ends, nothing arrives or starts there. The
-/// flag of the cluster, with which it gets no lease either, comes when it is empty.
+/// Progress of the maintenance of a node. The state itself is the flag of the cluster.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Maintenance {
     pub phase: Phase,

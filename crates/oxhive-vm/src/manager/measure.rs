@@ -225,7 +225,7 @@ impl Manager {
     }
 
     pub async fn follow_usage(self: Arc<Self>) {
-        let (mut sys, mut busy) = (crate::process::node(), super::busy::Busy::default());
+        let mut sys = System::new();
         // The processor is measured between two looks, and one may come late.
         let mut looked: BTreeMap<u32, Instant> = BTreeMap::new();
         let (mut last, mut counted) = (None::<Instant>, 0);
@@ -237,11 +237,11 @@ impl Manager {
             let (now, wall) = (Instant::now(), unix());
             let entries = self.entries();
 
-            busy.look(&mut sys);
+            sys.refresh_cpu_usage();
             sys.refresh_memory();
             let since = |t: Instant| (now - t <= STALE).then(|| (now - t).as_secs_f64());
             if let Some(secs) = last.and_then(since) {
-                let (cpu, memory) = (busy.percent(), sys.used_memory());
+                let (cpu, memory) = (sys.global_cpu_usage(), sys.used_memory());
                 self.meter.now.lock().unwrap().usage = Some((now, cpu, memory));
                 self.meter.history.add(wall, &[(Cpu, cpu.clamp(0.0, 100.0).into(), secs), (Memory, memory as f64, secs)]);
             }
@@ -425,7 +425,6 @@ impl Manager {
         }));
         p.family("vm_cpu_cores", "gauge", "Processor cores assigned.", vms.iter().map(|(v, _)| (label(v), v.vm.settings.cores.into())));
         p.family("vm_memory_limit_bytes", "gauge", "Memory assigned.", vms.iter().map(|(v, _)| (label(v), (v.vm.settings.memory_mib << 20) as f64)));
-        self.share_metrics(&mut p, &sees);
         p.family("vm_start_time_seconds", "gauge", "When it was started.", vms.iter().filter_map(|(v, _)| Some((label(v), v.started? as f64))));
         let all: Vec<_> = vms.into_iter().map(|(v, n)| (label(&v), n)).collect();
         p.group("vm", &all);
@@ -441,11 +440,11 @@ fn round(m: Metric, v: f32) -> Value {
     }
 }
 
-pub(super) struct Page(String);
+struct Page(String);
 
 impl Page {
     /// All its samples together, as the format wants. Without samples, nothing.
-    pub(super) fn family(&mut self, name: &str, kind: &str, help: &str, samples: impl IntoIterator<Item = (String, f64)>) {
+    fn family(&mut self, name: &str, kind: &str, help: &str, samples: impl IntoIterator<Item = (String, f64)>) {
         let mut samples = samples.into_iter().peekable();
         if samples.peek().is_none() {
             return;

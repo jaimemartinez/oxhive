@@ -15,8 +15,7 @@ export function adopt(N) {
   const put = (x, more) => Object.defineProperties(x, Object.fromEntries(Object.entries({ home: N, ...more }).map(([k, value]) => [k, { value, configurable: true }])));
   const key = (id) => (N.base ? `${N.name}/${id}` : id);
   for (const v of N.vms) put(v, { url: `${N.base}/vms/${v.id}`, href: `${N.link}/vm/${v.id}`, key: key(v.id) });
-  // Older versions gave some numbers twice.
-  for (const t of N.tasks) put(t, { key: `${key(t.id)} ${t.started}` });
+  for (const t of N.tasks) put(t, { key: key(t.id) });
   for (const b of N.backups.items) put(b, { url: `${N.base}/backups/${b.id}` });
 }
 
@@ -58,21 +57,6 @@ export const fleet = {
     return before !== names();
   },
 };
-
-const WHY = "An NFS server knows them by that name: with the drive mounted in both, a running machine can stop writing, and its disk can be opened twice";
-/** Servers with the same host name, before any of them has an NFS drive. Of one that is only paired, what is known is the name
- * that somebody wrote, which is usually that one. */
-export function namesakes() {
-  const own = fleet.own(), known = fleet.list().filter((N) => N.node?.hostname), out = [];
-  const label = (N) => (N === own ? "this node" : N.name), apart = (a, b) => a.node.nfs?.own && b.node.nfs?.own && a.node.nfs.own !== b.node.nfs.own;
-  known.forEach((a, i) => { for (const b of known.slice(i + 1)) if (sameName(a.node.hostname, b.node.hostname) && !apart(a, b)) out.push(`Two servers are called the same, ${a.node.hostname}: ${label(a)} and ${label(b)}. Give one another name before connecting an NFS drive in both. ${WHY}`); });
-  for (const p of own.nodes.nodes ?? []) if (!fleet.find(p.fingerprint)?.node && sameName(p.name, own.node.hostname)) out.push(mayBeSame(p.name));
-  return out;
-}
-const sameName = (a, b) => Boolean(a && b) && a.toLowerCase() === b.toLowerCase();
-const mayBeSame = (name) => `This node is called ${name} too. If it is the host name of both servers, give one another name before connecting an NFS drive in both. ${WHY}`;
-/** What to say when a node is going to be paired with that name. */
-export const nameWarning = (name) => (sameName(name.trim(), own.node.hostname) ? mayBeSame(name.trim()) : "");
 
 const ago = (N) => { const s = (Date.now() - N.at) / 1000; return `${s < 60 ? "< 1m" : duration(s).replace(/ \d+s$/, "")} ago`; };
 export const reached = (N) => N.state === "ok";

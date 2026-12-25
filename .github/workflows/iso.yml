@@ -26,6 +26,14 @@ jobs:
           - { name: text, cases: text blind serial }
           - { name: first, cases: first }
           - { name: cuts, cases: cuts }
+          - { name: kernel, cases: kernel }
+          # Other computers: how their drives are connected, and drives that do not keep what they say.
+          - { name: bios-drives, cases: bios-drives cannot }
+          - { name: uefi-drives, cases: uefi-drives }
+          - { name: secure-drives, cases: secure-drives two }
+          - { name: lies, cases: lies }
+          - { name: power, cases: washed kept }
+          - { name: power-first, cases: woken }
           # A node that is already installed: another version of Oxhive, and moves to and from this computer, that has an older QEMU.
           - { name: update, cases: update --packages target/later, trial: trial_node.py }
           - { name: move, cases: move, trial: trial_node.py }
@@ -53,6 +61,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: 'sums-${{ matrix.name }}', path: sums, retention-days: 3 }
       - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 ovmf xorriso lvm2 netpbm && df -h / /mnt
+      - if: matrix.name == 'lies'
+        run: sudo apt-get install -qy "linux-modules-extra-$(uname -r)"
       - if: matrix.name == 'update'
         run: cargo build --release --locked -p oxhive-update --example sign && packaging/iso/packages.sh target/later
       - if: matrix.name == 'move'

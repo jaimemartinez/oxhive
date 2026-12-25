@@ -34,8 +34,6 @@ pub(super) struct Copy {
     vars: Option<String>,
     /// Sizes of the UEFI code and variables of the owner.
     uefi: Option<(u64, u64)>,
-    /// Who the owner is for the server of each drive of NFS, by the identity of its location.
-    drives: BTreeMap<String, String>,
 }
 
 /// How this node could start a machine.
@@ -50,11 +48,6 @@ pub(super) struct Reachable {
     vars: Option<Vec<u8>>,
     copy: Copy,
     site: Arc<Site>,
-}
-
-/// Whether the server of any of their drives takes both nodes for one. Of one that does not say it, it is not known.
-fn is_same_client(ours: &BTreeMap<String, String>, theirs: &BTreeMap<String, String>) -> bool {
-    theirs.iter().any(|(mark, who)| ours.get(mark) == Some(who))
 }
 
 fn folder(site: &Site, id: u32, identity: &str) -> PathBuf {
@@ -139,13 +132,6 @@ fn steady_vars(file: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 }
 
 impl Manager {
-    /// Who this node is for the server of each location that is on NFS.
-    pub(super) fn drives_of_nfs(&self) -> BTreeMap<String, String> {
-        let Some(who) = crate::nfs::identity() else { return BTreeMap::new() };
-        let who = who.own.map_or(who.host.clone(), |own| format!("{}/{own}", who.host));
-        self.storage.common().iter().filter(|s| crate::nfs::is_on_nfs(s.root())).map(|s| (s.mark().to_string(), who.clone())).collect()
-    }
-
     /// Why no other node could ever start it, whatever they see.
     pub(super) async fn unshareable(&self, vm: &Vm) -> Option<String> {
         if let Ok(e) = self.entry(vm.id) {
@@ -161,9 +147,6 @@ impl Manager {
         }
         if vm.template {
             return Some("It is a template".into());
-        }
-        if !vm.detached.is_empty() {
-            return Some("It has detached disks, which would stay on this node: attach them or delete them".into());
         }
         if vm.disks.is_empty() {
             return Some("It has no disks in a shared storage location".into());
@@ -238,10 +221,6 @@ impl Manager {
         };
         if let Some(why) = &copy.withdrawn {
             return no(format!("{} does not share it: {why}", copy.owner_name));
-        }
-        // Before opening its disks.
-        if is_same_client(&self.drives_of_nfs(), &copy.drives) {
-            return no(format!("This node and {} have the same host name for the NFS server with its disks, so it takes them for one computer and its locks do not keep them apart. Give each node a host name of its own and restart them", copy.owner_name));
         }
         if mine.is_none() {
             self.pick_id(Some(id))?;
@@ -371,7 +350,6 @@ impl Manager {
         for d in vm.disks.iter().filter_map(|d| d.place.as_ref()) {
             copy.locations.insert(d.location.clone(), self.storage.site(Some(&d.location))?.mark().into());
         }
-        copy.drives = self.drives_of_nfs().into_iter().filter(|(mark, _)| copy.locations.values().any(|l| l == mark)).collect();
         for c in &vm.settings.networks {
             if let Network::Named { network, .. } = &c.network
                 && let Some(id) = self.shared_id(network)
@@ -389,7 +367,6 @@ impl Manager {
 
     /// Leaves in the shared location what another node needs, or word that none may start it.
     pub(super) async fn publish(&self, e: &Entry, epoch: u64) -> Result<()> {
-        e.require_read()?;
         let mut last = e.ha.copied.lock().await;
         let (vm, r) = (e.vm(), self.record_of(e));
         if self.unshareable(&vm).await.is_some() {
@@ -424,7 +401,7 @@ impl Manager {
                 Ok(last) => last.as_ref() != Some(&this.stamp(&e.vm(), r.epoch)),
                 Err(_) => false,
             };
-            if old && r.marked && e.require_read().is_ok() && e.runtime().is_some() && this.unshareable(&e.vm()).await.is_none()
+            if old && r.marked && e.runtime().is_some() && this.unshareable(&e.vm()).await.is_none()
                 && let Err(err) = this.publish(&e, r.epoch).await
             {
                 eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
@@ -465,7 +442,7 @@ impl Manager {
     /// Of a machine that other nodes could have started: whether it is still this one's.
     pub(super) async fn check_owner(self: &Arc<Self>, e: &Arc<Entry>) {
         let r = self.record_of(e);
-        if r.shared.is_none() || e.require_here().is_err() || e.require_read().is_err() {
+        if r.shared.is_none() || e.require_here().is_err() {
             return;
         }
         let vm = e.vm();
@@ -532,28 +509,9 @@ impl Manager {
         let mut out = BTreeMap::new();
         for e in self.entries() {
             let vm = e.vm();
-            let why = match e.unread() {
-                Some(u) => Some(u.to_string()),
-                None => tokio::time::timeout(Duration::from_secs(3), self.unshareable(&vm)).await.unwrap_or_else(|_| Some("Its storage location does not answer".into())),
-            };
+            let why = tokio::time::timeout(Duration::from_secs(3), self.unshareable(&vm)).await.unwrap_or_else(|_| Some("Its storage location does not answer".into()));
             out.insert(vm.id, json!({ "name": vm.settings.name, "running": e.runtime().is_some(), "marked": e.ha.is_marked(), "alone": why, "identity": vm.identity }));
         }
         json!(out)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn two_nodes_are_one_only_if_both_say_the_same_of_the_same_drive() {
-        let on = |mark: &str, who: &str| BTreeMap::from([(mark.to_string(), who.to_string())]);
-        assert!(is_same_client(&on("a", "debian"), &on("a", "debian")));
-        assert!(!is_same_client(&on("a", "debian"), &on("a", "debian/one")));
-        assert!(!is_same_client(&on("a", "debian"), &on("b", "debian")));
-        assert!(!is_same_client(&BTreeMap::new(), &on("a", "debian")) && !is_same_client(&on("a", "debian"), &BTreeMap::new()));
-        // One written by an earlier version.
-        assert!(serde_json::from_str::<Copy>("{\"epoch\": 3}").unwrap().drives.is_empty());
     }
 }

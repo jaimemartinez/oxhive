@@ -19,16 +19,11 @@ use tokio::process::{Child, Command};
 #[cfg(any(target_os = "linux", test))]
 mod options;
 #[cfg(target_os = "linux")]
-pub(crate) use options::Wanted;
-#[cfg(target_os = "linux")]
 pub mod launcher;
 #[cfg(target_os = "linux")]
 pub mod relay;
 #[cfg(target_os = "linux")]
 pub(crate) mod sys;
-
-/// Where a program has to be before it starts: the list of processes of its control group, open to write.
-pub type Seat = std::fs::File;
 
 /// First argument of this executable when it is the launcher.
 pub const LAUNCHER: &str = "confine";
@@ -146,24 +141,6 @@ impl Program {
         self.args([arg])
     }
 
-    /// If it cannot be there, it starts all the same: whoever gave it looks at it afterwards.
-    pub fn seat(&mut self, seat: Option<Seat>) -> &mut Self {
-        #[cfg(target_os = "linux")]
-        if let Some(mut seat) = seat {
-            use std::io::Write;
-            // SAFETY: between `fork` and `exec` it only writes on a file that is already open.
-            unsafe {
-                self.cmd.pre_exec(move || {
-                    let _ = seat.write(b"0");
-                    Ok(())
-                })
-            };
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = seat;
-        self
-    }
-
     pub fn stdout(&mut self, s: impl Into<Stdio>) -> &mut Self {
         self.cmd.stdout(s);
         self
@@ -208,6 +185,7 @@ impl Program {
 
     #[cfg(target_os = "linux")]
     async fn launch(self) -> Result<(Child, Report)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let Self { path, args, mut cmd, mode, reach, qemu } = self;
         let sandbox = if qemu { Some(has_sandbox(&path).await?) } else { None };
         let order = Order { required: mode == Mode::Required, program: path, reach, sandbox };
@@ -215,64 +193,36 @@ impl Program {
         cmd.args(args);
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
         cmd.stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs)));
-        let child = cmd.spawn().context("could not run the launcher")?;
+        let mut child = cmd.spawn().context("could not run the launcher")?;
         // It holds the other end.
         drop(cmd);
-        launched(child, ours, &serde_json::to_vec(&order)?).await
+        ours.set_nonblocking(true)?;
+        let mut ours = tokio::net::UnixStream::from_std(ours)?;
+        let talk = async {
+            ours.write_all(&serde_json::to_vec(&order)?).await?;
+            ours.shutdown().await?;
+            let mut text = String::new();
+            // It ends when the launcher becomes the program or dies.
+            ours.read_to_string(&mut text).await?;
+            anyhow::Ok(text)
+        };
+        let text = tokio::time::timeout(std::time::Duration::from_secs(30), talk).await;
+        let failure = match text {
+            Err(_) => "the launcher does not answer".to_string(),
+            Ok(Err(e)) => format!("the launcher ended: {e:#}"),
+            Ok(Ok(text)) => match text.lines().last().map(serde_json::from_str) {
+                Some(Ok(Answer::Ready(report))) => {
+                    settled(&mut child).await;
+                    return Ok((child, report));
+                }
+                Some(Ok(Answer::Failed(e))) => e,
+                _ => "the launcher ended without an answer".into(),
+            },
+        };
+        // One held up by a drive that does not answer cannot even be killed.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.kill()).await;
+        anyhow::bail!(failure)
     }
-}
-
-/// Gives the order to the launcher and waits until it has become the program.
-#[cfg(target_os = "linux")]
-async fn launched(mut child: Child, ours: std::os::unix::net::UnixStream, order: &[u8]) -> Result<(Child, Report)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    ours.set_nonblocking(true)?;
-    let mut ours = tokio::net::UnixStream::from_std(ours)?;
-    let talk = async {
-        ours.write_all(order).await?;
-        ours.shutdown().await?;
-        let mut text = String::new();
-        // It ends when the launcher becomes the program or dies.
-        ours.read_to_string(&mut text).await?;
-        anyhow::Ok(text)
-    };
-    let text = tokio::time::timeout(std::time::Duration::from_secs(30), talk).await;
-    let failure = match text {
-        Err(_) => "the launcher does not answer".to_string(),
-        // It ended without reading all that it was told.
-        Ok(Err(e)) if e.downcast_ref().is_some_and(crate::nodes::is_cut) => how_it_ended(&mut child).await,
-        Ok(Err(e)) => format!("the launcher failed: {e:#}"),
-        Ok(Ok(text)) => match text.lines().last().map(serde_json::from_str) {
-            Some(Ok(Answer::Ready(report))) => {
-                settled(&mut child).await;
-                return Ok((child, report));
-            }
-            Some(Ok(Answer::Failed(e))) => e,
-            _ => how_it_ended(&mut child).await,
-        },
-    };
-    // One held up by a drive that does not answer cannot even be killed.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.kill()).await;
-    anyhow::bail!(failure)
-}
-
-/// Of a launcher that did not get to say why: a signal, a system that refuses it, or a file that
-/// is not whole.
-#[cfg(target_os = "linux")]
-async fn how_it_ended(child: &mut Child) -> String {
-    use tokio::io::AsyncReadExt;
-    let limit = std::time::Duration::from_secs(5);
-    let state = match tokio::time::timeout(limit, child.wait()).await {
-        Ok(Ok(state)) => state.to_string(),
-        _ => "it goes on without a word".into(),
-    };
-    let mut said = vec![];
-    if let Some(e) = child.stderr.take() {
-        let _ = tokio::time::timeout(limit, e.take(2000).read_to_end(&mut said)).await;
-    }
-    let said = String::from_utf8_lossy(&said);
-    let said = said.trim();
-    format!("the launcher ended before it answered ({state}){}{said}", if said.is_empty() { "" } else { ": " })
 }
 
 /// The kernel closes our end an instant before the process has its new name and arguments, by
@@ -320,7 +270,7 @@ async fn has_sandbox(qemu: &Path) -> Result<bool> {
     let mut cmd = Command::new(qemu);
     cmd.args(["-sandbox", "on", "--version"]).stdin(Stdio::null()).kill_on_drop(true);
     crate::qemu::detach(&mut cmd);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await.map_err(|_| anyhow::anyhow!("QEMU does not answer"))?.context("could not run QEMU")?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await.context("QEMU does not answer")?.context("could not run QEMU")?;
     let has = out.status.success();
     KNOWN.lock().unwrap().insert(qemu.into(), has);
     Ok(has)

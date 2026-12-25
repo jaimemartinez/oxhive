@@ -15,8 +15,6 @@ pub trait Host {
     fn now(&self) -> u64;
     /// Puts the files of a version, whatever there is now, also if it is halfway.
     fn install(&mut self, release: &Release) -> Done;
-    /// Whether that version reads what this node has now, besides the format of the data.
-    fn fits(&mut self, release: &Release) -> Done;
     /// What has to change to the installed version, in order.
     fn services(&mut self) -> Result<Vec<String>, String>;
     /// Those that do not work now.
@@ -105,12 +103,8 @@ fn undo(h: &mut impl Host, mut job: Job, why: String) -> Result<Job, String> {
         phase(h, &mut job, Phase::Stuck)?;
         return Ok(job);
     }
-    let old = job.from.clone().expect("it can return");
-    // Before anything changes: what there is stays whole.
-    if let Err(e) = h.fits(&old) {
-        return stuck(h, job, format!("it cannot go back: {e}"));
-    }
     phase(h, &mut job, Phase::Undoing)?;
+    let old = job.from.clone().expect("it can return");
     if let Err(e) = install(h, &mut job, &old) {
         return stuck(h, job, format!("the version before could not be put back: {e}"));
     }
@@ -138,7 +132,7 @@ pub fn recover(h: &mut impl Host, mut job: Job) -> Result<Job, String> {
         return Ok(job);
     }
     // One that cannot go back only has the way forward.
-    let returns = job.can_return() && job.from.as_ref().is_some_and(|r| h.fits(r).is_ok());
+    let returns = job.can_return();
     let (during, release, then) = if returns { (Phase::Undoing, job.from.clone(), Phase::Returning) } else { (Phase::Installing, job.to.clone(), Phase::Restarting) };
     if returns {
         job.why.get_or_insert("it was cut halfway, by a power cut or because the update service ended".into());
@@ -182,8 +176,6 @@ mod tests {
         cut: Option<usize>,
         /// Each change of module, to see the order.
         log: Vec<String>,
-        /// The replicated disks are in the format of the second version as soon as it runs.
-        converts: bool,
         /// The versions that wrote data.
         wrote: BTreeSet<String>,
     }
@@ -233,9 +225,6 @@ mod tests {
             (self.files, self.half) = (r.version.clone(), false);
             Ok(())
         }
-        fn fits(&mut self, r: &Release) -> Done {
-            if self.converts && self.wrote.contains("2") && r.store < 2 { Err("format 2".into()) } else { Ok(()) }
-        }
         fn services(&mut self) -> Result<Vec<String>, String> {
             Ok(["node", "watch", "vm", "oxhive"].map(String::from).into())
         }
@@ -263,35 +252,7 @@ mod tests {
     }
 
     fn release(version: &str, data: u32) -> Release {
-        Release { version: version.into(), data, store: version.parse().unwrap(), ..Default::default() }
-    }
-
-    #[test]
-    fn does_not_go_back_once_the_replicated_disks_were_converted() {
-        for (bad, phase, files) in [("vm", Phase::Stuck, "2"), ("", Phase::Done, "2")] {
-            let mut h = Fake { converts: true, ..Fake::new() };
-            h.bad.insert((bad.into(), "2".into()));
-            let job = run(&mut h, release("1", 1), release("2", 1)).unwrap();
-            assert!(job.phase == phase && h.files == files && !h.half, "{job:?}");
-            assert_eq!(job.why.is_some_and(|w| w.contains("format 2")), phase == Phase::Stuck);
-        }
-        // The first one did not even install: nothing was converted, and it goes back.
-        let mut h = Fake { converts: true, ..Fake::new() };
-        h.bad_package.insert("2".into());
-        assert_eq!(run(&mut h, release("1", 1), release("2", 1)).unwrap().phase, Phase::Returned);
-        // Cut at any moment, version 1 never starts over what 2 converted.
-        for cut in 0..40 {
-            let mut h = Fake { converts: true, ..Fake::new() };
-            h.cut = Some(cut);
-            let _ = run(&mut h, release("1", 1), release("2", 1));
-            let converted = h.wrote.contains("2");
-            (h.actions, h.cut) = (0, None);
-            let disk = h.disk.clone();
-            let job = recover(&mut h, disk).unwrap();
-            h.boot();
-            let job = resume(&mut h, job).unwrap();
-            assert!(!job.phase.under_way() && !h.half && (!converted || h.files == "2"), "cut at {cut}: {job:?}");
-        }
+        Release { version: version.into(), data }
     }
 
     #[test]

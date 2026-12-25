@@ -143,19 +143,6 @@
         ],
         "type": "object"
       },
-      "Attach": {
-        "properties": {
-          "to": {
-            "description": "Another machine of this node. Without it, the one it was in.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
       "Autostart": {
         "description": "Start together with the node.",
         "properties": {
@@ -643,15 +630,6 @@
         ],
         "type": "object"
       },
-      "Detach": {
-        "properties": {
-          "sure": {
-            "description": "Even if the system of the machine says that it is using it.",
-            "type": "boolean"
-          }
-        },
-        "type": "object"
-      },
       "DirectoryKind": {
         "enum": [
           "active",
@@ -751,25 +729,6 @@
         },
         "required": [
           "settings"
-        ],
-        "type": "object"
-      },
-      "Disc": {
-        "properties": {
-          "force": {
-            "description": "Take out the one there is even if the system of the machine is using it.",
-            "type": "boolean"
-          },
-          "iso": {
-            "description": "Null to leave the drive empty.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "iso"
         ],
         "type": "object"
       },
@@ -1036,15 +995,6 @@
         ],
         "type": "object"
       },
-      "Importance": {
-        "description": "What a machine is for.",
-        "enum": [
-          "critical",
-          "normal",
-          "background"
-        ],
-        "type": "string"
-      },
       "Input": {
         "oneOf": [
           {
@@ -1111,21 +1061,6 @@
           }
         ]
       },
-      "Inside": {
-        "properties": {
-          "places": {
-            "description": "`host:port` each one, as in the address.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "places"
-        ],
-        "type": "object"
-      },
       "Keep": {
         "description": "How many good backups stay: the newest ones, and the newest of each of the last days, weeks, months and years that have one. A backup stays if any of them wants it.",
         "properties": {
@@ -1159,15 +1094,6 @@
         ],
         "type": "object"
       },
-      "Leaving": {
-        "properties": {
-          "force": {
-            "description": "Although its server does not answer: what had not reached it is lost.",
-            "type": "boolean"
-          }
-        },
-        "type": "object"
-      },
       "LogFrom": {
         "properties": {
           "after": {
@@ -1179,17 +1105,6 @@
             ]
           }
         },
-        "type": "object"
-      },
-      "LookAt": {
-        "properties": {
-          "url": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "url"
-        ],
         "type": "object"
       },
       "Maintain": {
@@ -1407,26 +1322,6 @@
         ],
         "type": "object"
       },
-      "NewDevice": {
-        "properties": {
-          "key": {
-            "description": "Its public key, in base64. The private one stays on the device.",
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "proof": {
-            "$ref": "#/components/schemas/Proof",
-            "description": "Not asked of whoever signs in with a company account: they must have signed in within the last 15 minutes."
-          }
-        },
-        "required": [
-          "name",
-          "key"
-        ],
-        "type": "object"
-      },
       "NewDisk": {
         "description": "What is asked for. Files are always chosen here, never by whoever asks.",
         "properties": {
@@ -1447,54 +1342,6 @@
         },
         "required": [
           "size_gib"
-        ],
-        "type": "object"
-      },
-      "NewDownload": {
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "sum": {
-            "description": "The SHA-256 or SHA-512 that its author published.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "sums": {
-            "description": "Or the address of the list that has it.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "unchecked": {
-            "description": "Without any of them, it has to be said.",
-            "type": "boolean"
-          },
-          "url": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "url",
-          "name"
-        ],
-        "type": "object"
-      },
-      "NewFolders": {
-        "description": "All that it will have: whichever is not here is taken away.",
-        "properties": {
-          "folders": {
-            "items": {
-              "$ref": "#/components/schemas/SharedFolder"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "folders"
         ],
         "type": "object"
       },
@@ -1834,88 +1681,6 @@
         ],
         "type": "object"
       },
-      "NewShare": {
-        "properties": {
-          "domain": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "erase": {
-            "description": "Everything in this drive of blocks is lost: the `seal` of what was seen when it was examined.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "folder": {
-            "description": "In NFS, the complete path of the folder in the server. In SMB, the name of the shared folder. In iSCSI and NVMe, the name of the target.",
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/ShareKind"
-          },
-          "name": {
-            "description": "The one of the storage location that it will be. To examine a drive it is not needed.",
-            "type": "string"
-          },
-          "number": {
-            "description": "Which of the drives of the target: 0 is the first one in iSCSI, and 1 in NVMe.",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "password": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "port": {
-            "description": "Of iSCSI and NVMe, if it is not the usual one.",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "safe_writes": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SafeWrites"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Whether its server confirms a write only when it is on its drive."
-          },
-          "server": {
-            "type": "string"
-          },
-          "take": {
-            "description": "Another node had this drive and did not leave it well, and somebody made sure that it is off.",
-            "type": "boolean"
-          },
-          "user": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "kind",
-          "server",
-          "folder"
-        ],
-        "type": "object"
-      },
       "NewShared": {
         "properties": {
           "cidr": {
@@ -2092,19 +1857,6 @@
         },
         "type": "object"
       },
-      "Opening": {
-        "properties": {
-          "port": {
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "port"
-        ],
-        "type": "object"
-      },
       "Over": {
         "description": "What a role is given over.",
         "oneOf": [
@@ -2210,22 +1962,6 @@
         ],
         "type": "object"
       },
-      "OwnSnapshotRule": {
-        "description": "Its own rule, or null to follow the general one.",
-        "properties": {
-          "rule": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SnapshotRule"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "type": "object"
-      },
       "Package": {
         "properties": {
           "signature": {
@@ -2283,7 +2019,6 @@
         "enum": [
           "vm-view",
           "vm-console",
-          "vm-reach",
           "vm-terminal",
           "vm-power",
           "vm-snapshot",
@@ -2297,8 +2032,6 @@
           "vm-start-anyway",
           "vm-clone",
           "vm-migrate",
-          "vm-priority",
-          "folder-share",
           "vm-create",
           "vm-restore",
           "network-use",
@@ -2657,34 +2390,6 @@
         ],
         "type": "object"
       },
-      "RemoteAccess": {
-        "properties": {
-          "address": {
-            "description": "Where the devices find this node from outside: a name or an address.",
-            "type": "string"
-          },
-          "on": {
-            "type": "boolean"
-          },
-          "port": {
-            "description": "UDP. The same number has to arrive here through the router, if there is one.",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "range": {
-            "description": "Addresses of the devices, which only they use.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "on",
-          "address",
-          "port",
-          "range"
-        ],
-        "type": "object"
-      },
       "ReplicaRule": {
         "properties": {
           "hands_over": {
@@ -2724,34 +2429,6 @@
         },
         "required": [
           "size_gib"
-        ],
-        "type": "object"
-      },
-      "Resources": {
-        "description": "What a machine gets of its node when others want the same. It changes at any time, also while it runs.",
-        "properties": {
-          "cpu_limit": {
-            "description": "The most processor that it may use even if there is more free: 100 is one core of the node. Null without limit.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "cpu_share": {
-            "description": "Its share of the processor for each core, in percent of what a normal machine gets. Null for the one of its importance.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "importance": {
-            "$ref": "#/components/schemas/Importance"
-          }
-        },
-        "required": [
-          "importance"
         ],
         "type": "object"
       },
@@ -2890,26 +2567,6 @@
             "type": "boolean"
           }
         },
-        "type": "object"
-      },
-      "SafeWrites": {
-        "description": "Whether the server of a network drive says that something is written only once it would survive its own power cut. It cannot be seen from here, so it is what a person answered.",
-        "enum": [
-          "yes",
-          "no",
-          "unknown"
-        ],
-        "type": "string"
-      },
-      "SafeWritesAnswer": {
-        "properties": {
-          "answer": {
-            "$ref": "#/components/schemas/SafeWrites"
-          }
-        },
-        "required": [
-          "answer"
-        ],
         "type": "object"
       },
       "SaveAs": {
@@ -3060,7 +2717,7 @@
         "type": "object"
       },
       "Settings": {
-        "description": "The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`, `note` and `resources`, at any time).",
+        "description": "The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).",
         "properties": {
           "arch": {
             "anyOf": [
@@ -3093,16 +2750,6 @@
           "firmware": {
             "$ref": "#/components/schemas/Firmware"
           },
-          "folders": {
-            "description": "Folders of the node that it sees. If they do not come, they stay as they were. They are changed in a place of their own, with their own permission. An older node refuses the machine instead of starting it without them.",
-            "items": {
-              "$ref": "#/components/schemas/SharedFolder"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
           "iso": {
             "type": [
               "string",
@@ -3125,17 +2772,6 @@
           "note": {
             "description": "What whoever looks after it should know.",
             "type": "string"
-          },
-          "resources": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Resources"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own."
           },
           "screen": {
             "$ref": "#/components/schemas/Seen"
@@ -3166,15 +2802,6 @@
           "memory_mib"
         ],
         "type": "object"
-      },
-      "ShareKind": {
-        "enum": [
-          "nfs",
-          "smb",
-          "iscsi",
-          "nvme"
-        ],
-        "type": "string"
       },
       "SharedChange": {
         "properties": {
@@ -3248,22 +2875,6 @@
         ],
         "type": "object"
       },
-      "SharedFolder": {
-        "description": "By the name that the administrator of the node gave it, which is also what the guest mounts.",
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "write": {
-            "description": "Without it, the machine can only read it.",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "type": "object"
-      },
       "Sheet": {
         "properties": {
           "what": {
@@ -3304,26 +2915,6 @@
         },
         "required": [
           "secret"
-        ],
-        "type": "object"
-      },
-      "SnapshotRule": {
-        "properties": {
-          "every_hours": {
-            "description": "Hours between automatic snapshots; null for none.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "keep": {
-            "$ref": "#/components/schemas/Keep",
-            "description": "How many stay: the newest, and one for each of the last days, weeks, months and years."
-          }
-        },
-        "required": [
-          "keep"
         ],
         "type": "object"
       },
@@ -3521,8 +3112,7 @@
       },
       "UpdateAt": {
         "enum": [
-          "next-start",
-          "now"
+          "next-start"
         ],
         "type": "string"
       },
@@ -3537,7 +3127,7 @@
                 "type": "null"
               }
             ],
-            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. `now` changes at once what can be, and only what is left waits: `POST /vms/{id}/changes/check` says which is which."
+            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting."
           }
         },
         "type": "object"
@@ -3977,90 +3567,6 @@
           }
         },
         "summary": "Start linking your user to the company account",
-        "tags": [
-          "Users and accounts"
-        ]
-      }
-    },
-    "/account/devices": {
-      "get": {
-        "description": "Needs: Only from the browser",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Your devices for remote access, and the machines that they reach. Without their private keys, which this server never has",
-        "tags": [
-          "Users and accounts"
-        ]
-      },
-      "post": {
-        "description": "Needs: Only from the browser",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NewDevice"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Add the device `name` for remote access",
-        "tags": [
-          "Users and accounts"
-        ]
-      }
-    },
-    "/account/devices/{device}": {
-      "delete": {
-        "description": "Needs: Only from the browser",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "device",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Remove the device `name` from remote access",
         "tags": [
           "Users and accounts"
         ]
@@ -7359,180 +6865,6 @@
         ]
       }
     },
-    "/downloads": {
-      "get": {
-        "description": "Needs: Administrator of all",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem`",
-        "tags": [
-          "Images"
-        ]
-      },
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NewDownload"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/inside": {
-      "put": {
-        "description": "Needs: Administrator, only from the browser",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Inside"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The places of the inner network, as `host:port`, from which images may be downloaded",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/look": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LookAt"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/{name}": {
-      "delete": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Cancel a download, or forget it. A file that is whole stays",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/{name}/resume": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Go on with a download that stopped",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
     "/drives": {
       "get": {
         "description": "Needs: Viewer of all",
@@ -8742,7 +8074,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "The node: system, load, memory and what it supports. `nfs` is who it is for NFS servers: its host name and, in `own`, another name if it has one. It is null if it has not used NFS",
+        "summary": "The node: system, load, memory and what it supports",
         "tags": [
           "The node"
         ]
@@ -8830,48 +8162,6 @@
           }
         },
         "summary": "Pair this node with `name`",
-        "tags": [
-          "Other nodes"
-        ]
-      }
-    },
-    "/nodes/listen": {
-      "delete": {
-        "description": "Needs: Administrator, only from the browser",
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Stop letting other nodes reach this one",
-        "tags": [
-          "Other nodes"
-        ]
-      },
-      "put": {
-        "description": "Needs: Administrator, only from the browser",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Opening"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Let paired nodes reach this one at port `port`",
         "tags": [
           "Other nodes"
         ]
@@ -9288,135 +8578,6 @@
         ]
       }
     },
-    "/shares": {
-      "get": {
-        "description": "Needs: Administrator of all",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The network drives that the node keeps connected, without asking their servers. `user` is the number of the user that writes there",
-        "tags": [
-          "Storage and networks"
-        ]
-      },
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NewShare"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Connect a network drive, NFS 4, SMB 3, iSCSI or NVMe over TCP, and make it a storage location with that name. For one that is there, it changes its user and password. The password is never answered",
-        "tags": [
-          "Storage and networks"
-        ]
-      }
-    },
-    "/shares/examine": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NewShare"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "What is in an iSCSI or NVMe drive, without changing it: `nothing`, `ours` (with the `node` that did not leave it well) or `other`. To erase it, its `seal` has to be given back",
-        "tags": [
-          "Storage and networks"
-        ]
-      }
-    },
-    "/shares/{name}": {
-      "delete": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Although its server does not answer: what had not reached it is lost.",
-            "in": "query",
-            "name": "force",
-            "required": false,
-            "schema": {
-              "type": "boolean"
-            }
-          }
-        ],
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Forget the location, if no machine has disks there, and disconnect its drive. What is in it stays. `force` leaves behind a server that is gone",
-        "tags": [
-          "Storage and networks"
-        ]
-      }
-    },
     "/sites": {
       "get": {
         "description": "Needs: Administrator, only from the browser",
@@ -9543,92 +8704,6 @@
         ]
       }
     },
-    "/snapshot-rule": {
-      "get": {
-        "description": "Needs: Viewer, with what they see",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted",
-        "tags": [
-          "Machines"
-        ]
-      },
-      "put": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SnapshotRule"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Change the rule of every machine without one of its own",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
-    "/snapshot-rule/preview": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SnapshotRule"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Which snapshots a rule would delete, what that would free and what there would be in time, without changing anything",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
     "/storage": {
       "get": {
         "description": "Needs: Viewer, with what they see",
@@ -9734,43 +8809,6 @@
           }
         },
         "summary": "Remove the storage location `name`",
-        "tags": [
-          "Storage and networks"
-        ]
-      }
-    },
-    "/storage/{name}/safe-writes": {
-      "put": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SafeWritesAnswer"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "What a person knows of a network drive: whether its server confirms a write only when it is on its drive (`yes`, `no`, `unknown`)",
         "tags": [
           "Storage and networks"
         ]
@@ -10346,7 +9384,7 @@
             }
           },
           {
-            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. `now` changes at once what can be, and only what is left waits: `POST /vms/{id}/changes/check` says which is which.",
+            "description": "`next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting.",
             "in": "query",
             "name": "at",
             "required": false,
@@ -10560,48 +9598,6 @@
         ]
       }
     },
-    "/vms/{id}/changes/check": {
-      "post": {
-        "description": "Needs: Administrator of the machine",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Settings"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "What would change now with those settings, and what would wait for the next start and why",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
     "/vms/{id}/clone": {
       "post": {
         "description": "Needs: Administrator of all",
@@ -10732,144 +9728,6 @@
         ]
       }
     },
-    "/vms/{id}/detached/{index}": {
-      "delete": {
-        "description": "Needs: Administrator of the machine",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          },
-          {
-            "in": "path",
-            "name": "index",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Delete the detached disk `index` of machine `id`",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
-    "/vms/{id}/detached/{index}/attach": {
-      "post": {
-        "description": "Needs: Administrator of the machine",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          },
-          {
-            "in": "path",
-            "name": "index",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Attach"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Attach the detached disk `index` of machine `id`",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
-    "/vms/{id}/disc": {
-      "put": {
-        "description": "Needs: Administrator of the machine",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Disc"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Change the disc of machine `id`",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
     "/vms/{id}/disks": {
       "post": {
         "description": "Needs: Administrator of the machine",
@@ -10909,58 +9767,6 @@
           }
         },
         "summary": "Add a disk to machine `id`",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
-    "/vms/{id}/disks/{index}/detach": {
-      "post": {
-        "description": "Needs: Administrator of the machine",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          },
-          {
-            "in": "path",
-            "name": "index",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Detach"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Detach disk `index` of machine `id`",
         "tags": [
           "Machines"
         ]
@@ -11065,80 +9871,6 @@
           }
         },
         "summary": "Grow disk `index` of machine `id`",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
-    "/vms/{id}/folders": {
-      "get": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The folders that this node shares, those that the machine wants, and what is missing",
-        "tags": [
-          "Machines"
-        ]
-      },
-      "put": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NewFolders"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Give the machine these folders of the node, and no other. If it is running, from its next start",
         "tags": [
           "Machines"
         ]
@@ -11843,122 +10575,6 @@
         ]
       }
     },
-    "/vms/{id}/snapshot-rule": {
-      "get": {
-        "description": "Needs: Viewer of the machine",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The same for one machine, and when its last one was made and its next one will be",
-        "tags": [
-          "Machines"
-        ]
-      },
-      "put": {
-        "description": "Needs: Administrator of the machine",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/OwnSnapshotRule"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Give the machine a rule of its own, or none to follow the general one",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
-    "/vms/{id}/snapshot-rule/preview": {
-      "post": {
-        "description": "Needs: Administrator of the machine",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SnapshotRule"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The same for one machine",
-        "tags": [
-          "Machines"
-        ]
-      }
-    },
     "/vms/{id}/snapshots": {
       "get": {
         "description": "Needs: Viewer of the machine",
@@ -11985,7 +10601,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "The snapshots of a machine. `automatic` are those made by a rule, which deletes them",
+        "summary": "The snapshots of a machine",
         "tags": [
           "Machines"
         ]
@@ -12226,100 +10842,6 @@
         "summary": "Release the unused space of machine `id`",
         "tags": [
           "Machines"
-        ]
-      }
-    },
-    "/vpn": {
-      "get": {
-        "description": "Needs: Administrator, only from the browser",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The devices of everybody, the settings of remote access, and what is open to it",
-        "tags": [
-          "Users and accounts"
-        ]
-      }
-    },
-    "/vpn/settings": {
-      "put": {
-        "description": "Needs: Administrator, only from the browser",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RemoteAccess"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Change the settings of remote access",
-        "tags": [
-          "Users and accounts"
-        ]
-      }
-    },
-    "/vpn/{user}/{device}": {
-      "delete": {
-        "description": "Needs: Administrator, only from the browser",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "user",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "device",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Cut the device `name` of `user`",
-        "tags": [
-          "Users and accounts"
         ]
       }
     }

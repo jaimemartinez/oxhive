@@ -292,36 +292,6 @@ fn a_change_that_waits_goes_with_the_machine() {
 }
 
 #[test]
-fn two_nodes_that_an_nfs_server_takes_for_one_do_not_share_disks() {
-    let s = Shared::new();
-    let files = s.files();
-    let name = |host: &str| Some(crate::nfs::Identity { host: host.into(), own: None });
-    let ask = |a: &Option<crate::nfs::Identity>, b: &Option<crate::nfs::Identity>, disks| {
-        let mut all = NFS.lock().unwrap();
-        all.retain(|(d, _)| *d != s.lab.a.data && *d != s.lab.b.data);
-        all.extend([(s.lab.a.data.clone(), a.clone()), (s.lab.b.data.clone(), b.clone())]);
-        drop(all);
-        s.lab.a.run(s.lab.a.m().check_migration(VM, &s.lab.b_print(), None, disks)).unwrap()
-    };
-    let v = ask(&name("one"), &name("two"), None);
-    assert_eq!((&v["stay"], &v["reasons"], &v["note"]), (&json!(["nas"]), &json!([]), &Value::Null), "{v}");
-    for (a, b) in [(None, name("one")), (name("one"), None), (None, None)] {
-        let v = ask(&a, &b, None);
-        assert!(v["stay"] == json!(["nas"]) && v["reasons"] == json!([]) && v["note"].as_str().is_some_and(|n| n.contains("not known")), "{v}");
-    }
-    let v = ask(&name("one"), &name("one"), None);
-    assert!(v["stay"].is_null() && v["reasons"] == json!([]) && v["why_copied"].as_str().is_some_and(|w| w.contains("both are called one")), "{v}");
-    let v = ask(&name("one"), &name("one"), Some(Disks::Stay));
-    assert!(v["reasons"].to_string().contains("both are called one"), "{v}");
-    // Nor if nobody looked before.
-    s.lab.start();
-    let e = s.lab.a.run(s.lab.a.m().migrate(VM, s.trip())).unwrap_err();
-    assert!(e.message.contains("both are called one"), "{}", e.message);
-    assert!(s.lab.a.qemu().is_some() && s.files() == files && !s.lab.b.has_machine());
-    NFS.lock().unwrap().retain(|(d, _)| *d != s.lab.a.data && *d != s.lab.b.data);
-}
-
-#[test]
 fn without_choosing_the_disks_only_travel_if_they_have_to() {
     let s = Shared::new();
     let files = s.files();

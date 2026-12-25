@@ -7,7 +7,6 @@ use crate::tasks::State;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use tokio::runtime::Runtime as Tokio;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 /// Counts at 0x8000 and writes each number to its own sector, from 2048 on, through the BIOS.
@@ -23,10 +22,7 @@ const GUEST: [u8; 96] = [
     0x10, 0x00, 0x01, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // address packet
 ];
 const VM: u32 = 100;
-mod changed;
 mod stay;
-#[cfg(target_os = "linux")]
-mod tpm;
 
 /// A place where a node waits until the test lets it go on.
 #[derive(Clone)]
@@ -282,9 +278,6 @@ struct Lab {
     b: Side,
     wire: watch::Sender<Wire>,
     net: Tokio,
-    /// Its guest looks at its TPM instead of writing to its disk.
-    #[cfg(target_os = "linux")]
-    keys: bool,
     /// Last, so that it is given back when the rest is closed.
     _room: Room,
 }
@@ -324,11 +317,7 @@ impl Lab {
         std::fs::remove_file(raw).unwrap();
         // Its history of use, which stays behind.
         std::fs::write(a.dir().join("metrics.bin"), b"").unwrap();
-        Self {
-            a, b, wire, net, _room,
-            #[cfg(target_os = "linux")]
-            keys: false,
-        }
+        Self { a, b, wire, net, _room }
     }
 
     fn start(&self) {
@@ -392,10 +381,6 @@ impl Lab {
     /// Everything the guest wrote is on the disk of the side that has the machine now, up to the
     /// number it has in memory.
     fn check_numbers(&self, side: &Side, at_least: u32) {
-        #[cfg(target_os = "linux")]
-        if self.keys {
-            return tpm::check_keys(side, at_least);
-        }
         let n = side.number();
         assert!(n >= at_least, "the machine went back from {at_least} to {n}");
         until("the guest goes on", || side.number() > n + 20);
@@ -989,7 +974,7 @@ fn the_prior_check_gives_every_reason() {
     // What the target thinks of machines that this one cannot have.
     lab.b.run(async {
         let e = lab.a.m().entry(VM).unwrap();
-        let (mut o, _) = lab.a.m().offer(&lab.a.m().nodes.peers()[0], &e, false).await.unwrap();
+        let (mut o, _) = lab.a.m().offer(&e, false).await.unwrap();
         o.used = 1 << 60;
         o.vm.settings.memory_mib = 1 << 20;
         let (version, _) = lab.a.m().versions(Default::default()).await.unwrap();
@@ -1006,20 +991,13 @@ fn the_prior_check_gives_every_reason() {
     assert!(reasons(&lab.a, &node).contains("Another operation"));
 }
 
-/// Data folders of nodes from before machines could be for Windows or have limits.
+/// Data folders of nodes from before machines could be for Windows.
 static OLD: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
-
-/// Data folders whose drives are of NFS, and who their nodes say they are.
-static NFS: Mutex<Vec<(PathBuf, Option<crate::nfs::Identity>)>> = Mutex::new(vec![]);
-
-pub(super) fn nfs_name(data: &Path) -> Option<Option<crate::nfs::Identity>> {
-    NFS.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, name)| name.clone())
-}
 
 /// What such a node cannot read: it closes the connection.
 pub(super) fn too_new(data: &Path, q: &Ask) -> bool {
     let (Ask::Check { offer } | Ask::Prepare { offer, .. }) = q else { return false };
-    let new = std::iter::once(&offer.vm.settings).chain(&offer.vm.next).any(|s| !s.system.is_other() || s.resources.is_some());
+    let new = std::iter::once(&offer.vm.settings).chain(&offer.vm.next).any(|s| !s.system.is_other());
     new && OLD.lock().unwrap().iter().any(|d| d == data)
 }
 
@@ -1068,10 +1046,6 @@ fn a_machine_for_windows_is_the_same_on_the_other_side() {
     let err = lab.a.run(lab.a.m().migrate(VM, lab.trip())).unwrap_err().message;
     assert!(err.contains("older"), "{err}");
     assert_eq!(lab.a.unsettled() + lab.b.unsettled(), 0);
-    let critical = crate::resources::Resources { importance: crate::resources::Importance::Critical, cpu_share: None, cpu_limit: Some(150) };
-    lab.a.run(lab.a.m().update(VM, crate::model::Settings { resources: Some(critical), ..settings(&lab.a) }, false)).unwrap();
-    let why = reasons(&lab.a, &lab.b_print());
-    assert!(why.contains("machines for Windows, nor priorities nor limits"), "{why}");
     let before = lab.a.number();
     until("its guest goes on here", || lab.a.number() > before);
     OLD.lock().unwrap().retain(|d| *d != lab.b.data);
@@ -1080,7 +1054,6 @@ fn a_machine_for_windows_is_the_same_on_the_other_side() {
     let (state, text) = lab.result(lab.launch(lab.fast_trip()));
     assert!(state == State::Ok && std::ptr::eq(lab.settled(), &lab.b), "{text}");
     assert_eq!(helps(&lab.b), all);
-    assert_eq!(settings(&lab.b).resources, Some(critical), "what it is for goes with it");
     until("it goes on", || lab.b.number() > n);
 }
 

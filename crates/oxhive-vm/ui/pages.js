@@ -33,7 +33,6 @@ import { nameOf } from "./machines.js";
 import { nodesPage, pair } from "./migrate.js";
 import { networksPage } from "./networks.js";
 import { certificatePage } from "./certificate.js";
-import { devicesPage } from "./vpn.js";
 import { directoryPage } from "./directory.js";
 import { companyPage } from "./oidc.js";
 import { overviewPage } from "./overview.js";
@@ -83,7 +82,6 @@ export const PAGES = [
   { path: "/users/roles", label: "Roles and groups", under: "/users", needs: here(admin), fleet: true, make: rolesPage, find: "permissions tags why access teams" },
   { path: "/users/company", label: "Company account", under: "/users", needs: here(admin), fleet: true, make: companyPage, find: "sso oidc single sign-on" },
   { path: "/users/directory", label: "Directory", under: "/users", needs: here(admin), fleet: true, make: directoryPage, find: "ldap active directory ad domain" },
-  { path: "/users/vpn", label: "Remote access", under: "/users", needs: here(admin), fleet: true, make: devicesPage, find: "vpn wireguard phone laptop devices" },
   { path: "/audit", label: "Audit", under: "/users", needs: may("audit-view"), make: auditPage, find: "log who did history" },
 
   { path: "/screen", match: /^\/screen\/(\d+)$/, label: "Screen", hidden: true, needs: () => can("operator", "vm-console"), make: screenPage },

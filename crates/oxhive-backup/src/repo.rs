@@ -2,14 +2,14 @@ use crate::guard::{Guard, LONGEST, steady};
 use crate::key::{Confirmed, Cost, Header, Keys, Secret, hex, random};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use crate::far::{FLYING, HANDS, LANES};
+use crate::far::HANDS;
 use std::collections::{HashMap, HashSet, VecDeque};
 use crate::place::{CHUNKS, Folder, Held, Lock, Place, place};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CHUNK: usize = 1 << 20;
 const PLAIN: u32 = 1;
@@ -243,14 +243,6 @@ impl Repo {
             (true, None) => bail!("{} is encrypted: its passphrase or its recovery key is needed", dir.display()),
             (true, Some(secret)) => match header(&*at, MARK).context("damaged format.json").and_then(|h| h.unlock(secret)) {
                 Ok(keys) => Some(keys),
-                // Whoever created it ended before the last step. In a folder it is said, below, and a
-                // person can look at the files first.
-                Err(_) if at.far() && !at.exists(MARK)? => {
-                    let (h, bytes) = (header(&*at, SPARE)?, at.read(SPARE)?);
-                    let keys = h.unlock(secret)?;
-                    at.write(MARK, &bytes)?;
-                    Some(keys)
-                }
                 Err(_) if header(&*at, SPARE).and_then(|h| h.unlock(secret)).is_ok() => {
                     bail!("format.json is damaged or out of date, but {SPARE} works: copy it over format.json")
                 }
@@ -278,12 +270,7 @@ impl Repo {
         let header = Header::new(ENCRYPTED, &keys, passphrase, recovery, cost)?;
         if at.far() {
             // Of two at once only one goes on.
-            let other = "somebody else has just created a repository there";
-            let bytes = serde_json::to_vec_pretty(&header)?;
-            ensure!(at.write_new(SPARE, &bytes)?, other);
-            // Where the storage does not decide which one was first, the last one is.
-            std::thread::sleep(if cfg!(debug_assertions) { Duration::from_millis(300) } else { Duration::from_secs(3) });
-            ensure!(at.read(SPARE)? == bytes, other);
+            ensure!(at.write_new(SPARE, &serde_json::to_vec_pretty(&header)?)?, "somebody else has just created a repository there");
             let repo = Self { dir: dir.to_path_buf(), at, keys: Some(keys), indexes: Default::default(), records: Default::default() };
             repo.write_header(&header)?;
             return Ok(repo);
@@ -386,15 +373,7 @@ impl Repo {
 
     /// Reads a chunk and checks that it is exactly what was saved.
     pub(crate) fn load(&self, id: &Id) -> Result<Vec<u8>> {
-        self.fetch(id)?.1
-    }
-
-    /// With what it takes where it is stored.
-    fn fetch(&self, id: &Id) -> Result<(usize, Result<Vec<u8>>)> {
-        let read = || self.at.read(&Self::chunk_name(id)).map(|b| (b.len(), self.unpack(id, b)));
-        let first = read()?;
-        // The network can change something too, and that is not damage of what is there.
-        if first.1.is_err() && self.far() { Ok(read()?) } else { Ok(first) }
+        self.unpack(id, self.at.read(&Self::chunk_name(id))?)
     }
 
     fn unpack(&self, id: &Id, mut stored: Vec<u8>) -> Result<Vec<u8>> {
@@ -415,21 +394,15 @@ impl Repo {
         if !self.far() {
             return all.iter().try_for_each(|(t, id)| each(*t, *id, self.load(id)));
         }
-        // What the last ones took says how many fit at once.
-        let mut size = CHUNK;
         std::thread::scope(|s| {
             let mut coming = VecDeque::new();
             let mut left = all.iter();
             loop {
-                while coming.len() < (FLYING / size).clamp(HANDS, LANES) && let Some((t, id)) = left.next() {
-                    coming.push_back((*t, *id, s.spawn(move || self.fetch(id))));
+                while coming.len() < HANDS && let Some((t, id)) = left.next() {
+                    coming.push_back((*t, *id, s.spawn(move || self.load(id))));
                 }
                 let Some((t, id, got)) = coming.pop_front() else { return Ok(()) };
-                let got = got.join().expect("only reads").and_then(|(n, data)| {
-                    size = (size * 3 + n).div_ceil(4).max(1);
-                    data
-                });
-                each(t, id, got)?;
+                each(t, id, got.join().expect("only reads"))?;
             }
         })
     }
@@ -578,8 +551,6 @@ impl Repo {
             });
             match found {
                 Ok(disks) => disks.into_iter().for_each(|(a, b)| set.extend(a.into_iter().chain(b))),
-                // Deleted since they were listed: it needs nothing any more.
-                Err(_) if !self.has(&id)? => {}
                 Err(e) if strict => return Err(e.context(format!("backup {id} cannot be read, so nothing is cleaned up"))),
                 Err(_) => {}
             }
@@ -600,7 +571,7 @@ impl Repo {
         let _lock = self.shared()?;
         // Asking one by one would take too long if it is far.
         let known = if self.far() { self.usable()? } else { self.referenced(false)? };
-        let mut w = Writer { repo: self, known, listed: self.far(), new: vec![], batch: batch()?, added: 0, again: 0 };
+        let mut w = Writer { repo: self, known, listed: self.far(), new: vec![], batch: batch()?, added: 0 };
         let (mut read, mut disks) = (0, vec![]);
         let mut buf = vec![0; CHUNK];
         for mut s in sources {
@@ -814,7 +785,6 @@ pub(crate) struct Writer<'a> {
     pub new: Vec<String>,
     pub batch: u64,
     pub added: u64,
-    pub again: usize,
 }
 
 pub(crate) fn batch() -> Result<u64> {
@@ -853,7 +823,7 @@ impl Writer<'_> {
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        self.again += self.repo.at.settle(self.batch, &self.new)?;
+        self.repo.at.settle(self.batch, &self.new)?;
         self.new.clear();
         Ok(())
     }

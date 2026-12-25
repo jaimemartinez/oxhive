@@ -71,17 +71,6 @@ function choose(control, groups) {
   sync();
 }
 
-const toNumber = (ip) => ip.split(".").reduce((n, x) => n * 256 + Number(x), 0);
-/** An address for the node to let the devices of people in, near the end, where nobody chooses any. */
-function doorFor(cidr, taken) {
-  const [base, len] = cidr.split("/"), first = toNumber(base), size = 2 ** (32 - Number(len));
-  for (let n = first + size - 4; n > first; n--) {
-    const ip = [24, 16, 8, 0].map((b) => Math.floor(n / 2 ** b) % 256).join(".");
-    if (!taken.includes(ip)) return ip;
-  }
-  throw new Error("The network has no free address for remote access");
-}
-
 export function networksPage(S) {
   const admin = everywhere("administrator", "networks-manage");
   const out = h("div"), pending = h("ul", { class: "notes" }), notes = h("ul", { class: "notes" });
@@ -184,27 +173,17 @@ export function networksPage(S) {
         h("p", { class: "muted" }, "Create the same network on each of them. Tunnels are not encrypted: use them on a network you trust."),
       ],
     };
-    // Only a network of one node can have it.
-    const door = select("Devices of people", "door", [["", "Do not reach it"], ["1", "Reach it by remote access"]], old?.door ? "1" : "");
     choose(kind, groups);
-    const only = () => { door.hidden = kind.querySelector("select").value === "vxlan"; };
-    kind.querySelector("select").addEventListener("change", only);
-    only();
     openDialog(old ? `Network ${old.name}` : "New network", [
       field("Name", "name", { ...NAME, value: old?.name ?? "", readonly: Boolean(old) }), kind, groups.local, groups.vlan, groups.vxlan,
       field("Addresses", "cidrs", { placeholder: "10.10.0.0/24", value: old?.cidrs.join(", ") ?? "" }),
       field("Router", "gateway", { required: false, placeholder: "Optional: no machine may take its address", value: old?.gateway ?? "" }),
       field("IPv6", "six", { required: false, placeholder: "Optional: 2001:db8:1::/64", value: old?.ipv6?.cidr ?? "" }),
       field("IPv6 router", "router6", { required: false, placeholder: "Optional: fe80::1", value: old?.ipv6?.router ?? "" }),
-      door,
     ], "Continue", async (f) => {
       const next = { ...(old ?? { mtu: null }), name: f.get("name"), cidrs: words(f.get("cidrs")) };
       delete next.gateway;
       if (f.get("gateway").trim()) next.gateway = f.get("gateway").trim();
-      delete next.door;
-      if (f.get("door") && f.get("kind") !== "vxlan") {
-        next.door = old?.door && old.cidrs[0] === next.cidrs[0] ? old.door : doorFor(next.cidrs[0] ?? "", [next.gateway, ...N.ports.filter((p) => p.network === next.name).flatMap((p) => p.ips)]);
-      }
       delete next.ipv6;
       const [six, router6] = ["six", "router6"].map((k) => f.get(k).trim());
       if (router6 && !six) throw new Error("Write also the IPv6 block of the network");
@@ -255,7 +234,7 @@ export function networksPage(S) {
       { id: "name", label: "Name", value: (n) => n.name },
       { id: "state", label: "State", value: (n) => healthOf(n)[1], cell: (n) => state(...healthOf(n)) },
       { id: "kind", label: "Reaches", value: kindName },
-      { id: "cidrs", label: "Addresses", hide: "narrow", value: (n) => [...n.cidrs, ...(n.ipv6 ? [n.ipv6.cidr] : [])].join(", "), sig: (n) => JSON.stringify([n.cidrs, n.ipv6, n.door]), cell: (n) => [[...n.cidrs, ...(n.ipv6 ? [n.ipv6.cidr] : [])].join(", "), n.door && h("small", {}, "Open to remote access")] },
+      { id: "cidrs", label: "Addresses", hide: "narrow", value: (n) => [...n.cidrs, ...(n.ipv6 ? [n.ipv6.cidr] : [])].join(", ") },
       { id: "vms", label: "Machines", hide: "medium", value: (n) => usersOf(n.name).map(vmName).join(", "), cell: (n) => links(usersOf(n.name)) },
       { id: "more", label: "", value: () => 0, cell: (n) => menuButton(() => networkMenu(N.intent.networks.find((x) => x.name === n.name) ?? n), `Actions for ${n.name}`) },
     ],

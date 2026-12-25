@@ -43,7 +43,7 @@ fn config(dir: &Path) -> Result<ServerConfig> {
 pub async fn serve(listener: TcpListener, far: Arc<Far>, dir: Option<&Path>) -> Result<()> {
     let tls = dir.map(config).transpose()?.map(|c| TlsAcceptor::from(Arc::new(c)));
     let app = Router::new().fallback(handle).with_state(far);
-    let turns = Arc::new(tokio::sync::Semaphore::new(1024));
+    let turns = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
         let turn = turns.clone().acquire_owned().await?;
         let (tcp, _) = match listener.accept().await {

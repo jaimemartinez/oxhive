@@ -27,7 +27,6 @@ const MAX_GRANTS: usize = 100;
 pub enum Permission {
     VmView,
     VmConsole,
-    VmReach,
     VmTerminal,
     VmPower,
     VmSnapshot,
@@ -41,8 +40,6 @@ pub enum Permission {
     VmStartAnyway,
     VmClone,
     VmMigrate,
-    VmPriority,
-    FolderShare,
     VmCreate,
     VmRestore,
     NetworkUse,
@@ -59,14 +56,6 @@ pub enum Permission {
     AuditView,
 }
 use Permission::*;
-
-/// Those of the first format of `access.json`. **It never grows**: a version that does not know one of a role does not
-/// read the file, and then nobody has their groups. All the others go by themselves to the file beside it.
-const FIRST: [Permission; 31] = [
-    VmView, VmConsole, VmReach, VmTerminal, VmPower, VmSnapshot, VmBackup, VmConfigure, VmDelete, VmDeleteBackups, VmFiles, VmPutBack, VmReplicate,
-    VmStartAnyway, VmClone, VmMigrate, VmPriority, VmCreate, VmRestore, NetworkUse, StorageUse, NodeView, AlertsHandle, BackupsCopy, BackupsManage,
-    ImagesManage, StorageManage, NetworksManage, AvailabilityManage, LogsView, AuditView,
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,13 +82,11 @@ pub struct About {
 pub const CATALOGUE: &[About] = &[
     About { permission: VmView, of: Of::Machine, least: Viewer, text: "See machines, containers and their backups", routes: &[
         ("GET", "/node"), ("GET", "/history"), ("GET", "/metrics"), ("GET", "/vms"), ("GET", "/vms/{id}"), ("GET", "/vms/{id}/metrics"), ("GET", "/vms/{id}/links"),
-        ("GET", "/vms/{id}/snapshots"), ("GET", "/vms/{id}/snapshot-rule"), ("GET", "/snapshot-rule"), ("GET", "/backups"), ("GET", "/storage"), ("GET", "/networks"), ("GET", "/isos"), ("GET", "/containers"), ("GET", "/containers/{id}"), ("GET", "/containers/{id}/metrics"), ("GET", "/tasks"), ("GET", "/tasks/{id}"), ("GET", "/projects"),
+        ("GET", "/vms/{id}/snapshots"), ("GET", "/backups"), ("GET", "/storage"), ("GET", "/networks"), ("GET", "/isos"), ("GET", "/containers"), ("GET", "/containers/{id}"), ("GET", "/containers/{id}/metrics"), ("GET", "/tasks"), ("GET", "/tasks/{id}"), ("GET", "/projects"),
     ] },
     About { permission: VmConsole, of: Of::Machine, least: Operator, text: "Use the console, and read what containers write", routes: &[
         ("GET", "/vms/{id}/screen"), ("GET", "/vms/{id}/console"), ("GET", "/vms/{id}/serial"), ("POST", "/vms/{id}/input"), ("GET", "/backups/{backup}/trial/screen"), ("GET", "/containers/{id}/logs"),
     ] },
-    // Only through the networks that were opened, with remote access turned on. The machine still asks who it is.
-    About { permission: VmReach, of: Of::Machine, least: Viewer, text: "Connect to machines from their own phone or laptop, over the VPN", routes: &[] },
     // Apart from the console, where a machine asks who it is: here they are its administrator at once.
     About { permission: VmTerminal, of: Of::Machine, least: Operator, text: "Open a terminal inside containers, without a password", routes: &[
         ("POST", "/containers/{id}/terminal"), ("GET", "/containers/{id}/terminal/{term}"), ("POST", "/containers/{id}/terminal/{term}"), ("PUT", "/containers/{id}/terminal/{term}"), ("DELETE", "/containers/{id}/terminal/{term}"),
@@ -118,10 +105,8 @@ pub const CATALOGUE: &[About] = &[
         ("GET", "/backups/{backup}/files"), ("GET", "/backups/{backup}/files/{volume}"), ("GET", "/backups/{backup}/files/{volume}/{node}"), ("GET", "/backups/{backup}/files/{volume}/zip"),
     ] },
     About { permission: VmConfigure, of: Of::Machine, least: Administrator, text: "Change settings and disks", routes: &[
-        ("PUT", "/vms/{id}"), ("PUT", "/vms/{id}/template"), ("PUT", "/vms/{id}/guest"), ("PUT", "/vms/{id}/security"), ("POST", "/vms/{id}/disks"), ("PUT", "/vms/{id}/snapshot-rule"), ("POST", "/vms/{id}/snapshot-rule/preview"),
-        ("POST", "/vms/{id}/disks/{index}/resize"), ("POST", "/vms/{id}/disks/{index}/move"), ("POST", "/vms/{id}/disks/{index}/detach"),
-        ("POST", "/vms/{id}/detached/{index}/attach"), ("DELETE", "/vms/{id}/detached/{index}"), ("POST", "/vms/{id}/changes/check"), ("PUT", "/vms/{id}/disc"),
-        ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/connect"), ("PUT", "/containers/{id}"),
+        ("PUT", "/vms/{id}"), ("PUT", "/vms/{id}/template"), ("PUT", "/vms/{id}/guest"), ("PUT", "/vms/{id}/security"), ("POST", "/vms/{id}/disks"),
+        ("POST", "/vms/{id}/disks/{index}/resize"), ("POST", "/vms/{id}/disks/{index}/move"), ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/connect"), ("PUT", "/containers/{id}"),
     ] },
     About { permission: VmDelete, of: Of::Machine, least: Administrator, text: "Delete machines and containers", routes: &[("DELETE", "/vms/{id}"), ("DELETE", "/containers/{id}")] },
     About { permission: VmDeleteBackups, of: Of::Machine, least: Administrator, text: "Delete backups, protect them and decide how long they stay", routes: &[
@@ -137,10 +122,6 @@ pub const CATALOGUE: &[About] = &[
     About { permission: VmMigrate, of: Of::Node, least: Administrator, text: "Move machines to other nodes", routes: &[
         ("POST", "/vms/{id}/migrate"), ("POST", "/vms/{id}/migrate/check"), ("POST", "/vms/{id}/migrate/cancel"), ("POST", "/moves/{id}/decide"),
     ] },
-    // What one machine gets, the others do not: it is not up to whoever has only that one.
-    About { permission: VmPriority, of: Of::Node, least: Administrator, text: "Decide what each machine gets of the node: its importance and its limits", routes: &[] },
-    // Whoever has the machine reads what is in them, so it is up to whoever has the node.
-    About { permission: FolderShare, of: Of::Node, least: Administrator, text: "Share folders of the node with machines", routes: &[("GET", "/vms/{id}/folders"), ("PUT", "/vms/{id}/folders")] },
     About { permission: VmCreate, of: Of::Node, least: Administrator, text: "Create machines and containers, and import machines", routes: &[("POST", "/vms"), ("POST", "/imports/{name}"), ("POST", "/containers")] },
     About { permission: VmRestore, of: Of::Node, least: Operator, text: "Restore backups as new machines, and test them", routes: &[
         ("POST", "/backups/{backup}/restore"), ("POST", "/backups/{backup}/run"), ("POST", "/backups/{backup}/trial"), ("POST", "/backups/{backup}/trial/cancel"), ("POST", "/backups/copy/{backup}/restore"),
@@ -156,17 +137,15 @@ pub const CATALOGUE: &[About] = &[
         ("DELETE", "/advice/{key}/dismiss"),
     ] },
     About { permission: BackupsCopy, of: Of::Node, least: Operator, text: "Make and verify second copies", routes: &[("POST", "/backups/copy"), ("POST", "/backups/copy/cancel"), ("POST", "/backups/copy/{backup}/verify")] },
-    About { permission: BackupsManage, of: Of::Node, least: Administrator, text: "Decide when backups and snapshots are made and how long they are kept", routes: &[
-        ("PUT", "/snapshot-rule"), ("POST", "/snapshot-rule/preview"), ("PUT", "/backups/policy"), ("POST", "/backups/policy/preview"), ("POST", "/vms/{id}/backups/claim"), ("PUT", "/backups/trials"), ("POST", "/backups/previous"), ("DELETE", "/backups/previous"), ("DELETE", "/backups/copy/{backup}"),
+    About { permission: BackupsManage, of: Of::Node, least: Administrator, text: "Decide when backups are made and how long they are kept", routes: &[
+        ("PUT", "/backups/policy"), ("POST", "/backups/policy/preview"), ("POST", "/vms/{id}/backups/claim"), ("PUT", "/backups/trials"), ("POST", "/backups/previous"), ("DELETE", "/backups/previous"), ("DELETE", "/backups/copy/{backup}"),
     ] },
     About { permission: ImagesManage, of: Of::Node, least: Administrator, text: "Upload, download and delete images", routes: &[
         ("PUT", "/isos/{name}"), ("DELETE", "/isos/{name}"), ("GET", "/imports"), ("PUT", "/imports/{name}"), ("DELETE", "/imports/{name}"), ("POST", "/imports/{name}/cancel"),
-        ("GET", "/downloads"), ("POST", "/downloads"), ("POST", "/downloads/look"), ("DELETE", "/downloads/{name}"), ("POST", "/downloads/{name}/resume"),
         ("GET", "/containers/systems"), ("POST", "/containers/images"), ("POST", "/containers/images/cancel"), ("DELETE", "/containers/images/{image}"),
     ] },
     About { permission: StorageManage, of: Of::Node, least: Administrator, text: "Add and remove storage locations, and volumes of containers", routes: &[
-        ("POST", "/storage"), ("GET", "/storage/pools"), ("DELETE", "/storage/{name}"), ("DELETE", "/storage/{name}/unused/{volume}"), ("PUT", "/storage/{name}/safe-writes"),
-        ("GET", "/shares"), ("POST", "/shares"), ("POST", "/shares/examine"), ("DELETE", "/shares/{name}"),
+        ("POST", "/storage"), ("GET", "/storage/pools"), ("DELETE", "/storage/{name}"), ("DELETE", "/storage/{name}/unused/{volume}"),
         ("POST", "/containers/volumes"), ("DELETE", "/containers/volumes/{name}"),
     ] },
     About { permission: NetworksManage, of: Of::Node, least: Administrator, text: "Change networks and the firewall", routes: &[
@@ -183,16 +162,6 @@ pub const CATALOGUE: &[About] = &[
 ];
 
 impl Permission {
-    /// Whether the version that wrote the first `access.json` did not know it.
-    pub fn is_later(self) -> bool {
-        !FIRST.contains(&self)
-    }
-
-    /// As it is written down.
-    pub fn word(self) -> String {
-        serde_json::to_value(self).ok().and_then(|v| v.as_str().map(String::from)).expect("it is a word")
-    }
-
     pub fn about(self) -> &'static About {
         CATALOGUE.iter().find(|a| a.permission == self).expect("every permission is in the catalogue")
     }
@@ -256,29 +225,6 @@ pub struct Table {
     /// The tags that are projects, with the most that their machines have together.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, ProjectLimits>,
-    /// What the file beside says that is not in the roles.
-    #[serde(skip)]
-    pub apart: Apart,
-}
-
-/// Permissions of roles that nobody has now, as words: this version may not know them.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Apart {
-    /// Of a later version. They are kept while the role is not changed.
-    pub unknown: BTreeMap<String, BTreeSet<String>>,
-    /// Not given, because `access.json` was changed without the file beside.
-    pub lost: BTreeMap<String, BTreeSet<String>>,
-    /// The file beside could not be read, so it is not known which ones.
-    pub damaged: bool,
-}
-
-impl Apart {
-    /// A person says now what that role gives.
-    fn decided(&mut self, role: &str) {
-        self.unknown.remove(role);
-        self.lost.remove(role);
-        self.damaged = false;
-    }
 }
 
 /// The machines that have each tag now.
@@ -339,9 +285,7 @@ impl Table {
             if !used.is_empty() {
                 return Err(Error::conflict(format!("This role is still given to {}", used.into_iter().collect::<Vec<_>>().join(", "))));
             }
-            self.roles.remove(name).ok_or_else(|| Error::not_found("That role does not exist"))?;
-            self.apart.decided(name);
-            return Ok(());
+            return self.roles.remove(name).map(drop).ok_or_else(|| Error::not_found("That role does not exist"));
         };
         name_is_good("role", name)?;
         if name == USER || BUILT_IN.iter().any(|(n, _)| *n == name) {
@@ -358,7 +302,6 @@ impl Table {
             permissions.insert(VmView);
         }
         self.roles.insert(name.into(), permissions);
-        self.apart.decided(name);
         if self.roles.len() > MAX_NAMES {
             return Err(Error::conflict(format!("At most {MAX_NAMES} roles")));
         }

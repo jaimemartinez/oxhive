@@ -3,7 +3,7 @@
 One network, defined once, on several paired nodes. A machine on it keeps its address and its
 connections when it is moved to another node while running. The definition is in
 `crates/oxhive-vm/src/shared.rs`, what the nodes tell each other in `src/manager/shared.rs`, and the
-part that touches the kernel in `crates/oxhive-net` (`wg.rs`, `links.rs`, `giver.rs`, `service.rs`).
+part that touches the kernel in `crates/oxhive-net` (`wg.rs`, `giver.rs`, `service.rs`).
 
 The networks of a single node, with or without a VLAN, are still those of
 [`oxhive-net`](../crates/oxhive-net/README.md).

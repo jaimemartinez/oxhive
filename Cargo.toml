@@ -21,19 +21,6 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.serde_json]
 opt-level = 2
-# They encrypt and compress everything that is copied: without this, 1 MiB each second.
-[profile.dev.package.oxhive-backup]
-opt-level = 2
-[profile.dev.package.blake3]
-opt-level = 3
-[profile.dev.package.chacha20]
-opt-level = 3
-[profile.dev.package.poly1305]
-opt-level = 3
-[profile.dev.package.lz4_flex]
-opt-level = 3
-[profile.dev.package.sha2]
-opt-level = 3
 # The pictures of the screens of the machines.
 [profile.dev.package.jpeg-encoder]
 opt-level = 3

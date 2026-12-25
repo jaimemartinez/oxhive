@@ -7,7 +7,6 @@ import { replicasText } from "./replicas.js";
 import { chooseKind, choosePlace, leavePlace, placeText, received } from "./far.js";
 import { heldNotes, isolate } from "./looks.js";
 import { putBack } from "./putback.js";
-import { generalSnapshots } from "./snapshots.js";
 import { restoreNote } from "./security.js";
 import { copiedField, readCopied, readyStorage } from "./storage.js";
 import { beyond, can, everywhere, me } from "./users.js";
@@ -334,7 +333,6 @@ export function backupsPage(S, nameOf) {
         notes.replaceChildren(...heldNotes(S, nameOf), ...warnings.map((w) => h("li", {}, h("div", { class: "line" }, w))));
         rules.replaceChildren(...[
           row("Automatic", b.policy.every_hours ? `Every machine${S.containers.data?.length ? " and container" : ""}, ${every(b.policy.every_hours)}, keeping ${keepText(b.policy.keep)}${protectText(b.policy.protect_days)}${own ? `. ${plural(own, "machine")} with a rule of ${own === 1 ? "its" : "their"} own` : ""}` : "Off", admin && btn("Change", edit, "plain")),
-          row("Automatic snapshots", ...generalSnapshots(S, nameOf, admin)),
           r && encryption(r.first), r && previous(r.first), r && second(copy, b.items), replicasText(S, nameOf) && row("The other site", replicasText(S, nameOf)), others?.el,
           staying().length > 0 && unruled(staying(), doubtful()),
           b.trials && row("Test restores", b.trials.every_days ? `Each machine, ${every(b.trials.every_days * 24)}` : "Only by hand", admin && btn("Change", editTrials, "plain")),
@@ -355,7 +353,7 @@ export function copiesPage(S) {
     { label: "Restore…", icon: "reset", why: lessHere("operator", "vm-restore"), run: () => restore(b, url(b), S) },
     { label: "Verify", icon: "search", why: lessHere("operator", "backups-copy"), run: () => attempt(then(post(`${url(b)}/verify`))) },
     { label: "Delete…", icon: "trash", danger: true, why: lessHere("administrator", "backups-manage"), run: () => ask("Delete second copy",
-      `The copy of ${b.name} from ${date(b.created)} is deleted for good from ${place}. If the first repository still has that backup, it is copied again the next time.${S.backups.repositories?.copy?.far ? "" : " If other servers use this folder, make sure that it is not one of theirs."}`,
+      `The copy of ${b.name} from ${date(b.created)} is deleted for good from ${place}. If the first repository still has that backup, it is copied again the next time. If other servers use this folder, make sure that it is not one of theirs.`,
       "Delete", () => then(run(url(b), { method: "DELETE" }))) },
   ];
   let place = "";
@@ -384,25 +382,10 @@ export function copiesPage(S) {
     copied = c.items;
     draw();
   }
-  /** Until there is a repository that opens, there is no list: that is said, and not that it is empty. */
-  function waits(copy) {
-    const text = { new: "Its repository has not been created yet, so nothing has been copied.", absent: copy.message, error: copy.message, checking: "The place is being looked at." }[copy.state];
-    detail.textContent = `In ${copy.location}`;
-    notes.replaceChildren(h("li", {}, h("div", { class: "line" }, text, copy.state === "new" && me().rules && !S.base && btn("Create it…", () => create("copy", copy, false), "plain"))));
-  }
-  let was = null;
-  const about = h("p", { class: "muted" });
-  const inside = h("div", {}, about, points.el, list.el);
+  let first = true;
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Second copy of the backups"), detail), h("div", { class: "tools" }, h("a", { class: "btn", href: `${S.link}/backups` }, "Back"))),
-      notes, inside],
-    async update() {
-      const copy = S.backups.repositories?.copy, now = `${copy?.state} ${copy?.message}`, ready = !copy || copy.state === "ready";
-      inside.hidden = !ready;
-      about.textContent = `${copy?.far ? "What is deleted here stays there, unless the place has a rule of its own." : SPACE} A copy is only read back when you verify it.`;
-      if (now === was) return;
-      was = now;
-      if (ready) await load(); else waits(copy);
-    },
+      notes, h("p", { class: "muted" }, `${S.backups.repositories?.copy?.far ? "What is deleted here stays there, unless the place has a rule of its own." : SPACE} A copy is only read back when you verify it.`), points.el, list.el],
+    async update() { if (first) { first = false; await load(); } },
   };
 }

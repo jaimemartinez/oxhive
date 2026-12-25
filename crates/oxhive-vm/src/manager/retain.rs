@@ -149,7 +149,6 @@ impl Manager {
         let Some(uid) = &vm.identity else { return Ok(()) };
         self.forget_replica(vm.id, uid)?;
         self.forget_away(uid)?;
-        self.forget_snapshot_rule(uid)?;
         self.change_rules(|all| _ = all.machines.remove(uid))
     }
 

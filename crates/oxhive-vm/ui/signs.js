@@ -19,10 +19,8 @@ function machineSigns(N) {
   return N.vms.flatMap((v) => {
     const name = v.settings.name, look = { label: "Open", href: v.href }, a = actions(v), one = (level, title, detail, fix) => ({ key: `vm:${v.key}:${title}`, level, title, detail, vm: v.id, ...first(fix, look) });
     if (v.migration?.decide) return [one("bad", `${name}: a person has to settle its migration`, v.migration.note ?? "The other node does not answer", { label: "Decide", href: v.href })];
-    if (v.unread) return [one("bad", `${name} cannot be read`, `${v.unread.why}. ${v.unread.cure}.`)];
     if (v.problem) return [one("bad", `${name} is paused by an error`, v.problem.replace(/^Paused: ./, (x) => x.at(-1).toUpperCase()), cure(v) ?? a.start)];
     if (v.tpm_lost) return [one("warn", `The TPM of ${name} stopped`, "Restart the machine to have it back.", a.reboot)];
-    if (v.folder_trouble?.length) return [one("warn", `${name} has lost a folder of the node, or it does not answer`, `${v.folder_trouble.join(". ")}.`)];
     const short = shortForSecure(v.settings);
     if (short) return [one("warn", `${name} has too little memory for Secure Boot`, `${short} Give it more in its settings.`)];
     return [];

@@ -527,8 +527,6 @@ impl Manager {
             } else {
                 vm.settings.networks = translate(std::mem::take(&mut vm.settings.networks), &plan.networks)?;
             }
-            // They are of the other node, and nobody may be there to say that it starts without them.
-            vm.settings.folders = None;
             // Before the machine exists: it is never here without saying where it came from.
             Ok(write_atomic(&dir.join(CAME), &serde_json::to_vec(&note)?)?)
         }).await?;
@@ -1343,144 +1341,6 @@ mod tests {
         }
     }
 
-    /// The server that takes them over ends at each step, with the other site there and gone.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_takeover_that_is_cut_goes_on_and_is_never_two() {
-        for (gone, step) in [(false, "marked"), (false, "starting"), (true, "starting")] {
-            let what = format!("{step}, the other site is {}", if gone { "gone" } else { "there" });
-            let mut two = Two::new().await;
-            two.plan().await;
-            if gone {
-                two.a.0.stop(100).await.unwrap();
-            }
-            let b = two.b.0.clone();
-            let plan = tokio::spawn(async move { b.run_plan("all".into(), PlanRun { way: Way::Take, other_is_off: gone }).await });
-            if step == "marked" {
-                // It is written that it is of this site, and the other has not said that it lets go.
-                let i = two.a.0.entry(100).unwrap().vm().identity.unwrap();
-                let there = two.b.1.join("received/office/node/site").join(away::taken(&i));
-                until("it is written", async || there.exists()).await;
-            } else {
-                two.follow(!gone);
-                two.at_step(step).await;
-            }
-            two.b_dies(plan).await;
-            two.follow(!gone);
-            two.b_begins();
-            let r = two.ended(&what).await;
-            assert!(r["ok"] == true && r["again"] == 1, "{what}: {r}");
-            assert!(two.b.0.entries().len() == 1 && two.b.0.entries()[0].runtime().is_some(), "{what}");
-            // It comes back, and does not start it.
-            two.follow(true);
-            until("it knows", async || two.a.0.is_away(100)).await;
-            assert!(two.a.0.start(100).await.is_err(), "{what}");
-            // Nothing was written after the last point.
-            let there = newest(two.b.0.vault_of(Some("office")).unwrap()).await;
-            if two.a.0.entry(100).unwrap().runtime().is_some() {
-                two.a.0.stop(100).await.unwrap();
-            }
-            two.a.0.backup(100, false).await.unwrap();
-            assert_eq!(there, newest(two.a.0.first.clone()).await, "{what}");
-            two.end();
-        }
-    }
-
-    /// A rehearsal does not go on by itself, and nothing of it stays.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_rehearsal_that_is_cut_leaves_nothing() {
-        for step in ["starting", "ready"] {
-            let mut two = Two::new().await;
-            two.plan().await;
-            two.follow(true);
-            let plan = two.begin(Way::Rehearse);
-            two.at_step(step).await;
-            if step == "starting" {
-                until("it is there", async || !two.b.0.entries().is_empty()).await;
-            }
-            two.b_dies(plan).await;
-            two.b_begins();
-            let r = two.ended(step).await;
-            assert!(r["ok"] == false && r["error"].as_str().unwrap().contains("stopped in the middle"), "{r}");
-            assert!(two.b.0.entries().is_empty() && std::fs::read_dir(two.b.1.join("vms")).unwrap().next().is_none(), "{step}");
-            assert!(!two.a.0.is_away(100) && two.a.0.entry(100).unwrap().runtime().is_some(), "{step}");
-            two.run(Way::Rehearse, false).await.unwrap();
-            two.end();
-        }
-    }
-
-    /// The network goes away in the middle and comes back.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_move_without_network_for_a_while_ends_in_one_site() {
-        for step in ["leaving", "handed"] {
-            let mut two = Two::new().await;
-            two.plan().await;
-            two.follow(true);
-            two.a.guest(1, "write -P 42 200M 1M").await;
-            let plan = two.begin(Way::Move);
-            let begun = Instant::now();
-            while !std::fs::read_to_string(two.a.1.join("away.json")).is_ok_and(|t| t.contains(&format!("\"{step}\""))) {
-                assert!(begun.elapsed() < Duration::from_secs(120), "never {step}");
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            two.network(false).await;
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            two.network(true).await;
-            match plan.await.unwrap() {
-                Ok(()) => two.is_there(step).await,
-                // It was not possible, so it goes on where it was.
-                Err(e) => {
-                    println!("{step}: {}", e.message);
-                    two.goes_on_where_it_was().await;
-                    assert!(two.b.0.entries().is_empty(), "{step}");
-                    two.end();
-                }
-            }
-        }
-    }
-
-    /// Coming back with what was done in the second site: the same way in the other direction.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn it_comes_back_with_its_changes() {
-        let mut two = Two::new().await;
-        two.plan().await;
-        two.follow(true);
-        two.run(Way::Move, false).await.unwrap();
-        let id = two.b.0.entries()[0].vm().id;
-        let arrivals = tokio::spawn(two.b.0.clone().follow_arrivals());
-        until("its disks arrived", async || two.b.0.entry(id).unwrap().require_arrived().is_ok()).await;
-        // Its work of these days.
-        two.b.0.entry(id).unwrap().qmp("human-monitor-command", Some(json!({ "command-line": "qemu-io disk1 \"write -P 77 201M 1M\"" }))).await.unwrap();
-
-        let keys = Keys::open(&two.a.1.join("received")).unwrap();
-        let k = keys.add("second", May::Add, None).unwrap();
-        let (server, port) = Two::serve(keys, 0).await;
-        let place = json!({ "url": format!("http://127.0.0.1:{port}"), "bucket": "second", "folder": "node", "key": k.key, "secret": k.secret });
-        two.b.0.set_destination(serde_json::from_value(place).unwrap()).await.unwrap();
-        let key = two.b.0.offer_key(Place::Copy, "me".into(), false).await.unwrap();
-        two.b.0.create_repository(Place::Copy, "me".into(), key.clone(), false).await.unwrap();
-        two.b.0.set_replica(id, Some(serde_json::from_value(json!({ "max_lag_minutes": 10, "hands_over": true })).unwrap())).await.unwrap();
-        two.b.0.replicate(id).await.unwrap();
-        two.a.0.open_site("second".into(), key).await.unwrap();
-        let machines = two.a.0.sites_page().await.unwrap()["sites"][0]["machines"].clone();
-        let plan = json!({ "site": "second", "steps": [{ "machines": [machines[0]["identity"]], "wait_seconds": 1 }] });
-        two.a.0.set_plan("back", Some(serde_json::from_value(plan).unwrap())).unwrap();
-        let follower = tokio::spawn(two.b.0.clone().follow_site());
-        two.a.0.run_plan("back".into(), PlanRun { way: Way::Move, other_is_off: false }).await.unwrap();
-
-        assert!(two.b.0.entry(id).unwrap().runtime().is_none() && two.b.0.start(id).await.is_err());
-        let new = two.a.0.entries().iter().map(|e| e.vm().id).find(|i| *i != 100).unwrap();
-        assert!(two.a.0.entry(new).unwrap().runtime().is_some() && two.a.0.entry(100).unwrap().runtime().is_none(), "beside the old one, which stays off");
-        assert!(two.a.0.start(100).await.is_err());
-        let there = newest(two.a.0.vault_of(Some("second")).unwrap()).await;
-        two.b.0.backup(id, false).await.unwrap();
-        assert_eq!(there, newest(two.b.0.first.clone()).await);
-        assert_ne!(there, newest(two.b.0.vault_of(Some("office")).unwrap()).await, "with its changes");
-        arrivals.abort();
-        follower.abort();
-        server.shutdown_background();
-        two.end();
-    }
-
     /// It had written that it lets the machine go, and ended before it said so.
     #[tokio::test(flavor = "multi_thread")]
     async fn one_that_was_let_go_is_confirmed_by_the_next_server() {
@@ -1577,7 +1437,7 @@ mod tests {
 
     #[test]
     fn a_network_that_the_plan_does_not_name_stops_it() {
-        let card = |network| Card { slot: Some(0), mac: None, seat: None, network };
+        let card = |network| Card { slot: Some(0), mac: None, network };
         let cards = vec![card(Network::Bridge { bridge: "br0".into() }), card(Network::User { forwards: vec![] })];
         assert!(translate(cards.clone(), &BTreeMap::new()).unwrap_err().message.contains("bridge:br0"));
         let to = |s: &str| BTreeMap::from([("bridge:br0".to_string(), s.to_string())]);

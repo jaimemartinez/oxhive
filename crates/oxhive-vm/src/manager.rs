@@ -4,9 +4,8 @@
 //! While it exists, its disks are not touched even if QMP does not answer.
 
 use crate::error::{Error, Result};
-use crate::confine::{Level, Program, Report};
-use crate::model::{Arch, Detached, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Shape, Vm, is_safe_name};
-use crate::tasks::now;
+use crate::confine::{Program, Report};
+use crate::model::{Arch, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Vm, is_safe_name};
 use crate::nodes::Nodes;
 use crate::qemu::{self, Tools, build_args, disk_path, port_taken, process_name};
 use crate::qmp::{self, Endpoint};
@@ -15,7 +14,7 @@ use anyhow::Context;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -27,16 +26,12 @@ mod away;
 mod backup;
 mod boxes;
 mod brake;
-mod busy;
 mod changes;
-mod folders;
 mod guest;
 mod ha;
 mod host;
-mod hot;
 mod identity;
 mod import;
-mod limits;
 mod measure;
 mod migrate;
 mod move_disk;
@@ -46,7 +41,6 @@ mod ports;
 mod arrive;
 pub mod feed;
 mod put_back;
-mod qcow2;
 mod retain;
 mod far_place;
 mod received;
@@ -54,27 +48,22 @@ mod replicas;
 mod second_copy;
 mod sites;
 mod security;
-pub(crate) mod shares;
 mod shared_copy;
 pub mod shared;
-mod snap_rule;
-pub(crate) mod storage;
+mod storage;
 mod template;
 #[cfg(test)]
 mod tests;
 mod trial;
-pub mod unread;
 mod vault;
 pub use brake::stand_guard;
 pub use host::Limits;
 pub use import::{NewImport, check_image_name};
-pub(crate) use import::looks_whole;
 pub use migrate::{Disks, Trip};
 pub use files::{Download, this_is_the_program};
 pub use retain::{OwnRule, Policy};
-pub use snap_rule::SnapshotRule;
-pub use storage::{SafeWrites, free_space};
-pub(crate) use storage::{aside as apart, is_volume, normal, sync_folder};
+pub use storage::free_space;
+pub(crate) use storage::{aside as apart, is_volume, normal};
 pub use template::NewClone;
 pub(crate) use template::backing;
 pub use trial::TrialPolicy;
@@ -87,8 +76,6 @@ use guest::{Resting, describe_rest};
 use vault::Vault;
 
 const SAMPLE_SECS: u64 = 5;
-/// An error of a drive this soon after resuming is the one of before.
-const AGAIN: Duration = Duration::from_secs(60);
 const SAMPLES: usize = 120;
 
 /// Beside the configuration of a machine that went back to a snapshot: the largest that each disk has been.
@@ -128,12 +115,6 @@ struct Runtime {
     /// Absent if an older version started it.
     #[serde(default)]
     confinement: Option<Report>,
-    /// If it was confined with a network of its own, the ports that it may publish.
-    #[serde(default)]
-    nat: Option<Vec<u16>>,
-    /// Those of the node that it started with.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    folders: Vec<folders::Given>,
 }
 
 fn unknown() -> String {
@@ -150,12 +131,9 @@ struct Entry {
     /// Set while a backup or a copy uses the disks.
     busy: Mutex<Option<Arc<backup::Busy>>>,
     /// Why QEMU paused it, if nobody else did.
-    problem: Mutex<Option<storage::Fault>>,
-    /// When it was resumed after an error of a drive, and its process.
-    resumed: Mutex<Option<(u32, Instant)>>,
+    problem: Mutex<Option<String>>,
     /// It is running, but the process of its TPM is not.
     tpm_lost: AtomicBool,
-    folders: Mutex<folders::Seen>,
     /// Set while it is being moved to or from another node.
     moving: Mutex<Option<Arc<migrate::Move>>>,
     /// Until somebody decides, what it was restored from and what it was before.
@@ -165,17 +143,11 @@ struct Entry {
     guest: guest::Guest,
     /// What high availability knows of it.
     ha: ha::Mine,
-    hot: hot::Hot,
     meter: measure::Meter,
     screen: crate::screen::Screen,
     text: crate::serial::Serial,
     /// The next start waits in the boot menu.
     menu: AtomicBool,
-    share: Mutex<limits::Share>,
-    /// Why its files cannot be read: then `vm` is only what could be known.
-    unread: RwLock<Option<unread::Unread>>,
-    /// Something that is tried again and again was already told.
-    said: AtomicBool,
 }
 
 /// A disk as the running QEMU sees it.
@@ -217,10 +189,6 @@ pub struct VmView {
     arriving: Option<Value>,
     /// Why it is paused, when it was not the user who paused it.
     problem: Option<String>,
-    /// Resuming did not cure it: only stopping it and starting it again can.
-    problem_stays: bool,
-    /// Its files cannot be read, so the rest is only what could be known and nothing is changed in it.
-    unread: Option<unread::Unread>,
     /// Initial guest configuration, without secrets.
     guest: Option<Value>,
     /// What the system inside says about itself, if it has an agent. It may say anything.
@@ -228,24 +196,12 @@ pub struct VmView {
     /// It has started before: Secure Boot and the TPM only change through their own route.
     security_fixed: bool,
     tpm_lost: bool,
-    /// What is wrong with the folders of the node that it sees.
-    folder_trouble: Vec<String>,
     /// How its QEMU is confined; null while stopped.
     confinement: Option<Report>,
-    /// What it gets of the node and what is not limited; null while stopped.
-    share: Option<limits::ShareView>,
-    /// Why it is off, if the system ended it for its memory.
-    ended: Option<&'static str>,
     /// The move to or from another node, until it is settled.
     migration: Option<Value>,
     /// By high availability, which is the only one that starts it.
     protected: bool,
-    /// What each of its disks is called, in order. It does not change when another one goes.
-    numbers: Vec<usize>,
-    /// What will be different at its next start, in words.
-    changes: Vec<String>,
-    /// What does not agree with its settings while it runs.
-    unsettled: Value,
 }
 
 impl VmView {
@@ -258,8 +214,8 @@ impl VmView {
     }
 
     /// How many it has.
-    pub fn has_disk(&self, number: usize) -> bool {
-        self.vm.position(number).is_ok()
+    pub fn disks(&self) -> usize {
+        self.vm.disks.len()
     }
 
     /// The cards that were taken from it when it was isolated.
@@ -285,8 +241,6 @@ impl VmView {
 pub struct Snapshot {
     name: String,
     created: u64,
-    /// Made by a rule, which will delete it.
-    automatic: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,7 +277,6 @@ pub struct Manager {
     /// Held while the rules of the backups are changed.
     rules_turn: Mutex<()>,
     copy_turn: tokio::sync::Mutex<()>,
-    snaps: snap_rule::Snaps,
     /// Places to read the files inside the backups.
     readers: Arc<tokio::sync::Semaphore>,
     /// Images being converted, by name.
@@ -333,14 +286,9 @@ pub struct Manager {
     vms: RwLock<BTreeMap<u32, Arc<Entry>>>,
     create: tokio::sync::Mutex<()>,
     sys: Mutex<System>,
-    /// Taken after `sys`.
-    busy: Mutex<busy::Busy>,
-    /// While a disk goes from one machine to another.
-    giving: tokio::sync::Mutex<()>,
     usage: Mutex<Usage>,
     autostart: Mutex<autostart::Queue>,
     storage: storage::Storage,
-    drives: shares::Socket,
     pub nodes: Nodes,
     moves: Mutex<BTreeMap<String, Arc<migrate::Move>>>,
     ports: ports::Ports,
@@ -350,13 +298,8 @@ pub struct Manager {
     on_release: std::sync::OnceLock<Release>,
     meter: measure::Meter,
     saving: measure::Saving,
-    /// Records of moves that cannot be read.
-    lost: Vec<unread::Lost>,
-    shares: limits::Shares,
     pub(crate) care: crate::care::Care,
-    pub(crate) downloads: crate::downloads::Downloads,
     pub(crate) rollouts: crate::rollout::Rollouts,
-    folders: folders::Folders,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -375,13 +318,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 fn snapshots_in(image: &Value) -> Vec<Snapshot> {
     let list = image["snapshots"].as_array().map(Vec::as_slice).unwrap_or_default();
     list.iter()
-        .map(|s| Snapshot { name: s["name"].as_str().unwrap_or_default().into(), created: s["date-sec"].as_u64().unwrap_or(0), automatic: false })
+        .map(|s| Snapshot { name: s["name"].as_str().unwrap_or_default().into(), created: s["date-sec"].as_u64().unwrap_or(0) })
         .collect()
 }
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), resumed: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -407,9 +350,9 @@ impl Entry {
 
     /// The first `count` disks, in order.
     async fn block_devices(&self, count: usize) -> Result<Vec<BlockDevice>> {
-        let (all, vm) = (self.qmp("query-block", None).await?, self.vm());
+        let all = self.qmp("query-block", None).await?;
         let find = |i: usize| {
-            let b = all.as_array()?.iter().find(|b| b["device"] == qemu::disk_name(&vm, i))?;
+            let b = all.as_array()?.iter().find(|b| b["device"] == format!("disk{i}"))?;
             let (media, image) = (&b["inserted"], &b["inserted"]["image"]);
             Some(BlockDevice {
                 qdev: b["qdev"].as_str()?.into(),
@@ -418,7 +361,7 @@ impl Entry {
                 snapshots: snapshots_in(image),
             })
         };
-        (0..count).map(|i| find(i).ok_or_else(|| Error::conflict(format!("QEMU does not report disk {}", vm.number(i))))).collect()
+        (0..count).map(|i| find(i).ok_or_else(|| Error::conflict(format!("QEMU does not report disk {i}")))).collect()
     }
 }
 
@@ -433,11 +376,8 @@ impl Manager {
             std::fs::create_dir_all(data.join(d))?;
         }
         import::remove_partial_uploads(&data.join("import"))?;
-        import::remove_partial_uploads(&data.join("iso"))?;
-        let downloads = crate::downloads::Downloads::load(&data)?;
         let storage = storage::Storage::load(&data)?;
-        let (moves, lost) = migrate::load(&data, &storage)?;
-        let ha = ha::Ha::load(&data)?;
+        let moves = migrate::load(&data, &storage)?;
         let needed = put_back::finish_all(&data.join("vms"))?;
         let mut vms = BTreeMap::new();
         for e in std::fs::read_dir(data.join("vms"))? {
@@ -455,29 +395,29 @@ impl Manager {
                 continue;
             };
             let file = dir.join("config.json");
-            if !file.exists() && !lost.iter().any(|l| l.vm.id == id) {
+            if !file.exists() {
                 if moves.values().any(|m| m.is_of(id)) {
                     continue;
                 }
                 eprintln!("Warning: {} has no config.json, ignoring it", dir.display());
                 continue;
             }
-            let (vm, why) = unread::read(id, &dir, &ha, &lost);
-            if let Some(w) = &why {
-                eprintln!("Warning: machine {id} ({}) stays as it is: {w}", vm.settings.name);
-            }
+            let vm: Vm = serde_json::from_slice(&std::fs::read(&file)?)
+                .with_context(|| format!("damaged configuration: {}", file.display()))?;
+            anyhow::ensure!(vm.id == id, "the id in {} does not match its folder", file.display());
             // VMs that kept running after the server closed; polling confirms whether they are still alive.
-            let e = Entry::new(vm, unread::runtime(&dir));
-            *e.unread.write().unwrap() = why;
+            let rt = std::fs::read(dir.join("runtime.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            let e = Entry::new(vm, rt);
             *e.restored.write().unwrap() = put_back::read(&dir);
             *e.arriving.write().unwrap() = arrive::read(&dir);
             vms.insert(id, e);
         }
         migrate::attach(&moves, &vms);
+        let ha = ha::Ha::load(&data)?;
         ha.attach(&vms);
         let shared = shared::Shared::load(&data)?;
         let nodes = Nodes::load(&data)?;
-        let m = Arc::new_cyclic(|me: &std::sync::Weak<Self>| Self {
+        Ok(Arc::new_cyclic(|me: &std::sync::Weak<Self>| Self {
             nodes,
             moves: Mutex::new(moves),
             copies: second_copy::Copies::load(&data, second.as_deref()),
@@ -490,7 +430,6 @@ impl Manager {
             sites: Default::default(),
             rules_turn: Default::default(),
             copy_turn: Default::default(),
-            snaps: Default::default(),
             readers: files::readers(),
             imports: Default::default(),
             tools: Tools {
@@ -503,9 +442,7 @@ impl Manager {
             accel,
             vms: RwLock::new(vms),
             create: Default::default(),
-            sys: Mutex::new(crate::process::node()),
-            busy: Mutex::default(),
-            giving: Default::default(),
+            sys: Mutex::new(System::new()),
             usage: Default::default(),
             autostart: Default::default(),
             storage,
@@ -516,19 +453,9 @@ impl Manager {
             on_release: Default::default(),
             meter: Default::default(),
             saving: Default::default(),
-            lost,
-            shares: Default::default(),
             care: Default::default(),
-            downloads,
-            drives: Default::default(),
             rollouts: Default::default(),
-            folders: Default::default(),
-        });
-        if let Err(e) = m.finish_handing() {
-            eprintln!("Warning: a disk was being given to another machine and it could not be finished: {}", e.message);
-        }
-        m.look_for_shared_disks();
-        Ok(m)
+        }))
     }
 
     fn vm_dir(&self, id: u32) -> PathBuf {
@@ -552,13 +479,6 @@ impl Manager {
     /// Its turn to be changed. While this waited it may have been deleted, and its number may be of
     /// another machine by now.
     async fn turn_of<'a>(&self, e: &'a Entry) -> Result<tokio::sync::MutexGuard<'a, ()>> {
-        let op = self.power_turn_of(e).await?;
-        e.require_read()?;
-        Ok(op)
-    }
-
-    /// The same for what only concerns its process, which can be done without knowing what it is.
-    async fn power_turn_of<'a>(&self, e: &'a Entry) -> Result<tokio::sync::MutexGuard<'a, ()>> {
         let op = e.op.lock().await;
         if self.is_current(e) { Ok(op) } else { Err(Error::not_found(format!("Machine {} does not exist", e.vm().id))) }
     }
@@ -572,7 +492,6 @@ impl Manager {
     }
 
     fn save(&self, entry: &Entry, mut vm: Vm) -> Result<()> {
-        entry.require_read()?;
         // Its number may be of another one later.
         if vm.identity.is_none() {
             vm.identity = crate::auth::random_hex(16).ok();
@@ -585,8 +504,6 @@ impl Manager {
 
     fn view_of(&self, entry: &Entry) -> VmView {
         let mut vm = entry.vm();
-        let changes = hot::changes(&vm);
-        vm.hide_places();
         let guest = vm.guest.take().map(|g| g.view());
         let rt = entry.runtime();
         let busy = entry.busy.lock().unwrap().clone();
@@ -605,22 +522,14 @@ impl Manager {
             restoring: progress(backup::Job::Restore),
             arriving: entry.arriving_view(),
             restored: entry.restored.read().unwrap().as_ref().map(|r| r.0.clone()),
-            unread: entry.unread(),
-            problem: rt.as_ref().and_then(|_| entry.problem.lock().unwrap().as_ref().map(|p| p.text.clone())),
-            problem_stays: rt.is_some() && entry.problem.lock().unwrap().as_ref().is_some_and(|p| p.again),
+            problem: rt.as_ref().and_then(|_| entry.problem.lock().unwrap().clone()),
             guest,
             agent: entry.guest_view(),
             security_fixed: self.security_fixed(vm.id),
             tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
-            folder_trouble: entry.folder_trouble(),
             confinement: rt.map(|r| r.confinement.unwrap_or_else(|| Report::none("Started by a version of Oxhive without confinement: shut the machine down and start it"))),
-            share: entry.share_view(),
-            ended: entry.ended_by_system(),
             migration: entry.migration(self),
             protected: entry.ha.is_marked(),
-            numbers: (0..vm.disks.len()).map(|i| vm.number(i)).collect(),
-            changes,
-            unsettled: entry.hot.view(),
             vm,
         }
     }
@@ -640,7 +549,7 @@ impl Manager {
             "os": System::long_os_version(),
             "uptime": System::uptime(),
             "cores": sys.cpus().len(),
-            "cpu_percent": self.busy.lock().unwrap().percent(),
+            "cpu_percent": sys.global_cpu_usage(),
             "memory_total": sys.total_memory(),
             "memory_used": sys.used_memory(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -649,7 +558,6 @@ impl Manager {
             "bridge_supported": cfg!(target_os = "linux"),
             "security": self.security_support(),
             "confinement": self.tools.confine,
-            "nfs": crate::nfs::identity(),
         })
     }
 
@@ -663,7 +571,7 @@ impl Manager {
     fn sample(&self) {
         let (cpu, memory) = {
             let sys = self.sys.lock().unwrap();
-            (self.busy.lock().unwrap().percent(), sys.used_memory() as f32 / sys.total_memory().max(1) as f32 * 100.0)
+            (sys.global_cpu_usage(), sys.used_memory() as f32 / sys.total_memory().max(1) as f32 * 100.0)
         };
         self.usage.lock().unwrap().push(cpu, memory);
         for e in self.entries() {
@@ -698,12 +606,9 @@ impl Manager {
                 let _ = std::fs::remove_file(qemu::tools_path(&dir));
                 let _ = std::fs::remove_file(qemu::text_path(&dir));
             }
-            self.close_folders(rt.take().map(|r| r.folders).unwrap_or_default());
-            *entry.folders.lock().unwrap() = Default::default();
+            *rt = None;
             self.has_ended(entry);
-            self.share_again();
             entry.forget_guest();
-            entry.hot.forget();
             entry.text.close();
             self.check_ports();
             entry.tpm_lost.store(false, Ordering::Relaxed);
@@ -734,21 +639,12 @@ impl Manager {
                     Ok(v) => v["status"].as_str().unwrap_or("unknown").to_string(),
                     Err(_) => unknown(),
                 };
-                if c.unplugged() {
-                    entry.hot.look();
-                }
                 let paused_itself = status == "io-error";
-                let problem = if paused_itself {
-                    let blocks = c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default();
-                    // Once it stopped, it is known whether that was because of the resume, and it stays so.
-                    let known = entry.problem.lock().unwrap().as_ref().map(|p| p.again);
-                    let again = known.unwrap_or_else(|| entry.resumed.lock().unwrap().take().is_some_and(|(pid, at)| pid == rt.pid && at.elapsed() < AGAIN));
-                    let arriving = entry.arriving_problem().map(|text| storage::Fault { text, failed: false, again: false });
-                    arriving.or(storage::fault(&entry.vm(), &blocks, again))
+                *entry.problem.lock().unwrap() = if paused_itself {
+                    entry.arriving_problem().or(storage::fault(&entry.vm(), &c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default()))
                 } else {
                     None
                 };
-                *entry.problem.lock().unwrap() = problem;
                 if paused_itself { "paused".into() } else { status }
             }
         };
@@ -756,7 +652,6 @@ impl Manager {
             // If QEMU is busy, the next time.
             let _ = tokio::time::timeout(Duration::from_secs(1), self.follow_text(entry)).await;
         }
-        self.look_at_folders(entry, &rt.folders, status != unknown()).await;
         // If QEMU still answers, it did not end with it. It cannot connect to another one, so all
         // that can be done is to say it.
         if no_tpm && status != unknown() && !entry.tpm_lost.swap(true, Ordering::Relaxed) {
@@ -797,27 +692,21 @@ impl Manager {
         {
             eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
         }
-        e.hot.look();
     }
 
     pub async fn monitor(self: Arc<Self>) {
         self.adopt().await;
-        let (mut sampled, mut looked) = (Instant::now(), Instant::now());
+        let mut sampled = Instant::now();
         loop {
             {
                 let mut sys = self.sys.lock().unwrap();
-                self.busy.lock().unwrap().look(&mut sys);
+                sys.refresh_cpu_usage();
                 sys.refresh_memory();
             }
             join_all(self.entries().iter().map(|e| self.refresh(e))).await;
-            self.settle_devices_soon();
             if sampled.elapsed() >= Duration::from_secs(SAMPLE_SECS) {
                 sampled = Instant::now();
                 self.sample();
-            }
-            if looked.elapsed() >= Duration::from_secs(5) {
-                self.read_again().await;
-                looked = Instant::now();
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -886,7 +775,6 @@ impl Manager {
         self.check_security(&settings)?;
         settings.arch = settings.arch.filter(|a| *a != Arch::X86_64);
         settings.check_secure_memory(None)?;
-        settings.settle_resources(None);
         if disks.len() > MAX_DISKS {
             return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
@@ -906,9 +794,7 @@ impl Manager {
                 files.push(self.create_disk(&dir, i, &settings.name, d).await?);
             }
             let disks = disks.iter().zip(&files).map(|(d, f)| d.at(f.place.clone())).collect();
-            let mut vm = Vm { id, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None };
-            vm.seat_new();
-            vm.shape = self.shape_for(&vm.settings);
+            let vm = Vm { id, identity: None, settings, disks, address_of: None, template: false, guest: None, next: None, isolated: None };
             let entry = Entry::new(vm.clone(), None);
             self.save(&entry, vm)?;
             Ok(entry)
@@ -927,49 +813,20 @@ impl Manager {
     }
 
     /// With `wait`, what cannot change while it runs is kept for its next start.
-    pub async fn update(&self, id: u32, settings: Settings, wait: bool) -> Result<()> {
+    pub async fn update(&self, id: u32, mut settings: Settings, wait: bool) -> Result<()> {
+        settings.validate()?;
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
-        self.update_held(&e, settings, wait).await
-    }
-
-    /// The folders of the node need a permission of their own: they never come with the rest of the settings.
-    /// Those that it has, or that wait for its next start, may come back as they were.
-    pub fn check_same_folders(&self, id: u32, settings: &Settings) -> Result<()> {
-        let vm = self.entry(id)?.vm();
-        let known = |s: &Settings| s.folders == settings.folders;
-        if settings.folders.is_none() || known(&vm.settings) || vm.next.as_ref().is_some_and(known) {
-            return Ok(());
-        }
-        Err(Error::bad("The folders of the node are not changed with the rest of the settings, but in “Folders of the node”"))
-    }
-
-    /// With `op` held.
-    async fn update_held(&self, e: &Entry, mut settings: Settings, wait: bool) -> Result<()> {
-        let vm = e.vm();
-        self.check_same_folders(vm.id, &settings)?;
-        // Those that wait for the next start, unless this is about how it is now.
-        let own = &vm.next.as_ref().filter(|_| wait || e.runtime().is_none()).unwrap_or(&vm.settings).folders;
-        settings.folders = own.clone();
-        self.update_with(e, settings, wait).await
-    }
-
-    /// The same, with the folders that come.
-    async fn update_with(&self, e: &Entry, mut settings: Settings, wait: bool) -> Result<()> {
-        settings.validate()?;
-        let id = e.vm().id;
         e.require_not_handed()?;
-        self.require_free(e)?;
+        self.require_free(&e)?;
         let vm = e.vm();
         if vm.isolated.is_some() && !settings.networks.is_empty() {
             return Err(Error::conflict("This machine is isolated until somebody decides that it can be connected: do that first"));
         }
         settings.keep_arch_of(&vm.settings)?;
-        settings.settle_resources(vm.settings.resources);
         settings.number_cards(&vm.settings.networks);
         self.give_macs(vm.address_of.unwrap_or(id), &mut settings, &vm.settings.networks);
-        vm.seat_cards(&mut settings);
-        // The name, automatic start, tags, note and resources do not concern QEMU, so they can be changed at any time.
+        // The name, automatic start, tags and note do not concern QEMU, so they can be changed at any time.
         let labels = vm.settings.with_labels_of(&settings);
         let wait = wait && e.runtime().is_some();
         if settings != labels {
@@ -995,9 +852,7 @@ impl Manager {
             Some(n) if e.runtime().is_some() => Some(n.with_labels_of(&settings)),
             _ => None,
         };
-        self.save(e, Vm { settings: if wait { labels } else { settings }, next, ..vm })?;
-        self.share_out();
-        Ok(())
+        self.save(&e, Vm { settings: if wait { labels } else { settings }, next, ..vm })
     }
 
     pub async fn delete(self: &Arc<Self>, id: u32) -> Result<()> {
@@ -1006,10 +861,6 @@ impl Manager {
         e.require_stopped()?;
         self.require_unlinked(id)?;
         e.require_settled()?;
-        self.require_none_given(id)?;
-        if !e.vm().detached.is_empty() {
-            return Err(Error::conflict("This machine has detached disks, which would be deleted with it: attach them to another machine, or delete them first"));
-        }
         // Those in other locations are deleted once the machine is gone, as soon as they can be.
         self.end_arrival(&e).await?;
         let before = e.restored.read().unwrap().as_ref().map(|r| r.1.clone());
@@ -1037,49 +888,33 @@ impl Manager {
     pub async fn add_disk(self: &Arc<Self>, id: u32, disk: NewDisk) -> Result<()> {
         disk.at(None).validate()?;
         let e = self.entry(id)?;
-        self.settle_handing().await?;
         let _op = self.turn_of(&e).await?;
-        self.require_changeable_disks(&e).await?;
+        e.require_stopped()?;
+        self.require_free(&e)?;
         let mut vm = e.vm();
         vm.settings.arch().check_bus(disk.bus)?;
-        let number = vm.free_number(disk.bus)?;
-        self.check_room_for(&e, &disk.at(None))?;
-        let new = self.create_disk(&self.vm_dir(id), number.into(), &vm.settings.name, &disk).await?;
-        vm.detached.push(Detached { disk: Disk { number: Some(number), ..disk.at(new.place.clone()) }, since: now() });
-        self.save(&e, vm)?;
-        let done = self.attach_held(&e, number.into()).await;
-        // With a place, QEMU may have it: nobody deletes it until that is known.
-        if done.is_err() && e.vm().detached.iter().any(|d| d.disk.number == Some(number) && d.disk.seat.is_none()) {
-            // It has nothing inside yet.
-            let mut vm = e.vm();
-            vm.detached.retain(|d| d.disk.number != Some(number));
-            self.save(&e, vm)?;
+        if vm.disks.len() >= MAX_DISKS {
+            return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
-        done
+        let new = self.create_disk(&self.vm_dir(id), vm.disks.len(), &vm.settings.name, &disk).await?;
+        vm.disks.push(disk.at(new.place.clone()));
+        self.save(&e, vm)
     }
 
-    pub async fn resize_disk(&self, id: u32, number: usize, size_gib: u64) -> Result<()> {
+    pub async fn resize_disk(&self, id: u32, index: usize, size_gib: u64) -> Result<()> {
         let e = self.entry(id)?;
-        self.settle_handing().await?;
         let _op = self.turn_of(&e).await?;
-        self.require_changeable_disks(&e).await?;
+        e.require_stopped()?;
+        self.require_free(&e)?;
         let mut vm = e.vm();
-        let index = vm.position(number)?;
         let disk = vm.disks.get_mut(index).ok_or_else(|| Error::not_found("That disk does not exist"))?;
         if size_gib <= disk.size_gib {
             return Err(Error::bad("Disks can only grow"));
         }
         disk.size_gib = size_gib;
         disk.validate()?;
+        let path = self.drive(index, self.disk_file(&vm, index)?).await?.path;
         self.widen(&e, &vm, index, 0).await?;
-        if e.runtime().is_some() {
-            let asked = e.qmp("block_resize", Some(json!({ "device": qemu::disk_name(&vm, index), "size": size_gib << 30 }))).await;
-            // If its new size is not written down here, it is found out later.
-            e.hot.look();
-            asked?;
-            return self.save(&e, vm);
-        }
-        let path = self.drive(number, self.disk_file(&vm, index)?).await?.path;
         let size = format!("{size_gib}G");
         qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()])
             .await?;
@@ -1166,12 +1001,6 @@ impl Manager {
         }
         self.check_iso(&vm.settings)?;
         self.check_security(&vm.settings)?;
-        self.check_folders(&vm)?;
-        let shape = self.shape_for(&vm.settings);
-        if vm.settle_seats() || vm.shape != shape {
-            vm.shape = shape;
-            self.save(e, vm.clone())?;
-        }
         if let Err(e) = vm.settings.check_secure_memory(None) {
             eprintln!("Warning: machine {id}: {}", e.message);
         }
@@ -1208,21 +1037,15 @@ impl Manager {
         let log = std::fs::File::create(&log_path)?;
         let code = self.firmware(&vm.settings).ok().map(|(code, _)| code.as_path());
         let accel = self.accel_of(&vm.settings);
-        let (folders, more) = self.open_folders(vm).await?;
-        let mut folders = folders::Open(self, folders);
-        let reach = reach::machine(vm, dir, drives, &self.iso_dir(), code, &accel)?;
-        let nat = reach.nat.clone();
-        let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach);
+        let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach::machine(vm, dir, drives, &self.iso_dir(), code, &accel)?);
         cmd.current_dir(dir);
         let mut args = build_args(vm, dir, drives, &self.iso_dir(), &endpoint, &accel, code);
         if e.menu.load(Ordering::SeqCst) {
             qemu::open_menu(&mut args);
         }
         cmd.args(args)
-            .args(more)
             .stdout(log.try_clone()?)
-            .stderr(log)
-            .seat(self.seat(vm));
+            .stderr(log);
         if until.is_some() {
             // Its guest does not run until it has a guard.
             cmd.arg("-S");
@@ -1234,16 +1057,13 @@ impl Manager {
         };
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat, folders: folders.1.clone() };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement) };
         if let Err(err) = write_atomic(&dir.join("runtime.json"), &serde_json::to_vec(&rt)?) {
             let _ = child.kill().await;
             return Err(err.into());
         }
         e.qmp.lock().await.close();
         *e.runtime.write().unwrap() = Some(rt);
-        // From here on whoever clears it closes them.
-        folders.1.clear();
-        self.share_again();
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let failure = loop {
@@ -1286,7 +1106,7 @@ impl Manager {
         let e = self.entry(id)?;
         let was_waiting = self.cancel_autostart(id);
         e.guest.returning.store(false, Ordering::SeqCst);
-        let _op = self.power_turn_of(&e).await?;
+        let _op = self.turn_of(&e).await?;
         e.require_not_handed()?;
         let rt = match e.runtime() {
             Some(rt) => rt,
@@ -1323,7 +1143,7 @@ impl Manager {
         let was_waiting = self.cancel_autostart(id);
         e.guest.returning.store(false, Ordering::SeqCst);
         // An automatic start under way has to finish before we know whether it runs.
-        let runtime = { let _op = self.power_turn_of(&e).await?; e.runtime() };
+        let runtime = { let _op = self.turn_of(&e).await?; e.runtime() };
         let pid = match runtime {
             Some(rt) => rt.pid,
             None if was_waiting => return Ok(()),
@@ -1338,16 +1158,13 @@ impl Manager {
     /// Simple QMP commands: `stop`, `cont`, `system_reset`.
     pub async fn command(self: &Arc<Self>, id: u32, cmd: &str) -> Result<()> {
         let e = self.entry(id)?;
-        let _op = self.power_turn_of(&e).await?;
+        let _op = self.turn_of(&e).await?;
         // Pausing or resuming would confuse who has to do it when the machine is handed over.
         if matches!(cmd, "stop" | "cont") { e.require_here() } else { e.require_not_handed() }?;
         if cmd == "cont" && e.ha.is_marked() && !e.ha.has_deadline() {
             return Err(Error::conflict("This protected machine has no guard, so it cannot go on"));
         }
         e.qmp(cmd, None).await?;
-        if cmd == "cont" && e.problem.lock().unwrap().take().is_some_and(|p| p.failed) {
-            *e.resumed.lock().unwrap() = e.runtime().map(|rt| (rt.pid, Instant::now()));
-        }
         self.refresh(&e).await;
         if cmd == "cont" {
             let (this, e) = (self.clone(), e.clone());
@@ -1370,16 +1187,14 @@ impl Manager {
     pub async fn snapshots(&self, id: u32) -> Result<Vec<Snapshot>> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
-        let vm = e.vm();
-        if vm.disks.is_empty() {
+        if e.vm().disks.is_empty() {
             return Ok(vec![]);
         }
-        let mut all = match e.runtime() {
-            Some(_) => e.block_devices(1).await?.remove(0).snapshots,
-            None => self.disk_snapshots(&self.drive(0, self.disk_file(&vm, 0)?).await?.path).await?,
-        };
-        all.iter_mut().for_each(|s| s.automatic = snap_rule::is_automatic(&vm, &s.name));
-        Ok(all)
+        if e.runtime().is_some() {
+            return Ok(e.block_devices(1).await?.remove(0).snapshots);
+        }
+        let vm = e.vm();
+        self.disk_snapshots(&self.drive(0, self.disk_file(&vm, 0)?).await?.path).await
     }
 
     async fn snapshot_cmd(&self, flag: &str, name: &str, path: &Path) -> Result<()> {
@@ -1414,22 +1229,11 @@ impl Manager {
 
     /// For a running machine it says how its disks were caught.
     pub async fn snapshot_create(&self, id: u32, name: &str) -> Result<Option<String>> {
-        if snap_rule::is_automatic(&self.entry(id)?.vm(), name) {
-            return Err(Error::bad("That name is for the automatic snapshots, which are deleted by their rule: choose another"));
-        }
-        self.take_snapshot(id, name).await
-    }
-
-    async fn take_snapshot(&self, id: u32, name: &str) -> Result<Option<String>> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
         let disks = self.snapshot_presence(&e, name).await?;
         if disks.iter().any(|(_, has)| *has) {
             return Err(Error::conflict(format!("Snapshot {name} already exists")));
-        }
-        // When that disk comes back, both would be taken for the same moment.
-        if let Some(n) = self.detached_with_snapshot(&e.vm(), Some(name)).await? {
-            return Err(Error::conflict(format!("The detached disk {n} has a snapshot called {name}, of another moment: choose another name")));
         }
         for i in 0..disks.len() {
             self.widen(&e, &e.vm(), i, 1).await?;
@@ -1444,19 +1248,15 @@ impl Manager {
         if taken.is_err() {
             self.forget_security(id, name);
         }
-        let held = taken?;
-        self.note_held(&e.vm(), snap_rule::Work::Take, held);
-        Ok(rest.as_ref().map(|r| if held < Duration::from_millis(100) { describe_rest(r) } else { format!("{}. The machine did not answer for {:.1} s while it was taken", describe_rest(r), held.as_secs_f64()) }))
+        taken.map(|_| rest.as_ref().map(describe_rest))
     }
 
-    async fn snapshot_disks(&self, e: &Entry, name: &str, disks: &[(PathBuf, bool)]) -> Result<Duration> {
-        let begun = Instant::now();
+    async fn snapshot_disks(&self, e: &Entry, name: &str, disks: &[(PathBuf, bool)]) -> Result<()> {
         if e.runtime().is_some() {
-            let vm = e.vm();
-            let take = |i| json!({ "type": "blockdev-snapshot-internal-sync", "data": { "device": qemu::disk_name(&vm, i), "name": name } });
+            let take = |i| json!({ "type": "blockdev-snapshot-internal-sync", "data": { "device": format!("disk{i}"), "name": name } });
             let actions: Vec<_> = (0..disks.len()).map(take).collect();
             e.qmp("transaction", Some(json!({ "actions": actions }))).await?;
-            return Ok(begun.elapsed());
+            return Ok(());
         }
         for (i, (p, _)) in disks.iter().enumerate() {
             if let Err(err) = self.snapshot_cmd("-c", name, p).await {
@@ -1466,28 +1266,23 @@ impl Manager {
                 return Err(err);
             }
         }
-        Ok(Duration::ZERO)
+        Ok(())
     }
 
-    /// The size in GiB of each disk, by its number, or, if one of its snapshots can bring back a
-    /// larger one, that one. The detached ones too, which it still has.
+    /// The size in GiB of each disk or, if one of its snapshots can bring back a larger one, that one.
     /// It is in a file of its own because an earlier version refuses a disk with something it does not know.
     pub fn largest_disks(&self, id: u32) -> Result<Vec<u64>> {
         let e = self.entry(id)?;
-        let vm = e.vm();
+        let disks = e.vm().disks;
         let had: Vec<u64> = match std::fs::read(self.vm_dir(id).join(LARGEST)) {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| Error::conflict(format!("{LARGEST} of machine {id} cannot be read: {e}")))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e.into()),
         };
         // What was set aside by a restore can come back too.
-        let aside = e.restored.read().unwrap().as_ref().map(|r| r.1.clone());
-        let mut out: Vec<u64> = vec![];
-        for (n, d) in vm.every_disk().chain(aside.iter().flat_map(|v| v.every_disk())) {
-            out.resize(out.len().max(n + 1), 0);
-            out[n] = out[n].max(d.size_gib).max(had.get(n).copied().unwrap_or(0));
-        }
-        Ok(out)
+        let aside = e.restored.read().unwrap().as_ref().map(|r| r.1.disks.clone()).unwrap_or_default();
+        let size = |all: &[Disk], i: usize| all.get(i).map_or(0, |d| d.size_gib);
+        Ok((0..disks.len().max(aside.len())).map(|i| size(&disks, i).max(size(&aside, i)).max(had.get(i).copied().unwrap_or(0))).collect())
     }
 
     pub async fn snapshot_rollback(&self, id: u32, name: &str) -> Result<()> {
@@ -1524,16 +1319,12 @@ impl Manager {
         if !disks.iter().any(|(_, has)| *has) {
             return Err(Error::not_found(format!("Snapshot {name} does not exist")));
         }
-        let begun = Instant::now();
         for (i, (p, _)) in disks.iter().enumerate().filter(|(_, (_, has))| *has) {
             if e.runtime().is_some() {
-                e.qmp("blockdev-snapshot-delete-internal-sync", Some(json!({ "device": qemu::disk_name(&e.vm(), i), "name": name }))).await?;
+                e.qmp("blockdev-snapshot-delete-internal-sync", Some(json!({ "device": format!("disk{i}"), "name": name }))).await?;
                 continue;
             }
             self.snapshot_cmd("-d", name, p).await?;
-        }
-        if e.runtime().is_some() {
-            self.note_held(&e.vm(), snap_rule::Work::Delete, begun.elapsed());
         }
         self.forget_security(id, name);
         // Without snapshots nothing brings back the size that a disk had.
@@ -1618,7 +1409,6 @@ impl Manager {
     }
 
     pub fn iso_in_use(&self, name: &str) -> Option<u32> {
-        let unsure = |v: &Vm| self.entry(v.id).is_ok_and(|e| e.unread().is_some_and(|u| u.unsure));
-        self.entries().iter().map(|e| e.vm()).find(|v| unsure(v) || [Some(&v.settings), v.next.as_ref()].into_iter().flatten().any(|s| s.iso.as_deref() == Some(name))).map(|v| v.id)
+        self.entries().iter().map(|e| e.vm()).find(|v| [Some(&v.settings), v.next.as_ref()].into_iter().flatten().any(|s| s.iso.as_deref() == Some(name))).map(|v| v.id)
     }
 }

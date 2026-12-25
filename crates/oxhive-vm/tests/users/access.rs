@@ -325,32 +325,6 @@ async fn a_damaged_file_gives_nothing_and_is_left_as_it_is() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"people\":");
 }
 
-#[tokio::test]
-async fn a_newer_permission_is_not_in_the_file_that_an_earlier_version_reads() {
-    let s = Server::new().await;
-    s.user("ana", "viewer", json!([])).await;
-    assert_eq!(s.role("media", json!(["vm-console", "folder-share"])).await, 204);
-    assert_eq!(s.group("ops", json!(["ana"]), json!([{ "role": "media", "on": { "kind": "all" } }])).await, 204);
-    let (file, beside) = (s.data.join("access.json"), s.data.join("access-later.json"));
-    let has = |f: &std::path::Path| std::fs::read_to_string(f).unwrap().contains("folder-share");
-    assert!(!has(&file) && has(&beside));
-    let look = async || {
-        let (app, _, _) = open(&s.data);
-        let login = async |user: &str, password: &str| send(&app, 1, "", "POST", "/login", Some(json!({ "user": user, "password": password }))).await.2;
-        let (ana, admin) = (login("ana", PASSWORD).await, login("admin", &s.admin_password).await);
-        let all = send(&app, 1, &admin, "GET", "/access", None).await.1;
-        assert_eq!(send(&app, 1, &ana, "GET", "/vms/100", None).await.0, 200, "the rest of the role stays");
-        (send(&app, 1, &ana, "GET", "/vms/100/folders", None).await.0 != 403, all["lost"].clone(), all["lost_unread"].clone())
-    };
-    assert_eq!(look().await, (true, json!([]), json!(false)));
-    // An earlier version writes it again, even if it says the same.
-    let v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    std::fs::write(&file, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-    assert_eq!(look().await, (false, json!([{ "role": "media", "permissions": ["Share folders of the node with machines"] }]), json!(false)));
-    std::fs::write(&beside, "x").unwrap();
-    assert_eq!(look().await, (false, json!([]), json!(true)));
-}
-
 impl Server {
     async fn limits(&self, tag: &str, machines: Value, cores: Value, memory_mib: Value, disk_gib: Value) -> u16 {
         let limits = json!({ "machines": machines, "cores": cores, "memory_mib": memory_mib, "disk_gib": disk_gib });
@@ -592,44 +566,4 @@ async fn an_isolated_machine_only_gets_back_the_networks_that_whoever_asks_may_u
     let (ana, admin) = (enter("ana", PASSWORD).await, enter("admin", &s.admin_password).await);
     let connect = async |who: &str| send(&app, 3, who, "POST", "/vms/102/connect", None).await.0.as_u16();
     assert_eq!((connect(&ana).await, connect(&admin).await), (403, 204));
-}
-
-#[tokio::test]
-async fn what_a_machine_gets_of_the_node_is_not_up_to_whoever_has_only_that_one() {
-    let s = Server::new().await;
-    s.role("project", json!(["vm-configure"])).await;
-    s.role("planner", json!(["vm-view", "vm-configure", "vm-priority"])).await;
-    let (ana, max, few) = (s.user("ana", "viewer", json!([])).await, s.user("max", "viewer", json!([])).await, s.user("few", "administrator", json!([100])).await);
-    s.grants("ana", json!([over("project", json!([100]))])).await;
-    // Over one machine it gives nothing, although the role says so.
-    s.grants("max", json!([over("planner", json!([100]))])).await;
-    let critical = json!({ "resources": { "importance": "critical" } });
-    for who in [&ana, &max, &few] {
-        let (status, body) = s.set(who, 100, critical.clone()).await;
-        assert!(status == 403 && body["error"].as_str().unwrap().contains("importance"), "{body}");
-        assert_eq!(s.set(who, 100, json!({ "resources": {} })).await.0, 202, "as it is");
-    }
-    s.settled().await;
-    s.grants("max", json!([{ "role": "planner", "on": { "kind": "all" } }])).await;
-    assert_eq!(s.set(&max, 100, critical).await.0, 202);
-    s.settled().await;
-    let now = async || s.get(&s.admin, "/vms/100").await["settings"].clone();
-    assert_eq!(now().await["resources"], json!({ "importance": "critical" }));
-    // Whoever changes the rest neither needs it nor takes it away, saying it or not.
-    let mut said = now().await;
-    said["memory_mib"] = json!(80);
-    assert_eq!(s.status(&ana, "PUT", "/vms/100", Some(said.clone())).await, 202);
-    said.as_object_mut().unwrap().remove("resources");
-    said["memory_mib"] = json!(96);
-    s.settled().await;
-    assert_eq!(s.status(&ana, "PUT", "/vms/100", Some(said)).await, 202);
-    s.settled().await;
-    let after = now().await;
-    assert_eq!((&after["memory_mib"], &after["resources"]["importance"]), (&json!(96), &json!("critical")));
-    assert_eq!(s.set(&ana, 100, json!({ "resources": {} })).await.0, 403, "it is not theirs to lower either");
-    assert_eq!(s.set(&max, 100, json!({ "resources": { "cpu_limit": 1 } })).await.0, 400);
-    // Back to normal it is not written, so that an earlier version understands the machine.
-    assert_eq!(s.set(&max, 100, json!({ "resources": {} })).await.0, 202);
-    s.settled().await;
-    assert!(now().await.get("resources").is_none());
 }

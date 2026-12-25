@@ -38,7 +38,7 @@ fi
 dpkg --validate-version "$version"
 
 # oxhive-store is experimental and nothing uses its program yet, so it is not installed.
-binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-placement oxhive-net oxhive-node oxhive-shares oxhive-update oxhive-volumes oxhive-folders oxhive-box oxhive-backup oxhive-far)
+binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-placement oxhive-net oxhive-node oxhive-update oxhive-volumes oxhive-box oxhive-backup oxhive-far)
 for b in "${binaries[@]}"; do
     [ -x "$bin_dir/$b" ] || { echo "$bin_dir/$b is missing: run cargo build --release first" >&2; exit 1; }
 done
@@ -54,7 +54,7 @@ for b in "${binaries[@]}"; do
 done
 # The supervisor looks for the modules next to its real file.
 ln -s ../lib/oxhive/oxhive "$root/usr/bin/oxhive"
-for unit in oxhive.service oxhive-acme.service oxhive-acme.socket oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service; do
+for unit in oxhive.service oxhive-acme.service oxhive-acme.socket oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-update.service oxhive-volumes.service oxhive-box.service; do
     install -D -m 0644 "$here/systemd/$unit" "$root/usr/lib/systemd/system/$unit"
 done
 install -m 0755 "$here/screen/oxhive-screen" "$root/usr/lib/oxhive/oxhive-screen"
@@ -68,7 +68,7 @@ install -m 0644 "$repo/LICENSE" "$doc/copyright"
 # Of the libraries that the programs have inside: whoever gets the package has to get them too.
 "$here/licenses.py" text "$(rustc -vV | sed -n 's/^host: //p')" >"$work/notices"
 gzip -9n <"$work/notices" >"$doc/third-party-licenses.txt.gz"
-install -m 0644 "$repo/crates/oxhive-supervisor/oxhive.example.toml" "$repo/crates/oxhive-watch/watch.example.toml" "$here/etc/volumes.example.toml" "$here/etc/folders.example.toml" "$doc/"
+install -m 0644 "$repo/crates/oxhive-supervisor/oxhive.example.toml" "$repo/crates/oxhive-watch/watch.example.toml" "$here/etc/volumes.example.toml" "$doc/"
 for script in postinst prerm postrm; do
     install -m 0755 "$here/deb/$script" "$root/DEBIAN/$script"
 done
@@ -85,12 +85,6 @@ size=$(find "$root" -path "$root/DEBIAN" -prune -o -printf '%y %s\n' | awk '{ n 
 # The format of everything that Oxhive keeps on a node. It goes up when the version before could not
 # read what this one writes, and then an update has no way back. docs/UPDATES.md says more.
 data=1
-# The newest format of the replicated disks that oxhive-store reads. A node that has them in a newer one does
-# not go back to this version; the others are not asked anything.
-store=1
-# So that the version after it can say which machines are not read by going back to this one.
-machines=$("$bin_dir/oxhive-vm" understands)
-[ -n "$machines" ] || { echo "oxhive-vm does not say what it understands" >&2; exit 1; }
 cat >"$root/DEBIAN/control" <<EOF
 Package: oxhive
 Version: $version
@@ -99,11 +93,9 @@ Maintainer: Oxhive contributors <oxhive@localhost>
 Installed-Size: $size
 Depends: $libs, adduser, ca-certificates, init-system-helpers, qemu-system-x86, qemu-utils
 Recommends: ovmf, smartmontools, swtpm
-Suggests: qemu-system-arm, qemu-efi-aarch64, iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux, runc, dmsetup, xz-utils, virtiofsd
+Suggests: qemu-system-arm, qemu-efi-aarch64, iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux, runc, dmsetup, xz-utils
 Section: admin
 Oxhive-Data: $data
-Oxhive-Store-Data: $store
-Oxhive-Machines: $machines
 Priority: optional
 Description: Modular manager of QEMU virtual machines
  Creates, runs, backs up and watches virtual machines from a web interface.

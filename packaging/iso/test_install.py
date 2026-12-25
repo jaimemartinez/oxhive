@@ -7,6 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import install as i
 import spanish
 import talk
+import thin
 
 GB = 10**9
 HASH = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$aGFzaGhhc2hoYXNo"
@@ -123,6 +124,9 @@ class Drives(unittest.TestCase):
         self.assertIn("in use", i.judge(disk(children=[part | {"mountpoints": ["/mnt"]}]), set(), False).refused)
         self.assertIn("too small", i.judge(disk(size=GB), set(), True).refused)
         self.assertIn("read", i.judge(disk(ro=True), set(), True).refused)
+        large = disk(**{"log-sec": 4096})
+        self.assertEqual((i.judge(large, set(), True, uefi=True).refused, i.judge(disk(**{"log-sec": 512}), set(), True, uefi=False).refused), ("", ""))
+        self.assertIn("4096", i.judge(large, set(), True, uefi=False).refused)
 
     def test_holds(self):
         lvm = {"path": "/dev/sda1", "size": GB, "fstype": "LVM2_member", "children": [{"path": "/dev/mapper/a", "size": GB, "fstype": "ext4", "label": "data"}]}
@@ -137,6 +141,29 @@ class Drives(unittest.TestCase):
         self.assertEqual(i.parts(disk()), ())
 
     @unittest.skipUnless(sys.platform == "linux", "it needs links and permissions")
+    def test_kernel(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = d + "/a", d + "/b"
+            os.mkdir(a), os.mkdir(b)
+            put = lambda p, what: open(p, "wb").write(what)
+            go = lambda: i.kernel(a, b, forget=lambda: None)
+            with self.assertRaisesRegex(i.Stop, "cannot be read"):
+                go()
+            put(a + "/vmlinuz-6.1", b"kernel" * 1000), put(a + "/initrd.img-6.1", b"first")
+            os.chmod(a + "/vmlinuz-6.1", 0o640)
+            go()
+            self.assertEqual((sorted(os.listdir(b)), open(b + "/vmlinuz-6.1", "rb").read()), (["initrd.img-6.1", "vmlinuz-6.1"], b"kernel" * 1000))
+            if os.name == "posix":
+                self.assertEqual(os.stat(b + "/vmlinuz-6.1").st_mode & 0o777, 0o644)
+            # A drive that keeps something else.
+            with self.assertRaisesRegex(i.Stop, "is not the same"):
+                i.kernel(a, b, forget=lambda: put(b + "/vmlinuz-6.1", b"kerneL" * 1000))
+            with self.assertRaisesRegex(i.Stop, "did not keep"):
+                i.kernel(a, d + "/none", forget=lambda: None)
+            put(a + "/vmlinuz-6.2", b"")
+            with self.assertRaisesRegex(i.Stop, "cannot be read"):
+                go()
+
     def test_compare(self):
         with tempfile.TemporaryDirectory() as d:
             a, b, heard = d + "/a", d + "/b", []
@@ -220,6 +247,55 @@ class Drives(unittest.TestCase):
         with self.assertRaises(i.Stop) as e:
             what()
         return str(e.exception)
+
+    def test_keeps(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, n = os.path.join(d, "x"), 300 << 20
+
+            def lies(f, at=0):
+                """What is there when it is read again."""
+                with open(p, "wb") as x:
+                    x.truncate(n)
+
+                def between():
+                    with open(p, "r+b") as x:
+                        f(x)
+                with self.assertRaises(i.Stop) as e:
+                    i.keeps(p, n, between)
+                self.assertIn("300 MB" if n % 10**6 == 0 else "315 MB", str(e.exception))
+
+            with open(p, "wb") as x:
+                x.truncate(n)
+            i.keeps(p, n, lambda: None)
+            # It has less than it says, and what is written beyond is lost, or goes over what was before.
+            lies(lambda x: (x.truncate(200 << 20), x.truncate(n)))
+
+            def around(x):
+                x.seek(256 << 20)
+                beyond = x.read()
+                x.seek(0)
+                x.write(beyond)
+            lies(around)
+            lies(lambda x: (x.seek(n - 1), x.write(b"!")))
+            with self.assertRaisesRegex(i.Stop, "cannot be written"):
+                i.keeps(d + "/none/x", n, lambda: None)
+
+    def test_what_was_made(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(d + "/etc/a")
+            for f in ("etc/a/one", "etc/two"):
+                with open(f"{d}/{f}", "w") as x:
+                    x.write(f)
+            now = lambda: i.digests(d, ("etc",))
+            made = now()
+            self.assertEqual({p.replace(os.sep, "/") for p in made}, {"/etc/a/one", "/etc/two"})
+            i.same_as(made, now)
+            with open(d + "/etc/two", "w") as x:
+                x.write("etc/twO")
+            self.assertIn("two is not the same", self.stops(lambda: i.same_as(made, now)))
+            os.remove(d + "/etc/two")
+            self.assertIn("two is not the same", self.stops(lambda: i.same_as(made, now)))
+            self.assertIn("did not keep", self.stops(lambda: i.same_as(made, lambda: i.digests(d, ("etc", "gone")))))
 
     def test_blank(self):
         with tempfile.TemporaryDirectory() as d:
@@ -418,6 +494,38 @@ class Conversation(unittest.TestCase):
         with self.assertRaises(i.Stop):
             talk.converse(lines(), heard.append, fails)
         self.assertEqual(heard[-1], {"event": "stopped", "why": "sgdisk failed: x"})
+
+
+class Thin(unittest.TestCase):
+    def test_what_stays(self):
+        r = thin.rules()
+        k = "/usr/lib/modules/6.12.1-amd64/kernel/"
+        for p in ("/usr/share/man/man8/lvm.8.gz", "/usr/share/man/es/man1/ls.1.gz", "/usr/share/locale/es/LC_MESSAGES/apt.mo", "/usr/share/doc/nano/README", "/usr/share/doc/a/examples/b", "/usr/lib/firmware/rtw89/rtw8852c_fw.bin",
+                  k + "sound/pci/hda/snd-hda-intel.ko.xz", k + "drivers/media/usb/uvc/uvcvideo.ko.xz", k + "net/mac80211/mac80211.ko.xz", k + "drivers/net/wireless/ath/ath.ko.xz", k + "drivers/iio/adc/x.ko.xz"):
+            self.assertTrue(thin.is_out(r, p), p)
+        for p in ("/usr/share/doc/nano/copyright", "/usr/share/doc/a/b/NOTICE.txt", "/usr/share/doc/oxhive/README.md", "/usr/share/doc/oxhive-image/packages.tsv", "/usr/share/common-licenses/GPL-2", "/usr/lib/firmware/rtl_nic/rtl8168h-2.fw",
+                  "/usr/lib/firmware/bnx2x/x.fw", k + "sound/core/snd.ko.xz", k + "drivers/media/cec/core/cec.ko.xz", k + "drivers/gpu/drm/i915/i915.ko.xz", k + "drivers/net/ethernet/intel/igb/igb.ko.xz", k + "drivers/infiniband/hw/mlx5/mlx5_ib.ko.xz",
+                  k + "drivers/vfio/pci/vfio-pci.ko.xz", k + "drivers/iio/industrialio.ko.xz", "/usr/share/manual", "/usr/bin/man"):
+            self.assertFalse(thin.is_out(r, p), p)
+        # The documents of some packages are a link to those of another: with it goes the licence.
+        self.assertFalse(thin.is_out(r, "/usr/share/doc/libx", folder_or_link=True))
+        self.assertTrue(thin.is_out(r, "/usr/share/man/man1/x.1.gz", folder_or_link=True))
+
+    def test_a_driver_says_what_it_needs(self):
+        import lzma
+        with tempfile.TemporaryDirectory() as d:
+            for n, o in (("a-b.ko", open), ("a_b.ko.xz", lzma.open)):
+                with o(f"{d}/{n}", "wb") as f:
+                    f.write(b"\x7fELF..\0license=GPL\0depends=snd,snd-pcm\0retpoline=Y\0name=other\0vermagic=6\0")
+                self.assertEqual(thin.of_module(f"{d}/{n}"), ("a_b", ["snd", "snd_pcm"]))
+                with open(f"{d}/no.ko", "wb") as f:
+                    f.write(b"\x7fELF")
+                self.assertRaises(SystemExit, thin.of_module, f"{d}/no.ko")
+
+    def test_what_has_grown(self):
+        before = {"oxhive": 136000, "linux-image": 100000, "less": 9000}
+        now = {"oxhive": 190000, "linux-image": 100200, "less": 4000, "new": 80000, "small": 2900}
+        self.assertEqual(thin.grown(before, now, 3000), [("new", None, 80000), ("oxhive", 136000, 190000)])
 
 
 if __name__ == "__main__":

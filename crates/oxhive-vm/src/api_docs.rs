@@ -17,8 +17,6 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /me", "Who is asking, and what they may do"),
     ("POST /account/second-factor", "Ask for a passkey, to use it in the place of a code. Null if none works at this address"),
     ("GET /account/passkeys", "Your passkeys, and whether they can be used at this address"),
-    ("GET /account/devices", "Your devices for remote access, and the machines that they reach. Without their private keys, which this server never has"),
-    ("GET /vpn", "The devices of everybody, the settings of remote access, and what is open to it"),
     ("GET /account/tokens", "The API tokens of whoever asks, without their secrets"),
     ("GET /account/sign-ins", "The recent sign-ins of whoever asks"),
     ("GET /audit", "The audit log, from new to old, by pages"),
@@ -33,7 +31,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("POST /access/explain", "Why somebody can or cannot do each thing, and which roles would let them"),
     ("GET /oidc", "The settings of the company account, without its secret"),
     ("GET /directory", "The settings of the LDAP directory or Active Directory, without its secret"),
-    ("GET /node", "The node: system, load, memory and what it supports. `nfs` is who it is for NFS servers: its host name and, in `own`, another name if it has one. It is null if it has not used NFS"),
+    ("GET /node", "The node: system, load, memory and what it supports"),
     ("GET /history", "Processor and memory of the node and of each machine in the last 10 minutes, in percent"),
     ("GET /metrics", "What is known now of the node and the machines, in the text format of Prometheus"),
     ("GET /networks/shared", "The networks that span several nodes, and how this one is connected to the others"),
@@ -70,26 +68,12 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /vms", "The machines: settings, state and use"),
     ("GET /vms/{id}", "A machine: settings, state and use"),
     ("GET /vms/{id}/links", "The template of a machine, or the machines linked to it"),
-    ("GET /vms/{id}/snapshots", "The snapshots of a machine. `automatic` are those made by a rule, which deletes them"),
-    ("GET /snapshot-rule", "When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted"),
-    ("PUT /snapshot-rule", "Change the rule of every machine without one of its own"),
-    ("POST /snapshot-rule/preview", "Which snapshots a rule would delete, what that would free and what there would be in time, without changing anything"),
-    ("GET /vms/{id}/snapshot-rule", "The same for one machine, and when its last one was made and its next one will be"),
-    ("PUT /vms/{id}/snapshot-rule", "Give the machine a rule of its own, or none to follow the general one"),
-    ("POST /vms/{id}/snapshot-rule/preview", "The same for one machine"),
+    ("GET /vms/{id}/snapshots", "The snapshots of a machine"),
     ("GET /vms/{id}/screen", "What the machine has on screen, as a PNG image"),
-    ("POST /vms/{id}/changes/check", "What would change now with those settings, and what would wait for the next start and why"),
     ("POST /vms/{id}/migrate/check", "Whether the machine could move to another node, and what is against it"),
     ("GET /nodes", "The paired nodes and the migrations"),
     ("GET /fleet", "What is known now of the paired nodes, without waiting for them"),
-    ("GET /vms/{id}/folders", "The folders that this node shares, those that the machine wants, and what is missing"),
-    ("PUT /vms/{id}/folders", "Give the machine these folders of the node, and no other. If it is running, from its next start"),
     ("GET /imports", "The images that were uploaded to import, and those being converted"),
-    ("GET /shares", "The network drives that the node keeps connected, without asking their servers. `user` is the number of the user that writes there"),
-    ("POST /shares", "Connect a network drive, NFS 4, SMB 3, iSCSI or NVMe over TCP, and make it a storage location with that name. For one that is there, it changes its user and password. The password is never answered"),
-    ("POST /shares/examine", "What is in an iSCSI or NVMe drive, without changing it: `nothing`, `ours` (with the `node` that did not leave it well) or `other`. To erase it, its `seal` has to be given back"),
-    ("DELETE /shares/{name}", "Forget the location, if no machine has disks there, and disconnect its drive. What is in it stays. `force` leaves behind a server that is gone"),
-    ("PUT /storage/{name}/safe-writes", "What a person knows of a network drive: whether its server confirms a write only when it is on its drive (`yes`, `no`, `unknown`)"),
     ("GET /storage", "The storage locations, with their space. Only their names for whoever sees some machines"),
     ("GET /backups", "The backups and how they are made"),
     ("GET /backups/{backup}/files", "The file systems in the disks of a backup, and what is wrong with each one"),
@@ -114,12 +98,6 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /backups/{backup}/trial/screen", "The screen of the test of a backup, as a PNG image"),
     ("GET /sites", "The other sites whose copies are here, their machines, the plans to go on here and how the last ones went"),
     ("GET /isos", "The ISO images"),
-    ("GET /downloads", "The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem`"),
-    ("POST /downloads", "Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true"),
-    ("POST /downloads/look", "What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself"),
-    ("PUT /downloads/inside", "The places of the inner network, as `host:port`, from which images may be downloaded"),
-    ("DELETE /downloads/{name}", "Cancel a download, or forget it. A file that is whole stays"),
-    ("POST /downloads/{name}/resume", "Go on with a download that stopped"),
     ("GET /containers", "The containers: `state` is `ok` and `data` has them, `absent` if the module is not on this node, or `error` with a `message`"),
     ("GET /containers/status", "Whether containers can run on this node and, if not, why; the free space and the download under way"),
     ("GET /containers/images", "The images on this node, and the containers made from each"),
@@ -140,18 +118,18 @@ const ABOUT: &[(&str, &str)] = &[
 ];
 
 const GROUPS: &[(&str, &[&str])] = &[
-    ("Machines", &["/vms", "/snapshot-rule"]),
+    ("Machines", &["/vms"]),
     ("Containers", &["/containers"]),
     ("Backups", &["/backups"]),
     ("Other sites", &["/sites", "/plans"]),
-    ("Images", &["/isos", "/imports", "/downloads"]),
-    ("Storage and networks", &["/storage", "/shares", "/networks"]),
+    ("Images", &["/isos", "/imports"]),
+    ("Storage and networks", &["/storage", "/networks"]),
     ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
     ("Capacity and costs", &["/advice"]),
     ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
     ("Audit", &["/audit"]),
-    ("Users and accounts", &["/me", "/logout", "/account", "/vpn", "/users", "/access", "/projects", "/oidc", "/directory"]),
+    ("Users and accounts", &["/me", "/logout", "/account", "/users", "/access", "/projects", "/oidc", "/directory"]),
 ];
 
 const INTRO: &str = r##"# API
@@ -373,8 +351,8 @@ impl Code {
     /// The routes behind `authorize`, with what their handlers take and answer.
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
-        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("folders_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"),
+            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

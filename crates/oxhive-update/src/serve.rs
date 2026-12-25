@@ -60,9 +60,7 @@ impl Updater {
         let (installed, job, kept) = (package::installed(), self.job(), Kept(self.set.dir.clone()));
         // Only the one that was running just before this one.
         let previous = job.from.clone().filter(|f| job.phase == Phase::Done && job.can_return() && job.to == installed && kept.get(f).is_some());
-        let no_return = previous.as_ref().and_then(|p| package::reads_store(p).err());
-        let previous = previous.filter(|_| no_return.is_none());
-        Status { installed, ready: ready(&self.set.dir), previous, no_return, keys: sign::keys(&KEYS.map(Path::new)).len(), job }
+        Status { installed, ready: ready(&self.set.dir), previous, keys: sign::keys(&KEYS.map(Path::new)).len(), job }
     }
 
     fn idle(&self) -> Result<()> {
@@ -141,7 +139,6 @@ impl Updater {
         let s = self.status();
         match (s.previous, s.installed) {
             (Some(p), Some(i)) if p.version == version => self.go(i, p),
-            _ if s.no_return.is_some() => Err(refused(s.no_return.unwrap_or_default())),
             _ => Err(refused("that version is not kept here, or it cannot read the data of the one that is installed")),
         }
     }

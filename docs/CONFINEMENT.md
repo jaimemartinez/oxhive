@@ -47,8 +47,8 @@ gives up what follows and then becomes the program, with the same process number
 
 What a program would need sockets for is opened by somebody else and handed over: at the start, by the
 launcher (control, TPM, network interfaces, the backup that a machine runs from); later, by the server, through the control socket
-(sharing disks for a backup, copying disks and memory to another node, the new file when a disk is
-moved to another location, and the disk, disc or network interface that is added while it runs; see [RUNNING.md](RUNNING.md)). So a running QEMU never needs permission to connect to anything, and it cannot take the interface or the control socket of another
+(sharing disks for a backup, copying disks and memory to another node, and the new file when a disk is
+moved to another location). So a running QEMU never needs permission to connect to anything, and it cannot take the interface or the control socket of another
 machine. Files that appear while it runs go in `aside`, which the server fills and empties.
 
 A machine that runs from its backup while its disks arrive cannot connect a second time to what reads
@@ -87,12 +87,6 @@ Images are downloaded and unpacked by other processes without privileges.
 the user of every QEMU: a confined one cannot reach it, because it cannot open local sockets, but one
 that is not confined could.
 
-## Folders of the node
-
-A machine that sees [folders of the node](FOLDERS.md) shares its memory with the `virtiofsd` of each one, which has walls of its
-own: a user without anything else, a root with only the folder and the libraries, no network and no privileges. The small service
-that starts them, `oxhive-folders`, has root and answers the user that runs Oxhive, as `oxhive-box` does.
-
 ## What it does not protect
 
 - **The kernel and KVM.** A flaw there gives control of the node, whatever this says. Keep the kernel
@@ -108,8 +102,8 @@ that starts them, `oxhive-folders`, has root and answers the user that runs Oxhi
   QEMU: the guest finds them at 10.0.2.2. QEMU 8.2 can only forbid it together with the internet. Machines on Oxhive networks have no connections of their own, only their card.
 - **The server that listens to it.** The control protocol and the disks it shares are read by
   Oxhive, which is not confined.
-- **Using up the node.** The processor is shared out and the memory of each process has a ceiling, also if somebody controls
-  it ([how](RESOURCES.md)). The disk and the network have no limits yet.
+- **Using up the node.** There are no limits of memory, processor or disk for each machine: the unit
+  does not delegate its control group, and all of them share it.
 - **Cards connected to a bridge** need a helper that runs as root. The launcher runs it before giving
   anything up, which is not possible under `oxhive.service`.
 

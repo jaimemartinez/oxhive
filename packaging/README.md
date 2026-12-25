@@ -49,14 +49,10 @@ process it had written down. systemd logs that it found "left-over processes": t
 expected. `OOMPolicy=continue` is there for the same reason: without it, a single machine
 killed for lack of memory would stop the unit.
 
-systemd hands that group over to the service (`Delegate=`), which makes one inside for each machine and
-shares the processor and the memory out among them ([how](../docs/RESOURCES.md)). The alternative was a
-systemd scope for each machine. An unprivileged user needs polkit rules to create them, and with those it
-could manage other units.
+The alternative was a systemd scope for each machine, with its own limits. It is tidier, but an
+unprivileged user needs polkit rules to create them, and with those it could manage other units.
 
 - `systemctl kill oxhive` does reach every process, machines included: do not use it.
-- A unit of another place (`Slice=`) needs its own `ReadWritePaths=` for its control group: the one there is for
-  `system.slice`. Without it the machines run without limits, and their pages say so.
 - The limits of the unit apply to Oxhive and all the machines together. So do its weights (`CPUWeight`,
   `IOWeight`), which only count against the other services of the node.
 - `Nice=-10` is for the consensus and the high availability. The supervisor starts the other modules, and
@@ -136,20 +132,11 @@ network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM
 `oxhive.service` can use the devices of LVM and ZFS that belong to its user, which are only those that
 `oxhive-volumes` gives it.
 
-`oxhive-folders` lets machines see [folders of the node](../docs/FOLDERS.md). It is **not enabled**, and
-does not start without `/etc/oxhive/folders.toml`; it needs the package `virtiofsd`. It runs as root without
-network, with `CAP_SYS_ADMIN` to leave each `virtiofsd` alone with its folder and without root.
-
 `oxhive-node` reads the [health of the drives](../docs/DRIVES.md) and the messages of the services with
 root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
 drives to read. `sudo systemctl disable --now oxhive-node` turns it off, and then the health of the drives is
 shown as not known. NVMe drives need nothing else; the rest, `smartmontools`, which is recommended.
 `sudo /usr/lib/oxhive/oxhive-node drives` shows the same in a terminal.
-
-`oxhive-shares` connects the [network drives](../docs/STORAGE.md#network-drives-from-the-page) that are added from the page. It
-is enabled on install and does nothing until there is one. It runs as root, because only root can mount, and what
-it mounts is seen by the whole node, in `/var/lib/oxhive-shares/at`. Passwords of SMB are in `private/shares.json` beside it, only for
-root and not encrypted. `sudo systemctl disable --now oxhive-shares` turns it off; what was connected stays until the next restart.
 
 `oxhive-update` changes the version when it is asked from the [page of updates](../docs/UPDATES.md). It installs
 packages, so it is root without limits, and it only takes what was signed by a key in
@@ -182,7 +169,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-box.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

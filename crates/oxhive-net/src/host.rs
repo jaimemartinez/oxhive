@@ -2,8 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::cards::Facts;
-use crate::door::{Door, Seen};
-use crate::model::{BOND, BRIDGE, BondMode, DOOR, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
+use crate::model::{BOND, BRIDGE, BondMode, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
 use crate::plan::{ALIAS, Filter, Joined, Link, LinkKind, Mesh, NodeState, Step};
 use crate::rules::{MARK, RESET, TABLE};
 use serde_json::Value;
@@ -60,17 +59,11 @@ pub trait Host: Send + Sync {
     fn looked(&self) -> Result<String> {
         self.look(false).map(|()| String::new())
     }
-    /// Lets in these devices and no other, or takes everything away. Returns what is known of them
-    /// and what does not work.
-    fn door(&self, _want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
-        Err(Error::Unsupported("Remote access only works on Linux".into()))
-    }
 }
 
 /// Raw JSON output of the programs.
 #[derive(Default)]
 pub struct Raw {
-    /// From `links.rs`, with the names that `ip` uses.
     pub links: String,
     pub addresses: String,
     pub routes: Vec<String>,
@@ -88,15 +81,7 @@ fn array(s: &str) -> Result<Vec<Value>> {
     if s.trim().is_empty() {
         return Ok(vec![]);
     }
-    serde_json::from_str(s).map_err(|e| Error::internal(format!("unexpected iproute2 output: {e}, at {}", around(s, e.line(), e.column()))))
-}
-
-/// What there is where a text is wrong: without it nobody can tell whose fault it is.
-fn around(s: &str, line: usize, column: usize) -> String {
-    let b = s.lines().nth(line.saturating_sub(1)).unwrap_or_default().as_bytes();
-    let at = column.min(b.len());
-    let (before, after) = (&b[at.saturating_sub(120)..at], &b[at..b.len().min(at + 40)]);
-    format!("`{} >>> {}`", String::from_utf8_lossy(before), String::from_utf8_lossy(after))
+    serde_json::from_str(s).map_err(|e| Error::internal(format!("unexpected iproute2 output: {e}")))
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -118,7 +103,7 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         if let Some(below) = text(l, "link").filter(|_| l["linkinfo"]["info_kind"] != "veth") {
             env.uppers.entry(below).or_default().push(name.clone());
         }
-        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND, DOOR].iter().any(|p| name.starts_with(p));
+        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND].iter().any(|p| name.starts_with(p));
         let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
         match owned.then(|| link_kind(l, raw.owners.get(&name))).flatten() {
             Some(kind) => {
@@ -204,7 +189,6 @@ fn link_kind(l: &Value, owner: Option<&u32>) -> Option<LinkKind> {
         "tun" if l["ifname"].as_str()?.starts_with(GIVER) => Some(LinkKind::Giver),
         "tun" => Some(LinkKind::Tap { owner: *owner? }),
         "veth" if l["ifname"].as_str()?.starts_with(TAP) => Some(LinkKind::Cable),
-        "veth" if l["ifname"].as_str()?.starts_with(DOOR) => Some(LinkKind::Door),
         _ => None,
     }
 }
@@ -296,9 +280,6 @@ impl Host for Box<dyn Host> {
     fn looked(&self) -> Result<String> {
         (**self).looked()
     }
-    fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
-        (**self).door(want)
-    }
 }
 
 /// A node that only exists in memory, with three network cards, to try everything without
@@ -343,10 +324,6 @@ impl Host for Simulated {
     fn looked(&self) -> Result<String> {
         Ok(r#"{"nftables":[]}"#.into())
     }
-    fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
-        let seen = |d: &crate::door::Entry| Seen { key: d.key, address: Some(d.address), from: None, last: None, received: 0, sent: 0 };
-        Ok((want.into_iter().flat_map(|w| &w.devices).map(seen).collect(), vec![]))
-    }
 }
 
 /// The real node.
@@ -377,7 +354,7 @@ fn unsupported() -> Error {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) mod linux {
+mod linux {
     use super::*;
     use crate::plan::Tool;
     use crate::wg;
@@ -388,7 +365,7 @@ pub(crate) mod linux {
     const TIMEOUT: Duration = Duration::from_secs(20);
 
     /// No shell, fixed environment and a time limit.
-    pub(crate) fn exec(program: &str, args: &[&str], input: &str) -> Result<String> {
+    fn exec(program: &str, args: &[&str], input: &str) -> Result<String> {
         let fail = |m: String| Error::internal(format!("{program}: {m}"));
         let mut child = Command::new(program)
             .args(args)
@@ -429,7 +406,7 @@ pub(crate) mod linux {
 
     /// Without it, the node does not take an address, nor a way out, from whoever offers them on a
     /// cable that is only for the machines.
-    pub(crate) fn ipv6(iface: &str, on: bool) -> Result<()> {
+    fn ipv6(iface: &str, on: bool) -> Result<()> {
         match std::fs::write(format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6"), if on { "0\n" } else { "1\n" }) {
             // This kernel has none.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -440,7 +417,7 @@ pub(crate) mod linux {
     impl Host for SystemHost {
         fn read(&self, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
             let mut raw = Raw {
-                links: crate::links::read()?.to_string(),
+                links: exec("ip", &["-j", "-d", "link", "show"], "")?,
                 addresses: exec("ip", &["-j", "addr", "show"], "")?,
                 fdb: exec("bridge", &["-j", "fdb", "show"], "")?,
                 ..Raw::default()
@@ -553,10 +530,6 @@ pub(crate) mod linux {
 
         fn looked(&self) -> Result<String> {
             exec("nft", &["-j", "-p", "list", "table", "bridge", crate::talks::TABLE], "")
-        }
-
-        fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
-            crate::door::linux::settle(want, &self.key.with_file_name(crate::door::KEY))
         }
     }
 }
