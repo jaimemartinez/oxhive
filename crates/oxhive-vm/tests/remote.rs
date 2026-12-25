@@ -198,7 +198,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nyy",
         (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/move/cancel") => "nny",
         (_, p) if p.starts_with("/vms/{id}/migrate") => "nny",
-        (_, p) if p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nny",
+        (_, p) if p.starts_with("/vms/{id}/snapshot-rule") || p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nny",
         (_, p) if p.starts_with("/vms/{id}/") => "nyy",
         ("POST", p) if p.starts_with("/backups/{backup}") || p.starts_with("/backups/copy") => "nyy",
         ("POST", "/storage") | ("DELETE", "/storage/{name}" | "/storage/{name}/unused/{volume}") => "nny",

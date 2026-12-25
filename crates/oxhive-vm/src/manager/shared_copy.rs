@@ -8,11 +8,25 @@
 //! configuration is old, and gives it up without touching the disks.
 
 use super::ha::Record;
+use super::measure::unix;
 use super::storage::{Site, aside, made_from, sync_folder};
 use super::*;
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "linux")]
+pub(super) mod watch;
+
 const FOLDER: &str = "oxhive-machines";
+/// A change of the UEFI variables is over if nothing else is written for this long, or it is copied halfway after `LONGEST`.
+const QUIET: Duration = Duration::from_millis(100);
+const LONGEST: Duration = Duration::from_secs(1);
+/// Two changes closer than this may have the same time.
+const TICK: Duration = Duration::from_millis(20);
+/// For the last copy before something ends.
+const LAST: Duration = Duration::from_secs(3);
+/// Seconds that the copy may be late without anybody being told.
+const LATE: u64 = 10;
+const AGAIN: &str = "It changed while it was copied";
 /// For a whole look at a location, which may be on a network drive.
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -367,13 +381,21 @@ impl Manager {
 
     /// Leaves in the shared location what another node needs, or word that none may start it.
     pub(super) async fn publish(&self, e: &Entry, epoch: u64) -> Result<()> {
+        e.ha.own.store(epoch, Ordering::SeqCst);
         let mut last = e.ha.copied.lock().await;
+        self.publish_in(&mut last, e, epoch).await
+    }
+
+    async fn publish_in(&self, last: &mut Option<String>, e: &Entry, epoch: u64) -> Result<()> {
         let (vm, r) = (e.vm(), self.record_of(e));
         if self.unshareable(&vm).await.is_some() {
             return self.withdraw_as(e, epoch.max(r.epoch)).await;
         }
         let first = vm.disks[0].place.as_ref().map(|p| p.location.clone());
         let site = self.storage.site(first.as_deref())?;
+        // Before reading: whatever changes from here on is copied again.
+        let stamp = self.stamp(&vm, epoch);
+        let recent = self.vars_age(vm.id).is_some_and(|a| a < TICK);
         let uefi = vm.settings.firmware == Firmware::Uefi;
         let vars = if uefi { steady_vars(&qemu::vars_path(&self.vm_dir(vm.id)))? } else { None };
         let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
@@ -382,7 +404,7 @@ impl Manager {
             self.ha.save(vm.id, Record { shared: Some(site.mark().into()), ..r })?;
         }
         self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, ..Default::default() }, vars).await?;
-        *last = Some(self.stamp(&vm, epoch));
+        *last = (!recent).then_some(stamp);
         Ok(())
     }
 
@@ -392,21 +414,117 @@ impl Manager {
         format!("{epoch} {vars:?} {}", serde_json::to_string(vm).unwrap_or_default())
     }
 
-    /// Brings the shared copy up to date without anybody waiting. Only while its deadline holds.
+    /// How long ago they were written.
+    pub(super) fn vars_age(&self, id: u32) -> Option<Duration> {
+        std::fs::metadata(qemu::vars_path(&self.vm_dir(id))).ok()?.modified().ok()?.elapsed().ok()
+    }
+
+    /// Brings the shared copy up to date, if it is old. An error if it still is.
+    async fn share(&self, e: &Entry) -> Result<()> {
+        let mut last = e.ha.copied.lock().await;
+        // Looked at with the turn: whoever takes the protection away waits for it to withdraw the copy.
+        let r = self.record_of(e);
+        if !r.marked || !self.is_current(e) || self.ha.closed.load(Ordering::SeqCst) || self.unshareable(&e.vm()).await.is_some() {
+            *e.ha.behind.lock().unwrap() = None;
+            return Ok(());
+        }
+        // The recorded epoch may be that of the node that is about to start it, whose file is not ours.
+        let epoch = match e.ha.own.load(Ordering::SeqCst) {
+            0 => match self.look_for(e.vm().id, &r.identity).await {
+                (Some((_, c)), _) if c.owner == self.storage.server() && c.withdrawn.is_none() => c.epoch,
+                (_, Some(trouble)) => return Err(Error::conflict(storage::capital(&trouble))),
+                _ => return Ok(()),
+            },
+            own => own,
+        };
+        if last.as_ref() != Some(&self.stamp(&e.vm(), epoch)) {
+            e.ha.behind.lock().unwrap().get_or_insert_with(|| (unix(), String::new()));
+            self.publish_in(&mut last, e, epoch).await?;
+            if last.as_ref() != Some(&self.stamp(&e.vm(), epoch)) {
+                // It has written again meanwhile, and that has been late for less time.
+                *e.ha.behind.lock().unwrap() = Some((unix(), String::new()));
+                return Err(Error::conflict(AGAIN));
+            }
+        }
+        *e.ha.behind.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// The same for the last time before something ends, without waiting for ever for a drive.
+    pub(super) async fn share_last(&self, e: &Entry) {
+        let all = async {
+            while self.share(e).await.is_err_and(|err| err.message == AGAIN) {}
+        };
+        let _ = tokio::time::timeout(LAST, all).await;
+    }
+
+    /// The same without anybody waiting, until it is done.
     pub(super) fn share_soon(self: &Arc<Self>, e: &Arc<Entry>) {
+        #[cfg(target_os = "linux")]
+        if e.ha.is_marked() && let Some(w) = self.watch() {
+            // Before looking whether it is old, so that nothing falls in between.
+            let _ = w.add(&qemu::vars_path(&self.vm_dir(e.vm().id)), e.vm().id);
+        }
+        if e.ha.sharing.fetch_add(1, Ordering::SeqCst) != 0 {
+            return;
+        }
         let (this, e) = (self.clone(), e.clone());
         tokio::spawn(async move {
-            let r = this.record_of(&e);
-            let old = match e.ha.copied.try_lock() {
-                Ok(last) => last.as_ref() != Some(&this.stamp(&e.vm(), r.epoch)),
-                Err(_) => false,
-            };
-            if old && r.marked && e.runtime().is_some() && this.unshareable(&e.vm()).await.is_none()
-                && let Err(err) = this.publish(&e, r.epoch).await
-            {
-                eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
+            let mut wait = Duration::from_secs(1);
+            loop {
+                // A firmware changes them in several steps.
+                let since = Instant::now();
+                while since.elapsed() < LONGEST && this.vars_age(e.vm().id).is_some_and(|a| a < QUIET) {
+                    tokio::time::sleep(QUIET / 4).await;
+                }
+                e.ha.sharing.store(1, Ordering::SeqCst);
+                match this.share(&e).await {
+                    Err(err) if err.message == AGAIN => {}
+                    Err(err) => {
+                        let first = {
+                            let mut behind = e.ha.behind.lock().unwrap();
+                            let b = behind.get_or_insert_with(|| (unix(), String::new()));
+                            std::mem::replace(&mut b.1, err.message.clone()) != err.message
+                        };
+                        if first {
+                            eprintln!("Warning: machine {}: what other nodes would start it with is old: {}", e.vm().id, err.message);
+                        }
+                        tokio::time::sleep(wait).await;
+                        wait = (wait * 2).min(Duration::from_secs(15));
+                    }
+                    // Unless somebody asked for it since it was looked at.
+                    Ok(()) if e.ha.sharing.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() => return,
+                    Ok(()) => {}
+                }
             }
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch(&self) -> Option<&watch::Watch> {
+        self.ha.watch.get_or_init(|| watch::Watch::new().inspect_err(|e| eprintln!("Warning: the UEFI variables of protected machines are copied some seconds late: {e}")).ok()).as_ref()
+    }
+
+    /// Copies the UEFI variables of the protected machines as soon as they change.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn follow_vars(self: Arc<Self>) {
+        let Some(w) = self.watch() else { return };
+        while let Ok(wrote) = w.next().await {
+            for id in wrote {
+                match self.entry(id) {
+                    Ok(e) if e.ha.is_marked() => self.share_soon(&e),
+                    _ => w.forget(id),
+                }
+            }
+            // One answer for all that a firmware writes meanwhile.
+            tokio::time::sleep(QUIET / 2).await;
+        }
+    }
+
+    /// Since when other nodes would start it with something old, and why.
+    pub(super) fn behind(&self, e: &Entry) -> Option<Value> {
+        let b = e.ha.behind.lock().unwrap().clone()?;
+        (e.ha.is_marked() && unix().saturating_sub(b.0) >= LATE).then(|| json!({ "since": b.0, "why": b.1 }))
     }
 
     /// From here on no other node may start it with what is in the shared location.
@@ -492,6 +610,12 @@ impl Manager {
     pub async fn follow_shared(self: Arc<Self>) {
         self.adopt().await;
         self.ha.ready.store(true, Ordering::SeqCst);
+        // What changed while there was no server.
+        for e in self.entries().iter().filter(|e| e.ha.is_marked()) {
+            self.share_soon(e);
+        }
+        #[cfg(target_os = "linux")]
+        tokio::spawn(self.clone().follow_vars());
         loop {
             for e in self.entries() {
                 // One of ours that nobody else can start needs no more looks.

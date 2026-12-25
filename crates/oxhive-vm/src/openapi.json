@@ -2043,6 +2043,22 @@
         ],
         "type": "object"
       },
+      "OwnSnapshotRule": {
+        "description": "Its own rule, or null to follow the general one.",
+        "properties": {
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SnapshotRule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Package": {
         "properties": {
           "signature": {
@@ -3036,6 +3052,26 @@
         },
         "required": [
           "secret"
+        ],
+        "type": "object"
+      },
+      "SnapshotRule": {
+        "properties": {
+          "every_hours": {
+            "description": "Hours between automatic snapshots; null for none.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "keep": {
+            "$ref": "#/components/schemas/Keep",
+            "description": "How many stay: the newest, and one for each of the last days, weeks, months and years."
+          }
+        },
+        "required": [
+          "keep"
         ],
         "type": "object"
       },
@@ -8369,7 +8405,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "The node: system, load, memory and what it supports",
+        "summary": "The node: system, load, memory and what it supports. `nfs` is who it is for NFS servers: its host name and, in `own`, another name if it has one. It is null if it has not used NFS",
         "tags": [
           "The node"
         ]
@@ -9038,6 +9074,92 @@
         "summary": "Let the other site start the machine again. Refused while it is a machine here",
         "tags": [
           "Other sites"
+        ]
+      }
+    },
+    "/snapshot-rule": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SnapshotRule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the rule of every machine without one of its own",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/snapshot-rule/preview": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SnapshotRule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Which snapshots a rule would delete, what that would free and what there would be in time, without changing anything",
+        "tags": [
+          "Machines"
         ]
       }
     },
@@ -10912,6 +11034,122 @@
         ]
       }
     },
+    "/vms/{id}/snapshot-rule": {
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The same for one machine, and when its last one was made and its next one will be",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnSnapshotRule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Give the machine a rule of its own, or none to follow the general one",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/snapshot-rule/preview": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SnapshotRule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The same for one machine",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/snapshots": {
       "get": {
         "description": "Needs: Viewer of the machine",
@@ -10938,7 +11176,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "The snapshots of a machine",
+        "summary": "The snapshots of a machine. `automatic` are those made by a rule, which deletes them",
         "tags": [
           "Machines"
         ]

@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEEP: usize = 200;
+/// They may be so many that nothing else would be left on the list.
+pub const SNAPSHOT: &str = "automatic snapshot";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -111,7 +113,7 @@ impl Tasks {
                 message: None,
             });
             if list.len() > KEEP
-                && let Some(i) = list.iter().position(|t| t.state != State::Running)
+                && let Some(i) = list.iter().position(|t| t.state == State::Ok && t.action == SNAPSHOT).or_else(|| list.iter().position(|t| t.state != State::Running))
             {
                 list.remove(i);
             }

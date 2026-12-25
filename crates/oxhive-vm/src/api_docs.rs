@@ -31,7 +31,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("POST /access/explain", "Why somebody can or cannot do each thing, and which roles would let them"),
     ("GET /oidc", "The settings of the company account, without its secret"),
     ("GET /directory", "The settings of the LDAP directory or Active Directory, without its secret"),
-    ("GET /node", "The node: system, load, memory and what it supports"),
+    ("GET /node", "The node: system, load, memory and what it supports. `nfs` is who it is for NFS servers: its host name and, in `own`, another name if it has one. It is null if it has not used NFS"),
     ("GET /history", "Processor and memory of the node and of each machine in the last 10 minutes, in percent"),
     ("GET /metrics", "What is known now of the node and the machines, in the text format of Prometheus"),
     ("GET /networks/shared", "The networks that span several nodes, and how this one is connected to the others"),
@@ -68,7 +68,13 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /vms", "The machines: settings, state and use"),
     ("GET /vms/{id}", "A machine: settings, state and use"),
     ("GET /vms/{id}/links", "The template of a machine, or the machines linked to it"),
-    ("GET /vms/{id}/snapshots", "The snapshots of a machine"),
+    ("GET /vms/{id}/snapshots", "The snapshots of a machine. `automatic` are those made by a rule, which deletes them"),
+    ("GET /snapshot-rule", "When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted"),
+    ("PUT /snapshot-rule", "Change the rule of every machine without one of its own"),
+    ("POST /snapshot-rule/preview", "Which snapshots a rule would delete, what that would free and what there would be in time, without changing anything"),
+    ("GET /vms/{id}/snapshot-rule", "The same for one machine, and when its last one was made and its next one will be"),
+    ("PUT /vms/{id}/snapshot-rule", "Give the machine a rule of its own, or none to follow the general one"),
+    ("POST /vms/{id}/snapshot-rule/preview", "The same for one machine"),
     ("GET /vms/{id}/screen", "What the machine has on screen, as a PNG image"),
     ("POST /vms/{id}/migrate/check", "Whether the machine could move to another node, and what is against it"),
     ("GET /nodes", "The paired nodes and the migrations"),
@@ -124,7 +130,7 @@ const ABOUT: &[(&str, &str)] = &[
 ];
 
 const GROUPS: &[(&str, &[&str])] = &[
-    ("Machines", &["/vms"]),
+    ("Machines", &["/vms", "/snapshot-rule"]),
     ("Containers", &["/containers"]),
     ("Backups", &["/backups"]),
     ("Other sites", &["/sites", "/plans"]),
@@ -358,7 +364,7 @@ impl Code {
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
         for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

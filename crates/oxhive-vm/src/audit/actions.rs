@@ -145,6 +145,10 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/move/cancel", Normal, "disk.move_cancel", "cancel moving a disk of machine {vm}", "cancelled moving a disk of machine {vm}", &[]),
     a("POST", "/vms/{id}/snapshots", Normal, "snapshot.create", "create snapshot {name} of machine {vm}", "created snapshot {name} of machine {vm}", &["name"]),
     a("DELETE", "/vms/{id}/snapshots/{name}", Strict, "snapshot.delete", "delete snapshot {name} of machine {vm}", "deleted snapshot {name} of machine {vm}", &[]),
+    a("PUT", "/snapshot-rule", Strict, "snapshot.rule", "change the automatic snapshots", "changed the automatic snapshots", &["every_hours", "keep"]),
+    quiet("POST", "/snapshot-rule/preview"),
+    a("PUT", "/vms/{id}/snapshot-rule", Strict, "snapshot.own_rule", "change the automatic snapshots of machine {vm}", "changed the automatic snapshots of machine {vm}", &["rule"]),
+    quiet("POST", "/vms/{id}/snapshot-rule/preview"),
     a("POST", "/vms/{id}/snapshots/{name}/rollback", Strict, "snapshot.restore", "return machine {vm} to snapshot {name}", "returned machine {vm} to snapshot {name}", &[]),
     a("POST", "/vms/{id}/backups", Normal, "backup.create", "back up machine {vm}", "backed up machine {vm}", &[]),
     a("POST", "/vms/{id}/backups/cancel", Normal, "backup.cancel", "cancel the backup of machine {vm}", "cancelled the backup of machine {vm}", &[]),
@@ -243,7 +247,7 @@ pub const ACTIONS: &[Action] = &[
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
     "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
-    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
+    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
 

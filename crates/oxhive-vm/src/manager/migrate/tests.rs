@@ -1008,6 +1008,13 @@ fn the_prior_check_gives_every_reason() {
 /// Data folders of nodes from before machines could be for Windows or have limits.
 static OLD: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 
+/// Data folders whose drives are of NFS, and who their nodes say they are.
+static NFS: Mutex<Vec<(PathBuf, Option<crate::nfs::Identity>)>> = Mutex::new(vec![]);
+
+pub(super) fn nfs_name(data: &Path) -> Option<Option<crate::nfs::Identity>> {
+    NFS.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, name)| name.clone())
+}
+
 /// What such a node cannot read: it closes the connection.
 pub(super) fn too_new(data: &Path, q: &Ask) -> bool {
     let (Ask::Check { offer } | Ask::Prepare { offer, .. }) = q else { return false };

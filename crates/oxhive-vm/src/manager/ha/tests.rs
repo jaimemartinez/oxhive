@@ -463,3 +463,105 @@ async fn what_the_other_site_may_have_is_not_protected_nor_moved() {
     assert!(!said(m.set_replica(VM, rule()).await).contains("being moved"));
     m.stop(VM).await.unwrap();
 }
+
+/// Writes in its UEFI variables as a firmware does: in the same file, without telling anybody.
+fn write_vars(m: &Manager, text: &[u8]) {
+    std::os::unix::fs::FileExt::write_all_at(&std::fs::File::options().write(true).open(qemu::vars_path(&m.vm_dir(VM))).unwrap(), text, 100).unwrap();
+}
+
+/// What another node would find in them: the epoch, and that text.
+fn shared_vars(p: &Pair, id: &str, len: usize) -> (u64, Vec<u8>) {
+    let dir = p.root.join(format!("shared/oxhive-machines/{VM}-{id}"));
+    let epoch = std::fs::read_dir(&dir).unwrap().flatten().filter_map(|f| f.file_name().to_str()?.strip_suffix(".json")?.parse::<u64>().ok()).max().unwrap();
+    let copy: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{epoch}.json"))).unwrap()).unwrap();
+    let vars = std::fs::read(dir.join(copy["vars"].as_str().unwrap())).unwrap();
+    (epoch, vars[100..100 + len].to_vec())
+}
+
+#[tokio::test]
+async fn uefi_variables_are_copied_as_soon_as_they_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Pair::new("uefi").await;
+    let id = p.identity();
+    let follow = |m: &Arc<Manager>| tokio::spawn(m.clone().follow_shared());
+    let far = || guard::now() + 120_000;
+    let task = follow(&p.a);
+    p.a.start(VM).await.unwrap();
+    p.a.ha_extend(VM, None, 1, far()).await.unwrap();
+    // Its firmware also writes, until it finds nothing to boot.
+    let steady = async || until("the firmware is quiet", async || p.a.vars_age(VM).is_some_and(|a| a > Duration::from_secs(3))).await;
+    steady().await;
+    let since = Instant::now();
+    write_vars(&p.a, b"first");
+    until("copied", async || shared_vars(&p, &id, 5) == (1, b"first".into())).await;
+    assert!(since.elapsed() < Duration::from_secs(2), "{:?}", since.elapsed());
+
+    // The drive does not take it: the last good one stays, and the page says it.
+    let dir = p.root.join(format!("shared/oxhive-machines/{VM}-{id}"));
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    let behind = || p.a.view(VM).unwrap().behind;
+    assert!(behind().is_none());
+    mode(0o500);
+    write_vars(&p.a, b"later");
+    until("somebody is told", async || behind().is_some_and(|b| b["why"].as_str().unwrap().contains("nothing can be written"))).await;
+    assert_eq!(shared_vars(&p, &id, 5), (1, b"first".into()));
+    mode(0o700);
+    until("copied late", async || shared_vars(&p, &id, 5) == (1, b"later".into())).await;
+    until("nobody is told", async || behind().is_none()).await;
+
+    // A server that ends leaves it copied, and the next one copies what changed without it.
+    task.abort();
+    write_vars(&p.a, b"close");
+    p.a.disconnect().await;
+    assert_eq!(shared_vars(&p, &id, 5), (1, b"close".into()));
+    write_vars(&p.a, b"alone");
+    let next = Lab::open(&p.root.join("a"));
+    let task = follow(&next);
+    until("copied by the next one", async || shared_vars(&p, &id, 5) == (1, b"alone".into())).await;
+
+    // Another node is about to start it: what it wrote last is there when it is known to be off,
+    // and in the epoch that was its own.
+    task.abort();
+    write_vars(&next, b"final");
+    next.ha_stop(VM, None, 2).await.unwrap();
+    assert_eq!(shared_vars(&p, &id, 5), (1, b"final".into()));
+    p.b.ha_start(VM, &id, 2, far()).await.unwrap();
+    assert_eq!(shared_vars(&p, &id, 5).0, 2);
+    // The first one says nothing more, even if it is asked.
+    next.share_last(&next.entry(VM).unwrap()).await;
+    assert_eq!(shared_vars(&p, &id, 5).0, 2);
+    p.b.ha_stop(VM, None, 2).await.unwrap();
+}
+
+/// What looking after 50 idle machines costs, in milliseconds of processor per minute.
+#[tokio::test]
+#[ignore = "only measures"]
+async fn what_watching_uefi_variables_costs() {
+    let dir = std::env::temp_dir().join(format!("oxhive-watch-{}", crate::auth::random_hex(6).unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let files: Vec<_> = (0..50).map(|i| dir.join(format!("{i}.fd"))).collect();
+    let w = crate::manager::shared_copy::watch::Watch::new().unwrap();
+    for (i, f) in files.iter().enumerate() {
+        std::fs::write(f, vec![0; 540_672]).unwrap();
+        w.add(f, i as u32).unwrap();
+    }
+    let used = || {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: it only writes there.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) }, 0);
+        t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
+    };
+    let minute = Duration::from_secs(60);
+    let a = used();
+    tokio::time::sleep(minute).await;
+    let b = used();
+    assert!(tokio::time::timeout(minute, w.next()).await.is_err());
+    let c = used();
+    let since = Instant::now();
+    while since.elapsed() < minute {
+        files.iter().for_each(|f| drop(std::fs::metadata(f).unwrap().modified()));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    println!("nothing {:.2} ms, told by the kernel {:.2} ms, looking 4 times a second {:.2} ms", b - a, c - b, used() - c);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

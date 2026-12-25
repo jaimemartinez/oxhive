@@ -1,7 +1,7 @@
 // Secure Boot and TPM: fields, the Windows 11 preset and what their changes and copies imply.
 
 import { isArm } from "./arm.js";
-import { field, h, openDialog, run, select } from "./lib.js";
+import { date, field, h, openDialog, run, select } from "./lib.js";
 
 const muted = (text) => h("p", { class: "muted" }, text);
 const onOff = (label, name, on, missing) => {
@@ -21,6 +21,9 @@ export function securityFields(s, support, fixed) {
 
 /** With less, in MiB, the firmware of Secure Boot ends the machine before it shows anything. */
 const LEAST = 128, NEEDS = `Secure Boot needs at least ${LEAST} MiB of memory (${LEAST / 1024} GiB)`;
+/** Of a protected machine whose copy for the other nodes is old. */
+export const behindSince = (vm) => `The copy of its settings and UEFI variables that the other nodes read is old since ${date(vm.behind.since)}${vm.behind.why ? `: ${vm.behind.why.replace(/^./, (x) => x.toLowerCase())}` : ""}. The machine goes on.`;
+
 export const shortForSecure = (s) => s.secure_boot && s.memory_mib < LEAST && `${NEEDS}: with less, its firmware stops the machine before it starts.`;
 /** The memory field says it as it is written. One that was already so (`s`) can still be saved. */
 export function needMemory(form, s) {

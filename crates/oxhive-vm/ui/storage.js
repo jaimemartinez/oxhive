@@ -4,6 +4,7 @@ import { api, ask, attempt, btn, bytes, date, field, h, icon, openDialog, pct, p
 import { everywhere, limitTo } from "./users.js";
 import { actions } from "./machines.js";
 import { copyText } from "./steps.js";
+import { fleet } from "./nodes.js";
 import { menuButton, meter, table } from "./widgets.js";
 
 const DATA = "Data folder";
@@ -14,6 +15,12 @@ export async function loadStorage(N) {
   const name = (n) => n === null || typeof n === "string";
   if (!Array.isArray(all) || !all.every((l) => l && name(l.name))) throw new Error(`${N.name} sent an answer that is not understood`);
   N.storage = all.map((l) => ({ ...l, warnings: Array.isArray(l.warnings) ? l.warnings.map(String) : [], unused: Array.isArray(l.unused) ? l.unused.filter((v) => typeof v?.name === "string") : [] }));
+}
+const onlyByHost = (S, l) => l.kind === "nfs4" && !!S.node?.nfs && !S.node.nfs.own;
+/** Other nodes that an NFS server cannot tell apart from this one: they would take each other's locks. */
+function twins(S) {
+  const shares = (N) => N.storage.some((l) => l.kind === "nfs4"), who = (N) => JSON.stringify([N.node?.hostname, N.node?.nfs?.own ?? null]);
+  return shares(S) && S.node?.hostname ? fleet.list().filter((N) => N !== S && shares(N) && who(N) === who(S)).map((N) => N.name) : [];
 }
 /** Before offering the locations of a node: they are its own, never those of this one. */
 export async function readyStorage(N) {
@@ -144,7 +151,7 @@ export function storagePage(S) {
     columns: [
       { id: "name", label: "Name", value: (l) => title(l.name) },
       { id: "state", label: "State", value: (l) => (l.problem ? "Not available" : l.warnings.length ? "Needs attention" : "Ready"), cell: (l) => (l.problem ? state("failed", "Not available") : l.warnings.length ? state("warn", "Needs attention") : state("running", "Ready")) },
-      { id: "path", label: "Place", hide: "medium", value: (l) => l.path, sig: (l) => `${l.path} ${l.kind}`, cell: (l) => h("span", { class: "place" }, middle(l.path), l.kind && h("span", { class: "muted" }, KIND[l.kind] ?? l.kind)) },
+      { id: "path", label: "Place", hide: "medium", value: (l) => l.path, sig: (l) => `${l.path} ${l.kind} ${onlyByHost(S, l)}`, cell: (l) => [h("span", { class: "place" }, middle(l.path), l.kind && h("span", { class: "muted" }, KIND[l.kind] ?? l.kind)), onlyByHost(S, l) && h("small", { class: "muted", title: "Fine while no other node that uses the same server has the same host name. With the same one, their locks are not respected" }, `Its server knows this node as ${S.node.hostname}`)] },
       { id: "disks", label: "Disks", num: true, hide: "narrow", value: (l) => l.disks },
       { id: "written", label: "Stored", num: true, hide: "medium", value: (l) => l.written ?? -1, cell: (l) => (l.written === null ? "" : bytes(l.written)) },
       { id: "promised", label: "If disks fill up", num: true, hide: "medium", value: (l) => l.promised, sig: (l) => `${l.promised} ${l.missing_space >> 20}`,
@@ -160,7 +167,9 @@ export function storagePage(S) {
     async update() {
       // Those of other servers are not a problem of this one.
       const left = (l) => { const n = (l.unused ?? []).filter((v) => v.ours).length; return n ? [`In ${title(l.name)} there ${n === 1 ? "is" : "are"} ${plural(n, "volume")} without a machine. Oxhive does not delete them by itself`] : []; };
-      const warnings = S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...l.warnings.map((w) => `${title(l.name)}: ${w}`), ...left(l)]));
+      const same = twins(S), nfs = S.storage.filter((l) => l.kind === "nfs4").map((l) => title(l.name)).join(", ");
+      const alike = same.length ? [[`${same.join(", ")} and this node have the same host name, and NFS servers cannot tell them apart. If they use the same drive (here: ${nfs}), both can open the disk of a running machine, and its data can be damaged. A machine with its disk there may already have stopped writing, even if it seems to run: look at each one. Shut them down, give each node a host name of its own, restart the nodes, and start the machines again`]] : [];
+      const warnings = alike.concat(S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...l.warnings.map((w) => `${title(l.name)}: ${w}`), ...left(l)])));
       if (notes.dataset.key !== warnings.join()) { notes.dataset.key = warnings.join(); notes.replaceChildren(...warnings.map((w) => h("li", { class: Array.isArray(w) && "bad" }, w))); }
       list.set(S.storage);
     },

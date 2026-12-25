@@ -42,6 +42,7 @@ mod ports;
 mod arrive;
 pub mod feed;
 mod put_back;
+mod qcow2;
 mod retain;
 mod far_place;
 mod received;
@@ -51,7 +52,8 @@ mod sites;
 mod security;
 mod shared_copy;
 pub mod shared;
-mod storage;
+mod snap_rule;
+pub(crate) mod storage;
 mod template;
 #[cfg(test)]
 mod tests;
@@ -64,6 +66,7 @@ pub(crate) use import::looks_whole;
 pub use migrate::{Disks, Trip};
 pub use files::{Download, this_is_the_program};
 pub use retain::{OwnRule, Policy};
+pub use snap_rule::SnapshotRule;
 pub use storage::free_space;
 pub(crate) use storage::{aside as apart, is_volume, normal, sync_folder};
 pub use template::NewClone;
@@ -199,6 +202,8 @@ pub struct VmView {
     /// It has started before: Secure Boot and the TPM only change through their own route.
     security_fixed: bool,
     tpm_lost: bool,
+    /// Since when other nodes would start it with an old configuration or old UEFI variables, and why.
+    behind: Option<Value>,
     /// How its QEMU is confined; null while stopped.
     confinement: Option<Report>,
     /// What it gets of the node and what is not limited; null while stopped.
@@ -248,6 +253,8 @@ impl VmView {
 pub struct Snapshot {
     name: String,
     created: u64,
+    /// Made by a rule, which will delete it.
+    automatic: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,6 +291,7 @@ pub struct Manager {
     /// Held while the rules of the backups are changed.
     rules_turn: Mutex<()>,
     copy_turn: tokio::sync::Mutex<()>,
+    snaps: snap_rule::Snaps,
     /// Places to read the files inside the backups.
     readers: Arc<tokio::sync::Semaphore>,
     /// Images being converted, by name.
@@ -327,7 +335,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 fn snapshots_in(image: &Value) -> Vec<Snapshot> {
     let list = image["snapshots"].as_array().map(Vec::as_slice).unwrap_or_default();
     list.iter()
-        .map(|s| Snapshot { name: s["name"].as_str().unwrap_or_default().into(), created: s["date-sec"].as_u64().unwrap_or(0) })
+        .map(|s| Snapshot { name: s["name"].as_str().unwrap_or_default().into(), created: s["date-sec"].as_u64().unwrap_or(0), automatic: false })
         .collect()
 }
 
@@ -441,6 +449,7 @@ impl Manager {
             sites: Default::default(),
             rules_turn: Default::default(),
             copy_turn: Default::default(),
+            snaps: Default::default(),
             readers: files::readers(),
             imports: Default::default(),
             tools: Tools {
@@ -540,6 +549,7 @@ impl Manager {
             agent: entry.guest_view(),
             security_fixed: self.security_fixed(vm.id),
             tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
+            behind: self.behind(entry),
             confinement: rt.map(|r| r.confinement.unwrap_or_else(|| Report::none("Started by a version of Oxhive without confinement: shut the machine down and start it"))),
             share: entry.share_view(),
             ended: entry.ended_by_system(),
@@ -573,6 +583,7 @@ impl Manager {
             "bridge_supported": cfg!(target_os = "linux"),
             "security": self.security_support(),
             "confinement": self.tools.confine,
+            "nfs": crate::nfs::identity(),
         })
     }
 
@@ -735,6 +746,8 @@ impl Manager {
         self.leave_arrivals().await;
         self.release_guests().await;
         self.save_usage().await;
+        join_all(self.entries().iter().filter(|e| e.ha.is_marked()).map(|e| self.share_last(e))).await;
+        self.ha.closed.store(true, Ordering::SeqCst);
         for e in self.entries() {
             e.qmp.lock().await.close();
         }
@@ -1209,14 +1222,16 @@ impl Manager {
     pub async fn snapshots(&self, id: u32) -> Result<Vec<Snapshot>> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
-        if e.vm().disks.is_empty() {
+        let vm = e.vm();
+        if vm.disks.is_empty() {
             return Ok(vec![]);
         }
-        if e.runtime().is_some() {
-            return Ok(e.block_devices(1).await?.remove(0).snapshots);
-        }
-        let vm = e.vm();
-        self.disk_snapshots(&self.drive(0, self.disk_file(&vm, 0)?).await?.path).await
+        let mut all = match e.runtime() {
+            Some(_) => e.block_devices(1).await?.remove(0).snapshots,
+            None => self.disk_snapshots(&self.drive(0, self.disk_file(&vm, 0)?).await?.path).await?,
+        };
+        all.iter_mut().for_each(|s| s.automatic = snap_rule::is_automatic(&vm, &s.name));
+        Ok(all)
     }
 
     async fn snapshot_cmd(&self, flag: &str, name: &str, path: &Path) -> Result<()> {
@@ -1251,6 +1266,13 @@ impl Manager {
 
     /// For a running machine it says how its disks were caught.
     pub async fn snapshot_create(&self, id: u32, name: &str) -> Result<Option<String>> {
+        if snap_rule::is_automatic(&self.entry(id)?.vm(), name) {
+            return Err(Error::bad("That name is for the automatic snapshots, which are deleted by their rule: choose another"));
+        }
+        self.take_snapshot(id, name).await
+    }
+
+    async fn take_snapshot(&self, id: u32, name: &str) -> Result<Option<String>> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
         let disks = self.snapshot_presence(&e, name).await?;
@@ -1270,15 +1292,18 @@ impl Manager {
         if taken.is_err() {
             self.forget_security(id, name);
         }
-        taken.map(|_| rest.as_ref().map(describe_rest))
+        let held = taken?;
+        self.note_held(&e.vm(), snap_rule::Work::Take, held);
+        Ok(rest.as_ref().map(|r| if held < Duration::from_millis(100) { describe_rest(r) } else { format!("{}. The machine did not answer for {:.1} s while it was taken", describe_rest(r), held.as_secs_f64()) }))
     }
 
-    async fn snapshot_disks(&self, e: &Entry, name: &str, disks: &[(PathBuf, bool)]) -> Result<()> {
+    async fn snapshot_disks(&self, e: &Entry, name: &str, disks: &[(PathBuf, bool)]) -> Result<Duration> {
+        let begun = Instant::now();
         if e.runtime().is_some() {
             let take = |i| json!({ "type": "blockdev-snapshot-internal-sync", "data": { "device": format!("disk{i}"), "name": name } });
             let actions: Vec<_> = (0..disks.len()).map(take).collect();
             e.qmp("transaction", Some(json!({ "actions": actions }))).await?;
-            return Ok(());
+            return Ok(begun.elapsed());
         }
         for (i, (p, _)) in disks.iter().enumerate() {
             if let Err(err) = self.snapshot_cmd("-c", name, p).await {
@@ -1288,7 +1313,7 @@ impl Manager {
                 return Err(err);
             }
         }
-        Ok(())
+        Ok(Duration::ZERO)
     }
 
     /// The size in GiB of each disk or, if one of its snapshots can bring back a larger one, that one.
@@ -1341,12 +1366,16 @@ impl Manager {
         if !disks.iter().any(|(_, has)| *has) {
             return Err(Error::not_found(format!("Snapshot {name} does not exist")));
         }
+        let begun = Instant::now();
         for (i, (p, _)) in disks.iter().enumerate().filter(|(_, (_, has))| *has) {
             if e.runtime().is_some() {
                 e.qmp("blockdev-snapshot-delete-internal-sync", Some(json!({ "device": format!("disk{i}"), "name": name }))).await?;
                 continue;
             }
             self.snapshot_cmd("-d", name, p).await?;
+        }
+        if e.runtime().is_some() {
+            self.note_held(&e.vm(), snap_rule::Work::Delete, begun.elapsed());
         }
         self.forget_security(id, name);
         // Without snapshots nothing brings back the size that a disk had.

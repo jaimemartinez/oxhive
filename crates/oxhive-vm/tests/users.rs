@@ -192,7 +192,7 @@ async fn each_role_reaches_only_its_routes() {
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial") | ("POST", "/vms/{id}/trim") => "nyyy",
         ("GET", _) => "yyyy",
         ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/move/cancel") => "nnyy",
-        (_, p) if p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nnyy",
+        (_, p) if p.starts_with("/vms/{id}/snapshot-rule") || p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nnyy",
         (_, p) if p.starts_with("/vms/") => "nyyy",
         ("POST", p) if p == "/backups/{backup}/restore" || p == "/backups/{backup}/run" || p.starts_with("/backups/{backup}/trial") || p.starts_with("/backups/copy") => "nynn+",
         // The one made up belongs to nobody.

@@ -217,6 +217,12 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("DELETE", "/storage/{name}", Node(Administrator)),
     ("DELETE", "/storage/{name}/unused/{volume}", Node(Administrator)),
     ("GET", "/vms/{id}/snapshots", Vm(Viewer)),
+    ("GET", "/snapshot-rule", Need::Some(Viewer)),
+    ("PUT", "/snapshot-rule", Node(Administrator)),
+    ("POST", "/snapshot-rule/preview", Node(Administrator)),
+    ("GET", "/vms/{id}/snapshot-rule", Vm(Viewer)),
+    ("PUT", "/vms/{id}/snapshot-rule", Vm(Administrator)),
+    ("POST", "/vms/{id}/snapshot-rule/preview", Vm(Administrator)),
     ("POST", "/vms/{id}/snapshots", Vm(Operator)),
     ("DELETE", "/vms/{id}/snapshots/{name}", Vm(Operator)),
     ("POST", "/vms/{id}/snapshots/{name}/rollback", Vm(Operator)),
@@ -871,6 +877,7 @@ mod tests {
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("snapshots_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("containers.rs"), "pub fn router()", "\n}"));
         let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
         routes.sort();
