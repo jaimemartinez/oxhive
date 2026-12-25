@@ -132,6 +132,9 @@ pub struct World {
     /// Every answer arrives, and soon. Without it one in many is lost or slow even when calm, and
     /// two in a row are enough to reach a deadline.
     prompt: bool,
+    /// Its disk hangs: it is answered, but what the others write does not reach what it reads. As a leader it
+    /// can do nothing, not even say that it is there, so another one is elected.
+    behind: Option<usize>,
     /// Nodes whose module is of an earlier version.
     old: BTreeSet<usize>,
     broken: Option<Broken>,
@@ -183,6 +186,7 @@ impl World {
             ops: 0,
             calm: false,
             prompt: false,
+            behind: None,
             old: if seed % 4 == 1 && weak.is_none() { [seed as usize / 4 % n].into() } else { BTreeSet::new() },
             broken,
             weak,
@@ -285,7 +289,7 @@ impl World {
     fn apply(&mut self, n: usize, upto: u64) -> Outcome {
         let now = self.clock(n);
         let mut last = Outcome::Done;
-        if self.nodes[n].applied >= upto {
+        if self.nodes[n].applied >= upto || self.behind == Some(n) {
             return last;
         }
         let voters: BTreeSet<u64> = (1..=self.nodes.len() as u64).collect();
@@ -460,7 +464,7 @@ impl World {
     }
 
     fn commit(&mut self, op: Op, l: usize, command: Command) {
-        if self.stuck || self.leader != Some(l) || !self.majority(l) {
+        if self.stuck || self.leader != Some(l) || !self.majority(l) || self.behind == Some(l) {
             // Part of the cluster may have it, and a later leader may commit it.
             if self.rng.one_in(2) {
                 let wait = self.rng.range(500, 15_000);
@@ -960,13 +964,13 @@ impl World {
     }
 
     fn elect(&mut self) {
-        if self.leader.is_some_and(|l| !self.majority(l)) {
+        if self.leader.is_some_and(|l| !self.majority(l) || self.behind == Some(l)) {
             self.leader = None;
         }
         // Sometimes it changes for no reason.
         if self.leader.is_none() && self.rng.one_in(3) || self.rng.one_in(120) {
             let l = self.rng.range(0, self.nodes.len() as u64 - 1) as usize;
-            if self.majority(l) {
+            if self.majority(l) && self.behind != Some(l) {
                 self.leader = Some(l);
             }
         }
@@ -1527,6 +1531,66 @@ fn nothing_is_shut_down_for_a_node_that_is_found_gone_as_this_one_is_emptied() {
     assert!(kept > 0, "it never happened");
 }
 
+/// Empties the first node, which can move nothing live. How long each machine was off, how many at once, and
+/// how long it took. `meanwhile` is told which are off.
+fn emptied_by_restarts(w: &mut World, end: u64, mut meanwhile: impl FnMut(&mut World, &[u32])) -> (BTreeMap<u32, u64>, usize, u64) {
+    (w.prompt, w.hosts.get_mut(&1).unwrap().stays) = (true, true);
+    empty(w, 0);
+    let (since, mut off, mut most) = (w.t, BTreeMap::new(), 0);
+    while w.t < since + end && !(1..=MACHINES).all(|m| w.copies(m).iter().any(|n| *n != 1)) {
+        w.until(w.t + 100);
+        assert!(w.wrong.is_none(), "{:?}", w.wrong);
+        let now: Vec<u32> = (1..=MACHINES).filter(|m| w.copies(*m).is_empty()).collect();
+        now.iter().for_each(|m| *off.entry(*m).or_insert(0) += 100);
+        most = most.max(now.len());
+        meanwhile(w, &now);
+    }
+    println!("emptied in {} ms, {most} off at once at most, each one for {off:?}", w.t - since);
+    (off, most, w.t - since)
+}
+
+/// The last one to leave is the first one to start: they go one by one, so none that is off waits for one that
+/// still runs.
+#[test]
+fn each_one_is_off_for_seconds_while_its_node_is_emptied() {
+    let (off, most, took) = emptied_by_restarts(&mut quiet(), 200_000, |_, _| {});
+    assert!(off.len() == MACHINES as usize && off.values().all(|t| *t < 8_000) && most == 1 && took < 100_000, "{off:?} {most} {took}");
+}
+
+/// The first one fails to start where it was sent, or has nowhere to start once it is off: the others leave all
+/// the same, and one by one.
+#[test]
+fn one_that_does_not_start_does_not_stop_the_emptying() {
+    for nowhere in [false, true] {
+        let mut w = quiet();
+        let mut first = None;
+        let (off, most, took) = emptied_by_restarts(&mut w, 400_000, |w, now| {
+            if first.is_none() && let Some(id) = now.first() {
+                let to = w.record(*id).target.unwrap();
+                first = Some(*id);
+                if nowhere {
+                    w.hosts.values_mut().for_each(|h| drop(h.cannot.insert(*id, "its disk is not reachable".into())));
+                } else {
+                    w.hosts.get_mut(&to).unwrap().broken = true;
+                }
+            } else if first.is_some_and(|id| !now.contains(&id)) {
+                // Only that one failed.
+                w.hosts.values_mut().for_each(|h| h.broken = false);
+            }
+        });
+        let first = first.unwrap();
+        assert!((1..=MACHINES).filter(|m| *m != first).all(|m| off[&m] < 8_000 && w.copies(m) != [1] && w.copies(m).len() == 1), "{off:?}");
+        if nowhere {
+            assert!(most == 2 && w.copies(first).is_empty(), "{most} {off:?}");
+            w.hosts.values_mut().for_each(|h| h.cannot.clear());
+            w.until(w.t + 60_000);
+            assert!(w.copies(first).len() == 1 && w.copies(first) != [1], "{:?}", w.record(first));
+        } else {
+            assert!(most == 1 && off[&first] < 20_000 && took < 120_000, "{most} {off:?} {took}");
+        }
+    }
+}
+
 /// It could not start where it was sent, and a person takes its protection away, or switches it off, before its
 /// node has taken it back.
 #[test]
@@ -1944,6 +2008,190 @@ fn a_node_in_maintenance_does_not_take_itself_for_gone() {
     assert!(w.wrong.is_none() && (1..=MACHINES).all(|m| w.copies(m) == [1] && w.record(m).target == Some(1)), "{:?}", w.wrong);
 }
 
+fn others_coordinate(n: usize, say: &Say) -> bool {
+    n != 4 && matches!(say, Say::Acquire { lease, .. } | Say::Renew { lease, .. } if lease == COORDINATOR)
+}
+
+/// The fifth node returns after a cut and is made coordinator before it has read what it missed.
+fn returns_behind(mut w: World, weak: Option<Weak>) -> World {
+    w.prompt = true;
+    w.nodes[4].ha.as_mut().unwrap().weak = weak;
+    w.leader = Some(0);
+    w.sides[4] = 1;
+    w.without(w.t + 40_000, others_coordinate);
+    (w.sides[4], w.behind) = (0, Some(4));
+    w
+}
+
+#[test]
+fn a_node_that_returns_reads_before_it_decides() {
+    let story = |weak: Option<Weak>| {
+        let (mut w, mut taken) = (returns_behind(quiet(), weak), false);
+        let mut watch = |w: &mut World, end: u64| {
+            while w.t < end {
+                w.without(w.t + 1, others_coordinate);
+                taken |= (1..=MACHINES).any(|m| w.record(m).target != Some(1) || w.copies(m) != [1]);
+            }
+        };
+        let end = w.t + 5_000;
+        watch(&mut w, end);
+        assert!(w.nodes[4].ha.as_ref().unwrap().holding(w.clock(4)).iter().any(|(l, _)| l == COORDINATOR), "it proves nothing");
+        w.behind = None;
+        watch(&mut w, end + 20_000);
+        (w, taken)
+    };
+    assert!(story(Some(Weak::CoordinateBeforeReading)).1, "without the rule it should take them");
+    let (mut w, taken) = story(None);
+    assert!(!taken && w.wrong.is_none(), "{:?}", w.wrong);
+    // Once it has read, it does decide.
+    w.leader = Some(1);
+    w.crash(0);
+    w.without(w.t + 90_000, others_coordinate);
+    assert!((1..=MACHINES).all(|m| w.copies(m).len() == 1 && w.copies(m) != [1]), "{:?}", w.wrong);
+}
+
+/// It catches up some seconds after a cut that was longer than what it takes to say that it reads nothing.
+#[test]
+fn a_node_that_returns_is_not_taken_for_one_that_reads_nothing() {
+    let mut w = returns_behind(quiet(), None);
+    let end = w.t + 60_000;
+    let (reads, mut back) = (w.t + 10_000, false);
+    while w.t < end {
+        if w.t >= reads {
+            w.behind = None;
+        }
+        w.until(w.t + 1);
+        let ha = w.nodes[4].ha.as_ref().unwrap();
+        assert!(!ha.reads_nothing(), "{} ms after it returned", w.t + 60_000 - end);
+        back |= w.t < reads && ha.alive(5, w.clock(4));
+        assert!(!w.nodes[0].data.leases.contains_key(&crate::model::deaf_key(5)));
+    }
+    assert!(back && w.wrong.is_none(), "it proves nothing: {:?}", w.wrong);
+    // And one that does not catch up is.
+    let mut w = returns_behind(quiet(), None);
+    w.until(w.t + 40_000);
+    assert!(w.nodes[4].ha.as_ref().unwrap().reads_nothing());
+}
+
+/// The coordinator reads nothing new, since it was made it or from some time later.
+#[test]
+fn a_coordinator_that_does_not_catch_up_leaves_it_to_another() {
+    let story = |weak: Option<Weak>, later: bool| {
+        let mut w = returns_behind(quiet(), weak);
+        if later {
+            w.behind = None;
+            w.without(w.t + 30_000, others_coordinate);
+            w.behind = Some(4);
+        }
+        w.without(w.t + 5_000, others_coordinate);
+        w.until(w.t + 90_000);
+        assert!(w.wrong.is_none(), "{:?}", w.wrong);
+        (0..4).any(|n| w.nodes[n].ha.as_ref().unwrap().holding(w.clock(n)).iter().any(|(l, _)| l == COORDINATOR))
+    };
+    for later in [false, true] {
+        assert!(!story(Some(Weak::CoordinatorForEver), later), "it proves nothing");
+        assert!(story(None, later), "{later}");
+    }
+}
+
+/// A node renews its lease and reads nothing new, and it is given machines. It reads again at any moment.
+#[test]
+fn what_a_node_does_not_take_goes_to_another() {
+    let story = |weak: Option<Weak>, reads: Option<u64>| {
+        let mut w = quiet();
+        w.nodes.iter_mut().for_each(|n| n.ha.as_mut().unwrap().weak = weak);
+        w.leader = Some(1);
+        let fifth = |n: usize, say: &Say| n == 4 && matches!(say, Say::Acquire { lease, .. } | Say::Renew { lease, .. } if lease == COORDINATOR);
+        w.without(w.t + 60_000, fifth);
+        w.behind = Some(4);
+        w.without(w.t + 5_000, fifth);
+        w.crash(0);
+        let (from, mut given) = (w.t, false);
+        while w.t < from + 300_000 {
+            if reads.is_some_and(|r| w.t >= from + r) {
+                w.behind = None;
+            }
+            w.without(w.t + 1, fifth);
+            given |= (1..=MACHINES).any(|m| w.record(m).target == Some(5));
+            assert!((1..=MACHINES).all(|m| w.copies(m).len() < 2) && w.wrong.is_none(), "{reads:?} {:?}", w.wrong);
+        }
+        // One that says it is given nothing. An earlier version does not say it.
+        assert_eq!(given, weak.is_some(), "{weak:?} {reads:?}");
+        (1..=MACHINES).filter(|m| w.copies(*m).is_empty()).count()
+    };
+    assert!(story(Some(Weak::WaitForEver), None) > 0, "it proves nothing");
+    assert_eq!((story(None, None), story(Some(Weak::SayNothing), None)), (0, 0));
+    // Also just before and after it is given to another.
+    for reads in (110_000..150_000).step_by(970) {
+        assert_eq!(story(Some(Weak::SayNothing), Some(reads)), 0, "{reads}");
+    }
+}
+
+/// A node has read nothing new for a while when another one dies.
+#[test]
+fn a_node_that_says_that_it_reads_nothing_is_given_nothing() {
+    let story = |weak: Option<Weak>| {
+        let mut w = quiet();
+        w.prompt = true;
+        w.nodes.iter_mut().for_each(|n| n.ha.as_mut().unwrap().weak = weak);
+        w.leader = Some(1);
+        let fifth = |n: usize, say: &Say| n == 4 && matches!(say, Say::Acquire { lease, .. } | Say::Renew { lease, .. } if lease == COORDINATOR);
+        w.without(w.t + 60_000, fifth);
+        w.behind = Some(4);
+        w.without(w.t + 30_000, fifth);
+        w.crash(0);
+        let (from, mut given, mut back) = (w.t, false, None);
+        while w.t < from + 200_000 {
+            w.without(w.t + 1, fifth);
+            given |= (1..=MACHINES).any(|m| w.record(m).target == Some(5));
+            assert!((1..=MACHINES).all(|m| w.copies(m).len() < 2) && w.wrong.is_none(), "{:?}", w.wrong);
+            back = back.or((1..=MACHINES).all(|m| w.copies(m).len() == 1).then_some(w.t - from));
+        }
+        // It reads again, and receives machines as before.
+        w.behind = None;
+        w.without(w.t + 90_000, fifth);
+        assert!(w.nodes[1].ha.as_ref().unwrap().stable(5, w.clock(1)).is_ok());
+        println!("all back after {back:?}, given to the one that reads nothing: {given}");
+        (given, back)
+    };
+    assert!(story(Some(Weak::SayNothing)).0, "it proves nothing");
+    let (given, back) = story(None);
+    assert!(!given && back.is_some_and(|t| t < 60_000), "{back:?}");
+}
+
+/// The node where they run reads nothing new, and one of them stops there.
+#[test]
+fn one_that_stops_where_nothing_is_read_starts_on_another_node() {
+    let story = |weak: Option<Weak>, after: u64| {
+        let mut w = quiet();
+        w.prompt = true;
+        w.nodes.iter_mut().for_each(|n| n.ha.as_mut().unwrap().weak = weak);
+        w.leader = Some(1);
+        let first = |n: usize, say: &Say| n == 0 && matches!(say, Say::Acquire { lease, .. } | Say::Renew { lease, .. } if lease == COORDINATOR);
+        w.without(w.t + 60_000, first);
+        w.behind = Some(0);
+        w.without(w.t + after, first);
+        w.hosts.get_mut(&1).unwrap().machines.get_mut(&1).unwrap().state = State::Off { why: Off::Crashed };
+        let from = w.t;
+        let mut back = None;
+        while w.t < from + 240_000 {
+            if w.t >= from + 200_000 {
+                w.behind = None;
+            }
+            w.without(w.t + 1, first);
+            assert!((2..=MACHINES).all(|m| w.copies(m) == [1]) && w.copies(1).len() < 2 && w.wrong.is_none(), "{after} {:?}", w.wrong);
+            back = back.or((!w.copies(1).is_empty()).then_some(w.t - from));
+        }
+        (back, w.copies(1))
+    };
+    assert!(story(Some(Weak::WaitForEver), 5_000).0.is_none_or(|t| t >= 200_000), "it proves nothing");
+    for after in [5_000, 30_000, 90_000] {
+        let (back, on) = story(None, after);
+        println!("reads nothing for {after} ms, one stops: it is back after {back:?} on {on:?}");
+        assert!(back.is_some_and(|t| t < 100_000) && on.len() == 1 && on != [1], "{after}: {back:?} {on:?}");
+    }
+}
+
 /// Two renewals in a row of every lease of a node are lost, without anybody telling it, in a cluster that
 /// answers soon.
 #[test]
@@ -2094,8 +2342,17 @@ fn two_believe_it_is_theirs(weak: Option<Weak>) -> World {
     w.without(w.t + 20_000, |n, say| blind(n, say) || n == 1 && lease(say));
     assert!(w.copies(id) == [1] && !w.nodes[0].data.records.contains_key(&machine_key(id)));
     assert!(!w.nodes[0].data.leases.contains_key(&machine_key(id)));
-    // Now it gets the lease, which nobody has, once it is tired of waiting for the last request.
     let since = w.t;
+    if weak.is_none() {
+        let mut asked = false;
+        w.without(since + 30_000, |n, say| {
+            asked |= n == 1 && lease(say);
+            blind(n, say)
+        });
+        assert!(!asked, "it reads nothing, and asks for it");
+        return w;
+    }
+    // Now it gets the lease, which nobody has, once it is tired of waiting for the last request.
     while w.nodes[0].data.leases.get(&machine_key(id)).is_none_or(|l| l.node != 2) {
         w.without(w.t + 100, blind);
         assert!(w.t < since + 15_000, "it does not get it");
@@ -2106,7 +2363,9 @@ fn two_believe_it_is_theirs(weak: Option<Weak>) -> World {
 
 #[test]
 fn a_lease_without_its_claim_starts_nothing() {
-    let mut w = two_believe_it_is_theirs(None);
+    assert_eq!(two_believe_it_is_theirs(None).copies(MACHINES), [1]);
+    // One of an earlier version does ask for it, and gets it.
+    let mut w = two_believe_it_is_theirs(Some(Weak::WaitForEver));
     assert_eq!(w.copies(MACHINES), [1]);
     w.until(w.t + 60_000);
     // Without a record nobody renews it, and it ends by itself.

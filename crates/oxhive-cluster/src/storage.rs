@@ -96,6 +96,11 @@ impl LogStore {
     pub fn pace(&self) -> Arc<Pace> {
         self.disk.pace.clone()
     }
+
+    /// No other write ends until what it returns is dropped, as with a disk that hangs.
+    pub(crate) fn hold(&self) -> io::Result<WriteTransaction> {
+        self.disk.db.begin_write().map_err(err)
+    }
 }
 
 impl RaftLogReader<Types> for LogStore {

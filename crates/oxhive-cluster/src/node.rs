@@ -150,6 +150,7 @@ pub struct Node {
     transport: Arc<dyn Transport>,
     settings: Settings,
     pace: Arc<Pace>,
+    log: storage::LogStore,
     /// Limits for the question of who leads and for each write.
     probes: Limit,
     writes: Limit,
@@ -187,7 +188,7 @@ impl Node {
             ..Default::default()
         };
         let config = Arc::new(config.validate()?);
-        let (view, pace) = (machine.view.clone(), log.pace());
+        let (view, pace, store) = (machine.view.clone(), log.pace(), log.clone());
         let (writes, probes) = (Limit::new(a.limit, a.limit * 8 / 5), Limit::new(a.election.0, a.election.0 * 3));
         let raft_transport = RaftTransport { id: identity.id, transport: transport.clone(), pace: pace.clone(), votes: writes.max() };
         let raft = Raft::new(identity.id, config, raft_transport, log, machine).await?;
@@ -201,6 +202,7 @@ impl Node {
             transport,
             settings: a,
             pace,
+            log: store,
             probes,
             writes,
             unsaved: Default::default(),
@@ -247,6 +249,12 @@ impl Node {
 
     pub fn has_quorum(&self) -> bool {
         self.quorum.lock().unwrap().ok
+    }
+
+    /// For the tests: its disk hangs until what it returns is dropped.
+    #[doc(hidden)]
+    pub fn hang_disk(&self) -> std::io::Result<impl Send + use<>> {
+        self.log.hold()
     }
 
     pub async fn close(&self) {

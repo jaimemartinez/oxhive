@@ -17,6 +17,11 @@ pub fn maintenance_key(id: u64) -> String {
 /// Lease of the node that decides where machines go.
 pub const COORDINATOR: &str = "ha-coordinator";
 
+/// The lease with which a node says that it reads nothing new. A record would need to be read first, and would stay.
+pub fn deaf_key(id: u64) -> String {
+    format!("ha-deaf-{id}")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Wanted {
