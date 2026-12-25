@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::net::{IpAddr, SocketAddr};
@@ -553,7 +553,7 @@ pub async fn export(State(app): State<App>, Query(f): Query<Filter>) -> Result<R
         });
         let _ = tx.blocking_send(done.map(|()| part).map_err(std::io::Error::other));
     });
-    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))));
+    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))).fuse());
     Ok(([(header::CONTENT_TYPE, mime), (header::CONTENT_DISPOSITION, name)], body).into_response())
 }
 
