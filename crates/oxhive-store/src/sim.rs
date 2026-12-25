@@ -394,6 +394,32 @@ impl Disk for SimDisk {
 
 pub type ActorId = usize;
 
+/// What a replica is asked to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Moment {
+    /// Another writer takes the volume.
+    Take,
+    Seal,
+    /// It is given what it lacks.
+    Rebuild,
+    /// It gives what it has, to a guest or for another one that lacks it.
+    Read,
+    Write,
+}
+
+impl Moment {
+    fn of(req: &Request) -> Option<Self> {
+        Some(match req {
+            Request::Prepare { .. } => Self::Take,
+            Request::Seal { .. } => Self::Seal,
+            Request::Write { joining: true, .. } => Self::Rebuild,
+            Request::Read { .. } => Self::Read,
+            Request::Write { .. } => Self::Write,
+            _ => return None,
+        })
+    }
+}
+
 /// Events scheduled before starting.
 #[derive(Clone, Debug)]
 pub enum Chaos {
@@ -405,10 +431,20 @@ pub enum Chaos {
     PowerCutAll,
     /// Disk fault n operations from now.
     DiskFault(NodeId, u64, Fault),
+    /// The same, but from the next request of that kind that the replica gets.
+    FaultAt(NodeId, Moment, u64, Fault),
+    /// Percentage of openings that fail too.
+    Rough(u64),
     /// Flips a random bit in the files of a replica.
     Flip(NodeId),
+    /// The same in the last records that it wrote, where damage resembles a write that never ended.
+    FlipEnd(NodeId),
     /// Swaps the disk for an empty one, formatted as a replacement.
     Replace(NodeId),
+    /// The service of a node stops without ending: nothing is lost, not even what others send to it,
+    /// and all of it goes on at `Wake`. With the writer that lives in it, if there is one.
+    Hang(NodeId, Option<ActorId>),
+    Wake(NodeId),
     /// End of trouble: perfect network and all replicas running.
     Settle,
 }
@@ -439,6 +475,9 @@ struct Node {
     engine: Config,
     replica: Option<Replica>,
     restarting: bool,
+    waiting: Vec<(Moment, u64, Fault)>,
+    /// Bits were flipped in its disk, or it was replaced.
+    hurt: bool,
 }
 
 #[derive(Default)]
@@ -458,6 +497,7 @@ pub struct Stats {
     pub messages: u64,
     pub dropped: u64,
     pub replaced: u64,
+    pub hangs: u64,
     /// Opens that detected damage.
     pub corrupt_opens: u64,
     /// Digest of everything that happened, to check that it repeats exactly.
@@ -472,11 +512,16 @@ struct World {
     nodes: BTreeMap<NodeId, Node>,
     actors: Vec<Actor>,
     blocked: BTreeSet<(ActorId, NodeId)>,
+    /// The writer that hangs with each node, and what waits there.
+    hung: BTreeMap<NodeId, (Option<ActorId>, Vec<Event>)>,
     net: NetConfig,
     turn: Option<ActorId>,
     settled: bool,
+    rough: u64,
     rng: Rng,
     stats: Stats,
+    /// A replica that nothing had damaged and said that it was.
+    wronged: Option<String>,
 }
 
 /// Network with a virtual clock. Writers are threads, but only one advances at a time and
@@ -494,7 +539,7 @@ pub struct SimEndpoint {
 
 impl SimNet {
     pub fn new(seed: u64, net: NetConfig, disks: BTreeMap<NodeId, SimDisk>, engine: Config, actors: usize) -> Self {
-        let nodes = disks.into_iter().map(|(n, disk)| (n, Node { disk, engine, replica: None, restarting: false })).collect();
+        let nodes = disks.into_iter().map(|(n, disk)| (n, Node { disk, engine, replica: None, restarting: false, waiting: Vec::new(), hurt: false })).collect();
         let mut w = World {
             now: 0,
             seq: 0,
@@ -503,11 +548,14 @@ impl SimNet {
             nodes,
             actors: (0..actors).map(|_| Actor { wake: Some(0), only_time: true, ..Actor::default() }).collect(),
             blocked: BTreeSet::new(),
+            hung: BTreeMap::new(),
             net,
             turn: None,
             settled: false,
+            rough: 15,
             rng: Rng(seed),
             stats: Stats::default(),
+            wronged: None,
         };
         for n in w.nodes.keys().copied().collect::<Vec<_>>() {
             w.start(n);
@@ -523,6 +571,10 @@ impl SimNet {
 
     pub fn schedule(&self, at: Duration, what: Chaos) {
         self.lock().push(at.as_micros() as u64, Event::Chaos(what));
+    }
+
+    pub fn wronged(&self) -> Option<String> {
+        self.lock().wronged.clone()
     }
 
     pub fn stats(&self) -> Stats {
@@ -565,11 +617,12 @@ impl World {
             if self.actors.iter().all(|a| a.done) {
                 return None;
             }
-            let ready = |a: &Actor| !a.done && ((!a.only_time && !a.inbox.is_empty()) || a.wake.is_some_and(|t| t <= self.now));
-            if let Some(i) = self.actors.iter().position(ready) {
+            let hung: BTreeSet<ActorId> = self.hung.values().filter_map(|h| h.0).collect();
+            let ready = |(i, a): (usize, &Actor)| !a.done && !hung.contains(&i) && ((!a.only_time && !a.inbox.is_empty()) || a.wake.is_some_and(|t| t <= self.now));
+            if let Some(i) = self.actors.iter().enumerate().position(ready) {
                 return Some(i);
             }
-            let wake = self.actors.iter().filter(|a| !a.done).filter_map(|a| a.wake).min();
+            let wake = self.actors.iter().enumerate().filter(|(i, a)| !a.done && !hung.contains(i)).filter_map(|(_, a)| a.wake).min();
             match self.queue.first_key_value().map(|(k, _)| *k) {
                 Some(k) if wake.is_none_or(|w| k.0 <= w) => {
                     self.now = self.now.max(k.0);
@@ -588,8 +641,16 @@ impl World {
                 if self.blocked.contains(&(actor, node)) {
                     return;
                 }
+                if let Some((_, waiting)) = self.hung.get_mut(&node) {
+                    return waiting.push(Event::Request { actor, node, id, lease, req });
+                }
                 let n = self.nodes.get_mut(&node).expect("exists");
                 let Some(r) = &mut n.replica else { return };
+                if !self.settled && let Some(i) = n.waiting.iter().position(|w| Some(w.0) == Moment::of(&req)) {
+                    let (_, ops, fault) = n.waiting.remove(i);
+                    self.stats.disk_faults += 1;
+                    n.disk.fail_in(ops, fault);
+                }
                 let resp = r.handle(lease, req);
                 let failed = r.engine.failure().is_some();
                 if n.disk.dead() {
@@ -635,7 +696,7 @@ impl World {
     fn start(&mut self, node: NodeId) {
         self.note(node as u64);
         // Sometimes startup fails too.
-        let trouble = !self.settled && self.now > 0 && self.rng.chance(15);
+        let trouble = !self.settled && self.now > 0 && self.rng.chance(self.rough);
         let (at, fault) = (self.rng.below(30), if self.rng.chance(70) { Fault::Cut } else { Fault::Error });
         let n = self.nodes.get_mut(&node).expect("exists");
         if trouble {
@@ -644,6 +705,9 @@ impl World {
         match Engine::open(Box::new(n.disk.clone()), n.engine) {
             Ok(e) => {
                 self.stats.corrupt_opens += !e.report().corruption.is_empty() as u64;
+                if !n.hurt && self.wronged.is_none() && (e.suspicion() > 0 || !e.report().corruption.is_empty()) {
+                    self.wronged = Some(format!("replica {node} says that it is damaged and nothing damaged it: {}", e.report().corruption.join("; ")));
+                }
                 n.replica = Some(Replica::new(e));
             }
             // A flipped bit in the only header leaves the directory unformatted.
@@ -664,6 +728,7 @@ impl World {
         let n = self.nodes.get_mut(&node).expect("exists");
         n.disk = disk;
         n.replica = None;
+        n.hurt = true;
         self.restart_later(node, false);
     }
 
@@ -679,7 +744,10 @@ impl World {
                 self.stats.disk_faults += 1;
                 self.nodes[&n].disk.fail_in(ops, f);
             }
+            Chaos::FaultAt(n, moment, ops, f) => self.nodes.get_mut(&n).expect("exists").waiting.push((moment, ops, f)),
+            Chaos::Rough(percent) => self.rough = percent,
             Chaos::Flip(n) => {
+                self.nodes.get_mut(&n).expect("exists").hurt = true;
                 let disk = &self.nodes[&n].disk;
                 let files: Vec<_> = disk.files().into_iter().filter(|f| f.1 > 0).collect();
                 if !files.is_empty() {
@@ -688,7 +756,25 @@ impl World {
                     disk.flip(name, self.rng.below(*len as u64) as usize, self.rng.below(8) as u8);
                 }
             }
+            Chaos::FlipEnd(n) => {
+                self.nodes.get_mut(&n).expect("exists").hurt = true;
+                let disk = &self.nodes[&n].disk;
+                if self.rng.chance(25) && let Some((name, _)) = disk.files().into_iter().find(|f| f.0 == "marks" && f.1 == 12288) {
+                    self.stats.flips += 1;
+                    let at = 4096 * (1 + self.rng.below(2)) + self.rng.below(128);
+                    disk.flip(&name, at as usize, self.rng.below(8) as u8);
+                } else if let Some((name, len)) = disk.files().into_iter().rfind(|f| f.1 > 0) {
+                    self.stats.flips += 1;
+                    disk.flip(&name, len - 1 - self.rng.below(len.min(512) as u64) as usize, self.rng.below(8) as u8);
+                }
+            }
+            Chaos::Hang(n, actor) => {
+                self.stats.hangs += 1;
+                self.hung.entry(n).or_insert((actor, Vec::new()));
+            }
+            Chaos::Wake(n) => self.wake(n),
             Chaos::Settle => {
+                self.hung.keys().copied().collect::<Vec<_>>().into_iter().for_each(|n| self.wake(n));
                 self.settled = true;
                 self.net = NetConfig::PERFECT;
                 self.blocked.clear();
@@ -701,6 +787,11 @@ impl World {
                 }
             }
         }
+    }
+
+    fn wake(&mut self, n: NodeId) {
+        let waiting = self.hung.remove(&n).map(|h| h.1).unwrap_or_default();
+        waiting.into_iter().for_each(|e| self.push(self.now, e));
     }
 
     fn power_off(&mut self, n: NodeId) {

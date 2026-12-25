@@ -20,7 +20,6 @@ pub mod directory_api;
 pub mod error;
 mod groups;
 pub mod guard;
-mod folders_api;
 mod ha_api;
 pub mod https_api;
 mod downloads;

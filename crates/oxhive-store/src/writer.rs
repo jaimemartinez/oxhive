@@ -1,17 +1,30 @@
-//! The single writer of a volume. Protocol and invariants R1 to R4 are in the README.
+//! The single writer of a volume. Protocol and invariants R1 to R5 are in the README.
+//!
+//! What the guest asks for waits for its answers. Repairs never do: `tick` sends at most one request
+//! to each replica and goes on when the answer comes, so a slow one holds up nobody.
 
-use crate::proto::{Item, Lease, NodeId, Request, Response, Standing, Transport};
-use crate::replica::MAX_ITEMS;
+use crate::proto::{Found, Item, Lease, NodeId, Request, Response, Standing, Transport};
+use crate::replica::{MAX_EMPTY, MAX_ITEMS};
 use crate::{BLOCK, Key};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Unanswered requests to remember, in case the answer arrives late.
 const MAX_IN_FLIGHT: usize = 4096;
 /// Blocks per repair step.
 const SYNC_BATCH: usize = 16;
-const _: () = assert!(SYNC_BATCH <= MAX_ITEMS);
+/// Missing blocks looked at in each repair step.
+const SYNC_LOOK: usize = 512;
+const _: () = assert!(SYNC_BATCH <= MAX_ITEMS && SYNC_LOOK <= MAX_EMPTY);
+/// The low bits of an epoch are for the writer that holds it: with a witness, it moves on to the
+/// next one to leave a replica behind. So whoever grants epochs has to do it in these steps.
+pub const EPOCH_STEP: u64 = 1 << 16;
+/// In the version of what is written once more than half of the replicas have sealed the epoch.
+/// Whoever takes over later always meets one of those. If none of them knows of that epoch, one has
+/// forgotten it. Older stores do not have it.
+const SERVED: u64 = 1 << 62;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -22,15 +35,40 @@ pub struct Config {
     pub epoch: u64,
     /// Random on every start (`oxhive_store::random`).
     pub nonce: u64,
+    /// Epoch of whoever decides where the machine runs, if anybody does.
+    pub guard: Option<u64>,
     pub nodes: BTreeSet<NodeId>,
+    /// One of `nodes` that votes but keeps no data.
+    pub witness: Option<NodeId>,
+    /// The one in this same computer, which is asked first.
+    pub near: Option<NodeId>,
     /// Deadline of each operation.
     pub timeout: Duration,
     /// Time without an answer before a request is resent.
     pub retry: Duration,
-    /// Repair and scrub limit, in bytes per second.
-    pub repair_rate: u64,
+    /// How often each replica is asked whether it is still with us, and scrubbed.
+    pub beat: Duration,
+    /// Limit for repairs and scrubs, which several volumes can share.
+    pub repair: Arc<Throttle>,
     /// Bytes each replica scrubs per step; 0 disables it.
     pub scrub: u64,
+    /// Somebody decided to go on without what was forgotten before this epoch.
+    pub forgiven: u64,
+    /// For a machine that has had it since this epoch: refused if another node has used it later.
+    pub since: Option<u64>,
+}
+
+/// The node that an epoch was granted to.
+pub fn granted_to(epoch: u64) -> NodeId {
+    ((epoch / EPOCH_STEP) & 0xff) as NodeId
+}
+
+/// Whether a seal says that a node other than `me` has had the disk since `since`. Whoever has it has sealed
+/// more than half of the replicas with an epoch above all that it found, so it does not depend on the clocks.
+/// With fewer nothing has been confirmed to its machine, see `is_serving`, and nothing will be: those that
+/// have promised to `me` accept no more seals of it. With one it may have had it, as not all are always seen.
+pub fn another_had_it(sealed: u64, since: u64, me: NodeId) -> bool {
+    sealed >= since && granted_to(sealed) != me
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,10 +77,15 @@ pub enum Error {
     Fenced(u64),
     /// There is no majority. Nothing was done.
     NoQuorum(String),
-    /// The write reached some replica but not a majority: it may end up applied or not.
+    /// The write reached some replica but not enough: it may end up applied or not.
     Unconfirmed,
+    /// The same, because there is no room for it.
+    NoSpace,
     /// No reachable replica holds the latest version intact.
     Unreadable(u64),
+    /// This replica holds what was confirmed, and those that have to know of it do not. Going on
+    /// would lose it.
+    Forgotten(NodeId),
     Invalid(String),
 }
 
@@ -52,7 +95,9 @@ impl fmt::Display for Error {
             Self::Fenced(e) => write!(f, "another writer has taken the volume (epoch {e})"),
             Self::NoQuorum(e) => write!(f, "no majority of replicas: {e}"),
             Self::Unconfirmed => write!(f, "write not confirmed: it may end up applied or not"),
+            Self::NoSpace => write!(f, "no space left in the replicas"),
             Self::Unreadable(b) => write!(f, "no reachable replica has valid data for block {b}"),
+            Self::Forgotten(n) => write!(f, "replica {n} holds newer data that may have been confirmed, and the others have forgotten it"),
             Self::Invalid(e) => write!(f, "invalid request: {e}"),
         }
     }
@@ -74,23 +119,111 @@ pub enum Health {
 pub struct Status {
     pub health: Health,
     pub explanation: String,
+    /// Replicas that can still fail without losing anything or stopping.
+    pub spare: usize,
+    /// Blocks whose data no replica at hand has.
+    pub holes: usize,
+    pub replicas: BTreeMap<NodeId, Standby>,
+    /// The replica that holds what the others have forgotten: see `Error::Forgotten`.
+    pub forgotten: Option<NodeId>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// How a replica is doing.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Standby {
+    /// It counts for confirming writes.
+    pub current: bool,
+    /// Blocks it still has to receive; none if it is not known.
+    pub missing: Option<usize>,
+    pub trouble: Option<String>,
+}
+
 enum State {
     Out,
-    /// Catching up. Carries the standing it declared when promising.
-    Joining(Standing),
+    /// Telling what it holds: its standing, what it said so far and from where to go on.
+    Listing(Standing, Inventory, u64),
+    /// Catching up. If it has been asked to seal, it may have done it even if we do not know.
+    Joining(Standing, bool),
     /// Has sealed the epoch: its confirmations count.
-    In,
+    In(Standing),
+}
+
+/// What a replica is doing for its own repair.
+#[derive(Clone, Copy)]
+enum Work {
+    Prepare,
+    List,
+    /// Another one reads what this one is missing.
+    Fetch,
+    /// The same for what has to be covered.
+    Cover,
+    Fill,
+    Seal,
+    Beat,
+    Scrub,
+}
+
+struct Job {
+    id: u64,
+    work: Work,
+    /// Who has to answer.
+    from: NodeId,
+    req: Request,
+    sent: Duration,
+    resend: Duration,
 }
 
 struct Peer {
     state: State,
     /// Blocks whose latest version it is not known to hold, and whether it at least knows so.
     missing: BTreeMap<u64, bool>,
+    /// Blocks where it holds an unconfirmed write of an earlier epoch, newer than what was decided.
+    cover: BTreeMap<u64, Key>,
     /// Why it is not being counted on right now.
     trouble: Option<String>,
+    job: Option<Job>,
+    /// Not to be bothered before.
+    rest: Duration,
+    /// When the last beat that it answered well was sent, and when to send another.
+    beat: Duration,
+    due: Duration,
+    promised: Duration,
+    /// Where to go on looking in `missing`, and whether nothing was found since the beginning.
+    cursor: u64,
+    barren: bool,
+}
+
+impl Peer {
+    fn new() -> Self {
+        let zero = Duration::ZERO;
+        Self {
+            state: State::Out,
+            missing: BTreeMap::new(),
+            cover: BTreeMap::new(),
+            trouble: Some("is not contacted yet".into()),
+            job: None,
+            rest: zero,
+            beat: zero,
+            due: zero,
+            promised: zero,
+            cursor: 0,
+            barren: false,
+        }
+    }
+
+    fn is_in(&self) -> bool {
+        matches!(self.state, State::In(_))
+    }
+
+    /// Whether what it holds is known.
+    fn known(&self) -> bool {
+        matches!(self.state, State::In(_) | State::Joining(..))
+    }
+
+    /// Whether it may have sealed the epoch.
+    fn may_be_in(&self) -> bool {
+        matches!(self.state, State::In(_) | State::Joining(_, true))
+    }
 }
 
 /// Outcome of a maintenance step.
@@ -113,27 +246,38 @@ pub struct Writer<T> {
     cfg: Config,
     /// Latest version of each written block. Absent ones are zeros.
     map: BTreeMap<u64, Key>,
-    /// Data of versions not yet known to be on a majority.
+    /// Data of versions not yet known to be safe.
     pending: BTreeMap<u64, Vec<u8>>,
     peers: BTreeMap<NodeId, Peer>,
     /// Requests sent: replica and versions they carried.
     in_flight: BTreeMap<u64, (NodeId, Sent)>,
     next_id: u64,
     version: u64,
+    /// The version at two moments, the first one at least `retry` * 4 ago: what came later may still
+    /// be on its way to the slowest replica.
+    marks: [(Duration, u64); 2],
     fenced: Option<u64>,
     /// `map` is already the starting state of the epoch. It is never decided again.
     decided: bool,
-    bucket: Bucket,
-    scrub_turn: usize,
-    retry_marked: usize,
+    /// The epoch granted, and the seal on which the starting state was decided.
+    base: u64,
+    sealed: u64,
+    forgotten: Option<NodeId>,
+    /// With a witness, a replica that may have sealed this epoch was given up: nothing is confirmed
+    /// until the others have moved on to another.
+    outdated: bool,
+    started: Duration,
+    changes: u64,
 }
 
 impl<T: Transport> Writer<T> {
     pub fn new(net: T, cfg: Config) -> Self {
-        let peer = || Peer { state: State::Out, missing: BTreeMap::new(), trouble: Some("is not contacted yet".into()) };
         Self {
-            peers: cfg.nodes.iter().map(|n| (*n, peer())).collect(),
-            bucket: Bucket { rate: cfg.repair_rate.max(1), tokens: 0.0, last: net.now() },
+            peers: cfg.nodes.iter().map(|n| (*n, Peer::new())).collect(),
+            started: net.now(),
+            base: cfg.epoch,
+            sealed: 0,
+            forgotten: None,
             net,
             cfg,
             map: BTreeMap::new(),
@@ -141,10 +285,11 @@ impl<T: Transport> Writer<T> {
             in_flight: BTreeMap::new(),
             next_id: 0,
             version: 0,
+            marks: Default::default(),
             fenced: None,
             decided: false,
-            scrub_turn: 0,
-            retry_marked: 0,
+            outdated: false,
+            changes: 0,
         }
     }
 
@@ -152,20 +297,62 @@ impl<T: Transport> Writer<T> {
         &mut self.net
     }
 
+    pub fn vol(&self) -> u64 {
+        self.cfg.vol
+    }
+
+    /// The one in use, which may be higher than the one granted.
+    pub fn epoch(&self) -> u64 {
+        self.cfg.epoch
+    }
+
+    /// Volume, size and an epoch to give it back with. Nothing if somebody else has it.
+    pub fn farewell(&self) -> Option<(u64, u64, u64)> {
+        (self.fenced.is_none() && !(self.cfg.epoch + 1).is_multiple_of(EPOCH_STEP)).then_some((self.cfg.vol, self.cfg.blocks, self.cfg.epoch + 1))
+    }
+
     fn majority(&self) -> usize {
         self.peers.len() / 2 + 1
     }
 
-    fn inside(&self) -> Vec<NodeId> {
-        self.peers.iter().filter(|(_, p)| p.state == State::In).map(|(n, _)| *n).collect()
+    fn keeps_data(&self, node: NodeId) -> bool {
+        self.cfg.witness != Some(node)
+    }
+
+    fn inside(&self) -> usize {
+        self.peers.values().filter(|p| p.is_in()).count()
+    }
+
+    /// Replicas with data that may have sealed this epoch.
+    fn full(&self) -> impl Iterator<Item = (&NodeId, &Peer)> {
+        self.peers.iter().filter(|(n, p)| self.keeps_data(**n) && p.may_be_in())
     }
 
     fn check_fence(&self) -> Result<()> {
-        self.fenced.map_or(Ok(()), |e| Err(Error::Fenced(e)))
+        self.fenced.map_or(Ok(()), |e| Err(Error::Fenced(e)))?;
+        self.forgotten.map_or(Ok(()), |n| Err(Error::Forgotten(n)))
+    }
+
+    /// Whether what a replica holds proves that another one has forgotten a seal.
+    fn proves(&self, inv: &Inventory) -> bool {
+        inv.values().any(|(k, _)| k.version & SERVED != 0 && k.epoch > self.sealed.max(self.cfg.forgiven) && k.epoch < self.base)
     }
 
     fn no_quorum(&self) -> Error {
         Error::NoQuorum(self.status().explanation)
+    }
+
+    fn is_serving(&self) -> bool {
+        self.decided && !self.outdated && self.forgotten.is_none() && self.inside() >= self.majority() && self.peers.iter().any(|(n, p)| self.keeps_data(*n) && p.is_in())
+    }
+
+    /// Whether a version survives what the volume promises to survive.
+    fn settled(&self, block: u64) -> bool {
+        if self.cfg.witness.is_some() {
+            // Any of these and the witness make a majority, so all of them need to have it.
+            return self.is_serving() && self.full().all(|(_, p)| !p.missing.contains_key(&block));
+        }
+        self.peers.values().filter(|p| p.is_in() && !p.missing.contains_key(&block)).count() >= self.majority()
     }
 
     // ---- Messages ----
@@ -198,7 +385,11 @@ impl<T: Transport> Writer<T> {
     ) -> Result<Vec<(NodeId, Response)>> {
         let mut waiting = BTreeMap::new();
         for (node, req) in reqs {
-            waiting.insert(self.post(node, req.clone()), (node, req));
+            if self.net.reachable(node) {
+                waiting.insert(self.post(node, req.clone()), (node, req));
+            } else {
+                self.peer(node).trouble = Some("is not connected".into());
+            }
         }
         let deadline = self.net.now() + timeout;
         let mut resend = self.net.now() + self.cfg.retry;
@@ -210,6 +401,15 @@ impl<T: Transport> Writer<T> {
                     self.peer(*node).trouble = Some("is not responding".into());
                 }
                 break;
+            }
+            // One that goes away meanwhile will not answer.
+            let gone: Vec<NodeId> = waiting.values().map(|(n, _)| *n).filter(|n| !self.net.reachable(*n)).collect();
+            if !gone.is_empty() {
+                waiting.retain(|_, (n, _)| !gone.contains(n));
+                for n in gone {
+                    self.peer(n).trouble = Some("is not connected".into());
+                }
+                continue;
             }
             if now >= resend {
                 for (id, (node, req)) in &waiting {
@@ -234,6 +434,10 @@ impl<T: Transport> Writer<T> {
         let (_, items) = self.in_flight.remove(&id).expect("just checked");
         self.absorb(node, items, &resp);
         self.check_fence()?;
+        let whose = self.peers.iter().find(|(_, p)| p.job.as_ref().is_some_and(|j| j.id == id)).map(|(n, _)| *n);
+        if let Some(n) = whose {
+            self.go_on(n, &resp);
+        }
         Ok(Some((node, id, resp)))
     }
 
@@ -249,17 +453,21 @@ impl<T: Transport> Writer<T> {
             _ => None,
         };
         match resp {
-            Response::Fenced { epoch } => self.fenced = Some((*epoch).max(self.fenced.unwrap_or(0))),
+            Response::Fenced { epoch } | Response::Outdated { guard: epoch } => self.fenced = Some((*epoch).max(self.fenced.unwrap_or(0))),
             Response::NotReady => self.expel(node),
             Response::Written => {
                 for (block, key, has_data) in items {
                     if self.map.get(&block) != Some(&key) {
                         continue; // There is a different version by now.
                     }
+                    let peer = self.peers.get_mut(&node).expect("node of the volume");
                     if has_data {
                         peer.missing.remove(&block);
                     } else if let Some(told) = peer.missing.get_mut(&block) {
                         *told = true;
+                    }
+                    if self.pending.contains_key(&block) && self.settled(block) {
+                        self.pending.remove(&block);
                     }
                 }
             }
@@ -269,8 +477,13 @@ impl<T: Transport> Writer<T> {
 
     /// Stops counting on a replica. To come back it goes through the whole process again.
     fn expel(&mut self, node: NodeId) {
-        self.peer(node).state = State::Out;
+        let sealed = self.peers[&node].may_be_in();
+        let p = self.peer(node);
+        *p = Peer { trouble: p.trouble.take(), rest: p.rest, ..Peer::new() };
         self.in_flight.retain(|_, (n, _)| *n != node);
+        self.changes += 1;
+        // Together with the witness it would be a majority, and it no longer gets the writes.
+        self.outdated |= sealed && self.cfg.witness.is_some() && self.keeps_data(node);
     }
 
     // ---- Takeover ----
@@ -280,37 +493,48 @@ impl<T: Transport> Writer<T> {
         self.check_fence()?;
         let deadline = self.net.now() + self.cfg.timeout;
         if !self.decided {
+            self.started = self.net.now();
             self.decide()?;
         }
-        while self.inside().len() < self.majority() {
-            let joining: Vec<NodeId> = self.peers.iter().filter(|(_, p)| matches!(p.state, State::Joining(s) if s.healthy)).map(|(n, _)| *n).collect();
-            for node in joining {
-                self.advance(node)?;
-            }
-            if self.inside().len() >= self.majority() {
-                break;
-            }
-            if self.net.now() >= deadline {
+        self.settle_in(deadline)
+    }
+
+    /// Waits until there is a majority again.
+    fn settle_in(&mut self, deadline: Duration) -> Result<()> {
+        while !self.is_serving() {
+            self.check_fence()?;
+            let now = self.net.now();
+            if now >= deadline {
                 return Err(self.no_quorum());
             }
-            let out: Vec<NodeId> = self.peers.iter().filter(|(_, p)| p.state == State::Out).map(|(n, _)| *n).collect();
-            for node in out {
-                self.join(node)?;
+            if self.outdated {
+                self.renew(deadline)?;
+                continue;
             }
-            self.pump(self.cfg.retry / 4)?;
+            self.start_jobs(true)?;
+            self.pump((self.cfg.retry / 4).min(deadline - now))?;
         }
         Ok(())
     }
 
     /// Phases 1 and 2: promises from a majority and choice of the starting state.
     fn decide(&mut self) -> Result<()> {
-        let nodes: Vec<NodeId> = self.peers.keys().copied().collect();
         let need = self.majority();
-        let prepare = Request::Prepare { blocks: self.cfg.blocks };
-        let votes = |got: &[(NodeId, Response)]| {
-            got.iter().filter_map(|(n, r)| matches!(r, Response::Ok(s) if s.healthy).then_some(*n)).collect::<Vec<_>>()
+        let votes = |got: &[(NodeId, Response)]| -> Vec<(NodeId, u64)> {
+            got.iter().filter_map(|(n, r)| if let Response::Ok(s) = r { s.healthy.then_some((*n, s.sealed)) } else { None }).collect()
         };
-        let got = self.round(nodes.iter().map(|n| (*n, prepare.clone())).collect(), self.cfg.timeout, |_, got| votes(got).len() >= need)?;
+        // The witness knows which epoch is the last one, but not what was written in it.
+        let informed = |w: &Self, v: &[(NodeId, u64)]| {
+            let last = v.iter().map(|v| v.1).max();
+            v.iter().any(|(n, s)| w.keeps_data(*n) && Some(*s) == last)
+        };
+        let enough = |w: &Self, got: &[(NodeId, Response)]| {
+            let v = votes(got);
+            v.len() >= need && informed(w, &v)
+        };
+        let prepare = Request::Prepare { blocks: self.cfg.blocks, guard: self.cfg.guard };
+        let nodes: Vec<NodeId> = self.peers.keys().copied().collect();
+        let got = self.round(nodes.iter().map(|n| (*n, prepare.clone())).collect(), self.cfg.timeout, enough)?;
         let quorum = votes(&got);
         if quorum.len() < need {
             if got.iter().filter(|(_, r)| matches!(r, Response::Ok(_))).count() >= need {
@@ -318,16 +542,43 @@ impl<T: Transport> Writer<T> {
             }
             return Err(self.no_quorum());
         }
+        if !informed(self, &quorum) {
+            return Err(Error::NoQuorum("the replicas with the latest data are away; those at hand are out of date".into()));
+        }
         // Inventories are requested once all promises are in: each replica still accepting this
         // epoch proves that all of them held it at the same time.
-        let mut inventories = Vec::new();
-        for node in quorum {
-            match self.inventory(node)? {
-                Some((s, inv)) if s.healthy => inventories.push((node, s, inv)),
-                _ => return Err(self.no_quorum()),
+        let now = self.net.now();
+        let mut asked: BTreeMap<NodeId, (Option<Standing>, Inventory, Option<u64>)> = quorum.iter().map(|(n, _)| (*n, (None, Inventory::new(), Some(0)))).collect();
+        loop {
+            let reqs: Vec<_> = asked.iter().filter_map(|(n, a)| a.2.map(|from| (*n, Request::Inventory { from }))).collect();
+            if reqs.is_empty() {
+                break;
+            }
+            let count = reqs.len();
+            let got = self.round(reqs, self.cfg.timeout, |_, _| false)?;
+            if got.len() < count {
+                return Err(self.no_quorum());
+            }
+            for (node, r) in got {
+                let Response::Inventory { standing, blocks, next } = r else { return Err(self.no_quorum()) };
+                let a = asked.get_mut(&node).expect("it was asked");
+                if !standing.healthy || *a.0.get_or_insert(standing) != standing {
+                    return Err(self.no_quorum());
+                }
+                a.1.extend(blocks.into_iter().map(|(b, k, ok)| (b, (k, ok))));
+                a.2 = next;
             }
         }
+        let inventories: Vec<_> = asked.into_iter().map(|(n, (s, inv, _))| (n, s.expect("it answered"), inv)).collect();
         let sealed = inventories.iter().map(|(_, s, _)| s.sealed).max().expect("there is a majority");
+        self.sealed = sealed;
+        // Before sealing anything: afterwards nobody could tell.
+        if self.cfg.since.is_some_and(|s| another_had_it(sealed, s, granted_to(self.cfg.epoch))) {
+            return Err(Error::Fenced(sealed));
+        }
+        if let Some((n, ..)) = inventories.iter().find(|i| self.proves(&i.2)) {
+            return Err(Error::Forgotten(*n));
+        }
         for (_, s, inv) in &inventories {
             // From replicas without that seal, only what that writer or a later one wrote counts;
             // anything older may have been discarded when that epoch was decided.
@@ -338,365 +589,760 @@ impl<T: Transport> Writer<T> {
         }
         self.decided = true;
         for (node, standing, inv) in inventories {
-            self.compare(node, standing, inv)?;
+            self.compare(node, standing, inv);
+            self.peer(node).promised = now;
         }
         Ok(())
-    }
-
-    /// `None` if the replica does not answer or changes standing halfway.
-    fn inventory(&mut self, node: NodeId) -> Result<Option<(Standing, Inventory)>> {
-        let (mut inv, mut from, mut first) = (Inventory::new(), 0, None);
-        loop {
-            let got = self.round(vec![(node, Request::Inventory { from })], self.cfg.timeout, |_, _| false)?;
-            let Some((_, Response::Inventory { standing, blocks, next })) = got.into_iter().next() else { return Ok(None) };
-            if *first.get_or_insert(standing) != standing {
-                return Ok(None);
-            }
-            inv.extend(blocks.into_iter().map(|(b, k, ok)| (b, (k, ok))));
-            match next {
-                Some(n) => from = n,
-                None => return Ok(Some((standing, inv))),
-            }
-        }
-    }
-
-    /// Starts bringing a replica up to date.
-    fn join(&mut self, node: NodeId) -> Result<()> {
-        let got = self.round(vec![(node, Request::Prepare { blocks: self.cfg.blocks })], self.cfg.retry * 2, |_, _| false)?;
-        let Some((_, Response::Ok(promised))) = got.first() else { return Ok(()) };
-        let promised = *promised;
-        match self.inventory(node)? {
-            Some((s, inv)) if s == promised => self.compare(node, s, inv),
-            _ => Ok(()),
-        }
     }
 
     /// Works out what a replica is missing. Anything it holds beyond the decided state is an
     /// unconfirmed write of an earlier epoch: it is covered by rewriting the decided value.
-    fn compare(&mut self, node: NodeId, standing: Standing, inv: Inventory) -> Result<()> {
-        for (&block, (key, _)) in &inv {
-            let ours = self.map.get(&block).copied();
-            if ours.is_some_and(|k| k >= *key) {
-                continue;
+    fn compare(&mut self, node: NodeId, standing: Standing, inv: Inventory) {
+        let (mut missing, mut cover) = (BTreeMap::new(), BTreeMap::new());
+        if self.keeps_data(node) {
+            for (block, (key, _)) in &inv {
+                if self.map.get(block).is_none_or(|k| k < key) {
+                    cover.insert(*block, *key);
+                }
             }
-            let data = match ours {
-                None => Some(vec![0; BLOCK]),
-                Some(_) => self.obtain(block)?,
-            };
-            if data.is_none() && self.peers.values().any(|p| p.trouble.is_some()) {
-                return Ok(()); // The silent replica may have it: this will be retried.
-            }
-            self.supersede(block, data);
-        }
-        let mut missing = BTreeMap::new();
-        for (block, key) in &self.map {
-            match inv.get(block) {
-                Some((k, true)) if k == key => {}
-                Some((k, false)) if k == key => _ = missing.insert(*block, true),
-                _ => _ = missing.insert(*block, false),
+            for (block, key) in &self.map {
+                match inv.get(block) {
+                    Some((k, true)) if k == key => {}
+                    Some((k, false)) if k == key => _ = missing.insert(*block, true),
+                    _ => _ = missing.insert(*block, false),
+                }
             }
         }
         // Anything sent earlier must not affect this computation.
-        self.expel(node);
-        let peer = self.peer(node);
-        peer.missing = missing;
-        peer.state = State::Joining(standing);
-        Ok(())
+        self.in_flight.retain(|_, (n, _)| *n != node);
+        let p = self.peer(node);
+        (p.missing, p.cover, p.cursor, p.barren, p.job) = (missing, cover, 0, false, None);
+        p.state = State::Joining(standing, false);
+        self.changes += 1;
     }
 
     /// Gives a block a new version. Without data, it is recorded as lost.
     fn supersede(&mut self, block: u64, data: Option<Vec<u8>>) {
         self.version += 1;
+        if self.is_serving() {
+            self.version |= SERVED;
+        }
         self.map.insert(block, Key { epoch: self.cfg.epoch, version: self.version });
         match data {
             Some(d) => self.pending.insert(block, d),
             None => self.pending.remove(&block),
         };
-        for p in self.peers.values_mut() {
+        // Of the others, what they are missing is worked out when they say what they hold.
+        for (_, p) in self.peers.iter_mut().filter(|(n, p)| p.known() && self.cfg.witness != Some(**n)) {
             p.missing.insert(block, false);
+            p.barren = false;
         }
     }
 
-    /// Sends a replica a batch of what it is missing or, if nothing is, seals it.
-    /// Returns the data bytes sent.
-    fn advance(&mut self, node: NodeId) -> Result<u64> {
-        let peer = &self.peers[&node];
-        let todo: Vec<u64> = peer.missing.iter().filter(|(_, told)| !**told).map(|(b, _)| *b).take(SYNC_BATCH).collect();
-        let state = peer.state;
-        if !todo.is_empty() {
-            return self.push(node, &todo);
+    /// Moves on to the next epoch with the replicas that remain, so that the one given up, which
+    /// has not received what comes next, can never pass for up to date.
+    fn renew(&mut self, deadline: Duration) -> Result<()> {
+        let before = self.cfg.epoch;
+        if (before + 1).is_multiple_of(EPOCH_STEP) {
+            return Err(Error::NoQuorum("too many interruptions: the disk has to be opened again".into()));
         }
-        let State::Joining(standing) = state else { return Ok(0) };
-        if !standing.healthy {
-            // It may have forgotten a promise to another writer. A majority of the others still
-            // being with us, asked after its promise, rules that out.
-            let inside = self.inside();
-            if self.confirmed_by(inside)? < self.majority() {
-                return Ok(0);
+        self.cfg.epoch += 1;
+        self.version &= !SERVED;
+        self.marks.iter_mut().for_each(|m| m.1 &= !SERVED);
+        self.in_flight.clear();
+        let mut was = BTreeMap::new();
+        for (n, p) in &mut self.peers {
+            p.job = None;
+            match &p.state {
+                State::In(s) => _ = was.insert(*n, (*s, true)),
+                State::Joining(s, _) => _ = was.insert(*n, (*s, false)),
+                State::Listing(..) => p.state = State::Out,
+                State::Out => {}
             }
         }
-        let got = self.round(vec![(node, Request::Seal { suspicion: standing.suspicion })], self.cfg.retry * 2, |_, _| false)?;
-        if let Some((_, Response::Ok(s))) = got.first()
-            && s.healthy
-            && s.sealed == self.cfg.epoch
-        {
-            self.peer(node).state = State::In;
+        let now = self.net.now();
+        let prepare = Request::Prepare { blocks: self.cfg.blocks, guard: self.cfg.guard };
+        let limit = self.patience().min(deadline.saturating_sub(now));
+        let got = self.round(was.keys().map(|n| (*n, prepare.clone())).collect(), limit, |_, _| false)?;
+        for (n, (old, was_in)) in was {
+            let new = got.iter().find_map(|(m, r)| if let Response::Ok(s) = r { (*m == n).then_some(*s) } else { None });
+            // Nobody else wrote on it, so what it is missing is still known, unless it lost something. An empty
+            // disk in its place would pass for complete: `an_empty_disk_does_not_pass_for_the_one_it_replaces`.
+            match new.filter(|s| s.suspicion == old.suspicion && s.healthy == old.healthy && (!was_in || s.sealed == before)) {
+                Some(s) => {
+                    let p = self.peer(n);
+                    (p.state, p.promised) = (State::Joining(s, false), now);
+                }
+                None => {
+                    self.peer(n).state = State::Out;
+                    self.expel(n);
+                }
+            }
         }
-        Ok(0)
+        self.changes += 1;
+        self.outdated = false;
+        Ok(())
     }
 
-    fn push(&mut self, node: NodeId, blocks: &[u64]) -> Result<u64> {
-        let mut items = Vec::new();
-        for &block in blocks {
-            let data = self.obtain(block)?;
-            items.push(Item { block, key: self.map[&block], data });
-        }
-        let bytes = items.iter().filter(|i| i.data.is_some()).count() * BLOCK;
-        let joining = self.peers[&node].state != State::In;
-        self.round(vec![(node, Request::Write { items, joining })], self.cfg.retry * 2, |_, _| false)?;
-        Ok(bytes as u64)
-    }
-
-    /// How many of these replicas are still sealed and healthy in this epoch, asked right now.
-    fn confirmed_by(&mut self, nodes: Vec<NodeId>) -> Result<usize> {
-        let (need, epoch) = (self.majority(), self.cfg.epoch);
-        let count = move |got: &[(NodeId, Response)]| got.iter().filter(|(_, r)| matches!(r, Response::Ok(s) if s.healthy && s.sealed == epoch)).count();
-        let reqs = nodes.into_iter().map(|n| (n, Request::Beat)).collect();
-        let got = self.round(reqs, self.cfg.timeout, |_, got| count(got) >= need)?;
-        Ok(count(&got))
+    /// How long a replica may take before it is given up.
+    fn patience(&self) -> Duration {
+        (self.cfg.retry * 5).min(self.cfg.timeout / 2)
     }
 
     // ---- Reading and writing ----
 
-    fn serving(&self, block: u64) -> Result<()> {
+    fn serving(&mut self, blocks: impl Iterator<Item = u64>) -> Result<()> {
         self.check_fence()?;
-        if block >= self.cfg.blocks {
-            return Err(Error::Invalid(format!("block {block} is outside the volume")));
+        if let Some(b) = { blocks }.find(|b| *b >= self.cfg.blocks) {
+            return Err(Error::Invalid(format!("block {b} is outside the volume")));
         }
-        if !self.decided || self.inside().len() < self.majority() {
-            return Err(self.no_quorum());
+        if self.outdated {
+            self.settle_in(self.net.now() + self.cfg.timeout)?;
         }
-        Ok(())
+        if self.is_serving() { Ok(()) } else { Err(self.no_quorum()) }
     }
 
-    /// Writes a block. Returns `Ok` only once the data is on disk on a majority.
+    /// Writes a block. Returns `Ok` only once the data is on disk where it has to be.
     pub fn write(&mut self, block: u64, data: &[u8]) -> Result<()> {
-        self.serving(block)?;
-        if data.len() != BLOCK {
+        self.write_many(vec![(block, data.to_vec())])
+    }
+
+    /// Writes several different blocks, up to `MAX_ITEMS` with data. An empty one is all zeros.
+    /// Each one is confirmed on its own: if it fails, any of them may end up applied.
+    pub fn write_many(&mut self, mut blocks: Vec<(u64, Vec<u8>)>) -> Result<()> {
+        if blocks.iter().any(|(_, d)| !d.is_empty() && d.len() != BLOCK) {
             return Err(Error::Invalid(format!("a block is {BLOCK} bytes long")));
         }
-        self.supersede(block, Some(data.to_vec()));
-        self.confirm(block)
-    }
-
-    fn holders(&self, block: u64) -> usize {
-        self.peers.values().filter(|p| p.state == State::In && !p.missing.contains_key(&block)).count()
-    }
-
-    fn confirm(&mut self, block: u64) -> Result<()> {
-        let need = self.majority();
-        if let Some(data) = self.pending.get(&block).cloned() {
-            let item = Item { block, key: self.map[&block], data: Some(data) };
-            let to = self.inside().into_iter().filter(|n| self.peers[n].missing.contains_key(&block));
-            let reqs = to.map(|n| (n, Request::Write { items: vec![item.clone()], joining: false })).collect();
-            self.round(reqs, self.cfg.timeout, |w, _| w.holders(block) >= need)?;
-            if self.holders(block) < need {
-                return Err(Error::Unconfirmed);
-            }
-            self.pending.remove(&block);
+        self.serving(blocks.iter().map(|b| b.0))?;
+        blocks.iter_mut().filter(|(_, d)| is_zero(d)).for_each(|(_, d)| d.clear());
+        blocks.retain(|(b, d)| !d.is_empty() || self.map.contains_key(b));
+        if blocks.len() > MAX_EMPTY || blocks.iter().filter(|b| !b.1.is_empty()).count() > MAX_ITEMS {
+            return Err(Error::Invalid("too many blocks at once".into()));
         }
-        Ok(())
+        let list: Vec<u64> = blocks.iter().map(|b| b.0).collect();
+        blocks.into_iter().for_each(|(b, d)| self.supersede(b, Some(d)));
+        self.confirm(&list)
+    }
+
+    /// Of a range, the blocks that may not be zeros.
+    pub fn written(&self, range: std::ops::Range<u64>) -> Vec<u64> {
+        self.map.range(range).map(|(b, _)| *b).collect()
+    }
+
+    /// Waits until the last version of these blocks is safe.
+    fn confirm(&mut self, blocks: &[u64]) -> Result<()> {
+        let start = self.net.now();
+        let deadline = start + self.cfg.timeout;
+        let mut epoch = None;
+        let mut sent: BTreeMap<u64, (NodeId, Request)> = BTreeMap::new();
+        let mut next = start;
+        loop {
+            if self.outdated || !self.is_serving() {
+                self.settle_in(deadline).map_err(|e| if matches!(e, Error::NoQuorum(_)) { Error::Unconfirmed } else { e })?;
+            }
+            let open: Vec<u64> = blocks.iter().copied().filter(|b| self.pending.contains_key(b) && !self.settled(*b)).collect();
+            if open.is_empty() {
+                blocks.iter().for_each(|b| _ = self.pending.remove(b));
+                return Ok(());
+            }
+            let now = self.net.now();
+            if now >= deadline {
+                let full = self.peers.values().any(|p| p.trouble.as_deref() == Some("is out of space"));
+                return Err(if full { Error::NoSpace } else { Error::Unconfirmed });
+            }
+            if epoch != Some(self.cfg.epoch) {
+                // The first time, or everything again for those that moved on to another epoch.
+                epoch = Some(self.cfg.epoch);
+                sent.clear();
+                next = now + self.cfg.retry;
+                let nodes: Vec<NodeId> = self.peers.iter().filter(|(n, p)| p.known() && self.keeps_data(**n)).map(|(n, _)| *n).collect();
+                for n in nodes {
+                    let p = &self.peers[&n];
+                    let items: Vec<Item> = open.iter().filter(|b| p.missing.contains_key(b)).map(|b| Item { block: *b, key: self.map[b], data: self.pending.get(b).cloned() }).collect();
+                    let joining = !p.is_in();
+                    if !self.net.reachable(n) {
+                        self.give_up(n, "is not connected");
+                    } else if !items.is_empty() {
+                        let req = Request::Write { items, joining };
+                        sent.insert(self.post(n, req.clone()), (n, req));
+                    }
+                }
+                continue;
+            }
+            if now >= next {
+                next = now + self.cfg.retry;
+                for (id, (n, req)) in &sent {
+                    self.send(*n, *id, req.clone());
+                }
+                let late = now >= start + self.patience();
+                let mut silent: Vec<NodeId> = sent.values().map(|(n, _)| *n).filter(|n| late || !self.net.reachable(*n)).collect();
+                // Only the last one is kept. If all are slow at once, that is the one here: its process works,
+                // and of the others that is not known.
+                silent.sort_by_key(|n| (self.net.reachable(*n), Some(*n) == self.cfg.near));
+                for n in silent {
+                    self.give_up(n, "is not responding");
+                }
+                continue;
+            }
+            if let Some((n, id, resp)) = self.pump(next.min(deadline) - now)?
+                && sent.remove(&id).is_some()
+                && matches!(resp, Response::NoSpace | Response::Failed(_))
+            {
+                let alone = self.full().all(|(m, p)| *m == n || p.trouble.is_some());
+                if alone && resp == Response::NoSpace {
+                    return Err(Error::NoSpace);
+                }
+                let why = self.peers[&n].trouble.clone().unwrap_or_default();
+                self.give_up(n, &why);
+            }
+            if sent.is_empty() && !self.outdated && blocks.iter().any(|b| self.pending.contains_key(b) && !self.settled(*b)) {
+                // Everybody answered and it is not enough. Somebody may be on the way back.
+                self.start_jobs(true)?;
+                self.pump((self.cfg.retry / 4).min(deadline.saturating_sub(self.net.now())))?;
+                if self.net.now() >= next {
+                    epoch = None;
+                }
+            }
+        }
+    }
+
+    /// Notes that a replica does not do its part. With a witness, the others go on without it,
+    /// unless it is the only one with the data.
+    fn give_up(&mut self, node: NodeId, why: &str) {
+        self.peer(node).trouble = Some(why.into());
+        if self.cfg.witness.is_some() && self.keeps_data(node) && self.peers[&node].may_be_in() && self.full().any(|(n, p)| *n != node && p.trouble.is_none()) {
+            self.peer(node).rest = self.net.now() + self.cfg.retry * 4;
+            self.expel(node);
+        }
     }
 
     /// Reads a block. Never-written ones are zeros.
     pub fn read(&mut self, block: u64) -> Result<Vec<u8>> {
-        self.serving(block)?;
-        let unconfirmed = self.pending.get(&block).cloned();
-        self.confirm(block)?;
-        // Even if we know the answer, there may already be a newer writer.
-        let inside = self.inside();
-        if self.confirmed_by(inside)? < self.majority() {
-            return Err(self.no_quorum());
-        }
-        if !self.map.contains_key(&block) {
-            return Ok(vec![0; BLOCK]);
-        }
-        let data = match unconfirmed {
-            Some(d) => d,
-            None => self.obtain(block)?.ok_or(Error::Unreadable(block))?,
-        };
-        // Repairs those found damaged, without waiting for them.
-        let item = Item { block, key: self.map[&block], data: Some(data) };
-        for node in self.inside() {
-            if self.peers[&node].missing.get(&block) == Some(&true) {
-                self.post(node, Request::Write { items: vec![item.clone()], joining: false });
-            }
-        }
-        Ok(item.data.expect("just set"))
+        let mut d = self.read_many(&[block])?.pop().expect("one answer");
+        d.resize(BLOCK, 0);
+        Ok(d)
     }
 
-    /// Latest version of a written block, from wherever it is held intact.
-    fn obtain(&mut self, block: u64) -> Result<Option<Vec<u8>>> {
-        if let Some(d) = self.pending.get(&block) {
-            return Ok(Some(d.clone()));
+    /// Reads up to `MAX_ITEMS` blocks. An empty answer is all zeros.
+    pub fn read_many(&mut self, blocks: &[u64]) -> Result<Vec<Vec<u8>>> {
+        if blocks.len() > MAX_ITEMS {
+            return Err(Error::Invalid("too many blocks at once".into()));
         }
-        let key = self.map[&block];
-        let mut order: Vec<NodeId> = self.peers.keys().copied().collect();
-        order.sort_by_key(|n| {
-            let p = &self.peers[n];
-            (p.trouble.is_some(), p.state != State::In, p.missing.contains_key(&block))
-        });
-        for node in order {
-            let got = self.round(vec![(node, Request::Read { block })], self.cfg.retry * 2, |_, _| false)?;
-            match got.into_iter().next() {
-                Some((_, Response::Block(Some((k, Some(d)))))) if k == key && d.len() == BLOCK => return Ok(Some(d)),
-                Some((_, Response::Block(b))) => {
-                    let told = b.is_some_and(|(k, _)| k == key);
-                    self.peer(node).missing.insert(block, told);
-                }
-                _ => {}
+        self.serving(blocks.iter().copied())?;
+        let mut have: BTreeMap<u64, Vec<u8>> = blocks.iter().filter_map(|b| Some((*b, self.pending.get(b)?.clone()))).collect();
+        if !have.is_empty() {
+            // Once it has been read it cannot go away.
+            self.confirm(&have.keys().copied().collect::<Vec<_>>())?;
+        }
+        have.extend(blocks.iter().filter(|b| !self.map.contains_key(b)).map(|b| (*b, Vec::new())));
+        let start = self.net.now();
+        let deadline = start + self.cfg.timeout;
+        let epoch = self.cfg.epoch;
+        // Even if we know the answer, there may already be a newer writer.
+        let mut beats: BTreeMap<u64, NodeId> = BTreeMap::new();
+        let mut asked: BTreeSet<NodeId> = self.peers.iter().filter(|(_, p)| p.is_in()).map(|(n, _)| *n).collect();
+        for &n in &asked {
+            if self.net.reachable(n) {
+                beats.insert(self.post(n, Request::Beat), n);
             }
         }
-        Ok(None)
+        let mut with_us = BTreeSet::new();
+        let mut reads: BTreeMap<u64, (NodeId, Vec<u64>, Duration)> = BTreeMap::new();
+        let mut resend = start + self.cfg.retry;
+        loop {
+            let now = self.net.now();
+            let on_the_way: BTreeSet<u64> = reads.values().flat_map(|r| r.1.iter().copied()).collect();
+            let mut by_node: BTreeMap<NodeId, Vec<u64>> = BTreeMap::new();
+            if blocks.iter().any(|b| !have.contains_key(b) && self.pending.contains_key(b)) {
+                // A repair has just given it a new version, with the same contents.
+                return self.read_many(blocks);
+            }
+            let mut nobody = false;
+            for b in blocks.iter().filter(|b| !have.contains_key(b) && !on_the_way.contains(b)) {
+                match self.pick(*b, None) {
+                    Some(from) => by_node.entry(from).or_default().push(*b),
+                    None if self.peers.iter().all(|(n, p)| !self.keeps_data(*n) || p.known()) => return Err(Error::Unreadable(*b)),
+                    None => nobody = true,
+                }
+            }
+            if nobody {
+                // Somebody who has not said yet what it holds may have it.
+                self.start_jobs(true)?;
+            } else if now >= start + self.cfg.retry && asked.len() < self.peers.len() {
+                // One of those asked may never answer, and another one that was not in yet will do.
+                self.start_jobs(false)?;
+                let new: Vec<NodeId> = self.peers.iter().filter(|(n, p)| p.is_in() && !asked.contains(n)).map(|(n, _)| *n).collect();
+                for n in new {
+                    asked.insert(n);
+                    beats.insert(self.post(n, Request::Beat), n);
+                }
+            }
+            for (n, list) in by_node {
+                let id = self.post(n, Request::Read { blocks: list.clone() });
+                reads.insert(id, (n, list, now));
+            }
+            let all_full = self.cfg.witness.is_some() && self.full().all(|(n, _)| with_us.contains(n));
+            if self.is_serving() && (all_full || with_us.len() >= self.majority()) && blocks.iter().all(|b| have.contains_key(b)) {
+                // The same one may have been asked for twice.
+                let once = have.len() == blocks.len();
+                return Ok(blocks.iter().map(|b| if once { have.remove(b).expect("it is there") } else { have[b].clone() }).collect());
+            }
+            if now >= deadline || !self.is_serving() || self.cfg.epoch != epoch {
+                return Err(self.no_quorum());
+            }
+            if now >= resend {
+                resend = now + self.cfg.retry;
+                for (id, n) in &beats {
+                    self.send(*n, *id, Request::Beat);
+                }
+                let patience = self.cfg.retry * 2;
+                let late: Vec<u64> = reads.iter().filter(|(_, r)| now >= r.2 + patience || !self.net.reachable(r.0)).map(|(id, _)| *id).collect();
+                for id in late {
+                    let (n, ..) = reads.remove(&id).expect("it is there");
+                    self.peer(n).trouble = Some("is not responding".into());
+                }
+                for (id, (n, list, _)) in &reads {
+                    self.send(*n, *id, Request::Read { blocks: list.clone() });
+                }
+                continue;
+            }
+            let limit = if nobody { self.cfg.retry / 4 } else { deadline };
+            let Some((n, id, resp)) = self.pump((resend.min(deadline) - now).min(limit))? else { continue };
+            if beats.remove(&id).is_some() {
+                match resp {
+                    Response::Ok(s) if s.healthy && s.sealed == epoch => _ = with_us.insert(n),
+                    Response::Ok(_) => self.expel(n),
+                    _ => {}
+                }
+            } else if let Some((_, list, _)) = reads.remove(&id)
+                && let Response::Blocks(found) = resp
+            {
+                for (b, d) in self.accept(n, &list, found) {
+                    have.insert(b, d);
+                }
+            }
+        }
+    }
+
+    /// Of what a replica answered to a read, what is the latest. The rest, it is missing.
+    fn accept(&mut self, node: NodeId, blocks: &[u64], found: Vec<Option<Found>>) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (b, f) in blocks.iter().zip(found.into_iter().chain(std::iter::repeat_with(|| None))) {
+            let latest = self.map.get(b).copied();
+            match f {
+                Some(Found { key, data: Some(d) }) if Some(key) == latest && (d.is_empty() || d.len() == BLOCK) => out.push((*b, d)),
+                f => {
+                    let told = f.is_some_and(|f| Some(f.key) == latest);
+                    let p = self.peer(node);
+                    if p.known() {
+                        p.missing.entry(*b).and_modify(|t| *t |= told).or_insert(told);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Who to ask for the latest version of a block.
+    fn pick(&self, block: u64, except: Option<NodeId>) -> Option<NodeId> {
+        let has = |(n, p): &(&NodeId, &Peer)| Some(**n) != except && self.keeps_data(**n) && p.known() && !p.missing.contains_key(&block) && !p.cover.contains_key(&block);
+        let order = |(n, p): &(&NodeId, &Peer)| (p.trouble.is_some() || !self.net.reachable(**n), Some(**n) != self.cfg.near, !p.is_in());
+        self.peers.iter().filter(has).min_by_key(order).map(|(n, _)| *n)
     }
 
     // ---- Maintenance ----
 
-    /// One repair or scrub step. Must be called periodically, between operations.
-    pub fn maintain(&mut self) -> Result<Step> {
+    /// Goes on with whatever there is to repair or check, without waiting for anybody. Has to be
+    /// called often. Returns whether there is something under way.
+    pub fn tick(&mut self) -> Result<bool> {
+        if self.forgotten.is_some() && self.fenced.is_none() && self.net.now() >= self.started {
+            // Only to know whether another writer has taken the volume.
+            self.started = self.net.now() + self.cfg.beat;
+            for n in self.peers.keys().copied().collect::<Vec<_>>() {
+                if self.net.reachable(n) {
+                    self.post(n, Request::Beat);
+                }
+            }
+        }
+        while self.pump(Duration::ZERO)?.is_some() {}
         self.check_fence()?;
         if !self.decided {
             return Err(self.no_quorum());
         }
-        let nodes: Vec<NodeId> = self.peers.keys().copied().collect();
-        let beats = nodes.iter().filter(|n| self.peers[n].state != State::Out).map(|n| (*n, Request::Beat)).collect();
-        for (node, resp) in self.round(beats, self.cfg.retry * 2, |_, _| false)? {
-            if let Response::Ok(s) = resp
-                && self.peers[&node].state == State::In
-                && !(s.healthy && s.sealed == self.cfg.epoch)
-            {
-                self.expel(node);
-            }
+        if self.outdated {
+            self.settle_in(self.net.now() + self.cfg.timeout)?;
         }
-        for &node in &nodes {
-            if self.peers[&node].state == State::Out {
-                self.join(node)?;
-                if self.peers[&node].state != State::Out {
-                    return Ok(Step::Progress);
-                }
-            }
+        self.start_jobs(false)
+    }
+
+    /// The same, waiting for the answers.
+    pub fn maintain(&mut self) -> Result<Step> {
+        let before = self.changes;
+        self.tick()?;
+        let deadline = self.net.now() + self.cfg.retry * 2;
+        while self.peers.values().any(|p| p.job.is_some()) && self.net.now() < deadline {
+            self.pump(deadline - self.net.now())?;
         }
-        if let Err(wait) = self.bucket.ready(self.net.now()) {
+        if self.changes != before {
+            return Ok(Step::Progress);
+        }
+        if let Err(wait) = self.cfg.repair.ready(self.net.now()) {
             return Ok(Step::Wait(wait));
         }
-        for &node in &nodes {
-            let p = &self.peers[&node];
-            if p.trouble.is_none() && (matches!(p.state, State::Joining(_)) || p.missing.values().any(|told| !told)) {
-                let before = (p.state, p.missing.len());
-                let sent = self.advance(node)?;
-                self.bucket.spend(sent);
-                self.drop_confirmed();
-                let p = &self.peers[&node];
-                if sent > 0 || before != (p.state, p.missing.len()) {
-                    return Ok(Step::Progress);
+        Ok(if self.whole() && self.pending.is_empty() { Step::Idle } else { Step::Wait(self.cfg.retry) })
+    }
+
+    fn start(&mut self, node: NodeId, from: NodeId, work: Work, req: Request) {
+        let now = self.net.now();
+        let id = self.post(from, req.clone());
+        self.peer(node).job = Some(Job { id, work, from, req, sent: now, resend: now + self.cfg.retry });
+    }
+
+    /// Gives something to do to each replica that has nothing. `urgent`: without a limit of speed.
+    fn start_jobs(&mut self, urgent: bool) -> Result<bool> {
+        let now = self.net.now();
+        if now >= self.marks[1].0 + self.cfg.retry * 4 {
+            self.marks = [self.marks[1], (now, self.version)];
+        }
+        let nodes: Vec<NodeId> = self.peers.keys().copied().collect();
+        for &n in &nodes {
+            if let Some(j) = &self.peers[&n].job {
+                let from = j.from;
+                if now >= j.sent + self.patience() || !self.net.reachable(from) {
+                    self.peer(n).job = None;
+                    self.peer(n).rest = now + self.cfg.retry * 2;
+                    self.give_up(from, "is not responding");
+                } else if now >= j.resend {
+                    let (id, req) = (j.id, j.req.clone());
+                    self.send(from, id, req);
+                    self.peer(n).job.as_mut().expect("just seen").resend = now + self.cfg.retry;
                 }
             }
         }
-        // Blocks nobody held: someone who has them may be back.
-        self.retry_marked = self.retry_marked.wrapping_add(1);
-        let node = nodes[self.retry_marked % nodes.len()];
-        let marked: Vec<u64> = self.peers[&node].missing.keys().copied().take(SYNC_BATCH).collect();
-        if !marked.is_empty() && self.peers[&node].state != State::Out {
-            let sent = self.push(node, &marked)?;
-            self.bucket.spend(sent);
-            if sent > 0 {
-                return Ok(Step::Progress);
+        for &n in &nodes {
+            if self.outdated {
+                return Ok(true);
+            }
+            if self.peers[&n].job.is_some() {
+                continue;
+            }
+            if !self.net.reachable(n) {
+                self.give_up(n, "is not connected");
+                continue;
+            }
+            if self.peers[&n].rest > now {
+                continue;
+            }
+            match &self.peers[&n].state {
+                State::Out => self.start(n, n, Work::Prepare, Request::Prepare { blocks: self.cfg.blocks, guard: self.cfg.guard }),
+                State::Listing(_, _, from) => {
+                    let from = *from;
+                    self.start(n, n, Work::List, Request::Inventory { from });
+                }
+                State::Joining(..) | State::In(_) => {
+                    if !self.peers[&n].cover.is_empty() {
+                        self.cover(n);
+                    } else if !self.peers[&n].missing.is_empty() && (urgent || self.cfg.repair.ready(now).is_ok()) && self.fill(n) {
+                        // It has something to do, or there is more to look at.
+                    } else if let State::Joining(s, _) = self.peers[&n].state {
+                        self.seal(n, s, now);
+                    } else if self.peers[&n].due <= now {
+                        self.start(n, n, Work::Beat, Request::Beat);
+                    }
+                }
             }
         }
-        self.drop_confirmed();
-        self.scrub_step()?;
-        Ok(if self.status().health == Health::Healthy { Step::Idle } else { Step::Wait(self.cfg.retry) })
+        Ok(self.peers.values().any(|p| p.job.is_some()))
     }
 
-    fn drop_confirmed(&mut self) {
-        let done: Vec<u64> = self.pending.keys().copied().filter(|b| self.holders(*b) >= self.majority()).collect();
-        for b in done {
-            self.pending.remove(&b);
+    /// Covers what a replica holds beyond what was decided.
+    fn cover(&mut self, node: NodeId) {
+        let (mut fetch, mut from) = (Vec::new(), None);
+        for (b, key) in self.peers[&node].cover.clone() {
+            if self.map.get(&b).is_some_and(|k| *k > key) {
+                self.peer(node).cover.remove(&b);
+            } else if !self.map.contains_key(&b) {
+                self.supersede(b, Some(Vec::new()));
+                self.peer(node).cover.remove(&b);
+            } else if let Some(source) = self.pick(b, Some(node)) {
+                if fetch.len() < SYNC_BATCH && *from.get_or_insert(source) == source {
+                    fetch.push(b);
+                }
+            } else if self.peers.iter().all(|(n, p)| !self.keeps_data(*n) || (p.known() && p.trouble.is_none())) {
+                self.supersede(b, None);
+                self.peer(node).cover.remove(&b);
+            }
+            // If not, somebody away may have it.
+        }
+        match from {
+            Some(from) => self.start(node, from, Work::Cover, Request::Read { blocks: fetch }),
+            None => self.changes += 1,
         }
     }
 
-    fn scrub_step(&mut self) -> Result<()> {
-        let inside = self.inside();
-        if self.cfg.scrub == 0 || inside.is_empty() {
-            return Ok(());
-        }
-        self.scrub_turn = self.scrub_turn.wrapping_add(1);
-        let node = inside[self.scrub_turn % inside.len()];
-        let got = self.round(vec![(node, Request::Scrub { bytes: self.cfg.scrub })], self.cfg.timeout, |_, _| false)?;
-        if let Some((_, Response::Scrubbed { read, lost })) = got.into_iter().next() {
-            self.bucket.spend(read);
-            let known: Vec<u64> = lost.into_iter().filter(|b| self.map.contains_key(b)).collect();
-            for b in known {
-                self.peer(node).missing.entry(b).or_insert(false);
+    /// Sends a replica some of what it is missing. False if there is nothing to send.
+    fn fill(&mut self, node: NodeId) -> bool {
+        let p = &self.peers[&node];
+        let (mut ready, mut fetch, mut from) = (Vec::new(), Vec::new(), None);
+        // With a witness, a replica does not get to be up to date by giving up on data that
+        // somebody away may have.
+        let everybody = self.peers.iter().all(|(n, p)| !self.keeps_data(*n) || p.known());
+        let joining = !p.is_in();
+        let (mut seen, mut next) = (0, 0);
+        for (b, told) in p.missing.range(p.cursor..).take(SYNC_LOOK) {
+            seen += 1;
+            next = b + 1;
+            if !joining && self.is_recent(*b) {
+                continue;
+            }
+            if let Some(d) = self.pending.get(b) {
+                ready.push((*b, Some(d.clone())));
+            } else if let Some(source) = self.pick(*b, Some(node)) {
+                if *from.get_or_insert(source) == source {
+                    fetch.push(*b);
+                }
+            } else if !told && (self.cfg.witness.is_none() || everybody) {
+                ready.push((*b, None));
+            }
+            if ready.iter().filter(|r| r.1.is_some()).count() >= SYNC_BATCH || fetch.len() >= SYNC_BATCH {
+                break;
             }
         }
-        Ok(())
+        let more = seen == SYNC_LOOK;
+        if !ready.is_empty() {
+            let items = ready.into_iter().map(|(b, data)| Item { block: b, key: self.map[&b], data }).collect();
+            self.start(node, node, Work::Fill, Request::Write { items, joining });
+        } else if let Some(from) = from {
+            self.start(node, from, Work::Fetch, Request::Read { blocks: fetch });
+        } else {
+            // Nobody has them now. Later somebody may.
+            let p = self.peer(node);
+            p.barren |= p.cursor == 0;
+            p.cursor = if more { next } else { 0 };
+            return more || !p.barren;
+        }
+        self.peer(node).barren = false;
+        true
+    }
+
+    fn seal(&mut self, node: NodeId, s: Standing, now: Duration) {
+        // Sealing means having everything, except what nobody has.
+        if !self.peers[&node].missing.is_empty() && !self.peers[&node].barren {
+            return;
+        }
+        if self.cfg.witness.is_some() {
+            if !self.peers[&node].missing.is_empty() && !self.peers.iter().all(|(n, p)| !self.keeps_data(*n) || p.known()) {
+                return;
+            }
+            // The witness goes last: until then nothing is confirmed in this epoch, and those left
+            // behind can still take over without us. If another one is about to be ready, it waits.
+            let ready = self.peers.iter().filter(|(n, p)| self.keeps_data(**n) && p.is_in()).count();
+            let coming = self.peers.iter().any(|(n, p)| self.keeps_data(*n) && !p.is_in() && p.trouble.is_none() && p.missing.len() < SYNC_LOOK);
+            if !self.keeps_data(node) && (ready + 1 < self.majority() || (coming && now < self.started + self.cfg.retry * 4)) {
+                return;
+            }
+        }
+        if !s.healthy {
+            // It may have forgotten a promise to another writer. A majority of the others still
+            // being with us, asked after its promise, rules that out.
+            let promised = self.peers[&node].promised;
+            let fresh = self.peers.values().filter(|p| p.is_in() && p.beat > promised).count();
+            if fresh < self.majority() {
+                self.peers.values_mut().filter(|p| p.is_in() && p.beat <= promised).for_each(|p| p.due = now);
+                return;
+            }
+        }
+        self.peer(node).state = State::Joining(s, true);
+        self.start(node, node, Work::Seal, Request::Seal { suspicion: s.suspicion });
+    }
+
+    /// An answer that the repair of a replica was waiting for.
+    fn go_on(&mut self, node: NodeId, resp: &Response) {
+        let now = self.net.now();
+        let job = self.peer(node).job.take().expect("it was just found");
+        if let Response::NoSpace | Response::Failed(_) = resp {
+            self.peer(node).rest = now + self.cfg.retry * 4;
+            let why = self.peers[&job.from].trouble.clone().unwrap_or_default();
+            return self.give_up(job.from, &why);
+        }
+        match (job.work, resp) {
+            (Work::Prepare, Response::Ok(s)) => {
+                let p = self.peer(node);
+                (p.state, p.promised) = (State::Listing(*s, Inventory::new(), 0), now);
+                self.changes += 1;
+            }
+            (Work::List, Response::Inventory { standing, blocks, next }) => {
+                let State::Listing(s, inv, from) = &mut self.peer(node).state else { return };
+                if s != standing {
+                    return self.expel(node);
+                }
+                inv.extend(blocks.iter().map(|(b, k, ok)| (*b, (*k, *ok))));
+                match next {
+                    Some(n) => *from = *n,
+                    None => {
+                        let inv = std::mem::take(inv);
+                        if self.proves(&inv) {
+                            // Nothing of it is touched, nor used.
+                            self.forgotten = Some(node);
+                            self.peer(node).state = State::Out;
+                        } else {
+                            self.compare(node, *standing, inv);
+                        }
+                    }
+                }
+                self.changes += 1;
+            }
+            (Work::Fetch | Work::Cover, Response::Blocks(found)) => {
+                let Request::Read { blocks } = &job.req else { return };
+                let got = self.accept(job.from, blocks, found.clone());
+                self.cfg.repair.spend((got.len() * BLOCK) as u64);
+                self.changes += 1;
+                if matches!(job.work, Work::Cover) {
+                    got.into_iter().for_each(|(b, d)| self.supersede(b, Some(d)));
+                } else if self.peers[&node].known() {
+                    let items: Vec<Item> = got.into_iter().map(|(block, d)| Item { block, key: self.map[&block], data: Some(d) }).collect();
+                    let joining = !self.peers[&node].is_in();
+                    if !items.is_empty() {
+                        self.start(node, node, Work::Fill, Request::Write { items, joining });
+                    }
+                }
+            }
+            (Work::Fill, Response::Written) => self.changes += 1,
+            (Work::Seal, Response::Ok(s)) if s.healthy && s.sealed == self.cfg.epoch => {
+                self.peer(node).state = State::In(*s);
+                self.changes += 1;
+                let done: Vec<u64> = self.pending.keys().copied().filter(|b| self.settled(*b)).collect();
+                done.iter().for_each(|b| _ = self.pending.remove(b));
+            }
+            (Work::Beat, Response::Ok(s)) if s.healthy && s.sealed == self.cfg.epoch => {
+                let beat = self.cfg.beat;
+                let p = self.peer(node);
+                (p.beat, p.due) = (job.sent, now + beat);
+                if self.cfg.scrub > 0 && self.keeps_data(node) && self.cfg.repair.ready(now).is_ok() {
+                    self.start(node, node, Work::Scrub, Request::Scrub { bytes: self.cfg.scrub });
+                }
+            }
+            (Work::Seal | Work::Beat, Response::Ok(_)) => self.expel(node),
+            (Work::Scrub, Response::Scrubbed { read, lost }) => {
+                self.cfg.repair.spend(*read);
+                for b in lost.iter().filter(|b| self.map.contains_key(b)).copied().collect::<Vec<_>>() {
+                    if let std::collections::btree_map::Entry::Vacant(e) = self.peer(node).missing.entry(b) {
+                        e.insert(false);
+                        self.changes += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a block was written so recently that the answers may still be on their way.
+    fn is_recent(&self, block: u64) -> bool {
+        self.map.get(&block).is_some_and(|k| k.epoch == self.cfg.epoch && k.version > self.marks[0].1)
+    }
+
+    /// What a replica is missing, apart from that.
+    fn behind(&self, p: &Peer) -> usize {
+        // If there are so many it does not matter.
+        if p.missing.len() > MAX_EMPTY { p.missing.len() } else { p.missing.keys().filter(|b| !p.is_in() || !self.is_recent(**b)).count() }
+    }
+
+    /// Whether every replica has everything.
+    pub fn whole(&self) -> bool {
+        self.fenced.is_none() && self.decided && !self.outdated && self.peers.values().all(|p| p.is_in() && p.missing.is_empty() && p.trouble.is_none())
+    }
+
+    /// Blocks that no replica at hand has.
+    fn holes(&self) -> usize {
+        let least = self.peers.iter().filter(|(n, p)| self.keeps_data(**n) && p.known()).min_by_key(|(_, p)| p.missing.len());
+        least.map_or(0, |(_, p)| p.missing.keys().filter(|b| !self.pending.contains_key(b) && self.pick(**b, None).is_none()).count())
     }
 
     /// State of the volume as of the last contact with each replica.
     pub fn status(&self) -> Status {
         let (total, need) = (self.peers.len(), self.majority());
-        let (mut ok, mut complete) = (0, 0);
+        let (mut ok, mut complete, mut whole) = (0, 0, 0);
         let mut details = Vec::new();
+        let mut replicas = BTreeMap::new();
         for (node, p) in &self.peers {
+            let name = if self.keeps_data(*node) { "replica" } else { "witness" };
+            replicas.insert(*node, Standby { current: p.is_in() && p.trouble.is_none(), missing: p.known().then(|| self.behind(p)), trouble: p.trouble.clone() });
             if let Some(t) = &p.trouble {
-                details.push(format!("replica {node} {}", if t.starts_with("is ") { t.clone() } else { format!("reports: {t}") }));
+                details.push(format!("{name} {node} {}", if t.starts_with("is ") { t.clone() } else { format!("reports: {t}") }));
                 continue;
             }
             match p.state {
-                State::In => {
+                State::In(_) => {
                     ok += 1;
-                    if p.missing.is_empty() {
+                    if self.behind(p) == 0 {
                         complete += 1;
+                        whole += self.keeps_data(*node) as usize;
                     } else {
-                        details.push(format!("replica {node} is missing {} blocks", p.missing.len()));
+                        details.push(format!("{name} {node} is missing {} blocks", self.behind(p)));
                     }
                 }
-                State::Joining(_) => details.push(format!("replica {node} is being rebuilt ({} blocks to go)", p.missing.len())),
-                State::Out => details.push(format!("replica {node} has not joined yet")),
+                State::Joining(..) => details.push(format!("{name} {node} is being rebuilt ({} blocks to go)", p.missing.len())),
+                State::Listing(..) => details.push(format!("{name} {node} is saying what it has")),
+                State::Out => details.push(format!("{name} {node} has not joined yet")),
             }
         }
+        let holes = self.holes();
+        if holes > 0 {
+            details.push(format!("no replica at hand has the data of {holes} blocks"));
+        }
+        let spare = usize::saturating_sub(complete, need).min(usize::saturating_sub(whole, 1));
         let why = details.join("; ");
         let (health, explanation) = if let Some(e) = self.fenced {
             (Health::NoQuorum, format!("No quorum for this writer: another one took the volume with epoch {e}."))
+        } else if let Some(n) = self.forgotten {
+            (Health::NoQuorum, format!("Stopped: {}. Nothing of what it holds has been touched.", Error::Forgotten(n)))
         } else if ok < need {
             (Health::NoQuorum, format!("No quorum: {ok} of {total} replicas available and {need} are needed. Reads and writes are refused so no data is lost. Reason: {why}."))
         } else if why.is_empty() {
             (Health::Healthy, format!("Healthy: all {total} replicas are up to date."))
         } else {
-            (Health::Degraded, format!("Degraded: running on {ok} of {total} replicas and can safely lose {} more. Reason: {why}.", usize::saturating_sub(complete, need)))
+            (Health::Degraded, format!("Degraded: running on {ok} of {total} replicas and can safely lose {spare} more. Reason: {why}."))
         };
-        Status { health, explanation }
+        Status { health, explanation, spare, holes, replicas, forgotten: self.forgotten }
     }
 }
 
+/// Compares by words, which is much faster than by bytes.
+fn is_zero(d: &[u8]) -> bool {
+    d.chunks(64).all(|c| c.iter().fold(0, |a, b| a | b) == 0)
+}
+
 /// Bandwidth limiter: allows an overrun and makes up for it by waiting afterwards.
+#[derive(Debug)]
+pub struct Throttle(Mutex<Bucket>);
+
+#[derive(Debug)]
 struct Bucket {
     rate: u64,
     tokens: f64,
     last: Duration,
 }
 
-impl Bucket {
-    fn ready(&mut self, now: Duration) -> std::result::Result<(), Duration> {
-        let rate = self.rate as f64;
-        // Unused allowance does not build up beyond a quarter of a second.
-        self.tokens = (self.tokens + (now.saturating_sub(self.last)).as_secs_f64() * rate).min(rate / 4.0);
-        self.last = now;
-        if self.tokens >= 0.0 { Ok(()) } else { Err(Duration::from_secs_f64((-self.tokens / rate).min(60.0)).max(Duration::from_millis(1))) }
+impl Throttle {
+    /// In bytes per second.
+    pub fn new(rate: u64) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Bucket { rate: rate.max(1), tokens: 0.0, last: Duration::ZERO })))
     }
 
-    fn spend(&mut self, bytes: u64) {
-        self.tokens -= bytes as f64;
+    pub fn set(&self, rate: u64) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).rate = rate.max(1);
+    }
+
+    fn ready(&self, now: Duration) -> std::result::Result<(), Duration> {
+        let mut b = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let rate = b.rate as f64;
+        // Unused allowance does not build up beyond a quarter of a second.
+        b.tokens = (b.tokens + (now.saturating_sub(b.last)).as_secs_f64() * rate).min(rate / 4.0);
+        b.last = b.last.max(now);
+        if b.tokens >= 0.0 { Ok(()) } else { Err(Duration::from_secs_f64((-b.tokens / rate).min(60.0)).max(Duration::from_millis(1))) }
+    }
+
+    fn spend(&self, bytes: u64) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).tokens -= bytes as f64;
     }
 }

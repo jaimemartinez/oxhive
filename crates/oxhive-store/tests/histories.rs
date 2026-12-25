@@ -7,8 +7,8 @@ use oxhive_store::BLOCK;
 use oxhive_store::engine;
 use oxhive_store::engine::{Engine, Format};
 use oxhive_store::proto::NodeId;
-use oxhive_store::sim::{Chaos, Fault, NetConfig, Rng, SimDisk, SimEndpoint, SimNet, Stats};
-use oxhive_store::writer::{Config, Error, Health, Step, Writer};
+use oxhive_store::sim::{Chaos, Fault, Moment, NetConfig, Rng, SimDisk, SimEndpoint, SimNet, Stats};
+use oxhive_store::writer::{Config, EPOCH_STEP, Error, Health, Step, Throttle, Writer};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,10 +90,110 @@ struct Totals {
     unreadable: u64,
 }
 
+/// Where the faults of a history fall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Aim {
+    Anywhere,
+    /// While another writer takes the volume.
+    Change,
+    /// In the replica that is given what it lacks, or in those that give it.
+    Rebuild,
+    /// The same, and it is a new disk.
+    Replace,
+    /// Disks without room, in any of those moments.
+    Full,
+    /// A replica finds out that it is damaged halfway through a change: it had promised, and had not sealed.
+    Damage,
+    /// Those at hand are not the ones of a moment ago: one that is behind takes part in a change with another one
+    /// that does not get to the end of it, and what comes next finds it with the one that was away.
+    Turns,
+    /// Each writer sees different replicas, and the one that all of them see forgets what it promised.
+    Apart,
+}
+
+/// Each fault waits for its moment, and then for some operation of the disk: those of the files and those of
+/// the folder. Most openings after it fail too, and the power goes once more.
+fn aimed(aim: Aim, rng: &mut Rng, net: &SimNet, nodes: &[NodeId], victim: NodeId, span: u64, writers: usize) {
+    net.schedule(ms(0), Chaos::Rough(60));
+    for _ in 0..2 + rng.below(4) {
+        let at = ms(rng.below(span));
+        let node = nodes[rng.below(nodes.len() as u64) as usize];
+        if aim == Aim::Damage {
+            net.schedule(at, if rng.chance(50) { Chaos::Flip(victim) } else { Chaos::FlipEnd(victim) });
+            let moment = [Moment::Take, Moment::Seal, Moment::Rebuild, Moment::Write][rng.below(4) as usize];
+            net.schedule(at, Chaos::FaultAt(victim, moment, rng.below(14), Fault::Cut));
+            continue;
+        }
+        if aim == Aim::Turns {
+            let first = rng.below(nodes.len() as u64) as usize;
+            let [a, b, c] = [0, 1, 2].map(|i| nodes[(first + i) % nodes.len()]);
+            let away = |at, n| (0..writers).for_each(|w| net.schedule(at, Chaos::Block(w, n)));
+            let (second, third) = (at + ms(20 + rng.below(80)), at + ms(110 + rng.below(80)));
+            away(at, c);
+            net.schedule(second, Chaos::Unblock);
+            away(second, b);
+            net.schedule(second, Chaos::FaultAt(a, Moment::Seal, rng.below(6), Fault::Cut));
+            net.schedule(third, Chaos::Unblock);
+            away(third, a);
+            net.schedule(third + ms(50 + rng.below(100)), Chaos::Unblock);
+            continue;
+        }
+        if aim == Aim::Apart {
+            // The old writers do not reach the one that forgets until it has: before that, it would tell them that
+            // there is a newer one.
+            let others: Vec<NodeId> = nodes.iter().copied().filter(|n| *n != victim).collect();
+            let forgets = at + ms(20 + rng.below(130));
+            net.schedule(forgets, Chaos::Replace(victim));
+            net.schedule(forgets, Chaos::Unblock);
+            for w in 0..writers {
+                let old = w < writers / 2;
+                if old {
+                    net.schedule(at, Chaos::Block(w, victim));
+                }
+                for n in others.iter().skip(old as usize).step_by(2) {
+                    [at, forgets].into_iter().for_each(|t| net.schedule(t, Chaos::Block(w, *n)));
+                }
+            }
+            net.schedule(forgets + ms(50 + rng.below(150)), Chaos::Unblock);
+            continue;
+        }
+        // The one that has to be brought up to date.
+        let behind = if aim == Aim::Replace { victim } else { node };
+        match aim {
+            Aim::Replace => net.schedule(at, Chaos::Replace(victim)),
+            Aim::Rebuild | Aim::Full => net.schedule(at, Chaos::PowerCut(behind)),
+            _ => {}
+        }
+        let (moment, whose) = match (aim, rng.below(6)) {
+            (Aim::Change, n) => ([Moment::Take, Moment::Seal][n as usize % 2], node),
+            (Aim::Full, n) => ([Moment::Write, Moment::Take, Moment::Seal, Moment::Rebuild, Moment::Rebuild, Moment::Write][n as usize], behind),
+            (_, 0..=2) => (Moment::Rebuild, behind),
+            (_, 3) => (Moment::Seal, behind),
+            // A block that one of them cannot read is lost there, so here only the power goes.
+            _ => (Moment::Read, node),
+        };
+        let fault = match aim {
+            Aim::Full => Fault::Full,
+            _ if moment == Moment::Read => Fault::Cut,
+            _ => [Fault::Cut, Fault::Error, Fault::Error][rng.below(3) as usize],
+        };
+        net.schedule(at, Chaos::FaultAt(whose, moment, rng.below(14), fault));
+        if rng.chance(50) {
+            net.schedule(at + ms(rng.below(250)), Chaos::PowerCut(whose));
+        }
+    }
+}
+
 fn run(seed: u64) -> Result<(Totals, Stats), String> {
+    history(seed, Aim::Anywhere)
+}
+
+fn history(seed: u64, aim: Aim) -> Result<(Totals, Stats), String> {
     let mut rng = Rng(seed);
     let nodes: Vec<NodeId> = (1..=if rng.chance(20) { 5 } else { 3 }).collect();
-    let writers = 2 + rng.below(3) as usize;
+    // Two with data and one that only votes.
+    let witness = (nodes.len() == 3 && rng.chance(40)).then_some(3);
+    let writers = if matches!(aim, Aim::Turns | Aim::Apart) { 4 } else { 2 + rng.below(3) as usize };
     let blocks = 3 + rng.below(4);
     let span = 100 + rng.below(500);
     let mut disks = BTreeMap::new();
@@ -104,21 +204,35 @@ fn run(seed: u64) -> Result<(Totals, Stats), String> {
     }
     let bad = |rng: &mut Rng, max| if rng.chance(60) { rng.below(max) } else { 0 };
     let net_cfg = NetConfig { delay: 200 + rng.below(1500), drop: bad(&mut rng, 20), duplicate: bad(&mut rng, 20), straggle: bad(&mut rng, 10) };
-    let net = SimNet::new(rng.draw(), net_cfg, disks, engine::Config { segment: 30_000, capacity: 1 << 30 }, writers + 1);
+    let net = SimNet::new(rng.draw(), net_cfg, disks, engine::Config { segment: if aim == Aim::Anywhere { 30_000 } else { 14_000 }, capacity: 1 << 30 }, writers + 1);
 
     // With N replicas, silent damage is tolerated on a minority: here, always the same one.
-    let victim = nodes[rng.below(nodes.len() as u64) as usize];
-    for _ in 0..rng.below(9) {
+    // With a witness there are only two copies, so it is the witness.
+    let victim = witness.unwrap_or(nodes[rng.below(nodes.len() as u64) as usize]);
+    if aim != Aim::Anywhere {
+        aimed(aim, &mut rng, &net, &nodes, victim, span, writers);
+    }
+    for _ in 0..if aim == Aim::Anywhere { rng.below(9) } else { 0 } {
         let at = ms(rng.below(span));
         let node = nodes[rng.below(nodes.len() as u64) as usize];
-        let what = match rng.below(13) {
+        let what = match rng.below(15) {
             0..=2 => Chaos::PowerCut(node),
             3 => Chaos::PowerCutAll,
             4 | 5 => Chaos::DiskFault(node, rng.below(20), [Fault::Cut, Fault::Error, Fault::Full][rng.below(3) as usize]),
             6 => Chaos::Replace(victim),
             7..=8 => {
                 net.schedule(at + ms(1), Chaos::PowerCut(victim));
-                Chaos::Flip(victim)
+                if seed.is_multiple_of(4) {
+                    net.schedule(at, Chaos::FlipEnd(victim));
+                    Chaos::FlipEnd(victim)
+                } else {
+                    Chaos::Flip(victim)
+                }
+            }
+            9 | 10 => {
+                // Its service, with the writer that lives in it or without any.
+                net.schedule(at + ms(rng.below(300)), Chaos::Wake(node));
+                Chaos::Hang(node, rng.chance(60).then(|| rng.below(writers as u64) as usize))
             }
             _ => {
                 for a in 0..writers {
@@ -149,13 +263,19 @@ fn run(seed: u64) -> Result<(Totals, Stats), String> {
                 let cfg = Config {
                     vol: 1,
                     blocks,
-                    epoch,
+                    epoch: epoch * EPOCH_STEP,
                     nonce: rng.draw(),
                     nodes: nodes.iter().copied().collect(),
                     timeout: ms(40),
                     retry: ms(5),
-                    repair_rate: 50 << 20,
+                    guard: None,
+                    witness,
+                    near: None,
+                    beat: ms(20),
+                    repair: Throttle::new(50 << 20),
                     scrub: 20_000,
+                    forgiven: 0,
+                    since: None,
                 };
                 let mut c = Client { w: Writer::new(endpoint, cfg), epoch, writes: 0, log };
                 if last { finish(&mut c, blocks) } else { disturb(&mut c, &mut rng, blocks, fenced) }
@@ -173,6 +293,10 @@ fn run(seed: u64) -> Result<(Totals, Stats), String> {
         }
         result
     });
+    // Several of these at once would stop a disk that has lost nothing.
+    if let Some(w) = net.wronged() {
+        return Err(format!("{w}{}", result.err().map_or(String::new(), |e| format!(" (and then: {e})"))));
+    }
     result?;
     let (log, stats) = (log.into_inner().unwrap(), net.stats());
     check(&log.ops, &log.takeovers)?;
@@ -196,6 +320,8 @@ fn disturb(c: &mut Client, rng: &mut Rng, blocks: u64, fenced: &AtomicU64) -> Re
         match c.take() {
             Ok(()) => break,
             Err(Error::Fenced(_)) => break,
+            // There is never enough damage in a history for this.
+            Err(e @ Error::Forgotten(_)) => return Err(e.to_string()),
             Err(_) => c.w.net().sleep(ms(rng.below(30))),
         }
     }
@@ -207,6 +333,9 @@ fn disturb(c: &mut Client, rng: &mut Rng, blocks: u64, fenced: &AtomicU64) -> Re
             45..=79 => c.read(block),
             _ => c.w.maintain().map(|_| ()),
         };
+        if let Err(e @ Error::Forgotten(_)) = r {
+            return Err(e.to_string());
+        }
         if let Err(Error::Fenced(_)) = r {
             fenced.fetch_add(1, Ordering::Relaxed);
             after += 1;
@@ -257,9 +386,13 @@ fn finish(c: &mut Client, blocks: u64) -> Result<(), String> {
 
 /// Runs seeds in parallel until the time or the requested count runs out.
 fn campaign(first: u64, max: u64, time: Duration) {
+    aimed_campaign(Aim::Anywhere, first, max, time);
+}
+
+fn aimed_campaign(aim: Aim, first: u64, max: u64, time: Duration) {
     let (start, next) = (Instant::now(), AtomicU64::new(first));
-    println!("seeds from {first}");
-    let sum: [AtomicU64; 13] = Default::default();
+    println!("{aim:?}, seeds from {first}");
+    let sum: [AtomicU64; 14] = Default::default();
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(12);
     let failure = Mutex::new(None);
     std::thread::scope(|s| {
@@ -270,10 +403,10 @@ fn campaign(first: u64, max: u64, time: Duration) {
                     if seed >= first.saturating_add(max) {
                         break;
                     }
-                    match run(seed) {
-                        Err(e) => *failure.lock().unwrap() = Some(format!("seed {seed}: {e}")),
+                    match history(seed, aim) {
+                        Err(e) => *failure.lock().unwrap() = Some(format!("{aim:?}, seed {seed}: {e}")),
                         Ok((t, s)) => {
-                            let all = [1, t.acked, t.unknown, t.reads, t.fenced, t.unreadable, s.power_cuts, s.disk_faults, s.flips, s.replaced, s.corrupt_opens, s.messages, s.dropped];
+                            let all = [1, t.acked, t.unknown, t.reads, t.fenced, t.unreadable, s.power_cuts, s.disk_faults, s.flips, s.replaced, s.corrupt_opens, s.messages, s.dropped, s.hangs];
                             sum.iter().zip(all).for_each(|(a, b)| _ = a.fetch_add(b, Ordering::Relaxed));
                         }
                     }
@@ -284,7 +417,7 @@ fn campaign(first: u64, max: u64, time: Duration) {
     if let Some(f) = failure.into_inner().unwrap() {
         panic!("{f}");
     }
-    let names = ["histories", "confirmed writes", "unconfirmed", "reads", "old writer rejections", "unreadable blocks", "power cuts", "disk faults", "flipped bits", "replaced disks", "opens with damage", "messages", "dropped"];
+    let names = ["histories", "confirmed writes", "unconfirmed", "reads", "old writer rejections", "unreadable blocks", "power cuts", "disk faults", "flipped bits", "replaced disks", "opens with damage", "messages", "dropped", "hangs"];
     let text: Vec<String> = names.iter().zip(&sum).map(|(n, v)| format!("{} {n}", v.load(Ordering::Relaxed))).collect();
     println!("{} in {:.0?}", text.join(", "), start.elapsed());
 }
@@ -292,6 +425,25 @@ fn campaign(first: u64, max: u64, time: Duration) {
 #[test]
 fn random_histories() {
     campaign(1, 3000, ms(40_000));
+}
+
+/// The rare moments, each on its own. OXHIVE_SECONDS for each of them, OXHIVE_SEED to begin there.
+#[test]
+fn faults_in_the_rare_moments() {
+    let var = |n: &str| std::env::var(n).ok().and_then(|v| v.parse().ok());
+    let time = var("OXHIVE_SECONDS");
+    for aim in [Aim::Change, Aim::Rebuild, Aim::Replace, Aim::Full, Aim::Damage, Aim::Turns, Aim::Apart] {
+        if std::env::var("OXHIVE_AIM").is_ok_and(|only| only != format!("{aim:?}")) {
+            continue;
+        }
+        aimed_campaign(aim, var("OXHIVE_SEED").unwrap_or(1), if time.is_some() { u64::MAX } else { 1000 }, Duration::from_secs(time.unwrap_or(20)));
+    }
+}
+
+/// The power goes in the middle of a cleaning, and a replica with everything called itself damaged.
+#[test]
+fn a_cleaning_cut_short_is_not_damage() {
+    campaign(273_537_686_598_507, 1, ms(60_000));
 }
 
 /// OXHIVE_SECONDS=300 cargo test ... long -- --ignored --nocapture

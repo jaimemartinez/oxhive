@@ -1,4 +1,4 @@
-//! The end that a confined QEMU has of a backup that is arriving: it cannot
+//! The end that a confined QEMU has of a replicated disk, or of a backup that is arriving: it cannot
 //! connect again when the other end restarts, so this process does it. See `oxhive_store::relay`.
 
 use anyhow::{Context, Result};

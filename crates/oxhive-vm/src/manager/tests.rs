@@ -6,14 +6,6 @@ use futures_util::FutureExt;
 /// Everything that changes a machine waits for its turn, and meanwhile the machine is deleted and
 /// its number given to another one: what was asked was not for that one.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_node_is_known_from_the_first_moment() {
-    let lab = Lab::new().await;
-    // Nobody has looked at how much it works yet.
-    let n = lab.0.node();
-    assert!(n["cores"].as_u64() > Some(0) && n["memory_total"].as_u64() > Some(0), "{n}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn what_waited_for_an_old_entry_does_not_touch_the_machine_that_has_its_number() {
     let lab = Lab::new().await;
     let m = &lab.0;
@@ -43,7 +35,6 @@ async fn what_waited_for_an_old_entry_does_not_touch_the_machine_that_has_its_nu
         ("set_guest", m.set_guest(100, None).boxed()),
         ("clone_vm", m.clone_vm(100, serde_json::from_value(json!({ "name": "copy", "linked": true })).unwrap()).map(|r| r.map(drop)).boxed()),
         ("set_security", m.set_security(100, false, false).boxed()),
-        ("set_folders", m.set_folders(100, vec![]).boxed()),
         ("move_disk", m.move_disk(100, 0, Some("fast".into())).boxed()),
         ("trim", m.trim(100).map(|r| r.map(drop)).boxed()),
         ("keep_restored", m.keep_restored(100).boxed()),

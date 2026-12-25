@@ -225,9 +225,7 @@ async fn keep(req: Request, fields: &[&str], d: &mut Draft) -> std::result::Resu
     if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
         for f in fields {
             let (name, only_whether) = f.strip_suffix('?').map_or((*f, false), |n| (n, true));
-            let (name, no_text) = name.strip_suffix('#').map_or((name, false), |n| (n, true));
             match pick(&v, name) {
-                Some(found) if no_text && !(found.is_number() || found.is_boolean()) => {}
                 Some(found) if only_whether => drop(d.fields.insert(name.into(), (!found.is_null()).into())),
                 // A parameter of the route is what counts, not what the body says.
                 Some(found) if !d.fields.contains_key(name) => d.fields.extend(plain(&found).map(|v| (name.into(), v))),
