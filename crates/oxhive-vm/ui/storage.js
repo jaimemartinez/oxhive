@@ -41,17 +41,9 @@ export function storageSigns(N) {
 const where = (d) => d.place?.location ?? "";
 /** For a machine that QEMU paused because its disk could not be written. */
 export function cure(v) {
-  if (v.problem_stays) return startAnew(v);
   const n = Number(/disk (\d+)/.exec(v.problem)?.[1] ?? 0), i = v.numbers ? v.numbers.indexOf(n) : n, disk = v.disks[i];
   if (!disk || !/space/i.test(v.problem) || !limitTo(v.home.limit, () => everywhere("administrator", "storage-manage"))) return null;
   return v.home.storage.some((l) => l.ready && (l.name ?? "") !== where(disk) && l.free > disk.size_gib * 2 ** 30) ? { label: "Move the disk…", run: () => attempt(moveDisk(v, i)) } : { label: "Free space…", run: () => freeSpace(v.home, disk.place?.location ?? null) };
-}
-/** Resuming did not cure it. QEMU has to open the disk again, and that is a new start. */
-function startAnew(v) {
-  const { stop, start } = actions(v), power = (action) => run(`${v.url}/power/${action}`, { method: "POST" });
-  return { label: "Force stop and start…", why: stop?.why || start?.why, run: () => ask(`Force stop and start ${v.settings.name}`,
-    "What its system had not written yet is lost, as in a power cut. What is already on the drive stays. Check first that the drive works: if it does not, the machine does not start again.",
-    "Force stop and start", async () => { await power("stop"); await power("start"); }) };
 }
 /** What can be done now to have more room in a place. Nothing here loses anything by itself. */
 export function freeSpace(N, name = null) {

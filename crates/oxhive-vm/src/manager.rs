@@ -25,17 +25,20 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 mod autostart;
 mod away;
 mod backup;
+mod boot_entries;
 mod boxes;
 mod brake;
 mod busy;
 mod changes;
 mod folders;
+mod export;
 mod guest;
 mod ha;
 mod host;
 mod hot;
 mod identity;
 mod import;
+mod origin;
 mod limits;
 mod measure;
 mod migrate;
@@ -67,7 +70,9 @@ pub mod unread;
 mod vault;
 pub use brake::stand_guard;
 pub use host::Limits;
+pub use export::{NewExport, Outgoing};
 pub use import::{NewImport, check_image_name};
+pub use origin::{NewBring, NewOrigin, is_backup_name};
 pub(crate) use import::looks_whole;
 pub use migrate::{Disks, Trip};
 pub use files::{Download, this_is_the_program};
@@ -87,8 +92,6 @@ use guest::{Resting, describe_rest};
 use vault::Vault;
 
 const SAMPLE_SECS: u64 = 5;
-/// An error of a drive this soon after resuming is the one of before.
-const AGAIN: Duration = Duration::from_secs(60);
 const SAMPLES: usize = 120;
 
 /// Beside the configuration of a machine that went back to a snapshot: the largest that each disk has been.
@@ -150,9 +153,7 @@ struct Entry {
     /// Set while a backup or a copy uses the disks.
     busy: Mutex<Option<Arc<backup::Busy>>>,
     /// Why QEMU paused it, if nobody else did.
-    problem: Mutex<Option<storage::Fault>>,
-    /// When it was resumed after an error of a drive, and its process.
-    resumed: Mutex<Option<(u32, Instant)>>,
+    problem: Mutex<Option<String>>,
     /// It is running, but the process of its TPM is not.
     tpm_lost: AtomicBool,
     folders: Mutex<folders::Seen>,
@@ -163,6 +164,8 @@ struct Entry {
     /// It runs from a backup, and its disks do not have everything yet.
     arriving: RwLock<Option<arrive::Arriving>>,
     guest: guest::Guest,
+    /// Set while somebody takes its disks to another platform.
+    export: Mutex<Option<Arc<export::Export>>>,
     /// What high availability knows of it.
     ha: ha::Mine,
     hot: hot::Hot,
@@ -207,6 +210,8 @@ pub struct VmView {
     backup: Option<Value>,
     /// The same for a copy being made from this machine.
     clone: Option<Value>,
+    /// The export under way: the same, with its stage and the name and size of its file.
+    export: Option<Value>,
     /// The same for a disk being moved to another location of this node.
     disk_move: Option<Value>,
     /// The same for a backup being restored over it.
@@ -217,8 +222,6 @@ pub struct VmView {
     arriving: Option<Value>,
     /// Why it is paused, when it was not the user who paused it.
     problem: Option<String>,
-    /// Resuming did not cure it: only stopping it and starting it again can.
-    problem_stays: bool,
     /// Its files cannot be read, so the rest is only what could be known and nothing is changed in it.
     unread: Option<unread::Unread>,
     /// Initial guest configuration, without secrets.
@@ -357,6 +360,7 @@ pub struct Manager {
     pub(crate) downloads: crate::downloads::Downloads,
     pub(crate) rollouts: crate::rollout::Rollouts,
     folders: folders::Folders,
+    origins: origin::Origins,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -381,7 +385,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), resumed: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default(), export: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -523,6 +527,7 @@ impl Manager {
             drives: Default::default(),
             rollouts: Default::default(),
             folders: Default::default(),
+            origins: Default::default(),
         });
         if let Err(e) = m.finish_handing() {
             eprintln!("Warning: a disk was being given to another machine and it could not be finished: {}", e.message);
@@ -601,13 +606,13 @@ impl Manager {
             started: rt.as_ref().map(|r| r.started).filter(|s| *s > 0),
             backup: progress(backup::Job::Backup),
             clone: progress(backup::Job::Clone),
+            export: entry.export.lock().unwrap().as_ref().map(|x| x.view()),
             disk_move: progress(backup::Job::Move),
             restoring: progress(backup::Job::Restore),
             arriving: entry.arriving_view(),
             restored: entry.restored.read().unwrap().as_ref().map(|r| r.0.clone()),
             unread: entry.unread(),
-            problem: rt.as_ref().and_then(|_| entry.problem.lock().unwrap().as_ref().map(|p| p.text.clone())),
-            problem_stays: rt.is_some() && entry.problem.lock().unwrap().as_ref().is_some_and(|p| p.again),
+            problem: rt.as_ref().and_then(|_| entry.problem.lock().unwrap().clone()),
             guest,
             agent: entry.guest_view(),
             security_fixed: self.security_fixed(vm.id),
@@ -738,17 +743,11 @@ impl Manager {
                     entry.hot.look();
                 }
                 let paused_itself = status == "io-error";
-                let problem = if paused_itself {
-                    let blocks = c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default();
-                    // Once it stopped, it is known whether that was because of the resume, and it stays so.
-                    let known = entry.problem.lock().unwrap().as_ref().map(|p| p.again);
-                    let again = known.unwrap_or_else(|| entry.resumed.lock().unwrap().take().is_some_and(|(pid, at)| pid == rt.pid && at.elapsed() < AGAIN));
-                    let arriving = entry.arriving_problem().map(|text| storage::Fault { text, failed: false, again: false });
-                    arriving.or(storage::fault(&entry.vm(), &blocks, again))
+                *entry.problem.lock().unwrap() = if paused_itself {
+                    entry.arriving_problem().or(storage::fault(&entry.vm(), &c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default()))
                 } else {
                     None
                 };
-                *entry.problem.lock().unwrap() = problem;
                 if paused_itself { "paused".into() } else { status }
             }
         };
@@ -1345,9 +1344,6 @@ impl Manager {
             return Err(Error::conflict("This protected machine has no guard, so it cannot go on"));
         }
         e.qmp(cmd, None).await?;
-        if cmd == "cont" && e.problem.lock().unwrap().take().is_some_and(|p| p.failed) {
-            *e.resumed.lock().unwrap() = e.runtime().map(|rt| (rt.pid, Instant::now()));
-        }
         self.refresh(&e).await;
         if cmd == "cont" {
             let (this, e) = (self.clone(), e.clone());

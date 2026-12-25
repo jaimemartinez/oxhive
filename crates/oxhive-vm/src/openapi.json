@@ -104,6 +104,105 @@
           }
         ]
       },
+      "AlertDestination": {
+        "description": "Who is told of the alerts.",
+        "oneOf": [
+          {
+            "description": "An address that receives each message, signed as in Standard Webhooks.",
+            "properties": {
+              "inside": {
+                "description": "Accepts an address of this node or of a private network, which is refused without it.",
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "webhook"
+              },
+              "name": {
+                "description": "Up to 32 lowercase letters, digits or `-`.",
+                "type": "string"
+              },
+              "secret": {
+                "description": "From 16 to 200 characters. It is never shown again.",
+                "type": "string"
+              },
+              "url": {
+                "description": "With `https://`. Afterwards only its host is shown.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "url",
+              "secret"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Mail through a server, always encrypted.",
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "inside": {
+                "description": "Accepts an address of this node or of a private network, which is refused without it.",
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "email"
+              },
+              "name": {
+                "description": "Up to 32 lowercase letters, digits or `-`.",
+                "type": "string"
+              },
+              "password": {
+                "description": "Of that server. It is never shown again.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "port": {
+                "description": "465 or 587 if it is not given, as `tls` says.",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "server": {
+                "type": "string"
+              },
+              "tls": {
+                "description": "`implicit`, encrypted from the start, or `starttls`.",
+                "type": "string"
+              },
+              "to": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "user": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "server",
+              "tls",
+              "from",
+              "to"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Arch": {
         "description": "The processor that a machine has, which may not be the one of its node.",
         "enum": [
@@ -818,6 +917,14 @@
         ],
         "type": "object"
       },
+      "FileFormat": {
+        "enum": [
+          "ova",
+          "qcow2",
+          "raw"
+        ],
+        "type": "string"
+      },
       "Filter": {
         "properties": {
           "action": {
@@ -1159,6 +1266,13 @@
         ],
         "type": "object"
       },
+      "Kind": {
+        "enum": [
+          "proxmox",
+          "vsphere"
+        ],
+        "type": "string"
+      },
       "Leaving": {
         "properties": {
           "force": {
@@ -1348,6 +1462,56 @@
         ],
         "type": "object"
       },
+      "NewAlertDestination": {
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/AlertDestination"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/Proof",
+            "description": "The password and the second factor of whoever asks, who must have one."
+          }
+        },
+        "required": [
+          "destination",
+          "proof"
+        ],
+        "type": "object"
+      },
+      "NewBring": {
+        "properties": {
+          "id": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "images": {
+            "description": "Images already in this node, one for each disk and in its order. If empty, the platform gives them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "locations": {
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "NewClone": {
         "properties": {
           "guest": {
@@ -1480,6 +1644,29 @@
         "required": [
           "url",
           "name"
+        ],
+        "type": "object"
+      },
+      "NewExport": {
+        "properties": {
+          "disk": {
+            "description": "In `qcow2` and `raw`, only this one. Without it, all of them: in a tar file if there are several.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "format": {
+            "$ref": "#/components/schemas/FileFormat"
+          },
+          "uncompressed": {
+            "description": "In an OVA, without compressing: it is ready at once and takes longer to arrive.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "format"
         ],
         "type": "object"
       },
@@ -1725,6 +1912,37 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "NewOrigin": {
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "description": "SHA-256 of its certificate, if a person has looked at it there and it is that one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "password": {
+            "description": "The password, or the secret of a token of Proxmox VE. It is not kept.",
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "address",
+          "user",
+          "password"
         ],
         "type": "object"
       },
@@ -2296,6 +2514,7 @@
           "vm-replicate",
           "vm-start-anyway",
           "vm-clone",
+          "vm-export",
           "vm-migrate",
           "vm-priority",
           "folder-share",
@@ -4713,6 +4932,65 @@
           }
         },
         "summary": "The alerts under way, the silences and the destinations",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/alerts/destinations": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewAlertDestination"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Send the alerts to `destination.name`",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/alerts/destinations/{name}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stop sending the alerts to `name`",
         "tags": [
           "Alerts"
         ]
@@ -9071,6 +9349,220 @@
         ]
       }
     },
+    "/origins": {
+      "post": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewOrigin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Connect to Proxmox VE, ESXi or vCenter, only to read. Answers with its machines or, if its certificate is not trusted, with the fingerprint that a person has to accept",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/origins/{origin}": {
+      "delete": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Disconnect",
+        "tags": [
+          "Images"
+        ]
+      },
+      "get": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Its machines, and those that are arriving. The connection is forgotten after half an hour without use",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/origins/{origin}/machines/{machine}": {
+      "get": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "machine",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What a machine has there, what does not come and what will be different",
+        "tags": [
+          "Images"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "machine",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewBring"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Bring it: its disks come from there, if it gives them, or from images that are already in this node, one for each",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/origins/{origin}/machines/{machine}/cancel": {
+      "post": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "machine",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stop bringing it",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
     "/plans/{name}": {
       "delete": {
         "description": "Needs: Administrator, only from the browser",
@@ -11065,6 +11557,139 @@
           }
         },
         "summary": "Grow disk `index` of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/export": {
+      "get": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What would stay behind if the machine were exported, and the export under way",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewExport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Export machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/export/cancel": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the export of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/export/file": {
+      "get": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The file of the export, once it is ready. If the connection is cut, it can be asked for again",
         "tags": [
           "Machines"
         ]

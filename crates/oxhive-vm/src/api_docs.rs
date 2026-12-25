@@ -84,7 +84,15 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /fleet", "What is known now of the paired nodes, without waiting for them"),
     ("GET /vms/{id}/folders", "The folders that this node shares, those that the machine wants, and what is missing"),
     ("PUT /vms/{id}/folders", "Give the machine these folders of the node, and no other. If it is running, from its next start"),
-    ("GET /imports", "The images that were uploaded to import, and those being converted"),
+    ("GET /vms/{id}/export", "What would stay behind if the machine were exported, and the export under way"),
+    ("GET /vms/{id}/export/file", "The file of the export, once it is ready. If the connection is cut, it can be asked for again"),
+    ("POST /origins", "Connect to Proxmox VE, ESXi or vCenter, only to read. Answers with its machines or, if its certificate is not trusted, with the fingerprint that a person has to accept"),
+    ("GET /origins/{origin}", "Its machines, and those that are arriving. The connection is forgotten after half an hour without use"),
+    ("DELETE /origins/{origin}", "Disconnect"),
+    ("GET /origins/{origin}/machines/{machine}", "What a machine has there, what does not come and what will be different"),
+    ("POST /origins/{origin}/machines/{machine}", "Bring it: its disks come from there, if it gives them, or from images that are already in this node, one for each"),
+    ("POST /origins/{origin}/machines/{machine}/cancel", "Stop bringing it"),
+    ("GET /imports", "The images and backups of Proxmox VE that were uploaded to import, and those being converted"),
     ("GET /shares", "The network drives that the node keeps connected, without asking their servers. `user` is the number of the user that writes there"),
     ("POST /shares", "Connect a network drive, NFS 4, SMB 3, iSCSI or NVMe over TCP, and make it a storage location with that name. For one that is there, it changes its user and password. The password is never answered"),
     ("POST /shares/examine", "What is in an iSCSI or NVMe drive, without changing it: `nothing`, `ours` (with the `node` that did not leave it well) or `other`. To erase it, its `seal` has to be given back"),
@@ -144,7 +152,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Containers", &["/containers"]),
     ("Backups", &["/backups"]),
     ("Other sites", &["/sites", "/plans"]),
-    ("Images", &["/isos", "/imports", "/downloads"]),
+    ("Images", &["/isos", "/imports", "/origins", "/downloads"]),
     ("Storage and networks", &["/storage", "/shares", "/networks"]),
     ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
@@ -373,7 +381,7 @@ impl Code {
     /// The routes behind `authorize`, with what their handlers take and answer.
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
-        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("folders_api.rs", "pub fn bridge()", "\n}"),
+        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("folders_api.rs", "pub fn bridge()", "\n}"), ("export_api.rs", "pub fn bridge()", "\n}"), ("origin_api.rs", "pub fn bridge()", "\n}"),
             ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];

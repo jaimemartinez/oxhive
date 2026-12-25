@@ -3,6 +3,7 @@
 //! It only reads the other modules over loopback. Whatever does not answer is reported as
 //! "no data", never as "all well".
 
+pub mod added;
 pub mod api;
 pub mod config;
 pub mod engine;

@@ -8,6 +8,7 @@ import { createConsole } from "./console.js";
 import { beyond, can, everywhere } from "./users.js";
 import { movePanel } from "./migrate.js";
 import { folderPanel } from "./folders.js";
+import { exportPanel } from "./export.js";
 import { adopt, reached, whereItWent } from "./nodes.js";
 import { cardLines } from "./networks.js";
 import { systemLines } from "./guest.js";
@@ -89,7 +90,7 @@ export function vmPage(S, id, show) {
   const copies = h("section", { class: "panel" });
   let copiesKey = "";
   const diskMove = h("div"), why = h("ul", { class: "notes" });
-  const move = movePanel(), part = resourcePanel(() => find()), shared = folderPanel(() => find());
+  const move = movePanel(), taken = exportPanel(), part = resourcePanel(() => find()), shared = folderPanel(() => find());
   const system = h("section", { class: "panel" });
   let systemKey = "";
   const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = snapshotsPanel(S, id);
@@ -105,7 +106,7 @@ export function vmPage(S, id, show) {
     title.textContent = s.name;
     status.replaceChildren(vmLabel(vm));
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm, false)));
-    const fix = vm.problem && cure(vm), next = changes(vm), whys = [...(vm.problem ? [h("li", { class: "bad" }, vm.problem, fix && h("div", { class: "line" }, btn(fix.label, fix.run, "", { why: fix.why })))] : []), ...(vm.unread ? [h("li", { class: "bad" }, h("p", {}, `${vm.unread.why}.`), h("p", {}, `${vm.unread.cure}. Until then ${off ? "it does not start" : "it goes on running"}, and nothing of it is changed or deleted. It comes back by itself once its files can be read.`), h("p", {}, h("code", {}, vm.unread.file)), h("p", {}, "What is shown here is what could be known of it."))] : []), ...(next.length ? [h("li", { class: "plain" }, h("p", {}, `${off ? "It will start with" : "From its next start"}: ${next.join(", ")}.`),
+    const fix = vm.problem && cure(vm), next = changes(vm), whys = [...(vm.problem ? [h("li", { class: "bad" }, vm.problem, fix && h("div", { class: "line" }, btn(fix.label, fix.run)))] : []), ...(vm.unread ? [h("li", { class: "bad" }, h("p", {}, `${vm.unread.why}.`), h("p", {}, `${vm.unread.cure}. Until then ${off ? "it does not start" : "it goes on running"}, and nothing of it is changed or deleted. It comes back by itself once its files can be read.`), h("p", {}, h("code", {}, vm.unread.file)), h("p", {}, "What is shown here is what could be known of it."))] : []), ...(next.length ? [h("li", { class: "plain" }, h("p", {}, `${off ? "It will start with" : "From its next start"}: ${next.join(", ")}.`),
       h("div", { class: "line" }, !off && btn("Restart now", () => ask(`Restart ${s.name}`, "Its system is asked to shut down, and it starts again with the new settings.", "Restart", a.reboot.run), "plain", { why: a.reboot?.why ?? (!a.reboot && "Resume it first") }), btn("Forget the change", () => attempt(dropNext(vm)), "plain", { why: a.edit.why })))] : []), ...unsettledNotes(vm)];
     why.replaceChildren(...whys, ...isolatedNotes(vm), ...restoredNotes(vm));
     note.hidden = !s.note;
@@ -193,7 +194,7 @@ export function vmPage(S, id, show) {
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), about), tools), why,
-      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, part.el, shared.el, disks, snaps.el, copies))],
+      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, taken.el, note, system, hardware, part.el, shared.el, disks, snaps.el, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
@@ -212,13 +213,14 @@ export function vmPage(S, id, show) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`${url}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.unread, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, vm.numbers, vm.detached, vm.changes, vm.unsettled, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.unread, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, vm.numbers, vm.detached, vm.changes, vm.unsettled, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.export), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawSystem(vm);
       part.update(vm, reached(S));
       shared.update(vm, reached(S));
       drawCopies(vm);
       move.update(vm);
+      taken.update(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;
       await snaps.update(vm, `${key} ${tasks}`);
     },

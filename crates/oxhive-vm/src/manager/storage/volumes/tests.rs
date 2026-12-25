@@ -447,7 +447,7 @@ async fn a_full_pool_pauses_the_machine() {
         let first = at().await;
         let l = location(&m).await;
         assert!(l["problem"].is_null() && l["warnings"].to_string().contains("0 GiB are free"), "{l}");
-        let why = fault(&m.entry(id).unwrap().vm(), &m.entry(id).unwrap().qmp("query-block", None).await.unwrap(), false).unwrap().text;
+        let why = fault(&m.entry(id).unwrap().vm(), &m.entry(id).unwrap().qmp("query-block", None).await.unwrap()).unwrap();
         assert!(why.contains("no space left in location p for disk 0"), "{why}");
 
         drop(ballast);

@@ -132,6 +132,9 @@ enum Cmd {
     /// Used by the server to read the files inside a backup, apart from everything else
     #[command(hide = true)]
     ReadFiles { request: String },
+    /// Used by the server to open a backup of Proxmox VE, apart from everything else
+    #[command(hide = true)]
+    ReadBackup,
     /// Shut down every running machine because the node is shutting down, once the server is
     /// closed. If the node is not shutting down it does nothing
     LeaveWithNode {
@@ -210,6 +213,7 @@ fn main() -> Result<()> {
     match &cli.command {
         Cmd::Feed { request } => oxhive_vm::manager::feed::main(request),
         Cmd::ReadFiles { request } => oxhive_files::main(request),
+        Cmd::ReadBackup => oxhive_files::read_vma(),
         _ => serve(cli),
     }
 }
@@ -309,7 +313,7 @@ async fn serve(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Cmd::ReadFiles { .. } | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } | Cmd::HashPassword | Cmd::Understands => unreachable!("done before"),
+        Cmd::ReadFiles { .. } | Cmd::ReadBackup | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } | Cmd::HashPassword | Cmd::Understands => unreachable!("done before"),
         Cmd::LeaveWithNode { each, all, now } => {
             if !now && !node_is_leaving().await {
                 return Ok(());

@@ -39,6 +39,7 @@ pub(super) enum Job {
     #[default]
     Backup,
     Clone,
+    Export,
     Import,
     Move,
     Restore,
@@ -281,6 +282,7 @@ impl Entry {
         match self.busy.lock().unwrap().as_ref().map(|b| b.job) {
             None => Ok(()),
             Some(Job::Backup) => Err(Error::conflict("A backup is reading the disks of this machine: wait for it or cancel it")),
+            Some(Job::Export) => Err(Error::conflict("This machine is being exported: wait until its file has been fetched, or cancel it")),
             Some(Job::Restore) => Err(Error::conflict("A backup is being restored over this machine: wait for it or cancel it")),
             Some(Job::Move) => Err(Error::conflict("A disk of this machine is being moved: wait for it or cancel it")),
             Some(_) => Err(Error::conflict("The disks of this machine are being copied: wait for the copy or cancel it")),
@@ -567,7 +569,7 @@ impl Manager {
     }
 
     /// Areas that QEMU knows to be empty.
-    async fn zeros(&self, address: &nbd::Address, disk: usize) -> anyhow::Result<Vec<(u64, u64)>> {
+    pub(super) async fn zeros(&self, address: &nbd::Address, disk: usize) -> anyhow::Result<Vec<(u64, u64)>> {
         #[derive(Deserialize)]
         struct Area {
             start: u64,
@@ -588,7 +590,7 @@ impl Manager {
 
     /// Whether QEMU gave up the frozen contents so as not to hold the guest back. It does not say
     /// so: from then on it refuses to read any of them, with this error.
-    async fn lost_its_place(&self, address: &nbd::Address, disks: usize) -> bool {
+    pub(super) async fn lost_its_place(&self, address: &nbd::Address, disks: usize) -> bool {
         for i in 0..disks {
             let answer = tokio::time::timeout(Duration::from_secs(20), self.zeros(address, i)).await;
             if matches!(answer, Ok(Err(e)) if format!("{e:#}").contains("Invalid argument")) {

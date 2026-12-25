@@ -16,6 +16,8 @@ use tower::ServiceExt;
 
 #[path = "users/access.rs"]
 mod access;
+#[path = "users/destinations.rs"]
+mod destinations;
 #[path = "users/passkeys.rs"]
 mod passkeys;
 
@@ -170,7 +172,8 @@ async fn each_role_reaches_only_its_routes() {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
         (_, p) if p.starts_with("/users") || p.starts_with("/vpn") || p.starts_with("/shares") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p == "/updates" || p == "/downloads" => "nnny",
         ("GET", "/cluster" | "/ha" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
-        (_, p) if p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") => "nnny",
+        (_, p) if p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/origins") || p.starts_with("/plans/") => "nnny",
+        (_, "/alerts/destinations" | "/alerts/destinations/{name}") => "nnny",
         (_, "/alerts/destinations/{name}/test") => "nnny",
         (_, "/advice/settings") => "nnny",
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nynn+",
@@ -189,6 +192,7 @@ async fn each_role_reaches_only_its_routes() {
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/connect" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nnyy",
         ("GET", "/imports" | "/storage/pools") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
         (_, "/vms/{id}/folders") => "nnny",
+        (_, p) if p.starts_with("/vms/{id}/export") => "nnyy",
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial") | ("POST", "/vms/{id}/trim") => "nyyy",
         ("GET", _) => "yyyy",

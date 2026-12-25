@@ -64,6 +64,10 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/clone/cancel` | Cancel the copy of machine `id` | Administrator of the machine |  | `204` |
 | `GET /vms/{id}/folders` | The folders that this node shares, those that the machine wants, and what is missing | Administrator of all |  | `200` |
 | `PUT /vms/{id}/folders` | Give the machine these folders of the node, and no other. If it is running, from its next start | Administrator of all | [NewFolders](#newfolders) | `202`, a task |
+| `GET /vms/{id}/export` | What would stay behind if the machine were exported, and the export under way | Administrator of the machine |  | `200` |
+| `POST /vms/{id}/export` | Export machine `id` | Administrator of the machine | [NewExport](#newexport) | `202`, a task |
+| `GET /vms/{id}/export/file` | The file of the export, once it is ready. If the connection is cut, it can be asked for again | Administrator of the machine |  | `200` |
+| `POST /vms/{id}/export/cancel` | Cancel the export of machine `id` | Administrator of the machine |  | `204` |
 | `POST /vms/{id}/migrate` | Move machine `id` to `to` | Administrator of all | [Trip](#trip) | `202`, a task |
 | `POST /vms/{id}/migrate/check` | Whether the machine could move to another node, and what is against it | Administrator of all | [Target](#target) | `200` |
 | `POST /vms/{id}/migrate/cancel` | Cancel the migration of machine `id` | Administrator of all |  | `204` |
@@ -201,6 +205,12 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /imports/{name}` | Import the image `name` | Administrator of all | [NewImport](#newimport) | `202`, a task |
 | `DELETE /imports/{name}` | Delete the image `name` | Administrator of all |  | `204` |
 | `POST /imports/{name}/cancel` | Cancel the import of `name` | Administrator of all |  | `204` |
+| `POST /origins` | Connect to Proxmox VE, ESXi or vCenter, only to read. Answers with its machines or, if its certificate is not trusted, with the fingerprint that a person has to accept | Administrator of all. Not from another node | [NewOrigin](#neworigin) | `200` |
+| `GET /origins/{origin}` | Its machines, and those that are arriving. The connection is forgotten after half an hour without use | Administrator of all. Not from another node |  | `200` |
+| `DELETE /origins/{origin}` | Disconnect | Administrator of all. Not from another node |  | `204` |
+| `GET /origins/{origin}/machines/{machine}` | What a machine has there, what does not come and what will be different | Administrator of all. Not from another node |  | `200` |
+| `POST /origins/{origin}/machines/{machine}` | Bring it: its disks come from there, if it gives them, or from images that are already in this node, one for each | Administrator of all. Not from another node | [NewBring](#newbring) | `202`, a task |
+| `POST /origins/{origin}/machines/{machine}/cancel` | Stop bringing it | Administrator of all. Not from another node |  | `204` |
 | `GET /isos` | The ISO images | Viewer, with what they see |  | `200` |
 | `PUT /isos/{name}` | Upload the ISO `name` | Administrator of all | `?` [Published](#published), the file | `201` |
 | `DELETE /isos/{name}` | Delete the ISO `name` | Administrator of all |  | `204` |
@@ -281,6 +291,8 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /alerts/silences` | Silence the alert `target` | Operator of all | [Silence](#silence) | `202`, a task |
 | `DELETE /alerts/silences/{id}` | End silence `id` | Operator of all |  | `202`, a task |
 | `POST /alerts/{key}/accept` | Accept the alert `key` | Operator of all |  | `202`, a task |
+| `POST /alerts/destinations` | Send the alerts to `destination.name` | Administrator, only from the browser | [NewAlertDestination](#newalertdestination) | `200` |
+| `DELETE /alerts/destinations/{name}` | Stop sending the alerts to `name` | Administrator, only from the browser |  | `204` |
 | `POST /alerts/destinations/{name}/test` | Send a test alert to `name` | Administrator of all |  | `202`, a task |
 
 ## Capacity and costs
@@ -405,6 +417,33 @@ With `"mode": "static"`
 | `address` | text | Required. With its prefix length: `192.0.2.10/24`. |
 | `gateway` | IP address or null |  |
 | `dns` | list of IP address |  |
+
+### AlertDestination
+
+Who is told of the alerts.
+
+With `"kind": "webhook"`: An address that receives each message, signed as in Standard Webhooks.
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. Up to 32 lowercase letters, digits or `-`. |
+| `url` | text | Required. With `https://`. Afterwards only its host is shown. |
+| `secret` | text | Required. From 16 to 200 characters. It is never shown again. |
+| `inside` | yes or no | Accepts an address of this node or of a private network, which is refused without it. |
+
+With `"kind": "email"`: Mail through a server, always encrypted.
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. Up to 32 lowercase letters, digits or `-`. |
+| `server` | text | Required. |
+| `port` | number or null | 465 or 587 if it is not given, as `tls` says. |
+| `tls` | text | Required. `implicit`, encrypted from the start, or `starttls`. |
+| `from` | text | Required. |
+| `to` | list of text | Required. |
+| `user` | text or null |  |
+| `password` | text or null | Of that server. It is never shown again. |
+| `inside` | yes or no | Accepts an address of this node or of a private network, which is refused without it. |
 
 ### Arch
 
@@ -659,6 +698,12 @@ What to try, before saving it.
 | `value` | text or null | A secret is never given back: without a value, the one it had stays. |
 | `secret` | yes or no |  |
 
+### FileFormat
+
+- `ova`: The machine, for VMware, VirtualBox and others.
+- `qcow2`
+- `raw`
+
 ### Filter
 
 | Field | Type | |
@@ -780,6 +825,11 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | `monthly` | number | Required. |
 | `yearly` | number | Required. |
 
+### Kind
+
+- `proxmox`
+- `vsphere`
+
 ### Leaving
 
 | Field | Type | |
@@ -857,6 +907,22 @@ With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may
 | `to` | text | Required. |
 | `services` | list of text | Required. |
 
+### NewAlertDestination
+
+| Field | Type | |
+|---|---|---|
+| `destination` | [AlertDestination](#alertdestination) | Required. |
+| `proof` | [Proof](#proof) | Required. The password and the second factor of whoever asks, who must have one. |
+
+### NewBring
+
+| Field | Type | |
+|---|---|---|
+| `id` | number or null |  |
+| `name` | text or null |  |
+| `images` | list of text | Images already in this node, one for each disk and in its order. If empty, the platform gives them. |
+| `locations` | list of text or null |  |
+
 ### NewClone
 
 | Field | Type | |
@@ -901,6 +967,14 @@ What is asked for. Files are always chosen here, never by whoever asks.
 | `sum` | text or null | The SHA-256 or SHA-512 that its author published. |
 | `sums` | text or null | Or the address of the list that has it. |
 | `unchecked` | yes or no | Without any of them, it has to be said. |
+
+### NewExport
+
+| Field | Type | |
+|---|---|---|
+| `format` | [FileFormat](#fileformat) | Required. |
+| `disk` | number or null | In `qcow2` and `raw`, only this one. Without it, all of them: in a tar file if there are several. |
+| `uncompressed` | yes or no | In an OVA, without compressing: it is ready at once and takes longer to arrive. |
 
 ### NewFolders
 
@@ -976,6 +1050,16 @@ Whatever is absent comes from the image or, failing that, gets a common value.
 | `name` | text | Required. |
 | `path` | text or null | One of the two: a folder, or a pool of `GET /storage/pools`. |
 | `pool` | text or null |  |
+
+### NewOrigin
+
+| Field | Type | |
+|---|---|---|
+| `kind` | [Kind](#kind) | Required. |
+| `address` | text | Required. |
+| `user` | text | Required. |
+| `password` | text | Required. The password, or the secret of a token of Proxmox VE. It is not kept. |
+| `fingerprint` | text or null | SHA-256 of its certificate, if a person has looked at it there and it is that one. |
 
 ### NewPasskey
 
@@ -1191,6 +1275,7 @@ One thing that a role may include.
 - `vm-replicate`
 - `vm-start-anyway`
 - `vm-clone`
+- `vm-export`
 - `vm-migrate`
 - `vm-priority`
 - `folder-share`

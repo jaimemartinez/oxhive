@@ -110,6 +110,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Linux package | `.deb` with a user of its own, no privileges, and machines that outlive the service | 5 | Done; tried on Ubuntu 24.04 |
 | Administration | Several nodes from one web interface | Granted by the managed node, up to a role; checked there against its own permissions ([how](NODES.md)) | 3 | Done; tested with several nodes on one computer, not between real servers |
 | Administration | Import VMs from other platforms | From qcow2, VMDK, VDI, VHD, VHDX, raw or OVA; never opens other files that the image names | 5 | Done |
+| Administration | Bring machines from Proxmox VE, ESXi and vCenter | [Only reading there](BRING.md), with an account that only reads; what can come and what will change is said before. Tried against servers made for the tests, not yet with a real one | 5 | In progress |
+| Administration | Export machines to other platforms | [As OVA, qcow2 or raw](EXPORT.md), straight to the browser and also while they run; what stays behind is said before. Opened by the tools of VMware and VirtualBox, but no machine was started there | 5 | In progress |
 | Administration | Updates without stopping VMs | [Module by module, going back by itself, and node by node](UPDATES.md). Missing: a key to publish packages with, and Windows | 5 | In progress |
 | Administration | Health of the drives of the node | [NVMe by itself, the others with smartctl](DRIVES.md); what was not read is never called good. Not on Windows. Untested on real drives | 5 | In progress |
 | Administration | Logs of everything in one place | [Search, by machine, and a report without private data](LOGS.md) | 5 | In progress |
@@ -142,7 +144,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place | Node by node, stopping by itself at the first problem |
 | 4 | Advice: machines too large or too small, forgotten snapshots, when the space ends | Few, with the figures behind them and the action beside them |
 | 1 | A live screen instead of pictures: fluid, any keyboard, shared clipboard, the size of the window, sound, several screens, text console, phone | It feels like sitting in front of it. No drivers of our own: Oxhive says which one the guest lacks and offers it |
-| 4 | Shared folders with the node; export as OVA | Only the folder that was given, and read-only unless asked |
+| 4 | Shared folders with the node | Only the folder that was given, and read-only unless asked |
 | 4 | Import straight from a running Proxmox or ESXi | The original is only read, and stays as it was |
 | 5 | A second copy that runs in step (fault tolerance) | Only if it can be done without a cost that nobody would accept. Measured first; it may end in "no" |
 

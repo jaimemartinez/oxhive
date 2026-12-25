@@ -103,7 +103,6 @@ there cannot be started or changed meanwhile. The others do not notice, not even
 disk in a location was made from is also written in the configuration, so that it is not asked.
 
 Mount NFS with `hard` (the default). With `soft`, a pause in the network becomes an error.
-With `hard` a cut may still end in one, because the server can forget the locks of the node: see [below](#when-it-fills-up-or-fails).
 
 ## Two computers and the same disk
 
@@ -159,14 +158,6 @@ request pending: the guest does not see an error, so it does not go on with a da
 Its page says which disk it is and what to do. Free some space or move the disk to another
 location, which works with the machine paused, and resume it: the request is repeated.
 
-After an error of the drive, resuming may fail again even if the drive works. An NFS server can forget
-the locks of a node that it does not hear. There is no length of cut that is sure to be harmless: in trials
-with Linux 6.8 on both sides, 30 seconds were enough when another node read the disk meanwhile, or only
-listed its folder, and 240 when nobody touched anything. The file that QEMU has open then gives an error
-for ever. The page says so after the first resume that fails, with a button that stops the machine by
-force and starts it. What its system had not written yet is lost with that, as in a power cut. What is
-already on the drive stays.
-
 The price is that a machine whose drive has an unreadable sector is paused each time it reads it.
 Restore a backup on another drive.
 
@@ -218,8 +209,7 @@ whole; a drive was not taken away while another program had a disk open in it, n
 well was taken; and a server that was gone was left behind and connected again when it came back.
 
 SMB 3 (Samba), NFS 4.2 and NVMe over TCP (the target of the Linux kernel), on Linux 7.0 and with the server on the same computer: cuts while something
-was being written, which arrived whole; a disconnection refused while the server does not answer, that changes nothing; and a server that comes back. Those programs held no locks: a machine does, and its
-cuts are in "When it fills up or fails".
+was being written, which arrived whole; a disconnection refused while the server does not answer, that changes nothing; and a server that comes back.
 With NFS, one program wrote without rest while the drive was disconnected: that was refused while it was in use, and the 875 files that it had closed were whole.
 
 Not tested: a server that falls in the instant after everything was written out and before its drive is gone, NFS 3 with its lock service, two nodes with the same drive of blocks at once, and two separate computers.

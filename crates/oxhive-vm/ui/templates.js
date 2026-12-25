@@ -6,6 +6,7 @@ import { copyNote } from "./security.js";
 import { copiedField, locationField, readCopied, readLocation, readyStorage } from "./storage.js";
 import { checkedAs, disks, downloads, unchecked } from "./downloads.js";
 import { everywhere } from "./users.js";
+import { originPanel } from "./origin.js";
 import { sendFile } from "./upload.js";
 import { meter, table } from "./widgets.js";
 
@@ -120,7 +121,25 @@ export function guestLines(vm, links, nameOf) {
 
 // ---- Imported images ----
 
-const KINDS = [".qcow2", ".img", ".raw", ".vmdk", ".vdi", ".vhd", ".vhdx", ".ova"];
+const BACKUPS = [".vma", ".vma.zst", ".vma.gz"];
+const KINDS = [".qcow2", ".img", ".raw", ".vmdk", ".vdi", ".vhd", ".vhdx", ".ova", ...BACKUPS];
+const isBackup = (name) => BACKUPS.some((k) => name.toLowerCase().endsWith(k));
+
+/** A backup of Proxmox VE says by itself what the machine is. */
+const backupDialog = async (image, S) => {
+  await readyStorage(S);
+  const b = image.backup;
+  const name = b.name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 63);
+  const list = (items) => h("ul", { class: "notes" }, items.map((t) => h("li", {}, `${t}.`)));
+  openDialog(`Make a machine from ${image.name}`, [
+    h("dl", { class: "facts" }, [["Processor and memory", `${b.cores} ${b.cores === 1 ? "core" : "cores"}, ${bytes(b.memory_mib * 1048576)}`], ["Firmware", b.uefi ? "UEFI" : "Legacy BIOS"], ["Disks", b.disks.map((d) => bytes(d)).join(", ")],
+      ["Checked", b.checked ? "Its compression has a sum of the data, and it is right" : "Only its headers. This file has no sum of the data of the disks, so a damaged byte in them would not be noticed"]].map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))),
+    b.left.length > 0 && [h("h3", {}, "What does not come"), list(b.left)],
+    h("h3", {}, "What will be different"), list(b.changes),
+    h("h3", {}, "The machine here"), field("Name", "name", { ...NAME, required: true, value: name }), locationField(S),
+    h("p", { class: "muted" }, "It is not started. Do not let it run at once with the one that is there, on the same network. The backup in this node is deleted at the end; the file that you uploaded it from is not touched."),
+  ], "Make", (f) => { attempt(post(`${S.base}/imports/${encodeURIComponent(image.name)}`, { name: f.get("name"), locations: [readLocation(f)] })); }, { wide: true });
+};
 
 const importDialog = async (image, S) => {
   const [node] = await Promise.all([api(`${S.base}/node`), readyStorage(S)]);
@@ -150,7 +169,7 @@ const importDialog = async (image, S) => {
 };
 
 export function importsPage(S) {
-  const input = h("input", { type: "file", accept: KINDS.join(), hidden: true, onchange: () => { if (input.files[0]) upload(input.files[0]); input.value = ""; } });
+  const input = h("input", { type: "file", accept: KINDS.join(), hidden: true, onchange: () => { if (input.files[0]) attempt(upload(input.files[0])); input.value = ""; } });
   const status = h("div", { class: "bulk", role: "status", hidden: true });
   const pick = btn([icon("plus"), "Upload image"], () => input.click(), "primary");
   const url = (i) => `${S.base}/imports/${encodeURIComponent(i.name)}`;
@@ -164,14 +183,28 @@ export function importsPage(S) {
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
       { id: "act", label: "", value: () => 0, sig: (i) => (i.progress ? Math.round(share(i.progress)) : ""), cell: (i) => (i.progress
         ? h("span", { class: "use" }, `Importing, ${pct(share(i.progress))}`, meter(share(i.progress), true), btn("Cancel", () => attempt(api(`${url(i)}/cancel`, { method: "POST" })), "plain"))
-        : [btn("Create machine…", () => attempt(importDialog(i, S)), "plain"), btn("Delete", () => remove(i), "plain")]) },
+        : [btn("Create machine…", () => attempt((i.backup ? backupDialog : importDialog)(i, S)), "plain"), btn("Delete", () => remove(i), "plain")]) },
     ],
-    empty: () => h("p", {}, `Upload a disk or an exported machine (${KINDS.join(", ")}), download one from its address, or drop it here.`),
+    empty: () => h("p", {}, `Upload a disk, an exported machine or a backup of Proxmox VE (${KINDS.join(", ")}), download one from its address, or drop it here.`),
   });
   const load = async () => list.set(await api(`${S.base}/imports`));
   const far = downloads(S, async () => {}, disks);
+  const other = originPanel(S, () => api(`${S.base}/imports`));
 
+  /** It is opened while it arrives, so how much its disks will take is not known before. */
   async function upload(file) {
+    if (!isBackup(file.name)) return send(file);
+    await readyStorage(S);
+    const store = S.storage.find((l) => !l.name && l.free != null);
+    openDialog(`Upload ${file.name}`, [
+      h("p", {}, "It is opened while it arrives, so it is not kept twice: it takes what its disks have written, which is more than the file if it is compressed."),
+      h("dl", { class: "facts" }, [["The file", bytes(file.size)], ...(store ? [["Free on this node", bytes(store.free)]] : [])].map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))),
+      store && file.size > store.free && h("p", { class: "error" }, "The file alone is larger than what is free here."),
+      h("p", { class: "muted" }, "1 GiB is always left free. If there is no more room it stops, says so and leaves nothing. To put a disk in another location it is copied there afterwards."),
+    ], "Upload", () => { attempt(send(file)); });
+  }
+
+  async function send(file) {
     const text = h("span", {}), bar = h("span");
     const mine = sendFile(`${S.base}/imports`, file, (n, all) => { text.textContent = `Uploading ${mine.name}, ${pct((n / all) * 100)} of ${bytes(all)}`; bar.replaceChildren(meter((n / all) * 100, true)); });
     text.textContent = `Uploading ${mine.name}`;
@@ -186,10 +219,10 @@ export function importsPage(S) {
   const zone = h("div", { class: "zone", ondragover: (e) => e.preventDefault(), ondrop: (e) => {
     e.preventDefault();
     const f = e.dataTransfer.files[0];
-    if (f && !pick.disabled) KINDS.some((k) => f.name.toLowerCase().endsWith(k)) ? upload(f) : fail(new Error(`${f.name} is not a known disk image`));
+    if (f && !pick.disabled) KINDS.some((k) => f.name.toLowerCase().endsWith(k)) ? attempt(upload(f)) : fail(new Error(`${f.name} is not a known disk image`));
   } }, status, far.el, list.el);
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Import"), h("p", { class: "muted" }, "Machines and disks made on other platforms")), h("div", { class: "tools" }, input, far.pick, pick)), zone],
-    async update() { await far.update(); await load(); },
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Import"), h("p", { class: "muted" }, "Machines and disks made on other platforms")), h("div", { class: "tools" }, input, other.pick, far.pick, pick)), other.el, other.rest, zone],
+    async update() { await far.update(); await load(); await other.update(); },
   };
 }

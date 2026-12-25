@@ -32,7 +32,7 @@ impl Lab {
     fn with(vms: Vec<Vm>, destination: bool, rules: &str) -> Self {
         let mut config = Config::parse(rules, std::path::Path::new(".")).unwrap();
         if destination {
-            let hook = Webhook { name: "ops".into(), url: "https://example.com/T0KEN".into(), secret_file: "x".into(), allow_private: false, ca_file: None, secret: Secret("s".into()) };
+            let hook = Webhook { name: "ops".into(), url: "https://example.com/T0KEN".into(), secret_file: "x".into(), allow_private: false, ca_file: None, secret: Secret("s".into()), page: false };
             config.webhooks.push(hook);
         }
         let obs = Observation { at: START, vm: Reading::Ok(feed(vms)), supervisor: Reading::Absent, cluster: Reading::Absent };

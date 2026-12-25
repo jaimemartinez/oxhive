@@ -166,6 +166,9 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/alerts/silences", Node(Operator)),
     ("DELETE", "/alerts/silences/{id}", Node(Operator)),
     ("POST", "/alerts/{key}/accept", Node(Operator)),
+    // It makes this node connect to it, and tells it what goes wrong here: not even with a role of one's own.
+    ("POST", "/alerts/destinations", Need::Users),
+    ("DELETE", "/alerts/destinations/{name}", Need::Users),
     ("POST", "/alerts/destinations/{name}/test", Node(Administrator)),
     // They name any machine. Nothing here touches one.
     ("GET", "/advice", Node(Viewer)),
@@ -189,6 +192,10 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // They are of the node, whoever has the machine.
     ("GET", "/vms/{id}/folders", FromVm(Administrator)),
     ("PUT", "/vms/{id}/folders", FromVm(Administrator)),
+    ("GET", "/vms/{id}/export", Vm(Administrator)),
+    ("POST", "/vms/{id}/export", Vm(Administrator)),
+    ("GET", "/vms/{id}/export/file", Vm(Administrator)),
+    ("POST", "/vms/{id}/export/cancel", Vm(Administrator)),
     // It creates a machine on another node and deletes this one.
     ("POST", "/vms/{id}/migrate", FromVm(Administrator)),
     ("POST", "/vms/{id}/migrate/check", FromVm(Administrator)),
@@ -217,6 +224,13 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/imports/{name}", Node(Administrator)),
     ("DELETE", "/imports/{name}", Node(Administrator)),
     ("POST", "/imports/{name}/cancel", Node(Administrator)),
+    // This node connects to wherever they say.
+    ("POST", "/origins", Here(Administrator)),
+    ("GET", "/origins/{origin}", Here(Administrator)),
+    ("DELETE", "/origins/{origin}", Here(Administrator)),
+    ("GET", "/origins/{origin}/machines/{machine}", Here(Administrator)),
+    ("POST", "/origins/{origin}/machines/{machine}", Here(Administrator)),
+    ("POST", "/origins/{origin}/machines/{machine}/cancel", Here(Administrator)),
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
@@ -894,6 +908,8 @@ mod tests {
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("folders_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("export_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("origin_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));

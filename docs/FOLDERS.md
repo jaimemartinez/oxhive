@@ -36,7 +36,7 @@ It is said in the same place where they are chosen.
 | Moving it while it runs | Refused. Shut down, it can move, and in the other node its folders have to be accepted |
 | High availability | A machine with folders cannot be protected, and a protected one cannot have them |
 | More memory without restarting | From the next start |
-| Snapshots and backups | They work, without what is in the folders. |
+| Snapshots and backups | They work, without what is in the folders. An export says it too |
 
 Snapshots here never have the memory of the machine, so nothing is lost there.
 

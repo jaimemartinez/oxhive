@@ -2,12 +2,13 @@
 """Folders of the node inside a small Linux, with the real virtiofsd and the unit of the package.
 
     small-guest.sh KERNEL virtiofs.ko guest.iso        (in tests/tools)
-    CI=true python3 crates/oxhive-vm/tests/real/folders.py target/debug/oxhive-vm target/debug/oxhive-folders guest.iso [--load]
+    CI=true python3 crates/oxhive-vm/tests/real/folders.py target/debug/oxhive-vm target/debug/oxhive-folders guest.iso [--load] [--silent] [--hours=N]
 
 It needs KVM, the package virtiofsd and sudo. It installs a service and a user: only for a machine that is
-thrown away afterwards, and it refuses to run without CI=true.
+thrown away afterwards, and it refuses to run without CI=true. `--load` takes thousands of files to a slow drive,
+`--silent` has one that stops answering and one that fails, and `--hours` uses the folders all that time.
 """
-import http.client, json, os, pwd, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, threading, time
+import base64, http.client, json, os, pwd, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 
 if os.environ.get("CI") != "true":
     sys.exit("it installs a service with sudo: only for a machine that is thrown away afterwards")
@@ -35,6 +36,7 @@ def check(what, good, detail=""):
     say("good  " if good else "FAILED", what, detail if not good else "")
     if not good:
         failures.append(what)
+    return good
 
 
 def sudo(*cmd, text=None, ok=False):
@@ -395,8 +397,215 @@ def loaded():
         sudo("losetup", "-d", drive, ok=True)
 
 
+class Drive:
+    """A drive with a folder, which can stop answering, or fail, as when its cable is pulled."""
+
+    def __enter__(self):
+        if machine()["status"] != "stopped":
+            do("POST", "/vms/100/power/stop")
+        sudo("sh", "-c", f"truncate -s 1G {ROOT}/drive && mkfs.ext4 -q -F {ROOT}/drive")
+        self.loop = sudo("losetup", "-f", "--show", f"{ROOT}/drive").strip()
+        self.size = sudo("blockdev", "--getsz", self.loop).strip()
+        sudo("dmsetup", "create", "oxhive-trial", "--table", f"0 {self.size} linear {self.loop} 0")
+        sudo("mount", "/dev/mapper/oxhive-trial", f"{SRV}/in")
+        sudo("chown", "oxhive-folders", f"{SRV}/in")
+        return self
+
+    def silent(self):
+        sudo("dmsetup", "suspend", "--noflush", "--nolockfs", "oxhive-trial")
+
+    def answers(self):
+        sudo("dmsetup", "resume", "oxhive-trial")
+
+    def fails(self):
+        self.silent()
+        sudo("dmsetup", "reload", "oxhive-trial", "--table", f"0 {self.size} error")
+        self.answers()
+
+    def __exit__(self, *_):
+        sudo("dmsetup", "resume", "oxhive-trial", ok=True)
+        try:
+            if machine()["status"] != "stopped":
+                do("POST", "/vms/100/power/stop")
+        finally:
+            sudo("umount", "-l", f"{SRV}/in", ok=True)
+            sudo("dmsetup", "remove", "--retry", "oxhive-trial", ok=True)
+            sudo("losetup", "-d", self.loop, ok=True)
+
+
+def writes(answer, name):
+    line = f"dd if=/dev/urandom of=/tmp/{name} bs=1M count=20 2>/dev/null; dd if=/tmp/{name} of=/mnt/in/{name} bs=1M conv=fsync 2>/dev/null && sha256sum < /tmp/{name} | cut -c1-64"
+
+    def ask():
+        try:
+            answer.append(guest(line, 900))
+        except OSError as e:
+            answer.append((-1, repr(e)))
+    t = threading.Thread(target=ask, daemon=True)
+    t.start()
+    return t
+
+
+def silent():
+    """The drive stops answering while the guest writes in it."""
+    with Drive() as drive:
+        both()
+        guest("echo before > /mnt/in/before; sync")
+        drive.silent()
+        began, answer = time.time(), []
+        t = writes(answer, "a")
+        until("it is said that it does not move", lambda: any("does not answer" in x for x in machine()["folder_trouble"]), 90)
+        say(f"said after {time.time() - began:.0f} s:", machine()["folder_trouble"])
+        slowest, good = 0, True
+        while good and time.time() - began < 90:
+            asked = time.time()
+            good = alive() and guest("cat /mnt/media/hello.txt") == (0, "from the node")
+            slowest = max(slowest, time.time() - asked)
+            time.sleep(1)
+        check("meanwhile the machine goes on, and the other folder too", good and t.is_alive(), answer)
+        check("and nobody waits for that drive", slowest < 5, f"{slowest:.1f} s")
+        drive.answers()
+        t.join(300)
+        until("it is known that it moves again", lambda: not machine()["folder_trouble"], 90)
+        check("when it answers again what was being written arrives whole", answer and answer[0][0] == 0 and sudo("sha256sum", f"{SRV}/in/a")[:64] == answer[0][1], answer)
+
+        # Nobody can end a process that waits for a drive, not even root.
+        drive.silent()
+        writes([], "b")
+        time.sleep(5)
+        began = time.time()
+        state, why = end_of("POST", "/vms/100/power/stop")
+        say(f"asked to stop meanwhile: {state} after {time.time() - began:.0f} s.", why)
+        check("the machine can be stopped meanwhile", state == "ok" and machine()["status"] == "stopped", (state, why, machine()["status"]))
+        state, why = end_of("POST", "/vms/100/power/start")
+        say(f"asked to start meanwhile: {state}.", why)
+        drive.answers()
+        if machine()["status"] != "stopped":
+            do("POST", "/vms/100/power/stop")
+        until("nothing is left of it", lambda: not served(), 90)
+        both()
+        check("and afterwards all works", guest("cat /mnt/in/before") == (0, "before") and not machine()["folder_trouble"], machine()["folder_trouble"])
+
+        drive.fails()
+        r = guest("dd if=/dev/zero of=/mnt/in/c bs=1M count=5 conv=fsync", 120)
+        check("with one that fails the guest is told so", r[0] != 0, r)
+        say("the guest is told:", r[1])
+        check("and the machine goes on, with the other folder", alive() and guest("cat /mnt/media/hello.txt") == (0, "from the node"))
+
+
+WORK = r"""
+bad() { echo "$1 $(date)" >> /tmp/bad; }
+# One of several that work at the same time, each one in its folder.
+many() {
+  n=0
+  while [ ! -e /tmp/stop ]; do
+    d=/mnt/in/w$1/$n; mkdir -p $d || bad mkdir
+    for i in $(seq 0 29); do dd if=/dev/urandom of=$d/f$i bs=$((i * 1111 + 7)) count=3 2>/dev/null || bad write; done
+    (cd $d && sha256sum f*) > /tmp/sums$1
+    sync; echo 3 > /proc/sys/vm/drop_caches
+    mv $d $d.new || bad rename
+    (cd $d.new && sha256sum -c -s /tmp/sums$1) || bad read
+    [ $(ls $d.new | wc -l) = 30 ] || bad list
+    rm -r $d.new || bad delete
+    n=$((n + 1)); echo $n > /tmp/n.many$1
+  done
+}
+big() {
+  n=0
+  while [ ! -e /tmp/stop ]; do
+    dd if=/dev/urandom bs=1M count=100 2>/dev/null | tee /mnt/in/big | sha256sum > /tmp/one
+    sync; echo 3 > /proc/sys/vm/drop_caches
+    sha256sum < /mnt/in/big > /tmp/two; cmp -s /tmp/one /tmp/two || bad big
+    n=$((n + 1)); echo $n > /tmp/n.big
+  done
+}
+# Two that take turns with a lock of the folder.
+count() {
+  n=0
+  while [ ! -e /tmp/stop ]; do
+    flock /mnt/in/lock sh -c 'echo $(($(cat /mnt/in/count) + 1)) > /mnt/in/count' || bad lock
+    n=$((n + 1)); echo $n > /tmp/n.count$1
+  done
+}
+# What the node changes in the one that is only read.
+look() {
+  n=0
+  while [ ! -e /tmp/stop ]; do
+    grep -q 'from the node' /mnt/media/hello.txt || bad hello
+    [ $(ls /mnt/media/moving | wc -l) -le 21 ] || bad moving
+    n=$((n + 1)); echo $n > /tmp/n.look; usleep 200000
+  done
+}
+rm -f /tmp/stop /tmp/bad /tmp/n.*; echo 0 > /mnt/in/count; : > /mnt/in/lock
+many 1 & many 2 & many 3 & big & count 1 & count 2 & look &
+"""
+
+
+def hours():
+    """Everything at the same time, for hours, looking at what each process takes."""
+    how_long = float(next(a for a in sys.argv if a.startswith("--hours=")).split("=")[1]) * 3600
+    both()
+    sudo("mkdir", "-p", f"{SRV}/media/moving")
+    text = base64.b64encode(WORK.encode()).decode()
+    guest(f"mkdir -p /tmp; echo {text} | base64 -d > /tmp/work.sh; sh /tmp/work.sh < /dev/null > /dev/null 2>&1")
+    began, seen, trouble, restarted, n, said = time.time(), [], [], False, 0, 0
+    pids = served()
+
+    def takes():
+        out = {}
+        for name, pid in pids.items():
+            status = sudo("cat", f"/proc/{pid}/status")
+            out[name] = (int(re.search(r"VmRSS:\s+(\d+)", status)[1]) >> 10, len(sudo("ls", f"/proc/{pid}/fd").split()), int(re.search(r"Threads:\s+(\d+)", status)[1]))
+        return out
+
+    def done():
+        return {l.split()[0]: int(l.split()[1]) for l in guest("cd /tmp; for f in n.*; do echo ${f#n.} $(cat $f); done")[1].splitlines() if len(l.split()) == 2}
+
+    while time.time() - began < how_long:
+        time.sleep(15)
+        n += 1
+        # The node changes what the guest reads.
+        sudo("sh", "-c", f"echo {n} > {SRV}/media/moving/{n}; rm -f {SRV}/media/moving/{n - 20}")
+        if machine()["status"] != "running" or served() != pids:
+            break
+        trouble += machine()["folder_trouble"]
+        seen.append(takes())
+        if not restarted and time.time() - began > how_long / 2:
+            restarted = True
+            sudo("systemctl", "restart", "oxhive-folders")
+            say("the service was restarted, with everything working")
+        if time.time() - said > 900:
+            said = time.time()
+            say("done:", done(), "MiB, files open and threads:", seen[-1])
+    if not check("the machine and its folders go on", alive() and served() == pids, (served(), machine()["folder_trouble"])):
+        return
+    guest("touch /tmp/stop")
+    until("the work ends", lambda: guest("ps | grep -c '[w]ork.sh'")[1] == "0", 300)
+    total = done()
+    say(f"{(time.time() - began) / 3600:.1f} h, done:", total)
+    check("all of them worked all the time", len(total) == 7 and min(total.values()) > how_long / 300, total)
+    check("nothing was lost, changed or refused", (r := guest("cat /tmp/bad"))[0] != 0, r[1][:1500])
+    counted = int(guest("cat /mnt/in/count")[1])
+    check("the lock is only of one at a time", counted == total["count1"] + total["count2"], (counted, total))
+    check("nobody said that a folder did not answer", not trouble, sorted(set(trouble)))
+    check("the last thing that the node wrote is seen", until("it is seen", lambda: guest(f"cat /mnt/media/moving/{n}") == (0, str(n)), 30))
+    guest("sync; echo 3 > /proc/sys/vm/drop_caches")
+    time.sleep(5)
+    last, early = takes(), seen[len(seen) // 10]
+    say("MiB, files open and threads, after a tenth of the time:", early, "and at the end:", last)
+    for name in pids:
+        top = max(s[name][0] for s in seen[-(len(seen) // 5 + 1):])
+        check(f"{name}: its memory does not go on growing", top <= early[name][0] * 1.5 + 32, (early[name], top))
+        check(f"{name}: nor what it has open", last[name][1] <= early[name][1] + 100, (early[name], last[name]))
+    errors = guest("dmesg | grep -iE 'fuse|virtiofs|hung|blocked for' | grep -iE 'error|fail|hung|blocked'")
+    check("the kernel of the guest complains of nothing", errors[0] != 0, errors[1][-1500:])
+    left = [l for w in (1, 2, 3) for l in sudo("ls", f"{SRV}/in/w{w}").split()]
+    check("and nothing is left of what was deleted", not left, left)
+
+
 def walk():
-    for f in (refused, inside, process, rest, restarted, stuck, killed, taken, *([loaded] if "--load" in sys.argv else [])):
+    more = {"--load": loaded, "--silent": silent, "--hours": hours}
+    for f in (refused, inside, process, rest, restarted, stuck, killed, taken, *(f for k, f in more.items() if any(a.split("=")[0] == k for a in sys.argv))):
         part(f.__name__, f)
 
 

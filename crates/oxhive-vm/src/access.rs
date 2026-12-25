@@ -40,6 +40,7 @@ pub enum Permission {
     VmReplicate,
     VmStartAnyway,
     VmClone,
+    VmExport,
     VmMigrate,
     VmPriority,
     FolderShare,
@@ -133,6 +134,10 @@ pub const CATALOGUE: &[About] = &[
     About { permission: VmReplicate, of: Of::Machine, least: Administrator, text: "Copy a machine to the other site all the time, or stop", routes: &[("PUT", "/vms/{id}/replica"), ("DELETE", "/vms/{id}/replica")] },
     // Not with the power: with two of them running, one loses its data.
     About { permission: VmStartAnyway, of: Of::Machine, least: Administrator, text: "Start a machine that another site could be running", routes: &[("POST", "/vms/{id}/start-anyway")] },
+    // Not with changing it: this takes everything that is in it out of here.
+    About { permission: VmExport, of: Of::Machine, least: Administrator, text: "Download machines and their disks", routes: &[
+        ("GET", "/vms/{id}/export"), ("POST", "/vms/{id}/export"), ("GET", "/vms/{id}/export/file"), ("POST", "/vms/{id}/export/cancel"),
+    ] },
     About { permission: VmClone, of: Of::Node, least: Administrator, text: "Copy machines and containers", routes: &[("POST", "/vms/{id}/clone"), ("POST", "/vms/{id}/clone/cancel"), ("POST", "/containers/{id}/copy")] },
     About { permission: VmMigrate, of: Of::Node, least: Administrator, text: "Move machines to other nodes", routes: &[
         ("POST", "/vms/{id}/migrate"), ("POST", "/vms/{id}/migrate/check"), ("POST", "/vms/{id}/migrate/cancel"), ("POST", "/moves/{id}/decide"),

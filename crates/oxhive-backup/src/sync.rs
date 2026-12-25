@@ -34,19 +34,6 @@ pub struct Synced {
     pub failed: Vec<(String, anyhow::Error)>,
     /// Bytes written to the destination.
     pub added: u64,
-    /// Chunks that did not arrive the first time, to a storage far away.
-    pub again: usize,
-}
-
-impl Synced {
-    /// Nobody would know otherwise that the storage, or the way to it, is what makes it slow.
-    pub fn resent(&self) -> Option<String> {
-        match self.again {
-            0 => None,
-            1 => Some("1 piece was sent again: the first time the storage or the network failed".into()),
-            n => Some(format!("{n} pieces were sent again: the first time the storage or the network failed")),
-        }
-    }
 }
 
 impl Repo {
@@ -81,7 +68,7 @@ impl Repo {
         from.sort_by(|(a, _), (b, _)| (b.created, &b.id).cmp(&(a.created, &a.id)));
         let copies: HashMap<String, Backup> = to.ids()?.iter().filter_map(|id| to.record(id).ok()).map(|(b, o)| (o, b)).collect();
         let known = to.usable()?;
-        let mut c = Copy { from: self, w: Writer { repo: to, known, listed: true, new: vec![], batch: batch()?, added: 0, again: 0 }, names: HashMap::new() };
+        let mut c = Copy { from: self, w: Writer { repo: to, known, listed: true, new: vec![], batch: batch()?, added: 0 }, names: HashMap::new() };
         for (b, origin) in &from {
             if !c.same_names()
                 && let Some(copy) = copies.get(origin)
@@ -138,7 +125,7 @@ impl Repo {
             to.write_record(&made)?;
             out.copied.push(made);
         }
-        (out.added, out.again) = (c.w.added, c.w.again);
+        out.added = c.w.added;
         Ok(out)
     }
 

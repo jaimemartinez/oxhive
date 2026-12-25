@@ -1,0 +1,41 @@
+# Machines brought from a real Proxmox VE, installed for the trial in a machine of the runner. Not with every
+# change: it downloads and installs all of it.
+name: proxmox
+on:
+  workflow_dispatch:
+  push:
+    branches: ['trial/proxmox**']
+permissions:
+  contents: read
+concurrency:
+  group: proxmox-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST: 1.100.1
+jobs:
+  bring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - run: >
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
+          qemu-system-x86 qemu-utils ovmf swtpm genisoimage iproute2 iptables openssh-client
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - name: KVM
+        run: |
+          ls -l /dev/kvm && sudo chmod 666 /dev/kvm
+          cat /sys/module/kvm_*/parameters/nested; df -h / /mnt; free -g; node --version; google-chrome --version
+      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
+      - name: The trial
+        run: |
+          sudo chmod 1777 /mnt
+          [ "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail /tmp | tail -1)" ] && export TMPDIR=/mnt
+          python3 crates/oxhive-vm/tests/real/proxmox.py target/debug/oxhive-vm "$RUNNER_TEMP/out"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxmox
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore

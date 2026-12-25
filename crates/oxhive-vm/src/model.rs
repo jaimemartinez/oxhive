@@ -15,7 +15,7 @@ pub const MAX_CARDS: usize = 8;
 /// Twice the cards, so that a new card never has to reuse the address of one just removed.
 const SLOTS: u8 = 16;
 const MAX_DELAY_SECS: u32 = 3600;
-const MAX_DISK_GIB: u64 = 16 * 1024;
+pub const MAX_DISK_GIB: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -40,7 +40,7 @@ export const everywhere = (role = "viewer", what = role === "viewer" ? "node-vie
 
 export const beyond = (role) => `Your role does not include this: it needs ${ROLES[role]}`;
 const OPERATOR = ["start", "menu", "shutdown", "reboot", "trim", "pause", "reset", "stop", "backup"];
-const PERMISSION = { backup: "vm-backup", migrate: "vm-migrate", linked: "vm-clone", clone: "vm-clone", remove: "vm-delete", edit: "vm-configure", guest: "vm-configure", security: "vm-configure", template: "vm-configure" };
+const PERMISSION = { backup: "vm-backup", migrate: "vm-migrate", linked: "vm-clone", clone: "vm-clone", export: "vm-export", remove: "vm-delete", edit: "vm-configure", guest: "vm-configure", security: "vm-configure", template: "vm-configure" };
 /** Says which actions on a machine are beyond the role; an unknown one needs an administrator. */
 export function allow(actions, id) {
   for (const [key, a] of Object.entries(actions)) {

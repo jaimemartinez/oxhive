@@ -11,8 +11,9 @@ oxhive-watch check                    # reads watch.toml and says whether it is 
 ```
 
 It keeps everything in `DATA/watch`: `state.json` (alerts, silences and messages not delivered
-yet), the tokens and, if you write it, `watch.toml`. [watch.example.toml](watch.example.toml)
-documents every option. Without destinations, alerts only show in the interface.
+yet), `destinations.json` (what was added from the page), the tokens and, if you write it,
+`watch.toml`. [watch.example.toml](watch.example.toml) documents every option. Without
+destinations, alerts only show in the interface.
 
 ## Alerts
 
@@ -60,15 +61,33 @@ Another module of the node may have something to tell that is not an alert, like
 summary of [`oxhive-advice`](../oxhive-advice/README.md). It goes to every destination through the
 same queue, with `status` and `key` as `notice`, `severity` as `note`, and no end:
 `POST /v1/notices` with `{"title","text"}` and the token in `DATA/watch/notice.token`, which is
-good for nothing else.
+good for nothing else. `POST /v1/notices/NAME` tells only the destination of that name, and
+answers `404` if there is none, also in versions without it: it never ends up telling everybody.
 
 It never follows redirects, ignores proxies and only connects to public addresses, checked
 when connecting. `allow_private` opens private networks and this machine, never link-local ones.
 
 **E-mail.** SMTP always with TLS and a checked certificate; without them, nothing is sent.
 
-Secrets are read from files when it starts. The interface only shows the host of a webhook,
-because many services put a password in the rest.
+Those of `watch.toml` have their secrets in files, read when it starts. The interface only shows
+the host of a webhook, because many services put a password in the rest.
+
+**From the page.** An administrator of the whole node can add and remove destinations without
+touching any file. It needs the browser, the password and a second factor at that moment: whoever
+receives the alerts knows what fails here, and the node connects to where they say. An account of
+the company cannot do it, because this node does not know whether it has a second factor.
+
+- They are kept in `destinations.json`, with their secrets, readable only by the user of the
+  service. The secrets are not shown again, nor written in the logs or in the audit log.
+- `watch.toml` is never written from the page. What it has is shown as such, and is changed there.
+  If both have the same name, the one of `watch.toml` counts and the page says so.
+- An address of this node, also a public one, or of a private network is refused unless that is
+  accepted when adding it. Link-local ones never are. It is looked at again on the very address of
+  each connection, for mail too. Plain `http://` only goes to addresses inside.
+- An earlier version does not read `destinations.json` and leaves it as it is: meanwhile nobody is
+  told there, and on updating again they come back. What a later version wrote and this one does
+  not understand is kept, and said.
+- An authority of your own for the certificate can only be given in `watch.toml`.
 
 ## Metrics
 
@@ -88,7 +107,7 @@ scrape_configs:
 
 - If the whole node goes down, only the other nodes of its cluster can tell. Each node sends its
   own messages: with destinations on all of them, all of them tell.
-- Destinations and rules change in the file, and need a restart of the module.
+- The rules, and the destinations of `watch.toml`, change in that file and need a restart of the module.
 - With the alert of `disk_space` under way, nothing new is sent if it gets worse.
 
 ## Tests

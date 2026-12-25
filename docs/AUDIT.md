@@ -21,7 +21,7 @@ the whole node and for roles that include it; each person sees their own recent 
 - What is asked of another node from the page of this one: see below.
 - Consoles: one record when somebody starts looking or typing and one when they stop for two minutes.
   Never what was typed or shown.
-- Exports of this log and recovery keys shown. Other reads are not recorded.
+- Exports of this log, machines [exported](EXPORT.md) and downloaded, and recovery keys shown. Other reads are not recorded.
 
 ## Between nodes
 

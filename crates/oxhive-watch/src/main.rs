@@ -107,8 +107,9 @@ async fn main() -> Result<()> {
     let sources = source::Sources { vm, supervisor, cluster_dir, token: own.clone(), client: source::client()? };
     tokio::spawn(watch.clone().run(sources));
     for (name, sender) in senders {
-        tokio::spawn(watch.clone().deliver(name, sender));
+        watch.attend(&name, sender);
     }
+    watch.attend_added();
     if let Some(l) = remote {
         eprintln!("Metrics also at http://{}/metrics. The token travels without encryption: use a network you trust or an HTTPS proxy.", l.local_addr()?);
         let app = api::metrics_router(watch.clone(), &metrics);

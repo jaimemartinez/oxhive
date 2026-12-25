@@ -9,7 +9,7 @@ use crate::auth::{Auth, Login, SESSION_SECS, Second};
 use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
-use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
+use crate::manager::{is_backup_name, Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
@@ -228,6 +228,8 @@ pub fn router(app: App) -> Router {
         .merge(advice::bridge())
         .merge(ha_api::bridge())
         .merge(crate::folders_api::bridge())
+        .merge(crate::export_api::bridge())
+        .merge(crate::origin_api::bridge())
         .merge(crate::care::bridge())
         .merge(crate::downloads::bridge())
         .merge(crate::manager::shares::bridge())
@@ -292,6 +294,7 @@ pub fn router(app: App) -> Router {
         .route("/storage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/storage.js"))))
         .route("/advice.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/advice.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
+        .route("/destinations.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/destinations.js"))))
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
         .route("/files.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/files.js"))))
         .route("/putback.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/putback.js"))))
@@ -316,6 +319,8 @@ pub fn router(app: App) -> Router {
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
         .route("/folders.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/folders.js"))))
+        .route("/origin.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/origin.js"))))
+        .route("/export.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/export.js"))))
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
@@ -1155,13 +1160,20 @@ async fn input(State(app): State<App>, Path(id): Path<u32>, Json(ev): Json<Vec<I
 // ---- Images to import ----
 
 async fn upload_image(State(app): State<App>, Path(name): Path<String>, body: Body) -> Result<StatusCode> {
+    if is_backup_name(&name) {
+        app.manager.downloads.release(&name)?;
+        app.manager.receive_backup(&name, body.into_data_stream()).await?;
+        return Ok(StatusCode::CREATED);
+    }
     check_image_name(&name)?;
     app.manager.downloads.release(&name)?;
     receive(app.manager.import_dir(), &name, body, None).await
 }
 
 async fn import_image(State(app): State<App>, Path(name): Path<String>, Json(b): Json<NewImport>) -> Result<Accepted> {
-    check_image_name(&name)?;
+    if !is_backup_name(&name) {
+        check_image_name(&name)?;
+    }
     b.guest.iter().try_for_each(NewGuest::validate)?;
     Ok(app.run(&format!("import {name}"), b.id, |m| async move { m.import_image(name, b).await.map(|id| note("new", id)) }))
 }

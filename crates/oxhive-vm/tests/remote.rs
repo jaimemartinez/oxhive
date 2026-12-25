@@ -184,7 +184,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
         // Who gets in from outside, and cutting them, is of the people of this node, like its users.
         (_, p) if p.starts_with("/vpn") => "nnn",
         // Never, whatever is granted: users, tokens, the company sign-in, pairing, the keys of the backups, updating several nodes and third nodes.
-        (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/projects/") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p == "/backups/copy/place" || p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") || p.starts_with("/at/") || p == "/fleet" || p == "/downloads/inside" => "nnn",
+        (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/projects/") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p == "/backups/copy/place" || p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/origins") || p.starts_with("/plans/") || p.starts_with("/at/") || p == "/fleet" || p == "/downloads/inside" => "nnn",
         ("POST", "/nodes") | (_, "/nodes/listen" | "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
         (_, "/updates/nodes") => "nnn",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial" | "/backups/{backup}/trial/screen") => "nyy",
@@ -194,8 +194,10 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, "/vms/{id}/looks") => "nyy",
         (_, "/vms/{id}/folders") => "nny",
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",
+        (_, p) if p.starts_with("/vms/{id}/export") => "nny",
         ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/updates" | "/downloads" | "/shares") => "nny",
         ("GET", _) | (_, "/networks/explain" | "/advice/what-if") => "yyy",
+        (_, "/alerts/destinations" | "/alerts/destinations/{name}") => "nnn",
         (_, "/alerts/destinations/{name}/test") => "nny",
         (_, "/advice/settings") => "nny",
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nyy",

@@ -3,17 +3,20 @@
 //! data folder; without that module there is no token and nothing is given.
 
 use crate::api::App;
+use crate::audit::note;
 use crate::error::{Error, Result};
 use crate::modules::{call, outcome};
+use crate::passkeys::At;
 use crate::tasks::{State as TaskState, Task, now};
+use crate::users_api::{Address, Proof, me};
 use anyhow::Context;
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::{HeaderMap, StatusCode, header},
     routing::{delete, get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -163,6 +166,8 @@ pub fn bridge() -> Router<App> {
         .route("/alerts/{key}/accept", post(async |State(a): State<App>, Path(key): Path<String>| {
             ask(a, format!("accept alert {}", clean(&key)?), "POST", format!("/v1/alerts/{}/accept", clean(&key)?), Value::Null).await
         }))
+        .route("/alerts/destinations", post(add_destination))
+        .route("/alerts/destinations/{name}", delete(remove_destination))
         .route("/alerts/destinations/{name}/test", post(async |State(a): State<App>, Path(name): Path<String>| {
             ask(a, format!("test alerts to {}", clean(&name)?), "POST", format!("/v1/destinations/{}/test", clean(&name)?), Value::Null).await
         }))
@@ -202,6 +207,84 @@ struct Silence {
 async fn silence(State(app): State<App>, Json(s): Json<Silence>) -> Result<(StatusCode, Json<Value>)> {
     let body = json!({ "target": clean(&s.target)?, "minutes": s.minutes, "reason": s.reason });
     ask(app, format!("silence {}", s.target), "POST", "/v1/silences".into(), body).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewAlertDestination {
+    destination: AlertDestination,
+    /// The password and the second factor of whoever asks, who must have one.
+    proof: Proof,
+}
+
+/// Who is told of the alerts.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+enum AlertDestination {
+    /// An address that receives each message, signed as in Standard Webhooks.
+    Webhook {
+        /// Up to 32 lowercase letters, digits or `-`.
+        name: String,
+        /// With `https://`. Afterwards only its host is shown.
+        url: String,
+        /// From 16 to 200 characters. It is never shown again.
+        secret: String,
+        /// Accepts an address of this node or of a private network, which is refused without it.
+        #[serde(default)]
+        inside: bool,
+    },
+    /// Mail through a server, always encrypted.
+    Email {
+        /// Up to 32 lowercase letters, digits or `-`.
+        name: String,
+        server: String,
+        /// 465 or 587 if it is not given, as `tls` says.
+        #[serde(default)]
+        port: Option<u16>,
+        /// `implicit`, encrypted from the start, or `starttls`.
+        tls: String,
+        from: String,
+        to: Vec<String>,
+        #[serde(default)]
+        user: Option<String>,
+        /// Of that server. It is never shown again.
+        #[serde(default)]
+        password: Option<String>,
+        /// Accepts an address of this node or of a private network, which is refused without it.
+        #[serde(default)]
+        inside: bool,
+    },
+}
+
+async fn add_destination(State(app): State<App>, ConnectInfo(addr): Address, At(at): At, Json(b): Json<NewAlertDestination>) -> Result<Json<Value>> {
+    let (password, second) = b.proof.split(at);
+    let (auth, who) = (app.auth.clone(), me());
+    tokio::task::spawn_blocking(move || auth.prove_with_second(addr.ip(), &who, &password, &second)).await??;
+    // It asks for the address of a name, which may take its time.
+    let added = direct(&app, "POST", "/v1/destinations", &json!(b.destination).to_string(), Duration::from_secs(15)).await?;
+    // Already checked, and without what may be secret in it.
+    note("target", added["target"].clone());
+    Ok(Json(added))
+}
+
+async fn remove_destination(State(app): State<App>, Path(name): Path<String>) -> Result<StatusCode> {
+    direct(&app, "DELETE", &format!("/v1/destinations/{}", clean(&name)?), "", Duration::from_secs(5)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Without a task: whoever fills in a form is waiting for the answer.
+async fn direct(app: &App, method: &str, path: &str, body: &str, limit: Duration) -> Result<Value> {
+    let (addr, token) = access(app).ok_or_else(|| Error::not_found("The alerts module is not running"))??;
+    let silent = |e: anyhow::Error| Error { status: StatusCode::BAD_GATEWAY, message: format!("The alerts module does not answer, so look at the list to know whether it was done: {e:#}") };
+    let (status, reply) = call(addr, method, path, &token, body, limit).await.map_err(silent)?;
+    let reply = serde_json::from_slice::<Value>(&reply).unwrap_or_default();
+    if (200..300).contains(&status) {
+        return Ok(reply);
+    }
+    let old = || if status == 404 || status == 405 { "The alerts module is of an earlier version, which does not take destinations from here" } else { "The alerts module refused" };
+    let message = reply["message"].as_str().unwrap_or_else(|| old()).to_owned();
+    let status = StatusCode::from_u16(status).ok().filter(|s| matches!(s.as_u16(), 400 | 404 | 409)).unwrap_or(StatusCode::BAD_GATEWAY);
+    Err(Error { status, message })
 }
 
 /// As a task, so that it is on record who silenced what.

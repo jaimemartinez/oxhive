@@ -1,0 +1,55 @@
+# Folders of the node with the kernel of Ubuntu and with that of Debian 13: a slow drive, one that stops answering
+# and one that fails, and hours of use without stopping. Not with every change.
+name: folders
+on:
+  workflow_dispatch:
+  push:
+    branches: ['trial/folders**']
+permissions:
+  contents: read
+concurrency:
+  group: folders-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST: 1.100.1
+jobs:
+  trial:
+    strategy:
+      fail-fast: false
+      matrix:
+        where: [ubuntu, debian]
+        what: ['--load --silent', '--hours=4.5']
+    name: ${{ matrix.where }} ${{ matrix.what }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - run: >
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
+          qemu-system-x86 qemu-utils ovmf swtpm virtiofsd strace dmsetup busybox-static eject cpio grub-pc-bin grub-common genisoimage zstd
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - name: KVM
+        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
+      - run: cargo build --locked -p oxhive-vm -p oxhive-folders --bins
+      - name: The guest
+        run: |
+          set -eux
+          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
+          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
+          for p in "$name" "${name/image/modules}"; do apt-get download "$p" && dpkg -x "$p"_*.deb .; done
+          module=$(find . -name 'virtiofs.ko*' | head -1)
+          case $module in *.zst) zstd -dq "$module" -o virtiofs.ko ;; *) cp "$module" virtiofs.ko ;; esac
+          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* virtiofs.ko "$RUNNER_TEMP/guest.iso"
+      - name: The trial with the kernel of Ubuntu
+        if: matrix.where == 'ubuntu'
+        run: python3 crates/oxhive-vm/tests/real/folders.py target/debug/oxhive-vm target/debug/oxhive-folders "$RUNNER_TEMP/guest.iso" ${{ matrix.what }}
+      - name: The trial with the kernel of Debian 13
+        if: matrix.where == 'debian'
+        run: |
+          set -eux
+          w=$RUNNER_TEMP/work; mkdir -p "$w/crates/oxhive-vm/tests" "$w/packaging"
+          cp target/debug/oxhive-vm target/debug/oxhive-folders "$RUNNER_TEMP/guest.iso" "$w"
+          cp -r crates/oxhive-vm/tests/real "$w/crates/oxhive-vm/tests/"; cp -r packaging/systemd "$w/packaging/"
+          bash crates/oxhive-vm/tests/tools/in-debian.sh "$w" "python3 qemu-system-x86 qemu-utils ovmf swtpm virtiofsd strace dmsetup adduser e2fsprogs procps" \
+            "CI=true TMPDIR=/var/tmp python3 crates/oxhive-vm/tests/real/folders.py ./oxhive-vm ./oxhive-folders ./guest.iso ${{ matrix.what }}"

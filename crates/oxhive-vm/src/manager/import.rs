@@ -4,6 +4,7 @@
 //! would open them: the headers are read here first, and QEMU is always told the format.
 
 use super::backup::{Busy, Job, blocking};
+use super::origin::{Kept, is_backup_name};
 use super::template::Copy;
 use super::*;
 use crate::model::Bus;
@@ -16,7 +17,7 @@ const MAX_OVF: u64 = 1 << 20;
 const MAX_FILES: usize = 64;
 
 /// Whatever is absent comes from the image or, failing that, gets a common value.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewImport {
     #[serde(default)]
@@ -58,13 +59,138 @@ struct Machine {
     uefi: bool,
     /// File that holds each disk, if any, and its declared size.
     disks: Vec<(Option<String>, u64)>,
+    own: Own,
+}
+
+/// What our own exports say besides, which the format has no words for.
+#[derive(Debug, Default, PartialEq)]
+struct Own {
+    arch: Option<Arch>,
+    bus: Option<Bus>,
+    system: Option<crate::model::System>,
+    secure_boot: bool,
+    tpm: bool,
+}
+
+/// What another platform says of a machine whose disks come apart.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Facts {
+    pub name: String,
+    pub cores: u32,
+    pub memory_mib: u64,
+    pub uefi: bool,
+    pub secure_boot: bool,
+    pub tpm: bool,
+    pub windows: bool,
+    pub bus: Bus,
+    /// Of each disk there, if it is known.
+    pub sizes: Vec<Option<u64>>,
+}
+
+impl Facts {
+    fn machine(&self) -> Machine {
+        let system = self.windows.then_some(crate::model::System::Windows);
+        let own = Own { arch: None, bus: Some(self.bus), system, secure_boot: self.secure_boot, tpm: self.tpm };
+        Machine { name: Some(self.name.clone()), cores: Some(self.cores), memory_mib: Some(self.memory_mib), uefi: self.uefi, disks: vec![], own }
+    }
+
+    /// Whether it could be a machine here.
+    pub fn settings(&self, m: &Manager) -> Result<Settings> {
+        m.settings_of(&self.machine(), "", &NewImport::default())
+    }
 }
 
 /// What will be made of an upload.
 struct Plan {
     machine: Machine,
+    /// Those that the disks should have, when somebody else says it.
+    sizes: Vec<Option<u64>>,
     /// Driver and contents of each disk; none for an empty one.
     disks: Vec<Option<(&'static str, Part)>>,
+    /// The files that the archive gives the sum of: algorithm, sum and which one.
+    sums: Vec<(Sum, Vec<u8>, String, Part)>,
+    /// The disks were made here for this machine: they are moved instead of copied where that is possible.
+    ours: bool,
+    /// The memory of the firmware that it had, for what it starts from.
+    vars: Option<Vec<u8>>,
+}
+
+/// Of a backup that was opened when it arrived.
+fn opened(dir: &Path) -> anyhow::Result<Plan> {
+    let facts = Kept::open(dir).context("it is not whole")?.facts;
+    let one = |n| {
+        let part = Part::whole(&Kept::disk(dir, n))?;
+        anyhow::Ok(Some((part.driver(false)?, part)))
+    };
+    let disks = (0..facts.sizes.len()).map(one).collect::<anyhow::Result<_>>()?;
+    Ok(Plan { machine: facts.machine(), sizes: facts.sizes, disks, sums: vec![], ours: true, vars: Kept::vars(dir) })
+}
+
+/// Whether a file can go from one to the other without being copied.
+fn same_drive(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    return matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if std::os::unix::fs::MetadataExt::dev(&a) == std::os::unix::fs::MetadataExt::dev(&b));
+    #[cfg(not(unix))]
+    return a.components().next() == b.components().next();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sum {
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+/// The lines `SHA256(name)= sum` of a manifest. What is not one is left out: it says nothing.
+fn manifest(text: &str) -> Vec<(Sum, Vec<u8>, String)> {
+    let one = |line: &str| {
+        let (kind, rest) = line.trim().split_once('(')?;
+        let (name, sum) = rest.rsplit_once(')')?;
+        let (kind, len) = match kind.trim().to_ascii_uppercase().replace('-', "").as_str() {
+            "SHA1" => (Sum::Sha1, 20),
+            "SHA256" => (Sum::Sha256, 32),
+            "SHA512" => (Sum::Sha512, 64),
+            _ => return None,
+        };
+        let sum = sum.trim_start().strip_prefix('=')?.trim();
+        if sum.len() != len * 2 || !sum.is_ascii() {
+            return None;
+        }
+        let bytes = (0..len).map(|i| u8::from_str_radix(&sum[i * 2..i * 2 + 2], 16).ok()).collect::<Option<Vec<_>>>()?;
+        Some((kind, bytes, name.to_string()))
+    };
+    text.lines().filter_map(one).collect()
+}
+
+/// Whether what arrived is what was sent. It is not a signature: it says nothing of who did it.
+fn verify(sums: &[(Sum, Vec<u8>, String, Part)], busy: &Busy) -> anyhow::Result<()> {
+    fn whole<D: sha2::Digest>(part: &Part, busy: &Busy, before: u64) -> anyhow::Result<Vec<u8>> {
+        let (mut sum, mut at) = (D::new(), 0);
+        let mut f = std::fs::File::open(&part.path)?;
+        f.seek(SeekFrom::Start(part.at))?;
+        let mut buf = vec![0; 1 << 20];
+        while at < part.len {
+            ensure!(!busy.cancelled(), "Import cancelled");
+            let n = (part.len - at).min(buf.len() as u64) as usize;
+            f.read_exact(&mut buf[..n])?;
+            sum.update(&buf[..n]);
+            at += n as u64;
+            busy.done.store(before + at, Ordering::Relaxed);
+        }
+        Ok(sum.finalize().to_vec())
+    }
+    busy.total.store(sums.iter().map(|s| s.3.len).sum(), Ordering::Relaxed);
+    let mut before = 0;
+    for (kind, want, name, part) in sums {
+        let got = match kind {
+            Sum::Sha1 => whole::<sha1::Sha1>(part, busy, before)?,
+            Sum::Sha256 => whole::<sha2::Sha256>(part, busy, before)?,
+            Sum::Sha512 => whole::<sha2::Sha512>(part, busy, before)?,
+        };
+        ensure!(got == *want, "{name:?} is not what its manifest says: the file is damaged or was changed. Download it or export it again");
+        before += part.len;
+    }
+    Ok(())
 }
 
 pub fn check_image_name(name: &str) -> Result<()> {
@@ -80,7 +206,7 @@ pub(super) fn remove_partial_uploads(dir: &Path) -> std::io::Result<()> {
     for f in std::fs::read_dir(dir)? {
         let path = f?.path();
         if path.extension().is_some_and(|x| x == "part") {
-            let _ = std::fs::remove_file(path);
+            let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
         }
     }
     Ok(())
@@ -199,11 +325,11 @@ impl Part {
         let lower = name.to_ascii_lowercase();
         if !lower.ends_with(".ova") {
             let driver = self.driver(lower.ends_with(".img") || lower.ends_with(".raw"))?;
-            return Ok(Plan { machine: Machine::default(), disks: vec![Some((driver, self.clone()))] });
+            return Ok(Plan { machine: Machine::default(), sizes: vec![], disks: vec![Some((driver, self.clone()))], sums: vec![], ours: false, vars: None });
         }
         let files = self.archive()?;
         let mut ovf = files.iter().filter(|(n, _)| n.to_ascii_lowercase().ends_with(".ovf"));
-        let (Some((_, ovf)), None) = (ovf.next(), ovf.next()) else { bail!("the OVA must contain one OVF description") };
+        let (Some((title, ovf)), None) = (ovf.next(), ovf.next()) else { bail!("the OVA must contain one OVF description") };
         ensure!(ovf.len <= MAX_OVF, "the OVF description is too large");
         let machine = describe(&String::from_utf8(ovf.read(0, MAX_OVF as usize)?).context("the OVF description is not UTF-8")?)?;
         ensure!(!machine.disks.is_empty(), "the OVA has no disks");
@@ -217,7 +343,20 @@ impl Part {
             let (_, part) = files.iter().find(|(n, _)| n == href).with_context(|| format!("the OVA does not contain {href:?}"))?;
             disks.push(Some((part.driver(false).with_context(|| format!("{href:?}"))?, part.clone())));
         }
-        Ok(Plan { machine, disks })
+        let mut sums = vec![];
+        for (_, m) in files.iter().filter(|(n, p)| n.to_ascii_lowercase().ends_with(".mf") && p.len <= MAX_OVF) {
+            for (kind, sum, name) in manifest(&String::from_utf8_lossy(&m.read(0, MAX_OVF as usize)?)) {
+                let used = name == *title || machine.disks.iter().any(|(h, _)| h.as_ref() == Some(&name));
+                // Once for each, whatever a manifest repeats.
+                if let Some((_, part)) = files.iter().find(|(n, _)| used && *n == name)
+                    && !sums.iter().any(|(k, s, n, _)| (k, s, n) == (&kind, &sum, &name))
+                {
+                    ensure!(sums.len() < MAX_FILES, "the manifest of the OVA is too long");
+                    sums.push((kind, sum, name, part.clone()));
+                }
+            }
+        }
+        Ok(Plan { machine, sizes: vec![], disks, sums, ours: false, vars: None })
     }
 }
 
@@ -227,7 +366,7 @@ pub fn looks_whole(path: &Path, name: &str) -> anyhow::Result<()> {
 }
 
 /// A number of a tar header: octal, or binary when it does not fit.
-fn number(field: &[u8]) -> Option<u64> {
+pub(super) fn number(field: &[u8]) -> Option<u64> {
     if field[0] == 0x80 {
         return field[1..].iter().try_fold(0u64, |n, b| n.checked_mul(256)?.checked_add(*b as u64));
     }
@@ -260,6 +399,18 @@ fn describe(xml: &str) -> anyhow::Result<Machine> {
     let (Some(system), None) = (systems.next(), systems.next()) else { bail!("the OVF must describe exactly one machine") };
     let mut m = Machine { name: child(system, "Name").or_else(|| attr(system, "id")), ..Default::default() };
     m.uefi = all("Config").any(|c| attr(c, "key").as_deref() == Some("firmware") && attr(c, "value").as_deref() == Some("efi"));
+    for s in all("Setting").filter(|n| n.tag_name().namespace() == Some(super::export::OWN)) {
+        let (Some(key), Some(value)) = (attr(s, "key"), attr(s, "value")) else { continue };
+        let word = || Value::String(value.clone());
+        match key.as_str() {
+            "arch" => m.own.arch = serde_json::from_value(word()).ok(),
+            "bus" => m.own.bus = serde_json::from_value(word()).ok(),
+            "system" => m.own.system = serde_json::from_value(word()).ok(),
+            "secure_boot" => m.own.secure_boot = value == "true",
+            "tpm" => m.own.tpm = value == "true",
+            _ => {}
+        }
+    }
     let mut wanted: Vec<String> = vec![];
     for item in system.descendants().filter(|n| ["Item", "StorageItem"].contains(&n.tag_name().name())) {
         let quantity = child(item, "VirtualQuantity").and_then(|q| q.parse::<u64>().ok());
@@ -328,6 +479,11 @@ impl Manager {
             if let (Ok(()), Ok(meta)) = (check_image_name(&name), f.metadata()) {
                 let value = json!({ "name": name, "size": meta.len(), "progress": busy.get(&name).map(|b| b.view()) });
                 out.insert(name, value);
+            } else if is_backup_name(&name)
+                && let Some(backup) = Self::backup_view(&f.path())
+            {
+                let size: u64 = std::fs::read_dir(f.path())?.flatten().filter_map(|d| d.metadata().ok()).map(|m| m.len()).sum();
+                out.insert(name.clone(), json!({ "name": name, "size": size, "progress": busy.get(&name).map(|b| b.view()), "backup": backup }));
             }
         }
         Ok(out.into_values().collect())
@@ -339,13 +495,22 @@ impl Manager {
         if path.is_file() { Ok(path) } else { Err(Error::not_found("That image does not exist")) }
     }
 
+    /// An image, or the folder of a backup.
+    fn upload(&self, name: &str) -> Result<PathBuf> {
+        if !is_backup_name(name) {
+            return self.image(name);
+        }
+        let path = self.import_dir().join(name);
+        if path.is_dir() { Ok(path) } else { Err(Error::not_found("That backup does not exist")) }
+    }
+
     pub fn delete_image(&self, name: &str) -> Result<()> {
-        let path = self.image(name)?;
+        let path = self.upload(name)?;
         let busy = self.imports.lock().unwrap();
         if busy.contains_key(name) {
             return Err(Error::conflict("A machine is being made from that image: wait for it or cancel it"));
         }
-        Ok(std::fs::remove_file(path)?)
+        Ok(if path.is_dir() { std::fs::remove_dir_all(path)? } else { std::fs::remove_file(path)? })
     }
 
     pub fn cancel_import(&self, name: &str) -> Result<()> {
@@ -358,7 +523,7 @@ impl Manager {
 
     /// Makes a machine from an uploaded image, which is deleted once it is no longer needed.
     pub async fn import_image(self: &Arc<Self>, name: String, new: NewImport) -> Result<u32> {
-        let path = self.image(&name)?;
+        let path = self.upload(&name)?;
         let busy = Busy::new(Job::Import);
         {
             let mut list = self.imports.lock().unwrap();
@@ -373,20 +538,94 @@ impl Manager {
             self.pick_id(Some(id))?;
         }
         let (file, stem) = (path.clone(), name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).to_string());
-        let plan = blocking(move || Part::whole(&file)?.plan(&name)).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
+        let plan = blocking(move || if file.is_dir() { opened(&file) } else { Part::whole(&file)?.plan(&name) }).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
 
-        let arm = new.arch == Some(Arch::Aarch64);
-        let firmware = new.firmware.unwrap_or(if plan.machine.uefi || arm { Firmware::Uefi } else { Firmware::Bios });
-        let settings: Settings = serde_json::from_value(json!({
-            "name": new.name.unwrap_or_else(|| machine_name(plan.machine.name.as_deref().unwrap_or(&stem))),
-            "cores": new.cores.or(plan.machine.cores).unwrap_or(2),
-            "memory_mib": new.memory_mib.or(plan.machine.memory_mib).unwrap_or(2048),
+        let id = self.make_of(plan, &stem, new, &busy).await?;
+        let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+        Ok(id)
+    }
+
+    /// The same with the images of each disk of a machine that another platform described. They are deleted at the end.
+    pub(super) async fn import_disks(self: &Arc<Self>, names: Vec<String>, facts: Facts, new: NewImport, busy: Arc<Busy>) -> Result<u32> {
+        let mut files = vec![];
+        for n in &names {
+            if n.to_ascii_lowercase().ends_with(".ova") {
+                return Err(Error::bad(format!("{n} is a whole machine and not a disk: import it by itself")));
+            }
+            files.push(self.image(n)?);
+        }
+        let mut using = vec![];
+        for n in names {
+            let mut list = self.imports.lock().unwrap();
+            if list.contains_key(&n) {
+                return Err(Error::conflict(format!("{n} is already being imported, or was chosen twice")));
+            }
+            list.insert(n.clone(), busy.clone());
+            using.push(Using(self.clone(), n));
+        }
+        let id = self.import_files(files.clone(), facts, new, &busy).await?;
+        files.iter().for_each(|f| drop(std::fs::remove_file(f)));
+        Ok(id)
+    }
+
+    /// From files that nobody else touches, one for each disk.
+    pub(super) async fn import_files(self: &Arc<Self>, files: Vec<PathBuf>, facts: Facts, new: NewImport, busy: &Arc<Busy>) -> Result<u32> {
+        let count = facts.sizes.len();
+        if files.len() != count {
+            return Err(Error::bad(format!("That machine has {count} disks: choose an image for each one")));
+        }
+        let _turn = self.copy_turn.lock().await;
+        if let Some(id) = new.id {
+            self.pick_id(Some(id))?;
+        }
+        let disks = blocking(move || {
+            let one = |f: &PathBuf| {
+                let raw = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("img") || e.eq_ignore_ascii_case("raw"));
+                let part = Part::whole(f)?;
+                anyhow::Ok(Some((part.driver(raw)?, part)))
+            };
+            files.iter().map(one).collect::<anyhow::Result<Vec<_>>>()
+        }).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
+        busy.done.store(0, Ordering::Relaxed);
+        busy.total.store(0, Ordering::Relaxed);
+        self.make_of(Plan { machine: facts.machine(), sizes: facts.sizes, disks, sums: vec![], ours: false, vars: None }, "", new, busy).await
+    }
+
+    fn settings_of(&self, machine: &Machine, stem: &str, new: &NewImport) -> Result<Settings> {
+        let own = &machine.own;
+        let arch = new.arch.or(own.arch);
+        let arm = arch == Some(Arch::Aarch64);
+        let firmware = new.firmware.unwrap_or(if machine.uefi || arm { Firmware::Uefi } else { Firmware::Bios });
+        let mut settings: Settings = serde_json::from_value(json!({
+            "name": new.name.clone().unwrap_or_else(|| machine_name(machine.name.as_deref().unwrap_or(stem))),
+            "cores": new.cores.or(machine.cores).unwrap_or(2),
+            "memory_mib": new.memory_mib.or(machine.memory_mib).unwrap_or(2048),
             "firmware": firmware,
-            "arch": new.arch.filter(|_| arm),
+            "arch": arch.filter(|_| arm),
         }))?;
+        settings.system = own.system.unwrap_or_default();
+        // Ours had them; without them it is still a machine, and whoever imports it is told.
+        for (wanted, what) in [(own.secure_boot, "Secure Boot"), (own.tpm, "a TPM, which would be a new one")] {
+            let mut with = settings.clone();
+            if what.starts_with('S') { with.secure_boot = wanted } else { with.tpm = wanted }
+            if wanted && with.validate().is_ok() && self.check_security(&with).is_ok() && with.check_secure_memory(None).is_ok() {
+                settings = with;
+            } else if wanted {
+                settings.note += &format!("{}Where this machine was exported it had {what}. It could not be given here.", if settings.note.is_empty() { "" } else { "\n" });
+            }
+        }
         settings.validate()?;
         self.check_security(&settings)?;
-        let bus = new.bus.unwrap_or(if arm { Bus::Virtio } else { Bus::Sata });
+        Ok(settings)
+    }
+
+    /// With the turn of the copies.
+    async fn make_of(self: &Arc<Self>, plan: Plan, stem: &str, new: NewImport, busy: &Arc<Busy>) -> Result<u32> {
+        let settings = self.settings_of(&plan.machine, stem, &new)?;
+        let arm = settings.arch() == Arch::Aarch64;
+        let sums = plan.sums;
+        { let busy = busy.clone(); blocking(move || verify(&sums, &busy)).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?; }
+        let bus = new.bus.or(plan.machine.own.bus).unwrap_or(if arm { Bus::Virtio } else { Bus::Sata });
         settings.arch().check_bus(bus)?;
         let guest = match new.guest {
             Some(g) => Some(blocking(move || Ok(g.build(None))).await??),
@@ -394,38 +633,61 @@ impl Manager {
         };
         storage::check_choice(&new.locations, plan.disks.len())?;
         let dir = self.building()?;
-        let (mut copies, mut disks, mut files) = (vec![], vec![], vec![]);
+        let (mut copies, mut disks, mut files, mut moves) = (vec![], vec![], vec![], vec![]);
+        let here = plan.ours && same_drive(&self.import_dir(), &dir.0);
         for (i, d) in plan.disks.iter().enumerate() {
             let source = d.as_ref().map(|(driver, part)| part.options(driver));
             let size = match &source {
                 None => plan.machine.disks[i].1,
                 Some(source) => self.image_size(source).await?,
             };
+            if let Some(there) = plan.sizes.get(i).copied().flatten()
+                && there.div_ceil(1 << 30) != size.div_ceil(1 << 30)
+            {
+                let gib = |n: u64| (n as f64 / (1u64 << 30) as f64 * 100.).round() / 100.;
+                return Err(Error::bad(format!("The image chosen for disk {} has {} GiB and that disk has {}: it is of another disk", i + 1, gib(size), gib(there))));
+            }
             // Our disks are measured in whole GiB: it grows up to the next one.
             let location = storage::choice(&new.locations, i).cloned().flatten();
             let disk = NewDisk { size_gib: size.div_ceil(1 << 30), bus, location };
             disk.at(None).validate()?;
             let file = self.allot(&dir.0, i, &settings.name, disk.size_gib, disk.location.as_deref()).await?;
-            copies.extend(source.map(|source| Copy { to: file.path.clone(), source, size }));
+            if let (true, None, Some((_, part))) = (here, &disk.location, d) {
+                moves.push(part.path.clone());
+            } else {
+                moves.push(file.path.clone());
+                copies.extend(source.map(|source| Copy { to: file.path.clone(), source, size }));
+            }
             disks.push(disk.at(file.place.clone()));
             files.push(file);
         }
 
-        self.copy_images(&copies, &dir.0, &busy).await?;
-        for ((from, disk), file) in plan.disks.iter().zip(&disks).zip(&files) {
+        self.copy_images(&copies, &dir.0, busy).await?;
+        for (((from, disk), file), now) in plan.disks.iter().zip(&disks).zip(&files).zip(&moves) {
             if from.is_none() {
                 self.create_image(&file.path, Some(disk.size_gib << 30), None).await?;
                 continue;
             }
-            let (path, size) = (&file.path, format!("{}G", disk.size_gib));
+            let (path, size) = (now, format!("{}G", disk.size_gib));
             qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
+        }
+        if let Some(vars) = plan.vars.filter(|_| settings.firmware == Firmware::Uefi && !arm) {
+            let mut new = qemu::template(&self.firmware(&settings)?.1)?;
+            if boot_entries::carry(&vars, &mut new) {
+                write_atomic(&qemu::vars_path(&dir.0), &new)?;
+            }
+        }
+        if let Some(id) = new.id {
+            self.pick_id(Some(id))?;
+        }
+        // The last thing: up to here, whatever fails leaves the backup as it was.
+        for (now, file) in moves.iter().zip(&files).filter(|(now, file)| **now != file.path) {
+            std::fs::rename(now, &file.path)?;
         }
         let mut vm = Vm { id: 0, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest, next: None, isolated: None };
         vm.seat_new();
         vm.shape = self.shape_for(&vm.settings);
-        let id = self.adopt_new(dir, vm, new.id).await?;
-        let _ = std::fs::remove_file(path);
-        Ok(id)
+        self.adopt_new(dir, vm, new.id).await
     }
 
     /// Virtual size, once QEMU also agrees that the image needs no other file.
