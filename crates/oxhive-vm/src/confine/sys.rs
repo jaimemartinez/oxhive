@@ -24,6 +24,13 @@ pub(super) fn close_on_exec() -> Result<()> {
     Ok(())
 }
 
+/// For the program, of what was inherited.
+pub(super) fn leave_open(fd: i32) -> Result<()> {
+    // SAFETY: the same.
+    ensure!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == 0, io::Error::last_os_error());
+    Ok(())
+}
+
 /// Opens an interface that already exists and belongs to us, as QEMU would.
 pub(super) fn tap(name: &str) -> Result<OwnedFd> {
     ensure!(!name.is_empty() && name.len() < libc::IFNAMSIZ && !name.contains('%'), "invalid interface name");

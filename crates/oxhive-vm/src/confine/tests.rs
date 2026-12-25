@@ -39,7 +39,7 @@ impl Node {
         let vm: Vm = serde_json::from_value(json!({ "id": 100, "disks": [{ "size_gib": 1 }],
             "settings": { "name": "a", "cores": 1, "memory_mib": 64, "iso": "mine.iso", "networks": networks } })).unwrap();
         // One disk in the data folder and another in a location, beside that of another machine.
-        let drives = ["vms/100/disk-0.qcow2", "drive/oxhive-disks/me/a-1.qcow2"].map(|f| Drive { path: self.0.join(f), direct: false, bases: vec![], behind: None });
+        let drives = ["vms/100/disk-0.qcow2", "drive/oxhive-disks/me/a-1.qcow2"].map(|f| Drive { path: self.0.join(f), direct: false, bases: vec![], behind: None, key: None });
         reach::machine(&vm, &self.0.join("vms/100"), &drives, &self.0.join("iso"), None, &["kvm".into()]).unwrap()
     }
 
@@ -143,7 +143,7 @@ async fn says_what_is_missing_and_refuses_when_told_to() {
     let e = Program::new(&n.0.join("absent"), Mode::Available, Reach::default()).spawn().await.unwrap_err();
     assert!(format!("{e:#}").contains("could not run"), "{e:#}");
     // Something that a QEMU without its own filter would leave out.
-    let order = |required| Order { required, program: program.clone(), reach: Reach::default(), sandbox: Some(false) };
+    let order = |required| Order { required, program: program.clone(), reach: Reach::default(), sandbox: Some(false), keep: vec![] };
     for (required, expected) in [(true, "requires full confinement"), (false, "\"partial\"")] {
         let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut cmd = launcher_command();

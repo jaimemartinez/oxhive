@@ -69,6 +69,18 @@ export function passkeySecond(options, send, error) {
   return go;
 }
 
+/** What a dialog asks of whoever has a second factor, before something that a session left open is not enough for. */
+export const secondStep = (who) => ({
+  fields: who.second_factor ? [field("Code", "code", { required: !possible(), autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" }), possible() && h("p", { class: "muted" }, "Leave the code empty to use one of your passkeys.")] : [],
+  async prove(f) {
+    const code = (f.get("code") ?? "").trim();
+    if (!who.second_factor || code) return { code };
+    const options = await api("/account/second-factor", { method: "POST" });
+    if (!options) throw new Error("You have no passkey for this address: write a code");
+    return { passkey: await usePasskey(options) };
+  },
+});
+
 // ---- My account ----
 
 const password = () => field("Current password", "password", { type: "password", autocomplete: "current-password" });

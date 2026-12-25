@@ -154,8 +154,17 @@ impl Manager {
 
     /// Tells `first` whether the first attempt worked.
     async fn start_with_retries(self: Arc<Self>, id: u32, retries: &[Duration], first: oneshot::Sender<bool>) -> Result<()> {
+        // Somebody may have to type a passphrase, which nobody knows when: meanwhile it waits, and holds up no other.
+        let mut first = Some(first);
+        if self.keys_closed_for(id) {
+            let _ = first.take().map(|f| f.send(false));
+            self.wait_for_keys(id, || self.is_waiting(id)).await;
+            if !self.is_waiting(id) {
+                return Err(Error::conflict("Automatic start cancelled"));
+            }
+        }
         let mut result = self.power_on(id, true).await;
-        let _ = first.send(result.is_ok());
+        let _ = first.take().map(|f| f.send(result.is_ok()));
         for wait in retries {
             let since = Instant::now();
             while result.is_err() && self.is_waiting(id) && since.elapsed() < *wait {

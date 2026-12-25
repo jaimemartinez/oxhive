@@ -32,6 +32,9 @@ use tower::ServiceExt;
 
 mod common;
 use common::{Frame, Socket, served};
+#[cfg(unix)]
+#[path = "common/keeper.rs"]
+mod keeper;
 
 const PASSWORD: &str = "only for these tests";
 
@@ -192,9 +195,8 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyy",
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyy",
         (_, "/vms/{id}/looks") => "nyy",
-        (_, "/vms/{id}/folders") => "nny",
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",
-        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/updates" | "/downloads" | "/shares") => "nny",
+        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/setup" | "/updates" | "/downloads" | "/shares") => "nny",
         ("GET", _) | (_, "/networks/explain" | "/advice/what-if") => "yyy",
         (_, "/alerts/destinations/{name}/test") => "nny",
         (_, "/advice/settings") => "nny",
@@ -829,4 +831,24 @@ async fn a_live_screen_goes_through() {
     assert!(entries.as_array().unwrap().iter().any(|e| e.to_string().contains("admin@")), "{entries:?}");
     b.manager.nodes.remote.grant(a.fingerprint(), None).unwrap();
     assert_eq!(Socket::open(front, &path, &a.admin, "").await.err(), Some(403));
+}
+
+/// The other node does not know the person: their second factor is asked for here, and stays here.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_second_factor_is_asked_for_where_the_person_is() {
+    use oxhive_vm::{tasks::now, users_totp as totp};
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    let k = keeper::Keeper::start(&b.data.join("k.sock"));
+    b.manager.use_keeper(b.data.join("k.sock"));
+    let bo = a.user("bo", "administrator", json!(null)).await;
+    let (_, started) = a.call(&bo, "POST", "/account/totp", Some(json!({ "password": PASSWORD }))).await;
+    let code = totp::code(started["secret"].as_str().unwrap(), totp::step(now())).unwrap();
+    let (_, on) = a.call(&bo, "PUT", "/account/totp", Some(json!({ "code": code }))).await;
+    let change = |proof: Value| Some(json!({ "thing": "ssh", "points": ["ssh.password"], "sum": "abc", "proof": proof }));
+    assert_eq!(a.call(&bo, "POST", &format!("{at}/setup/make"), change(json!({}))).await.0, 403);
+    assert!(k.did().is_empty());
+    let (status, body) = a.call(&bo, "POST", &format!("{at}/setup/make"), change(json!({ "code": on["recovery"][0] }))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(k.did(), [("make".into(), "bo@a".to_string())]);
 }

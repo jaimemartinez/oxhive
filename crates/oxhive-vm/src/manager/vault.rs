@@ -11,7 +11,7 @@ use oxhive_backup::{Cost, RecoveryKey, Repo, Secret};
 const SEEN: Duration = Duration::from_secs(45);
 const FORMAT: &str = "format.json";
 /// Time to print or write down a recovery key before typing it back.
-const OFFER: Duration = Duration::from_secs(1800);
+pub(super) const OFFER: Duration = Duration::from_secs(1800);
 
 /// Where the backups go. Each key is a file with a passphrase, outside the repositories.
 #[derive(Default)]
@@ -30,10 +30,10 @@ pub enum Place {
 }
 
 /// A recovery key that was shown and nobody has typed back yet.
-struct Offer {
-    by: String,
-    at: Instant,
-    key: RecoveryKey,
+pub(super) struct Offer {
+    pub(super) by: String,
+    pub(super) at: Instant,
+    pub(super) key: RecoveryKey,
 }
 
 pub(super) struct Vault {

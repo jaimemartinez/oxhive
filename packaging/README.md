@@ -136,20 +136,25 @@ network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM
 `oxhive.service` can use the devices of LVM and ZFS that belong to its user, which are only those that
 `oxhive-volumes` gives it.
 
-`oxhive-folders` lets machines see [folders of the node](../docs/FOLDERS.md). It is **not enabled**, and
-does not start without `/etc/oxhive/folders.toml`; it needs the package `virtiofsd`. It runs as root without
-network, with `CAP_SYS_ADMIN` to leave each `virtiofsd` alone with its folder and without root.
-
 `oxhive-node` reads the [health of the drives](../docs/DRIVES.md) and the messages of the services with
 root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
 drives to read. `sudo systemctl disable --now oxhive-node` turns it off, and then the health of the drives is
 shown as not known. NVMe drives need nothing else; the rest, `smartmontools`, which is recommended.
 `sudo /usr/lib/oxhive/oxhive-node drives` shows the same in a terminal.
 
+`oxhive-seal` wraps the key of the [encrypted disks](../docs/ENCRYPTION.md) with the TPM of the node, with `systemd-creds`. It is enabled on install,
+keeps nothing, and does nothing until a node is told to open its disks that way. It runs as root without network, and can touch the TPM and no
+other device. It needs the libraries that systemd uses for that: `libtss2-esys`, `libtss2-mu`, `libtss2-rc` and `libtss2-tcti-device`.
+
 `oxhive-shares` connects the [network drives](../docs/STORAGE.md#network-drives-from-the-page) that are added from the page. It
 is enabled on install and does nothing until there is one. It runs as root, because only root can mount, and what
 it mounts is seen by the whole node, in `/var/lib/oxhive-shares/at`. Passwords of SMB are in `private/shares.json` beside it, only for
 root and not encrypted. `sudo systemctl disable --now oxhive-shares` turns it off; what was connected stays until the next restart.
+
+`oxhive-keeper` tells [how the node is set up](../docs/SETUP.md), and repairs it when a person accepts the exact change on the page. It is enabled
+on install and changes nothing by itself. It runs as root, can only write in the four folders where it has a file of its own, and opens no
+connections. `sudo systemctl disable --now oxhive-keeper` turns it off. `sudo /usr/lib/oxhive/oxhive-keeper look` shows the same in a terminal,
+`undo` undoes the change that waits for a confirmation, and `log` shows all that it changed.
 
 `oxhive-update` changes the version when it is asked from the [page of updates](../docs/UPDATES.md). It installs
 packages, so it is root without limits, and it only takes what was signed by a key in
@@ -182,7 +187,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-seal.service oxhive-shares.service oxhive-volumes.service oxhive-box.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

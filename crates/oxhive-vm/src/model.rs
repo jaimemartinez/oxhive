@@ -144,6 +144,9 @@ pub struct Disk {
     /// None while it is in the folder of its machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Place>,
+    /// The disk says so too, but whoever can write in its location could put another one there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
 }
 
 /// Where a disk is, in a storage location.
@@ -171,11 +174,14 @@ pub struct NewDisk {
     /// None for the data folder.
     #[serde(default)]
     pub location: Option<String>,
+    /// If nobody says it, like the other disks of its machine.
+    #[serde(default)]
+    pub encrypted: Option<bool>,
 }
 
 impl NewDisk {
     pub fn at(&self, place: Option<Place>) -> Disk {
-        Disk { size_gib: self.size_gib, bus: self.bus, place, ..Default::default() }
+        Disk { size_gib: self.size_gib, bus: self.bus, place, encrypted: self.encrypted.unwrap_or(false), ..Default::default() }
     }
 }
 
@@ -405,39 +411,6 @@ pub struct Settings {
     /// normal machine without limits. It takes a permission of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
-    /// Folders of the node that it sees. If they do not come, they stay as they were. They are changed in a
-    /// place of their own, with their own permission. An older node refuses the machine instead of starting it without them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folders: Option<Vec<SharedFolder>>,
-}
-
-/// By the name that the administrator of the node gave it, which is also what the guest mounts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SharedFolder {
-    pub name: String,
-    /// Without it, the machine can only read it.
-    #[serde(default)]
-    pub write: bool,
-}
-
-/// The functions of a single place.
-const MAX_FOLDERS: usize = 8;
-
-pub fn check_folders(list: &[SharedFolder]) -> Result<()> {
-    if list.len() > MAX_FOLDERS {
-        return Err(Error::bad(format!("At most {MAX_FOLDERS} folders of the node")));
-    }
-    let mut seen = HashSet::new();
-    for f in list {
-        if !oxhive_folders::proto::is_name(&f.name) {
-            return Err(Error::bad("Invalid name of a folder: up to 32 lower case letters, digits or hyphens"));
-        }
-        if !seen.insert(&f.name) {
-            return Err(Error::bad(format!("The folder {} is repeated", f.name)));
-        }
-    }
-    Ok(())
 }
 
 /// A disk that was taken out of its machine. It keeps its file and its number until somebody
@@ -551,6 +524,25 @@ impl Vm {
     pub fn every_disk(&self) -> impl Iterator<Item = (usize, &Disk)> {
         let here = self.disks.iter().enumerate().map(|(i, d)| (self.number(i), d));
         here.chain(self.detached.iter().map(|d| (d.disk.number.unwrap_or(0).into(), &d.disk)))
+    }
+
+    /// Whether it has an encrypted disk. All of them are, or none, but while they are being encrypted one by one.
+    /// None if it has no disks.
+    pub fn encrypted(&self) -> Option<bool> {
+        self.every_disk().map(|(_, d)| d.encrypted).reduce(|a, b| a || b)
+    }
+
+    /// For what does not know yet what to do with an encrypted disk.
+    pub fn require_open(&self, what: &str) -> Result<()> {
+        match self.encrypted() {
+            Some(true) => Err(Error::conflict(format!("The disks of this machine are encrypted, and {what}"))),
+            _ => Ok(()),
+        }
+    }
+
+    /// For what writes its memory down, or brings it back: the keys of its open disks are in it.
+    pub fn require_memory_not_kept(&self) -> Result<()> {
+        self.require_open("its memory has their keys, so it cannot be written to a drive")
     }
 
     /// From here on their numbers do not depend on how many there are.
@@ -783,7 +775,6 @@ impl Settings {
         if let Some(r) = &self.resources {
             r.validate()?;
         }
-        check_folders(self.folders.as_deref().unwrap_or_default())?;
         if self.autostart.is_some_and(|a| a.delay_secs > MAX_DELAY_SECS) {
             return Err(Error::bad(format!("The wait before the next machine is at most {MAX_DELAY_SECS} seconds")));
         }
@@ -976,7 +967,6 @@ mod tests {
             screen: Seen::default(),
             system: System::default(),
             resources: None,
-            folders: None,
             iso: Some("a.iso".into()),
             firmware: Firmware::Uefi,
             boot: Boot::Cdrom,
@@ -998,10 +988,10 @@ mod tests {
             settings: settings.clone(),
             next: Some(settings),
             disks: vec![
-                Disk { size_gib: 8, bus: Bus::Sata, number: Some(0), seat: None, place: Some(place) },
-                Disk { size_gib: 1, bus: Bus::Virtio, number: Some(1), seat: Some(Seat::Fixed(3)), place: None },
+                Disk { size_gib: 8, bus: Bus::Sata, number: Some(0), seat: None, place: Some(place), encrypted: false },
+                Disk { size_gib: 1, bus: Bus::Virtio, number: Some(1), seat: Some(Seat::Fixed(3)), place: None, encrypted: false },
             ],
-            detached: vec![Detached { disk: Disk { size_gib: 1, bus: Bus::Virtio, number: Some(2), seat: None, place: None }, since: 1 }],
+            detached: vec![Detached { disk: Disk { size_gib: 1, bus: Bus::Virtio, number: Some(2), seat: None, place: None, encrypted: false }, since: 1 }],
             shape: Some(Shape::new()),
             address_of: Some(101),
             template: true,

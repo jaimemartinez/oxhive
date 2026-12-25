@@ -9,7 +9,7 @@ use crate::auth::{Auth, Login, SESSION_SECS, Second};
 use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
-use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
+use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, Opens, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
@@ -114,6 +114,7 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/disks", post(add_disk))
         .route("/vms/{id}/disks/{index}/resize", post(resize_disk))
         .route("/vms/{id}/disks/{index}/move", post(move_disk))
+        .route("/vms/{id}/encrypt", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.view(id).map(|_| a.run("encrypt the disks", Some(id), move |m| async move { m.encrypt_disks(id).await }))))
         .route("/vms/{id}/disks/{index}/detach", post(detach_disk))
         .route("/vms/{id}/detached/{index}/attach", post(attach_disk))
         .route("/vms/{id}/detached/{index}", delete(delete_detached))
@@ -182,6 +183,12 @@ pub fn router(app: App) -> Router {
         .route("/backups/copy/{backup}", delete(delete_copy))
         .route("/backups/copy/{backup}/verify", post(verify_copy))
         .route("/backups/copy/{backup}/restore", post(restore_copy))
+        .route("/encryption", get(async |State(a): State<App>| a.manager.encryption().await.map(Json)).post(begin_encryption))
+        .route("/encryption/open", post(open_encryption))
+        .route("/encryption/opening", put(change_opening))
+        .route("/encryption/recovery", post(async |State(a): State<App>| a.manager.offer_recovery(asking()).map(|r| Json(json!({ "recovery": r })))).put(renew_recovery))
+        .route("/encryption/recovery/try", post(try_recovery))
+        .route("/encryption/learn", post(learn_keys))
         .route("/backups/key/{place}", post(offer_key).put(create_repository))
         .route("/vms/{id}/screen", get(screen))
         .route("/vms/{id}/input", post(input))
@@ -227,11 +234,11 @@ pub fn router(app: App) -> Router {
         .merge(watch::bridge())
         .merge(advice::bridge())
         .merge(ha_api::bridge())
-        .merge(crate::folders_api::bridge())
         .merge(crate::care::bridge())
         .merge(crate::downloads::bridge())
         .merge(crate::manager::shares::bridge())
         .merge(crate::logs::bridge())
+        .merge(crate::setup::bridge())
         .merge(crate::updates::bridge())
         .merge(crate::vpn_api::bridge())
         .merge(crate::snapshots_api::bridge())
@@ -290,6 +297,7 @@ pub fn router(app: App) -> Router {
         .route("/guest.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/guest.js"))))
         .route("/templates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/templates.js"))))
         .route("/storage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/storage.js"))))
+        .route("/encryption.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/encryption.js"))))
         .route("/advice.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/advice.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
@@ -315,12 +323,12 @@ pub fn router(app: App) -> Router {
         .route("/screen.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/screen.css"))))
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
-        .route("/folders.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/folders.js"))))
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
         .route("/resources.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/resources.js"))))
         .route("/drives.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/drives.js"))))
+        .route("/setup.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/setup.js"))))
         .route("/updates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/updates.js"))))
         .route("/logs.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/logs.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
@@ -670,6 +678,59 @@ async fn create_repository(State(app): State<App>, Path(place): Path<Place>, Jso
     app.run("create encrypted backup repository", None, |m| async move { m.create_repository(place, by, b.recovery, b.again).await })
 }
 
+/// How this node opens its encrypted disks after a restart, and the recovery key that was shown before.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewEncryption {
+    recovery: String,
+    opens: Opens,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recovery {
+    recovery: String,
+}
+
+/// The passphrase of the encrypted disks, or their recovery key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenDisks {
+    secret: String,
+}
+
+/// The recovery key of the node that encrypted what is in that location.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LearnKeys {
+    location: String,
+    recovery: String,
+}
+
+async fn begin_encryption(State(app): State<App>, Json(b): Json<NewEncryption>) -> Result<StatusCode> {
+    app.manager.begin_encryption(&asking(), &b.recovery, b.opens).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn open_encryption(State(app): State<App>, Json(b): Json<OpenDisks>) -> Result<StatusCode> {
+    app.manager.open_encryption(b.secret).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn change_opening(State(app): State<App>, Json(b): Json<Opens>) -> Result<StatusCode> {
+    app.manager.change_opening(b).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn renew_recovery(State(app): State<App>, Json(b): Json<Recovery>) -> Result<StatusCode> {
+    app.manager.renew_recovery(&asking(), &b.recovery).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn try_recovery(State(app): State<App>, Json(b): Json<Recovery>) -> Result<StatusCode> {
+    app.manager.try_recovery(b.recovery).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn learn_keys(State(app): State<App>, Json(b): Json<LearnKeys>) -> Result<Json<Value>> {
+    Ok(Json(json!({ "keys": app.manager.learn_keys(&b.location, b.recovery).await? })))
+}
+
 async fn backup_policy(State(app): State<App>, Json(p): Json<Policy>) -> Accepted {
     app.run("change automatic backups", None, |m| async move { m.set_backup_policy(p) })
 }
@@ -810,9 +871,6 @@ async fn create_vm(State(app): State<App>, Json(mut b): Json<NewVm>) -> Result<A
     b.settings.validate()?;
     users_api::check_networks(&[], &b.settings)?;
     users_api::check_resources(None, &mut b.settings)?;
-    if b.settings.folders.is_some() {
-        return Err(Error::bad("Create the machine first, and then give it folders of the node"));
-    }
     users_api::check_disks(&b.disks)?;
     let (bound, step) = (Bound::new_machine(&app, b.id, &b.settings)?, Step::Create(Size::new(&b.settings, &b.disks)));
     bound.check(step)?;
@@ -894,7 +952,6 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
     let now = app.manager.view(id)?;
     networks::check_protection(now.settings(), &s)?;
     s.validate()?;
-    app.manager.check_same_folders(id, &s)?;
     users_api::check_networks(&[now.settings()], &s)?;
     users_api::check_resources(now.settings().resources, &mut s)?;
     let (bound, step) = (Bound::on(&app, id), Step::settings(&s));

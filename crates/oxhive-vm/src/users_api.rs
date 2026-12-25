@@ -150,6 +150,17 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // They name machines, people and addresses.
     ("GET", "/logs", Node(Administrator)),
     ("GET", "/logs/report", Node(Administrator)),
+    // It names who may be root. What is changed there needs the second factor too, if there is one.
+    ("GET", "/setup", Node(Administrator)),
+    ("PUT", "/setup/definition", Node(Administrator)),
+    ("PUT", "/setup/kept/{point}", Node(Administrator)),
+    ("DELETE", "/setup/kept/{point}", Node(Administrator)),
+    ("POST", "/setup/show", Node(Administrator)),
+    ("POST", "/setup/make", Node(Administrator)),
+    ("POST", "/setup/confirm", Node(Administrator)),
+    ("POST", "/setup/drop", Node(Administrator)),
+    ("POST", "/setup/back/show", Node(Administrator)),
+    ("POST", "/setup/back", Node(Administrator)),
     ("GET", "/updates", Node(Administrator)),
     ("PUT", "/updates/package", Node(Administrator)),
     ("DELETE", "/updates/package", Node(Administrator)),
@@ -186,9 +197,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/trim", Vm(Operator)),
     ("POST", "/vms/{id}/clone", FromVm(Administrator)),
     ("POST", "/vms/{id}/clone/cancel", Vm(Administrator)),
-    // They are of the node, whoever has the machine.
-    ("GET", "/vms/{id}/folders", FromVm(Administrator)),
-    ("PUT", "/vms/{id}/folders", FromVm(Administrator)),
     // It creates a machine on another node and deletes this one.
     ("POST", "/vms/{id}/migrate", FromVm(Administrator)),
     ("POST", "/vms/{id}/migrate/check", FromVm(Administrator)),
@@ -220,6 +228,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
+    ("POST", "/vms/{id}/encrypt", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/detach", Vm(Administrator)),
     ("POST", "/vms/{id}/detached/{index}/attach", Vm(Administrator)),
     ("DELETE", "/vms/{id}/detached/{index}", Vm(Administrator)),
@@ -309,6 +318,15 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // About the keys of the backups, like about users, only a person at the browser.
     ("POST", "/backups/key/{place}", Need::Users),
     ("PUT", "/backups/key/{place}", Need::Users),
+    // The same for the keys of the encrypted disks.
+    ("GET", "/encryption", Node(Administrator)),
+    ("POST", "/encryption", Need::Users),
+    ("POST", "/encryption/open", Need::Users),
+    ("PUT", "/encryption/opening", Need::Users),
+    ("POST", "/encryption/recovery", Need::Users),
+    ("PUT", "/encryption/recovery", Need::Users),
+    ("POST", "/encryption/recovery/try", Need::Users),
+    ("POST", "/encryption/learn", Need::Users),
     // Whatever the guest has on screen may be private.
     ("GET", "/vms/{id}/screen", Vm(Operator)),
     ("GET", "/vms/{id}/console", Vm(Operator)),
@@ -893,11 +911,11 @@ mod tests {
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("folders_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("setup.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("vpn_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("snapshots_api.rs"), "pub fn bridge()", "\n}"));

@@ -160,11 +160,6 @@ fn differences(vm: &Vm, new: &Settings, drive: bool, rt: Option<&Runtime>, absen
         let windows = new.system == crate::model::System::Windows;
         wait((if windows { "prepared for Windows" } else { "no longer prepared for Windows" }).into(), "It is told when it starts");
     }
-    if old.folders != new.folders {
-        let names = |s: &Settings| s.folders.iter().flatten().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
-        let text = if new.folders.is_none() { "without folders of the node".into() } else { format!("with {} of the node", names(new)) };
-        wait(text, "They are there from when it starts");
-    }
     if old.screen != new.screen {
         wait("another screen or pointer".into(), "They are there from when it starts");
     }
@@ -313,9 +308,6 @@ impl Entry {
         if n > 0 {
             no.push(format!("It has {n} detached disks, which would stay behind: attach them or delete them first"));
         }
-        if let Some(g) = self.runtime().and_then(|r| r.folders.first().cloned()) {
-            no.push(format!("It sees the folder {} of this node, which stays here: shut it down first. In the other node it does not start until its folders are accepted there or taken away", g.name));
-        }
         if self.is_on() {
             for of in self.hot.leaving.lock().unwrap().keys() {
                 no.push(format!("Its system was asked to let go of {of} and has not done it yet: wait for it, or restart it"));
@@ -438,6 +430,9 @@ impl Manager {
     /// Whether one more disk can be connected to it now.
     pub(super) fn check_room_for(&self, e: &Entry, disk: &Disk) -> Result<()> {
         let vm = e.vm();
+        if vm.encrypted().is_some_and(|c| c != disk.encrypted) {
+            return conflict(format!("{ALL_OR_NONE}: the ones of this machine {}, and this one {}", if disk.encrypted { "are not" } else { "are" }, if disk.encrypted { "is" } else { "is not" }));
+        }
         if vm.disks.len() >= MAX_DISKS {
             return Err(Error::bad(format!("At most {MAX_DISKS} disks")));
         }
@@ -488,9 +483,19 @@ impl Manager {
 
     async fn plug_disk(&self, e: &Entry, vm: &Vm, i: usize) -> Result<()> {
         let drive = self.drive(vm.number(i), self.disk_file(vm, i)?).await?;
+        self.check_encrypted(vm.number(i), &vm.disks[i], &drive)?;
         let node = format!("{}-{}", qemu::disk_name(vm, i), crate::auth::random_hex(4)?);
         let files = e.give_disk(&node, &drive).await?;
-        let said = e.console(format!("drive_add 0 {}", qemu::quoted(&qemu::disk_drive_live(vm, i, drive.direct, &node, &files)))).await?;
+        let key = qemu::key_name(&node);
+        if let Some(k) = &drive.key {
+            e.qmp("object-add", Some(json!({ "qom-type": "secret", "id": key, "data": *k.reveal() }))).await?;
+        }
+        let said = e.console(format!("drive_add 0 {}", qemu::quoted(&qemu::disk_drive_live(vm, i, &drive, &node, &files)))).await;
+        if drive.key.is_some() {
+            // Open or not, it is not asked for again.
+            e.qmp("object-del", Some(json!({ "id": key }))).await?;
+        }
+        let said = said?;
         if said != "OK" {
             return conflict(format!("QEMU could not open the disk: {said}"));
         }
@@ -635,8 +640,8 @@ impl Manager {
     /// The names that a disk being given may have now. Until that is finished, nobody may clean them.
     pub(super) fn being_given(&self) -> Vec<Spot> {
         let Ok(Some(h)) = self.handing() else { return vec![] };
-        let place = &h.disk.disk.place;
-        vec![Self::spot(h.from, h.disk.disk.number.unwrap_or(0).into(), place), Self::spot(h.to, h.number.into(), place)]
+        let d = &h.disk.disk;
+        vec![Self::spot(h.from, d.number.unwrap_or(0).into(), &d.place, d.encrypted), Self::spot(h.to, h.number.into(), &d.place, d.encrypted)]
     }
 
     /// Finishes giving a disk to another machine, with both held. Each step can be repeated, so it does not matter
@@ -693,7 +698,7 @@ impl Manager {
         let at = vm.detached.iter().position(|d| d.disk.number.map(usize::from) == Some(number)).ok_or_else(|| Error::not_found("That detached disk does not exist"))?;
         let disk = vm.detached.remove(at).disk;
         // Deleted when this ends, and not before nobody has it.
-        let spot: Spot = Self::spot(id, number, &disk.place);
+        let spot: Spot = Self::spot(id, number, &disk.place, disk.encrypted);
         let _held = self.hold(vec![spot])?;
         self.save(&e, vm)
     }
@@ -874,9 +879,7 @@ impl Manager {
         sys.refresh_memory();
         // Where Linux only promises what it has (2), the room to grow would be taken from the others.
         let strict = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").is_ok_and(|t| t.trim() == "2");
-        // Whoever serves the folders has the memory open, and would have to be told of the new one.
-        let fixed = strict || s.folders.is_some();
-        Some(Shape::with_room(s, cores, if fixed { 0 } else { sys.total_memory() >> 20 }))
+        Some(Shape::with_room(s, cores, if strict { 0 } else { sys.total_memory() >> 20 }))
     }
 
     /// QEMU knows how many it has and how much it was asked for, even if we died before writing it.

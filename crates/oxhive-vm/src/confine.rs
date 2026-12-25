@@ -96,6 +96,8 @@ struct Order {
     reach: Reach,
     /// Whether this QEMU has its own filter of system calls; null if it is another program.
     sandbox: Option<bool>,
+    /// What else the program finds open.
+    keep: Vec<i32>,
 }
 
 /// The launcher answers with one line before it becomes the program, and another if it cannot.
@@ -118,6 +120,8 @@ pub struct Program {
     reach: Reach,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     qemu: bool,
+    #[cfg(target_os = "linux")]
+    keep: Vec<std::io::PipeReader>,
 }
 
 impl Program {
@@ -126,7 +130,7 @@ impl Program {
         let cmd = if mode == Mode::Off { Command::new(path) } else { launcher_command() };
         #[cfg(not(target_os = "linux"))]
         let cmd = Command::new(path);
-        let mut p = Self { path: path.into(), args: vec![], cmd, mode, reach, qemu: false };
+        let mut p = Self { path: path.into(), args: vec![], cmd, mode, reach, qemu: false, #[cfg(target_os = "linux")] keep: vec![] };
         p.cmd.stdin(Stdio::null());
         crate::qemu::detach(&mut p.cmd);
         p
@@ -162,6 +166,27 @@ impl Program {
         #[cfg(not(target_os = "linux"))]
         let _ = seat;
         self
+    }
+
+    /// The name of a file with that key, which can be read once. In its arguments anybody would see it.
+    #[cfg(target_os = "linux")]
+    pub fn secret(&mut self, key: &oxhive_keys::DiskKey) -> Result<String> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (read, mut write) = std::io::pipe()?;
+        write.write_all(key.reveal().as_bytes())?;
+        let n = read.as_raw_fd();
+        // SAFETY: between `fork` and `exec` it only changes a flag of a file that is already open.
+        unsafe {
+            self.cmd.pre_exec(move || if libc::fcntl(n, libc::F_SETFD, 0) == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        self.keep.push(read);
+        Ok(format!("/dev/fd/{n}"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn secret(&mut self, _: &oxhive_keys::DiskKey) -> Result<String> {
+        anyhow::bail!("Encrypted disks can only be used on Linux")
     }
 
     pub fn stdout(&mut self, s: impl Into<Stdio>) -> &mut Self {
@@ -208,9 +233,9 @@ impl Program {
 
     #[cfg(target_os = "linux")]
     async fn launch(self) -> Result<(Child, Report)> {
-        let Self { path, args, mut cmd, mode, reach, qemu } = self;
+        let Self { path, args, mut cmd, mode, reach, qemu, keep } = self;
         let sandbox = if qemu { Some(has_sandbox(&path).await?) } else { None };
-        let order = Order { required: mode == Mode::Required, program: path, reach, sandbox };
+        let order = Order { required: mode == Mode::Required, program: path, reach, sandbox, keep: keep.iter().map(std::os::fd::AsRawFd::as_raw_fd).collect() };
         // Where they can be seen, so that a server that dies meanwhile is not left without knowing what this is.
         cmd.args(args);
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;

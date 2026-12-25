@@ -10,7 +10,7 @@ use crate::serial::CHARDEV as TEXT;
 use crate::{arm, reach, tpm};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
@@ -178,7 +178,13 @@ pub fn esc(p: &Path) -> String {
 }
 
 pub fn disk_path(vm_dir: &Path, index: usize) -> PathBuf {
-    vm_dir.join(format!("disk-{index}.qcow2"))
+    vm_dir.join(disk_file(index, false))
+}
+
+/// In the folder of its machine. An encrypted one has another name, so that while a disk becomes encrypted
+/// there are two files, and the configuration of the machine says which one is the disk.
+pub fn disk_file(index: usize, encrypted: bool) -> String {
+    format!("disk-{index}{}.qcow2", if encrypted { ".locked" } else { "" })
 }
 
 /// A disk file, ready to be opened.
@@ -191,7 +197,36 @@ pub struct Drive {
     pub bases: Vec<PathBuf>,
     /// Where to read what it does not have yet, as an option of `-blockdev`.
     pub behind: Option<Value>,
+    /// If it is encrypted.
+    pub key: Option<Lock>,
 }
+
+/// The key of a disk. Two are the same only if they are the same one: nobody looks inside.
+#[derive(Clone, Debug)]
+pub struct Lock(std::sync::Arc<oxhive_keys::DiskKey>);
+
+impl Lock {
+    pub fn new(key: oxhive_keys::DiskKey) -> Self {
+        Self(key.into())
+    }
+}
+
+impl PartialEq for Lock {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for Lock {
+    type Target = oxhive_keys::DiskKey;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// How a disk is encrypted when it is made. The rounds are to make passwords of people slow to try:
+/// ours are random, and with the usual ones each opening takes some seconds.
+pub const ENCRYPTED: &str = "encrypt.format=luks,encrypt.key-secret=key,encrypt.iter-time=10";
 
 /// On Windows the ports to control QEMU are chosen before it opens them, and in between another
 /// program may take one. Its own words, for its control and disk ports; published ones say otherwise.
@@ -404,7 +439,13 @@ pub fn disk_drive(vm: &Vm, position: usize, drive: &Drive) -> String {
     // On any error the machine is paused with the request pending, instead of telling a guest
     // that would go on with a damaged file system. The reasons are in docs/STORAGE.md.
     let behind = drive.behind.as_ref().map(|b| format!(",backing={}", b["node-name"].as_str().unwrap_or_default())).unwrap_or_default();
-    format!("{},file={}{behind}", drive_options(vm, position, drive.direct), esc(&drive.path))
+    let key = drive.key.as_ref().map(|_| format!(",encrypt.key-secret={}", key_name(&disk_name(vm, position)))).unwrap_or_default();
+    format!("{},file={}{behind}{key}", drive_options(vm, position, drive.direct), esc(&drive.path))
+}
+
+/// What QEMU calls the key of a disk.
+pub fn key_name(of: &str) -> String {
+    format!("key-{of}")
 }
 
 fn drive_options(vm: &Vm, position: usize, direct: bool) -> String {
@@ -414,8 +455,11 @@ fn drive_options(vm: &Vm, position: usize, direct: bool) -> String {
 
 /// The same for a machine that is running, with the files that it was handed: the disk and those
 /// it was made from, in order, each with its driver.
-pub fn disk_drive_live(vm: &Vm, position: usize, direct: bool, node: &str, files: &[(&str, String)]) -> String {
-    let mut out = format!("{},node-name={node}", drive_options(vm, position, direct));
+pub fn disk_drive_live(vm: &Vm, position: usize, drive: &Drive, node: &str, files: &[(&str, String)]) -> String {
+    let mut out = format!("{},node-name={node}", drive_options(vm, position, drive.direct));
+    if drive.key.is_some() {
+        out += &format!(",encrypt.key-secret={}", key_name(node));
+    }
     let mut of = String::new();
     for (i, (driver, name)) in files.iter().enumerate() {
         if i > 0 {
@@ -544,11 +588,51 @@ pub fn keep_stdio_private() {
 }
 
 pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = S>) -> Result<String> {
+    img_with(tools, &[], args).await
+}
+
+/// Something that qemu-img does with a disk, whose path is one of the arguments, after its format.
+pub async fn img_of<S: AsRef<OsStr>>(tools: &Tools, disk: &Drive, args: impl IntoIterator<Item = S>) -> Result<String> {
+    let (keys, args) = args_of(disk, args)?;
+    img_with(tools, &keys, args).await
+}
+
+type Keyed<'a> = (Vec<(&'static str, &'a oxhive_keys::DiskKey)>, Vec<OsString>);
+
+/// The same arguments for one that may be encrypted, with its key.
+pub fn args_of<S: AsRef<OsStr>>(disk: &Drive, args: impl IntoIterator<Item = S>) -> Result<Keyed<'_>> {
+    let mut args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    if disk.key.is_some() {
+        let at = args.iter().position(|a| *a == disk.path).context("that disk is not among the arguments")?;
+        // The options say it, and qemu-img refuses to be told twice.
+        args.splice(at..=at, ["--image-opts".into(), format!("driver=qcow2,encrypt.key-secret=key,file.driver={},file.filename={}", crate::manager::driver_of(&disk.path), esc(&disk.path)).into()]);
+        if let Some(i) = args.iter().position(|a| a == "-f") {
+            args.drain(i..i + 2);
+        }
+    }
+    Ok((disk.key.iter().map(|k| ("key", &**k)).collect(), args))
+}
+
+/// The keys go after the first one, which says what to do.
+pub fn img_args<S: AsRef<OsStr>>(cmd: &mut Program, keys: &[(&str, &oxhive_keys::DiskKey)], args: Vec<S>) -> Result<()> {
+    let mut args = args.into_iter();
+    cmd.args(args.next());
+    for (name, k) in keys {
+        let file = cmd.secret(k)?;
+        cmd.args(["--object".into(), format!("secret,id={name},file={file}")]);
+    }
+    cmd.args(args);
+    Ok(())
+}
+
+/// With keys, each one with the name that the arguments give it.
+pub async fn img_with<S: AsRef<OsStr>>(tools: &Tools, keys: &[(&str, &oxhive_keys::DiskKey)], args: impl IntoIterator<Item = S>) -> Result<String> {
     let args: Vec<S> = args.into_iter().collect();
     // The launcher creates it, because qemu-img cannot; if it fails, nothing must be left of it.
     let (reach, new) = reach::image_tool(&tools.templates, &args).await?;
     let mut cmd = Program::new(&tools.img, tools.confine, reach);
-    cmd.args(args).kill_on_drop(true);
+    img_args(&mut cmd, keys, args)?;
+    cmd.kill_on_drop(true);
     let out = cmd.output().await.context("could not run qemu-img");
     if !out.as_ref().is_ok_and(|o| o.status.success()) {
         apart(Duration::from_secs(5), move || new.iter().for_each(|p| drop(std::fs::remove_file(p)))).await;
@@ -573,7 +657,7 @@ mod tests {
         let vm = vm(r#"{"id":258,"disks":[{"size_gib":4},{"size_gib":1,"bus":"sata"}],"settings":{
             "name":"a","cores":3,"memory_mib":512,"iso":"x.iso","boot":"cdrom",
             "network":{"mode":"user","forwards":[{"host":2222,"guest":22}]}}}"#);
-        let drives = ["a,b/0", "c/1"].map(|p| Drive { path: p.into(), direct: p == "c/1", bases: vec![], behind: None });
+        let drives = ["a,b/0", "c/1"].map(|p| Drive { path: p.into(), direct: p == "c/1", bases: vec![], behind: None, key: None });
         let args = build_args(&vm, Path::new("x"), &drives, Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None);
         let s = args.join(" ");
         assert!(s.contains("-smp 3 -m 512M"));
@@ -767,7 +851,7 @@ mod tests {
         let mut vm = vm(r#"{"id":100,"disks":[{"size_gib":1},{"size_gib":1,"number":4}],"seats":{"disks":{"0":{"fixed":3},"4":{"port":2}},"cards":{"0":{"port":0}}},"settings":{"name":"a","cores":1,"memory_mib":64,
             "networks":[{"slot":0,"mode":"user"},{"slot":1,"mode":"user"}]}}"#);
         let args = |vm: &Vm| {
-            let drives = ["a", "b"].map(|p| Drive { path: p.into(), direct: false, bases: vec![], behind: None });
+            let drives = ["a", "b"].map(|p| Drive { path: p.into(), direct: false, bases: vec![], behind: None, key: None });
             build_args(vm, Path::new("d"), &drives, Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ")
         };
         assert!(!args(&vm).contains("pcie-root-port") && !args(&vm).contains("ide-cd"), "one started before stays the same");
@@ -794,7 +878,7 @@ mod tests {
         // The ports have to be there before what goes in them.
         assert!(s.rfind("pcie-root-port") < s.find("bus=port"));
         let files = [("file", "/dev/fdset/3".to_string()), ("file", "/dev/fdset/4".into()), ("host_device", "/dev/fdset/5".into())];
-        let live = disk_drive_live(&vm, 1, true, "disk4-ab", &files);
+        let live = disk_drive_live(&vm, 1, &Drive { path: "x".into(), direct: true, bases: vec![], behind: None, key: None }, "disk4-ab", &files);
         assert!(live.ends_with(",node-name=disk4-ab,file.driver=file,file.filename=/dev/fdset/3,backing.driver=qcow2,backing.file.driver=file,backing.file.filename=/dev/fdset/4,backing.backing.driver=qcow2,backing.backing.file.driver=host_device,backing.backing.file.filename=/dev/fdset/5"), "{live}");
         assert_eq!(as_command("a-b,id=x,bootindex=5,mac=52:54:00:00:00:64"), json!({ "driver": "a-b", "id": "x", "bootindex": 5, "mac": "52:54:00:00:00:64" }));
         assert_eq!(quoted(r#"C:\a "b""#), r#""C:\\a \"b\"""#);

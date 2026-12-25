@@ -1921,21 +1921,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxhive-folders"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "getrandom 0.3.4",
- "landlock",
- "libc",
- "rustix",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
 name = "oxhive-ha"
 version = "0.1.0"
 dependencies = [
@@ -1962,6 +1947,30 @@ dependencies = [
  "rqrr",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "oxhive-keeper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "oxhive-keys"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.3.4",
+ "oxhive-backup",
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -2084,7 +2093,8 @@ dependencies = [
  "oxhive-box",
  "oxhive-far",
  "oxhive-files",
- "oxhive-folders",
+ "oxhive-keeper",
+ "oxhive-keys",
  "oxhive-net",
  "oxhive-node",
  "oxhive-shares",
@@ -2112,6 +2122,7 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

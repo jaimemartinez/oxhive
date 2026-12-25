@@ -4,6 +4,7 @@ import { api, ask, attempt, btn, bytes, date, field, h, icon, openDialog, pct, p
 import { everywhere, limitTo } from "./users.js";
 import { actions } from "./machines.js";
 import { copyText } from "./steps.js";
+import { encryptionRow, encryptionSigns, loadEncryption } from "./encryption.js";
 import { fleet } from "./nodes.js";
 import { menuButton, meter, table } from "./widgets.js";
 
@@ -11,7 +12,7 @@ const DATA = "Data folder";
 /** Asked now and then: a drive that does not answer takes a few seconds. What another node says is
  * only taken with the shape that the page expects. */
 export async function loadStorage(N) {
-  const all = await api(`${N.base}/storage`, N.base ? { signal: AbortSignal.timeout(20000) } : {});
+  const [all] = await Promise.all([api(`${N.base}/storage`, N.base ? { signal: AbortSignal.timeout(20000) } : {}), loadEncryption(N)]);
   const name = (n) => n === null || typeof n === "string";
   if (!Array.isArray(all) || !all.every((l) => l && name(l.name))) throw new Error(`${N.name} sent an answer that is not understood`);
   N.storage = all.map((l) => ({ ...l, warnings: Array.isArray(l.warnings) ? l.warnings.map(String) : [], unused: Array.isArray(l.unused) ? l.unused.filter((v) => typeof v?.name === "string") : [] }));
@@ -35,23 +36,15 @@ export async function readyStorage(N) {
 const title = (name) => name ?? DATA;
 export function storageSigns(N) {
   const act = { label: "Open storage", href: `${N.link}/storage` };
-  return N.storage.flatMap((l) => (l.problem ? [{ key: `storage:${l.name}`, place: l.name ?? "", level: "bad", path: "/storage", title: `The storage ${title(l.name)} is not available`, detail: l.problem, act }]
-    : l.warnings.map((w, i) => ({ key: `storage:${l.name}:${i}`, level: "warn", path: "/storage", title: `The storage ${title(l.name)} needs attention`, detail: w, ...(/free|fill|space/i.test(w) ? { place: l.name ?? "", act: { label: "Free space…", run: () => freeSpace(N, l.name) }, also: act } : { act }) }))));
+  return encryptionSigns(N).concat(N.storage.flatMap((l) => (l.problem ? [{ key: `storage:${l.name}`, place: l.name ?? "", level: "bad", path: "/storage", title: `The storage ${title(l.name)} is not available`, detail: l.problem, act }]
+    : l.warnings.map((w, i) => ({ key: `storage:${l.name}:${i}`, level: "warn", path: "/storage", title: `The storage ${title(l.name)} needs attention`, detail: w, ...(/free|fill|space/i.test(w) ? { place: l.name ?? "", act: { label: "Free space…", run: () => freeSpace(N, l.name) }, also: act } : { act }) })))));
 }
 const where = (d) => d.place?.location ?? "";
 /** For a machine that QEMU paused because its disk could not be written. */
 export function cure(v) {
-  if (v.problem_stays) return startAnew(v);
   const n = Number(/disk (\d+)/.exec(v.problem)?.[1] ?? 0), i = v.numbers ? v.numbers.indexOf(n) : n, disk = v.disks[i];
   if (!disk || !/space/i.test(v.problem) || !limitTo(v.home.limit, () => everywhere("administrator", "storage-manage"))) return null;
   return v.home.storage.some((l) => l.ready && (l.name ?? "") !== where(disk) && l.free > disk.size_gib * 2 ** 30) ? { label: "Move the disk…", run: () => attempt(moveDisk(v, i)) } : { label: "Free space…", run: () => freeSpace(v.home, disk.place?.location ?? null) };
-}
-/** Resuming did not cure it. QEMU has to open the disk again, and that is a new start. */
-function startAnew(v) {
-  const { stop, start } = actions(v), power = (action) => run(`${v.url}/power/${action}`, { method: "POST" });
-  return { label: "Force stop and start…", why: stop?.why || start?.why, run: () => ask(`Force stop and start ${v.settings.name}`,
-    "What its system had not written yet is lost, as in a power cut. What is already on the drive stays. Check first that the drive works: if it does not, the machine does not start again.",
-    "Force stop and start", async () => { await power("stop"); await power("start"); }) };
 }
 /** What can be done now to have more room in a place. Nothing here loses anything by itself. */
 export function freeSpace(N, name = null) {
@@ -230,7 +223,7 @@ export async function addLocation(S) {
 }
 
 export function storagePage(S) {
-  const notes = h("ul", { class: "notes" });
+  const notes = h("ul", { class: "notes" }), locked = h("div", { class: "rules" });
   const admin = () => everywhere("administrator", "storage-manage");
   const menu = (l) => [{ label: "Free space…", icon: "disk", run: () => freeSpace(S, l.name) }, { label: "Copy the path", icon: "copy", run: () => copyText(l.path) },
     (l.unused ?? []).length > 0 && { label: "Volumes without a machine…", icon: "log", run: () => unused(S, l) },
@@ -256,7 +249,7 @@ export function storagePage(S) {
   });
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Storage"), h("p", { class: "muted" }, "Where the disks of the machines are. They take up space as they are written to, not all at once")),
-      h("div", { class: "tools" }, everywhere("administrator", "storage-manage") && btn([icon("plus"), "Add location"], () => attempt(addLocation(S)), "primary"))), notes, list.el],
+      h("div", { class: "tools" }, everywhere("administrator", "storage-manage") && btn([icon("plus"), "Add location"], () => attempt(addLocation(S)), "primary"))), notes, list.el, locked],
     async update() {
       // Those of other servers are not a problem of this one.
       const left = (l) => { const n = (l.unused ?? []).filter((v) => v.ours).length; return n ? [`In ${title(l.name)} there ${n === 1 ? "is" : "are"} ${plural(n, "volume")} without a machine. Oxhive does not delete them by itself`] : []; };
@@ -272,6 +265,8 @@ export function storagePage(S) {
         notes.dataset.key = key;
         notes.replaceChildren(...warnings.map((w) => h("li", { class: Array.isArray(w) && "bad" }, w.text ?? w, w.name && everywhere("administrator", "storage-manage") && [" ", btn("Cancel", () => attempt(run(`${S.base}/shares/${encodeURIComponent(w.name)}`, { method: "DELETE" })), "plain")])));
       }
+      const now = JSON.stringify([S.encryption, S.storage.map((l) => [l.name, l.ready])]);
+      if (locked.dataset.key !== now) { locked.dataset.key = now; locked.replaceChildren(...[encryptionRow(S)].filter(Boolean)); }
       list.set(S.storage);
     },
   };

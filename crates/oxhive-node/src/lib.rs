@@ -1,6 +1,7 @@
 //! What the VM manager, which has no privileges, cannot read by itself: how the drives of the node
 //! are, and what its services with root said. It only reads. The questions are fixed and carry
-//! no names of files or devices. The design is in docs/DRIVES.md.
+//! no names of files or devices. The design is in docs/DRIVES.md. Apart from that, as another service,
+//! it wraps the key of the encrypted disks with the TPM (docs/ENCRYPTION.md).
 
 pub mod client;
 pub mod proto;
@@ -15,5 +16,7 @@ mod journal;
 mod nvme;
 #[cfg(unix)]
 mod run;
+#[cfg(unix)]
+pub mod seal;
 #[cfg(unix)]
 pub mod serve;

@@ -249,6 +249,7 @@ pub(super) fn item(l: Listed, owners: &Owners) -> Value {
         "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
         "point": replicas::is_point(&b),
         "tpm": b.disks.iter().any(|d| d.name == TPM), "at_rest": b.meta.config[AT_REST], "container": is_of_box(&b),
+        "encrypted_disks": b.meta.config["disks"].as_array().is_some_and(|l| l.iter().any(|d| d["encrypted"] == true)),
         "protected_until": l.guard.until, "kept_because": kept,
     })
 }
@@ -370,7 +371,7 @@ impl Manager {
 
     // ---- Reading the disks ----
 
-    pub(super) async fn helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
+    pub(super) async fn helper(&self, dir: &Path, images: &[qemu::Drive], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
         for _ in 0..4 {
             match self.open_helper(dir, images, writable).await {
                 Err(e) if port_taken(&format!("{e:#}")) => {}
@@ -380,14 +381,20 @@ impl Manager {
         self.open_helper(dir, images, writable).await
     }
 
-    async fn open_helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
-        let within = reach::images(&self.tools.templates, images.to_vec(), writable).await?;
+    async fn open_helper(&self, dir: &Path, images: &[qemu::Drive], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
+        let within = reach::images(&self.tools.templates, images.iter().map(|d| d.path.clone()).collect(), writable).await?;
         let mut h = self.launch_helper(dir, &within, |qmp| ["-machine", "none", "-nodefaults", "-display", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await?;
         let mut nodes = vec![];
         for (i, image) in images.iter().enumerate() {
             let node = format!("image{i}");
-            let file = json!({ "driver": storage::driver_of(image), "filename": image.to_string_lossy() });
-            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "file": file }))).await?;
+            let file = json!({ "driver": storage::driver_of(&image.path), "filename": image.path.to_string_lossy() });
+            let mut image_node = json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "file": file });
+            if let Some(k) = &image.key {
+                let key = qemu::key_name(&node);
+                h.exec("object-add", Some(json!({ "qom-type": "secret", "id": key, "data": *k.reveal() }))).await?;
+                image_node["encrypt"] = json!({ "format": "luks", "key-secret": key });
+            }
+            h.exec("blockdev-add", Some(image_node)).await?;
             nodes.push(node);
         }
         let address = share_address(dir)?;
@@ -399,25 +406,30 @@ impl Manager {
 
     /// A QEMU of our own in `dir`, which does not outlive us: if we die, the next server closes it.
     pub(super) async fn launch_helper(&self, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
-        self.launch_helper_with(&self.tools, dir, reach, args).await
+        self.launch_helper_with(&self.tools, dir, reach, &[], args).await
     }
 
-    pub(super) async fn launch_helper_with(&self, tools: &Tools, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
+    /// `keys` with the names that the arguments give them.
+    pub(super) async fn launch_helper_with(&self, tools: &Tools, dir: &Path, reach: &Reach, keys: &[(String, qemu::Lock)], args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
         for _ in 0..4 {
-            match self.launch_helper_once(tools, dir, reach, &args).await {
+            match self.launch_helper_once(tools, dir, reach, keys, &args).await {
                 Err(e) if port_taken(&format!("{e:#}")) => {}
                 done => return done,
             }
         }
-        self.launch_helper_once(tools, dir, reach, &args).await
+        self.launch_helper_once(tools, dir, reach, keys, &args).await
     }
 
-    async fn launch_helper_once(&self, tools: &Tools, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
+    async fn launch_helper_once(&self, tools: &Tools, dir: &Path, reach: &Reach, keys: &[(String, qemu::Lock)], args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
         ensure!(kill_stray_helper(dir), "an auxiliary QEMU of an earlier server is still open");
         let endpoint = Self::endpoint_in(dir, "helper.sock")?;
         let log = std::fs::File::create(dir.join("helper.log"))?;
         let mut cmd = Program::qemu(tools, reach.clone());
         let name = helper_name(dir);
+        for (id, key) in keys {
+            let file = cmd.secret(key)?;
+            cmd.args(["-object".into(), format!("secret,id={id},file={file}")]);
+        }
         cmd.args(["-name", &name])
             .args(args(&endpoint))
             .stdout(log.try_clone()?)
@@ -457,12 +469,17 @@ impl Manager {
         self.release(e).await?;
         let vm = e.vm();
         let (mut taps, mut sizes) = (Tapped { disks: vec![], resume: false }, vec![]);
+        // What the guest had before goes there. If we die nobody needs it, so its key is written nowhere.
+        let key = if vm.encrypted() == Some(true) { Some(oxhive_keys::DiskKey::passing()?) } else { None };
         // One started by an older version does not have it.
         std::fs::create_dir_all(reach::aside(&self.vm_dir(vm.id)))?;
         for d in e.block_devices(vm.disks.len()).await? {
             let size = d.size.to_string();
             let file = self.fleece(vm.id, taps.disks.len());
-            qemu::img(&self.tools, ["create".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), file.as_os_str(), size.as_ref()]).await?;
+            let keys: Vec<_> = key.iter().map(|k| ("key", k)).collect();
+            let how: &[&str] = if key.is_some() { &["-o", qemu::ENCRYPTED] } else { &[] };
+            let args = ["create", "-q", "-f", "qcow2"].iter().chain(how).map(std::ffi::OsStr::new).chain([file.as_os_str(), size.as_ref()]);
+            qemu::img_with(&self.tools, &keys, args).await?;
             taps.disks.push(Tap { device: d.qdev, node: d.node });
             sizes.push(d.size);
         }
@@ -473,6 +490,17 @@ impl Manager {
         if note {
             *since = Some(self.begin_notes(e, taps.disks.iter().map(|t| t.node.clone()).collect()).await?);
         }
+        let secret = qemu::key_name("aside");
+        if let Some(k) = &key {
+            e.qmp("object-add", Some(json!({ "qom-type": "secret", "id": secret, "data": *k.reveal() }))).await?;
+        }
+        let room: Vec<_> = (0..taps.disks.len()).map(|i| {
+            let mut node = json!({ "driver": "qcow2", "node-name": format!("aside{i}"), "file": { "driver": "file", "filename": self.fleece(vm.id, i).to_string_lossy() } });
+            if key.is_some() {
+                node["encrypt"] = json!({ "format": "luks", "key-secret": secret });
+            }
+            node
+        }).collect();
         // Everything slow is done already: from here until the filters are in place it holds still.
         let resting = Resting::new(e, &self.vm_dir(vm.id)).await;
         if taps.resume {
@@ -480,8 +508,7 @@ impl Manager {
         }
         let insert = async {
             for (i, t) in taps.disks.iter().enumerate() {
-                let file = json!({ "driver": "file", "filename": self.fleece(vm.id, i).to_string_lossy() });
-                e.qmp("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": format!("aside{i}"), "file": file }))).await?;
+                e.qmp("blockdev-add", Some(room[i].clone())).await?;
                 e.qmp("blockdev-add", Some(json!({
                     "driver": "copy-before-write", "node-name": format!("filter{i}"), "file": t.node, "target": format!("aside{i}"),
                     "on-cbw-error": "break-snapshot", "cbw-timeout": GUEST_WAIT_SECS,
@@ -491,6 +518,10 @@ impl Manager {
             Ok::<_, Error>(())
         };
         let inserted = insert.await;
+        if key.is_some() {
+            // They are open already, or will not be.
+            let _ = e.qmp("object-del", Some(json!({ "id": secret }))).await;
+        }
         if taps.resume {
             e.qmp("cont", None).await?;
             taps.resume = false;
@@ -542,6 +573,7 @@ impl Manager {
         if e.runtime().is_some() {
             let _ = e.qmp("nbd-server-stop", None).await;
             // Failures here mean "it is not there"; the check below decides.
+            let _ = e.qmp("object-del", Some(json!({ "id": qemu::key_name("aside") }))).await;
             for (i, t) in taps.disks.iter().enumerate() {
                 let remove = |node: String| e.qmp("blockdev-del", Some(json!({ "node-name": node })));
                 let _ = remove(format!("frozen{i}")).await;
@@ -715,7 +747,7 @@ impl Manager {
 
         let Some(rt) = e.runtime() else {
             drop(op);
-            let images: Vec<_> = self.drives(&vm).await?.into_iter().map(|d| d.path).collect();
+            let images = self.drives(&vm).await?;
             let (helper, address) = self.helper(&dir, &images, false).await?;
             let saved = self.save_disks(&vm, address, extra, None, None, kind, protect, busy).await;
             let closed = helper.close().await;
@@ -821,7 +853,7 @@ impl Manager {
             let i = *i;
             ensure!(d.size == vm.disks[i].size_gib << 30, "disk {i} of the backup has an unexpected size");
             let new = self.create_as(dir, i, vm, locations).await?;
-            images.push(new.path.clone());
+            images.push(self.drive(vm.number(i), new.path.clone()).await.map_err(|e| anyhow::anyhow!(e.message))?);
             files.push(new);
         }
         let (helper, address) = self.helper(dir, &images, true).await?;
@@ -851,7 +883,7 @@ impl Manager {
         // One that this server does not know is of another: it goes to the data folder.
         let was = || vm.disks[i].place.as_ref().map(|p| p.location.clone()).filter(|l| self.storage.site(Some(l)).is_ok());
         let location = storage::choice(locations, i).cloned().unwrap_or_else(was);
-        let disk = NewDisk { size_gib: vm.disks[i].size_gib, bus: vm.disks[i].bus, location };
+        let disk = NewDisk { size_gib: vm.disks[i].size_gib, bus: vm.disks[i].bus, location, encrypted: Some(vm.disks[i].encrypted) };
         let new = self.create_disk(dir, vm.number(i), &vm.settings.name, &disk).await.map_err(|e| anyhow::anyhow!(e.message))?;
         vm.disks[i].place = new.place.clone();
         Ok(new)
@@ -972,7 +1004,7 @@ pub(super) mod tests {
             let m = Self::open(&data);
             let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "iso": "gone.iso", "networks": [{ "mode": "user" }, { "mode": "user" }], "autostart": {} });
             std::fs::write(data.join("iso/gone.iso"), b"x").unwrap();
-            let disks = vec![NewDisk { size_gib: 1, ..Default::default() }, NewDisk { size_gib: 1, bus: Bus::Sata, location: None }];
+            let disks = vec![NewDisk { size_gib: 1, ..Default::default() }, NewDisk { size_gib: 1, bus: Bus::Sata, ..Default::default() }];
             m.create(None, serde_json::from_value(settings).unwrap(), disks).await.unwrap();
             Self(m, data)
         }
@@ -1180,7 +1212,7 @@ pub(super) mod tests {
         copy.settings.networks[1].network = Network::Bridge { bridge: "br0".into() };
         e.vm.write().unwrap().settings.networks = copy.settings.networks.clone();
         let qmp = Endpoint::Tcp(1);
-        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None, nat: None, folders: vec![] });
+        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None, nat: None });
         assert_eq!(lab.0.address_clash(&copy), Some((100, macs(&copy)[1].clone())), "both cannot run on a bridge");
         let mut alone = copy.clone();
         alone.settings.networks.swap_remove(1);

@@ -123,7 +123,7 @@ export const newVm = (at) => attempt((async () => {
     const processor = select("Made for", "arch", Object.entries(PROCESSORS), "x86_64");
     const warn = h("div", { class: "hints", role: "status" }), whole = h("p", { class: "muted", hidden: true }), summary = h("span", { class: "muted" });
     const more = h("details", { class: "more" }, h("summary", {}, "More settings ", summary), h("div", { class: "fields inner" },
-      group("Disk", diskFields(N)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup(nat(N) ? [{ mode: "user" }] : names.length ? [{ mode: "named" }] : [], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
+      group("Disk", diskFields(N, 0, true)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup(nat(N) ? [{ mode: "user" }] : names.length ? [{ mode: "named" }] : [], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
     const start = h("label", { class: "check" }, h("input", { type: "checkbox", name: "start", value: "1", checked: true }), h("span", {}, "Start it when it is created"));
     const project = inside && select("Project", "project", mine.map((p) => [p.tag, p.tag]), mine[0]?.tag), chosenProject = () => mine.find((p) => p.tag === get("project")?.value), room = h("p", { class: "muted" });
     const own = [project, project && room, processor, system, sizeFields(null, node, 32), warn, more, start].flat().filter(Boolean);

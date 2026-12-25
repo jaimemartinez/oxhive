@@ -164,8 +164,9 @@ async fn marked(_: &Path) {}
 #[cfg(test)]
 use tests::marked;
 
-fn disk_name(number: usize) -> String {
-    format!("disk-{number}.qcow2")
+/// Whether it is encrypted or not: the one that it had and the one that it gets may differ in that.
+fn disk_names(number: usize) -> [String; 2] {
+    [false, true].map(|encrypted| qemu::disk_file(number, encrypted))
 }
 
 fn numbers(vm: &Vm) -> impl Iterator<Item = usize> {
@@ -292,7 +293,13 @@ impl Manager {
         // The disks to build, in the order of the backup.
         let mut built = Vm { disks: old.disks.clone(), ..after.clone() };
         built.fix_numbers();
+        let (now_locked, was_locked) = (vm.encrypted() == Some(true), built.encrypted() == Some(true));
+        if !whole && was_locked && !now_locked {
+            return Err(Error::conflict("The disks were encrypted when that backup was made, and those of the machine are not now: encrypt them first, or restore the whole machine"));
+        }
         for d in &mut built.disks {
+            // Never open again, even if the backup is from before.
+            d.encrypted = now_locked || was_locked;
             // Those that the machine still has go where it has them.
             if let Some(now) = vm.disks.iter().find(|x| x.number == d.number) {
                 d.place = now.place.clone();
@@ -318,14 +325,14 @@ impl Manager {
         filled?;
         for (from, to) in places {
             let (new, d) = (&built.disks[from], &mut after.disks[to]);
-            (d.size_gib, d.place) = (new.size_gib, new.place.clone());
+            (d.size_gib, d.place, d.encrypted) = (new.size_gib, new.place.clone(), new.encrypted);
         }
         // The cards it has now stay where they are, and may be where one of those disks was.
         after.part_seats();
         let op = self.turn_of(&e).await?;
         // Those of other locations stay where they are, and must not be cleaned meanwhile.
         let _both = (self.hold_disks(&vm)?, self.hold_disks(&after)?);
-        let mut names: Vec<String> = if whole { numbers(&vm).chain(numbers(&after)).collect() } else { which.iter().copied().collect::<BTreeSet<_>>() }.into_iter().map(disk_name).collect();
+        let mut names: Vec<String> = if whole { numbers(&vm).chain(numbers(&after)).collect() } else { which.iter().copied().collect::<BTreeSet<_>>() }.into_iter().flat_map(disk_names).collect();
         if whole {
             tpm::settle(&self.vm_dir(id)).await;
             names.extend(REST.map(String::from));
@@ -415,7 +422,7 @@ impl Manager {
         // It is not needed any more, wherever it had got to.
         self.end_arrival(&e).await?;
         let _both = (self.hold_disks(&vm)?, self.hold_disks(&before)?);
-        let mut names: Vec<String> = if about.whole { numbers(&vm).chain(numbers(&before)).collect() } else { about.disks.into_iter().collect::<BTreeSet<_>>() }.into_iter().map(disk_name).collect();
+        let mut names: Vec<String> = if about.whole { numbers(&vm).chain(numbers(&before)).collect() } else { about.disks.into_iter().collect::<BTreeSet<_>>() }.into_iter().flat_map(disk_names).collect();
         if about.whole {
             tpm::settle(&self.vm_dir(id)).await;
             names.extend(REST.map(String::from));

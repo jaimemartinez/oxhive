@@ -98,6 +98,8 @@ going back, which machines the earlier version would not read. Versions without 
 the page says so. **They do not open their page at all if they meet such a machine**, though the machines go on running;
 it is cured by installing the newer version again.
 
+The page also tells before going back which programs the [firewall of the node](SETUP.md#firewall) closes: a version without that module leaves them open again.
+
 From the first version with that field on, only that machine waits, and it is shown with its reason and what can be
 done. Meanwhile:
 
@@ -117,6 +119,7 @@ Its files are looked at again every few seconds, and once they can be read it co
 | `vms/ID/config.json`, `swap.json`, `before/`, `runtime.json`; `protected/ID.json` | That machine waits, as above |
 | `moves/*.json` | The machine of that migration waits, and the other node gets no answer about it. After repairing it, the server has to be started again. If not even the number of the machine can be known, the server does not start: it could be running on the other node |
 | `leftovers.json` | It is put aside, and disks that were left over have to be deleted by hand |
+| `open-copies.json` | It is put aside, and the log says so: if a machine was being encrypted, its copy without encryption may have to be looked for by hand |
 | `tasks.jsonl`, `tasks.next`, `tasks.open` | The lines that can be read stay. Numbers go on from the clock, so that none is given twice |
 | `users.json`, `admin.hash`, passkeys | The server does not start: it would not know who may come in |
 | `server-id.json`, `locations.json`, `shared.json`, `nodes.json`, `node.pem` | The server does not start: it would not know which disks are its own, nor which nodes it trusts |

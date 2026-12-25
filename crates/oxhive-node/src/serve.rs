@@ -42,55 +42,63 @@ impl Node {
         }
     }
 
-    fn attend(&self, s: UnixStream) -> std::io::Result<()> {
-        let peer = rustix::net::sockopt::socket_peercred(&s)?.uid.as_raw();
-        if peer != self.uid {
-            eprintln!("Refused: user {peer} is not the one of the VM manager");
-            return Ok(());
-        }
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        s.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut line = vec![];
-        BufReader::new((&s).take(MAX_QUESTION)).read_until(b'\n', &mut line)?;
-        let ask = if line.ends_with(b"\n") { serde_json::from_slice(&line).ok() } else { None };
-        let answer = ask.ok_or_else(|| Fault::Refused("the question is not understood".into())).and_then(|a| self.answer(a));
-        if let Err(Fault::Failed(e)) = &answer {
-            eprintln!("Failed: {e}");
-        }
-        (&s).write_all(&serde_json::to_vec(&answer)?)
-    }
-
     pub fn serve(self, dir: PathBuf) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&dir)?;
-        std::fs::set_permissions(&dir, Permissions::from_mode(0o755))?;
-        let path = dir.join("vm.sock");
-        // Left by a previous run. Anything else is not ours to delete.
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
-            std::fs::remove_file(&path)?;
-        }
-        let listener = UnixListener::bind(&path)?;
-        // Who may ask is decided for each connection: this is only to be found.
-        std::fs::set_permissions(&path, Permissions::from_mode(0o666))?;
-        println!("Serving at {}", path.display());
-        let (this, talks) = (Arc::new(self), Arc::new(AtomicUsize::new(0)));
-        for s in listener.incoming() {
-            let Ok(s) = s else {
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            };
-            let place = Place(talks.clone());
-            // It is told by closing: only a broken manager asks so much at once.
-            if talks.fetch_add(1, Ordering::SeqCst) >= MAX_TALKS {
-                continue;
-            }
-            let this = this.clone();
-            std::thread::spawn(move || {
-                let _place = place;
-                let _ = this.attend(s);
-            });
-        }
-        Ok(())
+        serve(dir, self.uid, MAX_QUESTION, move |line| {
+            let ask = serde_json::from_slice(line).map_err(|_| Fault::Refused("the question is not understood".into()))?;
+            self.answer(ask)
+        })
     }
+}
+
+/// One line of up to `most` bytes, and its answer. Only for the user `uid`.
+fn attend(s: UnixStream, uid: u32, most: u64, answer: &impl Fn(&[u8]) -> Result<serde_json::Value>) -> std::io::Result<()> {
+    let peer = rustix::net::sockopt::socket_peercred(&s)?.uid.as_raw();
+    if peer != uid {
+        eprintln!("Refused: user {peer} is not the one of the VM manager");
+        return Ok(());
+    }
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = vec![];
+    BufReader::new((&s).take(most)).read_until(b'\n', &mut line)?;
+    // Without its end it is not whole, and then nobody understands it.
+    let answer = answer(if line.ends_with(b"\n") { &line } else { b"" });
+    if let Err(Fault::Failed(e)) = &answer {
+        eprintln!("Failed: {e}");
+    }
+    (&s).write_all(&serde_json::to_vec(&answer)?)
+}
+
+pub(crate) fn serve(dir: PathBuf, uid: u32, most: u64, answer: impl Fn(&[u8]) -> Result<serde_json::Value> + Send + Sync + 'static) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, Permissions::from_mode(0o755))?;
+    let path = dir.join("vm.sock");
+    // Left by a previous run. Anything else is not ours to delete.
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
+        std::fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    // Who may ask is decided for each connection: this is only to be found.
+    std::fs::set_permissions(&path, Permissions::from_mode(0o666))?;
+    println!("Serving at {}", path.display());
+    let (answer, talks) = (Arc::new(answer), Arc::new(AtomicUsize::new(0)));
+    for s in listener.incoming() {
+        let Ok(s) = s else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let place = Place(talks.clone());
+        // It is told by closing: only a broken manager asks so much at once.
+        if talks.fetch_add(1, Ordering::SeqCst) >= MAX_TALKS {
+            continue;
+        }
+        let answer = answer.clone();
+        std::thread::spawn(move || {
+            let _place = place;
+            let _ = attend(s, uid, most, &*answer);
+        });
+    }
+    Ok(())
 }
 
 struct Place(Arc<AtomicUsize>);

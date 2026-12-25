@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(again.last_automatic(&again.entry(100).unwrap()).await.unwrap(), Some(again.snapshots(100).await.unwrap()[2].created));
 
         // One that some disk does not have is no way back: it does not count, and goes when there are enough.
-        m.snapshot_cmd("-d", &automatic_name(&uid, start + 3), &qemu::disk_path(&m.vm_dir(100), 1)).await.unwrap();
+        m.snapshot_cmd("-d", &automatic_name(&uid, start + 3), &m.drive(1, qemu::disk_path(&m.vm_dir(100), 1)).await.unwrap()).await.unwrap();
         let p = m.preview_snapshot_rule(Some(100), LAST(1)).await.unwrap();
         assert!(goes(&p).is_empty() && p.to_string().contains("unsure"), "{p}");
     }

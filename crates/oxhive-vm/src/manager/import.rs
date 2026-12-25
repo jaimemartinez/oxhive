@@ -40,6 +40,9 @@ pub struct NewImport {
     /// One for all the disks or one for each; if empty, the data folder.
     #[serde(default)]
     pub locations: Vec<Option<String>>,
+    /// If nobody says it, like the image.
+    #[serde(default)]
+    pub encrypted: Option<bool>,
 }
 
 /// A file, or a piece of one.
@@ -65,6 +68,8 @@ struct Plan {
     machine: Machine,
     /// Driver and contents of each disk; none for an empty one.
     disks: Vec<Option<(&'static str, Part)>>,
+    /// One that a node of Oxhive encrypted.
+    locked: Option<oxhive_keys::tag::Head>,
 }
 
 pub fn check_image_name(name: &str) -> Result<()> {
@@ -110,7 +115,7 @@ impl Part {
     }
 
     /// The QEMU driver for this image, once it is certain that it needs no other file.
-    fn driver(&self, may_be_raw: bool) -> anyhow::Result<&'static str> {
+    fn driver(&self, may_be_raw: bool, may_be_locked: bool) -> anyhow::Result<&'static str> {
         let mut head = self.read(0, 1024)?;
         head.resize(1024, 0);
         let be32 = |at: usize| u32::from_be_bytes(head[at..at + 4].try_into().unwrap());
@@ -121,7 +126,7 @@ impl Part {
             let version = be32(4);
             ensure!((2..=3).contains(&version), "unsupported qcow2 version");
             ensure!(be64(8) == 0 && be32(16) == 0, ALONE);
-            ensure!(be32(32) == 0, "the image is encrypted");
+            ensure!(be32(32) == 0 || may_be_locked, "the image is encrypted");
             // Dirty, compression type and extended L2. The rest, such as an external data file, is refused.
             ensure!(version == 2 || be64(72) & !(1 | 8 | 16) == 0, "the image is damaged, needs another file or uses unknown features");
             return Ok("qcow2");
@@ -198,8 +203,10 @@ impl Part {
     fn plan(&self, name: &str) -> anyhow::Result<Plan> {
         let lower = name.to_ascii_lowercase();
         if !lower.ends_with(".ova") {
-            let driver = self.driver(lower.ends_with(".img") || lower.ends_with(".raw"))?;
-            return Ok(Plan { machine: Machine::default(), disks: vec![Some((driver, self.clone()))] });
+            let locked = if self.at == 0 { keys::head(&self.path)? } else { None };
+            ensure!(locked.as_ref().is_none_or(|h| h.luks && h.tag.is_some()), "the image is encrypted, and not by Oxhive");
+            let driver = self.driver(lower.ends_with(".img") || lower.ends_with(".raw"), locked.is_some())?;
+            return Ok(Plan { machine: Machine::default(), disks: vec![Some((driver, self.clone()))], locked });
         }
         let files = self.archive()?;
         let mut ovf = files.iter().filter(|(n, _)| n.to_ascii_lowercase().ends_with(".ovf"));
@@ -215,9 +222,9 @@ impl Part {
                 continue;
             };
             let (_, part) = files.iter().find(|(n, _)| n == href).with_context(|| format!("the OVA does not contain {href:?}"))?;
-            disks.push(Some((part.driver(false).with_context(|| format!("{href:?}"))?, part.clone())));
+            disks.push(Some((part.driver(false, false).with_context(|| format!("{href:?}"))?, part.clone())));
         }
-        Ok(Plan { machine, disks })
+        Ok(Plan { machine, disks, locked: None })
     }
 }
 
@@ -373,7 +380,9 @@ impl Manager {
             self.pick_id(Some(id))?;
         }
         let (file, stem) = (path.clone(), name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).to_string());
-        let plan = blocking(move || Part::whole(&file)?.plan(&name)).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
+        let mut plan = blocking(move || Part::whole(&file)?.plan(&name)).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
+        let opens = self.key_of(0, plan.locked.take())?;
+        let encrypted = new.encrypted.unwrap_or(opens.is_some());
 
         let arm = new.arch == Some(Arch::Aarch64);
         let firmware = new.firmware.unwrap_or(if plan.machine.uefi || arm { Firmware::Uefi } else { Firmware::Bios });
@@ -399,14 +408,18 @@ impl Manager {
             let source = d.as_ref().map(|(driver, part)| part.options(driver));
             let size = match &source {
                 None => plan.machine.disks[i].1,
-                Some(source) => self.image_size(source).await?,
+                Some(source) => self.image_size(source, opens.is_some()).await?,
             };
             // Our disks are measured in whole GiB: it grows up to the next one.
             let location = storage::choice(&new.locations, i).cloned().flatten();
-            let disk = NewDisk { size_gib: size.div_ceil(1 << 30), bus, location };
+            let disk = NewDisk { size_gib: size.div_ceil(1 << 30), bus, location, encrypted: Some(encrypted) };
             disk.at(None).validate()?;
-            let file = self.allot(&dir.0, i, &settings.name, disk.size_gib, disk.location.as_deref()).await?;
-            copies.extend(source.map(|source| Copy { to: file.path.clone(), source, size }));
+            let file = self.allot(&dir.0, i, &settings.name, disk.size_gib, disk.location.as_deref(), encrypted).await?;
+            let key = if encrypted { Some(self.new_key(disk.location.as_deref()).await?) } else { None };
+            match source {
+                Some(source) => copies.push(Copy { to: file.path.clone(), source, size, opens: opens.clone(), key }),
+                None => self.create_image(&file.path, Some(disk.size_gib << 30), None, key).await?,
+            }
             disks.push(disk.at(file.place.clone()));
             files.push(file);
         }
@@ -414,11 +427,10 @@ impl Manager {
         self.copy_images(&copies, &dir.0, &busy).await?;
         for ((from, disk), file) in plan.disks.iter().zip(&disks).zip(&files) {
             if from.is_none() {
-                self.create_image(&file.path, Some(disk.size_gib << 30), None).await?;
                 continue;
             }
-            let (path, size) = (&file.path, format!("{}G", disk.size_gib));
-            qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
+            let (drive, size) = (self.drive(0, file.path.clone()).await?, format!("{}G", disk.size_gib));
+            qemu::img_of(&self.tools, &drive, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), drive.path.as_os_str(), size.as_ref()]).await?;
         }
         let mut vm = Vm { id: 0, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest, next: None, isolated: None };
         vm.seat_new();
@@ -429,13 +441,13 @@ impl Manager {
     }
 
     /// Virtual size, once QEMU also agrees that the image needs no other file.
-    async fn image_size(&self, source: &str) -> Result<u64> {
+    async fn image_size(&self, source: &str, locked: bool) -> Result<u64> {
         let info = qemu::img(&self.tools, ["info", "--output=json", "--image-opts", source]);
         // A malicious header could keep it busy for a long time.
         let out = tokio::time::timeout(Duration::from_secs(60), info).await.map_err(|_| Error::bad("Reading the image takes too long"))??;
         let info: Value = serde_json::from_str(&out)?;
         let external = !info["backing-filename"].is_null() || !info["format-specific"]["data"]["data-file"].is_null();
-        if external || info["encrypted"] == true {
+        if external || (info["encrypted"] == true) != locked {
             return Err(Error::bad("Cannot import it: the image is encrypted or depends on another file"));
         }
         match info["virtual-size"].as_u64() {
@@ -632,7 +644,7 @@ mod tests {
         lab.img(&["create", "-q", "-f", "vmdk", "-b", &path("base.vmdk"), "-F", "vmdk", &path("c.vmdk")]).await;
         // QEMU sees it too, if our own look at the header ever missed it.
         let source = Part::whole(&lab.upload("c.vmdk")).unwrap().options("vmdk");
-        assert!(lab.0.0.image_size(&source).await.unwrap_err().message.contains("depends on another"));
+        assert!(lab.0.0.image_size(&source, false).await.unwrap_err().message.contains("depends on another"));
         assert!(lab.refused("c.vmdk").await.contains("depends on another"));
         std::fs::write(path("d.vmdk"), format!("# Disk DescriptorFile\nversion=1\ncreateType=\"monolithicFlat\"\nRW 131072 FLAT \"{secret}\" 0\n")).unwrap();
         assert!(lab.refused("d.vmdk").await.contains("only describes"));

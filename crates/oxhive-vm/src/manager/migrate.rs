@@ -570,6 +570,7 @@ fn is_known(name: &str) -> bool {
         || name.ends_with(".sock")
         || name.ends_with(".tmp")
         || numbered("disk-", ".qcow2")
+        || numbered("disk-", ".locked.qcow2")
         || numbered("efi-vars.old-", ".fd")
 }
 
@@ -1178,6 +1179,7 @@ impl Manager {
             no.push("A disk of it is being moved to another storage location".into());
         }
         no.extend(e.why_not_leave());
+        no.extend(vm.require_open("the other node would not have their keys: moving them is not possible yet").err().map(|e| e.message));
         no.extend(self.require_none_given(vm.id).err().map(|e| e.message));
         if let Err(e) = e.require_arrived() {
             no.push(e.message);
@@ -1505,13 +1507,12 @@ impl Manager {
     /// what is new in it.
     async fn unknown_there(&self, peer: &Peer, mut offer: Offer) -> Option<String> {
         let whole = offer.clone();
-        let (mut windows, mut limits, mut folders) = (false, false, false);
+        let (mut windows, mut limits) = (false, false);
         for s in std::iter::once(&mut offer.vm.settings).chain(offer.vm.next.as_mut()) {
             windows |= !std::mem::take(&mut s.system).is_other();
             limits |= s.resources.take().is_some();
-            folders |= s.folders.take().is_some();
         }
-        let new: Vec<_> = [(windows, "machines for Windows"), (limits, "priorities nor limits"), (folders, "folders of the node")].into_iter().filter(|n| n.0).map(|n| n.1).collect();
+        let new: Vec<_> = [(windows, "machines for Windows"), (limits, "priorities nor limits")].into_iter().filter(|n| n.0).map(|n| n.1).collect();
         if new.is_empty() {
             return None;
         }
@@ -1641,8 +1642,7 @@ impl Manager {
                 (Engine::Vm(e.clone()), count > 1 && is_fragile(&e.qmp("query-version", None).await.map_err(plain)?))
             } else {
                 let drives = if r.stays { vec![] } else { self.drives(&e.vm()).await.map_err(plain)? };
-                let images: Vec<_> = drives.into_iter().map(|d| d.path).collect();
-                (Engine::Helper(Box::new(tokio::sync::Mutex::new(self.helper(&dir, &images, false).await?.0))), false)
+                (Engine::Helper(Box::new(tokio::sync::Mutex::new(self.helper(&dir, &drives, false).await?.0))), false)
             };
             // One that ended by itself while another one copies would be too late to undo with care.
             let on_error = if careful { "stop" } else { "report" };
@@ -2556,10 +2556,10 @@ impl Manager {
         }
         for (i, size) in offer.disks.iter().enumerate().filter(|_| offer.stays.is_none()) {
             // Wherever they were. It waits if a file with that name is being cleaned.
-            let new = self.allot(&dir, vm.number(i), &vm.settings.name, size.div_ceil(1 << 30), offer.location.as_deref()).await.map_err(plain)?;
+            let new = self.allot(&dir, vm.number(i), &vm.settings.name, size.div_ceil(1 << 30), offer.location.as_deref(), false).await.map_err(plain)?;
             vm.disks[i].place = new.place.clone();
             self.mark(&m, |r| r.vm.disks[i].place = new.place.clone())?;
-            self.create_image(&new.path, Some(*size), None).await.map_err(plain)?;
+            self.create_image(&new.path, Some(*size), None, None).await.map_err(plain)?;
             images.push(new.path.clone());
         }
         if !vars.is_empty() {
@@ -2598,7 +2598,11 @@ impl Manager {
             // Nobody opens them until somebody starts it.
             (Entry::new(vm, None), None, nbd::Address::Tcp(0))
         } else {
-            let (helper, address) = self.helper(&dir, &images, true).await?;
+            let mut drives = vec![];
+            for (i, path) in images.iter().enumerate() {
+                drives.push(self.drive(vm.number(i), path.clone()).await.map_err(plain)?);
+            }
+            let (helper, address) = self.helper(&dir, &drives, true).await?;
             (Entry::new(vm, None), Some(helper), address)
         };
         *m.arrival.lock().unwrap() = Some(Arc::new(Arrival { entry, helper: tokio::sync::Mutex::new(helper), disks, memory, tpm: Mutex::new(Some(keys).filter(|k| !k.is_empty())) }));
@@ -2644,7 +2648,7 @@ impl Manager {
         cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm));
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat, folders: vec![] };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat };
         if let Err(e) = self.mark(m, |r| r.runtime = Some(rt.clone())) {
             let _ = child.kill().await;
             return Err(e);

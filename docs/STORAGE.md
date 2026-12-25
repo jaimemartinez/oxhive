@@ -103,7 +103,6 @@ there cannot be started or changed meanwhile. The others do not notice, not even
 disk in a location was made from is also written in the configuration, so that it is not asked.
 
 Mount NFS with `hard` (the default). With `soft`, a pause in the network becomes an error.
-With `hard` a cut may still end in one, because the server can forget the locks of the node: see [below](#when-it-fills-up-or-fails).
 
 ## Two computers and the same disk
 
@@ -159,14 +158,6 @@ request pending: the guest does not see an error, so it does not go on with a da
 Its page says which disk it is and what to do. Free some space or move the disk to another
 location, which works with the machine paused, and resume it: the request is repeated.
 
-After an error of the drive, resuming may fail again even if the drive works. An NFS server can forget
-the locks of a node that it does not hear. There is no length of cut that is sure to be harmless: in trials
-with Linux 6.8 on both sides, 30 seconds were enough when another node read the disk meanwhile, or only
-listed its folder, and 240 when nobody touched anything. The file that QEMU has open then gives an error
-for ever. The page says so after the first resume that fails, with a button that stops the machine by
-force and starts it. What its system had not written yet is lost with that, as in a power cut. What is
-already on the drive stays.
-
 The price is that a machine whose drive has an unreadable sector is paused each time it reads it.
 Restore a backup on another drive.
 
@@ -218,24 +209,15 @@ whole; a drive was not taken away while another program had a disk open in it, n
 well was taken; and a server that was gone was left behind and connected again when it came back.
 
 SMB 3 (Samba), NFS 4.2 and NVMe over TCP (the target of the Linux kernel), on Linux 7.0 and with the server on the same computer: cuts while something
-was being written, which arrived whole; a disconnection refused while the server does not answer, that changes nothing; and a server that comes back. Those programs held no locks: a machine does, and its
-cuts are in "When it fills up or fails".
+was being written, which arrived whole; a disconnection refused while the server does not answer, that changes nothing; and a server that comes back.
 With NFS, one program wrote without rest while the drive was disconnected: that was refused while it was in use, and the 875 files that it had closed were whole.
 
 Not tested: a server that falls in the instant after everything was written out and before its drive is gone, NFS 3 with its lock service, two nodes with the same drive of blocks at once, and two separate computers.
 
-## Encrypted disks (designed, not built)
+## Encrypted disks
 
-1. Each disk is a qcow2 with LUKS inside, which QEMU reads by itself: no root, and the same on a folder, NFS, iSCSI or Windows.
-2. Each disk has a random key of its own. It is kept wrapped with the key of its location, never as it is.
-3. The key of the location is not in the location, nor in its backups. The person chooses where it is: a passphrase, the TPM of the node, or another node.
-4. With a passphrase, machines there do not start by themselves after a restart until somebody writes it. The page says so before it is chosen.
-5. With the TPM, they start alone. It protects a drive that is taken away, not a server that is taken away whole.
-6. A recovery key is shown once, and has to be written back before the first disk is encrypted. Without any of the keys, nobody can recover it.
-7. QEMU receives the key by its control socket, never in its command line, a file or a log. It is in its memory while the machine runs.
-8. Snapshots, linked clones and moves keep the key of the disk. A full clone gets a new one. An existing disk is encrypted by moving it.
-9. To another node, the key goes through the paired connection, only if that node can keep it too. High availability needs that before it accepts the machine.
-10. Changing the passphrase wraps the keys again and does not touch the disks. Backups have their own encryption and do not depend on this one.
+Each disk is a qcow2 with LUKS inside, which QEMU reads by itself: no root, and the same in a folder, in an NFS and in a volume. How it works, what it protects from
+and what is built are in [ENCRYPTION.md](ENCRYPTION.md).
 
 ## LVM and ZFS volumes
 

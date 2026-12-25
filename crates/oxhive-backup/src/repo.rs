@@ -600,7 +600,7 @@ impl Repo {
         let _lock = self.shared()?;
         // Asking one by one would take too long if it is far.
         let known = if self.far() { self.usable()? } else { self.referenced(false)? };
-        let mut w = Writer { repo: self, known, listed: self.far(), new: vec![], batch: batch()?, added: 0, again: 0 };
+        let mut w = Writer { repo: self, known, listed: self.far(), new: vec![], batch: batch()?, added: 0 };
         let (mut read, mut disks) = (0, vec![]);
         let mut buf = vec![0; CHUNK];
         for mut s in sources {
@@ -814,7 +814,6 @@ pub(crate) struct Writer<'a> {
     pub new: Vec<String>,
     pub batch: u64,
     pub added: u64,
-    pub again: usize,
 }
 
 pub(crate) fn batch() -> Result<u64> {
@@ -853,7 +852,7 @@ impl Writer<'_> {
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        self.again += self.repo.at.settle(self.batch, &self.new)?;
+        self.repo.at.settle(self.batch, &self.new)?;
         self.new.clear();
         Ok(())
     }

@@ -156,6 +156,9 @@ impl Manager {
                 return Some("It was restored, and somebody has to say first whether to keep it or go back".into());
             }
         }
+        if let Err(e) = vm.require_open("only this node has their keys") {
+            return Some(e.message);
+        }
         if vm.settings.tpm {
             return Some("It has a TPM, and its keys are only on this node".into());
         }

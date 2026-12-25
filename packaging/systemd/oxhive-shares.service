@@ -6,6 +6,8 @@ Documentation=file:///usr/share/doc/oxhive/README.md
 After=network-online.target nss-lookup.target
 Wants=network-online.target
 Before=oxhive.service
+# However many times it fell, or was started again by hand, it is not given up.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

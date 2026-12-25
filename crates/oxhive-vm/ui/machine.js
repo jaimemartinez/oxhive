@@ -7,7 +7,6 @@ import { usagePanel } from "./usage.js";
 import { createConsole } from "./console.js";
 import { beyond, can, everywhere } from "./users.js";
 import { movePanel } from "./migrate.js";
-import { folderPanel } from "./folders.js";
 import { adopt, reached, whereItWent } from "./nodes.js";
 import { cardLines } from "./networks.js";
 import { systemLines } from "./guest.js";
@@ -22,6 +21,7 @@ import { attachDisk, attachTo, deleteDetached, detachDisk, discDialog, diskNumbe
 import { isolatedNotes } from "./looks.js";
 import { restoredKey, restoredNotes } from "./putback.js";
 import { resourcePanel } from "./resources.js";
+import { encryptButton } from "./encryption.js";
 import { NAME, changes, diskFields, dropNext, editVm, post, readDisk } from "./settings.js";
 import { actions, go, leaving, mainAction, nameOf, network, networks, returning, startRule, vmLabel, vmMenu, waiting } from "./machines.js";
 
@@ -89,7 +89,7 @@ export function vmPage(S, id, show) {
   const copies = h("section", { class: "panel" });
   let copiesKey = "";
   const diskMove = h("div"), why = h("ul", { class: "notes" });
-  const move = movePanel(), part = resourcePanel(() => find()), shared = folderPanel(() => find());
+  const move = movePanel(), part = resourcePanel(() => find());
   const system = h("section", { class: "panel" });
   let systemKey = "";
   const hardware = h("section", { class: "panel" }), disks = h("section", { class: "panel" }), snaps = snapshotsPanel(S, id);
@@ -105,7 +105,7 @@ export function vmPage(S, id, show) {
     title.textContent = s.name;
     status.replaceChildren(vmLabel(vm));
     tools.replaceChildren(button(main, off || vm.status === "paused" ? "primary" : ""), menuButton(() => vmMenu(find() ?? vm, false)));
-    const fix = vm.problem && cure(vm), next = changes(vm), whys = [...(vm.problem ? [h("li", { class: "bad" }, vm.problem, fix && h("div", { class: "line" }, btn(fix.label, fix.run, "", { why: fix.why })))] : []), ...(vm.unread ? [h("li", { class: "bad" }, h("p", {}, `${vm.unread.why}.`), h("p", {}, `${vm.unread.cure}. Until then ${off ? "it does not start" : "it goes on running"}, and nothing of it is changed or deleted. It comes back by itself once its files can be read.`), h("p", {}, h("code", {}, vm.unread.file)), h("p", {}, "What is shown here is what could be known of it."))] : []), ...(next.length ? [h("li", { class: "plain" }, h("p", {}, `${off ? "It will start with" : "From its next start"}: ${next.join(", ")}.`),
+    const fix = vm.problem && cure(vm), next = changes(vm), whys = [...(vm.problem ? [h("li", { class: "bad" }, vm.problem, fix && h("div", { class: "line" }, btn(fix.label, fix.run)))] : []), ...(vm.unread ? [h("li", { class: "bad" }, h("p", {}, `${vm.unread.why}.`), h("p", {}, `${vm.unread.cure}. Until then ${off ? "it does not start" : "it goes on running"}, and nothing of it is changed or deleted. It comes back by itself once its files can be read.`), h("p", {}, h("code", {}, vm.unread.file)), h("p", {}, "What is shown here is what could be known of it."))] : []), ...(next.length ? [h("li", { class: "plain" }, h("p", {}, `${off ? "It will start with" : "From its next start"}: ${next.join(", ")}.`),
       h("div", { class: "line" }, !off && btn("Restart now", () => ask(`Restart ${s.name}`, "Its system is asked to shut down, and it starts again with the new settings.", "Restart", a.reboot.run), "plain", { why: a.reboot?.why ?? (!a.reboot && "Resume it first") }), btn("Forget the change", () => attempt(dropNext(vm)), "plain", { why: a.edit.why })))] : []), ...unsettledNotes(vm)];
     why.replaceChildren(...whys, ...isolatedNotes(vm), ...restoredNotes(vm));
     note.hidden = !s.note;
@@ -126,7 +126,7 @@ export function vmPage(S, id, show) {
       field("New size", "size", { type: "number", min: d.size_gib + 1, max: 16384, value: d.size_gib + 10 }, "GiB")], "Grow",
     (f) => post(`${url}/disks/${n(i)}/resize`, { size_gib: Number(f.get("size")) }));
     const diskBusy = (v) => (!reached(S) ? `${S.name} does not answer` : v.unread ? "Its files cannot be read" : v.disk_move ? "Wait until its disk is moved" : v.migration && "It is being moved to another node");
-    const small = (d) => [d.bus === "sata" ? "SATA" : "VirtIO", diskPlace(S, d)].filter(Boolean).join(", ");
+    const small = (d) => [d.bus === "sata" ? "SATA" : "VirtIO", diskPlace(S, d), d.encrypted && "encrypted"].filter(Boolean).join(", ");
     const diskMenu = (d, i) => [
       { label: "Grow…", icon: "plus", why: diskBusy(vm) || (vm.template ? "Turn it back into a machine first" : older), run: () => grow(d, i) },
       { label: "Move…", icon: "open", why: diskBusy(vm) || (!canMove(S) && "There is only one storage location. Add another in Storage"), run: () => attempt(moveDisk(vm, i)) },
@@ -141,6 +141,7 @@ export function vmPage(S, id, show) {
     disks.replaceChildren(panel("Disks", btn("Add", add, "plain", { why: !can("administrator", "vm-configure", id) ? beyond("administrator") : vm.unread ? "Its files cannot be read" : vm.template ? "Turn it back into a machine first" : (!off && isArm(s) && "Shut it down first: machines for ARM only change this when they start") || older || vm.disks.length >= 5 && "It already has 5 disks, the most a machine can have" })),
       vm.disks.length ? h("ul", {}, vm.disks.map((d, i) => h("li", {}, h("span", { class: "grow" }, `Disk ${n(i)}`, h("small", {}, small(d))), h("span", { class: "num" }, `${d.size_gib} GiB`),
         can("administrator", "vm-configure", id) && menuButton(() => diskMenu(d, i), `Actions for disk ${n(i)}`)))) : h("p", { class: "muted" }, "No disks"),
+      ...[can("administrator", "vm-configure", id) && encryptButton(vm, diskBusy(vm) || (vm.backup && "Wait until its backup ends"))].filter(Boolean),
       ...(loose.length ? [h("h3", {}, "Detached disks"), h("ul", {}, loose.map((x) => h("li", {}, h("span", { class: "grow" }, `Disk ${x.disk.number}`, h("small", {}, [small(x.disk), `since ${date(x.since)}`].join(", "))), h("span", { class: "num" }, `${x.disk.size_gib} GiB`),
         can("administrator", "vm-configure", id) && menuButton(() => looseMenu(x), `Actions for detached disk ${x.disk.number}`))))] : []), diskMove);
   }
@@ -193,7 +194,7 @@ export function vmPage(S, id, show) {
 
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "line" }, title, status), about), tools), why,
-      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, part.el, shared.el, disks, snaps.el, copies))],
+      h("div", { class: "detail" }, h("div", {}, con.el, rest.el, use.el), h("aside", {}, move.el, note, system, hardware, part.el, disks, snaps.el, copies))],
     stop: con.stop,
     async update() {
       const vm = find();
@@ -212,11 +213,10 @@ export function vmPage(S, id, show) {
       // The machines there are decide the links.
       const among = `${S.vms.map((v) => v.id)}`;
       if (among !== linkKey) { linkKey = among; links = await api(`${url}/links`).catch(() => { linkKey = ""; return links; }); }
-      const key = JSON.stringify([restoredKey(vm), vm.isolated, S.state, S.limit, vm.unread, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, vm.numbers, vm.detached, vm.changes, vm.unsettled, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+      const key = JSON.stringify([S.encryption?.state, restoredKey(vm), vm.isolated, S.state, S.limit, vm.unread, vm.status, vm.settings, vm.next, vm.problem, vm.macs, vm.disks, vm.numbers, vm.detached, vm.changes, vm.unsettled, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
       if (key !== last) { last = key; draw(vm); }
       drawSystem(vm);
       part.update(vm, reached(S));
-      shared.update(vm, reached(S));
       drawCopies(vm);
       move.update(vm);
       const tasks = S.tasks.filter((t) => t.vm === id && t.state !== "running").length ? S.tasks.find((t) => t.vm === id && t.state !== "running").id : 0;

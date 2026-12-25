@@ -7,6 +7,7 @@ use super::backup::{Busy, Job, Occupied, blocking, end_stray};
 use super::*;
 use crate::seed::{Address, NewGuest, hostname_from};
 use anyhow::bail;
+use oxhive_keys::{DiskKey, Tag};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::Ordering;
 use tokio::io::AsyncReadExt;
@@ -127,6 +128,22 @@ pub(super) struct Copy {
     pub(super) to: PathBuf,
     pub(super) source: String,
     pub(super) size: u64,
+    /// If it is encrypted.
+    pub(super) opens: Option<qemu::Lock>,
+    /// If it has to be.
+    pub(super) key: Option<(DiskKey, Tag)>,
+}
+
+impl Copy {
+    /// The options of qemu-img for the source and for the target.
+    fn options(&self) -> (String, Vec<&'static str>) {
+        let locked = if self.opens.is_some() { ",encrypt.key-secret=from" } else { "" };
+        (format!("{}{locked}", self.source), if self.key.is_some() { vec!["-o", qemu::ENCRYPTED] } else { vec![] })
+    }
+
+    fn keys(&self) -> Vec<(&'static str, &DiskKey)> {
+        self.opens.iter().map(|k| ("from", &**k)).chain(self.key.iter().map(|k| ("key", &k.0))).collect()
+    }
 }
 
 /// The number in `(12.34/100%)`, the last one written by qemu-img.
@@ -227,6 +244,9 @@ impl Manager {
         if template && vm.disks.is_empty() {
             return Err(Error::bad("A machine without disks cannot be a template"));
         }
+        if template {
+            vm.require_open("machines cannot be made from it yet")?;
+        }
         self.require_unlinked(id)?;
         let mut vm = Vm { template, next: None, ..vm };
         if template {
@@ -296,6 +316,9 @@ impl Manager {
         let op = self.turn_of(&e).await?;
         e.require_stopped()?;
         let old = e.vm();
+        if new.linked {
+            old.require_open("a linked machine would share them: make a full copy")?;
+        }
         if new.linked && !old.template {
             return Err(Error::conflict("Only templates can have linked machines: turn it into one, or make a full copy"));
         }
@@ -330,7 +353,7 @@ impl Manager {
         for (i, d) in disks.iter_mut().enumerate() {
             let same = d.place.as_ref().map(|p| p.location.clone());
             let location = storage::choice(&new.locations, i).cloned().unwrap_or(same);
-            let mut file = self.allot(&dir.0, old.number(i), &settings.name, d.size_gib, location.as_deref()).await?;
+            let mut file = self.allot(&dir.0, old.number(i), &settings.name, d.size_gib, location.as_deref(), d.encrypted).await?;
             if new.linked && let Some(p) = &mut file.place {
                 p.base = Some(id);
             }
@@ -339,12 +362,15 @@ impl Manager {
         }
         if new.linked {
             for (original, file) in originals.iter().zip(&files) {
-                self.create_image(&file.path, None, Some(&self.base_name(&original.path, &file.path))).await?;
+                self.create_image(&file.path, None, Some(&self.base_name(&original.path, &file.path)), None).await?;
             }
         } else {
             let source = |p: &Path| format!("driver=qcow2,file.driver={},file.filename={}", storage::driver_of(p), qemu::esc(p));
-            let copies = originals.iter().zip(&files).zip(&disks);
-            let sources: Vec<_> = copies.map(|((o, f), d)| Copy { to: f.path.clone(), source: source(&o.path), size: d.size_gib << 30 }).collect();
+            let mut sources = vec![];
+            for ((o, f), d) in originals.iter().zip(&files).zip(&disks) {
+                let key = if d.encrypted { Some(self.new_key(d.place.as_ref().map(|p| p.location.as_str())).await?) } else { None };
+                sources.push(Copy { to: f.path.clone(), source: source(&o.path), size: d.size_gib << 30, opens: o.key.clone(), key });
+            }
             self.copy_images(&sources, &dir.0, &busy).await?;
         }
         self.adopt_new(dir, Vm { settings, guest, disks, ..old }, new.id).await
@@ -362,7 +388,9 @@ impl Manager {
     pub(super) async fn copy_images(&self, sources: &[Copy], dir: &Path, busy: &Busy) -> Result<()> {
         let mut needed: BTreeMap<&Path, u64> = BTreeMap::new();
         for c in sources {
-            let measure = qemu::img(&self.tools, ["measure", "--output=json", "-O", "qcow2", "--image-opts", &c.source]);
+            let ((source, options), keys) = (c.options(), c.keys());
+            let args = ["measure", "--output=json", "-O", "qcow2"].into_iter().chain(options).chain(["--image-opts", &source]);
+            let measure = qemu::img_with(&self.tools, &keys, args);
             let out = tokio::time::timeout(Duration::from_secs(300), measure).await.context("measuring the image takes too long")??;
             let sum = needed.entry(c.to.parent().context("no folder")?).or_insert(RESERVE);
             *sum = sum.saturating_add(serde_json::from_str::<Value>(&out)?["required"].as_u64().unwrap_or(0));
@@ -377,20 +405,21 @@ impl Manager {
         let mut before = 0;
         for c in sources {
             self.copy_image(c, dir, before, busy).await?;
+            self.settle_image(&c.to, c.key.as_ref().map(|k| k.1.clone())).await?;
             before += c.size;
         }
         Ok(())
     }
 
     async fn copy_image(&self, copy: &Copy, dir: &Path, before: u64, busy: &Busy) -> Result<()> {
-        let Copy { to, source, size } = copy;
+        let (Copy { to, size, .. }, (source, options)) = (copy, copy.options());
         let (log, pid) = (dir.join("copy.log"), dir.join("copy.pid"));
         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
-        let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
-        let args: Vec<_> = args.into_iter().chain([to.as_os_str()]).collect();
+        let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2"].into_iter().chain(options).chain(["--image-opts", &source]).map(std::ffi::OsStr::new);
+        let args: Vec<_> = args.chain([to.as_os_str()]).collect();
         let mut cmd = Program::new(&self.tools.img, self.tools.confine, reach::image_tool(&self.tools.templates, &args).await?.0);
-        cmd.args(args)
-            .stdout(std::process::Stdio::piped())
+        qemu::img_args(&mut cmd, &copy.keys(), args)?;
+        cmd.stdout(std::process::Stdio::piped())
             .stderr(std::fs::File::create(&log)?)
             .kill_on_drop(true);
         let (mut child, _) = cmd.spawn().await.context("could not run qemu-img")?;

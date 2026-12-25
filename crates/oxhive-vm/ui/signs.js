@@ -22,7 +22,6 @@ function machineSigns(N) {
     if (v.unread) return [one("bad", `${name} cannot be read`, `${v.unread.why}. ${v.unread.cure}.`)];
     if (v.problem) return [one("bad", `${name} is paused by an error`, v.problem.replace(/^Paused: ./, (x) => x.at(-1).toUpperCase()), cure(v) ?? a.start)];
     if (v.tpm_lost) return [one("warn", `The TPM of ${name} stopped`, "Restart the machine to have it back.", a.reboot)];
-    if (v.folder_trouble?.length) return [one("warn", `${name} has lost a folder of the node, or it does not answer`, `${v.folder_trouble.join(". ")}.`)];
     const short = shortForSecure(v.settings);
     if (short) return [one("warn", `${name} has too little memory for Secure Boot`, `${short} Give it more in its settings.`)];
     return [];

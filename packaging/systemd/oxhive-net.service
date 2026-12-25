@@ -6,6 +6,8 @@ Description=Oxhive virtual networks
 Documentation=file:///usr/share/doc/oxhive/README.md
 After=network.target
 ConditionFileIsExecutable=/usr/sbin/nft
+# However many times it fell, or was started again by hand, it is not given up.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

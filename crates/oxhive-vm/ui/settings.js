@@ -4,6 +4,7 @@ import { api, attempt, btn, bytes, field, h, mib, openDialog, plural, run, selec
 import { fitTo, isArm } from "./arm.js";
 import { fleet } from "./nodes.js";
 import { namedFields, networkNames, readNamed } from "./networks.js";
+import { encryptField } from "./encryption.js";
 import { locationField, readLocation } from "./storage.js";
 import { readResources, resourceGroup } from "./resources.js";
 import { changePlan } from "./change.js";
@@ -133,10 +134,10 @@ export function readSettings(f, old) {
   };
 }
 
-export const diskFields = (N, size) => [
+export const diskFields = (N, size, encrypt = false) => [
   size && field("Size", "size", { type: "number", min: 1, max: 16384, value: size }, "GiB"),
-  select("Connected as", "bus", [["virtio", "VirtIO, fastest"], ["sata", "SATA, most compatible"]], "virtio"), locationField(N)];
-export const readDisk = (f) => ({ size_gib: Number(f.get("size")), bus: f.get("bus"), location: readLocation(f) });
+  select("Connected as", "bus", [["virtio", "VirtIO, fastest"], ["sata", "SATA, most compatible"]], "virtio"), locationField(N), encrypt && encryptField(N)].filter(Boolean);
+export const readDisk = (f) => ({ size_gib: Number(f.get("size")), bus: f.get("bus"), location: readLocation(f), ...(f.get("encrypted") ? { encrypted: true } : {}) });
 
 const saveVm = (vm, settings, wait) => run(`${vm.url}${wait ? "?at=next-start" : ""}`, { method: "PUT", body: settings });
 /** What was going to change at the next start is forgotten. */

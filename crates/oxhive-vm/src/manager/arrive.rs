@@ -172,6 +172,7 @@ impl Manager {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn promise_disks(self: &Arc<Self>, dir: &Path, readers: Vec<Reader>, repo: Arc<Repo>, b: &Backup, vm: &mut Vm, locations: &[Option<String>], only: &[usize], files: &mut Vec<storage::NewFile>) -> anyhow::Result<()> {
         let count = readers.len();
+        ensure!(vm.encrypted() != Some(true), "its disks are encrypted, and it cannot run from a backup yet: restore it without starting it, and start it once it is whole");
         ensure!(!only.is_empty() || count == vm.disks.len(), "the backup does not contain all the disks");
         let which: Vec<usize> = if only.is_empty() { (0..count).collect() } else { only.to_vec() };
         let mut zeros = vec![];
@@ -179,7 +180,7 @@ impl Manager {
         for (i, r) in readers.iter().enumerate().filter(|(i, _)| which.contains(i)) {
             ensure!(r.size == vm.disks[i].size_gib << 30, "disk {i} of the backup has an unexpected size");
             let new = self.create_as(dir, i, vm, locations).await?;
-            images.push(new.path.clone());
+            images.push(self.drive(vm.number(i), new.path.clone()).await.map_err(|e| anyhow::anyhow!(e.message))?);
             files.push(new);
             zeros.push(r.zeros());
         }
@@ -205,7 +206,7 @@ impl Manager {
         written?;
         closed?;
         for i in &images {
-            self.set_mark(i, true).await?;
+            self.set_mark(&i.path, true).await?;
         }
         let note = Note { backup, created, since: now(), left: which, whole: vec![], tag: crate::auth::random_hex(16)?, port: None, site: None };
         write_atomic(&dir.join(JOURNAL), &serde_json::to_vec(&note)?)?;
@@ -235,8 +236,6 @@ impl Manager {
             if isolated {
                 Self::isolate(vm);
             }
-            // It is another machine, and it has to start now: nobody has accepted them for it.
-            vm.settings.folders = None;
             Ok(())
         }).await?;
         if start {
@@ -940,7 +939,7 @@ mod tests {
         assert!(start.elapsed() > Duration::from_secs(15), "it waits before it gives up");
         let e = m.entry(id).unwrap();
         m.refresh(&e).await;
-        let said = e.problem.lock().unwrap().as_ref().unwrap().text.clone();
+        let said = e.problem.lock().unwrap().clone().unwrap();
         println!("{said}");
         assert!(said.contains("still running from its backup, which cannot be read now") && said.contains("goes on by itself"), "{said}");
 

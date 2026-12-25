@@ -3,7 +3,7 @@
 import glob, http.client, json, os, pwd, re, subprocess, sys, time, urllib.parse
 
 HERE, STATE = "/mnt/trial", "/var/lib/trial.json"
-NEW, BAD, BAD_DATA = "0.1.1", "0.1.2", "0.1.3"
+NEW, BAD, BAD_DATA, FALLS = "0.1.1", "0.1.2", "0.1.3", "0.1.4"
 
 
 def say(*a):
@@ -118,8 +118,13 @@ def whole(stopped=()):
             exe = os.readlink(p)
         except OSError:
             continue
-        # The service of the updates changes itself a moment after the end.
-        if exe.startswith("/usr/lib/oxhive/") and exe.endswith("(deleted)") and "oxhive-update" not in exe:
+        try:
+            watches = b"\0watch\0" in open(p.replace("/exe", "/cmdline"), "rb").read()
+        except OSError:
+            continue
+        # The service of the updates changes itself a moment after the end. The one that undoes a change of the system
+        # of the node goes on until its time.
+        if exe.startswith("/usr/lib/oxhive/") and exe.endswith("(deleted)") and "oxhive-update" not in exe and not watches:
             bad.append(exe)
     m = json.loads(sh("/usr/lib/oxhive/oxhive", "status", "--json").stdout or '{"modules": []}')["modules"]
     if len(m) < 2 or any(x["state"] != "running" or x["healthy"] is False for x in m):
@@ -170,6 +175,49 @@ def drives(api, name, what):
     check(name, all(v.get(n) and good(v[n]) for n, good in what.items()), json.dumps({n: [v.get(n, {}).get(k) for k in ("model", "kind", "health", "why", "read")] for n in what}))
 
 
+SSH, KSM = "/etc/ssh/sshd_config.d/00-oxhive.conf", "/etc/tmpfiles.d/oxhive-ksm.conf"
+
+
+DROP = "/etc/systemd/system/oxhive-node.service.d"
+
+
+def keeper():
+    return "oxhive-keeper.service" in units()
+
+
+def passwords():
+    return "passwordauthentication yes" in sh("/usr/sbin/sshd", "-T").stdout
+
+
+def setup_ready():
+    """Somebody who can enter with a key, and passwords that should not be there."""
+    os.makedirs("/etc/ssh/sshd_config.d", exist_ok=True)
+    open("/etc/ssh/sshd_config.d/10-trial.conf", "w").write("PasswordAuthentication yes\nPermitRootLogin prohibit-password\n")
+    sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/root/trial-key")
+    os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
+    open("/root/.ssh/authorized_keys", "w").write(open("/root/trial-key.pub").read())
+    os.chmod("/root/.ssh/authorized_keys", 0o600)
+    sh("systemctl", "restart", "ssh.service")
+
+
+def setup_make(api, point, seconds=60):
+    ask = {"thing": point.split(".")[0], "points": [point]}
+    s, c = api.call("POST", "/setup/show", ask)
+    if s == 200:
+        s, c = api.call("POST", "/setup/make", {**ask, "sum": c["sum"], "seconds": seconds})
+    check(f"{point} is repaired", s == 200, s, c)
+    return c if s == 200 else None
+
+
+def closed():
+    return "trial-web tcp/8099" in sh("nft", "list", "ruleset").stdout
+
+
+def pending(api):
+    v = api.call("GET", "/setup")[1]
+    return v.get("pending") if v["state"] == "ok" else v
+
+
 def first():
     os.makedirs("/root/stubs", exist_ok=True)
     # There is no network to bring QEMU. Oxhive only looks at whether it is there: no machine is started here.
@@ -199,24 +247,51 @@ def first():
     s, v = put(api, "0.0.9")
     check("an older one is refused", s == 409 and "older" in str(v), s, v)
 
-    def go(version, phase, installed, stopped=(), **more):
+    def go(version, phase, installed, stopped=(), falls=None):
+        """`falls`: a unit that is started again all the time, so it may be found running or not."""
+        wrong = lambda: [b for b in whole(() if falls else stopped) if not falls or not b.startswith(falls)]
         s, v = put(api, version)
         check(f"{version} is taken", s == 200, s, v)
         start, last = time.time(), status()["job"]
-        s, v = api.call("POST", "/updates/start", {"version": version, **more})
+        s, v = api.call("POST", "/updates/start", {"version": version})
         check(f"{version} begins", s == 204, s, v)
         j = ended(before=last)
         say("time", version, round(time.time() - start, 1), "s")
         now = status()["installed"]
-        check(f"{version} ends {phase}", j["phase"] == phase and now["version"] == installed and not whole(stopped) and machine.poll() is None and not j["notes"], json.dumps(j), now, whole(stopped))
+        check(f"{version} ends {phase}", j["phase"] == phase and now["version"] == installed and not (bad := wrong()) and machine.poll() is None and not j["notes"], json.dumps(j), now, bad)
         api.login()
+        return j
 
+    setup_ready()
     before = units()
+    # An update in the middle of a change that waits: it is neither confirmed nor forgotten.
+    waits = setup_make(api, "ssh.password", 900) if keeper() else None
     # One that somebody stopped is not started by an update.
     sh("systemctl", "stop", "oxhive-node.service")
     go(NEW, "done", NEW, ["oxhive-node.service"])
     sh("systemctl", "start", "oxhive-node.service")
     say("new units:", *sorted(units() - before))
+    if waits:
+        now = pending(api)
+        check("a change still waits after an update", now and now["id"] == waits["id"] and not passwords(), now)
+        s, v = api.call("POST", "/setup/drop", {"id": waits["id"]})
+        check("and it can be undone", s == 204 and passwords() and not os.path.exists(SSH), s, v)
+    if keeper():
+        s, v = api.call("PUT", "/setup/definition", {"ntp": [], "dns": [], "ksm": True})
+        check("a definition is saved", s == 204, s, v)
+        setup_make(api, "kernel.ksm")
+        sh("systemd-run", "--unit=trial-web", "python3", "-m", "http.server", "8099", "-d", "/usr/share/doc")
+        time.sleep(3)
+        web = {p["id"]: p for p in api.call("GET", "/setup")[1]["points"]}.get("firewall.trial-web")
+        check("a program that answers to the network is seen", web is not None)
+        if web and web["fix"]:
+            c = setup_make(api, "firewall.trial-web")
+            s, v = api.call("POST", "/setup/confirm", {"id": c and c["id"]})
+            check("the firewall closes it", s == 204 and closed(), s, v)
+        else:
+            say("the firewall is not tried:", web and web["unfixed"])
+        # And going back in the middle of another.
+        waits = setup_make(api, "ssh.password", 120)
     s, v = api.call("GET", "/updates")
     check("the version before is offered", v["data"]["previous"]["version"] == "0.1.0", v)
     last = status()["job"]
@@ -224,7 +299,44 @@ def first():
     j = ended(before=last)
     check("goes back by hand", s == 204 and j["phase"] == "done" and status()["installed"]["version"] == "0.1.0" and not whole(), j, whole())
     api.login()
+    if waits:
+        check("going back confirms nothing", keeper() or sh("systemctl", "is-active", "oxhive-keeper").stdout.strip() != "active", sh("systemctl", "status", "oxhive-keeper").stdout[-300:])
+        for _ in range(150):
+            if not os.path.exists(SSH):
+                break
+            time.sleep(1)
+        time.sleep(3)
+        check("what nobody confirmed is undone after going back", not os.path.exists(SSH) and passwords() and sh("pgrep", "-f", "oxhive-keeper watch").returncode != 0)
+        check("what was done stays, with or without the keeper", os.path.exists(KSM) and open("/sys/kernel/mm/ksm/run").read().strip() == "1")
+        if web and web["fix"]:
+            check("the firewall closes only while there is a keeper", closed() == keeper(), sh("nft", "list", "ruleset").stdout[-300:])
+        if keeper():
+            v = api.call("GET", "/setup")[1]
+            check("and it is told", v["pending"] is None and any(l["thing"] == "ssh" and l["how"] == "expired" for l in v["last"]), v.get("last"))
     go(BAD, "returned", "0.1.0")
+    # An updater from before this did not see them: it is the one that runs.
+    if not os.path.exists(f"{HERE}/other-before"):
+        # It runs long enough to pass for good the first time that it is looked at.
+        j = go(FALLS, "returned", "0.1.0")
+        check("a service that falls all the time sends it back", "oxhive-node" in (j["why"] or ""), j["why"])
+        # The same, but it was already so: it is not the fault of the new version.
+        os.makedirs(DROP, exist_ok=True)
+        open(f"{DROP}/trial.conf", "w").write("[Service]\nExecStart=\nExecStart=/bin/sh -c 'sleep 8; exit 1'\n")
+        sh("systemctl", "daemon-reload")
+        sh("systemctl", "restart", "oxhive-node.service")
+        time.sleep(20)
+        n = lambda: int(sh("systemctl", "show", "-p", "NRestarts", "--value", "oxhive-node.service").stdout or 0)
+        check("it falls and is started again", n() > 0, n())
+        j = go(NEW, "done", NEW, falls="oxhive-node.service")
+        check("what already fell does not send it back", "oxhive-node" in j["broken"], j["broken"], j["why"])
+        os.remove(f"{DROP}/trial.conf")
+        sh("systemctl", "daemon-reload")
+        sh("systemctl", "restart", "oxhive-node.service")
+        last = status()["job"]
+        s, v = api.call("POST", "/updates/back", {"version": "0.1.0"})
+        j = ended(before=last)
+        check("goes back after it", s == 204 and j["phase"] == "done" and status()["installed"]["version"] == "0.1.0" and not whole(), j, whole())
+        api.login()
     s, v = put(api, BAD_DATA)
     s, v = api.call("POST", "/updates/start", {"version": BAD_DATA})
     check("another format has to be accepted", s == 409 and "no way back" in str(v), s, v)

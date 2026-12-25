@@ -432,7 +432,8 @@ impl Manager {
             a.extend(["-action", "reboot=shutdown,shutdown=pause,panic=pause", "-device", "pvpanic-pci"].map(String::from));
             a
         };
-        let mut q = self.launch_helper_with(&self.tools.of(vm.settings.arch()), &dir.0, &reach::machine(&vm, &dir.0, &drives, &self.iso_dir(), code, &accel)?, args).await?;
+        let keys: Vec<_> = drives.iter().enumerate().filter_map(|(i, d)| Some((qemu::key_name(&qemu::disk_name(&vm, i)), d.key.clone()?))).collect();
+        let mut q = self.launch_helper_with(&self.tools.of(vm.settings.arch()), &dir.0, &reach::machine(&vm, &dir.0, &drives, &self.iso_dir(), code, &accel)?, &keys, args).await?;
         let mut witness = Witness { expected: b.meta.config[AT_REST] == true, ..Default::default() };
         #[cfg(test)]
         {
@@ -668,6 +669,23 @@ mod tests {
         again.delete_backup(Place::First, good.clone()).await.unwrap();
         assert!(again.trial_state(&good).is_null() && again.trial_screen(&good).await.is_err());
         assert_eq!(std::fs::read_dir(lab.1.join("trials")).unwrap().count(), 4, "three pictures and the results");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_of_an_encrypted_machine_starts_too() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        super::super::keys::tests::begin(m).await;
+        m.encrypt_disks(100).await.unwrap();
+        let id = backup_with(&lab, &system()).await;
+        m.try_with(id.clone(), SHORT).await.unwrap();
+        assert_eq!(m.trial_state(&id)["outcome"], "started");
+        only_the_machine(&lab).await;
+        // With its keys closed it says so, and not that the backup is bad.
+        let closed = Lab::open(&lab.1);
+        assert!(closed.try_with(id.clone(), SHORT).await.unwrap_err().message.contains("are closed"));
+        assert_eq!(closed.trial_state(&id)["outcome"], "unfinished");
     }
 
     #[cfg(target_arch = "x86_64")]

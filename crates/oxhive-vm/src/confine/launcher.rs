@@ -56,7 +56,7 @@ fn say(server: &mut File, answer: &Answer) -> Result<()> {
 }
 
 fn become_it(order: Order, server: &mut File) -> Result<std::convert::Infallible> {
-    let Order { required, program, reach, sandbox } = order;
+    let Order { required, program, reach, sandbox, keep } = order;
     let args = std::env::args_os().skip(2).map(|a| a.into_string().map_err(|a| anyhow::anyhow!("{} is not UTF-8", a.display())));
     let mut open = vec![];
     let mut args = hand_over(args.collect::<Result<_>>()?, &mut |w| {
@@ -92,6 +92,7 @@ fn become_it(order: Order, server: &mut File) -> Result<std::convert::Infallible
     for fd in &open {
         rustix::io::fcntl_setfd(fd, FdFlags::empty())?;
     }
+    keep.into_iter().try_for_each(sys::leave_open)?;
     if let Err(e) = sys::filter_calls(reach.nat.is_some()) {
         missing.push(format!("The kernel does not filter system calls: {e}"));
     }

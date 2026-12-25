@@ -41,7 +41,7 @@ impl Pair {
     }
 
     async fn create(&self, settings: Value, location: Option<&str>) {
-        let disk = NewDisk { size_gib: 1, bus: Bus::Virtio, location: location.map(Into::into) };
+        let disk = NewDisk { size_gib: 1, bus: Bus::Virtio, location: location.map(Into::into), encrypted: None };
         self.a.create(None, serde_json::from_value(settings).unwrap(), vec![disk]).await.unwrap();
     }
 

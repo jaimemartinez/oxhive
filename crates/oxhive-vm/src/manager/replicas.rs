@@ -145,6 +145,7 @@ impl Manager {
         if e.vm().disks.is_empty() {
             return Err(Error::bad("The machine has no disks to copy"));
         }
+        e.vm().require_open("they cannot be copied to another site yet")?;
         // Another node of the cluster would start it without asking the other site.
         if self.is_protected(id) {
             return Err(Error::conflict("High availability protects this machine, and its other nodes do not know about the other site: take that protection away first"));
@@ -181,6 +182,11 @@ impl Manager {
 
     pub(super) fn replicated(&self) -> Vec<u32> {
         self.replicas().unwrap_or_default().into_keys().collect()
+    }
+
+    /// Without knowing, it fails.
+    pub(super) fn is_replicated(&self, id: u32) -> Result<bool> {
+        Ok(self.replicas()?.contains_key(&id))
     }
 
     /// Without knowing, it can.

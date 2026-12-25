@@ -118,7 +118,7 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
         known(d).unwrap_or_else(|| {
             let place = known::<Place>(&d["place"]);
             sure &= place.is_some() || d.is_object() && d["place"].is_null();
-            Disk { size_gib: d["size_gib"].as_u64().unwrap_or(0), place, number: d["number"].as_u64().and_then(|n| n.try_into().ok()), ..Default::default() }
+            Disk { size_gib: d["size_gib"].as_u64().unwrap_or(0), place, encrypted: d["encrypted"] == true, number: d["number"].as_u64().and_then(|n| n.try_into().ok()), ..Default::default() }
         })
     };
     let disks: Vec<Disk> = v["disks"].as_array().into_iter().flatten().map(&mut one).collect();
@@ -138,10 +138,14 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
     };
     if !sure {
         // Those that are in its folder, at least.
-        let files = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|f| f.file_name().to_str()?.strip_prefix("disk-")?.strip_suffix(".qcow2")?.parse::<u8>().ok());
-        let mut files: Vec<u8> = files.filter(|n| vm.every_disk().all(|(k, _)| k != usize::from(*n))).collect();
+        let files = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|f| {
+            let name = f.file_name();
+            let name = name.to_str()?.strip_prefix("disk-")?.strip_suffix(".qcow2")?;
+            Some((name.strip_suffix(".locked").unwrap_or(name).parse::<u8>().ok()?, name.ends_with(".locked")))
+        });
+        let mut files: Vec<(u8, bool)> = files.filter(|(n, _)| vm.every_disk().all(|(k, _)| k != usize::from(*n))).collect();
         files.sort_unstable();
-        vm.disks.extend(files.into_iter().map(|n| Disk { number: Some(n), ..Default::default() }));
+        vm.disks.extend(files.into_iter().map(|(n, encrypted)| Disk { number: Some(n), encrypted, ..Default::default() }));
     }
     (vm, sure)
 }
@@ -373,13 +377,11 @@ pub fn understood() -> BTreeSet<String> {
     }
     let strange = || json!({ "?": 0 });
     let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().collect();
-    all.extend(crate::access::CATALOGUE.iter().map(|a| format!("permission={}", a.permission.word())));
     let mut add = |path: &str, sign: char, words: Vec<String>| all.extend(words.into_iter().map(|w| format!("{path}{sign}{w}")));
     add("autostart", '.', expected::<crate::model::Autostart>(strange()));
     add("screen", '.', expected::<crate::model::Seen>(strange()));
     add("resources", '.', expected::<Resources>(strange()));
     add("disks", '.', expected::<Disk>(strange()));
-    add("folders", '.', expected::<crate::model::SharedFolder>(strange()));
     add("networks.forwards", '.', expected::<Forward>(strange()));
     add("networks", '.', ["slot", "mac", "mode"].map(String::from).into());
     for mode in expected::<Network>(json!({ "mode": "?" })) {

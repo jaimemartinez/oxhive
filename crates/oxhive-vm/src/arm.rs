@@ -97,7 +97,7 @@ mod tests {
         ))
         .unwrap();
         vm.settings.validate().unwrap();
-        let drive = Drive { path: "a".into(), direct: false, bases: vec![], behind: None };
+        let drive = Drive { path: "a".into(), direct: false, bases: vec![], behind: None, key: None };
         build_args(&vm, Path::new("d"), &[drive], Path::new("i"), &Endpoint::Tcp(9), &accel(&["kvm".into(), "tcg".into()]), Some(Path::new("code.fd"))).join(" ")
     }
 

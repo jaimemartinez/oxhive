@@ -44,6 +44,16 @@ dpkg-deb -R iso/oxhive_0.1.1_amd64.deb other
 sed -i 's/^Version:.*/Version: 0.1.3/; s/^Oxhive-Data:.*/Oxhive-Data: 2/' other/DEBIAN/control
 dpkg-deb --root-owner-group --build other iso/oxhive_0.1.3_amd64.deb >/dev/null
 rm -rf other
+# One whose reader of the node falls after a while, always.
+dpkg-deb -R iso/oxhive_0.1.1_amd64.deb other
+sed -i 's/^Version:.*/Version: 0.1.4/' other/DEBIAN/control
+printf '#!/bin/sh\nsleep 8\nexit 1\n' >other/usr/lib/oxhive/oxhive-node
+sum=$(md5sum <other/usr/lib/oxhive/oxhive-node | cut -d' ' -f1)
+sed -i "s#^[0-9a-f]*  usr/lib/oxhive/oxhive-node\$#$sum  usr/lib/oxhive/oxhive-node#" other/DEBIAN/md5sums
+grep -q "^$sum " other/DEBIAN/md5sums
+dpkg-deb --root-owner-group --build other iso/oxhive_0.1.4_amd64.deb >/dev/null
+rm -rf other
+[ -z "${before:-}" ] || touch iso/other-before
 "$bin/examples/sign" iso/*.deb >iso/trial.pub
 cp "$here/guest.py" "$here/drives.py" iso/
 cat >iso/user-data <<'CLOUD'
@@ -86,13 +96,13 @@ begin() {
 # waits for the Nth line with a word, or for a failure
 count() { grep -ac "TRIAL $1" serial.log || true; }
 await() {
-    for _ in $(seq 1 1800); do
+    for _ in $(seq 1 3000); do
         [ "$(count "$1")" -ge "$2" ] && return 0
         grep -aq "TRIAL FAIL .*Traceback" serial.log && { echo "the trial itself broke"; return 1; }
         kill -0 "$pid" 2>/dev/null || { echo "the machine ended by itself"; return 1; }
         sleep 0.5
     done
-    echo "nothing after 15 minutes: $1"; return 1
+    echo "nothing after 25 minutes: $1"; return 1
 }
 n=1
 recorded=0

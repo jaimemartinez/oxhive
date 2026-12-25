@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROGRAMS: &str = "/usr/lib/oxhive/";
 /// Of their own, with root. They come first: the modules use them.
-const UNITS: [&str; 6] = ["oxhive-node", "oxhive-shares", "oxhive-volumes", "oxhive-folders", "oxhive-box", "oxhive-net"];
+const UNITS: [&str; 7] = ["oxhive-node", "oxhive-seal", "oxhive-keeper", "oxhive-shares", "oxhive-volumes", "oxhive-box", "oxhive-net"];
 const SUPERVISOR: &str = "oxhive";
 /// Told to the scripts of the package: whoever restarts here is us.
 pub const GUIDED: (&str, &str) = ("OXHIVE_GUIDED_UPDATE", "1");
@@ -74,6 +74,21 @@ fn unit(name: &str) -> (bool, Option<u32>) {
     (get("ActiveState") == "active", get("MainPID").parse().ok().filter(|p| *p != 0))
 }
 
+/// Whether it failed, or falls and is started again all the time: its unit never gives it up, so systemd does not call that failed.
+fn is_down(shown: &str) -> bool {
+    shown.lines().any(|l| l == "ActiveState=failed" || l.starts_with("SubState=auto-restart"))
+}
+
+/// Or it runs now, but it is not a minute since it was started again after falling. `up` is how long the node has been on.
+fn fell_now(shown: &str, up: Duration) -> bool {
+    let get = |k: &str| shown.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap_or(0);
+    is_down(shown) || get("NRestarts") > 0 && up.saturating_sub(Duration::from_micros(get("ExecMainStartTimestampMonotonic"))) < Duration::from_secs(60)
+}
+
+fn look(name: &str) -> String {
+    tool("systemctl", &["show", "-p", "ActiveState,SubState,NRestarts,ExecMainStartTimestampMonotonic", &format!("{name}.service")]).unwrap_or_default()
+}
+
 /// Until it is so for a while without a break.
 fn wait(limit: Duration, steady: Duration, mut good: impl FnMut() -> Result<(), String>) -> Done {
     let (start, mut since) = (Instant::now(), None);
@@ -128,7 +143,7 @@ impl System {
 
     fn settled(&self, broken: &[String]) -> Result<Vec<(String, u64)>, String> {
         for u in UNITS {
-            if !broken.iter().any(|b| b == u) && tool("systemctl", &["is-failed", "--quiet", &format!("{u}.service")]).is_ok() {
+            if !broken.iter().any(|b| b == u) && is_down(&look(u)) {
                 return Err(format!("{u} stopped"));
             }
         }
@@ -226,7 +241,9 @@ impl Host for System {
     }
 
     fn broken(&mut self) -> Vec<String> {
-        let mut out: Vec<String> = UNITS.into_iter().filter(|u| tool("systemctl", &["is-failed", "--quiet", &format!("{u}.service")]).is_ok()).map(String::from).collect();
+        let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let up = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+        let mut out: Vec<String> = UNITS.into_iter().filter(|u| fell_now(&look(u), up)).map(String::from).collect();
         match self.modules() {
             Ok(all) => out.extend(all.into_iter().filter(|m| !m.works()).map(|m| m.name)),
             Err(_) => out.push(SUPERVISOR.into()),
@@ -245,10 +262,11 @@ impl Host for System {
             if !unit(name).1.is_some_and(is_current) {
                 tool("systemctl", &["restart", &format!("{name}.service")])?;
             }
-            return wait(TO_WORK, STEADY, || match unit(name) {
+            let any = any && name != SUPERVISOR;
+            return wait(if any { Duration::from_secs(15) } else { TO_WORK }, STEADY, || match unit(name) {
                 (true, Some(pid)) if is_current(pid) => if name == SUPERVISOR { self.modules().map(drop) } else { Ok(()) },
                 _ => Err("it does not stay running".into()),
-            });
+            }).or_else(|e| if any { Ok(()) } else { Err(e) });
         }
         let m = self.module(name)?;
         if let Some(pid) = m.pid.filter(|p| !is_current(*p)) {
@@ -292,5 +310,29 @@ impl Host for System {
             let since = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
             Some(Machine { pid, since, name })
         }).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_that_falls_all_the_time_is_down() {
+        for (shown, so) in [
+            ("ActiveState=failed\nSubState=failed\n", true),
+            ("ActiveState=activating\nSubState=auto-restart\n", true),
+            ("ActiveState=activating\nSubState=auto-restart-queued\n", true),
+            ("ActiveState=active\nSubState=running\n", false),
+            ("ActiveState=activating\nSubState=start\n", false),
+            // Stopped by somebody, or not in this node.
+            ("ActiveState=inactive\nSubState=dead\n", false),
+        ] {
+            assert_eq!(is_down(shown), so, "{shown}");
+        }
+        let up = Duration::from_secs(1000);
+        for (restarts, started, so) in [(3, 990, true), (3, 900, false), (0, 990, false)] {
+            assert_eq!(fell_now(&format!("NRestarts={restarts}\nExecMainStartTimestampMonotonic={started}000000\nActiveState=active\nSubState=running\n"), up), so);
+        }
     }
 }

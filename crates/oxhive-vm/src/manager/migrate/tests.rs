@@ -311,7 +311,7 @@ impl Lab {
         let peer = |name: &str, s: &Side, address: Option<String>| Peer { name: name.into(), fingerprint: s.m().nodes.fingerprint.clone(), address };
         a.m().nodes.pair(peer("b", &b, Some(format!("127.0.0.1:{port}")))).unwrap();
         b.m().nodes.pair(peer("a", &a, None)).unwrap();
-        let disk = |bus| NewDisk { size_gib: 1, bus, location: None };
+        let disk = |bus| NewDisk { size_gib: 1, bus, location: None, encrypted: None };
         let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "user" }], "autostart": { "order": 7 } });
         a.run(a.m().create(None, serde_json::from_value(settings).unwrap(), vec![disk(crate::model::Bus::Virtio), disk(crate::model::Bus::Sata)])).unwrap();
         let mut sector = [0; 512];

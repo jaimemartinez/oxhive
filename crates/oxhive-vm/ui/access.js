@@ -228,8 +228,6 @@ export function rolesPage(S) {
   function draw(damaged) {
     const waiting = all.tags.filter((t) => t.waiting.length);
     notes.replaceChildren(...(damaged ? [h("li", { class: "bad" }, "The file with the groups and roles (access.json) cannot be read, so they give nothing now. Repair it or bring it back from a copy, and restart.")] : []),
-      ...(all.lost ?? []).map((l) => h("li", { class: "bad" }, `The role ${l.role} no longer gives this: ${l.permissions.join("; ")}. An earlier version of Oxhive, or somebody by hand, changed the file with the groups and roles, so it is not known whether it is still the same role. Edit it and save it with what it has to give.`)),
-      ...(all.lost_unread ? [h("li", { class: "bad" }, "The file with the newer permissions of the roles (access-later.json) could not be read, so no role gives them. Look at your roles and save them with what they have to give.")] : []),
       ...waiting.map((t) => h("li", {}, `The tag ${t.tag} gives access, but nobody has accepted it yet for ${several(t.waiting.map((id) => machineName(guests(S), id)))}. `,
         h("div", { class: "line" }, btn("Give access…", () => ask(`Give access by the tag ${t.tag}`, `Whoever has a role over that tag will have it over ${several(t.waiting.map((id) => machineName(guests(S), id)))}.`, "Give access", async () => { await api("/access/tags", { method: "POST", body: { tag: t.tag, machines: t.waiting } }); await load(); }), "plain")))));
     const operator = all.roles.find((r) => r.name === "operator");

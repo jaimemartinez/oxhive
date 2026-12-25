@@ -559,6 +559,10 @@ async fn pass_on(app: &App, mut req: Request) -> Result<Response> {
     let query = req.uri().query().map_or(String::new(), |q| format!("?{q}"));
     let target: PathAndQuery = format!("/api{path}{query}").parse().map_err(|_| Error::bad("Strange address"))?;
     *req.uri_mut() = target.into();
+    // The other node does not know this person: the second factor is asked for here.
+    if crate::setup::PROVED.contains(&path.as_str()) {
+        req = crate::setup::prove_here(app, req).await?;
+    }
     let (me, changes) = (me(), req.method() != Method::GET);
     let mut near = None;
     if live(req.method(), &path) && req.headers().contains_key(header::UPGRADE) {
@@ -853,7 +857,6 @@ struct MachineShape {
     clone: Option<ProgressShape>,
     migration: Option<MoveShape>,
     disk_move: Option<ProgressShape>,
-    folder_trouble: Option<Vec<String>>,
     problem: Option<String>,
     agent: Option<GuestShape>,
     // Not from an older one.
@@ -912,13 +915,6 @@ struct SettingsShape {
     cores: u32,
     memory_mib: u64,
     networks: Vec<CardShape>,
-    folders: Option<Vec<FolderShape>>,
-}
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct FolderShape {
-    name: String,
-    write: bool,
 }
 #[derive(Deserialize)]
 #[allow(dead_code)]

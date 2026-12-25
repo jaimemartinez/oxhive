@@ -61,6 +61,23 @@ fn private(c: &mut Command, d: &Dir) {
     c.env("HOME", &d.0).env("USERPROFILE", &d.0).env("XDG_RUNTIME_DIR", &d.0);
 }
 
+/// With the limit that systemd has by itself, some restarts in a short time leave a service off for good.
+#[test]
+fn no_unit_that_starts_again_is_given_up() {
+    let mut seen = 0;
+    for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/systemd")).unwrap() {
+        let f = f.unwrap().path();
+        let text = std::fs::read_to_string(&f).unwrap().replace("\r\n", "\n");
+        if text.lines().any(|l| l.starts_with("Restart=") && l != "Restart=no") {
+            seen += 1;
+            // Only there systemd reads it.
+            let head = text.split_once("\n[Service]\n").map_or("", |(u, _)| u);
+            assert!(head.lines().any(|l| l == "StartLimitIntervalSec=0"), "{}: it needs StartLimitIntervalSec=0 in [Unit]", f.display());
+        }
+    }
+    assert!(seen >= 9, "only {seen} were found");
+}
+
 #[test]
 fn every_module_of_the_package_runs_and_stops() {
     let d = Dir::new("packaged");
