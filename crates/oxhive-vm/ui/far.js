@@ -75,7 +75,7 @@ export const leavePlace = (copy) => ask("Stop copying there", `No more backups a
   () => run("/backups/copy/place", { method: "DELETE" }));
 
 /** One line about a place far away. */
-export const placeText = (far) => [powers(far), far.limit ? `at most ${bytes(far.limit * 1024)}/s` : "", far.keep ? `keeping ${keepText(far.keep)} of what is deleted here` : ""].filter(Boolean).join(". ");
+export const placeText = (far) => [powers(far), far.limit ? `At most ${bytes(far.limit * 1024)}/s` : "", far.keep ? `Keeping ${keepText(far.keep)} of what is deleted here` : ""].filter(Boolean).join(". ");
 
 // ---- The other side ----
 

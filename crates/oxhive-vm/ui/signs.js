@@ -18,9 +18,10 @@ const LEVELS = ["bad", "warn", "note"];
 function machineSigns(N) {
   return N.vms.flatMap((v) => {
     const name = v.settings.name, look = { label: "Open", href: v.href }, a = actions(v), one = (level, title, detail, fix) => ({ key: `vm:${v.key}:${title}`, level, title, detail, vm: v.id, ...first(fix, look) });
-    if (v.migration?.decide) return [one("bad", `${name}: a person has to settle its migration`, v.migration.note ?? "The other node does not answer", { label: "Decide", href: v.href })];
+    if (v.migration?.decide) return [one("bad", v.migration.stage === "kept" ? `${name} is stopped with its memory until a disk can be read` : `${name}: a person has to settle its migration`, v.migration.note ?? "The other node does not answer", { label: v.migration.stage === "kept" ? "See it" : "Decide", href: v.href })];
     if (v.unread) return [one("bad", `${name} cannot be read`, `${v.unread.why}. ${v.unread.cure}.`)];
     if (v.problem) return [one("bad", `${name} is paused by an error`, v.problem.replace(/^Paused: ./, (x) => x.at(-1).toUpperCase()), cure(v) ?? a.start)];
+    if (v.lost) return [one("bad", `${name} is off: it arrived, but did not get to run`, `${v.lost.charAt(0).toUpperCase()}${v.lost.slice(1)}.`, a.start)];
     if (v.tpm_lost) return [one("warn", `The TPM of ${name} stopped`, "Restart the machine to have it back.", a.reboot)];
     if (v.folder_trouble?.length) return [one("warn", `${name} has lost a folder of the node, or it does not answer`, `${v.folder_trouble.join(". ")}.`)];
     const short = shortForSecure(v.settings);
@@ -39,6 +40,9 @@ function nodeSigns(N) {
   const c = N.cluster;
   if (c?.state === "error") out.push({ key: "cluster", level: "warn", path: "/cluster", title: "The cluster service does not answer", detail: `${c.message ?? ""}`, act: link("Open cluster", "/cluster") });
   if (c?.data?.quorum === false) out.push({ key: "cluster", level: "bad", path: "/cluster", title: "The cluster has no majority", detail: "Too many of its nodes do not answer, so it cannot decide anything. Machines keep running.", act: link("Open cluster", "/cluster") });
+  // The ones in maintenance are told by the alert, if they are off for long.
+  const lost = c?.data?.quorum && c.data.failures_tolerated === 0 && c.data.failures_tolerated_with_all > 0 ? (c.data.missing ?? []).filter((name) => !c.data.nodes.some((n) => n.maintenance && n.name === name)) : [];
+  if (lost.length) out.push({ key: "margin", level: "warn", path: "/cluster", title: "The next failure of a node stops the protection", detail: `${lost.join(", ")} ${lost.length === 1 ? "does" : "do"} not answer. If one more fails there is no majority, and the protected machines stop on every node.`, act: link("Open cluster", "/cluster") });
   for (const x of N.nodes?.moves ?? []) if (x.decide && !N.vms.some((v) => v.id === x.vm)) out.push({ key: `move:${x.id}`, level: "bad", path: "/nodes", title: `${x.name}: a person has to settle its migration`, detail: x.note ?? "", act: N.base ? null : link("Decide", "/nodes") });
   return out;
 }
@@ -55,8 +59,10 @@ export function signsOf(N) {
     const own = [...from(() => machineSigns(N)), ...(everywhere() ? [() => nodeSigns(known), () => storageSigns(known), () => alertSigns(known)].flatMap(from) : []), ...from(() => backupSigns(known)),
       ...PAGES.flatMap((p) => (p.sign && p.needs(N) ? from(() => [p.sign(N)].flat().filter(Boolean).map((s) => ({ key: p.path, path: p.path, act: { label: "Open", href: `${N.link}${p.path}` }, ...s }))) : []))];
     // The alerts tell again what is already here, with less to do about it.
-    const SAME = { audit: "audit", module: "services", backup_store: "backups" };
-    const twin = (s) => s.alert && own.find((x) => !x.alert && (s.alert === "backup_store:second-copy" ? x.key === "backups:copy" : x.place !== undefined ? x.place === placeOf(s.alert) : x.key === SAME[s.alert.split(":")[0]]));
+    const SAME = { audit: "audit", module: "services", backup_store: "backups", cluster_margin: "margin" };
+    const same = (key) => (key === "backup_store:second-copy" ? "backups:copy" : key === "no_data:containers" ? "containers" : key.startsWith("container_stopped:") ? `container:${N.name}/c${key.split(":")[1]}` : SAME[key.split(":")[0]]);
+    // The second copy has a sign of its own, whatever the place of the others.
+    const twin = (s) => s.alert && own.find((x) => !x.alert && (x.place !== undefined && s.alert !== "backup_store:second-copy" ? x.place === placeOf(s.alert) : x.key === same(s.alert)));
     // What stays counts for both pages, and is as bad as either says.
     for (const s of own) { const t = twin(s); if (t) { t.told = true; if (s.level === "bad") t.level = "bad"; } }
     return own.filter((s) => !twin(s)).map((s) => Object.assign(s, { home: N, id: `${N.base}${s.key}` })).sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level));

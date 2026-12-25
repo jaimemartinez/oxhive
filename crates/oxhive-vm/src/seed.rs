@@ -329,8 +329,7 @@ impl Guest {
         if self.agent {
             user["package_update"] = json!(true);
             user["packages"] = json!(["qemu-guest-agent"]);
-            // Some distributions leave it stopped until the next start.
-            user["runcmd"] = json!(["systemctl start qemu-guest-agent || rc-service qemu-guest-agent start || true"]);
+            user["write_files"] = json!([{ "path": AGAIN, "permissions": "0755", "content": include_str!("guest-agent.sh") }]);
         }
         let network = match &self.cards {
             _ if !self.follows => self.only_the_first(vm),
@@ -355,6 +354,8 @@ impl Guest {
 // One folder, described twice: plain ISO 9660 and Joliet, which keeps the names as they are.
 // Both descriptions point to the same contents.
 
+/// cloud-init runs what is here at each start, after the packages.
+const AGAIN: &str = "/var/lib/cloud/scripts/per-boot/oxhive-guest-agent";
 const SECTOR: usize = 2048;
 
 /// Numbers are stored in both byte orders, one after the other.
@@ -513,6 +514,8 @@ mod tests {
         assert_eq!((&doc(2)["user"]["name"], &doc(2)["ssh_authorized_keys"][0]), (&json!("ana"), &json!(key(" ana@laptop"))));
         assert!(doc(2)["ssh_pwauth"].is_null(), "there is a key to log in with");
         assert_eq!(doc(2)["packages"], json!(["qemu-guest-agent"]), "unless told otherwise");
+        let again = &doc(2)["write_files"][0];
+        assert!(again["path"] == AGAIN && again["permissions"] == "0755" && again["content"].as_str().unwrap().starts_with("#!/bin/sh\n"));
         assert!(!disc.windows(8).any(|w| w == "s3cret-é".as_bytes().get(..8).unwrap()));
     }
 
