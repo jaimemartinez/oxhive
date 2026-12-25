@@ -1,0 +1,88 @@
+# Known limits
+
+What does not work, or works in a way that somebody would not expect. Those of each part are in its own page;
+those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
+
+- Each user has a role (viewer, operator or administrator) over everything or over a list of VMs. Roles of your
+  own and groups can be given over machines, tags, networks and storage locations, and the page says why somebody
+  can or cannot do something. People can create their own machines inside a project, up to its limits.
+  [How it works](ACCESS.md).
+  The key of the second factor is shown as text, without
+  a QR code.
+- Leaving a group at the provider is noticed the next time the person signs in: until then the open
+  session goes on, for as many hours as you set (12 at most). Signing out at the provider does not
+  end it either. Users created by the provider cannot make API tokens, which take a password.
+- Groups are read from the ID token only. Providers that leave them out when there are many (such as
+  Entra ID) need to be told to send only those of the application.
+- Login attempts are limited by address: behind a proxy, everyone shares the same limit.
+- The self-signed certificate lasts a bit over two years and is replaced a month before it ends:
+  the browser then warns again, and the new fingerprint is in the log.
+- The TPM of a machine is a file in its folder, and it is also in its backups: whoever has them can
+  open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. It travels
+  with the machine when it [moves to another node](MIGRATION.md#machines-with-a-tpm), off or running. The
+  TPM has no manufacturer certificate, so remote attestation does not work. If AppArmor confines
+  `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`. The package
+  adds the one for `/var/lib/oxhive` and takes it away when it is removed.
+- On Windows machines are not confined: whoever broke out of QEMU would have the permissions of the
+  user that runs Oxhive.
+- Windows has no driver for the network card: install it from the ISO of the VirtIO drivers.
+- On Windows, QEMU is controlled through a 127.0.0.1 port without a password, so other
+  programs on the same machine could control the VMs. Linux uses a private socket.
+- On Windows, VMs with legacy BIOS run without acceleration, because WHPX stops with it.
+  Use UEFI whenever you can.
+- Automatic start runs once per boot of the node, so restarting Oxhive never starts a VM you had
+  switched off. Windows does not count as a boot a shutdown with Fast Startup; a restart does.
+- The guest agent is never needed for anything. VMs started by an earlier version connect it the
+  next time that they are shut down and started, not when they restart from inside.
+- Snapshots cover the disks, not the memory or the configuration; the UEFI variables, only in
+  machines with a TPM, together with it. Going
+  back to one needs the VM stopped.
+- A backup or snapshot of a running VM is taken with the file systems of the guest at rest if it has
+  `qemu-guest-agent`. Without it, or if it does not answer, it is what a power cut would leave, and
+  it is marked as such: the guest recovers as it would after one. Databases may still need their own
+  copy. Tried with Ubuntu 24.04; not with Windows. A restored VM is always a new one and keeps the
+  network address it had, unless you ask for another. By default backups are not encrypted and are
+  stored next to the VMs: see above.
+- Storage locations are folders, or on Linux also LVM thin pools and ZFS datasets, which need
+  [a separate process with root](STORAGE.md#lvm-and-zfs-volumes). A VM whose drive fills up or fails
+  is paused until you fix it and resume it. Moving a disk of a running VM is refused if it has
+  snapshots. Tested on Windows and Linux, and with real servers of NFS, SMB, iSCSI and NVMe over TCP that were cut
+  off, all on one computer: not with two computers sharing a drive.
+  See [storage locations](STORAGE.md).
+- On Windows nothing stops another program or computer from opening a disk that is in use.
+- The second copy is made after each backup. In a folder nothing is ever deleted automatically,
+  because it may be shared with other servers: old copies are deleted by hand. A copy is only read
+  back when you ask for it.
+- Automatic backups are only deleted by themselves when they are known to be of a machine of this
+  server. Those of deleted machines stay until somebody deletes them, and those made before machines
+  had an identity, until an administrator says on the page whose they are. Every server that shares
+  a repository has to be updated: an older one still chooses by the number of the machine.
+- A test restore starts the last backup in a temporary VM without network and with at most 2 cores
+  and 4 GiB. "Started" means that an operating system took control and went on using its disks, not
+  that its services work. It is off by default and always uses the first repository.
+- While a VM is being backed up, a write may wait for up to 10 seconds for the old contents to
+  be set aside; beyond that, the backup fails, saying so, and the VM goes on without losing anything. That needs free space in the
+  data folder, at most what the guest overwrites meanwhile.
+- Only a stopped VM can be copied, without its snapshots or published ports. A linked VM needs its
+  template, which cannot change meanwhile; its backups are complete and restore without it.
+- Backing up a running linked VM reads the whole disk, even the empty parts.
+- The initial configuration needs cloud-init in the guest. Its password is stored only as a hash,
+  which is also in the backups, and cloud-init lets whoever is root in the guest read it.
+- An imported system keeps the drivers it had: if it does not start, try the other firmware. The
+  checksums of an OVA are not checked.
+- A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM
+  both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
+- On a node that is itself a virtual machine, a reset in the first moments of a VM can leave its
+  firmware stuck, or stopped by an internal error of KVM, and another reset did not help. It was seen
+  in half of the tries (7 of 14) on one kind of processor, Intel Xeon 6975P-C, and in none of 42 on others.
+- From the interface of another node it is not possible to handle users, API tokens or paired nodes, nor to
+  create an encrypted repository of backups. Users limited to some VMs do not see other nodes.
+- Virtual networks carry IPv6 only where they are told to, and VXLAN tunnels between nodes are not encrypted.
+  [Networks between paired nodes](NETWORKS.md) are, and have one definition for all of them; the
+  rest are of each node, with their groups and rules.
+- Somebody who manages some VMs through the access of their user, and not through a role, can connect
+  them to any network.
+- The screen of a machine shows one monitor. A film in a window is fluid; full screen video is not
+  what it is made for. See [docs/SCREEN.md](SCREEN.md).
+- Windows costs the node much less in a machine prepared for it, which is chosen in the settings of those
+  that already existed. See [docs/WINDOWS.md](WINDOWS.md).
