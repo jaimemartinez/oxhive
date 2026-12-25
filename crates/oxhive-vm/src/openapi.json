@@ -732,13 +732,6 @@
         ],
         "type": "object"
       },
-      "Disks": {
-        "enum": [
-          "stay",
-          "copy"
-        ],
-        "type": "string"
-      },
       "Edit": {
         "properties": {
           "accept_risk": {
@@ -995,15 +988,6 @@
         ],
         "type": "object"
       },
-      "Importance": {
-        "description": "What a machine is for.",
-        "enum": [
-          "critical",
-          "normal",
-          "background"
-        ],
-        "type": "string"
-      },
       "Input": {
         "oneOf": [
           {
@@ -1070,21 +1054,6 @@
           }
         ]
       },
-      "Inside": {
-        "properties": {
-          "places": {
-            "description": "`host:port` each one, as in the address.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "places"
-        ],
-        "type": "object"
-      },
       "Keep": {
         "description": "How many good backups stay: the newest ones, and the newest of each of the last days, weeks, months and years that have one. A backup stays if any of them wants it.",
         "properties": {
@@ -1129,17 +1098,6 @@
             ]
           }
         },
-        "type": "object"
-      },
-      "LookAt": {
-        "properties": {
-          "url": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "url"
-        ],
         "type": "object"
       },
       "Maintain": {
@@ -1377,39 +1335,6 @@
         },
         "required": [
           "size_gib"
-        ],
-        "type": "object"
-      },
-      "NewDownload": {
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "sum": {
-            "description": "The SHA-256 or SHA-512 that its author published.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "sums": {
-            "description": "Or the address of the list that has it.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "unchecked": {
-            "description": "Without any of them, it has to be said.",
-            "type": "boolean"
-          },
-          "url": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "url",
-          "name"
         ],
         "type": "object"
       },
@@ -1691,6 +1616,56 @@
         ],
         "type": "object"
       },
+      "NewReplicated": {
+        "description": "A location kept in several nodes. Each of them gets the same, except for what it provides.",
+        "properties": {
+          "capacity_mib": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failures": {
+            "description": "How many nodes can fail without stopping the disks that do not say otherwise.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Random, chosen by whoever creates it.",
+            "type": "string"
+          },
+          "location": {
+            "description": "Where this node keeps its part: one of its locations that is a folder, or null for the data folder. Only counts when it joins, like the space, which it needs then.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/ReplicatedNode"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "rev": {
+            "description": "Grows with each change of its nodes.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "rev",
+          "members",
+          "failures"
+        ],
+        "type": "object"
+      },
       "NewRepository": {
         "description": "To create an encrypted repository where there is none. The recovery key is given only in the reply to the first request, and nothing is created until the second one brings it back.",
         "properties": {
@@ -1722,30 +1697,6 @@
         },
         "required": [
           "permissions"
-        ],
-        "type": "object"
-      },
-      "NewRollout": {
-        "properties": {
-          "maintenance": {
-            "description": "Empty each one first, where there is high availability.",
-            "type": "boolean"
-          },
-          "nodes": {
-            "description": "The fingerprints of the others, in order. This node is always the last one.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "version": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "version",
-          "nodes",
-          "maintenance"
         ],
         "type": "object"
       },
@@ -1925,19 +1876,6 @@
         },
         "type": "object"
       },
-      "Opening": {
-        "properties": {
-          "port": {
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "port"
-        ],
-        "type": "object"
-      },
       "Over": {
         "description": "What a role is given over.",
         "oneOf": [
@@ -2043,24 +1981,6 @@
         ],
         "type": "object"
       },
-      "Package": {
-        "properties": {
-          "signature": {
-            "description": "The text of its .minisig file.",
-            "type": "string"
-          },
-          "size": {
-            "description": "Its bytes, to know that it arrived whole.",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "size",
-          "signature"
-        ],
-        "type": "object"
-      },
       "Password": {
         "properties": {
           "password": {
@@ -2113,7 +2033,6 @@
           "vm-start-anyway",
           "vm-clone",
           "vm-migrate",
-          "vm-priority",
           "vm-create",
           "vm-restore",
           "network-use",
@@ -2126,7 +2045,6 @@
           "storage-manage",
           "networks-manage",
           "availability-manage",
-          "logs-view",
           "audit-view"
         ],
         "type": "string"
@@ -2489,6 +2407,44 @@
         ],
         "type": "object"
       },
+      "ReplicatedNode": {
+        "properties": {
+          "address": {
+            "description": "Where its store listens, as host:port.",
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "description": "The rack, room or building that would fail with it. The copies of a disk go to different ones.",
+            "type": "string"
+          },
+          "replaced": {
+            "description": "It takes the place of another one, whose data it does not have.",
+            "type": "boolean"
+          },
+          "slot": {
+            "description": "Its number in the location, from 1 to 255.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "witness": {
+            "description": "It votes but keeps no data.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "slot",
+          "fingerprint",
+          "name",
+          "address"
+        ],
+        "type": "object"
+      },
       "Reread": {
         "properties": {
           "vm": {
@@ -2511,34 +2467,6 @@
         },
         "required": [
           "size_gib"
-        ],
-        "type": "object"
-      },
-      "Resources": {
-        "description": "What a machine gets of its node when others want the same. It changes at any time, also while it runs.",
-        "properties": {
-          "cpu_limit": {
-            "description": "The most processor that it may use even if there is more free: 100 is one core of the node. Null without limit.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "cpu_share": {
-            "description": "Its share of the processor for each core, in percent of what a normal machine gets. Null for the one of its importance.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "importance": {
-            "$ref": "#/components/schemas/Importance"
-          }
-        },
-        "required": [
-          "importance"
         ],
         "type": "object"
       },
@@ -2580,17 +2508,6 @@
             "type": "boolean"
           }
         },
-        "type": "object"
-      },
-      "ReturnTo": {
-        "properties": {
-          "version": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "version"
-        ],
         "type": "object"
       },
       "Role": {
@@ -2691,61 +2608,6 @@
         },
         "type": "object"
       },
-      "Search": {
-        "properties": {
-          "after": {
-            "description": "Not older than this, to follow what is new.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "before": {
-            "description": "Older than this, in Unix milliseconds.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "limit": {
-            "description": "How many, up to 1000.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "problems": {
-            "description": "Only warnings and errors.",
-            "type": "boolean"
-          },
-          "q": {
-            "description": "Every word has to be there, in any order.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "source": {
-            "description": "Only this one; without it, all.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "vm": {
-            "description": "Only what is about this machine.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
       "Security": {
         "properties": {
           "secure_boot": {
@@ -2827,7 +2689,7 @@
         "type": "object"
       },
       "Settings": {
-        "description": "The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`, `note` and `resources`, at any time).",
+        "description": "The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).",
         "properties": {
           "arch": {
             "anyOf": [
@@ -2882,17 +2744,6 @@
           "note": {
             "description": "What whoever looks after it should know.",
             "type": "string"
-          },
-          "resources": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Resources"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own."
           },
           "screen": {
             "$ref": "#/components/schemas/Seen"
@@ -3046,21 +2897,6 @@
         ],
         "type": "string"
       },
-      "StartUpdate": {
-        "properties": {
-          "no_return": {
-            "description": "It is known that there is no way back, because the format of the data changes.",
-            "type": "boolean"
-          },
-          "version": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "version"
-        ],
-        "type": "object"
-      },
       "System": {
         "description": "What system it carries, as far as its virtual processor has to know.",
         "enum": [
@@ -3071,16 +2907,6 @@
       },
       "Target": {
         "properties": {
-          "disks": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Disks"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "location": {
             "type": [
               "string",
@@ -3175,17 +3001,6 @@
       },
       "Trip": {
         "properties": {
-          "disks": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Disks"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Whether its disks are copied. If not said, they stay where they are if the target sees them too."
-          },
           "limit_mib": {
             "description": "MiB per second; without limit by default.",
             "minimum": 0,
@@ -3201,24 +3016,12 @@
               "null"
             ]
           },
-          "never_slow": {
-            "description": "Without slowing the machine down if it changes faster than it is copied: it gives up instead.",
-            "type": "boolean"
-          },
           "node": {
             "description": "Fingerprint of the target.",
             "type": "string"
           },
           "patience_secs": {
             "description": "Seconds without getting closer to the end before giving up.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "pause_ms": {
-            "description": "The machine is only stopped if it is expected to be for less than these ms; 300 by default.",
             "minimum": 0,
             "type": [
               "integer",
@@ -6986,202 +6789,6 @@
         ]
       }
     },
-    "/downloads": {
-      "get": {
-        "description": "Needs: Administrator of all",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem`",
-        "tags": [
-          "Images"
-        ]
-      },
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NewDownload"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/inside": {
-      "put": {
-        "description": "Needs: Administrator, only from the browser",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Inside"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The places of the inner network, as `host:port`, from which images may be downloaded",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/look": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LookAt"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/{name}": {
-      "delete": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Cancel a download, or forget it. A file that is whole stays",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/downloads/{name}/resume": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Task"
-                }
-              }
-            },
-            "description": "Under way: ask for the task"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Go on with a download that stopped",
-        "tags": [
-          "Images"
-        ]
-      }
-    },
-    "/drives": {
-      "get": {
-        "description": "Needs: Viewer of all",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The drives of the node and how they are, with the reason when it is not known",
-        "tags": [
-          "The node"
-        ]
-      }
-    },
     "/fleet": {
       "get": {
         "description": "Needs: Viewer of all. Not from another node",
@@ -7721,119 +7328,6 @@
         "summary": "Log out",
         "tags": [
           "Users and accounts"
-        ]
-      }
-    },
-    "/logs": {
-      "get": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "description": "Only this one; without it, all.",
-            "in": "query",
-            "name": "source",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Only what is about this machine.",
-            "in": "query",
-            "name": "vm",
-            "required": false,
-            "schema": {
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          {
-            "description": "Every word has to be there, in any order.",
-            "in": "query",
-            "name": "q",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Only warnings and errors.",
-            "in": "query",
-            "name": "problems",
-            "required": false,
-            "schema": {
-              "type": "boolean"
-            }
-          },
-          {
-            "description": "Older than this, in Unix milliseconds.",
-            "in": "query",
-            "name": "before",
-            "required": false,
-            "schema": {
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          {
-            "description": "Not older than this, to follow what is new.",
-            "in": "query",
-            "name": "after",
-            "required": false,
-            "schema": {
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          {
-            "description": "How many, up to 1000.",
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "minimum": 0,
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read",
-        "tags": [
-          "The node"
-        ]
-      }
-    },
-    "/logs/report": {
-      "get": {
-        "description": "Needs: Administrator of all",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "A text with the state and the logs of the node to send to somebody, without passwords, names or addresses",
-        "tags": [
-          "The node"
         ]
       }
     },
@@ -8462,48 +7956,6 @@
         ]
       }
     },
-    "/nodes/listen": {
-      "delete": {
-        "description": "Needs: Administrator, only from the browser",
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Stop letting other nodes reach this one",
-        "tags": [
-          "Other nodes"
-        ]
-      },
-      "put": {
-        "description": "Needs: Administrator, only from the browser",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Opening"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Let paired nodes reach this one at port `port`",
-        "tags": [
-          "Other nodes"
-        ]
-      }
-    },
     "/nodes/{fingerprint}": {
       "delete": {
         "description": "Needs: Administrator, only from the browser",
@@ -9117,6 +8569,136 @@
         ]
       }
     },
+    "/storage/replicated": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The locations kept in several nodes: how each node and each disk is, in words, and what is left of a rebuild",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewReplicated"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Join the replicated location `name`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/storage/replicated/{name}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Leave the replicated location `name`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/storage/replicated/{name}/disks/{volume}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "volume",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete disk `volume` from the replicated location `name`, on every node",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
     "/storage/{name}": {
       "delete": {
         "description": "Needs: Administrator of all",
@@ -9242,188 +8824,6 @@
           }
         },
         "summary": "A task: `state` is `running`, `ok` or `error`, and then `message` says why",
-        "tags": [
-          "The node"
-        ]
-      }
-    },
-    "/updates": {
-      "get": {
-        "description": "Needs: Administrator of all",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "The installed version of Oxhive, the one that is ready and the last update, step by step",
-        "tags": [
-          "The node"
-        ]
-      }
-    },
-    "/updates/back": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReturnTo"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Return to the version before",
-        "tags": [
-          "The node"
-        ]
-      }
-    },
-    "/updates/nodes": {
-      "delete": {
-        "description": "Needs: Administrator of all. Not from another node",
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Stop after the node that is being updated",
-        "tags": [
-          "The node"
-        ]
-      },
-      "post": {
-        "description": "Needs: Administrator of all. Not from another node",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NewRollout"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Update several nodes to the version that was uploaded here, one after another and this one last. It stops at the first problem",
-        "tags": [
-          "The node"
-        ]
-      }
-    },
-    "/updates/package": {
-      "delete": {
-        "description": "Needs: Administrator of all",
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Discard the package that was uploaded",
-        "tags": [
-          "The node"
-        ]
-      },
-      "put": {
-        "description": "Needs: Administrator of all",
-        "parameters": [
-          {
-            "description": "Its bytes, to know that it arrived whole.",
-            "in": "query",
-            "name": "size",
-            "required": true,
-            "schema": {
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          {
-            "description": "The text of its .minisig file.",
-            "in": "query",
-            "name": "signature",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/octet-stream": {}
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Upload a package (.deb) of Oxhive as the body. `size` is its bytes, and `signature` the text of its .minisig file",
-        "tags": [
-          "The node"
-        ]
-      }
-    },
-    "/updates/start": {
-      "post": {
-        "description": "Needs: Administrator of all",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StartUpdate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Done"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "summary": "Change to the version that was uploaded. It answers before it begins, and the server restarts meanwhile",
         "tags": [
           "The node"
         ]

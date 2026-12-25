@@ -4,6 +4,7 @@ import { api, ask, attempt, btn, bytes, date, field, h, icon, openDialog, pct, p
 import { everywhere, limitTo } from "./users.js";
 import { actions } from "./machines.js";
 import { copyText } from "./steps.js";
+import { keeping, replicatedPanel } from "./replicated.js";
 import { menuButton, meter, table } from "./widgets.js";
 
 const DATA = "Data folder";
@@ -13,7 +14,7 @@ export async function loadStorage(N) {
   const all = await api(`${N.base}/storage`, N.base ? { signal: AbortSignal.timeout(20000) } : {});
   const name = (n) => n === null || typeof n === "string";
   if (!Array.isArray(all) || !all.every((l) => l && name(l.name))) throw new Error(`${N.name} sent an answer that is not understood`);
-  N.storage = all.map((l) => ({ ...l, warnings: Array.isArray(l.warnings) ? l.warnings.map(String) : [], unused: Array.isArray(l.unused) ? l.unused.filter((v) => typeof v?.name === "string") : [] }));
+  N.storage = all.map((l) => ({ ...l, choices: Array.isArray(l.several?.choices) ? l.several.choices : [], warnings: Array.isArray(l.warnings) ? l.warnings.map(String) : [], unused: Array.isArray(l.unused) ? l.unused.filter((v) => typeof v?.name === "string") : [] }));
 }
 /** Before offering the locations of a node: they are its own, never those of this one. */
 export async function readyStorage(N) {
@@ -25,10 +26,17 @@ export async function readyStorage(N) {
   }
 }
 const title = (name) => name ?? DATA;
+/** The first moments of a replicated one. */
+const JOINING = "Connecting its nodes";
+/** The worst first: a location whose disks stopped does not only need attention. */
+const stateOf = (l) => (l.problem ? ["failed", "Not available"] : l.several?.health === "stopped" ? ["failed", "Disks stopped"] : l.several?.health === "at_risk" ? ["failed", "Disks at risk"]
+  : l.warnings.length ? ["warn", "Needs attention"] : l.several?.connecting ? ["busy", JOINING] : ["running", "Ready"]);
+/** The nodes of a replicated one that do not answer have their own sign. */
+const told = (l) => l.warnings.filter((w) => !l.several?.away?.some((n) => w.startsWith(`${n} `)));
 export function storageSigns(N) {
   const act = { label: "Open storage", href: `${N.link}/storage` };
   return N.storage.flatMap((l) => (l.problem ? [{ key: `storage:${l.name}`, place: l.name ?? "", level: "bad", path: "/storage", title: `The storage ${title(l.name)} is not available`, detail: l.problem, act }]
-    : l.warnings.map((w, i) => ({ key: `storage:${l.name}:${i}`, level: "warn", path: "/storage", title: `The storage ${title(l.name)} needs attention`, detail: w, ...(/free|fill|space/i.test(w) ? { place: l.name ?? "", act: { label: "Free space…", run: () => freeSpace(N, l.name) }, also: act } : { act }) }))));
+    : told(l).map((w, i) => ({ key: `storage:${l.name}:${i}`, level: "warn", path: "/storage", title: `The storage ${title(l.name)} needs attention`, detail: w, ...(/free|fill|space/i.test(w) ? { place: l.name ?? "", act: { label: "Free space…", run: () => freeSpace(N, l.name) }, also: act } : { act }) }))));
 }
 const where = (d) => d.place?.location ?? "";
 /** For a machine that QEMU paused because its disk could not be written. */
@@ -61,8 +69,11 @@ export function freeSpace(N, name = null) {
 
 /** `extra` are choices to put first. Without other locations there is nothing to choose. */
 export function locationField(N, value = "", { label = "Location", name = "location", extra = [] } = {}) {
-  const free = (l) => (!l.ready ? ", not available" : l.free === undefined ? "" : `, ${bytes(l.free)} free`);
-  const el = select(label, name, [...extra, ...N.storage.map((l) => [l.name ?? "", title(l.name) + free(l)])], value);
+  const free = (l) => (!l.ready ? ", not available" : l.several?.health === "stopped" ? ", its disks are stopped" : l.several?.health === "at_risk" ? ", its disks are at risk" : l.free === undefined ? "" : `, ${bytes(l.free)} free`);
+  const el = select(label, name, [...extra, ...N.storage.flatMap((l) => (l.choices?.length ? l.choices.map((c) => [`${l.name}:${c.copies}/${c.failures}`, `${l.name}, ${keeping(c)}${free(l)}`]) : [[l.name ?? "", title(l.name) + free(l)]]))], value);
+  const list = el.querySelector("select");
+  // A replicated one is there once for each way of keeping the copies.
+  if (list.selectedIndex < 0) list.value = [...list.options].find((o) => o.value.startsWith(`${value}:`))?.value ?? "";
   el.hidden = N.storage.length < 2 && !extra.length;
   return el;
 }
@@ -84,7 +95,7 @@ export async function moveDisk(vm, i) {
   await readyStorage(N);
   const from = where(vm.disks[i]);
   const choice = locationField(N, N.storage.map((l) => l.name ?? "").find((n) => n !== from), { label: "Move to" });
-  choice.querySelector(`option[value="${CSS.escape(from)}"]`)?.remove();
+  if (choice.querySelectorAll("option").length > 1) choice.querySelector(`option[value="${CSS.escape(from)}"]`)?.remove();
   openDialog(`Move disk ${i} of ${vm.settings.name}`, [
     choice,
     h("p", { class: "muted" }, vm.status === "stopped" ? "The copy is read back and compared before the original is deleted. The machine cannot start meanwhile."
@@ -97,7 +108,7 @@ const share = (p) => (p.total ? Math.min(99, (p.done / p.total) * 100) : 0);
 export const diskMoveProgress = (vm, allowed) => h("p", { class: "use" }, `Moving a disk, ${pct(share(vm.disk_move))}`, meter(share(vm.disk_move), true),
   btn("Cancel", () => attempt(api(`${vm.url}/move/cancel`, { method: "POST" })), "plain", { disabled: !allowed }));
 
-const KIND = { lvm: "LVM", zfs: "ZFS" };
+const KIND = { lvm: "LVM", zfs: "ZFS", replicated: "Several nodes" };
 
 /** What is left in a pool of machines that are not here. */
 function unused(S, l) {
@@ -133,18 +144,19 @@ export async function addLocation(S) {
 }
 
 export function storagePage(S) {
+  const between = replicatedPanel(S);
   const notes = h("ul", { class: "notes" });
-  const menu = (l) => [{ label: "Free space…", icon: "disk", run: () => freeSpace(S, l.name) }, { label: "Copy the path", icon: "copy", run: () => copyText(l.path) },
+  const menu = (l) => [{ label: "Free space…", icon: "disk", run: () => freeSpace(S, l.name) }, l.path && { label: "Copy the path", icon: "copy", run: () => copyText(l.path) },
     (l.unused ?? []).length > 0 && { label: "Volumes without a machine…", icon: "log", run: () => unused(S, l) },
-    { label: "Remove…", icon: "trash", danger: true, why: l.name === null ? "The data folder is always there" : l.disks ? `${plural(l.disks, "disk")} of machines are there. Move them first` : !everywhere("administrator", "storage-manage") && "It needs an administrator",
+    { label: "Remove…", icon: "trash", danger: true, why: l.replicated ? "Leave it from the list of its nodes, below" : l.name === null ? "The data folder is always there" : l.disks ? `${plural(l.disks, "disk")} of machines are there. Move them first` : !everywhere("administrator", "storage-manage") && "It needs an administrator",
     run: () => ask(`Remove ${l.name}`, "Oxhive stops using this location. What is in it stays as it is.", "Remove", () => run(`${S.base}/storage/${encodeURIComponent(l.name)}`, { method: "DELETE" })) }].filter(Boolean);
   const used = (l) => (l.total ? ((l.total - l.free) / l.total) * 100 : 0);
   const list = table({
     label: "Locations", id: (l) => l.name ?? "",
     columns: [
       { id: "name", label: "Name", value: (l) => title(l.name) },
-      { id: "state", label: "State", value: (l) => (l.problem ? "Not available" : l.warnings.length ? "Needs attention" : "Ready"), cell: (l) => (l.problem ? state("failed", "Not available") : l.warnings.length ? state("warn", "Needs attention") : state("running", "Ready")) },
-      { id: "path", label: "Place", hide: "medium", value: (l) => l.path, sig: (l) => `${l.path} ${l.kind}`, cell: (l) => h("span", { class: "place" }, middle(l.path), l.kind && h("span", { class: "muted" }, KIND[l.kind] ?? l.kind)) },
+      { id: "state", label: "State", value: (l) => stateOf(l)[1], cell: (l) => state(...stateOf(l)) },
+      { id: "path", label: "Place", hide: "medium", value: (l) => l.path ?? l.several?.nodes.join(", ") ?? "", sig: (l) => `${l.path} ${l.kind} ${l.several?.nodes}`, cell: (l) => h("span", { class: "place" }, l.path ? middle(l.path) : l.several?.nodes.join(", "), l.kind && h("span", { class: "muted" }, KIND[l.kind] ?? l.kind)) },
       { id: "disks", label: "Disks", num: true, hide: "narrow", value: (l) => l.disks },
       { id: "written", label: "Stored", num: true, hide: "medium", value: (l) => l.written ?? -1, cell: (l) => (l.written === null ? "" : bytes(l.written)) },
       { id: "promised", label: "If disks fill up", num: true, hide: "medium", value: (l) => l.promised, sig: (l) => `${l.promised} ${l.missing_space >> 20}`,
@@ -156,13 +168,14 @@ export function storagePage(S) {
   });
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Storage"), h("p", { class: "muted" }, "Where the disks of the machines are. They take up space as they are written to, not all at once")),
-      h("div", { class: "tools" }, everywhere("administrator", "storage-manage") && btn([icon("plus"), "Add location"], () => attempt(addLocation(S)), "primary"))), notes, list.el],
+      h("div", { class: "tools" }, everywhere("administrator", "storage-manage") && btn([icon("plus"), "Add location"], () => attempt(addLocation(S)), "primary"))), notes, list.el, between.el],
     async update() {
       // Those of other servers are not a problem of this one.
       const left = (l) => { const n = (l.unused ?? []).filter((v) => v.ours).length; return n ? [`In ${title(l.name)} there ${n === 1 ? "is" : "are"} ${plural(n, "volume")} without a machine. Oxhive does not delete them by itself`] : []; };
-      const warnings = S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...l.warnings.map((w) => `${title(l.name)}: ${w}`), ...left(l)]));
+      const warnings = S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...(l.several ? [] : l.warnings).map((w) => `${title(l.name)}: ${w}`), ...left(l)]));
       if (notes.dataset.key !== warnings.join()) { notes.dataset.key = warnings.join(); notes.replaceChildren(...warnings.map((w) => h("li", { class: Array.isArray(w) && "bad" }, w))); }
       list.set(S.storage);
+      between.update();
     },
   };
 }

@@ -14,7 +14,6 @@ use super::template::RESERVE;
 use super::*;
 use crate::model::Place;
 use anyhow::ensure;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::Ordering;
 
@@ -45,14 +44,10 @@ impl Moving {
 /// Copies a file exactly, whatever is in it, and reads the copy back. Empty pieces are left as holes.
 /// `len` because a volume is larger than what is in it.
 fn copy_file(from: &Path, to: &Path, len: u64, busy: &Busy) -> anyhow::Result<()> {
-    let mut a = File::open(from)?;
-    let mut b = File::options();
-    b.read(true).write(true);
-    let mut b = if storage::is_volume(to) { b.open(to)? } else { b.create_new(true).open(to)? };
+    let mut a = storage::read_image(from)?;
+    let mut b = storage::write_image(to)?;
     busy.total.store(len * 2, Ordering::Relaxed);
-    if !storage::is_volume(to) {
-        b.set_len(len)?;
-    }
+    b.room(len)?;
     let (mut buf, mut other) = (vec![0; 16 * PIECE], vec![0; 16 * PIECE]);
     let mut pending = 0;
     let step = |done: u64| {
@@ -73,16 +68,14 @@ fn copy_file(from: &Path, to: &Path, len: u64, busy: &Busy) -> anyhow::Result<()
         }
         at += n as u64;
         if pending >= FLUSH_EVERY {
-            b.sync_data()?;
+            b.sync()?;
             pending = 0;
         }
         step(at)?;
     }
-    b.sync_all()?;
+    b.sync()?;
     storage::sync_folder(to)?;
-    // So that it is read from the drive, and not from what is still in memory.
-    #[cfg(target_os = "linux")]
-    let _ = rustix::fs::fadvise(&b, 0, None, rustix::fs::Advice::DontNeed);
+    b.forget();
     a.rewind()?;
     b.rewind()?;
     let mut at = 0;
@@ -94,7 +87,7 @@ fn copy_file(from: &Path, to: &Path, len: u64, busy: &Busy) -> anyhow::Result<()
         at += n as u64;
         step(len + at)?;
     }
-    ensure!(storage::is_volume(from) || a.metadata()?.len() == len, "the original changed during the copy: something else is using it");
+    ensure!(storage::is_fixed(from) || std::fs::metadata(from)?.len() == len, "the original changed during the copy: something else is using it");
     Ok(())
 }
 
@@ -199,6 +192,9 @@ impl Manager {
         }
         // The path to the disk it is made from may be another one from here.
         let Some(base) = storage::made_from(source).await? else { return Ok(()) };
+        if storage::is_replicated(target) {
+            return Err(Error::conflict("This disk depends on its template, and one kept in several nodes cannot. Move it while the machine runs, which makes it complete"));
+        }
         let name = self.base_name(&base, target);
         let args = ["rebase", "-u", "-f", "qcow2", "-F", "qcow2", "-b", &name].map(AsRef::<std::ffi::OsStr>::as_ref);
         qemu::img(&self.tools, args.into_iter().chain([target.as_os_str()])).await?;
@@ -248,9 +244,11 @@ impl Manager {
         if !disk.snapshots.is_empty() {
             return Err(Error::conflict("This disk has snapshots, which can only be moved with the machine stopped: shut it down or delete them"));
         }
-        let base = storage::made_from(source).await?;
+        // One in several nodes has everything in it.
+        let base = storage::made_from(source).await?.filter(|_| !storage::is_replicated(&new.path));
         let name = base.as_ref().map(|b| self.base_name(b, &new.path));
         self.create_image(&new.path, Some(disk.size), name.as_deref()).await?;
+        self.open_one(&new.path).await?;
         let direct = self.drive(index, new.path.clone()).await?.direct;
         let m = Moving {
             disk: index,
@@ -261,18 +259,21 @@ impl Manager {
         };
         write_atomic(&self.journal(id), &serde_json::to_vec(&m)?)?;
         // A confined QEMU cannot open what was not there when it started.
-        let file = if cfg!(target_os = "linux") {
+        let file = if storage::is_replicated(&new.path) {
+            storage::file_of(&new.path, self.session_of(&new.path).as_deref())
+        } else if cfg!(target_os = "linux") {
             e.qmp("add-fd", Some(json!({ "opaque": m.new_node, "file": new.path, "direct": direct }))).await?["filename"].take()
         } else {
             json!(new.path)
         };
+        let file = if file.is_object() { file } else { json!({ "driver": storage::file_of(&new.path, None)["driver"], "filename": file }) };
         let mut disk = json!({
             "driver": "qcow2", "node-name": m.new_node, "discard": "unmap", "cache": { "direct": direct, "no-flush": false },
-            "file": { "driver": storage::driver_of(&new.path), "filename": file },
+            "file": file,
         });
         if let Some(b) = &base {
             // The name it has inside starts from its folder, which QEMU is not told.
-            disk["backing"] = json!({ "driver": "qcow2", "file": { "driver": storage::driver_of(b), "filename": b } });
+            disk["backing"] = json!({ "driver": "qcow2", "file": storage::file_of(b, None) });
         }
         e.qmp("blockdev-add", Some(disk)).await?;
         e.qmp("blockdev-mirror", Some(json!({
@@ -408,10 +409,11 @@ impl Manager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::backup::tests::Lab;
     use super::super::storage::tests::{Drives, message};
     use super::*;
+    use std::fs::File;
 
     const A: Option<&str> = Some("a");
 
@@ -421,7 +423,7 @@ mod tests {
         }
 
         /// Fails unless the disk of the machine, stopped, holds each value in the MiB that it says.
-        async fn holds(&self, disk: usize, wanted: &[(usize, u8)]) {
+        pub async fn holds(&self, disk: usize, wanted: &[(usize, u8)]) {
             let raw = self.root.0.join("contents.raw");
             let file = self.file(&self.lab.0, disk);
             qemu::img(&self.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
@@ -715,11 +717,11 @@ mod tests {
         }
     }
 
-    const SECTORS: u32 = 6000;
+    pub const SECTORS: u32 = 6000;
 
     /// A real guest, in the boot sector of the first disk: it fills each one of the next
     /// `SECTORS` with its own number.
-    async fn install_guest(d: &Drives) {
+    pub async fn install_guest(d: &Drives) {
         #[rustfmt::skip]
         let mut boot = vec![
             0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c, // segments and stack to zero
@@ -777,7 +779,7 @@ mod tests {
     }
 
     /// Waits until the guest has written this much.
-    async fn until_written(m: &Manager, sectors: u32) {
+    pub async fn until_written(m: &Manager, sectors: u32) {
         let deadline = Instant::now() + Duration::from_secs(180);
         while writes(m).await < sectors.into() {
             assert!(Instant::now() < deadline, "it does not go on: {}", writes(m).await);
@@ -786,13 +788,13 @@ mod tests {
     }
 
     /// With the machine stopped: nothing the guest wrote is missing.
-    async fn check_guest(d: &Drives) {
+    pub async fn check_guest(d: &Drives, sectors: u32) {
         let raw = d.root.0.join("boot.raw");
         qemu::img(&d.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), d.file(&d.lab.0, 0).as_os_str(), raw.as_os_str()]).await.unwrap();
-        let mut start = vec![0; (SECTORS as usize + 1) * 512];
+        let mut start = vec![0; (sectors as usize + 1) * 512];
         File::open(&raw).unwrap().read_exact(&mut start).unwrap();
         std::fs::remove_file(raw).unwrap();
-        for n in 1..=SECTORS {
+        for n in 1..=sectors {
             let at = n as usize * 512;
             assert!(start[at..at + 512].chunks(4).all(|c| c == n.to_le_bytes()), "sector {n} is wrong");
         }
@@ -815,7 +817,7 @@ mod tests {
         until_written(&m, SECTORS).await;
         d.one_file(0, false).await;
         m.stop(100).await.unwrap();
-        check_guest(&d).await;
+        check_guest(&d, SECTORS).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -850,6 +852,6 @@ mod tests {
         assert_eq!((view()["status"].as_str(), &view()["problem"]), (Some("running"), &Value::Null));
         until_written(&m, SECTORS).await;
         m.stop(100).await.unwrap();
-        check_guest(&d).await;
+        check_guest(&d, SECTORS).await;
     }
 }

@@ -36,6 +36,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /metrics", "What is known now of the node and the machines, in the text format of Prometheus"),
     ("GET /networks/shared", "The networks that span several nodes, and how this one is connected to the others"),
     ("GET /storage/pools", "The LVM and ZFS pools that the administrator of the node allows, for a new location"),
+    ("GET /storage/replicated", "The locations kept in several nodes: how each node and each disk is, in words, and what is left of a rebuild"),
     ("GET /node/metrics", "The use of the node over a time: average and highest of each point, null if it was not measured"),
     ("GET /vms/{id}/metrics", "The use of the machine over a time: average and highest of each point, null if it was not measured"),
     ("GET /openapi.json", "This API, described in OpenAPI 3.1"),
@@ -47,16 +48,6 @@ const ABOUT: &[(&str, &str)] = &[
     ("POST /networks/explain", "Whether a machine may reach another one, and why"),
     ("GET /networks/talks", "Who talks to whom, and how much. It is counted from the first question until a minute after the last one"),
     ("GET /modules", "The modules, as the supervisor sees them"),
-    ("GET /drives", "The drives of the node and how they are, with the reason when it is not known"),
-    ("GET /logs", "The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read"),
-    ("GET /logs/report", "A text with the state and the logs of the node to send to somebody, without passwords, names or addresses"),
-    ("GET /updates", "The installed version of Oxhive, the one that is ready and the last update, step by step"),
-    ("PUT /updates/package", "Upload a package (.deb) of Oxhive as the body. `size` is its bytes, and `signature` the text of its .minisig file"),
-    ("DELETE /updates/package", "Discard the package that was uploaded"),
-    ("POST /updates/start", "Change to the version that was uploaded. It answers before it begins, and the server restarts meanwhile"),
-    ("POST /updates/back", "Return to the version before"),
-    ("POST /updates/nodes", "Update several nodes to the version that was uploaded here, one after another and this one last. It stops at the first problem"),
-    ("DELETE /updates/nodes", "Stop after the node that is being updated"),
     ("GET /https", "The HTTPS certificate of the node and, if an authority gives it, when it is asked for again and why it failed. Null without HTTPS"),
     ("POST /https/renew", "Ask the authority now, if the certificate is due"),
     ("GET /alerts", "The alerts under way, the silences and the destinations"),
@@ -98,12 +89,6 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /backups/{backup}/trial/screen", "The screen of the test of a backup, as a PNG image"),
     ("GET /sites", "The other sites whose copies are here, their machines, the plans to go on here and how the last ones went"),
     ("GET /isos", "The ISO images"),
-    ("GET /downloads", "The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem`"),
-    ("POST /downloads", "Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true"),
-    ("POST /downloads/look", "What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself"),
-    ("PUT /downloads/inside", "The places of the inner network, as `host:port`, from which images may be downloaded"),
-    ("DELETE /downloads/{name}", "Cancel a download, or forget it. A file that is whole stays"),
-    ("POST /downloads/{name}/resume", "Go on with a download that stopped"),
     ("GET /containers", "The containers: `state` is `ok` and `data` has them, `absent` if the module is not on this node, or `error` with a `message`"),
     ("GET /containers/status", "Whether containers can run on this node and, if not, why; the free space and the download under way"),
     ("GET /containers/images", "The images on this node, and the containers made from each"),
@@ -128,9 +113,9 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Containers", &["/containers"]),
     ("Backups", &["/backups"]),
     ("Other sites", &["/sites", "/plans"]),
-    ("Images", &["/isos", "/imports", "/downloads"]),
+    ("Images", &["/isos", "/imports"]),
     ("Storage and networks", &["/storage", "/networks"]),
-    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
+    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/https", "/cluster", "/ha", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
     ("Capacity and costs", &["/advice"]),
     ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
@@ -357,8 +342,7 @@ impl Code {
     /// The routes behind `authorize`, with what their handlers take and answer.
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
-        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("advice.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

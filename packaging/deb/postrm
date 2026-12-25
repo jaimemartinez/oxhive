@@ -5,21 +5,10 @@ if [ -d /run/systemd/system ]; then
     systemctl --system daemon-reload >/dev/null || true
 fi
 
-if [ "$1" = remove ] || [ "$1" = purge ]; then
-    if grep -qs "# Oxhive$" /etc/apparmor.d/local/usr.bin.swtpm; then
-        sed -i '/# Oxhive$/d' /etc/apparmor.d/local/usr.bin.swtpm
-        if [ ! -e /etc/apparmor.d/usr.bin.swtpm ]; then
-            [ -s /etc/apparmor.d/local/usr.bin.swtpm ] || rm -f /etc/apparmor.d/local/usr.bin.swtpm
-        elif command -v aa-enabled >/dev/null && aa-enabled --quiet; then
-            apparmor_parser -r -T -W /etc/apparmor.d/usr.bin.swtpm || true
-        fi
-    fi
-fi
-
 if [ "$1" = purge ]; then
     if command -v deb-systemd-helper >/dev/null; then
-        deb-systemd-helper purge oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-update.service oxhive-volumes.service oxhive-box.service >/dev/null || true
-        deb-systemd-helper unmask oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-update.service oxhive-volumes.service oxhive-box.service >/dev/null || true
+        deb-systemd-helper purge oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-store.service oxhive-box.service >/dev/null || true
+        deb-systemd-helper unmask oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-store.service oxhive-box.service >/dev/null || true
     fi
     if [ -e /var/lib/oxhive-box ]; then
         echo "The containers and their volumes are still in /var/lib/oxhive-box."

@@ -17,6 +17,10 @@ opt-level = 2
 # Its tests simulate thousands of clusters.
 [profile.dev.package.oxhive-ha]
 opt-level = 2
+[profile.dev.package.oxhive-store]
+opt-level = 2
+[profile.dev.package.blake3]
+opt-level = 3
 [profile.dev.package.oxhive-placement]
 opt-level = 2
 [profile.dev.package.serde_json]

@@ -40,7 +40,6 @@ pub enum Permission {
     VmStartAnyway,
     VmClone,
     VmMigrate,
-    VmPriority,
     VmCreate,
     VmRestore,
     NetworkUse,
@@ -53,7 +52,6 @@ pub enum Permission {
     StorageManage,
     NetworksManage,
     AvailabilityManage,
-    LogsView,
     AuditView,
 }
 use Permission::*;
@@ -123,8 +121,6 @@ pub const CATALOGUE: &[About] = &[
     About { permission: VmMigrate, of: Of::Node, least: Administrator, text: "Move machines to other nodes", routes: &[
         ("POST", "/vms/{id}/migrate"), ("POST", "/vms/{id}/migrate/check"), ("POST", "/vms/{id}/migrate/cancel"), ("POST", "/moves/{id}/decide"),
     ] },
-    // What one machine gets, the others do not: it is not up to whoever has only that one.
-    About { permission: VmPriority, of: Of::Node, least: Administrator, text: "Decide what each machine gets of the node: its importance and its limits", routes: &[] },
     About { permission: VmCreate, of: Of::Node, least: Administrator, text: "Create machines and containers, and import machines", routes: &[("POST", "/vms"), ("POST", "/imports/{name}"), ("POST", "/containers")] },
     About { permission: VmRestore, of: Of::Node, least: Operator, text: "Restore backups as new machines, and test them", routes: &[
         ("POST", "/backups/{backup}/restore"), ("POST", "/backups/{backup}/run"), ("POST", "/backups/{backup}/trial"), ("POST", "/backups/{backup}/trial/cancel"), ("POST", "/backups/copy/{backup}/restore"),
@@ -132,7 +128,7 @@ pub const CATALOGUE: &[About] = &[
     About { permission: NetworkUse, of: Of::Network, least: Administrator, text: "Connect machines to a network", routes: &[] },
     About { permission: StorageUse, of: Of::Location, least: Administrator, text: "Put disks in a storage location", routes: &[] },
     About { permission: NodeView, of: Of::Node, least: Viewer, text: "See the node, its alerts, its costs and every machine", routes: &[
-        ("GET", "/node/metrics"), ("GET", "/cluster"), ("GET", "/ha"), ("POST", "/networks/explain"), ("GET", "/networks/talks"), ("GET", "/networks/shared"), ("GET", "/modules"), ("GET", "/drives"), ("GET", "/alerts"),
+        ("GET", "/node/metrics"), ("GET", "/cluster"), ("GET", "/ha"), ("POST", "/networks/explain"), ("GET", "/networks/talks"), ("GET", "/networks/shared"), ("GET", "/storage/replicated"), ("GET", "/modules"), ("GET", "/alerts"),
         ("GET", "/containers/status"), ("GET", "/containers/images"), ("GET", "/containers/volumes"), ("GET", "/nodes"), ("GET", "/backups/copy"), ("GET", "/advice"), ("GET", "/advice/costs"), ("GET", "/advice/report"), ("POST", "/advice/what-if"),
     ] },
     About { permission: AlertsHandle, of: Of::Node, least: Operator, text: "Accept and silence alerts, and put away advice", routes: &[
@@ -145,7 +141,6 @@ pub const CATALOGUE: &[About] = &[
     ] },
     About { permission: ImagesManage, of: Of::Node, least: Administrator, text: "Upload, download and delete images", routes: &[
         ("PUT", "/isos/{name}"), ("DELETE", "/isos/{name}"), ("GET", "/imports"), ("PUT", "/imports/{name}"), ("DELETE", "/imports/{name}"), ("POST", "/imports/{name}/cancel"),
-        ("GET", "/downloads"), ("POST", "/downloads"), ("POST", "/downloads/look"), ("DELETE", "/downloads/{name}"), ("POST", "/downloads/{name}/resume"),
         ("GET", "/containers/systems"), ("POST", "/containers/images"), ("POST", "/containers/images/cancel"), ("DELETE", "/containers/images/{image}"),
     ] },
     About { permission: StorageManage, of: Of::Node, least: Administrator, text: "Add and remove storage locations, and volumes of containers", routes: &[
@@ -160,8 +155,6 @@ pub const CATALOGUE: &[About] = &[
         ("PUT", "/cluster/nodes/{id}/maintenance"), ("PUT", "/ha/machines/{id}"), ("DELETE", "/ha/machines/{id}"), ("POST", "/ha/plan"), ("POST", "/ha/maintenance"), ("DELETE", "/ha/maintenance/{node}"),
         ("POST", "/ha/maintenance/{node}/restart"),
     ] },
-    // Over everything only: a line names machines, people and addresses, whoever it is about.
-    About { permission: LogsView, of: Of::Node, least: Administrator, text: "Read the logs of the node, its services and every machine", routes: &[("GET", "/logs"), ("GET", "/logs/report")] },
     About { permission: AuditView, of: Of::Node, least: Administrator, text: "Read the audit log", routes: &[("GET", "/audit"), ("GET", "/audit/verify"), ("GET", "/audit/export")] },
 ];
 

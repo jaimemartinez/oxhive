@@ -19,8 +19,6 @@ pub enum Rule {
     Cluster,
     ClusterDisk,
     Audit,
-    DriveFailing,
-    DriveWorn,
     NoData,
 }
 
@@ -38,7 +36,7 @@ pub struct Spec {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 13] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::Audit, Rule::DriveFailing, Rule::DriveWorn, Rule::NoData];
+    pub const ALL: [Rule; 11] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::Audit, Rule::NoData];
 
     pub fn spec(self) -> Spec {
         let (name, label, critical, hold, clear) = match self {
@@ -52,8 +50,6 @@ impl Rule {
             Rule::Cluster => ("cluster", "Cluster does not save changes", true, 60, 60),
             Rule::ClusterDisk => ("cluster_disk", "Disk too slow for the cluster", false, 60, 300),
             Rule::Audit => ("audit", "Audit log cannot be written", true, 60, 60),
-            Rule::DriveFailing => ("drive_failing", "Drive about to fail", true, 0, 3600),
-            Rule::DriveWorn => ("drive_worn", "Drive wearing out", false, 60, 3600),
             Rule::NoData => ("no_data", "No data to watch", true, 120, 30),
         };
         Spec { name, label, critical, hold, clear }
@@ -189,7 +185,6 @@ pub fn evaluate(cfg: &Rules, m: &mut Memory, supervised: bool, obs: &Observation
         machines(&mut f, m, obs.at, feed);
         space(&mut f, cfg, m, obs.at, feed, active);
         backups(&mut f, m, obs.at, feed);
-        drives(&mut f, feed);
         if let Some(a) = &feed.audit {
             f.known.insert(Rule::Audit);
             if a.failing {
@@ -298,28 +293,6 @@ fn space(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed, a
             detail += " A machine that cannot write is paused.";
             f.problems.push(Problem { rule: Rule::DiskSpace, subject: s.name.clone(), title: format!("The drive of {of} is running out of space"), detail, acceptable: false });
         }
-    }
-}
-
-/// Two rules, so that one that goes from bad to worse is told again.
-fn drives(f: &mut Findings, feed: &Feed) {
-    let Some(all) = &feed.drives else { return };
-    f.known.extend([Rule::DriveFailing, Rule::DriveWorn]);
-    for d in all {
-        let name = d.model.as_ref().map_or(d.name.clone(), |m| format!("{} ({m})", d.name));
-        let (rule, title, act) = match d.health.as_str() {
-            "failing" => (Rule::DriveFailing, format!("Drive {name} is about to fail"), "Back up what is on it now, move it to another drive and replace this one."),
-            "worn" => (Rule::DriveWorn, format!("Drive {name} is wearing out"), "Have another one ready and move what matters before it fails."),
-            // It is still what it was until it says otherwise.
-            "unknown" => {
-                f.unknown.extend([key(Rule::DriveFailing, &d.id), key(Rule::DriveWorn, &d.id)]);
-                continue;
-            }
-            _ => continue,
-        };
-        let on: Vec<String> = d.locations.iter().map(|l| l.as_ref().map_or("the machines".into(), |l| format!("storage location {l}"))).collect();
-        let on = if on.is_empty() { String::new() } else { format!(" On it: {}.", on.join(", ")) };
-        f.problems.push(Problem { rule, subject: d.id.clone(), title, detail: format!("{}.{on} {act}", d.why.join(". ")), acceptable: false });
     }
 }
 

@@ -1,7 +1,7 @@
 // Moving machines between nodes, and which nodes are trusted.
 
-import { api, ask, attempt, btn, bytes, changed, field, h, icon, openDialog, pct, run, select, state } from "./lib.js";
-import { copyButton, copyText } from "./steps.js";
+import { api, ask, attempt, btn, bytes, field, h, icon, openDialog, pct, run, select, state } from "./lib.js";
+import { copyButton, copyText, guide, withOptions } from "./steps.js";
 import { everywhere } from "./users.js";
 import { editManager, fleet, nodesTable } from "./nodes.js";
 import { locationField } from "./storage.js";
@@ -34,30 +34,20 @@ async function migrate(vm) {
   }
   const choice = select("Move to", "node", nodes.map((n) => [n.fingerprint, fleet.find(n.fingerprint)?.name ?? n.name]), nodes[0].fingerprint);
   const place = h("div", { class: "fields inner" }), to = () => choice.querySelector("select").value;
-  const there = () => choice.querySelector("select").selectedOptions[0].textContent;
   /** The locations of a node are only known if it is managed from here. */
   const places = () => {
     const N = fleet.find(to()), known = N?.storage.length > 0;
-    const el = known ? locationField(N, "", { label: "Storage for its disks" }) : field("Storage for its disks", "location", { required: false, maxlength: 32, ...NAME, placeholder: "Data folder", autocomplete: "off" });
+    const el = known ? locationField(N, "", { label: "Store disks in" }) : field("Location on that node", "location", { required: false, maxlength: 32, ...NAME, placeholder: "Data folder", autocomplete: "off" });
     el.addEventListener("change", check);
-    place.replaceChildren(el, ...(known ? [] : [h("p", { class: "muted" }, `A name from the Storage page of ${there()}. If empty, they go to its data folder, which every node has.`)]));
-    hide();
+    place.replaceChildren(el);
+    place.hidden = el.hidden;
   };
-  const travel = select("Its disks", "disks", [["", "Leave them where they are"], ["copy", "Copy them to the other node"]], "");
-  travel.hidden = true;
-  const copied = () => travel.querySelector("select").value === "copy";
-  /** Nobody asks where they go if they do not go anywhere. */
-  const hide = () => { place.hidden = place.firstChild.hidden || !travel.hidden && !copied(); };
-  const out = h("div", { class: "fields inner", role: "status" });
-  const speed = field("Speed limit", "limit", { type: "number", min: 1, max: 1048576, required: false, placeholder: "None" }, "MiB per second");
-  const only = h("div", { class: "fields inner", hidden: true }, field("Longest pause", "pause", { type: "number", min: 200, max: 10000, value: 300 }, "ms, and 1000 is one second"),
-    select("If its memory changes faster than it is copied", "never", [["", "Slow it down for a while to finish"], ["1", "Never slow it down: it stays here"]], ""));
-  let turn = 0, terms = false, disks;
-  openDialog(`Migrate ${vm.settings.name}`, [choice, travel, place, out, only, speed], "Migrate", (f) => {
+  const out = h("div", { role: "status" });
+  let turn = 0, live = false;
+  openDialog(`Migrate ${vm.settings.name}`, [choice, place, out,
+    field("Speed limit", "limit", { type: "number", min: 1, max: 1048576, required: false, placeholder: "None" }, "MiB per second")], "Migrate", (f) => {
     // It may take long: the progress is on the page of the machine.
-    attempt(post(`${vm.url}/migrate`, { node: f.get("node"), location: disks !== "stay" && f.get("location") || null, limit_mib: f.get("limit") ? Number(f.get("limit")) : null,
-      // What the page said is what is done, or it does not move.
-      ...(disks && { disks }), ...(terms && { pause_ms: Number(f.get("pause")), never_slow: f.get("never") === "1" }) }));
+    attempt(post(`${vm.url}/migrate`, { node: f.get("node"), location: f.get("location") || null, limit_mib: f.get("limit") ? Number(f.get("limit")) : null }));
   }, { wide: true });
   const go = out.closest("form").querySelector(".btn.primary");
   async function check() {
@@ -65,26 +55,17 @@ async function migrate(vm) {
     go.disabled = true;
     out.replaceChildren(h("p", { class: "muted" }, "Checking both nodes. Nothing is changed."));
     let r;
-    try { r = await api(`${vm.url}/migrate/check`, { method: "POST", body: { node: to(), location: !place.hidden && place.querySelector("[name=location]").value || null, ...(copied() && { disks: "copy" }) } }); } catch (e) { r = { reasons: [e.message] }; }
+    try { r = await api(`${vm.url}/migrate/check`, { method: "POST", body: { node: to(), location: place.querySelector("[name=location]").value || null } }); } catch (e) { r = { reasons: [e.message] }; }
     if (mine !== turn) return;
-    // An earlier version does not know these.
-    terms = Boolean(r.live && r.pause_ms);
-    disks = "stay" in r ? (r.stay ? "stay" : "copy") : undefined;
-    if (r.stay) travel.hidden = false;
-    hide();
-    only.hidden = !terms || r.reasons.length > 0;
-    // There is nothing to send but its settings.
-    speed.hidden = Boolean(r.stay && !r.live);
+    live = r.live;
     go.disabled = r.reasons.length > 0;
     out.replaceChildren(...(r.reasons.length ? [h("p", {}, "It cannot be moved now:"), h("ul", { class: "notes" }, r.reasons.map((x) => h("li", {}, x)))]
-      : [h("p", {}, `It can be moved. ${r.stay ? `Its disks are not copied, because both nodes use the same storage for them: ${r.stay.join(", ")}. ${r.live ? "Only its memory is" : "Only its settings go to the other node"}` : `${bytes(r.used)} of disks${r.live ? " and its memory are" : " are copied"}`}${
-          r.live ? " copied while it goes on running." : "."}`),
-        r.live && h("p", {}, terms ? "It stops for an instant at the end, and only if that is expected to take less than the longest pause. If not, it stays on this node." : "It stops for a moment at the end."),
-        r.why_copied && h("p", { class: "muted" }, `Its disks have to be copied, because the other node cannot use them where they are. ${r.why_copied}.`),
-        h("p", { class: "muted" }, `If anything fails before the end, it stays on this node as it was. When it is on ${there()}, ${r.stay ? "it is no longer on this one, and its disks are not touched." : "its disks on this one are deleted."} Its backups stay here.`)].filter(Boolean)));
+      : r.stays ? [h("p", {}, "It can be moved. Its disks are kept on both nodes, so nothing is copied but its memory. It stops for a moment at the end."),
+        h("p", { class: "muted" }, `If anything fails before the end, it stays where it is.${place.hidden ? "" : " To copy the disks elsewhere, choose a location."}`)]
+      : [h("p", {}, `It can be moved. ${bytes(r.used)} of disks${live ? " and its memory are copied while it runs, and it stops for a moment at the end" : " are copied"}.`),
+        h("p", { class: "muted" }, "If anything fails before the end, it stays where it is. Afterwards its disks on that node are deleted. Its backups stay there.")]));
   }
-  choice.querySelector("select").addEventListener("change", () => { travel.hidden = true; travel.querySelector("select").value = ""; places(); check(); });
-  travel.addEventListener("change", () => { hide(); check(); });
+  choice.querySelector("select").addEventListener("change", () => { places(); check(); });
   places();
   check();
 }
@@ -123,7 +104,7 @@ export function movePanel() {
     if (!m) return;
     el.replaceChildren(h("header", {}, h("h2", {}, "Migration"), m.stage === "copying" && everywhere("administrator", "vm-migrate") && btn("Cancel", () => cancel(vm), "plain")),
       ...(m.decide ? [h("p", {}, m.note ?? "The other node does not answer"), h("p", { class: "muted" }, "It goes on trying by itself. If the other node is not coming back, an administrator can decide."), h("div", { class: "line" }, decision(m, vm.home.base))]
-        : [h("p", { class: "use" }, h("span", {}, `${PHASE[m.phase] ?? "Finishing"}${m.phase === "disks" || m.phase === "memory" ? `, ${bytes(m.done)} of ${bytes(m.total)}` : ""}`), m.total > 0 && meter(share(m), true)), m.stage === "copying" && m.note && h("p", { class: "muted" }, m.note)]));
+        : [h("p", { class: "use" }, h("span", {}, `${PHASE[m.phase] ?? "Finishing"}${m.phase === "disks" || m.phase === "memory" ? `, ${bytes(m.done)} of ${bytes(m.total)}` : ""}`), m.total > 0 && meter(share(m), true))]));
     if (focused) el.querySelector("button")?.focus();
   } };
 }
@@ -144,61 +125,30 @@ const identity = (S) => {
   openDialog(`Pair another node with ${S.node.hostname ?? "this one"}`, [
     h("p", {}, "Pairing is done on both sides. On the other node, open Nodes, choose \"Pair with a node\" and write this:"),
     h("ul", { class: "plan" }, line("Name", S.node.hostname ?? "node"), n.listen ? line("Address", `${location.hostname}:${port}`) : null, line("Fingerprint", n.fingerprint)),
-    n.listen ? h("p", { class: "muted" }, "The address has to be one where the other node reaches this one, which may not be the one of this page.") : h("p", { class: "muted" }, "Other nodes cannot reach this one yet, so it can send machines but not receive them, nor be managed from another. Nodes has the button to let them in."),
+    n.listen ? h("p", { class: "muted" }, "The address has to be one where the other node reaches this one, which may not be the one of this page.") : h("p", { class: "muted" }, "This node does not listen to others yet, so it can send machines but not receive them, nor be managed from another."),
   ], "Close", () => {}, { wide: true, only: true });
 };
-
-/** It is known to work once somebody came in; before that, what may stop them is said. */
-const wall = (n) => (n.listening.arrived || !n.listening.firewalls.length ? null : `${n.listening.firewalls.join(" and ")} ${n.listening.firewalls.length > 1 ? "are" : "is"} on at this node, and the rules cannot be read from here.`);
-const change = async (options) => { await api("/nodes/listen", options); changed(); };
-const letIn = (S) => {
-  const n = S.nodes, port = field("Port", "port", { type: "number", min: 1024, max: 65535, value: n.listening.port ?? 8445 }), where = h("strong"), shut = h("p", {});
-  const draw = () => {
-    const p = port.querySelector("input").value || "…";
-    where.textContent = `TCP port ${p} of all the addresses of this node`;
-    shut.textContent = wall(n) ? `${wall(n)} If port ${p} is not allowed there, the others will not arrive.` : "";
-    shut.hidden = !shut.textContent;
-  };
-  port.addEventListener("input", draw);
-  draw();
-  openDialog("Let other nodes reach this one", [
-    h("p", {}, "Until now, this node reaches others and nobody reaches it: it can send machines, but not receive them nor be managed from another. From now on it answers at ", where, "."), port,
-    h("p", {}, "Only paired nodes come in. Everybody else is cut off by their certificate, before they can ask for anything, and everything is encrypted."), shut,
-    h("p", { class: "muted" }, "Nothing stops meanwhile, neither the machines nor this page. It stays on after a restart or an update, and can be turned off while no node is paired."),
-  ], "Let them in", (f) => change({ method: "PUT", body: { port: Number(f.get("port")) } }), { wide: true });
-};
-const shutOut = () => ask("Stop letting other nodes in", "This node no longer answers other nodes: it cannot receive machines nor be managed from another. The machines go on running.", "Stop letting them in", () => change({ method: "DELETE" }));
-
-/** What there is of it, under the table. */
-function drawDoor(el, n, admin) {
-  const d = n.listening, fixed = d.fixed && "The server was started with this port, so it is changed where it is started", used = n.nodes.length > 0 && `Unpair ${n.nodes.map((x) => x.name).join(", ")} first: ${n.nodes.length > 1 ? "they come" : "it comes"} in through here`;
-  const notes = [d.problem && h("li", { class: "bad" }, `${d.problem}.${d.port ? " It goes on trying." : ""}`), fixed && h("li", {}, `${fixed}.`),
-    n.listen && wall(n) && h("li", {}, `${wall(n)} No node has come in since the server started: if one does not arrive, allow port ${d.port} there.`)].filter(Boolean);
-  el.replaceChildren(h("header", {}, h("h2", {}, "Other nodes coming in"), admin && (n.listen || d.problem && d.port) && btn("Turn it off…", shutOut, "plain", { why: fixed || used || undefined })),
-    h("p", {}, n.listen ? `Paired nodes reach this one at TCP port ${d.port} of its addresses. Nobody else gets in.` : "Other nodes cannot reach this one yet: it can send machines, but not receive them nor be managed from another."),
-    ...(notes.length ? [h("ul", { class: "notes" }, notes)] : []),
-    ...(!n.listen && admin ? [h("div", { class: "line" }, btn(d.problem && d.port ? "Choose another port…" : "Let other nodes reach this one…", () => letIn(fleet.own())))] : []));
-}
+const listen = (S) => guide("Let other nodes reach this one", ["Only paired nodes are answered, and everything is encrypted. Without this, the node can send machines but not receive them, nor be managed from another."],
+  [["Port", "port", "8445", { inputmode: "numeric" }]], ({ port }) => withOptions(S, ["--node-listen", `0.0.0.0:${port}`]));
 
 export function nodesPage(S) {
-  const admin = everywhere("administrator"), pending = h("ul", { class: "notes" }), hint = h("section", { class: "missing", hidden: true }), door = h("section", { class: "panel" });
-  let key = "", keyMoves = "", keyDoor = "";
+  const admin = everywhere("administrator"), pending = h("ul", { class: "notes" }), notes = h("ul", { class: "notes" }), hint = h("section", { class: "missing", hidden: true });
+  let key = "", keyMoves = "";
   const add = h("div", { class: "tools" }, admin && [btn("Show this node's key…", () => identity(S)), btn([icon("plus"), "Pair with a node"], () => pair(), "primary")]);
   const unpair = (n) => ask(`Unpair ${n.name}`, "Machines can no longer be moved between the two nodes, nor one be managed from the other. Do it on the other node too.", "Unpair", () => run(`/nodes/${n.fingerprint}`, { method: "DELETE" }));
   const list = nodesTable(S.nodes, (n) => [
     { label: "What it may do here…", icon: "user", run: () => editManager(n) }, { label: "Name and address…", icon: "edit", run: () => pair(n) },
     { label: "Copy its fingerprint", icon: "copy", run: () => copyText(n.fingerprint) }, { label: "Unpair…", icon: "trash", danger: true, run: () => unpair(n) }].map((x) => ({ ...x, why: !admin && "It needs an administrator" })));
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Nodes"), h("p", { class: "muted" }, "The servers where machines run")), add), pending, list.el, hint, door],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Nodes"), h("p", { class: "muted" }, "The servers where machines run")), add), pending, notes, list.el, hint],
     update() {
       const n = S.nodes, alone = !n.nodes.length;
-      const now = JSON.stringify([n.listen, n.listening, n.nodes.map((x) => x.name)]);
-      if (keyDoor !== now) { keyDoor = now; drawDoor(door, n, admin); }
-      if (key !== `${n.fingerprint} ${alone}`) {
-        key = `${n.fingerprint} ${alone}`;
+      if (key !== `${n.fingerprint} ${n.listen} ${alone}`) {
+        key = `${n.fingerprint} ${n.listen} ${alone}`;
+        notes.replaceChildren(...(!alone && !n.listen ? [h("li", {}, h("div", { class: "line" }, "This node does not listen to others: it can send machines, but not receive them.", admin && btn("Turn it on…", () => listen(S), "plain")))] : []));
         hint.hidden = !alone;
         if (alone) hint.replaceChildren(h("h2", {}, "One node for now"), h("p", {}, "With another one, machines can be moved between them without being switched off, and both can be managed from this page."),
-          h("p", { class: "muted" }, "Pairing only lets machines move. Managing one node from another is allowed apart, on the one that is managed."), admin && h("div", { class: "line" }, btn("Pair with a node…", () => pair())) || "");
+          h("p", { class: "muted" }, "Pairing only lets machines move. Managing one node from another is allowed apart, on the one that is managed."), admin && h("div", { class: "line" }, btn("Pair with a node…", () => pair()), !n.listen && btn("Let other nodes reach this one…", () => listen(S), "plain")) || "");
       }
       const moves = n.moves.filter((m) => m.decide && CHOICES[m.stage]);
       if (keyMoves !== JSON.stringify(moves)) {

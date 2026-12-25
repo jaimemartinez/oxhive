@@ -425,7 +425,6 @@ impl Manager {
         }));
         p.family("vm_cpu_cores", "gauge", "Processor cores assigned.", vms.iter().map(|(v, _)| (label(v), v.vm.settings.cores.into())));
         p.family("vm_memory_limit_bytes", "gauge", "Memory assigned.", vms.iter().map(|(v, _)| (label(v), (v.vm.settings.memory_mib << 20) as f64)));
-        self.share_metrics(&mut p, &sees);
         p.family("vm_start_time_seconds", "gauge", "When it was started.", vms.iter().filter_map(|(v, _)| Some((label(v), v.started? as f64))));
         let all: Vec<_> = vms.into_iter().map(|(v, n)| (label(&v), n)).collect();
         p.group("vm", &all);
@@ -441,11 +440,11 @@ fn round(m: Metric, v: f32) -> Value {
     }
 }
 
-pub(super) struct Page(String);
+struct Page(String);
 
 impl Page {
     /// All its samples together, as the format wants. Without samples, nothing.
-    pub(super) fn family(&mut self, name: &str, kind: &str, help: &str, samples: impl IntoIterator<Item = (String, f64)>) {
+    fn family(&mut self, name: &str, kind: &str, help: &str, samples: impl IntoIterator<Item = (String, f64)>) {
         let mut samples = samples.into_iter().peekable();
         if samples.peek().is_none() {
             return;

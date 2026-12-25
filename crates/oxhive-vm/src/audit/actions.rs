@@ -37,7 +37,7 @@ const fn quiet(method: &'static str, path: &'static str) -> Action {
     a(method, path, Quiet, "", "", "", &[])
 }
 
-const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "arch", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?", "screen.card", "screen.pointer", "screen.tools", "screen.sound", "system", "resources.importance", "resources.cpu_share", "resources.cpu_limit"];
+const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "arch", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?", "screen.card", "screen.pointer", "screen.tools", "screen.sound", "system"];
 
 /// Each route that changes something needs its line, or it is refused. `{vm}` is the machine;
 /// the rest, parameters of the route and fields. A value in the place of `{action}` goes first.
@@ -79,6 +79,9 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/directory/check", Normal, "directory.check", "try the settings of the directory", "tried the settings of the directory", &["person"]),
     a("POST", "/storage", Strict, "storage.add", "add the storage location {name}", "added the storage location {name}", &["name", "path", "pool"]),
     a("DELETE", "/storage/{name}", Strict, "storage.remove", "remove the storage location {name}", "removed the storage location {name}", &[]),
+    a("POST", "/storage/replicated", Strict, "storage.join", "join the replicated location {name}", "joined the replicated location {name}, or learned of its changes", &["name", "rev", "members.*.name", "failures", "location", "capacity_mib"]),
+    a("DELETE", "/storage/replicated/{name}", Strict, "storage.leave", "leave the replicated location {name}", "left the replicated location {name}", &[]),
+    a("DELETE", "/storage/replicated/{name}/disks/{volume}", Strict, "storage.replicated_delete", "delete disk {volume} from the replicated location {name}, on every node", "deleted disk {volume} from the replicated location {name}, on every node", &[]),
     a("DELETE", "/storage/{name}/unused/{volume}", Strict, "storage.volume_delete", "delete volume {volume}, which no machine has, from location {name}", "deleted volume {volume}, which no machine had, from location {name}", &[]),
     a("DELETE", "/users/{name}/totp", Strict, "user.factor_off", "turn off the second factor of {name}", "turned off the second factor of {name}", &[]),
     a("PUT", "/cluster/nodes/{id}/maintenance", Normal, "node.maintenance", "change the maintenance of node {id}", "changed the maintenance of node {id}", &["active"]),
@@ -127,8 +130,6 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/moves/{id}/decide", Strict, "vm.migrate_decide", "settle the migration {id} by hand", "settled the migration {id} by hand", &["here"]),
     a("POST", "/https/renew", Normal, "https.renew", "ask for an HTTPS certificate", "asked for an HTTPS certificate", &[]),
     a("POST", "/nodes", Strict, "node.pair", "pair this node with {name}", "paired this node with {name}", &["name", "fingerprint", "address"]),
-    a("PUT", "/nodes/listen", Strict, "node.listen", "let paired nodes reach this one at port {port}", "let paired nodes reach this one at port {port}", &["port"]),
-    a("DELETE", "/nodes/listen", Strict, "node.unlisten", "stop letting other nodes reach this one", "stopped letting other nodes reach this one", &[]),
     a("DELETE", "/nodes/{fingerprint}", Strict, "node.unpair", "unpair node {name}", "unpaired node {name}", &[]),
     a("PUT", "/nodes/{fingerprint}/manage", Strict, "node.manage", "change what node {name} may do here", "changed what node {name} may do here to {role}", &["role"]),
     a("PUT", "/vms/{id}/template", Normal, "vm.template", "change whether machine {vm} is a template", "changed whether machine {vm} is a template", &["active"]),
@@ -222,28 +223,15 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/containers/images/{image}", Strict, "container.image_delete", "delete the container image {image}", "deleted the container image {image}", &[]),
     a("POST", "/containers/volumes", Normal, "container.volume_create", "create the volume {name}", "created the volume {name}", &["name", "size_gib"]),
     a("DELETE", "/containers/volumes/{name}", Strict, "container.volume_delete", "delete the volume {name}", "deleted the volume {name}", &[]),
-    // The address may have a key in it: only the server is noted, once it is accepted.
-    a("POST", "/downloads", Normal, "image.download", "download the image {name}", "downloaded the image {name}", &["name", "unchecked"]),
-    quiet("POST", "/downloads/look"),
-    a("PUT", "/downloads/inside", Strict, "image.inside", "change the places inside from which images may be downloaded", "changed the places inside from which images may be downloaded", &["places"]),
-    a("POST", "/downloads/{name}/resume", Normal, "image.resume", "go on with the download of {name}", "went on with the download of {name}", &[]),
-    a("DELETE", "/downloads/{name}", Strict, "image.forget", "remove {name} from the downloads", "removed {name} from the downloads", &[]),
     a("PUT", "/isos/{name}", Normal, "iso.upload", "upload the ISO {name}", "uploaded the ISO {name}", &[]),
     a("DELETE", "/isos/{name}", Strict, "iso.delete", "delete the ISO {name}", "deleted the ISO {name}", &[]),
-    a("PUT", "/updates/package", Normal, "update.upload", "upload a version of Oxhive", "uploaded version {version} of Oxhive", &[]),
-    a("DELETE", "/updates/package", Strict, "update.drop", "discard the version that was uploaded", "discarded the version that was uploaded", &[]),
-    a("POST", "/updates/start", Strict, "update.start", "update this node to version {version}", "began to update this node to version {version}", &["version", "no_return"]),
-    a("POST", "/updates/back", Strict, "update.back", "return this node to version {version}", "began to return this node to version {version}", &["version"]),
-    a("POST", "/updates/nodes", Strict, "update.nodes", "update several nodes to version {version}", "began to update several nodes to version {version}", &["version", "nodes", "maintenance"]),
-    a("DELETE", "/updates/nodes", Normal, "update.nodes_stop", "stop updating the nodes that are left", "asked to stop updating the nodes that are left", &[]),
-    a("GET", "/logs/report", Normal, "log.report", "make a report with the logs", "made a report with the logs", &[]),
     a("GET", "/audit/export", Normal, "audit.export", "export the audit log", "exported the audit log", &[]),
 ];
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
-    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
+    "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
+    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/storage/replicated", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
 
@@ -414,9 +402,8 @@ mod tests {
     #[test]
     fn what_destroys_or_gives_access_is_strict() {
         for a in ACTIONS.iter().filter(|a| a.method == "DELETE" || a.path.starts_with("/users") || a.path.starts_with("/access/") && a.class != Quiet || ["/oidc", "/directory"].contains(&a.path) || a.path.starts_with("/storage") || a.path.starts_with("/nodes")) {
-            // Stopping an update halfway has to be possible with a full disk too.
             // The last one closes a window: what runs in the container goes on.
-            let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss", "/updates/nodes", "/containers/{id}/terminal/{term}"].contains(&a.path);
+            let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss", "/containers/{id}/terminal/{term}"].contains(&a.path);
             assert_eq!(a.class == Strict, !harmless, "{} {}", a.method, a.path);
         }
     }

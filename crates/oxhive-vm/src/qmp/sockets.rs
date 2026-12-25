@@ -88,6 +88,12 @@ impl Client {
                 a["server"] = json!({ "type": "fd", "str": NAME });
                 fd
             }
+            "blockdev-add" if a["file"]["driver"] == "nbd" && a["file"]["server"]["type"] == "unix" => {
+                let wait = a["file"].as_object_mut().and_then(|o| o.remove("reconnect-delay")).and_then(|s| s.as_u64()).unwrap_or(0);
+                let fd = crate::confine::relay::start(Path::new(a["file"]["server"]["path"].as_str().context("no path")?), wait)?;
+                a["file"]["server"] = json!({ "type": "fd", "str": NAME });
+                fd
+            }
             "migrate" | "migrate-incoming" => {
                 let Some(path) = unix(&a["uri"]) else { return Ok(Some(a)) };
                 a["uri"] = json!(format!("fd:{NAME}"));

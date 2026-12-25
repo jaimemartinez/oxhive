@@ -1,7 +1,6 @@
 //! Virtual machine configuration and its validation.
 
 use crate::error::{Error, Result};
-use crate::resources::Resources;
 use crate::seed::Guest;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
@@ -292,7 +291,7 @@ impl System {
 const MAX_TAGS: usize = 16;
 const MAX_NOTE: usize = 2000;
 
-/// The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`, `note` and `resources`, at any time).
+/// The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -331,10 +330,6 @@ pub struct Settings {
     /// What whoever looks after it should know.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
-    /// What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a
-    /// normal machine without limits. It takes a permission of its own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resources: Option<Resources>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -422,12 +417,6 @@ impl Settings {
         Ok(())
     }
 
-    /// Whoever changes something else does not need to repeat them. Those of a normal machine are not written
-    /// down: an earlier version would refuse it.
-    pub fn settle_resources(&mut self, before: Option<Resources>) {
-        self.resources = self.resources.or(before).filter(|r| !r.is_plain());
-    }
-
     /// Whether it could not start with its firmware. One that was already so stays as it was.
     pub fn check_secure_memory(&self, before: Option<&Settings>) -> Result<()> {
         let short = |s: &Settings| s.secure_boot && s.memory_mib < SECURE_MIB;
@@ -439,7 +428,7 @@ impl Settings {
 
     /// These, with what does not concern QEMU taken from `other`.
     pub fn with_labels_of(&self, other: &Settings) -> Settings {
-        Settings { name: other.name.clone(), autostart: other.autostart, tags: other.tags.clone(), note: other.note.clone(), resources: other.resources, ..self.clone() }
+        Settings { name: other.name.clone(), autostart: other.autostart, tags: other.tags.clone(), note: other.note.clone(), ..self.clone() }
     }
 
     /// Gives a slot to the new cards, avoiding those of the cards there were `before`: the guest
@@ -485,9 +474,6 @@ impl Settings {
         }
         if let Some(iso) = &self.iso {
             check_iso_name(iso)?;
-        }
-        if let Some(r) = &self.resources {
-            r.validate()?;
         }
         if self.autostart.is_some_and(|a| a.delay_secs > MAX_DELAY_SECS) {
             return Err(Error::bad(format!("The wait before the next machine is at most {MAX_DELAY_SECS} seconds")));
@@ -680,7 +666,6 @@ mod tests {
             arch: None,
             screen: Seen::default(),
             system: System::default(),
-            resources: None,
             iso: Some("a.iso".into()),
             firmware: Firmware::Uefi,
             boot: Boot::Cdrom,

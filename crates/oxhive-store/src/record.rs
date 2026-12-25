@@ -14,17 +14,21 @@ pub enum Kind {
     Data = 2,
     /// Like `Data`, but this replica knows it is missing the data.
     Lost = 3,
-    /// a: blocks, b: promised epoch, c: its writer, d: sealed epoch, e: suspicion overcome.
+    /// a: blocks, b: promised epoch, c: its writer, d: sealed epoch, e: suspicion overcome, f: guard.
     Meta = 4,
     /// Only records how far the segment is fsynced.
     Mark = 5,
     /// Last record of a sealed segment.
     Seal = 6,
+    /// Like `Data`, but the block is all zeros and nothing follows.
+    Zero = 7,
+    /// a: first segment still in use. Everything older was copied further on.
+    Tail = 8,
 }
 
 impl Kind {
     fn from(b: u8) -> Option<Self> {
-        [Self::Segment, Self::Data, Self::Lost, Self::Meta, Self::Mark, Self::Seal].into_iter().find(|k| *k as u8 == b)
+        [Self::Segment, Self::Data, Self::Lost, Self::Meta, Self::Mark, Self::Seal, Self::Zero, Self::Tail].into_iter().find(|k| *k as u8 == b)
     }
 }
 
@@ -32,8 +36,8 @@ impl Kind {
 pub struct Record {
     pub kind: Kind,
     pub vol: u64,
-    /// Fields a, b, c, d and e, depending on the kind.
-    pub f: [u64; 5],
+    /// Fields a, b, c, d, e and f, depending on the kind.
+    pub f: [u64; 6],
     /// How far this segment was fsynced when the record was written.
     pub synced: u64,
     pub off: u64,
@@ -54,7 +58,7 @@ impl Record {
         let mut h = [0; HEAD];
         h[..4].copy_from_slice(&MAGIC);
         h[4] = self.kind as u8;
-        let fields = [self.vol, self.f[0], self.f[1], self.f[2], self.f[3], self.f[4], self.synced, self.off, self.seg];
+        let fields = [self.vol, self.f[0], self.f[1], self.f[2], self.f[3], self.f[4], self.synced, self.off, self.seg, self.f[5]];
         for (i, v) in fields.iter().enumerate() {
             h[8 + i * 8..16 + i * 8].copy_from_slice(&v.to_le_bytes());
         }
@@ -73,7 +77,7 @@ impl Record {
         }
         let kind = Kind::from(h[4])?;
         let v = |i: usize| u64::from_le_bytes(h[8 + i * 8..16 + i * 8].try_into().expect("8 bytes"));
-        let r = Self { kind, vol: v(0), f: [v(1), v(2), v(3), v(4), v(5)], synced: v(6), off: v(7), seg: v(8) };
+        let r = Self { kind, vol: v(0), f: [v(1), v(2), v(3), v(4), v(5), v(9)], synced: v(6), off: v(7), seg: v(8) };
         let ok = r.off == off && r.seg == seg && (kind == Kind::Segment) == (off == 0) && h[112..] == sum(r.head_salt(salt), &h[..112]);
         ok.then_some(r)
     }

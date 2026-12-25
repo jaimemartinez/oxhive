@@ -69,11 +69,14 @@ pub(super) fn kill_stray_copy(dir: &Path) -> bool {
     let (pid, target) = text.split_once('\n').unwrap_or((&text, ""));
     let Some(pid) = pid.trim().parse().ok().map(Pid::from_u32) else { return true };
     let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    end_stray(pid, "qemu-img", |a| a.contains(&name) || (!target.is_empty() && a == target))
+    end_stray(pid, "qemu-img", |a| a.contains(&name) || (!target.is_empty() && a.contains(target)))
 }
 
 /// The disk that `disk` was made from, if its header names one.
 pub(crate) fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
+    if storage::is_replicated(disk) {
+        return Ok(None);
+    }
     let mut f = std::fs::File::open(disk)?;
     let mut head = vec![];
     f.by_ref().take(20).read_to_end(&mut head)?;
@@ -334,11 +337,15 @@ impl Manager {
             files.push(file);
         }
         if new.linked {
+            // The disks of a template are in this node, and theirs could start in others.
+            if originals.iter().map(|o| &o.path).chain(files.iter().map(|f| &f.path)).any(|p| storage::is_replicated(p)) {
+                return Err(Error::conflict("Disks kept in several nodes cannot depend on others: make a full copy, or put the template and the machine in another location"));
+            }
             for (original, file) in originals.iter().zip(&files) {
                 self.create_image(&file.path, None, Some(&self.base_name(&original.path, &file.path))).await?;
             }
         } else {
-            let source = |p: &Path| format!("driver=qcow2,file.driver={},file.filename={}", storage::driver_of(p), qemu::esc(p));
+            let source = |p: &Path| format!("driver=qcow2,{}", storage::file_options(p, None));
             let copies = originals.iter().zip(&files).zip(&disks);
             let sources: Vec<_> = copies.map(|((o, f), d)| Copy { to: f.path.clone(), source: source(&o.path), size: d.size_gib << 30 }).collect();
             self.copy_images(&sources, &dir.0, &busy).await?;
@@ -382,8 +389,14 @@ impl Manager {
         let Copy { to, source, size } = copy;
         let (log, pid) = (dir.join("copy.log"), dir.join("copy.pid"));
         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
-        let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
-        let args: Vec<_> = args.into_iter().chain([to.as_os_str()]).collect();
+        let mut args = ["convert", "-p", "-t", "writeback"].map(std::ffi::OsString::from).to_vec();
+        if storage::is_replicated(to) {
+            // It has to be there, and `create` is the only one that can make it.
+            self.create_image(to, Some(*size), None).await?;
+            args.extend(["-n".into(), "--image-opts".into(), source.into(), "--target-image-opts".into(), qemu::image_options(to).into()]);
+        } else {
+            args.extend(["-O".into(), "qcow2".into(), "--image-opts".into(), source.into(), to.into()]);
+        }
         let mut cmd = Program::new(&self.tools.img, self.tools.confine, reach::image_tool(&self.tools.templates, &args).await?.0);
         cmd.args(args)
             .stdout(std::process::Stdio::piped())

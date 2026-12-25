@@ -29,13 +29,16 @@ On Linux, also virtual switches, VLANs and tunnels between nodes, with a firewal
 may reach db on tcp/5432" and protection against false addresses and DHCP servers. Tried on
 Ubuntu 24.04 with two machines, whose traffic goes on even if both processes of Oxhive are killed.
 
+[High availability](docs/HA.md) (Linux, three nodes or more) starts a protected machine on another node when its own is lost,
+if all its disks are in a storage location that both see, or kept on several nodes, and empties a node for maintenance. The web interface says first what is not protected and why.
+It has only been tried with three nodes on one computer: do not rely on it yet. The web interface also shows the state of the cluster and the modules.
+
+On Linux, disks can also be [kept on several nodes at once](docs/REPLICATED.md), without a network drive: if a node dies, its
+machines have their data on the others. **Experimental**: tested by breaking it on purpose on one computer, not in use. Keep backups.
+
 On Linux, each QEMU and its helpers can only touch the files of their own machine, without root or
 changes to the system. The page of each machine says how confined it is
 ([what that protects and what it does not](docs/CONFINEMENT.md)). Tried on Ubuntu 24.04.
-
-[High availability](docs/HA.md) (Linux, three nodes or more) starts a protected machine on another node when its own is lost,
-if all its disks are in a storage location that both see, and empties a node for maintenance. The web interface says first what is not protected and why.
-It has only been tried with three nodes on one computer: do not rely on it yet. The web interface also shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
 
 ## Usage
 
@@ -101,8 +104,8 @@ minutes: whoever is gone or disabled there loses the open sessions. It always ne
 
 ### Several nodes
 
-To receive machines, a node has to let the others in: *Nodes*, *Let other nodes reach this one*. It opens port 8445,
-where only paired nodes are answered. Then enter the fingerprint of each node on the other, in *Paired nodes*,
+To receive machines, a node needs an address for the others: `oxhive-vm serve --node-listen 0.0.0.0:8445`
+(or `OXHIVE_NODE_LISTEN`). Then enter the fingerprint of each node on the other, in *Paired nodes*,
 and use *Migrate…* in the menu of a machine. [How it works and what happens if it fails](docs/MIGRATION.md).
 
 A node can also be managed from the web interface of another one, if its administrator allows it there, in
@@ -147,11 +150,9 @@ machines on NAT or on a bridge work all the same.
 - The self-signed certificate lasts a bit over two years and is replaced a month before it ends:
   the browser then warns again, and the new fingerprint is in the log.
 - The TPM of a machine is a file in its folder, and it is also in its backups: whoever has them can
-  open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. It travels
-  with the machine when it [moves to another node](docs/MIGRATION.md#machines-with-a-tpm), off or running. The
+  open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. The
   TPM has no manufacturer certificate, so remote attestation does not work. If AppArmor confines
-  `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`. The package
-  adds the one for `/var/lib/oxhive` and takes it away when it is removed.
+  `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`.
 - On Windows machines are not confined: whoever broke out of QEMU would have the permissions of the
   user that runs Oxhive.
 - Windows has no driver for the network card: install it from the ISO of the VirtIO drivers.

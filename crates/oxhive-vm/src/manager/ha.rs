@@ -300,7 +300,7 @@ impl Manager {
 
     pub async fn ha_can_move(self: &Arc<Self>, id: u32, to: &str) -> Value {
         let look = async {
-            let v = self.check_migration(id, &self.paired(to)?.fingerprint, None, Some(super::migrate::Disks::Stay)).await?;
+            let v = self.check_migration(id, &self.paired(to)?.fingerprint, None, true).await?;
             let reasons: Vec<&str> = v["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             match (reasons.is_empty(), v["live"] == true) {
                 (true, true) => Ok(()),
@@ -615,7 +615,7 @@ impl Manager {
         e.ha.departing.store(true, Ordering::SeqCst);
         let this = self.clone();
         tasks.spawn("move for maintenance", Some(id), "oxhive", async move {
-            let done = this.migrate(id, Trip { node, limit_mib: None, patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(super::migrate::Disks::Stay) }).await;
+            let done = this.migrate(id, Trip { node, limit_mib: None, patience_secs: None, location: None, stay: true }).await;
             if let Err(err) = &done {
                 let settled = e.require_here().is_ok();
                 let _ = this.change_record(&e, |r| {

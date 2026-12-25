@@ -52,6 +52,10 @@ NAT and bridges go wherever the node goes, its local network included, so they n
 the same when the settings say nothing of the network, which means NAT. Creating, copying or
 restoring machines on the whole node includes using all of it.
 
+A location [kept in several nodes](REPLICATED.md) is the same one with any number of copies. Whoever may use it is told how safe its disks
+are, but not in which nodes; whoever sees the node sees the rest. Creating it, changing its nodes, leaving it and deleting
+a disk that no machine has takes an administrator of everything: it changes other nodes too, so no permission gives it.
+
 ## Backups
 
 Four permissions, because they are not the same trust:
@@ -79,23 +83,6 @@ They have no tags, so they are not in projects: creating or copying one takes th
 - **Being able to change a container does not give the rest of the node.** A new network has to be one that they may use, and NAT, with
   its published ports, takes every network. Giving it another volume or a fixed address takes changing every container of the node.
 - Downloading and deleting their images goes with the images of machines, and their volumes with the storage locations.
-
-## The node: updates, drives and logs
-
-- **[Updating](UPDATES.md) takes an administrator of everything**, also only to see the page. It is not in the catalogue, so no role of
-  one's own can include it: a package is run as root, and whoever puts one can do anything on the node. Updating several
-  nodes is only done at the browser or with a token of the node that begins it.
-- **[The drives](DRIVES.md) and their health** are seen with the node, by whoever sees its alerts.
-- **[Images from their address](IMAGES.md)** go with managing images. The places inside the network that they may come from do
-  not: only an administrator of everything, at the browser of that node, writes that list.
-- **Reading the [logs](LOGS.md)** is a permission of its own, for the page and for the report, and is only given over
-  everything. A line names machines, people and addresses, whoever it is about, so nobody with some machines reads them,
-  not even those about their own. What a container writes is with its console.
-
-## What each machine gets of the node
-
-**[Its importance and its limits](RESOURCES.md)** are a permission of their own, only given over everything: what one machine gets
-the others do not. Whoever may change the settings of a machine can save them, and those stay as they were.
 
 ## A machine that could be running somewhere else
 

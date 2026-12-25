@@ -50,6 +50,22 @@ pub(super) struct Reachable {
     site: Arc<Site>,
 }
 
+/// What the nodes of a replicated location keep of a machine, instead of a folder: they have none.
+#[derive(Serialize, Deserialize)]
+struct Shelved {
+    copy: Copy,
+    vars: Option<String>,
+}
+
+fn note_of(id: u32, identity: &str) -> String {
+    format!("machine-{id}-{identity}")
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits = text.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok());
+    if text.len().is_multiple_of(2) { digits.collect() } else { None }
+}
+
 fn folder(site: &Site, id: u32, identity: &str) -> PathBuf {
     site.root().join(FOLDER).join(format!("{id}-{identity}"))
 }
@@ -152,7 +168,7 @@ impl Manager {
             return Some("It has no disks in a shared storage location".into());
         }
         for (i, d) in vm.disks.iter().enumerate() {
-            let Some(p) = &d.place else { return Some(format!("Disk {i} is in the data folder of this node, which no other node sees: move it to a storage location that other nodes also have, such as a network folder")) };
+            let Some(p) = &d.place else { return Some(format!("Disk {i} is in the data folder of this node: move it to a storage location that other nodes also have")) };
             if self.storage.site(Some(&p.location)).is_ok_and(|s| s.is_pool()) {
                 return Some(format!("Disk {i} is a volume of an LVM or ZFS pool, which only this node has: move it to a folder that other nodes also have"));
             }
@@ -172,6 +188,13 @@ impl Manager {
         None
     }
 
+    async fn shelved(&self, site: &Site, id: u32, identity: &str) -> anyhow::Result<Option<Shelved>> {
+        let Some(note) = self.read_note(site, note_of(id, identity)).await? else { return Ok(None) };
+        let s: Shelved = serde_json::from_str(&note.text).context("the shared configuration is damaged")?;
+        anyhow::ensure!(s.copy.epoch == note.epoch, "the shared configuration is damaged");
+        Ok(Some(s))
+    }
+
     async fn look_for(&self, id: u32, identity: &str) -> (Option<(Arc<Site>, Copy)>, Option<String>) {
         let (mut best, mut trouble): (Option<(Arc<Site>, Copy)>, _) = (None, None);
         // It becomes the name of a folder.
@@ -181,6 +204,9 @@ impl Manager {
         for site in self.storage.common() {
             let seen = async {
                 self.free_in(&site).await.map_err(|e| e.message)?;
+                if site.is_replicated() {
+                    return Ok(self.shelved(&site, id, identity).await.map_err(|e| format!("{}: {e:#}", site.words()))?.map(|s| s.copy));
+                }
                 let (dir, server) = (folder(&site, id, identity), self.storage.server().to_string());
                 aside(LIMIT, move || read_newest(&dir, &server)).await.ok_or(format!("{} does not answer", site.words()))?.map_err(|e| format!("{}: {e:#}", site.words()))
             };
@@ -235,6 +261,11 @@ impl Manager {
         self.fits(&vm, copy.uefi, Some(&copy.between)).await?;
         let vars = match copy.vars.clone() {
             None => None,
+            Some(name) if site.is_replicated() => {
+                let kept = self.shelved(&site, id, identity).await?.and_then(|s| unhex(&s.vars?));
+                let Some(vars) = kept.filter(|v| name_of(v) == name) else { return no("Its shared UEFI variables are missing or damaged".into()) };
+                Some(vars)
+            }
             Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') => {
                 let file = folder(&site, id, identity).join(&name);
                 let read = aside(LIMIT, move || std::fs::read(file)).await.and_then(std::result::Result::ok);
@@ -264,7 +295,8 @@ impl Manager {
         for l in vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| p.location.clone()).collect::<std::collections::BTreeSet<_>>() {
             self.free_in(&self.storage.site(Some(&l))?).await?;
         }
-        for (i, f) in self.disk_files(vm)?.into_iter().enumerate() {
+        self.can_open_replicated(vm).await?;
+        for (i, f) in self.disk_files(vm)?.into_iter().enumerate().filter(|(_, f)| !storage::is_replicated(f)) {
             // It changes nothing, and tells whether this user could write in it.
             let open = aside(LIMIT, move || std::fs::File::options().read(true).write(true).open(&f).and_then(|_| Ok(template::backing(&f)?.is_none()))).await;
             match open {
@@ -359,6 +391,12 @@ impl Manager {
         }
         if copy.withdrawn.is_none() {
             copy.vm = Some(vm.clone());
+        }
+        if site.is_replicated() {
+            let (name, epoch) = (note_of(vm.id, vm.identity.as_deref().unwrap_or_default()), copy.epoch);
+            let vars = vars.map(|v| v.iter().map(|b| format!("{b:02x}")).collect());
+            let text = serde_json::to_string(&Shelved { copy, vars })?;
+            return self.write_note(site, name, epoch, text).await.map_err(|e| Error::conflict(format!("Its shared configuration could not be written: {e:#}")));
         }
         let (dir, server) = (folder(site, vm.id, vm.identity.as_deref().unwrap_or_default()), self.storage.server().to_string());
         let done = aside(LIMIT, move || write_copy(&dir, &copy, vars.as_deref(), &server)).await;

@@ -14,7 +14,7 @@ A single place works it out from the definition of the machine: `crates/oxhive-v
 | QEMU of a machine | Its disks, its UEFI variables, `screen.png` and what is in its folder `aside` | Its ISO, its initial configuration, the firmware, and the disks of the templates its own were made from |
 | QEMU that reads or writes disks for a backup, a restore or a migration | Those disks, if it has to write them | Those disks otherwise |
 | QEMU of a test restore | The temporary copy, like any other machine but without network or ISO | The same |
-| `qemu-img` | The disk it changes or creates | The images it reads |
+| `qemu-img` | The disk it changes or creates | The images it reads. Creating a disk that is kept on several nodes, which reads nothing, is not confined |
 | `swtpm` | The folder `tpm` of its machine, where it can also create and delete | |
 
 Disks are named one by one, also those in a [storage location](STORAGE.md): the folder they are in, with
@@ -49,7 +49,9 @@ What a program would need sockets for is opened by somebody else and handed over
 launcher (control, TPM, network interfaces, the backup that a machine runs from); later, by the server, through the control socket
 (sharing disks for a backup, copying disks and memory to another node, and the new file when a disk is
 moved to another location). So a running QEMU never needs permission to connect to anything, and it cannot take the interface or the control socket of another
-machine. Files that appear while it runs go in `aside`, which the server fills and empties.
+machine. A disk [kept on several nodes](REPLICATED.md) is a connection too, and it has to survive that the
+service behind it restarts: at the other end there is a small process of ours (`oxhive-vm relay`), which connects again and
+repeats what had no answer. Files that appear while it runs go in `aside`, which the server fills and empties.
 
 A machine that runs from its backup while its disks arrive cannot connect a second time to what reads
 that backup. So at the other end of its connection there is a small process of ours (`oxhive-vm relay`),
@@ -102,8 +104,8 @@ that is not confined could.
   QEMU: the guest finds them at 10.0.2.2. QEMU 8.2 can only forbid it together with the internet. Machines on Oxhive networks have no connections of their own, only their card.
 - **The server that listens to it.** The control protocol and the disks it shares are read by
   Oxhive, which is not confined.
-- **Using up the node.** The processor is shared out and the memory of each process has a ceiling, also if somebody controls
-  it ([how](RESOURCES.md)). The disk and the network have no limits yet.
+- **Using up the node.** There are no limits of memory, processor or disk for each machine: the unit
+  does not delegate its control group, and all of them share it.
 - **Cards connected to a bridge** need a helper that runs as root. The launcher runs it before giving
   anything up, which is not possible under `oxhive.service`.
 

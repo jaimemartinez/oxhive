@@ -194,8 +194,6 @@ function around() {
   shell.where.update(page.of, page.entry);
   const { entry: p, of: N } = page, key = p && fleet.several() + pathFor(p, N) + N.limit;
   if (key && shell.tabs.dataset.key !== key) shell.tabs.replaceChildren(...[subnav(p, N)].filter(Boolean));
-  // On a phone they do not all fit: the one that is open has to be seen.
-  if (key && shell.tabs.dataset.key !== key) shell.tabs.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest", inline: "center" });
   if (!key) shell.tabs.replaceChildren();
   shell.tabs.dataset.key = key ?? "";
 }

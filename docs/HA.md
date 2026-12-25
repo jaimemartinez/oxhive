@@ -12,9 +12,9 @@ page *Availability* before anything else, with its reason:
 
 | Situation | What happens |
 |---|---|
-| All its disks are in a location that another node sees now | It starts there |
+| All its disks are in a location that another node sees now, or [kept on several nodes](REPLICATED.md) with enough of them left | It starts there |
 | Any of its disks is in the data folder of its node, on a volume of LVM or ZFS, or depends on a template | It is not started anywhere else. It says so from the first day, not on the day of the failure |
-| It has a TPM | The same: if its node dies, nobody else has its keys. It can only be started again where it is. It can be [moved](MIGRATION.md#machines-with-a-tpm) by hand, off or running |
+| It has a TPM | The same: its keys never leave its node. It can only be started again where it is |
 | The machine stops by itself and its node is fine | It starts again on the same node, wherever its disks are |
 | Maintenance, with all nodes well | It is moved live ([how](MIGRATION.md)) if its node and the target are paired **with the same names as in the cluster**; if it cannot be, it is shut down and started there, but only if the plan that was accepted said so or a person accepts it later |
 | The node runs Windows | Nothing can be protected there: deadlines are only available on Linux |
@@ -261,6 +261,9 @@ over what another one wrote: the highest counts, and a node that wakes up late w
 nobody reads any more. It is written before the machine is armed, and brought up to date when
 something changes: up to 5 seconds of changes of UEFI variables may be lost.
 
+If its disks are [kept on several nodes](REPLICATED.md) there is no folder. Then more than half of the nodes of the location keep
+that configuration, with its epoch, and a node reads it by asking more than half: the highest counts too.
+
 When a node that lost a machine sees there a higher epoch of another, it removes its own old
 description of it, without touching the disks. Until it can read it, it lets nobody start that machine
 or change anything of it.
@@ -293,6 +296,9 @@ that had to start it and once for the third. Now it has not happened in 60. A te
 nodes know at that moment fails 59 times of 60 without this, and never with it.
 
 ### Two nodes with the same disk
+
+For disks [kept on several nodes](REPLICATED.md#starting-on-another-node) the second barrier does not depend on any lock: the start writes
+its epoch in the copies, which refuse anyone with an older one. What follows is about network drives.
 
 What keeps two copies apart is the deadline. **The lock that QEMU puts on its images is only a second
 barrier**, and how much it is worth depends on where they are:

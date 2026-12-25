@@ -39,7 +39,7 @@ impl Node {
         let vm: Vm = serde_json::from_value(json!({ "id": 100, "disks": [{ "size_gib": 1 }],
             "settings": { "name": "a", "cores": 1, "memory_mib": 64, "iso": "mine.iso", "networks": networks } })).unwrap();
         // One disk in the data folder and another in a location, beside that of another machine.
-        let drives = ["vms/100/disk-0.qcow2", "drive/oxhive-disks/me/a-1.qcow2"].map(|f| Drive { path: self.0.join(f), direct: false, bases: vec![], behind: None });
+        let drives = ["vms/100/disk-0.qcow2", "drive/oxhive-disks/me/a-1.qcow2"].map(|f| Drive { path: self.0.join(f), direct: false, session: None, bases: vec![], behind: None });
         reach::machine(&vm, &self.0.join("vms/100"), &drives, &self.0.join("iso"), None, &["kvm".into()]).unwrap()
     }
 
@@ -293,25 +293,6 @@ async fn network_interfaces_are_handed_over() {
     let open = std::fs::read_dir(format!("/proc/{}/fdinfo", child.id().unwrap())).unwrap().flatten().filter_map(|f| std::fs::read_to_string(f.path()).ok());
     assert!(open.into_iter().any(|t| t.contains("iff:")), "the server cannot see its interfaces");
     child.kill().await.unwrap();
-}
-
-/// A signal, a file that is not whole, a system that refuses it: it cannot say why, but we can.
-#[tokio::test]
-async fn a_launcher_that_ends_before_it_answers_leaves_how() {
-    for (script, how) in [
-        ("sleep 0.3; echo broken >&2; kill -BUS $$", vec!["before it answered", "signal: 7", "broken"]),
-        ("cat; kill -BUS $$", vec!["before it answered", "signal: 7"]),
-        ("exit 3", vec!["before it answered", "exit status: 3"]),
-    ] {
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        let child = {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", script]).stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
-            cmd.spawn().unwrap()
-        };
-        let e = format!("{:#}", launched(child, ours, b"an order").await.err().unwrap());
-        assert!(how.iter().all(|h| e.contains(h)) && !e.contains("os error"), "{e}");
-    }
 }
 
 #[tokio::test]

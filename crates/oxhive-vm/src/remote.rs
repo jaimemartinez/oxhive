@@ -454,7 +454,7 @@ impl Other {
         if link.0.get_ref().get_ref().1.alpn_protocol() != Some(PROTOCOL) {
             return Err(fault("version", format!("{} runs a version that cannot be managed from another node: update it", peer.name)));
         }
-        let lost = |_: hyper::Error| fault("lost", format!("{}: the connection was lost", peer.name));
+        let lost = |e: hyper::Error| fault("lost", format!("{}: {e}", peer.name));
         let (send, conn) = client::Builder::new().max_buf_size(64 << 10).handshake(TokioIo::new(link.0)).await.map_err(lost)?;
         Ok(Wire { send, task: tokio::spawn(conn.with_upgrades()).abort_handle() })
     }
@@ -506,7 +506,7 @@ impl Other {
                 wire.send.send_request(req).await
             };
             let answer = tokio::select! {
-                r = asked => r.map_err(|_| if used { "the connection was lost".to_string() } else { "it did not accept the connection: is this node paired there too?".to_string() }),
+                r = asked => r.map_err(|e| if used { format!("the connection was lost: {e}") } else { format!("it did not accept the connection: is this node paired there too? ({e})") }),
                 _ = quiet => Err("it does not answer".into()),
             };
             match answer {
@@ -532,15 +532,6 @@ impl Other {
                 Err(e) => return Err(Fault { sent: true, ..fault("lost", format!("{}: {}", peer.name, tidy(&e))) }),
             }
         }
-    }
-}
-
-impl Remote {
-    /// For what this node does on its own in the name of a user, who administers it.
-    pub(crate) async fn send(&self, nodes: &Nodes, node: &str, user: &str, req: Request) -> std::result::Result<Response, String> {
-        let peer = nodes.peer(node).map_err(|e| e.to_string())?;
-        let res = self.other(&peer.fingerprint).ask(nodes, &peer, (user, Role::Administrator), None, req).await.map_err(|f| f.message)?;
-        Ok(res.map(Body::new))
     }
 }
 

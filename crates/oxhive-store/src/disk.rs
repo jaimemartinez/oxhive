@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub trait Disk: Send {
@@ -19,6 +21,10 @@ pub trait Disk: Send {
     /// Settles file creations and removals.
     fn sync_dir(&mut self) -> io::Result<()>;
     fn random(&mut self) -> io::Result<u64>;
+    /// Free bytes, if known. Running out for real takes the engine out of service.
+    fn free(&mut self) -> u64 {
+        u64::MAX
+    }
 }
 
 const MAX_READERS: usize = 32;
@@ -83,8 +89,13 @@ impl Disk for FileDisk {
 
     fn read(&mut self, name: &str, off: u64, buf: &mut [u8]) -> io::Result<()> {
         let f = self.reader(name)?;
-        f.seek(SeekFrom::Start(off))?;
-        f.read_exact(buf)
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::read_exact_at(f, buf, off);
+        #[cfg(not(unix))]
+        {
+            f.seek(SeekFrom::Start(off))?;
+            f.read_exact(buf)
+        }
     }
 
     fn create(&mut self, name: &str) -> io::Result<()> {
@@ -104,7 +115,8 @@ impl Disk for FileDisk {
     }
 
     fn sync(&mut self, name: &str) -> io::Result<()> {
-        self.writer(name)?.sync_all()
+        // Includes the length, which is all that matters besides the data.
+        self.writer(name)?.sync_data()
     }
 
     fn remove(&mut self, name: &str) -> io::Result<()> {
@@ -119,6 +131,11 @@ impl Disk for FileDisk {
 
     fn random(&mut self) -> io::Result<u64> {
         crate::random()
+    }
+
+    #[cfg(unix)]
+    fn free(&mut self) -> u64 {
+        rustix::fs::statvfs(&self.dir).map_or(u64::MAX, |s| s.f_bavail.saturating_mul(s.f_frsize))
     }
 }
 

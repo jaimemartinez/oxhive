@@ -191,12 +191,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /isos` | The ISO images | Viewer, with what they see |  | `200` |
 | `PUT /isos/{name}` | Upload the ISO `name` | Administrator of all | `?` [Published](#published), the file | `201` |
 | `DELETE /isos/{name}` | Delete the ISO `name` | Administrator of all |  | `204` |
-| `GET /downloads` | The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem` | Administrator of all |  | `200` |
-| `POST /downloads` | Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true | Administrator of all | [NewDownload](#newdownload) | `202`, a task |
-| `POST /downloads/look` | What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself | Administrator of all | [LookAt](#lookat) | `200` |
-| `PUT /downloads/inside` | The places of the inner network, as `host:port`, from which images may be downloaded | Administrator, only from the browser | [Inside](#inside) | `204` |
-| `DELETE /downloads/{name}` | Cancel a download, or forget it. A file that is whole stays | Administrator of all |  | `204` |
-| `POST /downloads/{name}/resume` | Go on with a download that stopped | Administrator of all |  | `202`, a task |
 
 ## Storage and networks
 
@@ -218,6 +212,10 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /storage` | The storage locations, with their space. Only their names for whoever sees some machines | Viewer, with what they see |  | `200` |
 | `POST /storage` | Add the storage location `name` | Administrator of all | [NewLocation](#newlocation) | `202`, a task |
 | `GET /storage/pools` | The LVM and ZFS pools that the administrator of the node allows, for a new location | Administrator of all |  | `200` |
+| `GET /storage/replicated` | The locations kept in several nodes: how each node and each disk is, in words, and what is left of a rebuild | Viewer of all |  | `200` |
+| `POST /storage/replicated` | Join the replicated location `name` | Administrator of all | [NewReplicated](#newreplicated) | `202`, a task |
+| `DELETE /storage/replicated/{name}` | Leave the replicated location `name` | Administrator of all |  | `202`, a task |
+| `DELETE /storage/replicated/{name}/disks/{volume}` | Delete disk `volume` from the replicated location `name`, on every node | Administrator of all |  | `202`, a task |
 | `DELETE /storage/{name}` | Remove the storage location `name` | Administrator of all |  | `202`, a task |
 | `DELETE /storage/{name}/unused/{volume}` | Delete volume `volume`, which no machine has, from location `name` | Administrator of all |  | `202`, a task |
 
@@ -240,16 +238,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /ha/maintenance/{node}` | End the maintenance of node `node` | Administrator of all |  | `204` |
 | `POST /ha/maintenance/{node}/restart` | Let machine `machine` be shut down to empty node `node` | Administrator of all | [Restart](#restart) | `204` |
 | `GET /modules` | The modules, as the supervisor sees them | Viewer of all |  | `200` |
-| `GET /drives` | The drives of the node and how they are, with the reason when it is not known | Viewer of all |  | `200` |
-| `GET /logs` | The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read | Administrator of all | `?` [Search](#search) | `200` |
-| `GET /logs/report` | A text with the state and the logs of the node to send to somebody, without passwords, names or addresses | Administrator of all |  | `200` |
-| `GET /updates` | The installed version of Oxhive, the one that is ready and the last update, step by step | Administrator of all |  | `200` |
-| `PUT /updates/package` | Upload a package (.deb) of Oxhive as the body. `size` is its bytes, and `signature` the text of its .minisig file | Administrator of all | `?` [Package](#package), the file | `200` |
-| `DELETE /updates/package` | Discard the package that was uploaded | Administrator of all |  | `204` |
-| `POST /updates/start` | Change to the version that was uploaded. It answers before it begins, and the server restarts meanwhile | Administrator of all | [StartUpdate](#startupdate) | `204` |
-| `POST /updates/back` | Return to the version before | Administrator of all | [ReturnTo](#returnto) | `204` |
-| `POST /updates/nodes` | Update several nodes to the version that was uploaded here, one after another and this one last. It stops at the first problem | Administrator of all. Not from another node | [NewRollout](#newrollout) | `204` |
-| `DELETE /updates/nodes` | Stop after the node that is being updated | Administrator of all. Not from another node |  | `204` |
 | `GET /https` | The HTTPS certificate of the node and, if an authority gives it, when it is asked for again and why it failed. Null without HTTPS | Administrator of all |  | `200` |
 | `POST /https/renew` | Ask the authority now, if the certificate is due | Administrator of all |  | `202`, a task |
 | `GET /tasks` | The last tasks, from new to old | Viewer, with what they see |  | `200` |
@@ -285,8 +273,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /moves/{id}/decide` | Settle the migration `id` by hand | Administrator of all | [Decision](#decision) | `202`, a task |
 | `GET /nodes` | The paired nodes and the migrations | Viewer of all |  | `200` |
 | `POST /nodes` | Pair this node with `name` | Administrator, only from the browser | [Peer](#peer) | `202`, a task |
-| `PUT /nodes/listen` | Let paired nodes reach this one at port `port` | Administrator, only from the browser | [Opening](#opening) | `204` |
-| `DELETE /nodes/listen` | Stop letting other nodes reach this one | Administrator, only from the browser |  | `204` |
 | `DELETE /nodes/{fingerprint}` | Unpair node `name` | Administrator, only from the browser |  | `202`, a task |
 | `PUT /nodes/{fingerprint}/manage` | Change what node `name` may do here | Administrator, only from the browser | [Grant](#grant) | `202`, a task |
 | `GET /fleet` | What is known now of the paired nodes, without waiting for them | Viewer of all. Not from another node |  | `200` |
@@ -595,11 +581,6 @@ What to try, before saving it.
 | `settings` | [DirectorySettings](#directorysettings) | Required. |
 | `person` | text | Somebody to look for, without their password. |
 
-### Disks
-
-- `stay`: Without copying them, or it does not move.
-- `copy`
-
 ### Edit
 
 | Field | Type | |
@@ -688,14 +669,6 @@ People who are given the same.
 | `members` | list of text | Required. |
 | `grants` | list of [Given](#given) | Required. |
 
-### Importance
-
-What a machine is for.
-
-- `critical`: Goes before the others, and is the last to be stopped if the node runs out of memory.
-- `normal`
-- `background`: Takes what the others leave, and is the first to be stopped if the node runs out of memory.
-
 ### Input
 
 With `"type": "key"`
@@ -719,12 +692,6 @@ With `"type": "button"`
 | `button` | [Button](#button) | Required. |
 | `down` | yes or no | Required. |
 
-### Inside
-
-| Field | Type | |
-|---|---|---|
-| `places` | list of text | Required. `host:port` each one, as in the address. |
-
 ### Keep
 
 How many good backups stay: the newest ones, and the newest of each of the last days, weeks, months and years that have one. A backup stays if any of them wants it.
@@ -742,12 +709,6 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | Field | Type | |
 |---|---|---|
 | `after` | number or null | The `next` of the last answer; without it, the last part. |
-
-### LookAt
-
-| Field | Type | |
-|---|---|---|
-| `url` | text | Required. |
 
 ### Maintain
 
@@ -835,16 +796,6 @@ What is asked for. Files are always chosen here, never by whoever asks.
 | `bus` | [Bus](#bus) |  |
 | `location` | text or null | None for the data folder. |
 
-### NewDownload
-
-| Field | Type | |
-|---|---|---|
-| `url` | text | Required. |
-| `name` | text | Required. |
-| `sum` | text or null | The SHA-256 or SHA-512 that its author published. |
-| `sums` | text or null | Or the address of the list that has it. |
-| `unchecked` | yes or no | Without any of them, it has to be said. |
-
 ### NewGrants
 
 | Field | Type | |
@@ -931,6 +882,20 @@ What the browser gives for a new passkey. Everything in base64url, except the na
 | `new` | text | Required. |
 | `keep_passkeys` | list of text | The ids of the passkeys that stay. The others are removed. |
 
+### NewReplicated
+
+A location kept in several nodes. Each of them gets the same, except for what it provides.
+
+| Field | Type | |
+|---|---|---|
+| `id` | text | Required. Random, chosen by whoever creates it. |
+| `name` | text | Required. |
+| `rev` | number | Required. Grows with each change of its nodes. |
+| `members` | list of [ReplicatedNode](#replicatednode) | Required. |
+| `failures` | number | Required. How many nodes can fail without stopping the disks that do not say otherwise. |
+| `location` | text or null | Where this node keeps its part: one of its locations that is a folder, or null for the data folder. Only counts when it joins, like the space, which it needs then. |
+| `capacity_mib` | number or null |  |
+
 ### NewRepository
 
 To create an encrypted repository where there is none. The recovery key is given only in the reply to the first request, and nothing is created until the second one brings it back.
@@ -946,14 +911,6 @@ To create an encrypted repository where there is none. The recovery key is given
 |---|---|---|
 | `permissions` | list of [Permission](#permission) | Required. |
 | `seen` | text or null | The one of `POST /access/preview`: if this no longer does the same, it is refused. |
-
-### NewRollout
-
-| Field | Type | |
-|---|---|---|
-| `version` | text | Required. |
-| `nodes` | list of text | Required. The fingerprints of the others, in order. This node is always the last one. |
-| `maintenance` | yes or no | Required. Empty each one first, where there is high availability. |
 
 ### NewShared
 
@@ -1016,12 +973,6 @@ Its own rule, or none to follow the general one.
 |---|---|---|
 | `rule` | [OwnRule](#ownrule) or null |  |
 
-### Opening
-
-| Field | Type | |
-|---|---|---|
-| `port` | number | Required. |
-
 ### Over
 
 What a role is given over.
@@ -1061,13 +1012,6 @@ What one machine does differently.
 | `keep` | [Keep](#keep) | Required. |
 | `protect_days` | number or null |  |
 
-### Package
-
-| Field | Type | |
-|---|---|---|
-| `size` | number | Required. Its bytes, to know that it arrived whole. |
-| `signature` | text | Required. The text of its .minisig file. |
-
 ### Password
 
 | Field | Type | |
@@ -1101,7 +1045,6 @@ One thing that a role may include.
 - `vm-start-anyway`
 - `vm-clone`
 - `vm-migrate`
-- `vm-priority`
 - `vm-create`
 - `vm-restore`
 - `network-use`
@@ -1114,7 +1057,6 @@ One thing that a role may include.
 - `storage-manage`
 - `networks-manage`
 - `availability-manage`
-- `logs-view`
 - `audit-view`
 
 ### PersonChange
@@ -1255,6 +1197,18 @@ Over the machine that it was made from.
 | `max_lag_minutes` | number | Required. How far behind the copy may be, at most. |
 | `hands_over` | yes or no | The other site can ask for the machine: then it shuts down here, sends its last changes and does not start here again. |
 
+### ReplicatedNode
+
+| Field | Type | |
+|---|---|---|
+| `slot` | number | Required. Its number in the location, from 1 to 255. |
+| `fingerprint` | text | Required. |
+| `name` | text | Required. |
+| `address` | text | Required. Where its store listens, as host:port. |
+| `witness` | yes or no | It votes but keeps no data. |
+| `replaced` | yes or no | It takes the place of another one, whose data it does not have. |
+| `place` | text | The rack, room or building that would fail with it. The copies of a disk go to different ones. |
+
 ### Reread
 
 | Field | Type | |
@@ -1266,16 +1220,6 @@ Over the machine that it was made from.
 | Field | Type | |
 |---|---|---|
 | `size_gib` | number | Required. |
-
-### Resources
-
-What a machine gets of its node when others want the same. It changes at any time, also while it runs.
-
-| Field | Type | |
-|---|---|---|
-| `importance` | [Importance](#importance) | Required. |
-| `cpu_share` | number or null | Its share of the processor for each core, in percent of what a normal machine gets. Null for the one of its importance. |
-| `cpu_limit` | number or null | The most processor that it may use even if there is more free: 100 is one core of the node. Null without limit. |
 
 ### Restart
 
@@ -1290,12 +1234,6 @@ What a machine gets of its node when others want the same. It changes at any tim
 | `id` | number or null | Id of the new machine; by default the original one if it is free. |
 | `new_address` | yes or no | Gives it a network address of its own instead of the one it had. |
 | `locations` | list of text or null | One for all the disks or one for each; if empty, where they were. |
-
-### ReturnTo
-
-| Field | Type | |
-|---|---|---|
-| `version` | text | Required. |
 
 ### Role
 
@@ -1342,18 +1280,6 @@ Nothing is changed by asking.
 |---|---|---|
 | `name` | text or null | Name for whoever downloads it. |
 
-### Search
-
-| Field | Type | |
-|---|---|---|
-| `source` | text or null | Only this one; without it, all. |
-| `vm` | number or null | Only what is about this machine. |
-| `q` | text or null | Every word has to be there, in any order. |
-| `problems` | yes or no | Only warnings and errors. |
-| `before` | number or null | Older than this, in Unix milliseconds. |
-| `after` | number or null | Not older than this, to follow what is new. |
-| `limit` | number or null | How many, up to 1000. |
-
 ### Security
 
 | Field | Type | |
@@ -1386,7 +1312,7 @@ Another server that will send its backups here.
 
 ### Settings
 
-The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`, `note` and `resources`, at any time).
+The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).
 
 | Field | Type | |
 |---|---|---|
@@ -1405,7 +1331,6 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `system` | [System](#system) | What it carries: Windows waits and keeps the time with less work if it knows where it is. |
 | `tags` | list of text | Words to find it and to group it with others. One that gives access to people only counts once an administrator of everything accepts it for this machine. |
 | `note` | text | What whoever looks after it should know. |
-| `resources` | [Resources](#resources) or null | What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own. |
 
 ### SharedChange
 
@@ -1453,13 +1378,6 @@ What a person may change.
 - `group(_string)`
 - `cidr(_string)`
 
-### StartUpdate
-
-| Field | Type | |
-|---|---|---|
-| `version` | text | Required. |
-| `no_return` | yes or no | It is known that there is no way back, because the format of the data changes. |
-
 ### System
 
 What system it carries, as far as its virtual processor has to know.
@@ -1473,7 +1391,6 @@ What system it carries, as far as its virtual processor has to know.
 |---|---|---|
 | `node` | text | Required. |
 | `location` | text or null |  |
-| `disks` | [Disks](#disks) or null |  |
 
 ### Template
 
@@ -1513,10 +1430,7 @@ What system it carries, as far as its virtual processor has to know.
 | `node` | text | Required. Fingerprint of the target. |
 | `limit_mib` | number or null | MiB per second; without limit by default. |
 | `patience_secs` | number or null | Seconds without getting closer to the end before giving up. |
-| `pause_ms` | number or null | The machine is only stopped if it is expected to be for less than these ms; 300 by default. |
-| `never_slow` | yes or no | Without slowing the machine down if it changes faster than it is copied: it gives up instead. |
 | `location` | text or null | Storage location of the target for its disks; none for its data folder. |
-| `disks` | [Disks](#disks) or null | Whether its disks are copied. If not said, they stay where they are if the target sees them too. |
 
 ### UpdateAt
 
