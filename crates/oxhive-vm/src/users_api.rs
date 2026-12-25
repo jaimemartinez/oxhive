@@ -24,6 +24,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -660,11 +661,11 @@ pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
         if access.may(VmReplicate, What::Something) {
             v["second_place"] = json!(v["repositories"]["copy"].is_object());
         }
-        (v["location"], v["beside_machines"], v["unreadable"], v["repositories"], v["unknown"]) = (Value::Null, json!(false), json!([]), Value::Null, json!({}));
+        (v["location"], v["beside_machines"], v["unreadable"], v["repositories"], v["unknown"], v["not_freed"]) = (Value::Null, json!(false), json!([]), Value::Null, json!({}), Value::Null);
         if v.get("error").is_some() {
             v["error"] = json!("The backups are not available now");
         }
-        for of in ["own_rules", "held", "replicas", "away"] {
+        for of in ["own_rules", "held", "replicas", "away", "last_whole"] {
             if let Some(all) = v[of].as_object_mut() {
                 all.retain(|id, _| id.parse().is_ok_and(|id| access.sees(id)));
             }
@@ -673,6 +674,13 @@ pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
         v["replicas"].as_object_mut().into_iter().flat_map(|r| r.values_mut()).for_each(|r| r["error"] = Value::Null);
         if let Some(items) = v["items"].as_array_mut() {
             items.retain(|b| own_machine(b).is_some_and(|id| access.sees(id)));
+            // Nor when somebody else made a backup, although they share something.
+            let seen: HashSet<u64> = items.iter().filter_map(|b| b["created"].as_u64()).collect();
+            for v in items.iter_mut().filter_map(|b| b["verified"].as_object_mut()) {
+                if v.get("shared_with").and_then(Value::as_u64).is_some_and(|at| !seen.contains(&at)) {
+                    v.remove("shared_with");
+                }
+            }
             // What was not added is already in the backup of someone else.
             items.iter_mut().for_each(|b| b["added"] = Value::Null);
             // The reason may be about the drive or the backups of someone else.

@@ -43,9 +43,17 @@ export function guide(title, intro, fields, make) {
 export const onLinux = (N) => !/windows/i.test(N.node?.os ?? "");
 export const EDIT = "sudoedit /etc/oxhive/oxhive.toml", quote = (t) => JSON.stringify(t);
 export const RESTART = ["Restart Oxhive. The machines go on running.", "sudo systemctl restart oxhive"];
+/** The drive that the system mounts for a folder, with its unit. Undefined where the node does not say its drives. */
+export const driveOf = (N, folder) => {
+  const all = N.backups?.repositories?.drives?.points;
+  return all && (all.filter((p) => folder === p.point || folder.startsWith(`${p.point}/`)).sort((a, b) => b.point.length - a.point.length)[0] ?? null);
+};
+/** Without its drive the service has to start all the same, and the machines with it: the place has a hyphen, and nothing requires the drive.
+ *  It is where the drive is mounted and not a folder inside: the service would go on seeing the old one after it is pulled out and connected again. */
+const lines = (N, folder) => { const d = driveOf(N, folder); return `${d ? `[Unit]\nAfter=${d.unit}\n` : ""}[Service]\nReadWritePaths=-${d?.point ?? folder}`; };
 /** To start the server of the machines with more options; `args` is ["--option", "value", …]. */
 export const withOptions = (N, args, folder) => (onLinux(N) ? [
-  folder && ["Let the service write there. In the editor that opens, write these lines.", "sudo systemctl edit oxhive", `[Unit]\nRequiresMountsFor=${folder}\n[Service]\nReadWritePaths=${folder}`],
+  folder && ["Let the service write there. In the editor that opens, write these lines.", "sudo systemctl edit oxhive", lines(N, folder)],
   [`Open the configuration and add this to the "args" of the module "vm".`, EDIT, args.map(quote).join(", ")], RESTART]
   : [["Close Oxhive and start it with these options. The machines go on running.", `oxhive-vm serve ${args.map((a) => (/\s/.test(a) ? quote(a) : a)).join(" ")}`]]);
 

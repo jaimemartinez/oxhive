@@ -195,10 +195,10 @@ pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>>
                 errors.push(format!("There is already an interface {name} that Oxhive did not create; leaving it alone"));
             }
             Step::Delete { name } if env.in_use.contains(name) => {
-                errors.push(format!("{name} is the network card of a running VM; shut it down first"));
+                errors.push(format!("{name} is the network card of a running machine; shut it down first"));
             }
             Step::Delete { name } if env.members.contains_key(name) => {
-                errors.push(format!("{name} has VMs connected ({}); disconnect them first", env.members[name].join(", ")));
+                errors.push(format!("{name} has machines connected ({}); disconnect them first", env.members[name].join(", ")));
             }
             Step::Delete { name } if name.starts_with(crate::model::BOND) => {
                 let deleted = |n: &String| steps.iter().any(|s| matches!(s, Step::Delete { name } if name == n));

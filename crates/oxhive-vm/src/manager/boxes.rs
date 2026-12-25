@@ -43,10 +43,15 @@ pub(super) struct Boxes {
     turns: Mutex<BTreeMap<u32, Arc<tokio::sync::Mutex<()>>>>,
     /// Those that somebody asked for, for a start that was decided before not to win over them.
     stops: Mutex<Stops>,
+    /// Held while the list of those that start with the node is read and changed.
+    list: Mutex<()>,
 }
 
 #[derive(Clone, Default)]
 struct Stops(BTreeMap<u32, (u64, u32)>);
+
+/// The number and name of a container, and each network with its address there.
+type BoxAddresses = (u32, String, Vec<(String, Ipv4Addr)>);
 
 impl Stops {
     /// How many there have been, or nothing if there is one now. What is the same later had none meanwhile.
@@ -118,6 +123,11 @@ fn cards(v: &View) -> impl Iterator<Item = (&String, &Option<Ipv4Addr>, &String)
     v.settings.networks.iter().filter_map(|n| if let BoxNetwork::Named { network, address, mac: Some(mac) } = n { Some((network, address, mac)) } else { None })
 }
 
+/// The addresses that a container has written, each with its network.
+pub(crate) fn written(s: &oxhive_box::proto::Settings) -> Vec<(String, Ipv4Addr)> {
+    s.networks.iter().filter_map(|n| if let BoxNetwork::Named { network, address: Some(a), .. } = n { Some((network.clone(), *a)) } else { None }).collect()
+}
+
 /// What a backup says of the container it is of.
 pub(super) fn saved_in(b: &Backup) -> Option<Saved> {
     serde_json::from_value(b.meta.config[CONTAINER].clone()).ok()
@@ -152,6 +162,11 @@ impl Manager {
 
     pub async fn ask_box<T: DeserializeOwned + Send + 'static>(&self, ask: Ask, secs: u64) -> Result<T> {
         door::container(&ask, |id| self.known_box(id).map(|v| v.settings))?;
+        self.tell_box(ask, secs).await
+    }
+
+    /// Without asking who may: only for what undoes an order that was allowed.
+    async fn tell_box<T: DeserializeOwned + Send + 'static>(&self, ask: Ask, secs: u64) -> Result<T> {
         let socket = self.boxes.socket.get().cloned().ok_or_else(|| told(Fault::new(Why::Absent, client::NOT_RUNNING)))?;
         let got = tokio::task::spawn_blocking(move || client::ask(&socket, &ask, Duration::from_secs(secs))).await.context("internal failure")?.map_err(told)?;
         // It answers, so the list does not go on saying that it is not there.
@@ -246,6 +261,11 @@ impl Manager {
 
     pub(crate) fn box_ids(&self) -> Vec<u32> {
         self.boxes.known.lock().unwrap().all.keys().copied().collect()
+    }
+
+    pub(super) fn running_box_addresses(&self) -> Vec<BoxAddresses> {
+        let k = self.boxes.known.lock().unwrap();
+        k.all.values().filter(|v| v.state != State::Stopped).map(|v| (v.id, v.settings.name.clone(), written(&v.settings))).collect()
     }
 
     pub(super) fn box_plugs(&self) -> Vec<Plug> {
@@ -388,7 +408,8 @@ impl Manager {
         let id = self.ask_box::<u32>(ask, secs).await?;
         let clean = self.release_id(id).await;
         if clean.is_err() {
-            let _ = self.ask_box::<()>(Ask::Delete { id }, 120).await;
+            // Whoever may make them may not always delete them, and this one was never theirs.
+            let _ = self.tell_box::<()>(Ask::Delete { id }, 120).await;
         }
         let _ = self.look_at_boxes().await;
         clean.map(|()| id)
@@ -424,6 +445,7 @@ impl Manager {
 
     fn forget_start(&self, id: u32) {
         self.boxes.known.lock().unwrap().tries.remove(&id);
+        let _one = self.boxes.list.lock().unwrap();
         let mut s = self.started();
         if s.waiting.contains(&id) {
             s.waiting.retain(|w| *w != id);
@@ -472,6 +494,7 @@ impl Manager {
     }
 
     fn start_with_node(self: Arc<Self>, boot: &str, tasks: &Arc<Tasks>) {
+        let one = self.boxes.list.lock().unwrap();
         let mut s = self.started();
         if s.boot != boot {
             let k = self.boxes.known.lock().unwrap();
@@ -481,6 +504,7 @@ impl Manager {
             s = Started { boot: boot.into(), waiting: list.into_iter().map(|(_, id)| id).collect() };
             self.save_started(&s);
         }
+        drop(one);
         let tasks = tasks.clone();
         tokio::spawn(async move {
             for id in s.waiting {
@@ -609,10 +633,9 @@ impl Manager {
         let b = done.map_err(|e| if busy.cancelled() { Error::conflict("Backup cancelled") } else { Error { message: format!("The backup failed; the container was not affected. {}", e.message), ..e } })?;
         self.verify_backup(Place::First, b.id).await?;
         self.copies.wake.notify_one();
-        if automatic {
-            self.prune(id).await?;
-        }
-        Ok((v.state != State::Stopped).then(|| "The disks were caught at one instant while it ran, as after a power cut".into()))
+        let old = if automatic { self.prune_after(id).await } else { None };
+        let caught = (v.state != State::Stopped).then(|| "The disks were caught at one instant while it ran, as after a power cut".to_string());
+        Ok(caught.into_iter().chain(old).reduce(|a, b| format!("{a}. {b}")))
     }
 
     async fn copy_box(self: &Arc<Self>, v: &View, automatic: bool, busy: Arc<Busy>) -> Result<Backup> {
@@ -653,7 +676,8 @@ impl Manager {
     }
 
     /// Always a new one: nothing is overwritten.
-    pub(super) async fn restore_box(self: &Arc<Self>, repo: Arc<Repo>, b: Backup, saved: Saved) -> Result<u32> {
+    pub(super) async fn restore_box(self: &Arc<Self>, repo: Arc<Repo>, b: Backup, mut saved: Saved) -> Result<u32> {
+        door::whole_box(&mut saved.settings);
         self.given_boxes().await?;
         let id: u32 = self.ask_box(Ask::RestoreBegin { saved, sizes: b.disks.iter().map(|d| d.size).collect() }, 60).await?;
         if let Err(e) = self.release_id(id).await {
@@ -703,4 +727,21 @@ fn read_at(_: &std::fs::File, _: u64, _: &mut [u8]) -> anyhow::Result<()> {
 #[cfg(not(unix))]
 fn write_at(_: &std::fs::File, _: u64, _: &[u8]) -> anyhow::Result<()> {
     anyhow::bail!(client::NOT_RUNNING)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::backup::tests::Lab;
+
+    /// Otherwise the one that was stopped would start again by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_one_while_another_starts_forgets_both() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        m.save_started(&Started { boot: "this".into(), waiting: (200..216).collect() });
+        std::thread::scope(|s| (200..216).for_each(|id| _ = s.spawn(move || m.forget_start(id))));
+        assert_eq!(m.started().waiting, Vec::<u32>::new());
+        assert_eq!(m.started().boot, "this");
+    }
 }

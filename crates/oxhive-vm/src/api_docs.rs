@@ -91,7 +91,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("DELETE /shares/{name}", "Forget the location, if no machine has disks there, and disconnect its drive. What is in it stays. `force` leaves behind a server that is gone"),
     ("PUT /storage/{name}/safe-writes", "What a person knows of a network drive: whether its server confirms a write only when it is on its drive (`yes`, `no`, `unknown`)"),
     ("GET /storage", "The storage locations, with their space. Only their names for whoever sees some machines"),
-    ("GET /backups", "The backups and how they are made"),
+    ("GET /backups", "The backups and how they are made. `repositories.drives` has the drives that the system mounts, with their units, and in `hard_lines` the lines of the service that keep it from starting without the drive of the backups"),
     ("GET /backups/{backup}/files", "The file systems in the disks of a backup, and what is wrong with each one"),
     ("GET /backups/{backup}/files/{volume}", "A folder inside a backup. Without `node`, the first one of the file system; with `find`, only the names that contain it"),
     ("GET /backups/{backup}/files/{volume}/{node}", "A file inside a backup, as it was"),

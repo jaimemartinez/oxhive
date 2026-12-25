@@ -264,7 +264,7 @@ fn a_switch_with_running_vms_is_not_deleted() {
     h.0.lock().unwrap().env.members.insert("oxb-internal".into(), vec!["oxt123".into()]);
     let empty = Desired { nodes: example().nodes, ..Desired::default() };
     let m = e.apply(&empty, &Options::default(), &no_guard).unwrap_err().to_string();
-    assert!(m.contains("has VMs connected"), "{m}");
+    assert!(m.contains("has machines connected"), "{m}");
 }
 
 /// Handwritten samples in the format of iproute2 and nft; the real ones are
@@ -359,6 +359,22 @@ async fn api_requires_the_token_except_for_health() {
     assert!(s == StatusCode::OK && b.contains(r#""steps":[]"#), "{b}");
     let (s, b) = call("POST", "/v1/apply", good(), "{".into()).await;
     assert!(s == StatusCode::BAD_REQUEST && b.contains("Invalid JSON"), "{b}");
+
+    // Only what is wrong and where, for whoever wrote it.
+    let said = async |what: &str, from: &str, to: &str| {
+        let text = body(q).replacen(from, to, 1);
+        assert!(text.contains(to), "{what}");
+        let (s, b) = call("POST", "/v1/explain", good(), text).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {b}");
+        serde_json::from_str::<serde_json::Value>(&b).unwrap()["error"].as_str().unwrap().to_string()
+    };
+    assert_eq!(said("the question", r#""service":"tcp/5432""#, r#""service":"https""#).await, r#"Invalid service: "https". Use tcp/443, udp/5000-5010 or icmp"#);
+    let rule = |services: &str| format!(r#""rules":[{{"name":"web-in","from":{{"group":"x"}},"to":"y","services":[{services}]}}],"#);
+    let with = |services: &str| format!(r#"{{"desired":{{"nodes":[],{}"networks":[]}},"from":"a","to":"b","service":"icmp"}}"#, rule(services));
+    let (s, b) = call("POST", "/v1/explain", good(), with(r#""tcp/22","https""#)).await;
+    assert!(s == StatusCode::BAD_REQUEST && b.contains(r#""error":"Rule web-in: Invalid service: \"https\". Use tcp/443, udp/5000-5010 or icmp""#), "{b}");
+    let (_, b) = call("POST", "/v1/explain", good(), with("1")).await;
+    assert!(b.contains("Invalid JSON: desired.rules[0].services[0]: invalid type"), "{b}");
 }
 
 // ---- Groups of cards ----

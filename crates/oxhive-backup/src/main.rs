@@ -152,7 +152,7 @@ fn main() -> Result<()> {
                 let state = match l.verified {
                     None => "not verified".into(),
                     Some(v) if v.damaged == 0 => "verified".into(),
-                    Some(v) => format!("DAMAGED ({} places)", v.damaged),
+                    Some(v) => format!("DAMAGED ({} place{}{})", v.damaged, if v.damaged == 1 { "" } else { "s" }, if v.shared_with.is_some() { ", shared with another backup" } else { "" }),
                 };
                 let disks: Vec<_> = b.disks.iter().map(|d| format!("{} {} bytes", d.name, d.size)).collect();
                 let guard = l.guard.reason().map(|r| format!("  ({r})")).unwrap_or_default();

@@ -156,7 +156,8 @@ pub struct Card {
     pub cable: bool,
 }
 
-/// Every machine there is and every card they have. If two clash, the first one wins.
+/// Every machine there is and every card they have. If two clash, the one that is already using it wins,
+/// then the one that runs, and otherwise the first one.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Machines {
@@ -172,7 +173,7 @@ pub struct Plugged {
     pub tap: Option<String>,
     pub mtu: u32,
     pub error: Option<String>,
-    /// Only for a container: nobody asks from inside for what the network gives, so it is said here.
+    /// Nobody asks from inside a container for what the network gives, and the first start of a machine is written with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub given: Option<Given>,
 }
@@ -180,6 +181,8 @@ pub struct Plugged {
 /// What a card of the network has, the same that its machines get by asking.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Given {
+    /// Whether a machine that asks for an address is answered.
+    pub asked: Answers,
     /// Absent if nobody gives them in this network and none was written.
     pub address: Option<Ipv4Addr>,
     pub prefix: u8,
@@ -192,18 +195,35 @@ pub struct Given {
     pub router6: Option<Ipv6Addr>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Answers {
+    /// This node does.
+    Always,
+    /// Whoever is in its physical network, or a machine that is allowed to.
+    Perhaps,
+    #[default]
+    Never,
+}
+
 impl Given {
-    fn of(d: &Desired, n: &Network, p: &Port) -> Given {
-        let (table, address) = (Table::of(d, n), p.ips.first().copied());
+    fn of(d: &Desired, n: &Network, p: &Port, table: Option<&Table>) -> Given {
+        let address = p.ips.first().copied();
+        let others = || matches!(n.kind, Kind::Vlan { .. }) || d.ports.iter().any(|o| o.network == n.name && o.dhcp_server && o.mac != p.mac);
         let block = n.cidrs.iter().find(|c| address.is_some_and(|a| c.is_host(a))).or(n.cidrs.first());
         let name = |t: &Table| Some(format!("{}.{}", t.names.iter().find(|(_, ip)| Some(**ip) == address)?.0, t.zone.as_ref()?));
         Given {
+            asked: match table {
+                Some(t) if t.cards.contains_key(&p.mac) => Answers::Always,
+                None if others() => Answers::Perhaps,
+                _ => Answers::Never,
+            },
             address,
             prefix: block.map_or(0, |c| c.mask().count_ones() as u8),
             router: n.gateway.filter(|g| Some(*g) != address),
-            dns: table.as_ref().map(|t| t.dns.clone()).unwrap_or_default(),
-            name: table.as_ref().and_then(name),
-            zone: table.and_then(|t| t.zone),
+            dns: table.map(|t| t.dns.clone()).unwrap_or_default(),
+            name: table.and_then(name),
+            zone: table.and_then(|t| t.zone.clone()),
             address6: n.ipv6.as_ref().map(|s| s.cidr.of(p.mac)),
             router6: n.ipv6.as_ref().and_then(|s| s.router),
         }
@@ -397,6 +417,18 @@ impl<H: Host> Engine<H> {
         next.ports.extend(gone.into_iter().filter(|p| env.in_use.contains(&p.tap())));
         next.ports.iter().for_each(|p| drop(taken.add(p)));
 
+        // Whoever is using an address goes first: another one that is given it now does not take it away. Then those
+        // that run or are about to, so that one that is off keeps nobody from starting.
+        let uses = |c: &Card| {
+            let mut had = old.iter().filter(|p| p.mac == c.mac && p.network == c.network && c.ips.iter().all(|ip| p.ips.contains(ip)));
+            // It may have been given its interface a moment ago and not have it open yet.
+            !c.ips.is_empty() && had.any(|p| env.in_use.contains(&p.tap()) || c.running && p.plug.is_some())
+        };
+        let mut order: Vec<usize> = (0..m.cards.len()).collect();
+        order.sort_by_key(|i| { let c = &m.cards[*i]; (!uses(c), !c.running) });
+        let mut used: BTreeSet<Ipv4Addr> = m.cards.iter().filter(|c| uses(c)).flat_map(|c| c.ips.iter().copied()).collect();
+        used.extend(next.ports.iter().flat_map(|p| p.ips.iter().copied()));
+
         // The addresses that the node gives stay with their card, also while it is off.
         fn gives<'a>(d: &'a Desired, c: &Card) -> Option<&'a Network> {
             d.network(&c.network).filter(|n| n.dhcp.is_some() && c.ips.is_empty() && !c.any_address)
@@ -416,7 +448,8 @@ impl<H: Host> Engine<H> {
 
         let mut out = Vec::new();
         let mut running = BTreeSet::new();
-        for c in &m.cards {
+        let mut written = Vec::new();
+        for (i, c) in order.iter().map(|i| (*i, &m.cards[*i])) {
             let mut ips = c.ips.clone();
             let mut errors = vec![];
             if let Some(n) = gives(&next, c) {
@@ -459,6 +492,9 @@ impl<H: Host> Engine<H> {
             }
             if errors.is_empty() {
                 errors = taken.add(&p);
+                if !errors.is_empty() && p.ips.iter().any(|ip| used.contains(ip)) {
+                    errors.push("Another one that is running has that address: choose another one, or stop it first".into());
+                }
             }
             let mtu = net.map_or(0, |n| next.mtu(n));
             let ok = errors.is_empty();
@@ -473,15 +509,23 @@ impl<H: Host> Engine<H> {
             }
             out.push(Plugged { vm: c.vm, network: c.network.clone(), tap, mtu, error: (!ok).then(|| errors.join(". ")), given: None });
             if ok {
-                next.ports.push(p);
+                written.push((i, p));
             }
         }
+        // In the order of the question, so that starting or stopping one does not change what is written of the others.
+        written.sort_by_key(|(i, _)| *i);
+        next.ports.extend(written.into_iter().map(|(_, p)| p));
         // Its card is wrong now, but the machine started when it was not.
         next.ports.extend(old.into_iter().filter(|p| env.in_use.contains(&p.tap()) && !running.contains(&p.tap()) && taken.add(p).is_empty()));
-        for (o, c) in out.iter_mut().zip(&m.cards).filter(|(o, c)| c.cable && o.error.is_none()) {
+        let tables: BTreeMap<_, _> = next.networks.iter().map(|n| (&n.name, Table::of(&next, n))).collect();
+        for (o, c) in out.iter_mut().zip(order.iter().map(|i| &m.cards[*i])).filter(|(o, c)| (c.cable || c.running) && o.error.is_none()) {
             let p = next.ports.iter().find(|p| p.mac == c.mac && p.network == c.network);
-            o.given = p.zip(next.network(&c.network)).map(|(p, n)| Given::of(&next, n, p));
+            o.given = p.zip(next.network(&c.network)).map(|(p, n)| Given::of(&next, n, p, tables[&n.name].as_ref()));
         }
+        // The answer goes in the order of the question.
+        let mut back: Vec<_> = order.into_iter().zip(out).collect();
+        back.sort_by_key(|(i, _)| *i);
+        let out: Vec<_> = back.into_iter().map(|(_, p)| p).collect();
         if fresh && next.ports.is_empty() {
             return Ok(out);
         }

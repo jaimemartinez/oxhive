@@ -219,6 +219,8 @@ pub enum Network {
 pub struct Tap {
     pub name: String,
     pub mtu: u32,
+    /// What its network has for it, if the module says so.
+    pub given: Option<crate::networks::Given>,
 }
 
 impl Network {

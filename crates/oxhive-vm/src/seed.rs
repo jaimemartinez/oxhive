@@ -4,7 +4,8 @@
 //! string, so none can add keys. The values are checked on top of that.
 
 use crate::error::{Error, Result};
-use crate::model::Vm;
+use crate::model::{Network, Vm};
+use crate::networks::Answers;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha_crypt::{Algorithm, Params, PasswordHasher, ShaCrypt};
@@ -47,6 +48,13 @@ pub struct Guest {
     /// cloud-init installs the QEMU agent. Those from before it could be chosen go without it.
     #[serde(default)]
     agent: bool,
+    /// The guest looks at its cards again on each start. In one from before that, its files may have been
+    /// changed by hand since, and they would be lost.
+    #[serde(default)]
+    follows: bool,
+    /// How its cards were set up the last time that it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cards: Option<Value>,
 }
 
 impl std::fmt::Debug for Guest {
@@ -168,35 +176,149 @@ impl NewGuest {
             }
         };
         let (hostname, user, ssh_keys, network) = (self.hostname, self.user, self.ssh_keys, self.network);
-        Ok(Guest { instance_id: new_instance()?, hostname, user, ssh_keys, password_hash, network, agent: self.agent })
+        Ok(Guest { instance_id: new_instance()?, hostname, user, ssh_keys, password_hash, network, agent: self.agent, follows: true, cards: None })
     }
 }
 
-/// Address of the network card to configure.
-fn first_card(vm: &Vm) -> Option<String> {
-    vm.settings.networks.first().map(|c| vm.mac(c))
+/// How a card gets its address.
+enum How {
+    Asks,
+    Has { address: String, gateway: Option<IpAddr>, dns: Vec<IpAddr> },
+    /// Nobody would answer, and the start would wait for it.
+    Nothing,
 }
 
 impl Guest {
     /// The same configuration for another machine, which must configure itself from scratch.
     pub fn renewed(&self, hostname: String) -> anyhow::Result<Self> {
-        Ok(Self { instance_id: new_instance()?, hostname, ..self.clone() })
+        Ok(Self { instance_id: new_instance()?, hostname, follows: true, cards: None, ..self.clone() })
     }
 
     /// What the API shows: that there is a password, never its hash.
     pub fn view(&self) -> Value {
         json!({
             "instance_id": self.instance_id, "hostname": self.hostname, "user": self.user, "ssh_keys": self.ssh_keys,
-            "password_set": self.password_hash.is_some(), "network": self.network, "agent": self.agent,
+            "password_set": self.password_hash.is_some(), "network": self.network, "agent": self.agent, "follows_cards": self.follows,
         })
+    }
+
+    /// The card in position `i`: how it gets its address, whether that is certain, whether there is a way out
+    /// for IPv4 through it, and the ending of the names of its network.
+    fn card(&self, i: usize, network: &Network) -> (How, bool, bool, Option<String>) {
+        let given = if let Network::Named { tap, .. } = network { tap.as_ref().and_then(|t| t.given.as_ref()) } else { None };
+        let zone = given.and_then(|g| g.zone.clone());
+        if let (0, Address::Static { address, gateway, dns }) = (i, &self.network) {
+            return (How::Has { address: address.clone(), gateway: *gateway, dns: dns.clone() }, true, gateway.is_some_and(|g| g.is_ipv4()), zone);
+        }
+        let Some(g) = given else {
+            // Of a bridge of the node, or of an older module, nothing is known.
+            return (How::Asks, matches!(network, Network::User { .. }), true, None);
+        };
+        let written = g.address.filter(|_| (1..=32).contains(&g.prefix)).map(|a| How::Has { address: format!("{a}/{}", g.prefix), gateway: g.router.map(Into::into), dns: g.dns.iter().map(|d| (*d).into()).collect() });
+        match (g.asked, written) {
+            (Answers::Always, _) => (How::Asks, true, g.router.is_some(), zone),
+            // Whoever answers there may know its name servers too, and DHCP was chosen for the first one.
+            (Answers::Perhaps, w) if i == 0 || w.is_none() => (How::Asks, false, true, zone),
+            (_, Some(w)) => (w, true, g.router.is_some(), zone),
+            _ => (How::Nothing, false, false, zone),
+        }
+    }
+
+    /// Only one card is the way out, the first one that has it: with two, which of them is used is a matter of luck.
+    fn network_config(&self, vm: &Vm) -> Value {
+        let cards: Vec<_> = vm.settings.networks.iter().enumerate().map(|(i, c)| (i, c, self.card(i, &c.network))).collect();
+        let way_out = cards.iter().find(|c| c.2.2).map(|c| c.0);
+        let waited = way_out.or(cards.iter().find(|c| !matches!(c.2.0, How::Nothing)).map(|c| c.0));
+        let mut all = serde_json::Map::new();
+        for (i, c, (how, certain, _, zone)) in cards {
+            // By its slot: it keeps its name when another one is taken out.
+            let name = format!("eth{}", c.slot.map_or(i, usize::from));
+            let mut e = json!({ "match": { "macaddress": vm.mac(c) }, "set-name": name });
+            // Otherwise the start waits up to two minutes for it.
+            if !certain && waited != Some(i) {
+                e["optional"] = json!(true);
+            }
+            let mut names = json!({});
+            match how {
+                How::Asks => {
+                    e["dhcp4"] = json!(true);
+                    if way_out.is_some_and(|w| w != i) {
+                        // Not every system knows the first one, and then the other says which goes last.
+                        e["dhcp4-overrides"] = json!({ "use-routes": false, "route-metric": 1000 + i });
+                    }
+                }
+                How::Has { address, gateway, dns } => {
+                    e["addresses"] = json!([address]);
+                    if let Some(g) = gateway.filter(|g| g.is_ipv6() || way_out == Some(i)) {
+                        e["routes"] = json!([{ "to": if g.is_ipv4() { "0.0.0.0/0" } else { "::/0" }, "via": g }]);
+                    }
+                    if !dns.is_empty() {
+                        names["addresses"] = json!(dns);
+                    }
+                }
+                How::Nothing => {}
+            }
+            if let Some(z) = zone {
+                names["search"] = json!([z]);
+            }
+            if names != json!({}) {
+                e["nameservers"] = names;
+            }
+            all.insert(name, e);
+        }
+        json!({ "version": 2, "ethernets": all })
+    }
+
+    /// What was written before it followed its cards: only the first one. Those systems do not read it again,
+    /// but cloud-init gives a card the name that is here on every start, also when it changes nothing else, and
+    /// what was set up by hand for `ens4` would find an `eth1`.
+    fn only_the_first(&self, vm: &Vm) -> Value {
+        let mut config = vec![];
+        if let Some(c) = vm.settings.networks.first() {
+            let subnet = match &self.network {
+                Address::Dhcp => json!({ "type": "dhcp" }),
+                Address::Static { address, gateway, .. } => {
+                    let mut s = json!({ "type": if address.contains(':') { "static6" } else { "static" }, "address": address });
+                    if let Some(g) = gateway {
+                        s["gateway"] = json!(g);
+                    }
+                    s
+                }
+            };
+            config.push(json!({ "type": "physical", "name": "eth0", "mac_address": vm.mac(c), "subnets": [subnet] }));
+            if let Address::Static { dns, .. } = &self.network
+                && !dns.is_empty()
+            {
+                config.push(json!({ "type": "nameserver", "address": dns }));
+            }
+        }
+        json!({ "version": 1, "config": config })
+    }
+
+    /// For a machine whose cards are plugged in. Whether something changed.
+    pub fn set_cards(&mut self, vm: &Vm) -> bool {
+        if !self.follows {
+            return false;
+        }
+        let new = Some(self.network_config(vm));
+        let changed = self.cards != new;
+        self.cards = new;
+        changed
     }
 
     fn documents(&self, vm: &Vm) -> [(&'static str, String); 3] {
         // `user` renames the default user of the image, which keeps its groups and its sudo.
         let mut user = json!({
-            "hostname": self.hostname, "manage_etc_hosts": true, "user": self.user, "users": ["default"],
-            "ssh_authorized_keys": self.ssh_keys, "chpasswd": { "expire": false },
+            "hostname": self.hostname, "manage_etc_hosts": true, "user": { "name": self.user }, "users": ["default"],
+            "chpasswd": { "expire": false },
         });
+        // An empty list is not valid.
+        if !self.ssh_keys.is_empty() {
+            user["ssh_authorized_keys"] = json!(self.ssh_keys);
+        }
+        if self.follows {
+            user["updates"] = json!({ "network": { "when": ["boot-new-instance", "boot"] } });
+        }
         if let Some(hash) = &self.password_hash {
             user["password"] = json!(hash);
             // Most images only accept keys over SSH, and here there are none to log in with.
@@ -210,29 +332,14 @@ impl Guest {
             // Some distributions leave it stopped until the next start.
             user["runcmd"] = json!(["systemctl start qemu-guest-agent || rc-service qemu-guest-agent start || true"]);
         }
-        let mut config = vec![];
-        if let Some(mac) = first_card(vm) {
-            let subnet = match &self.network {
-                Address::Dhcp => json!({ "type": "dhcp" }),
-                Address::Static { address, gateway, .. } => {
-                    let v6 = address.contains(':');
-                    let mut s = json!({ "type": if v6 { "static6" } else { "static" }, "address": address });
-                    if let Some(g) = gateway {
-                        s["gateway"] = json!(g);
-                    }
-                    s
-                }
-            };
-            config.push(json!({ "type": "physical", "name": "eth0", "mac_address": mac, "subnets": [subnet] }));
-            if let Address::Static { dns, .. } = &self.network
-                && !dns.is_empty()
-            {
-                config.push(json!({ "type": "nameserver", "address": dns }));
-            }
-        }
+        let network = match &self.cards {
+            _ if !self.follows => self.only_the_first(vm),
+            Some(c) => c.clone(),
+            None => self.network_config(vm),
+        };
         [
             ("meta-data", format!("{:#}\n", json!({ "instance-id": self.instance_id, "local-hostname": self.hostname }))),
-            ("network-config", format!("{:#}\n", json!({ "version": 1, "config": config }))),
+            ("network-config", format!("{network:#}\n")),
             ("user-data", format!("#cloud-config\n{user:#}\n")),
         ]
     }
@@ -400,10 +507,10 @@ mod tests {
         let doc = |i: usize| serde_json::from_str::<Value>(joliet[i].1.trim_start_matches("#cloud-config\n")).unwrap();
         assert!(joliet[2].1.starts_with("#cloud-config\n"));
         assert_eq!(doc(0)["local-hostname"], "web-1");
-        let net = &doc(1)["config"];
-        assert_eq!((&net[0]["mac_address"], &net[0]["subnets"][0]["gateway"]), (&json!("52:54:00:00:01:02"), &json!("192.0.2.1")));
-        assert_eq!(net[1]["address"][1], "2001:db8::53");
-        assert_eq!((&doc(2)["user"], &doc(2)["ssh_authorized_keys"][0]), (&json!("ana"), &json!(key(" ana@laptop"))));
+        let net = &doc(1)["ethernets"]["eth0"];
+        assert_eq!((&net["match"]["macaddress"], &net["addresses"], &net["routes"]), (&json!("52:54:00:00:01:02"), &json!(["192.0.2.10/24"]), &json!([{ "to": "0.0.0.0/0", "via": "192.0.2.1" }])));
+        assert_eq!(net["nameservers"]["addresses"][1], "2001:db8::53");
+        assert_eq!((&doc(2)["user"]["name"], &doc(2)["ssh_authorized_keys"][0]), (&json!("ana"), &json!(key(" ana@laptop"))));
         assert!(doc(2)["ssh_pwauth"].is_null(), "there is a key to log in with");
         assert_eq!(doc(2)["packages"], json!(["qemu-guest-agent"]), "unless told otherwise");
         assert!(!disc.windows(8).any(|w| w == "s3cret-é".as_bytes().get(..8).unwrap()));
@@ -417,6 +524,126 @@ mod tests {
         let mut old = serde_json::to_value(request(json!({})).unwrap().build(None).unwrap()).unwrap();
         old.as_object_mut().unwrap().remove("agent");
         assert!(!packages(&serde_json::from_value(old).unwrap()));
+    }
+
+    fn with_cards(networks: Value, given: &[Option<Value>]) -> Vm {
+        let mut vm: Vm = serde_json::from_value(json!({ "id": 258, "disks": [], "settings": { "name": "a", "cores": 1, "memory_mib": 64, "networks": networks } })).unwrap();
+        for (c, g) in vm.settings.networks.iter_mut().zip(given) {
+            if let Network::Named { tap, .. } = &mut c.network {
+                *tap = Some(crate::model::Tap { name: "oxt1".into(), mtu: 1500, given: g.clone().map(|g| serde_json::from_value(g).unwrap()) });
+            }
+        }
+        vm
+    }
+
+    fn given(asked: &str, address: Option<&str>, router: Option<&str>) -> Option<Value> {
+        Some(json!({ "asked": asked, "address": address, "prefix": 24, "router": router, "dns": [], "zone": null, "name": null, "address6": null, "router6": null }))
+    }
+
+    fn named(network: &str, slot: u8) -> Value {
+        json!({ "mode": "named", "network": network, "slot": slot })
+    }
+
+    #[test]
+    fn every_card_is_set_up_and_one_is_the_way_out() {
+        let auto = || request(json!({})).unwrap().build(None).unwrap();
+        let of = |g: &Guest, vm: &Vm| {
+            let v: Value = serde_json::from_str(&files(&g.disc(vm), true)[1].1).unwrap();
+            v["ethernets"].clone()
+        };
+        let mut lan = given("always", Some("10.1.0.9"), Some("10.1.0.1")).unwrap();
+        lan["zone"] = "lan.internal".into();
+        let vm = with_cards(json!([named("db", 0), { "mode": "user", "slot": 1 }, named("lan", 2), named("alone", 5), named("office", 6), { "mode": "bridge", "bridge": "br0", "slot": 7 }]),
+            &[given("never", Some("10.2.0.9"), None), None, Some(lan), given("never", None, None), given("perhaps", None, None), None]);
+        let net = of(&auto(), &vm);
+        assert_eq!(net["eth0"], json!({ "match": { "macaddress": "52:54:00:00:01:02" }, "set-name": "eth0", "addresses": ["10.2.0.9/24"] }), "fixed, and it leads nowhere");
+        assert_eq!(net["eth1"], json!({ "match": { "macaddress": "52:54:00:10:01:02" }, "set-name": "eth1", "dhcp4": true }), "the way out");
+        assert_eq!((&net["eth2"]["dhcp4"], &net["eth2"]["dhcp4-overrides"]["use-routes"], &net["eth2"]["nameservers"]), (&json!(true), &json!(false), &json!({ "search": ["lan.internal"] })));
+        assert!(net["eth2"]["optional"].is_null(), "the node always answers");
+        assert_eq!(net["eth5"], json!({ "match": { "macaddress": "52:54:00:50:01:02" }, "set-name": "eth5", "optional": true }), "nobody would answer");
+        for far in ["eth6", "eth7"] {
+            assert_eq!((&net[far]["dhcp4"], &net[far]["optional"], &net[far]["dhcp4-overrides"]["use-routes"]), (&json!(true), &json!(true), &json!(false)));
+        }
+
+        // The one that is waited for, although it is not certain.
+        let net = of(&auto(), &with_cards(json!([named("office", 0), { "mode": "user", "slot": 1 }]), &[given("perhaps", Some("192.0.2.7"), None)]));
+        assert!(net["eth0"]["dhcp4"] == true && net["eth0"]["optional"].is_null() && net["eth0"]["dhcp4-overrides"].is_null(), "{net}");
+        assert_eq!(net["eth1"]["dhcp4-overrides"]["use-routes"], false);
+        // A fixed one of IPv6 does not take the way out of IPv4 from the next.
+        let fixed = json!({ "network": { "mode": "static", "address": "2001:db8::5/64", "gateway": "2001:db8::1" } });
+        let net = of(&request(fixed).unwrap().build(None).unwrap(), &with_cards(json!([named("lan", 0), { "mode": "user", "slot": 1 }]), &[given("always", Some("10.1.0.9"), None)]));
+        assert_eq!((&net["eth0"]["routes"][0]["to"], &net["eth1"]["dhcp4-overrides"]), (&json!("::/0"), &Value::Null));
+        assert_eq!(of(&auto(), &with_cards(json!([]), &[])), json!({}));
+        // A module that says nothing of them.
+        assert_eq!(of(&auto(), &with_cards(json!([named("lan", 0)]), &[None]))["eth0"]["dhcp4"], true);
+    }
+
+    #[test]
+    fn the_cards_travel_with_the_machine_and_are_looked_at_on_each_start() {
+        let mut g = request(json!({})).unwrap().build(None).unwrap();
+        let vm = with_cards(json!([named("alone", 0)]), &[given("never", None, None)]);
+        assert!(g.set_cards(&vm) && !g.set_cards(&vm));
+        let there: Guest = serde_json::from_value(serde_json::to_value(&g).unwrap()).unwrap();
+        // The other node does not know yet what the network has for it.
+        assert!(there.disc(&with_cards(json!([named("alone", 0)]), &[None])) == g.disc(&vm));
+        let updates = |g: &Guest| files(&g.disc(&vm), true)[2].1.contains("boot-new-instance");
+        assert!(updates(&g) && g.view()["follows_cards"] == true);
+        // In one from before, what was changed by hand stays.
+        let mut old = serde_json::to_value(&g).unwrap();
+        old.as_object_mut().unwrap().remove("follows");
+        let old: Guest = serde_json::from_value(old).unwrap();
+        assert!(!updates(&old) && updates(&old.renewed("b".into()).unwrap()));
+        assert!(old.renewed("b".into()).unwrap().cards.is_none(), "its cards have other addresses");
+    }
+
+    #[test]
+    fn a_machine_from_before_is_left_as_it_is_until_it_is_saved_again() {
+        // As that version kept it.
+        let mut old: Guest = serde_json::from_value(json!({
+            "instance_id": "oxhive-0123", "hostname": "web-1", "user": "ana", "ssh_keys": [key("")],
+            "network": { "mode": "static", "address": "192.0.2.10/24", "gateway": "192.0.2.1", "dns": ["192.0.2.53"] },
+        })).unwrap();
+        let vm = with_cards(json!([named("lan", 0), named("db", 1), { "mode": "user", "slot": 2 }]), &[given("never", None, None), given("always", Some("10.2.0.9"), None)]);
+        let read = |g: &Guest| {
+            let f = files(&g.disc(&vm), true);
+            [0, 1, 2].map(|i| serde_json::from_str::<Value>(f[i].1.trim_start_matches("#cloud-config\n")).unwrap())
+        };
+        // It starts twice, and the node restarts between them.
+        for _ in 0..2 {
+            assert!(!old.set_cards(&vm), "nothing to keep");
+            let [meta, network, user] = read(&old);
+            assert_eq!(meta["instance-id"], "oxhive-0123", "the same system: it does nothing again");
+            assert!(user["updates"].is_null(), "nor looks at its network");
+            // Not even the name of a second card: what somebody wrote for it by hand goes by that name.
+            assert_eq!(network, json!({ "version": 1, "config": [
+                { "type": "physical", "name": "eth0", "mac_address": "52:54:00:00:01:02", "subnets": [{ "type": "static", "address": "192.0.2.10/24", "gateway": "192.0.2.1" }] },
+                { "type": "nameserver", "address": ["192.0.2.53"] },
+            ] }));
+            old = serde_json::from_value(serde_json::to_value(&old).unwrap()).unwrap();
+        }
+        assert_eq!(old.view()["follows_cards"], false, "the page offers to save it again");
+
+        let mut saved = request(json!({})).unwrap().build(Some(&old)).unwrap();
+        assert!(saved.set_cards(&vm) && saved.view()["follows_cards"] == true);
+        let [meta, network, user] = read(&saved);
+        assert_ne!(meta["instance-id"], "oxhive-0123");
+        assert_eq!((network["ethernets"].as_object().unwrap().len(), &user["updates"]["network"]["when"][1]), (3, &json!("boot")));
+    }
+
+    /// Written for `cloud-init schema`, which the tests of the repository run on them.
+    #[test]
+    fn writes_the_documents_for_cloud_init_to_check() {
+        let Ok(to) = std::env::var("OXHIVE_TEST_SEEDS") else { return };
+        let vm = with_cards(json!([{ "mode": "user", "slot": 0 }, named("lan", 1), named("alone", 2), named("db", 3)]),
+            &[None, given("always", Some("10.1.0.9"), Some("10.1.0.1")), given("never", None, None), given("never", Some("10.2.0.9"), None)]);
+        let fixed = json!({ "mode": "static", "address": "192.0.2.10/24", "gateway": "192.0.2.1", "dns": ["192.0.2.53"] });
+        for (name, change) in [("keys", json!({})), ("password", json!({ "ssh_keys": [], "password": "one two" })), ("neither", json!({ "ssh_keys": [], "agent": false })), ("fixed", json!({ "network": fixed }))] {
+            let dir = std::path::Path::new(&to).join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, text) in request(change).unwrap().build(None).unwrap().documents(&vm) {
+                std::fs::write(dir.join(file), text).unwrap();
+            }
+        }
     }
 
     #[test]

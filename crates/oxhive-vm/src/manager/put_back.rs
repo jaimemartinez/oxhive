@@ -742,6 +742,13 @@ mod tests {
                     // It was only an error, and the same server goes on.
                     holds(&m, if back { [3, 4] } else { [1, 2] }).await;
                 }
+                // Whoever dies does nothing more. This one is not dead: its cleaning, in the background, writes
+                // the same list as the second. It holds the manager until it ends, and that is what is waited for.
+                let limit = Instant::now() + Duration::from_secs(20);
+                while Arc::strong_count(&m) > 2 {
+                    assert!(Instant::now() < limit, "its cleaning does not end");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 let second = Lab::open(&lab.1);
                 holds(&second, if back { [3, 4] } else { [1, 2] }).await;
                 assert_eq!(second.entry(100).unwrap().restored.read().unwrap().is_some(), !back, "step {cut}");

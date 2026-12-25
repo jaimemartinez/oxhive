@@ -101,14 +101,22 @@ folder there that belongs to `oxhive`, add `"--backup-dir", "/mnt/backups"` to t
 
 ```ini
 [Unit]
-RequiresMountsFor=/mnt/backups
+After=mnt-backups.mount
 [Service]
-ReadWritePaths=/mnt/backups
+ReadWritePaths=-/mnt/backups
 ```
 
-Storage locations on other drives need `ReadWritePaths` too, with a hyphen
-(`ReadWritePaths=-/mnt/disks`) and without `RequiresMountsFor`, so that the machines on other drives start
-even if that one is missing.
+`After` has the name of the unit of the drive, which is what `systemd-escape --path --suffix=mount /mnt/backups`
+answers. The hyphen, and `nofail` in the line of the drive in `/etc/fstab`, let the node start without the
+drive: Oxhive says that the backups are not there, and writes nothing in the empty folder. **Do not write
+`RequiresMountsFor`**, which earlier versions told to write: with it, if the drive of the backups is missing
+when the node starts, neither Oxhive nor any machine starts, and no unit is marked as failed.
+
+Write in `ReadWritePaths` the place where the drive is mounted, and not a folder inside it: with a folder
+inside, a drive that is pulled out and connected again is not seen until Oxhive restarts.
+
+Storage locations on other drives need `ReadWritePaths` too, in the same way
+(`ReadWritePaths=-/mnt/disks`), so that the machines on other drives start even if that one is missing.
 
 **Cards connected to a bridge do not work with this unit**: QEMU needs for that a helper
 that runs as root, and the unit forbids it. NAT and published ports do work.
@@ -155,6 +163,7 @@ root and not encrypted. `sudo systemctl disable --now oxhive-shares` turns it of
 packages, so it is root without limits, and it only takes what was signed by a key in
 `/etc/oxhive/update-keys` or in the package, which brings none yet. `sudo systemctl disable --now oxhive-update` turns it off.
 `trial/run.sh` tries it with real packages and power cuts, in a test machine that it makes.
+`trial/cards.py` tries the network cards of a real Ubuntu on its first starts, on a computer that is thrown away after.
 
 `oxhive-box` runs [Linux containers](../docs/CONTAINERS.md). It is **not enabled** either: install
 `runc xz-utils dmsetup nftables` and run `sudo systemctl enable --now oxhive-box`. It runs as root, and the

@@ -146,7 +146,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 
 | Route | | Needs | Sends | Answers |
 |---|---|---|---|---|
-| `GET /backups` | The backups and how they are made | Viewer, with what they see |  | `200` |
+| `GET /backups` | The backups and how they are made. `repositories.drives` has the drives that the system mounts, with their units, and in `hard_lines` the lines of the service that keep it from starting without the drive of the backups | Viewer, with what they see |  | `200` |
 | `PUT /backups/policy` | Change the automatic backups | Administrator of all | [Policy](#policy) | `202`, a task |
 | `POST /backups/policy/preview` | Which backups a rule would delete and which stay, and why, without changing anything | Administrator of all | [RulePreview](#rulepreview) | `200` |
 | `PUT /backups/{backup}/protection` | Protect backup `backup` for `days` days | Administrator of the machine | [Protection](#protection) | `202`, a task |

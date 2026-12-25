@@ -18,14 +18,14 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 mod autostart;
 mod away;
 mod backup;
-mod boxes;
+pub(crate) mod boxes;
 mod brake;
 mod busy;
 mod changes;
@@ -40,10 +40,11 @@ mod import;
 mod limits;
 mod measure;
 mod migrate;
+mod mounts;
 mod move_disk;
 mod clean_room;
 mod files;
-mod ports;
+pub(crate) mod ports;
 mod arrive;
 pub mod feed;
 mod put_back;
@@ -323,6 +324,8 @@ pub struct Manager {
     sites: sites::Sites,
     /// Held while the rules of the backups are changed.
     rules_turn: Mutex<()>,
+    /// What does not let the space of the deleted backups be freed, since the last time it was tried.
+    not_freed: Mutex<Option<Value>>,
     copy_turn: tokio::sync::Mutex<()>,
     snaps: snap_rule::Snaps,
     /// Places to read the files inside the backups.
@@ -360,14 +363,39 @@ pub struct Manager {
     folders: folders::Folders,
 }
 
+/// The temporary files being written now. No other process writes ours: see `lock` in main.rs.
+static WRITING: (Mutex<BTreeSet<PathBuf>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+/// The turn to write one of them. Those of other files do not wait for it.
+struct Writing(PathBuf);
+
+impl Writing {
+    fn new(tmp: PathBuf, most: Duration) -> anyhow::Result<Self> {
+        let (mut all, waited) = WRITING.1.wait_timeout_while(WRITING.0.lock().unwrap(), most, |all| all.contains(&tmp)).unwrap();
+        anyhow::ensure!(!waited.timed_out(), "could not write {}: its drive does not finish an earlier write", tmp.display());
+        all.insert(tmp.clone());
+        Ok(Self(tmp))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.0.lock().unwrap().remove(&self.0);
+        WRITING.1.notify_all();
+    }
+}
+
+/// Two at once on the same file go one after the other: with the same temporary file, one would put
+/// in place what the other has half written. Whoever changes what it read needs a lock of its own.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
+    let writing = Writing::new(path.with_extension("tmp"), Duration::from_secs(30))?;
+    let tmp = &writing.0;
+    let mut f = std::fs::File::create(tmp).with_context(|| format!("could not write {}", tmp.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)?;
+    std::fs::rename(tmp, path).with_context(|| format!("could not write {}", path.display()))?;
     // Files on other drives are deleted counting on what this one says.
     Ok(storage::sync_folder(path)?)
 }
@@ -490,6 +518,7 @@ impl Manager {
             replicating: Default::default(),
             sites: Default::default(),
             rules_turn: Default::default(),
+            not_freed: Default::default(),
             copy_turn: Default::default(),
             snaps: Default::default(),
             readers: files::readers(),
@@ -1193,10 +1222,15 @@ impl Manager {
         let drives = self.drives_from(&vm, self.ready_arrival(e).await?).await?;
         let dir = self.vm_dir(id);
         self.prepare_firmware(&vm.settings, &dir)?;
-        if let Some(g) = &vm.guest {
+        let _ports = self.plug(&mut vm).await?;
+        if let Some(mut g) = vm.guest.clone() {
+            // Kept with the machine, so that wherever it goes its disc is the same.
+            if g.set_cards(&vm) {
+                vm.guest = Some(g.clone());
+                self.save(e, Vm { guest: Some(g.clone()), ..e.vm() })?;
+            }
             write_atomic(&qemu::seed_path(&dir), &g.disc(&vm))?;
         }
-        let _ports = self.plug(&mut vm).await?;
         for _ in 0..4 {
             match self.launch(e, &vm, &dir, &drives, until).await {
                 Err(err) if port_taken(&err.message) => {}

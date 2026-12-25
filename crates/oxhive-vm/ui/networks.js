@@ -345,7 +345,10 @@ export function networksPage(S) {
     };
     try {
       const a = await api(`${S.base}/networks/explain`, { method: "POST", body: { from: end(f.get("from")), to: end(f.get("to")), service: f.get("service").trim().toLowerCase() } });
-      answer.replaceChildren(...a.paths.map((p) => h("p", {}, state(...VERDICT[p.verdict]), h("span", {}, `${p.network && a.paths.length > 1 ? `On ${p.network}: ` : ""}${named(p.detail)}`), h("small", { class: "muted" }, `Decided at ${named(p.point)}`))));
+      const way = (p) => h("p", {}, state(...VERDICT[p.verdict]), h("span", {}, `${p.network && a.paths.length > 1 ? `On ${p.network}: ` : ""}${named(p.detail)}`), h("small", { class: "muted" }, `Decided at ${named(p.point)}`));
+      // The way that answers the question. The others, of machines with several cards, change nothing of it.
+      const best = a.paths.find((p) => p.verdict === a.verdict), others = a.paths.filter((p) => p !== best);
+      answer.replaceChildren(way(best), ...(others.length ? [h("details", {}, h("summary", {}, plural(others.length, "other way", "other ways")), others.map(way))] : []));
     } catch (err) { answer.replaceChildren(h("p", { class: "error" }, named(err.message))); }
   } }, h("span", {}, "May"), input("from", "From", "machine or address", "ends"), h("span", {}, "reach"), input("to", "To", "machine or address", "ends"),
   h("span", {}, "on"), input("service", "Service", "tcp/443"), h("button", { class: "btn" }, "Check"), ends);

@@ -6,12 +6,13 @@
 //! when another place is chosen: whoever goes back to the old one can still read it.
 
 use super::backup::is_good;
+use super::retain::{candidate, carry_out};
 use super::*;
 use crate::tasks::now;
 use crate::tls::write_private;
 use anyhow::ensure;
-use oxhive_backup::retention::{Candidate, Fate, Keep, decide};
-use oxhive_backup::{Bucket, Repo, Secret, try_key};
+use oxhive_backup::retention::{Candidate, Keep, decide, spare};
+use oxhive_backup::{Bucket, Listed, Repo, Secret, Verified, try_key};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
@@ -216,30 +217,24 @@ impl Manager {
         // One that cannot be read here may be needed from there.
         ensure!(unreadable.is_empty(), "no old copy is deleted while the record of a backup here cannot be read");
         let here: HashSet<&str> = mine.iter().map(|l| l.origin.as_str()).collect();
-        let (there, _) = to.list()?;
+        let mut there = to.list()?;
         let mut deleted = false;
+        // A copy is only read back when somebody asks for it: what counts is that nobody found it damaged.
+        let good = |v: &Option<Verified>| v.is_none() || is_good(v);
+        let needed = |l: &Listed| l.guard.reason().is_some() || here.contains(l.origin.as_str());
         for id in self.entries().iter().map(|e| e.vm().id).filter(|id| !held.contains(id)) {
-            let (points, all): (Vec<_>, Vec<_>) = there.iter().filter(|l| owners.is_own(&l.backup, id)).partition(|l| replicas::is_point(&l.backup));
             // The newest ones stay, although they are gone here.
-            for l in points.iter().skip(replicas::KEPT).filter(|l| !here.contains(l.origin.as_str()) && l.guard.reason().is_none()) {
-                to.delete(&l.backup.id)?;
-                deleted = true;
-            }
-            let all = all.into_iter().map(|l| Candidate {
-                id: l.backup.id.clone(),
-                created: l.backup.created,
-                // A copy is only read back when somebody asks for it: what counts is that nobody found it damaged.
-                good: l.verified.is_none() || is_good(&l.verified),
-                automatic: l.backup.meta.automatic,
-                guarded: l.guard.reason().is_some() || here.contains(l.origin.as_str()),
-            });
-            for (c, _) in decide(all.collect(), &keep, now()).into_iter().filter(|(_, f)| *f == Fate::Goes) {
-                match to.delete(&c.id) {
-                    Ok(()) => deleted = true,
-                    Err(_) if to.guard(&c.id).is_ok_and(|g| g.reason().is_some()) => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            let points = |all: &[Listed]| replicas::point_fates(all, |b| owners.is_own(b, id), needed);
+            deleted |= !carry_out(to, &mut there, points, is_good, || Ok(false))?.is_empty();
+            let others = |all: &[Listed]| {
+                let mine: Vec<&Listed> = all.iter().filter(|l| owners.is_own(&l.backup, id) && !replicas::is_point(&l.backup)).collect();
+                let of = |l: &&Listed| Candidate { good: good(&l.verified), guarded: needed(l), ..candidate(l) };
+                let mut fates = decide(mine.iter().map(of).collect(), &keep, now());
+                let whole: HashSet<&str> = mine.iter().filter(|l| is_good(&l.verified)).map(|l| l.backup.id.as_str()).collect();
+                spare(&mut fates, |c| whole.contains(c.id.as_str()));
+                fates
+            };
+            deleted |= !carry_out(to, &mut there, others, good, || Ok(false))?.is_empty();
         }
         if deleted {
             to.clean()?;
@@ -317,6 +312,38 @@ mod tests {
         // And the machine comes back whole from there.
         let new = m.restore_from(Place::Copy, left[0].clone(), None, true, vec![]).await.unwrap();
         lab.same_disks(100, new).await;
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_whole_copy_far_away_stays() {
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        let keys = Keys::open(&lab.1.join("received")).unwrap();
+        let k = keys.add("office", May::All, None).unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let server = tokio::spawn(async move { tls::serve(l, Far::new(keys), None).await.unwrap() });
+        let place = json!({ "url": url, "bucket": "office", "folder": "node", "key": k.key, "secret": k.secret, "keep": Keep::last(1) });
+        m.set_destination(serde_json::from_value(place).unwrap()).await.unwrap();
+        let key = m.offer_key(Place::Copy, "me".into(), false).await.unwrap();
+        m.create_repository(Place::Copy, "me".into(), key, false).await.unwrap();
+        m.set_backup_policy(Policy { every_hours: Some(24), keep: Keep::last(1), protect_days: None }).unwrap();
+        let round = async || {
+            m.backup(100, true).await.unwrap();
+            m.copy_backups().await.unwrap();
+        };
+        round().await;
+        let first = there(&m).await;
+        m.verify_backup(Place::Copy, first[0].clone()).await.unwrap();
+        // The new one is known to be whole here, but nobody read it there.
+        round().await;
+        let both = there(&m).await;
+        assert!(both.len() == 2 && both.contains(&first[0]), "the only copy that was read and is whole was deleted");
+        let new = both.into_iter().find(|b| *b != first[0]).unwrap();
+        m.verify_backup(Place::Copy, new.clone()).await.unwrap();
+        m.copy_backups().await.unwrap();
+        assert_eq!(there(&m).await, [new], "there is another now");
         server.abort();
     }
 }

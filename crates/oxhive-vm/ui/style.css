@@ -481,6 +481,7 @@ tr.within .origin { display: none; }
 .question { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
 .question input { width: 180px; }
 .question input[name=service] { width: 110px; }
+.answer summary { width: fit-content; margin-top: 10px; color: var(--muted); cursor: pointer; }
 .answer p { display: grid; justify-items: start; gap: 2px; padding-top: 10px; }
 
 /* Several nodes */

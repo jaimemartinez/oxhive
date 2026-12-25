@@ -23,7 +23,7 @@ encrypt an existing one, create another and `sync` to it.
 | `format.copy.json` | Copy of the previous one, only with encryption |
 | `chunks/ab/ab…` | Up to 1 MiB of data, named by the BLAKE3 of its plain contents, with LZ4 when it helps |
 | `backups/ID.json` | A checksum and the record: owner, configuration, disks and the chunks of their indexes |
-| `verified/ID.json` | When it was last read back, and how much was damaged |
+| `verified/ID.json` | When it was last read back, and how much was damaged, by itself or in what it shares with another |
 | `guards/ID.json` | Until when it cannot be deleted, and who is using it |
 | `holds/MACHINE.json` | That no rule deletes backups of a machine until a person decides, and why |
 | `damaged/` | Chunks set aside by a verification |

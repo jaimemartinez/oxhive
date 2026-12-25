@@ -659,10 +659,10 @@ async fn a_project_does_not_give_cards_without_protection() {
         assert_eq!(s.status(&ana, "POST", &format!("/vms/{id}/changes/check"), Some(then)).await, 403, "{cards}");
     }
     // What a change refuses, a new one too.
-    for (what, value) in [("resources", json!({ "cpu_share": 900 })), ("folders", json!([{ "name": "x", "path": "/" }]))] {
+    for (what, value, why) in [("resources", json!({ "cpu_share": 900 }), 403), ("folders", json!([{ "name": "x" }]), 400)] {
         let mut m = made(named(json!({})));
         m["settings"][what] = value;
-        assert!([400, 403, 422].contains(&s.status(&ana, "POST", "/vms", Some(m)).await), "{what}");
+        assert_eq!(s.status(&ana, "POST", "/vms", Some(m)).await, why, "{what}");
     }
     // What makes one from something else takes the whole node.
     s.done(&ana, "POST", &format!("/vms/{id}/backups"), None).await;

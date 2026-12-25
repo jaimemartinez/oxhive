@@ -173,6 +173,8 @@ impl Manager {
         let turn = Turn::new(&self.copies.copying);
         let (this, r) = (self.clone(), turn.1.clone());
         let done = blocking(move || {
+            this.first.wait_for_its_drive();
+            second.wait_for_its_drive();
             let (from, to) = (this.first.get()?, second.get()?);
             this.match_holds(&from, &to)?;
             let done = copy(&from, &to, &second.dir, &r);
@@ -276,7 +278,13 @@ impl Manager {
     /// Both repositories, for those who see the whole node.
     pub async fn repositories(self: &Arc<Self>) -> Result<Value> {
         let first = self.first.clone();
-        let (state, free, previous) = blocking(move || Ok((first.state(), first.free(), first.previous()))).await?;
+        let data = self.data.clone();
+        let dirs = [Some(first.dir.clone()), first.previous(), self.second_place().filter(|s| !s.is_far()).map(|s| s.dir.clone())].into_iter().flatten().collect::<Vec<_>>();
+        let (state, free, previous, beside, drives) = blocking(move || {
+            let state = first.state();
+            let beside = first.dir.starts_with(&data) || (state.0 != "absent" && same_drive(&first.dir, &data));
+            Ok((state, first.free(), first.previous(), beside, mounts::for_the_page(&dirs, &data)))
+        }).await?;
         let copy = self.second_place().map(|s| {
             let mut v = self.copies.seen.lock().unwrap().clone();
             let k = self.copies.known.lock().unwrap();
@@ -285,8 +293,9 @@ impl Manager {
             v
         });
         Ok(json!({
-            "first": { "state": state.0, "message": state.1, "encrypted": self.first.encrypted(), "free": free, "previous": previous, "bringing": progress(&self.copies.bringing) },
+            "first": { "state": state.0, "message": state.1, "encrypted": self.first.encrypted(), "free": free, "beside_machines": beside, "previous": previous, "bringing": progress(&self.copies.bringing) },
             "copy": copy,
+            "drives": drives,
         }))
     }
 
@@ -325,7 +334,8 @@ impl Manager {
         let first = self.first.dir.clone();
         let mut look = tokio::task::spawn_blocking(move || {
             let (state, message) = second.state();
-            json!({ "state": state, "message": message, "free": second.free(), "same_drive": !second.is_far() && same_drive(&first, &second.dir) })
+            let both = !second.is_far() && state != "absent" && mounts::does_not_come(&first, false).is_none();
+            json!({ "state": state, "message": message, "free": second.free(), "same_drive": both && same_drive(&first, &second.dir) })
         });
         // A network drive may hang instead of failing. The same thread is waited for, not another.
         let seen = loop {
@@ -457,6 +467,7 @@ pub(super) mod tests {
         unplug(&lab, "vault");
         assert_eq!(first_state(&m).await, "absent");
         assert!(error(m.backup(100, false)).await.contains("connected"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is written where it was mounted");
         assert!(error(m.offer_key(Place::First, "me".into(), false)).await.contains("disconnected"));
         plug(&lab, "vault");
         m.backup(100, false).await.unwrap();
@@ -527,6 +538,8 @@ pub(super) mod tests {
         assert!(error(m.copy_backups()).await.contains("connected"));
         let copy = m.repositories().await.unwrap()["copy"].clone();
         assert_eq!(copy["state"], "absent");
+        let told = m.backup_notices().await;
+        assert!(told.iter().any(|n| n["subject"] == "second-copy" && n["detail"].as_str().unwrap().contains("connected")), "{told:?}");
         assert!(copy["error"].as_str().unwrap().contains("connected"), "{copy}");
         let states = |v: Value| v["items"].as_array().unwrap().iter().map(|b| b["copy"]["state"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(states(m.backups().await.unwrap()), ["pending", "copied"], "newest first");

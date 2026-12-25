@@ -4,6 +4,7 @@ use crate::api::{Accepted, App};
 use crate::access::{Permission::*, What};
 use crate::audit::note;
 use crate::error::{Error, Result};
+use crate::manager::boxes::written;
 use crate::users_api::me;
 use axum::{Json, Router, extract::{Path, Query, State}, http::StatusCode, routing::{delete, get, post}};
 use oxhive_box::proto::{Ask, BoxNetwork, Image, Piece, Settings as BoxSettings, Status, System, Volume, is_box};
@@ -62,6 +63,7 @@ struct NewContainer {
 
 async fn create(State(app): State<App>, Json(n): Json<NewContainer>) -> Result<Accepted> {
     check_reach(None, &n.settings)?;
+    app.manager.check_addresses(None, &[], &written(&n.settings))?;
     Ok(app.run(&format!("create container {}", n.settings.name), None, |m| async move { m.new_box(Ask::Create { settings: n.settings, image: n.image }, 1800).await.map(|id| note("new", id)) }))
 }
 
@@ -80,10 +82,9 @@ pub(crate) fn check_reach(before: Option<&BoxSettings>, after: &BoxSettings) -> 
             return refuse(format!("You may not use {name}"));
         }
     }
-    let fixed = |l: &[BoxNetwork]| l.iter().filter_map(|n| if let BoxNetwork::Named { network, address: Some(a), .. } = n { Some((network.clone(), *a)) } else { None }).collect::<Vec<_>>();
-    let was = fixed(had);
+    let was = before.map(written).unwrap_or_default();
     let mounted = |v: &str| before.is_some_and(|b| b.mounts.iter().any(|m| m.volume == v));
-    if me().access.may(VmConfigure, What::Node) || fixed(&after.networks).iter().all(|f| was.contains(f)) && after.mounts.iter().all(|m| mounted(&m.volume)) {
+    if me().access.may(VmConfigure, What::Node) || written(after).iter().all(|f| was.contains(f)) && after.mounts.iter().all(|m| mounted(&m.volume)) {
         return Ok(());
     }
     refuse("Only an administrator of the whole node can fix addresses or give another volume to a container".into())
@@ -91,7 +92,9 @@ pub(crate) fn check_reach(before: Option<&BoxSettings>, after: &BoxSettings) -> 
 
 async fn update(State(app): State<App>, Path(id): Path<u32>, Json(settings): Json<BoxSettings>) -> Result<Accepted> {
     let now = app.manager.box_view(known(id)?).await?;
-    check_reach(Some(&serde_json::from_value(now["settings"].clone())?), &settings)?;
+    let now: BoxSettings = serde_json::from_value(now["settings"].clone())?;
+    check_reach(Some(&now), &settings)?;
+    app.manager.check_addresses(Some(id), &written(&now), &written(&settings))?;
     Ok(app.run("configure", Some(id), |m| async move { m.change_box::<()>(Ask::Update { id, settings }, 60).await }))
 }
 

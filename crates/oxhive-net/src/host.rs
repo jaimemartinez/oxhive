@@ -475,7 +475,7 @@ pub(crate) mod linux {
             env.keepers = crate::cards::keepers(std::path::Path::new("/"), &numbers);
             if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables").is_ok_and(|s| s.trim() == "1") {
                 env.warnings.push(
-                    "br_netfilter is active (Docker usually enables it): the host's IP firewall also filters traffic between VMs and may block it."
+                    "br_netfilter is active (Docker usually enables it): the host's IP firewall also filters traffic between machines and may block it."
                         .into(),
                 );
             }

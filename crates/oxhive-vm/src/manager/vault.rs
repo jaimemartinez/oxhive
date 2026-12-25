@@ -174,8 +174,53 @@ impl Vault {
         self.key_file.as_ref().map(|f| Secret::from_file(f, &repos)).transpose()
     }
 
+    /// Where the drive it was on is mounted, for those that `fstab` does not have. Without it, an
+    /// older repository left in the same folder of the system would be taken for this one.
+    fn drive_file(&self) -> PathBuf {
+        let mut name = self.mark.file_name().unwrap_or_default().to_owned();
+        name.push("-drive");
+        self.mark.with_file_name(name)
+    }
+
+    /// The place of its drive and why, if it should be on one that is not there now.
+    fn without_drive(&self) -> Option<(PathBuf, bool)> {
+        if self.is_far() {
+            return None;
+        }
+        if let Some(p) = mounts::does_not_come(&self.dir, false).or_else(|| mounts::not_mounted(&self.dir)) {
+            return Some((p, true));
+        }
+        let before = read_path(&self.drive_file()).filter(|p| self.known() && self.dir.starts_with(p))?;
+        (!mounts::is_there(&before)).then_some((before, false))
+    }
+
+    /// Before a backup: a drive that is mounted when somebody looks may take a while to begin.
+    pub(super) fn wait_for_its_drive(&self) {
+        if !self.is_far() {
+            mounts::does_not_come(&self.dir, true);
+        }
+    }
+
+    /// Nothing can be read nor written in the folder of a drive that is not mounted: it is one of
+    /// the drive of the system.
+    fn on_its_drive(&self) -> anyhow::Result<()> {
+        let Some((point, by_system)) = self.without_drive() else { return Ok(()) };
+        let (at, point) = (self.location(), point.display());
+        let moved = if by_system { String::new() } else { format!(" If you moved them to the drive of the system on purpose, delete {}", self.drive_file().display()) };
+        bail!(NotNow(format!("The backups are not in {}: the drive of {point} is not mounted. Is it connected?{moved}", at.display())))
+    }
+
     fn note(&self) -> anyhow::Result<()> {
-        if self.known() {
+        let (known, file) = (self.known(), self.drive_file());
+        // One that has the data too is missed before any of this.
+        let drive = if self.is_far() { None } else { mounts::drive_of(&self.dir).filter(|p| !self.mark.starts_with(p)) };
+        // Forgotten before the place changes: what is said there is of the other one.
+        match &drive {
+            Some(p) if read_path(&file).as_ref() != Some(p) => write_atomic(&file, p.to_string_lossy().as_bytes())?,
+            None if file.exists() => std::fs::remove_file(&file)?,
+            _ => {}
+        }
+        if known {
             return Ok(());
         }
         if let (Some(file), Some(old)) = (&self.previous, read_path(&self.mark))
@@ -190,6 +235,10 @@ impl Vault {
     /// its drive is probably not connected: creating another in its place would hide the problem.
     pub fn get(&self) -> anyhow::Result<Arc<Repo>> {
         let mut open = self.open.lock().unwrap();
+        if let Err(e) = self.on_its_drive() {
+            *open = None;
+            return Err(e);
+        }
         let format = self.header();
         // The contents also tell whether another repository, or another key, took its place.
         if let (Some((before, repo)), Ok(now)) = (&*open, &format)
@@ -209,7 +258,9 @@ impl Vault {
         let at = at.display();
         if !self.has_repo()? {
             ensure!(!self.known() || !far, NotNow(format!("The backups are no longer in {at}: somebody deleted them, or the storage lost them")));
-            ensure!(!self.known(), NotNow(format!("The backups are not in {at}: is that drive connected?")));
+            let stale = format.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+            let stale = if stale { " It does not answer. Connect it, and wait a minute. Only if it goes on like this with the drive connected, restart Oxhive" } else { "" };
+            ensure!(!self.known(), NotNow(format!("The backups are not in {at}: is that drive connected?{stale}")));
             ensure!(self.key_file.is_none(), NotNow(format!("The encrypted repository in {at} has not been created yet, so there is nothing in it: create it in \"Backups\"")));
         }
         let repo = match self.secret()? {
@@ -249,6 +300,9 @@ impl Vault {
             Ok(repo) => return (if repo.encrypted() { "ready" } else { "plain" }, None),
             Err(e) => e,
         };
+        if self.without_drive().is_some() {
+            return ("absent", Some(format!("{e:#}")));
+        }
         if self.has_repo().unwrap_or(true) {
             return ("error", Some(format!("{e:#}")));
         }
@@ -263,7 +317,7 @@ impl Vault {
 
     /// Nobody says it of a place far away.
     pub fn free(&self) -> Option<u64> {
-        if self.is_far() {
+        if self.is_far() || self.without_drive().is_some() {
             return None;
         }
         self.dir.ancestors().find(|p| p.is_dir()).and_then(|p| free_space(p).ok())
@@ -281,6 +335,10 @@ impl Vault {
 
     /// `again` accepts that the one there was before is lost.
     fn creatable(&self, again: bool) -> Result<Secret> {
+        // Another drive in its place is mounted in the same folder.
+        if self.without_drive().is_some_and(|(_, by_system)| by_system || !again) {
+            self.on_its_drive()?;
+        }
         let at = self.location();
         let at = at.display();
         if self.has_repo()? {

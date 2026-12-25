@@ -36,13 +36,16 @@ pub struct Plugged {
     pub tap: Option<String>,
     pub mtu: u32,
     pub error: Option<String>,
-    /// Only for the card of a container.
+    /// Only for the card of a container, or of a machine that runs or is about to.
     #[serde(default)]
     pub given: Option<Given>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Given {
+    /// An older module does not say it.
+    #[serde(default)]
+    pub asked: Answers,
     pub address: Option<Ipv4Addr>,
     pub prefix: u8,
     pub router: Option<Ipv4Addr>,
@@ -51,6 +54,16 @@ pub struct Given {
     pub name: Option<String>,
     pub address6: Option<Ipv6Addr>,
     pub router6: Option<Ipv6Addr>,
+}
+
+/// Whether somebody answers a machine that asks for its address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Answers {
+    Always,
+    #[default]
+    Perhaps,
+    Never,
 }
 
 const ABSENT: &str = "The network module (oxhive-net) is not running on this node";

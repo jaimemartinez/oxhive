@@ -68,6 +68,24 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
 - Backing up a running linked VM reads the whole disk, even the empty parts.
 - The initial configuration needs cloud-init in the guest. Its password is stored only as a hash,
   which is also in the backups, and cloud-init lets whoever is root in the guest read it.
+- The initial configuration sets up every network card, known by its address. The first one can have
+  its address written. The others, and the first one in automatic, ask for it where somebody answers: NAT, a
+  network whose addresses the node gives, a physical one, or one with a machine that may serve DHCP.
+  Where nobody answers they have the fixed address of the card, if there is one, and otherwise nothing, so
+  that the start does not wait for them. Only one card is the way out, the first one that has it, and
+  each one looks for the names of its own network.
+- Its documents are checked with the cloud-init of Ubuntu 24.04 and 22.04, Debian 12 and Rocky 9 in each round of
+  tests, without starting those systems (`crates/oxhive-vm/tests/tools/cloud-init.sh`). `packaging/trial/cards.py`
+  starts a real Ubuntu 24.04, and is run apart.
+- cloud-init does its work once, except for the network: it looks at the cards again on **each start**. So a
+  card that is added is set up on the next start, not at the moment, and what is changed by hand in the
+  file that cloud-init writes (`/etc/netplan/50-cloud-init.yaml` in Ubuntu) is lost then. Another file beside it stays.
+- Machines configured before Oxhive did this stay as they are: only the first card is set up, and cloud-init
+  touches neither what was changed by hand nor the names of the cards. Saving their initial configuration again
+  sets up all of them, but the system configures itself as if it were new, and the other cards change their names
+  (`eth1` instead of `ens4`), so a file written by hand has to know them by their address (MAC).
+- Systems that use NetworkManager or `ifcfg` files, such as Rocky, do not know all of this: cloud-init tells
+  some of them only the preference between two ways out, and others nothing. Look at `ip route` there if a machine has two cards with a way out.
 - An imported system keeps the drivers it had: if it does not start, try the other firmware. The
   checksums of an OVA are not checked.
 - A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM

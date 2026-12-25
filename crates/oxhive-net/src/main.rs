@@ -46,14 +46,14 @@ enum Cmd {
         /// On start, put back the last applied network (useful after a reboot)
         #[arg(long)]
         restore: bool,
-        /// User that runs the VMs, by name or number. It alone may open their interfaces and use
+        /// User that runs the machines, by name or number. It alone may open their interfaces and use
         /// the socket
         #[arg(long, env = "OXHIVE_VM_USER")]
         vm_user: Option<String>,
-        /// Socket for the VM manager (Unix); only made if there is a --vm-user
+        /// Socket for the machine manager (Unix); only made if there is a --vm-user
         #[arg(long, default_value = "/run/oxhive-net/vm.sock")]
         vm_socket: PathBuf,
-        /// Only physical interfaces that the VM manager may use, separated by commas. By default,
+        /// Only physical interfaces that the machine manager may use, separated by commas. By default,
         /// all but those that the node needs for itself
         #[arg(long, value_delimiter = ',', env = "OXHIVE_NET_UPLINKS")]
         uplinks: Option<Vec<String>>,
@@ -82,7 +82,7 @@ enum Cmd {
     Explain {
         #[arg(long)]
         file: PathBuf,
-        /// VM or IPv4 address
+        /// Machine or IPv4 address
         from: String,
         to: String,
         /// tcp/443, udp/53 or icmp
@@ -323,7 +323,7 @@ mod socket {
         };
         let service = api::vm_routes().with_state(app).layer(from_fn(guard)).into_make_service_with_connect_info::<Peer>();
         tokio::spawn(async move { axum::serve(listener, service).await });
-        println!("The VM manager is served at {}", path.display());
+        println!("The machine manager is served at {}", path.display());
         Ok(())
     }
 }
@@ -332,7 +332,7 @@ mod socket {
 mod socket {
     use super::*;
     pub fn serve(_: App, _: &Path) -> Result<()> {
-        Err(Error::Unsupported("The socket for the VM manager only works on Linux".into()))
+        Err(Error::Unsupported("The socket for the machine manager only works on Linux".into()))
     }
 }
 

@@ -2,7 +2,7 @@
 
 use oxhive_net::engine::Engine;
 use oxhive_net::host::{Env, Host, Simulated};
-use oxhive_net::manage::{Change, Intent, Limits, Machines, Plugged};
+use oxhive_net::manage::{Answers, Change, Intent, Limits, Machines, Plugged};
 use oxhive_net::model::*;
 use oxhive_net::plan::{LinkKind, NodeState, Step};
 use oxhive_net::{Error, Result};
@@ -170,7 +170,7 @@ fn a_container_is_told_what_the_network_gives() {
         m["name"] = "web".into();
         json!([m, c])
     };
-    let given = |c: Value| { let mut out = lab.sync(&[100, 1_000_001], c).unwrap(); assert!(out[0].given.is_none()); out.remove(1).given.unwrap() };
+    let given = |c: Value| { lab.sync(&[100, 1_000_001], c).unwrap().remove(1).given.unwrap() };
     // Nobody gives them here.
     let g = given(cards(json!([]), "shop"));
     assert_eq!((g.address, g.prefix, g.address6, g.zone), (None, 24, None, None));
@@ -191,6 +191,25 @@ fn a_container_is_told_what_the_network_gives() {
     // It is always the same, and with a repeated name it has none.
     let g = given(cards(json!([]), "web"));
     assert_eq!((g.address, g.name), (Some(a), None));
+}
+
+/// The first start of a machine asks for an address only where somebody answers.
+#[test]
+fn a_machine_is_told_who_answers_it() {
+    let lab = Lab::with_networks();
+    let given = |cards: Value| lab.sync(&[100, 101], cards).unwrap().remove(0).given.unwrap();
+    assert_eq!(given(json!([card(100, "lan", true)])).asked, Answers::Never);
+    let mut router = card(101, "lan", false);
+    router["dhcp_server"] = true.into();
+    assert_eq!(given(json!([card(100, "lan", true), router])).asked, Answers::Perhaps);
+    assert!(lab.sync(&[100], json!([card(100, "lan", false)])).unwrap()[0].given.is_none(), "it is not about to start");
+    lab.done(&lab.edit(|i| i.networks[0].dhcp = Some(Dhcp::default())));
+    let g = given(json!([card(100, "lan", true)]));
+    assert!(g.asked == Answers::Always && g.address.is_some() && g.router.is_none(), "{g:?}");
+    // Any address: nobody gives it one.
+    let mut free = card(100, "lan", true);
+    free["any_address"] = true.into();
+    assert_eq!(given(json!([free])).asked, Answers::Never);
 }
 
 #[test]
@@ -216,6 +235,51 @@ fn a_bad_card_does_not_spoil_the_others() {
     let o = lab.engine().overview(&lab.limits).unwrap();
     let of = |n: &str| o.networks.iter().find(|h| h.name == n).unwrap().problems.join("; ");
     assert!(of("lan").is_empty() && of("dmz").contains("no interface eno2") && of("dmz").contains("Create the switch oxb-dmz"), "{o:?}");
+}
+
+#[test]
+fn an_address_in_use_is_not_taken_by_another_that_is_given_it() {
+    // Told by its open interface, and also before its program has opened it.
+    for open in [true, false] {
+        let lab = Lab::with_networks();
+        let at = |vm: u32, ip: &str, running| {
+            let mut c = card(vm, "lan", running);
+            c["ips"] = json!([ip]);
+            c
+        };
+        let sync = |cards: Value| lab.sync(&[1, 2], cards).unwrap();
+        let ips = || {
+            let all = lab.engine().current().unwrap().unwrap().desired.ports;
+            all.iter().map(|p| (p.vm.clone(), p.ips[0].to_string())).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let are = |l: &[(&str, &str)]| l.iter().map(|(v, i)| (v.to_string(), i.to_string())).collect::<std::collections::BTreeMap<_, _>>();
+        let refused = |p: &Plugged| p.tap.is_none() && p.error.as_ref().is_some_and(|e| e.contains("Duplicate IP: 10.1.0.20") && e.contains("is running has that address"));
+
+        // One that is off has it written, and it is the first of the list: the one that starts gets it.
+        let out = sync(json!([at(1, "10.1.0.20", false), at(2, "10.1.0.20", true)]));
+        assert_eq!((out[0].vm, out[1].vm), (1, 2), "in the order of the question");
+        assert!(out[0].error.as_ref().unwrap().contains("Duplicate IP: 10.1.0.20") && out[1].tap.is_some(), "{out:?}");
+        let tap = out[1].tap.clone().unwrap();
+        if open {
+            lab.state(|_, env| env.in_use.insert(tap.clone()));
+        }
+        // It starts later, and is refused with the reason. The other one goes on as it was.
+        let before = lab.state(|s, _| s.links[&tap].clone());
+        let out = sync(json!([at(1, "10.1.0.20", true), at(2, "10.1.0.20", true)]));
+        assert!(refused(&out[0]) && out[1].error.is_none() && out[1].tap.as_ref() == Some(&tap), "{out:?}");
+        assert_eq!((ips(), lab.state(|s, _| s.links[&tap].clone())), (are(&[("vm-2", "10.1.0.20")]), before));
+
+        // With another address both run, and one that changes to the address of the other keeps what it had.
+        let out = sync(json!([at(1, "10.1.0.10", true), at(2, "10.1.0.20", true)]));
+        let first = out[0].tap.clone().unwrap();
+        lab.state(|_, env| env.in_use.extend([first.clone(), tap.clone()]));
+        let out = sync(json!([at(1, "10.1.0.20", true), at(2, "10.1.0.20", true)]));
+        assert!(refused(&out[0]) && out[1].error.is_none(), "{out:?}");
+        assert_eq!(ips(), are(&[("vm-1", "10.1.0.10"), ("vm-2", "10.1.0.20")]));
+        // One that is free is given, also while it runs.
+        sync(json!([at(1, "10.1.0.30", true), at(2, "10.1.0.20", true)]));
+        assert_eq!(ips(), are(&[("vm-1", "10.1.0.30"), ("vm-2", "10.1.0.20")]));
+    }
 }
 
 #[test]

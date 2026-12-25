@@ -305,6 +305,13 @@ impl Place for Far {
         let _ = self.s3.put(&format!("damaged/{id}"), b"");
     }
 
+    /// As in `damaged`.
+    fn is_back(&self, chunk: &str, id: &str) -> io::Result<bool> {
+        let when = |name: &str| self.s3.list(name).map(|(all, _)| all.iter().find(|o| o.name == name).map(|o| o.modified));
+        // `None` is before any other.
+        Ok(when(chunk)? > when(&format!("damaged/{id}"))?)
+    }
+
     fn lock(&self, what: Lock) -> Result<Option<Box<dyn Held>>> {
         let at: Arc<dyn Post> = self.s3.clone();
         lock(&at, what)

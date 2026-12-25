@@ -190,6 +190,7 @@ export function rolesPage(S) {
     [["machine", "On the machines it is given over"], ["network", "On networks"], ["location", "On storage locations"], ["node", "On the whole node: only counts when it is given over everything. Creating machines also counts over the tag of a project"]].map(([of, title]) => h("div", {}, h("span", { class: "muted" }, title),
       h("div", { class: "choices whole" }, all.permissions.filter((p) => p.of === of).map((p) => h("label", {}, h("input", { type: "checkbox", name: "permission", value: p.id, checked: r?.permissions.includes(p.id) }), p.text))))),
     muted("Deciding what others may do is only for administrators of everything: no role of your own includes it."),
+    muted("It only counts on this node. To see the other ones from here, give also Viewer, Operator or Administrator over everything."),
   ], "Continue", (f) => {
     const name = r && !copy ? r.name : f.get("name"), permissions = f.getAll("permission");
     if ((!r || copy) && all.roles.some((x) => x.name === name)) throw new Error("There is already a role with that name");

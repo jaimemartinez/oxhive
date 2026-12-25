@@ -59,6 +59,8 @@ pub enum Fate {
     Future,
     /// Not known to be good, and there are not enough newer ones that are.
     Unsure,
+    /// Too old for the rule, and the newest one that was read and is whole: none that stays is.
+    Whole,
 }
 
 const DAY: u64 = 86400;
@@ -112,6 +114,16 @@ pub fn decide(mut all: Vec<Candidate>, keep: &Keep, now: u64) -> Vec<(Candidate,
             (c, fate)
         })
         .collect()
+}
+
+/// For those who count as good also what is not known: of what goes, the newest that was read and
+/// is whole stays unless another one does. `all` begins with the newest.
+pub fn spare(all: &mut [(Candidate, Fate)], whole: impl Fn(&Candidate) -> bool) {
+    if !all.iter().any(|(c, f)| *f != Fate::Goes && whole(c))
+        && let Some(last) = all.iter_mut().find(|(c, _)| whole(c))
+    {
+        last.1 = Fate::Whole;
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +193,19 @@ mod tests {
         assert!(decide((0..9).map(|d| bad(at(NOW - d * DAY))).collect(), &Keep::last(1), NOW).iter().all(|d| d.1 == Fate::Unsure));
         assert!(!Keep::default().is_valid() && Keep::last(1).is_valid());
         assert_eq!(kept(vec![at(NOW)], Keep::default()), [(0, Fate::Last)], "not even with a rule that keeps nothing");
+    }
+
+    #[test]
+    fn the_last_whole_one_stays_although_it_is_old() {
+        let fates = |whole: &[u64]| {
+            let mut all = decide((0..5).map(|d| at(NOW - d * DAY)).collect(), &Keep::last(2), NOW);
+            spare(&mut all, |c| whole.iter().any(|d| c.created == NOW - d * DAY));
+            all.into_iter().map(|(_, f)| f).collect::<Vec<_>>()
+        };
+        use Fate::{Goes, Last, Whole};
+        assert_eq!(fates(&[]), [Last, Last, Goes, Goes, Goes]);
+        assert_eq!(fates(&[1, 3]), [Last, Last, Goes, Goes, Goes]);
+        assert_eq!(fates(&[3, 4]), [Last, Last, Goes, Whole, Goes]);
     }
 
     #[test]

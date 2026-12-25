@@ -5,7 +5,7 @@ import { editOwnRule, editPolicy, keepText, protect, protectText } from "./retai
 export { editPolicy };
 import { replicasText } from "./replicas.js";
 import { chooseKind, choosePlace, leavePlace, placeText, received } from "./far.js";
-import { heldNotes, isolate } from "./looks.js";
+import { comesProtected, heldNotes, isolate } from "./looks.js";
 import { putBack } from "./putback.js";
 import { generalSnapshots } from "./snapshots.js";
 import { restoreNote } from "./security.js";
@@ -13,7 +13,7 @@ import { copiedField, readCopied, readyStorage } from "./storage.js";
 import { beyond, can, everywhere, me } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 import { actions, nameOf, placeOf } from "./machines.js";
-import { guide, onLinux, withOptions } from "./steps.js";
+import { driveOf, guide, onLinux, withOptions } from "./steps.js";
 
 const post = (path, body) => run(path, { method: "POST", body });
 export const backUp = (vm) => attempt(post(`${vm.url}/backups`));
@@ -21,7 +21,7 @@ export const progress = (b) => (b.total ? Math.min(99, (b.done / b.total) * 100)
 /** A copy of a running machine whose guest could not be put at rest. */
 const CUT = "Consistent as after a power cut";
 const verdict = (b) => (!b.verified ? state("stopped", "Not verified") : b.verified.damaged ? state("failed", "Damaged") : state("running", "Verified"));
-export const checked = (b) => [verdict(b), b.kept_because && h("small", {}, b.protected_until ? `Protected until ${date(b.protected_until)}` : "Cannot be deleted now"), b.at_rest === false && h("small", {}, CUT)].filter(Boolean);
+export const checked = (b) => [verdict(b), b.verified?.shared_with && h("small", {}, `It shares a damaged piece with the backup of ${date(b.verified.shared_with)}`), b.kept_because && h("small", {}, b.protected_until ? `Protected until ${date(b.protected_until)}` : "Cannot be deleted now"), b.at_rest === false && h("small", {}, CUT)].filter(Boolean);
 // Numbers of machines are used again, so a backup says whose it is. An older node does not: it goes by the number.
 const whose = (b) => b.of ?? "own";
 const numbered = (vm, of) => vm.home.backups.items.filter((b) => b.vm === vm.id && whose(b) === of).sort((a, b) => b.created - a.created);
@@ -100,20 +100,26 @@ export function claim(vm) {
   ], `All are of ${vm.settings.name}`, () => post(`${vm.url}/backups/claim`));
 }
 
+const notFreed = (x) => (x.created ? `The backup of ${x.name} from ${date(x.created)} cannot be read, and without knowing what it needs nothing is cleaned up. Delete it, and check the drive.` : `${x.why}.`);
+
 export function backupSigns(N) {
   const b = N.backups, copy = b.repositories?.copy, act = { label: "Open backups", href: `${N.link}/backups` };
   const one = (key, level, title, detail, more) => ({ key, level, path: "/backups", title, detail, act, ...more });
   // Slow is not broken: the page itself says it.
   if (b.late) return [];
-  if (b.error) return [one("backups", b.repositories?.first.state === "new" ? "warn" : "bad", b.repositories?.first.state === "new" ? "The backup repository has not been created yet" : "Backups are not available", b.error)];
+  const hard = b.repositories?.drives?.hard_lines?.length ? [one("backups:drive", "warn", "Without the drive of the backups, no machine would start with the node", "Its service waits for that drive. The page has the lines to change.")] : [];
+  if (b.error) return [...hard, one("backups", b.repositories?.first.state === "new" ? "warn" : "bad", b.repositories?.first.state === "new" ? "The backup repository has not been created yet" : "Backups are not available", b.error)];
   const bad = b.items.filter((x) => x.verified?.damaged), dead = b.items.filter((x) => x.trial?.outcome === "failed"), late = b.items.filter((x) => x.copy?.state === "failed");
   /** Another copy of the machines of these, if they are still here. */
   const again = (list) => { const vms = N.vms.filter((v) => list.some((x) => x.vm === v.id && whose(x) === "own") && !actions(v).backup.why && !v.backup); return vms.length ? { act: { label: "Back up now", run: () => vms.forEach(backUp) }, also: act } : {}; };
   const of = (list) => [...new Set(list.map((x) => x.name))].join(", ");
   return [
+    ...hard,
     ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.", again(bad))] : []),
+    ...Object.entries(b.last_whole ?? {}).map(([id, x]) => one(`backups:last:${id}`, "warn", `The only whole backup of ${nameOf(Number(id), N) ?? `machine ${id}`} is from ${date(x.created)}`, "Those made after it are damaged or nobody has read them, so its rule keeps it although it is old. Make another one.", again([{ vm: Number(id), of: "own" }]))),
     ...Object.entries(b.held ?? {}).map(([id, x]) => one(`backups:held:${id}`, "bad", Number(id) ? x.backup ? `The last backup of ${nameOf(Number(id), N) ?? `machine ${id}`} looks like an attack` : `Some backups of ${nameOf(Number(id), N) ?? `machine ${id}`} may lack something` : "It is not known whether some backup looks like an attack", `${x.reasons.join(". ")}. No old backup is deleted by its rule until somebody decides.`, Number(id) && Number(id) <= 1_000_000 ? { act: { label: "See the signs", href: `${N.link}/backups/signs/${id}` }, also: act } : {})),
     ...(b.unreadable.length ? [one("backups:unreadable", "warn", `The record of ${plural(b.unreadable.length, "backup")} cannot be read`, "Nothing old is cleaned up until it is deleted.")] : []),
+    ...(b.not_freed && !b.unreadable.length ? [one("backups:not-freed", "warn", "The space of the deleted backups is not freed", notFreed(b.not_freed))] : []),
     ...(dead.length ? [one("backups:trial", "bad", `A restored copy of ${of(dead)} did not start`, "It was tried without network. The original machine is not affected.")] : []),
     ...(copy && ["absent", "error"].includes(copy.state) ? [one("backups:copy", "warn", "The second copy of the backups is not available", copy.message)] : copy?.error || late.length ? [one("backups:copy", "warn", "The second copy of the backups is not complete", copy?.error ?? `Of ${of(late)}`)] : []),
     ...(b.location && b.policy.every_hours === null && N.vms.some((v) => v.disks.length && !v.template) ? [one("backups:off", "note", "Machines are not backed up by themselves", b.beside_machines ? "Automatic backups are off, and the ones made by hand are on the same drive as the machines." : "Automatic backups are off.",
@@ -125,6 +131,7 @@ const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} d
 const restoreBox = (b, url) => openDialog(`Restore ${b.name}`, [
   h("p", {}, `A new container is created as it was on ${date(b.created)}, with its volumes. No existing one is changed.`),
   h("p", { class: "muted" }, "Backups do not have the values of its secrets: write them again before starting it. If a volume with the same name is still here, nothing is restored and this says so."),
+  comesProtected(),
 ], "Restore", () => post(`${url}/restore`, {}));
 
 const restore = (b, url, N) => b.container ? restoreBox(b, url) : attempt(readyStorage(N).then(() => openDialog(`Restore ${b.name}`, [
@@ -133,6 +140,7 @@ const restore = (b, url, N) => b.container ? restoreBox(b, url) : attempt(readyS
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
   h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
   copiedField(N, "Where they were"),
+  comesProtected(),
   restoreNote(b),
   b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
 ], "Restore", (f) => post(`${url}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }))));
@@ -143,6 +151,7 @@ const runIt = (b, N) => attempt(readyStorage(N).then(() => openDialog(`Start ${b
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
   h("p", { class: "muted" }, "With the same address, the copy and the original cannot run at once on a bridge."),
   copiedField(N, "Where they were"),
+  comesProtected(),
   h("p", { class: "muted" }, "Until its disks have arrived it is slower, it cannot be backed up nor moved, and this backup cannot be deleted. If the backups cannot be reached, the machine pauses and goes on when they return."),
   b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
 ], "Start", (f) => post(`${b.url}/run`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }))));
@@ -215,14 +224,21 @@ const create = (place, repo, again) => openDialog(place === "copy" ? "Create the
 
 /** The passphrase is written by the person on the node: it never passes through the browser. */
 const passphrase = (N, file) => (onLinux(N) ? [`Write a long passphrase, in a single line, in a file that only the service can read. Run this, type it, and press Enter and Ctrl+D.`, `sudo install -o oxhive -g oxhive -m 400 /dev/stdin ${file}`] : [`Write a long passphrase, in a single line, in the file ${file}. Only the user of the server should be able to read it.`]);
+const mounted = (N, folder) => onLinux(N) && driveOf(N, folder) === null && [`This node has no drive in ${folder} yet, so the backups would go to the drive of the system. Connect the drive and mount it first, with a line in /etc/fstab that has the option nofail: with it, the node also starts when the drive is missing. Then open these steps again.`];
 const own = (N, folder) => onLinux(N) && ["Make the folder on that drive, which has to be mounted, and give it to the service.", `sudo install -d -o oxhive -g oxhive -m 700 ${folder}`];
 const place = (N, name) => (onLinux(N) ? `/mnt/${name}` : `D:\\${name}`), keyFile = (N, name) => (onLinux(N) ? `/etc/oxhive/${name}.key` : `C:\\ProgramData\\oxhive\\${name}.key`);
 const howToMove = (N) => guide("Keep the backups on another drive", ["Where they are now, a broken drive would take the machines and their backups at once. The ones already made stay in the old folder, and this page then offers to bring them."],
-  [["New folder", "folder", place(N, "backups")]], ({ folder }) => [own(N, folder), ...withOptions(N, ["--backup-dir", folder], folder)]);
+  [["New folder", "folder", place(N, "backups")]], ({ folder }) => [mounted(N, folder), own(N, folder), ...withOptions(N, ["--backup-dir", folder], folder)]);
 const howToEncrypt = (N) => guide("Encrypt the backups", ["An encrypted repository is a new one, in another folder. This page then offers to create it and to bring these backups to it.", `${LOSE} Keep a copy of both away from this machine.`],
-  [["New folder", "folder", place(N, "backups")], ["Passphrase file", "key", keyFile(N, "backups")]], ({ folder, key }) => [own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-dir", folder, "--backup-key-file", key], folder)]);
+  [["New folder", "folder", place(N, "backups")], ["Passphrase file", "key", keyFile(N, "backups")]], ({ folder, key }) => [mounted(N, folder), own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-dir", folder, "--backup-key-file", key], folder)]);
 const howToCopy = (N) => guide("Keep a second copy", ["Each backup is copied, encrypted, to another drive or to a network share that the system has mounted. If that drive is missing, the first backups go on as usual and this page says so.", SPACE],
-  [["Folder", "folder", place(N, "second-copy")], ["Passphrase file", "key", keyFile(N, "second-copy")]], ({ folder, key }) => [own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-copy-dir", folder, "--backup-copy-key-file", key], folder)]);
+  [["Folder", "folder", place(N, "second-copy")], ["Passphrase file", "key", keyFile(N, "second-copy")]], ({ folder, key }) => [mounted(N, folder), own(N, folder), passphrase(N, key), ...withOptions(N, ["--backup-copy-dir", folder, "--backup-copy-key-file", key], folder)]);
+/** What earlier versions told to write. Oxhive does not change its own service: a person does. */
+const howToFree = (N, list) => guide("Start without the drive of the backups", ["The service of Oxhive has lines that make it wait for that drive. If the drive is missing when this node starts, Oxhive does not start, and none of the machines does.", "Change only these lines. It counts from the next start of the node, and nothing has to be restarted now."], [], () => [
+  ...[...new Set(list.map((x) => x.file))].flatMap((file) => [
+    ["Open the lines of the service.", file.endsWith("/override.conf") ? "sudo systemctl edit oxhive" : `sudoedit ${file}`],
+    ...list.filter((x) => x.file === file).map((x) => (x.then ? ["In the place of the first one, write the second.", x.now, x.then] : ["Delete this line.", x.now])),
+    !file.endsWith("/override.conf") && ["Let the system read it again.", "sudo systemctl daemon-reload"]])]);
 const SPACE = "Nothing is ever deleted there automatically, not even what is deleted here, because the folder may be shared with other servers. When space runs short, delete old copies by hand.";
 
 // ---- Pages ----
@@ -252,7 +268,7 @@ export function backupsPage(S, nameOf) {
       { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${nameOf(b.vm)} ${b.of} ${b.deleted}`,
         cell: (b) => { const from = origin(b, nameOf(b.vm)); return h("div", { class: from && "alert-text" }, from ? b.name : h("a", { href: placeOf(b.vm, S) }, b.name), from && h("small", { class: "origin" }, from), h("small", { class: "only-narrow" }, date(b.created))); } },
       { id: "created", label: "Made", hide: "narrow", value: (b) => b.created, cell: (b) => date(b.created) },
-      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.protected_until} ${b.kept_because}`, cell: checked },
+      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.verified?.shared_with} ${b.protected_until} ${b.kept_because}`, cell: checked },
       { id: "copy", label: "Second copy", hide: "medium", value: (b) => b.copy?.state ?? "", cell: (b) => (b.copy ? state(...{ copied: ["running", "Copied"], pending: ["stopped", "Pending"], failed: ["failed", "Failed"] }[b.copy.state]) : "–") },
       { id: "trial", label: "Test restore", hide: "narrow", value: (b) => b.trial?.outcome ?? "", sig: (b) => (b.trial ? `${b.trial.outcome} ${Math.round(progress(b.trial))}` : ""), cell: (b) => trialState(b.trial) || "–" },
       { id: "kind", label: "Kind", hide: "medium", value: (b) => (b.point ? "Copy point" : b.automatic ? "Automatic" : "Manual") },
@@ -323,10 +339,12 @@ export function backupsPage(S, nameOf) {
       const warnings = [
         ...(b.error && r?.first.state !== "new" ? [b.error] : []),
         ...(b.error && copy?.state === "ready" ? ["The second copy is connected: machines can be restored from it."] : []),
+        ...(r?.drives?.hard_lines?.length ? [["Without the drive of the backups, this node would start none of its machines.", admin && btn("See what to change…", () => howToFree(S, r.drives.hard_lines), "plain")]] : []),
         ...(b.beside_machines ? [["The backups are on the same drive as the machines: if it broke, both would be lost.", admin && btn("Use another drive…", () => howToMove(S), "plain")]] : []),
         ...(copy && ["absent", "error"].includes(copy.state) ? [`Second copy: ${copy.message}`] : copy?.error ? [`Second copy: ${copy.error}`] : []),
         ...(copy?.same_drive ? ["The second copy is on the same drive as the first, or its drive is not mounted: a broken drive would take both."] : []),
-        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`)];
+        ...b.unreadable.map((id) => `The record of backup ${id} cannot be read. Nothing is cleaned up until it is deleted.`),
+        ...(b.not_freed && !b.unreadable.length ? [`The space of the deleted backups is not freed. ${notFreed(b.not_freed)}`] : [])];
       const now = JSON.stringify([warnings, S.containers.data?.length > 0, b.held, b.replicas, r, b.policy, own, b.trials, b.items.map((x) => x.copy?.state), doubtful().map((v) => [v.id, v.settings.name, unknownBackups(v).length]), staying().map(whose)]);
       if (now !== key) {
         const at = [...rules.querySelectorAll(".btn")].indexOf(document.activeElement);
@@ -368,7 +386,7 @@ export function copiesPage(S) {
       { id: "name", label: "Machine", value: (b) => b.name, sig: (b) => `${b.of} ${b.deleted}`, cell: (b) => (whose(b) === "earlier" ? h("div", { class: "alert-text" }, b.name, h("small", { class: "origin" }, origin(b, true))) : b.name) },
       { id: "vm", label: "ID", num: true, value: (b) => b.vm ?? "" },
       { id: "created", label: "Made", value: (b) => b.created, cell: (b) => date(b.created) },
-      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.protected_until} ${b.kept_because}`, cell: checked },
+      { id: "state", label: "State", value: (b) => (!b.verified ? 1 : b.verified.damaged ? 2 : 0), sig: (b) => `${b.verified?.damaged} ${b.verified?.shared_with} ${b.protected_until} ${b.kept_because}`, cell: checked },
       { id: "size", label: "Disks", num: true, hide: "medium", value: (b) => b.size, cell: (b) => bytes(b.size) },
       { id: "read", label: "Data", num: true, hide: "narrow", value: (b) => b.read, cell: (b) => bytes(b.read) },
       { id: "added", label: "Space added", num: true, hide: "narrow", value: (b) => b.added, cell: (b) => bytes(b.added) },

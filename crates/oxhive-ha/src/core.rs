@@ -97,6 +97,7 @@ pub enum Weak {
     CoordinatorForEver,
     WaitForEver,
     SayNothing,
+    GiveToTheGone,
     /// Not a rule: it does as the first version did.
     EarlierVersion,
 }
@@ -584,7 +585,9 @@ impl Core {
         if node == self.me() && self.reads_nothing() || self.deaf_by_itself(node, now) {
             return Err("it does not read what the cluster writes: look at its disk".into());
         }
-        let Some(p) = self.presence.get(&node).filter(|p| p.up) else {
+        // It is noted when something is read, and its lease may have lapsed since.
+        let up = |p: &&Presence| p.up && (self.alive(node, now) || weak!(self, GiveToTheGone));
+        let Some(p) = self.presence.get(&node).filter(up) else {
             return Err(if self.answers(node, now) { "its own lease has lapsed, and it asks for it again" } else { "it does not answer" }.into());
         };
         let wait = self.s.node_stable << p.drops.len().min(5);

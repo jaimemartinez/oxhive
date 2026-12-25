@@ -2,7 +2,7 @@
 
 use crate::compile::compile;
 use crate::engine::{Applied, Engine, Guard, Options, Preview};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, read as body};
 use crate::explain::{Explanation, Query, explain};
 use crate::host::Host;
 use crate::manage::{AllAgreed, Change, Impact, Limits, Machines, Overview, Plugged, Spans};
@@ -96,11 +96,6 @@ pub fn router(app: App) -> Router {
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(app)
-}
-
-/// Parses the body here so that errors look like all the others.
-fn body<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
-    Ok(serde_json::from_str(s)?)
 }
 
 /// System commands block: keep them off the network thread, and do not cancel them

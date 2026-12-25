@@ -288,13 +288,30 @@ fn says_how_much_would_be_freed() {
     let (d, one, two) = (Dir::new("would-free"), noise(4, 22), noise(3, 23));
     let r = open(&d.0);
     let (a, b) = (save(&r, &one), save(&r, &[&one[..2 * CHUNK], &two[..]].concat()));
-    let of = |ids: &[&str]| r.would_free(&ids.iter().map(|s| s.to_string()).collect()).unwrap();
+    let of = |ids: &[&str]| r.would_free(&ids.iter().map(|s| s.to_string()).collect()).unwrap().unwrap();
     let (first, both) = (of(&[&a.id]), of(&[&a.id, &b.id]));
     assert_eq!(of(&[]), 0);
     r.delete(&a.id).unwrap();
     assert_eq!(clean(&r), first);
     r.delete(&b.id).unwrap();
     assert_eq!(clean(&r), both - first);
+}
+
+/// Without the list of what one uses it is not known, and that is not an error.
+#[test]
+fn a_backup_without_its_list_only_hides_how_much_would_be_freed() {
+    let d = Dir::new("without-list");
+    let r = open(&d.0);
+    let a = save(&r, &noise(2, 26));
+    let before = d.chunks();
+    let b = save(&r, &noise(2, 27));
+    assert!(r.would_free(&[a.id.clone()].into()).unwrap().is_some());
+    d.chunks().iter().filter(|p| !before.contains(p)).for_each(|p| fs::remove_file(p).unwrap());
+    for ids in [vec![], vec![a.id], vec![b.id.clone()]] {
+        assert_eq!(r.would_free(&ids.into_iter().collect()).unwrap(), None);
+    }
+    r.delete(&b.id).unwrap();
+    assert!(r.would_free(&Default::default()).unwrap().is_some());
 }
 
 #[test]
@@ -529,4 +546,66 @@ fn only_what_changed_is_read() {
     for b in [b, c] {
         assert_eq!((verify(&r, &b.id), r.read_all(&b.disks[0]).unwrap() == data), (0, true));
     }
+}
+
+/// Those that share the damaged piece say it at once, and are not good again until each is read.
+#[test]
+fn all_that_share_a_damaged_piece_say_it() {
+    let d = Dir::new("shared-damage");
+    let r = open(&d.0);
+    let (old, mut data) = (noise(3, 61), noise(3, 60));
+    let apart = save(&r, &old);
+    let before = d.chunks();
+    let first = save(&r, &data);
+    let mut common: Vec<_> = d.chunks().into_iter().filter(|p| !before.contains(p) && p.metadata().unwrap().len() > 1 << 19).collect();
+    let was = data.clone();
+    data[2 * CHUNK..].fill(7);
+    let next = save(&r, &data);
+    // Of what `first` alone has, `next` knows nothing.
+    let of_next = serde_json::to_value(&next.disks[0]).unwrap()["index"][0].as_str().unwrap().to_string();
+    for b in [&apart, &first, &next] {
+        assert_eq!(verify(&r, &b.id), 0);
+    }
+    let seen = |b: &oxhive_backup::Backup| r.list().unwrap().0.into_iter().find(|l| l.backup.id == b.id).unwrap().verified.map(|v| (v.damaged, v.shared_with));
+    common.iter().for_each(|p| flip(p, 9));
+    // It stops at the second piece, and what it had found is known.
+    let mut n = 0;
+    r.verify(&first.id, &mut |_| { n += 1; if n > 1 { Err(anyhow::anyhow!("enough")) } else { Ok(()) } }).unwrap_err();
+    assert!(seen(&next).is_some_and(|v| v == (1, Some(first.created))) && seen(&first).is_some_and(|v| v.0 > 0 && v.1.is_none()));
+    assert_eq!(verify(&r, &first.id), 3);
+    assert_eq!((seen(&apart), seen(&first), seen(&next)), (Some((0, None)), Some((3, None)), Some((2, Some(first.created)))));
+    // One that begins from a damaged one is read whole.
+    assert_eq!(r.verify_new(&next.id, &first.id, &mut |_| Ok(())).unwrap().damage.len(), 2);
+    // Written again: neither damaged nor good.
+    save(&r, &was);
+    assert_eq!((seen(&apart), seen(&first), seen(&next)), (Some((0, None)), None, None));
+    assert_eq!(verify(&r, &next.id), 0);
+    assert_eq!((seen(&first), seen(&next)), (None, Some((0, None))));
+    assert_eq!(verify(&r, &first.id), 0);
+    // The list of pieces of one is a piece too, and one that is missing is as bad.
+    let twin = save(&r, &data);
+    assert_eq!(verify(&r, &twin.id), 0);
+    common = d.chunks().into_iter().filter(|p| p.ends_with(&of_next)).collect();
+    fs::remove_file(&common[0]).unwrap();
+    assert!(verify(&r, &next.id) > 0);
+    assert_eq!((seen(&twin), seen(&first)), (Some((1, Some(next.created))), Some((0, None))));
+}
+
+/// Another check finds it while this one has read it already: it does not end up as good.
+#[test]
+fn a_check_does_not_write_over_what_another_found() {
+    let d = Dir::new("two-checks");
+    let r = open(&d.0);
+    let (a, b) = (save(&r, &noise(3, 62)), save(&r, &noise(3, 62)));
+    let mut found = false;
+    let e = r.verify(&a.id, &mut |done| {
+        if done == 3 * CHUNK as u64 && !found {
+            found = true;
+            d.chunks().iter().filter(|p| p.metadata().unwrap().len() > 1 << 19).for_each(|p| flip(p, 9));
+            assert_eq!(verify(&r, &b.id), 3);
+        }
+        Ok(())
+    });
+    assert!(error(e).contains("another check"));
+    assert!(r.list().unwrap().0.iter().all(|l| l.verified.as_ref().is_some_and(|v| v.damaged > 0)));
 }
