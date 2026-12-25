@@ -1180,7 +1180,7 @@ pub(super) mod tests {
         copy.settings.networks[1].network = Network::Bridge { bridge: "br0".into() };
         e.vm.write().unwrap().settings.networks = copy.settings.networks.clone();
         let qmp = Endpoint::Tcp(1);
-        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None, nat: None });
+        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None, nat: None, folders: vec![] });
         assert_eq!(lab.0.address_clash(&copy), Some((100, macs(&copy)[1].clone())), "both cannot run on a bridge");
         let mut alone = copy.clone();
         alone.settings.networks.swap_remove(1);

@@ -62,6 +62,8 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/trim` | Release the unused space of machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/clone` | Copy machine `id` to `name` | Administrator of all | [NewClone](#newclone) | `202`, a task |
 | `POST /vms/{id}/clone/cancel` | Cancel the copy of machine `id` | Administrator of the machine |  | `204` |
+| `GET /vms/{id}/folders` | The folders that this node shares, those that the machine wants, and what is missing | Administrator of all |  | `200` |
+| `PUT /vms/{id}/folders` | Give the machine these folders of the node, and no other. If it is running, from its next start | Administrator of all | [NewFolders](#newfolders) | `202`, a task |
 | `POST /vms/{id}/migrate` | Move machine `id` to `to` | Administrator of all | [Trip](#trip) | `202`, a task |
 | `POST /vms/{id}/migrate/check` | Whether the machine could move to another node, and what is against it | Administrator of all | [Target](#target) | `200` |
 | `POST /vms/{id}/migrate/cancel` | Cancel the migration of machine `id` | Administrator of all |  | `204` |
@@ -900,6 +902,14 @@ What is asked for. Files are always chosen here, never by whoever asks.
 | `sums` | text or null | Or the address of the list that has it. |
 | `unchecked` | yes or no | Without any of them, it has to be said. |
 
+### NewFolders
+
+All that it will have: whichever is not here is taken away.
+
+| Field | Type | |
+|---|---|---|
+| `folders` | list of [SharedFolder](#sharedfolder) | Required. |
+
 ### NewGrants
 
 | Field | Type | |
@@ -1183,6 +1193,7 @@ One thing that a role may include.
 - `vm-clone`
 - `vm-migrate`
 - `vm-priority`
+- `folder-share`
 - `vm-create`
 - `vm-restore`
 - `network-use`
@@ -1510,6 +1521,7 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `tags` | list of text | Words to find it and to group it with others. One that gives access to people only counts once an administrator of everything accepts it for this machine. |
 | `note` | text | What whoever looks after it should know. |
 | `resources` | [Resources](#resources) or null | What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own. |
+| `folders` | list of [SharedFolder](#sharedfolder) or null | Folders of the node that it sees. If they do not come, they stay as they were. They are changed in a place of their own, with their own permission. An older node refuses the machine instead of starting it without them. |
 
 ### ShareKind
 
@@ -1538,6 +1550,15 @@ What a person may change.
 | `members` | list of text | Required. Fingerprints, with this node among them. |
 | `groups` | list of [Group](#group) |  |
 | `rules` | list of [NetworkRule](#networkrule) |  |
+
+### SharedFolder
+
+By the name that the administrator of the node gave it, which is also what the guest mounts.
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `write` | yes or no | Without it, the machine can only read it. |
 
 ### Sheet
 

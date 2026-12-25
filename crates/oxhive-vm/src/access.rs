@@ -42,6 +42,7 @@ pub enum Permission {
     VmClone,
     VmMigrate,
     VmPriority,
+    FolderShare,
     VmCreate,
     VmRestore,
     NetworkUse,
@@ -58,6 +59,14 @@ pub enum Permission {
     AuditView,
 }
 use Permission::*;
+
+/// Those of the first format of `access.json`. **It never grows**: a version that does not know one of a role does not
+/// read the file, and then nobody has their groups. All the others go by themselves to the file beside it.
+const FIRST: [Permission; 31] = [
+    VmView, VmConsole, VmReach, VmTerminal, VmPower, VmSnapshot, VmBackup, VmConfigure, VmDelete, VmDeleteBackups, VmFiles, VmPutBack, VmReplicate,
+    VmStartAnyway, VmClone, VmMigrate, VmPriority, VmCreate, VmRestore, NetworkUse, StorageUse, NodeView, AlertsHandle, BackupsCopy, BackupsManage,
+    ImagesManage, StorageManage, NetworksManage, AvailabilityManage, LogsView, AuditView,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +139,8 @@ pub const CATALOGUE: &[About] = &[
     ] },
     // What one machine gets, the others do not: it is not up to whoever has only that one.
     About { permission: VmPriority, of: Of::Node, least: Administrator, text: "Decide what each machine gets of the node: its importance and its limits", routes: &[] },
+    // Whoever has the machine reads what is in them, so it is up to whoever has the node.
+    About { permission: FolderShare, of: Of::Node, least: Administrator, text: "Share folders of the node with machines", routes: &[("GET", "/vms/{id}/folders"), ("PUT", "/vms/{id}/folders")] },
     About { permission: VmCreate, of: Of::Node, least: Administrator, text: "Create machines and containers, and import machines", routes: &[("POST", "/vms"), ("POST", "/imports/{name}"), ("POST", "/containers")] },
     About { permission: VmRestore, of: Of::Node, least: Operator, text: "Restore backups as new machines, and test them", routes: &[
         ("POST", "/backups/{backup}/restore"), ("POST", "/backups/{backup}/run"), ("POST", "/backups/{backup}/trial"), ("POST", "/backups/{backup}/trial/cancel"), ("POST", "/backups/copy/{backup}/restore"),
@@ -172,6 +183,16 @@ pub const CATALOGUE: &[About] = &[
 ];
 
 impl Permission {
+    /// Whether the version that wrote the first `access.json` did not know it.
+    pub fn is_later(self) -> bool {
+        !FIRST.contains(&self)
+    }
+
+    /// As it is written down.
+    pub fn word(self) -> String {
+        serde_json::to_value(self).ok().and_then(|v| v.as_str().map(String::from)).expect("it is a word")
+    }
+
     pub fn about(self) -> &'static About {
         CATALOGUE.iter().find(|a| a.permission == self).expect("every permission is in the catalogue")
     }
@@ -235,6 +256,29 @@ pub struct Table {
     /// The tags that are projects, with the most that their machines have together.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, ProjectLimits>,
+    /// What the file beside says that is not in the roles.
+    #[serde(skip)]
+    pub apart: Apart,
+}
+
+/// Permissions of roles that nobody has now, as words: this version may not know them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Apart {
+    /// Of a later version. They are kept while the role is not changed.
+    pub unknown: BTreeMap<String, BTreeSet<String>>,
+    /// Not given, because `access.json` was changed without the file beside.
+    pub lost: BTreeMap<String, BTreeSet<String>>,
+    /// The file beside could not be read, so it is not known which ones.
+    pub damaged: bool,
+}
+
+impl Apart {
+    /// A person says now what that role gives.
+    fn decided(&mut self, role: &str) {
+        self.unknown.remove(role);
+        self.lost.remove(role);
+        self.damaged = false;
+    }
 }
 
 /// The machines that have each tag now.
@@ -295,7 +339,9 @@ impl Table {
             if !used.is_empty() {
                 return Err(Error::conflict(format!("This role is still given to {}", used.into_iter().collect::<Vec<_>>().join(", "))));
             }
-            return self.roles.remove(name).map(drop).ok_or_else(|| Error::not_found("That role does not exist"));
+            self.roles.remove(name).ok_or_else(|| Error::not_found("That role does not exist"))?;
+            self.apart.decided(name);
+            return Ok(());
         };
         name_is_good("role", name)?;
         if name == USER || BUILT_IN.iter().any(|(n, _)| *n == name) {
@@ -312,6 +358,7 @@ impl Table {
             permissions.insert(VmView);
         }
         self.roles.insert(name.into(), permissions);
+        self.apart.decided(name);
         if self.roles.len() > MAX_NAMES {
             return Err(Error::conflict(format!("At most {MAX_NAMES} roles")));
         }

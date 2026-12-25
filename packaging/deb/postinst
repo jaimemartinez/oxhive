@@ -15,6 +15,10 @@ if [ "$1" = configure ]; then
     if ! getent passwd oxhive >/dev/null; then
         adduser --system --group --home /var/lib/oxhive --no-create-home --shell /usr/sbin/nologin --gecos "Oxhive" oxhive
     fi
+    # For the folders of the node that machines see. It owns nothing.
+    if ! getent passwd oxhive-folders >/dev/null; then
+        adduser --system --group --home /nonexistent --no-create-home --shell /usr/sbin/nologin --gecos "Oxhive folders" oxhive-folders
+    fi
     # Normally udev has already created it.
     getent group kvm >/dev/null || addgroup --system kvm
     adduser --quiet oxhive kvm
@@ -40,7 +44,7 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
     # Those that the version before did not have. They are written down with that version first, so that prerm can take
     # them away if it comes back, also after a power cut.
     new=
-    for unit in oxhive-machines.service oxhive-node.service oxhive-shares.service oxhive-update.service; do
+    for unit in oxhive-machines.service oxhive-node.service oxhive-shares.service oxhive-update.service oxhive-folders.service; do
         [ -n "$2" ] && ! deb-systemd-helper --quiet debian-installed "$unit" || continue
         new="$new $unit"
         [ -d /var/lib/oxhive-update ] || install -d -m 0700 /var/lib/oxhive-update
@@ -56,6 +60,9 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
             deb-systemd-helper update-state "$unit" >/dev/null || true
         fi
     done
+    # This one comes disabled. It is only written down whether somebody enabled it.
+    deb-systemd-helper unmask oxhive-folders.service >/dev/null || true
+    deb-systemd-helper update-state oxhive-folders.service >/dev/null || true
     if [ -d /run/systemd/system ]; then
         systemctl --system daemon-reload >/dev/null || true
         # oxhive-update restarts them itself, one by one, and looks at how each one goes. But it only knows those that
@@ -89,7 +96,7 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
             echo "/var/lib/oxhive/logs/vm.log (readable by root)."
         else
             # An upgrade: the machines keep running meanwhile. What was stopped stays stopped.
-            for unit in oxhive-node.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-box.service oxhive.service oxhive-net.service; do
+            for unit in oxhive-node.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service oxhive.service oxhive-net.service; do
                 if systemctl is-active --quiet "$unit"; then
                     deb-systemd-invoke restart "$unit" >/dev/null || true
                 fi

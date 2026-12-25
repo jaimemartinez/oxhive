@@ -507,6 +507,10 @@ impl Manager {
         if let Some(why) = self.site_objection(id) {
             return Err(Error::conflict(why));
         }
+        let vm = e.vm();
+        if let Some(f) = vm.settings.folders.iter().chain(vm.next.iter().filter_map(|n| n.folders.as_ref())).flatten().next() {
+            return Err(Error::conflict(format!("It sees the folder {} of this node, which other nodes do not have: take its folders away first", f.name)));
+        }
         let _told = self.announce(&e, epoch).await;
         // What other nodes read has to be right before any of them may use it.
         self.publish(&e, epoch).await.map_err(|e| Error::conflict(e.message))?;

@@ -1483,6 +1483,21 @@
         ],
         "type": "object"
       },
+      "NewFolders": {
+        "description": "All that it will have: whichever is not here is taken away.",
+        "properties": {
+          "folders": {
+            "items": {
+              "$ref": "#/components/schemas/SharedFolder"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "folders"
+        ],
+        "type": "object"
+      },
       "NewGrants": {
         "properties": {
           "grants": {
@@ -2283,6 +2298,7 @@
           "vm-clone",
           "vm-migrate",
           "vm-priority",
+          "folder-share",
           "vm-create",
           "vm-restore",
           "network-use",
@@ -3077,6 +3093,16 @@
           "firmware": {
             "$ref": "#/components/schemas/Firmware"
           },
+          "folders": {
+            "description": "Folders of the node that it sees. If they do not come, they stay as they were. They are changed in a place of their own, with their own permission. An older node refuses the machine instead of starting it without them.",
+            "items": {
+              "$ref": "#/components/schemas/SharedFolder"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "iso": {
             "type": [
               "string",
@@ -3219,6 +3245,22 @@
         },
         "required": [
           "members"
+        ],
+        "type": "object"
+      },
+      "SharedFolder": {
+        "description": "By the name that the administrator of the node gave it, which is also what the guest mounts.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "write": {
+            "description": "Without it, the machine can only read it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -11023,6 +11065,80 @@
           }
         },
         "summary": "Grow disk `index` of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/folders": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The folders that this node shares, those that the machine wants, and what is missing",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewFolders"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Give the machine these folders of the node, and no other. If it is running, from its next start",
         "tags": [
           "Machines"
         ]

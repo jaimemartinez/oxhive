@@ -405,6 +405,39 @@ pub struct Settings {
     /// normal machine without limits. It takes a permission of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
+    /// Folders of the node that it sees. If they do not come, they stay as they were. They are changed in a
+    /// place of their own, with their own permission. An older node refuses the machine instead of starting it without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<SharedFolder>>,
+}
+
+/// By the name that the administrator of the node gave it, which is also what the guest mounts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedFolder {
+    pub name: String,
+    /// Without it, the machine can only read it.
+    #[serde(default)]
+    pub write: bool,
+}
+
+/// The functions of a single place.
+const MAX_FOLDERS: usize = 8;
+
+pub fn check_folders(list: &[SharedFolder]) -> Result<()> {
+    if list.len() > MAX_FOLDERS {
+        return Err(Error::bad(format!("At most {MAX_FOLDERS} folders of the node")));
+    }
+    let mut seen = HashSet::new();
+    for f in list {
+        if !oxhive_folders::proto::is_name(&f.name) {
+            return Err(Error::bad("Invalid name of a folder: up to 32 lower case letters, digits or hyphens"));
+        }
+        if !seen.insert(&f.name) {
+            return Err(Error::bad(format!("The folder {} is repeated", f.name)));
+        }
+    }
+    Ok(())
 }
 
 /// A disk that was taken out of its machine. It keeps its file and its number until somebody
@@ -750,6 +783,7 @@ impl Settings {
         if let Some(r) = &self.resources {
             r.validate()?;
         }
+        check_folders(self.folders.as_deref().unwrap_or_default())?;
         if self.autostart.is_some_and(|a| a.delay_secs > MAX_DELAY_SECS) {
             return Err(Error::bad(format!("The wait before the next machine is at most {MAX_DELAY_SECS} seconds")));
         }
@@ -942,6 +976,7 @@ mod tests {
             screen: Seen::default(),
             system: System::default(),
             resources: None,
+            folders: None,
             iso: Some("a.iso".into()),
             firmware: Firmware::Uefi,
             boot: Boot::Cdrom,

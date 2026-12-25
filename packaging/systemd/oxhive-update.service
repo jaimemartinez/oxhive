@@ -6,7 +6,7 @@ Description=Oxhive updates
 Documentation=file:///usr/share/doc/oxhive/README.md
 After=local-fs.target
 # After a power cut in the middle of an update, first the files of one version have to be whole.
-Before=oxhive.service oxhive-net.service oxhive-node.service oxhive-volumes.service oxhive-machines.service
+Before=oxhive.service oxhive-net.service oxhive-node.service oxhive-volumes.service oxhive-folders.service oxhive-machines.service
 
 [Service]
 Type=exec

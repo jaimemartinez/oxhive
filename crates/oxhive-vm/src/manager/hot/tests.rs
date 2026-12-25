@@ -714,7 +714,7 @@ fn whoever_adds_a_setting_says_what_it_does_to_a_running_machine() {
     let vm: Vm = serde_json::from_value(json!({ "id": 100, "disks": [], "settings": { "name": "a", "cores": 1, "memory_mib": 64 } })).unwrap();
     let old = vm.settings.clone();
     // Without `..`, so that a new one does not compile until it is here.
-    let Settings { name: _, cores, memory_mib, arch: _, iso: _, firmware: _, boot: _, secure_boot, tpm, networks: _, autostart: _, screen, system: _, tags: _, note: _, resources: _ } = old.clone();
+    let Settings { name: _, cores, memory_mib, arch: _, iso: _, firmware: _, boot: _, secure_boot, tpm, networks: _, autostart: _, screen, system: _, tags: _, note: _, resources: _, folders } = old.clone();
     let of = |s: Settings| differences(&vm, &s, true, None, &[]).len();
     for (what, new) in [
         ("cores", Settings { cores: cores + 1, ..old.clone() }),
@@ -727,6 +727,7 @@ fn whoever_adds_a_setting_says_what_it_does_to_a_running_machine() {
         ("cards", Settings { networks: vec![], ..old.clone() }),
         ("screen", Settings { screen: crate::model::Seen { sound: !screen.sound, ..screen }, ..old.clone() }),
         ("system", Settings { system: crate::model::System::Windows, ..old.clone() }),
+        ("folders", Settings { folders: folders.xor(Some(vec![])), ..old.clone() }),
     ] {
         assert_eq!(of(new), 1, "{what}");
     }

@@ -325,6 +325,32 @@ async fn a_damaged_file_gives_nothing_and_is_left_as_it_is() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"people\":");
 }
 
+#[tokio::test]
+async fn a_newer_permission_is_not_in_the_file_that_an_earlier_version_reads() {
+    let s = Server::new().await;
+    s.user("ana", "viewer", json!([])).await;
+    assert_eq!(s.role("media", json!(["vm-console", "folder-share"])).await, 204);
+    assert_eq!(s.group("ops", json!(["ana"]), json!([{ "role": "media", "on": { "kind": "all" } }])).await, 204);
+    let (file, beside) = (s.data.join("access.json"), s.data.join("access-later.json"));
+    let has = |f: &std::path::Path| std::fs::read_to_string(f).unwrap().contains("folder-share");
+    assert!(!has(&file) && has(&beside));
+    let look = async || {
+        let (app, _, _) = open(&s.data);
+        let login = async |user: &str, password: &str| send(&app, 1, "", "POST", "/login", Some(json!({ "user": user, "password": password }))).await.2;
+        let (ana, admin) = (login("ana", PASSWORD).await, login("admin", &s.admin_password).await);
+        let all = send(&app, 1, &admin, "GET", "/access", None).await.1;
+        assert_eq!(send(&app, 1, &ana, "GET", "/vms/100", None).await.0, 200, "the rest of the role stays");
+        (send(&app, 1, &ana, "GET", "/vms/100/folders", None).await.0 != 403, all["lost"].clone(), all["lost_unread"].clone())
+    };
+    assert_eq!(look().await, (true, json!([]), json!(false)));
+    // An earlier version writes it again, even if it says the same.
+    let v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    std::fs::write(&file, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    assert_eq!(look().await, (false, json!([{ "role": "media", "permissions": ["Share folders of the node with machines"] }]), json!(false)));
+    std::fs::write(&beside, "x").unwrap();
+    assert_eq!(look().await, (false, json!([]), json!(true)));
+}
+
 impl Server {
     async fn limits(&self, tag: &str, machines: Value, cores: Value, memory_mib: Value, disk_gib: Value) -> u16 {
         let limits = json!({ "machines": machines, "cores": cores, "memory_mib": memory_mib, "disk_gib": disk_gib });

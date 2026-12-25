@@ -186,6 +186,9 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/trim", Vm(Operator)),
     ("POST", "/vms/{id}/clone", FromVm(Administrator)),
     ("POST", "/vms/{id}/clone/cancel", Vm(Administrator)),
+    // They are of the node, whoever has the machine.
+    ("GET", "/vms/{id}/folders", FromVm(Administrator)),
+    ("PUT", "/vms/{id}/folders", FromVm(Administrator)),
     // It creates a machine on another node and deletes this one.
     ("POST", "/vms/{id}/migrate", FromVm(Administrator)),
     ("POST", "/vms/{id}/migrate/check", FromVm(Administrator)),
@@ -890,6 +893,7 @@ mod tests {
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("folders_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));

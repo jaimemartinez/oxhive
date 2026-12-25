@@ -227,6 +227,7 @@ pub fn router(app: App) -> Router {
         .merge(watch::bridge())
         .merge(advice::bridge())
         .merge(ha_api::bridge())
+        .merge(crate::folders_api::bridge())
         .merge(crate::care::bridge())
         .merge(crate::downloads::bridge())
         .merge(crate::manager::shares::bridge())
@@ -314,6 +315,7 @@ pub fn router(app: App) -> Router {
         .route("/screen.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/screen.css"))))
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
+        .route("/folders.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/folders.js"))))
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
@@ -808,6 +810,9 @@ async fn create_vm(State(app): State<App>, Json(mut b): Json<NewVm>) -> Result<A
     b.settings.validate()?;
     users_api::check_networks(&[], &b.settings)?;
     users_api::check_resources(None, &mut b.settings)?;
+    if b.settings.folders.is_some() {
+        return Err(Error::bad("Create the machine first, and then give it folders of the node"));
+    }
     users_api::check_disks(&b.disks)?;
     let (bound, step) = (Bound::new_machine(&app, b.id, &b.settings)?, Step::Create(Size::new(&b.settings, &b.disks)));
     bound.check(step)?;
@@ -889,6 +894,7 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
     let now = app.manager.view(id)?;
     networks::check_protection(now.settings(), &s)?;
     s.validate()?;
+    app.manager.check_same_folders(id, &s)?;
     users_api::check_networks(&[now.settings()], &s)?;
     users_api::check_resources(now.settings().resources, &mut s)?;
     let (bound, step) = (Bound::on(&app, id), Step::settings(&s));

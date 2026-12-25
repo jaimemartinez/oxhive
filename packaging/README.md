@@ -136,6 +136,10 @@ network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM
 `oxhive.service` can use the devices of LVM and ZFS that belong to its user, which are only those that
 `oxhive-volumes` gives it.
 
+`oxhive-folders` lets machines see [folders of the node](../docs/FOLDERS.md). It is **not enabled**, and
+does not start without `/etc/oxhive/folders.toml`; it needs the package `virtiofsd`. It runs as root without
+network, with `CAP_SYS_ADMIN` to leave each `virtiofsd` alone with its folder and without root.
+
 `oxhive-node` reads the [health of the drives](../docs/DRIVES.md) and the messages of the services with
 root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
 drives to read. `sudo systemctl disable --now oxhive-node` turns it off, and then the health of the drives is
@@ -178,7 +182,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-box.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

@@ -170,6 +170,22 @@ takes them there too. With a role of one's own, other nodes are not shown.
 - In vSphere a permission on an object replaces the one above it, so adding one can take others away.
 - Tags or attributes that give access, but that whoever manages the machine can write.
 
+## Going back to an earlier version
+
+A version that finds in `access.json` a permission that it does not know does not read the file, and then no group and no
+role gives anything. So that file only has the permissions of its first format. All the later ones are in
+`access-later.json`, beside it, which an earlier version does not look at: there each role gives the rest, and the page says
+before going back what each one would lose.
+
+They come back with the newer version, but only if `access.json` is still, byte by byte, the one that they were written for. An earlier
+version writes it whole, and then a role that stayed cannot be told from one that was deleted and made again with the same
+name. In that case, or if `access-later.json` cannot be read, those permissions are given to nobody, the page says which roles had them
+if it is known, and a person saves each role with what it has to give. The rest of the file counts as always.
+
+`access.json` ends with a line of spaces and tabs chosen at random, so that nobody writes the same file again by chance.
+
+A new permission needs nothing for this: what is not in `FIRST`, in `access.rs`, goes to the file beside.
+
 ## If `access.json` is damaged
 
 The server starts and says so. The access of each user still counts, and so does the administrator; groups

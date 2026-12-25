@@ -373,11 +373,13 @@ pub fn understood() -> BTreeSet<String> {
     }
     let strange = || json!({ "?": 0 });
     let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().collect();
+    all.extend(crate::access::CATALOGUE.iter().map(|a| format!("permission={}", a.permission.word())));
     let mut add = |path: &str, sign: char, words: Vec<String>| all.extend(words.into_iter().map(|w| format!("{path}{sign}{w}")));
     add("autostart", '.', expected::<crate::model::Autostart>(strange()));
     add("screen", '.', expected::<crate::model::Seen>(strange()));
     add("resources", '.', expected::<Resources>(strange()));
     add("disks", '.', expected::<Disk>(strange()));
+    add("folders", '.', expected::<crate::model::SharedFolder>(strange()));
     add("networks.forwards", '.', expected::<Forward>(strange()));
     add("networks", '.', ["slot", "mac", "mode"].map(String::from).into());
     for mode in expected::<Network>(json!({ "mode": "?" })) {

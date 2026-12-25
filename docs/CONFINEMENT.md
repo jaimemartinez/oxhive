@@ -87,6 +87,12 @@ Images are downloaded and unpacked by other processes without privileges.
 the user of every QEMU: a confined one cannot reach it, because it cannot open local sockets, but one
 that is not confined could.
 
+## Folders of the node
+
+A machine that sees [folders of the node](FOLDERS.md) shares its memory with the `virtiofsd` of each one, which has walls of its
+own: a user without anything else, a root with only the folder and the libraries, no network and no privileges. The small service
+that starts them, `oxhive-folders`, has root and answers the user that runs Oxhive, as `oxhive-box` does.
+
 ## What it does not protect
 
 - **The kernel and KVM.** A flaw there gives control of the node, whatever this says. Keep the kernel

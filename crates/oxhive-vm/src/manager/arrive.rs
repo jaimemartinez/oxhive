@@ -235,6 +235,8 @@ impl Manager {
             if isolated {
                 Self::isolate(vm);
             }
+            // It is another machine, and it has to start now: nobody has accepted them for it.
+            vm.settings.folders = None;
             Ok(())
         }).await?;
         if start {

@@ -29,6 +29,7 @@ mod boxes;
 mod brake;
 mod busy;
 mod changes;
+mod folders;
 mod guest;
 mod ha;
 mod host;
@@ -128,6 +129,9 @@ struct Runtime {
     /// If it was confined with a network of its own, the ports that it may publish.
     #[serde(default)]
     nat: Option<Vec<u16>>,
+    /// Those of the node that it started with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<folders::Given>,
 }
 
 fn unknown() -> String {
@@ -147,6 +151,7 @@ struct Entry {
     problem: Mutex<Option<String>>,
     /// It is running, but the process of its TPM is not.
     tpm_lost: AtomicBool,
+    folders: Mutex<folders::Seen>,
     /// Set while it is being moved to or from another node.
     moving: Mutex<Option<Arc<migrate::Move>>>,
     /// Until somebody decides, what it was restored from and what it was before.
@@ -217,6 +222,8 @@ pub struct VmView {
     /// It has started before: Secure Boot and the TPM only change through their own route.
     security_fixed: bool,
     tpm_lost: bool,
+    /// What is wrong with the folders of the node that it sees.
+    folder_trouble: Vec<String>,
     /// How its QEMU is confined; null while stopped.
     confinement: Option<Report>,
     /// What it gets of the node and what is not limited; null while stopped.
@@ -343,6 +350,7 @@ pub struct Manager {
     pub(crate) care: crate::care::Care,
     pub(crate) downloads: crate::downloads::Downloads,
     pub(crate) rollouts: crate::rollout::Rollouts,
+    folders: folders::Folders,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -367,7 +375,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -508,6 +516,7 @@ impl Manager {
             downloads,
             drives: Default::default(),
             rollouts: Default::default(),
+            folders: Default::default(),
         });
         if let Err(e) = m.finish_handing() {
             eprintln!("Warning: a disk was being given to another machine and it could not be finished: {}", e.message);
@@ -596,6 +605,7 @@ impl Manager {
             agent: entry.guest_view(),
             security_fixed: self.security_fixed(vm.id),
             tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
+            folder_trouble: entry.folder_trouble(),
             confinement: rt.map(|r| r.confinement.unwrap_or_else(|| Report::none("Started by a version of Oxhive without confinement: shut the machine down and start it"))),
             share: entry.share_view(),
             ended: entry.ended_by_system(),
@@ -681,7 +691,8 @@ impl Manager {
                 let _ = std::fs::remove_file(qemu::tools_path(&dir));
                 let _ = std::fs::remove_file(qemu::text_path(&dir));
             }
-            *rt = None;
+            self.close_folders(rt.take().map(|r| r.folders).unwrap_or_default());
+            *entry.folders.lock().unwrap() = Default::default();
             self.has_ended(entry);
             self.share_again();
             entry.forget_guest();
@@ -732,6 +743,7 @@ impl Manager {
             // If QEMU is busy, the next time.
             let _ = tokio::time::timeout(Duration::from_secs(1), self.follow_text(entry)).await;
         }
+        self.look_at_folders(entry, &rt.folders, status != unknown()).await;
         // If QEMU still answers, it did not end with it. It cannot connect to another one, so all
         // that can be done is to say it.
         if no_tpm && status != unknown() && !entry.tpm_lost.swap(true, Ordering::Relaxed) {
@@ -908,8 +920,29 @@ impl Manager {
         self.update_held(&e, settings, wait).await
     }
 
+    /// The folders of the node need a permission of their own: they never come with the rest of the settings.
+    /// Those that it has, or that wait for its next start, may come back as they were.
+    pub fn check_same_folders(&self, id: u32, settings: &Settings) -> Result<()> {
+        let vm = self.entry(id)?.vm();
+        let known = |s: &Settings| s.folders == settings.folders;
+        if settings.folders.is_none() || known(&vm.settings) || vm.next.as_ref().is_some_and(known) {
+            return Ok(());
+        }
+        Err(Error::bad("The folders of the node are not changed with the rest of the settings, but in “Folders of the node”"))
+    }
+
     /// With `op` held.
     async fn update_held(&self, e: &Entry, mut settings: Settings, wait: bool) -> Result<()> {
+        let vm = e.vm();
+        self.check_same_folders(vm.id, &settings)?;
+        // Those that wait for the next start, unless this is about how it is now.
+        let own = &vm.next.as_ref().filter(|_| wait || e.runtime().is_none()).unwrap_or(&vm.settings).folders;
+        settings.folders = own.clone();
+        self.update_with(e, settings, wait).await
+    }
+
+    /// The same, with the folders that come.
+    async fn update_with(&self, e: &Entry, mut settings: Settings, wait: bool) -> Result<()> {
         settings.validate()?;
         let id = e.vm().id;
         e.require_not_handed()?;
@@ -1120,6 +1153,7 @@ impl Manager {
         }
         self.check_iso(&vm.settings)?;
         self.check_security(&vm.settings)?;
+        self.check_folders(&vm)?;
         let shape = self.shape_for(&vm.settings);
         if vm.settle_seats() || vm.shape != shape {
             vm.shape = shape;
@@ -1161,6 +1195,8 @@ impl Manager {
         let log = std::fs::File::create(&log_path)?;
         let code = self.firmware(&vm.settings).ok().map(|(code, _)| code.as_path());
         let accel = self.accel_of(&vm.settings);
+        let (folders, more) = self.open_folders(vm).await?;
+        let mut folders = folders::Open(self, folders);
         let reach = reach::machine(vm, dir, drives, &self.iso_dir(), code, &accel)?;
         let nat = reach.nat.clone();
         let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach);
@@ -1170,6 +1206,7 @@ impl Manager {
             qemu::open_menu(&mut args);
         }
         cmd.args(args)
+            .args(more)
             .stdout(log.try_clone()?)
             .stderr(log)
             .seat(self.seat(vm));
@@ -1184,13 +1221,15 @@ impl Manager {
         };
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat, folders: folders.1.clone() };
         if let Err(err) = write_atomic(&dir.join("runtime.json"), &serde_json::to_vec(&rt)?) {
             let _ = child.kill().await;
             return Err(err.into());
         }
         e.qmp.lock().await.close();
         *e.runtime.write().unwrap() = Some(rt);
+        // From here on whoever clears it closes them.
+        folders.1.clear();
         self.share_again();
 
         let deadline = Instant::now() + Duration::from_secs(20);
