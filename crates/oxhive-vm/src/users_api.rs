@@ -66,6 +66,9 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/account/passkeys", Session),
     ("PUT", "/account/passkeys", Session),
     ("DELETE", "/account/passkeys/{passkey}", Session),
+    ("GET", "/account/devices", Session),
+    ("POST", "/account/devices", Session),
+    ("DELETE", "/account/devices/{device}", Session),
     ("GET", "/account/tokens", Session),
     ("POST", "/account/tokens", Session),
     ("DELETE", "/account/tokens/{token}", Session),
@@ -82,6 +85,10 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("DELETE", "/users/{name}", Need::Users),
     ("DELETE", "/users/{name}/totp", Need::Users),
     ("DELETE", "/users/{name}/company", Need::Users),
+    // From where each person comes in.
+    ("GET", "/vpn", Need::Users),
+    ("PUT", "/vpn/settings", Need::Users),
+    ("DELETE", "/vpn/{user}/{device}", Need::Users),
     // Who may do what, and why.
     ("GET", "/access", Need::Users),
     ("PUT", "/access/roles/{name}", Need::Users),
@@ -210,6 +217,11 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
+    ("POST", "/vms/{id}/disks/{index}/detach", Vm(Administrator)),
+    ("POST", "/vms/{id}/detached/{index}/attach", Vm(Administrator)),
+    ("DELETE", "/vms/{id}/detached/{index}", Vm(Administrator)),
+    ("POST", "/vms/{id}/changes/check", Vm(Administrator)),
+    ("PUT", "/vms/{id}/disc", Vm(Administrator)),
     ("POST", "/vms/{id}/move/cancel", Vm(Administrator)),
     ("GET", "/storage", Need::Some(Viewer)),
     ("POST", "/storage", Node(Administrator)),
@@ -687,7 +699,7 @@ pub async fn change_password(State(app): State<App>, ConnectInfo(addr): Address,
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proof {
     #[serde(default)]
@@ -877,6 +889,7 @@ mod tests {
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("vpn_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("snapshots_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("containers.rs"), "pub fn router()", "\n}"));
         let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();

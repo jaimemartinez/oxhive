@@ -168,7 +168,7 @@ async fn each_role_reaches_only_its_routes() {
     // viewer, operator, administrator of one machine, administrator
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
-        (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p == "/updates" || p == "/downloads" => "nnny",
+        (_, p) if p.starts_with("/users") || p.starts_with("/vpn") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p == "/updates" || p == "/downloads" => "nnny",
         ("GET", "/cluster" | "/ha" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
         (_, p) if p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") => "nnny",
         (_, "/alerts/destinations/{name}/test") => "nnny",
@@ -191,7 +191,7 @@ async fn each_role_reaches_only_its_routes() {
         (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial") | ("POST", "/vms/{id}/trim") => "nyyy",
         ("GET", _) => "yyyy",
-        ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/move/cancel") => "nnyy",
+        ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nnyy",
         (_, p) if p.starts_with("/vms/{id}/snapshot-rule") || p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nnyy",
         (_, p) if p.starts_with("/vms/") => "nyyy",
         ("POST", p) if p == "/backups/{backup}/restore" || p == "/backups/{backup}/run" || p.starts_with("/backups/{backup}/trial") || p.starts_with("/backups/copy") => "nynn+",

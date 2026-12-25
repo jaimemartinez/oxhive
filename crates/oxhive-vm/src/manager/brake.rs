@@ -20,9 +20,9 @@ const STEP: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 #[cfg(test)]
 pub(super) static PRESSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn limit(disk: usize, bytes: u64) -> Value {
+fn limit(disk: &str, bytes: u64) -> Value {
     json!({
-        "device": format!("disk{disk}"), "bps": 0, "bps_rd": 0, "bps_wr": bytes,
+        "device": disk, "bps": 0, "bps_rd": 0, "bps_wr": bytes,
         "iops": 0, "iops_rd": 0, "iops_wr": bytes.div_ceil(PIECE),
     })
 }
@@ -69,7 +69,7 @@ impl Brake {
         }
         self.now = Some(to);
         for i in self.disks.clone() {
-            e.qmp("block_set_io_throttle", Some(limit(i, to))).await?;
+            e.qmp("block_set_io_throttle", Some(limit(&qemu::disk_name(&e.vm(), i), to))).await?;
         }
         #[cfg(test)]
         PRESSED.fetch_add(1, Ordering::SeqCst);
@@ -97,7 +97,9 @@ impl Entry {
     /// Bytes that the guest has written to these disks since it started.
     pub(super) async fn written(&self, disks: std::ops::Range<usize>) -> Result<u64> {
         let all = self.qmp("query-blockstats", None).await?;
-        let ours = |b: &&Value| b["device"].as_str().and_then(|d| d.strip_prefix("disk")?.parse().ok()).is_some_and(|i: usize| disks.contains(&i));
+        let vm = self.vm();
+        let names: Vec<_> = disks.map(|i| qemu::disk_name(&vm, i)).collect();
+        let ours = |b: &&Value| b["device"].as_str().is_some_and(|d| names.iter().any(|n| n == d));
         Ok(all.as_array().into_iter().flatten().filter(ours).filter_map(|b| b["stats"]["wr_bytes"].as_u64()).sum())
     }
 
@@ -113,7 +115,7 @@ impl Entry {
 async fn clear(ep: &Endpoint, qmp: &mut Connection) -> anyhow::Result<()> {
     let all = qmp.execute(ep, "query-block", None).await?;
     for b in all.as_array().into_iter().flatten() {
-        let (at, on) = (|k: &str| b["inserted"][k].as_u64().unwrap_or(0), b["device"].as_str().and_then(|d| d.strip_prefix("disk")?.parse().ok()));
+        let (at, on) = (|k: &str| b["inserted"][k].as_u64().unwrap_or(0), b["device"].as_str().filter(|d| d.starts_with("disk")));
         if let Some(disk) = on
             && at("bps_wr") + at("iops_wr") > 0
         {

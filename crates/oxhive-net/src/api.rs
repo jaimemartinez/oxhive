@@ -75,6 +75,7 @@ pub fn vm_routes() -> Router<App> {
         .route("/v1/vm/state", get(vm_state))
         .route("/v1/vm/ports", put(vm_ports))
         .route("/v1/vm/shared", get(vm_spanning).put(vm_share))
+        .route("/v1/vm/door", get(vm_door).put(vm_open))
         .route("/v1/vm/preview", post(vm_preview))
         .route("/v1/vm/change", post(vm_change))
         .route("/v1/vm/explain", post(vm_explain))
@@ -222,6 +223,15 @@ async fn vm_spanning(State(app): State<App>) -> Result<Json<Spans>> {
 async fn vm_share(State(app): State<App>, s: String) -> Result<Json<Spans>> {
     let all: AllAgreed = body(&s)?;
     blocking(move || app.engine.share(&all, &app.limits)).await
+}
+
+async fn vm_door(State(app): State<App>) -> Result<Json<crate::door::Status>> {
+    blocking(move || app.engine.door()).await
+}
+
+async fn vm_open(State(app): State<App>, s: String) -> Result<Json<crate::door::Status>> {
+    let ask = body(&s)?;
+    blocking(move || app.engine.open_door(&ask)).await
 }
 
 async fn vm_preview(State(app): State<App>, s: String) -> Result<Json<Impact>> {

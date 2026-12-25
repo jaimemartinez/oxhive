@@ -52,6 +52,10 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/account/passkeys", Normal, "passkey.begin", "start adding a passkey", "started adding a passkey", &[]),
     a("PUT", "/account/passkeys", Strict, "passkey.add", "add the passkey {name}", "added the passkey {name}", &["name"]),
     a("DELETE", "/account/passkeys/{passkey}", Strict, "passkey.remove", "remove the passkey {name}", "removed the passkey {name}", &[]),
+    a("POST", "/account/devices", Strict, "vpn.add", "add the device {name} for remote access", "added the device {name} for remote access", &["name"]),
+    a("DELETE", "/account/devices/{device}", Strict, "vpn.remove", "remove the device {name} from remote access", "removed the device {name} from remote access", &[]),
+    a("PUT", "/vpn/settings", Strict, "vpn.settings", "change the settings of remote access", "changed the settings of remote access", &["on", "address", "port", "range"]),
+    a("DELETE", "/vpn/{user}/{device}", Strict, "vpn.cut", "cut the device {name} of {user}", "cut the device {name} of {user}", &[]),
     a("POST", "/account/tokens", Strict, "token.create", "create the API token {name}", "created the API token {name}", &["name", "days", "access.role", "access.vms"]),
     a("DELETE", "/account/tokens/{token}", Strict, "token.revoke", "revoke the API token {name}", "revoked the API token {name}", &[]),
     a("POST", "/users", Strict, "user.create", "create user {name}", "created user {name} as {access.role}", &["name", "access.role", "access.vms"]),
@@ -142,6 +146,11 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/disks", Normal, "disk.add", "add a disk to machine {vm}", "added a disk of {size_gib} GiB to machine {vm}", &["size_gib", "bus", "location"]),
     a("POST", "/vms/{id}/disks/{index}/resize", Normal, "disk.resize", "grow disk {index} of machine {vm}", "grew disk {index} of machine {vm} to {size_gib} GiB", &["size_gib"]),
     a("POST", "/vms/{id}/disks/{index}/move", Normal, "disk.move", "move disk {index} of machine {vm} to another location", "moved disk {index} of machine {vm} to another location", &["location"]),
+    a("POST", "/vms/{id}/disks/{index}/detach", Normal, "disk.detach", "detach disk {index} of machine {vm}", "detached disk {index} of machine {vm}", &["sure"]),
+    a("POST", "/vms/{id}/detached/{index}/attach", Normal, "disk.attach", "attach the detached disk {index} of machine {vm}", "attached the detached disk {index} of machine {vm}", &[]),
+    a("DELETE", "/vms/{id}/detached/{index}", Strict, "disk.delete", "delete the detached disk {index} of machine {vm}", "deleted the detached disk {index} of machine {vm}", &[]),
+    quiet("POST", "/vms/{id}/changes/check"),
+    a("PUT", "/vms/{id}/disc", Normal, "vm.disc", "change the disc of machine {vm}", "changed the disc of machine {vm}", &["iso", "force"]),
     a("POST", "/vms/{id}/move/cancel", Normal, "disk.move_cancel", "cancel moving a disk of machine {vm}", "cancelled moving a disk of machine {vm}", &[]),
     a("POST", "/vms/{id}/snapshots", Normal, "snapshot.create", "create snapshot {name} of machine {vm}", "created snapshot {name} of machine {vm}", &["name"]),
     a("DELETE", "/vms/{id}/snapshots/{name}", Strict, "snapshot.delete", "delete snapshot {name} of machine {vm}", "deleted snapshot {name} of machine {vm}", &[]),
@@ -246,7 +255,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
+    "/me", "/account/passkeys", "/account/devices", "/vpn", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
     "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];

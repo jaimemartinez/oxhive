@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::audit::{Actor, Audit, Draft, Open, Outcome, actions};
+use crate::vpn::Kin;
 use crate::directory::{DirectorySettings, Look};
 use crate::oidc::Config;
 use crate::oidc::fetch::AbortOnDrop;
@@ -165,7 +166,7 @@ impl Auth {
                     return Err(unrecorded());
                 }
                 // Whoever had this name before was somebody else.
-                let done = s.forget_person(&self.table_file, &name).and_then(|_| s.forget_passkeys(&self.owners_file, &name)).and_then(|_| s.edit(&self.file, |users| {
+                let done = s.forget_person(&self.table_file, &name).and_then(|_| s.forget_passkeys(&self.owners_file, &name)).and_then(|_| s.devices.forget(&name)).and_then(|_| s.edit(&self.file, |users| {
                     users.insert(name.clone(), User { company: Some(p.who.clone()), ..User::new(String::new(), access) });
                     Ok(())
                 }));
@@ -174,6 +175,9 @@ impl Auth {
                 (name, true)
             }
         };
+        if p.by == By::Directory {
+            s.devices.touch(&name, |o| o.confirmed = now());
+        }
         Ok(match self.grant(&mut s, &name, second, secs, Some(p.by))? {
             Login::Ok(token) => Entered::Ok(token, name, created),
             Login::NeedsCode(passkey) => Entered::NeedsCode(name, passkey),
@@ -248,6 +252,7 @@ impl Auth {
         let mut s = self.state();
         self.oidc.save(config)?;
         s.sessions.retain(|k, x| x.by != Some(By::Company) || Some(k) == by.session.as_ref());
+        s.doubt(Kin::Provider);
         Ok(())
     }
 
@@ -258,14 +263,15 @@ impl Auth {
         let mut s = self.state();
         self.directory.save(config)?;
         s.sessions.retain(|k, x| x.by != Some(By::Directory) || Some(k) == by.session.as_ref());
+        s.doubt(Kin::Directory);
         Ok(())
     }
 
-    /// Whoever has a session from the directory.
+    /// Whoever has a session from the directory, or a device that depends on it.
     fn with_directory(&self) -> Vec<(String, Company)> {
         let s = &mut *self.state();
         s.sessions.retain(|_, x| x.open());
-        let names: BTreeSet<&String> = s.sessions.values().filter(|x| x.by == Some(By::Directory)).map(|x| &x.user).collect();
+        let names: BTreeSet<&String> = s.sessions.values().filter(|x| x.by == Some(By::Directory)).map(|x| &x.user).chain(s.in_directory()).collect();
         names.into_iter().filter_map(|n| Some((n.clone(), s.users.get(n)?.company.clone()?))).collect()
     }
 
@@ -309,6 +315,9 @@ impl Auth {
         self.follow(&mut s, name, who, access.as_ref(), log)?;
         for x in s.sessions.values_mut().filter(|x| x.user == name && x.by == Some(By::Directory) && x.open()) {
             x.confirmed = x.confirmed.max(began);
+        }
+        if access.is_some() {
+            s.devices.touch(name, |o| o.confirmed = o.confirmed.max(began));
         }
         Ok(())
     }
