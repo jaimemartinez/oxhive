@@ -74,6 +74,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/disks` | Add a disk to machine `id` | Administrator of the machine | [NewDisk](#newdisk) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/resize` | Grow disk `index` of machine `id` | Administrator of the machine | [Resize](#resize) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/move` | Move disk `index` of machine `id` to another location | Administrator of the machine | [Move](#move) | `202`, a task |
+| `POST /vms/{id}/disks/{index}/bus` | Change the kind of disk `index` of machine `id` | Administrator of the machine | [DiskBus](#diskbus) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/detach` | Detach disk `index` of machine `id` | Administrator of the machine | [Detach](#detach) | `202`, a task |
 | `POST /vms/{id}/detached/{index}/attach` | Attach the detached disk `index` of machine `id` | Administrator of the machine | [Attach](#attach) | `202`, a task |
 | `DELETE /vms/{id}/detached/{index}` | Delete the detached disk `index` of machine `id` | Administrator of the machine |  | `202`, a task |
@@ -637,6 +638,12 @@ What to try, before saving it.
 |---|---|---|
 | `iso` | text or null | Required. Null to leave the drive empty. |
 | `force` | yes or no | Take out the one there is even if the system of the machine is using it. |
+
+### DiskBus
+
+| Field | Type | |
+|---|---|---|
+| `bus` | [Bus](#bus) | Required. Its system has to have the driver already, or it does not start until this is changed back. |
 
 ### Disks
 

@@ -579,6 +579,7 @@ mod tests {
                 message(m.update(100, settings.clone(), false)).await,
                 message(m.add_disk(100, NewDisk { size_gib: 1, ..Default::default() })).await,
                 message(m.resize_disk(100, 0, 5)).await,
+                message(m.change_bus(100, 0, crate::model::Bus::Sata)).await,
                 message(m.snapshot_create(100, "x")).await,
                 message(m.snapshot_rollback(100, "old")).await,
                 message(m.snapshot_delete(100, "old")).await,

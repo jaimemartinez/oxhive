@@ -605,7 +605,7 @@ impl Vm {
             return false;
         }
         let mut changed = false;
-        let mut used: HashSet<u8> = self.disks.iter().filter_map(|d| d.seat).chain(self.settings.networks.iter().filter_map(|c| c.seat))
+        let mut used: HashSet<u8> = self.disks.iter().filter_map(|d| d.seat).chain(self.all_cards().filter_map(|c| c.seat))
             .filter_map(|s| if let Seat::Fixed(n) = s { Some(n) } else { None }).collect();
         let disks = self.disks.iter_mut().filter(|d| d.bus == Bus::Virtio).map(|d| &mut d.seat);
         let first = self.settings.networks.iter_mut().filter(|c| c.slot == Some(0)).map(|c| &mut c.seat);
@@ -616,6 +616,31 @@ impl Vm {
             changed = true;
         }
         changed
+    }
+
+    /// Connects a disk in another way, from its next start. What it is called stays the same: its file, its turn to start,
+    /// its backups and its alerts go by it.
+    pub fn change_bus(&mut self, position: usize, bus: Bus) -> Result<()> {
+        let number = self.number(position);
+        if self.disks[position].bus == bus {
+            return Ok(());
+        }
+        self.settings.arch().check_bus(bus)?;
+        if let Some(Err(e)) = self.next.as_ref().map(|n| n.arch().check_bus(bus)) {
+            return Err(Error::conflict(format!("The settings that wait for its next start do not allow it: {}", e.message)));
+        }
+        if bus == Bus::Sata && number >= SATA_NUMBERS.into() {
+            return Err(Error::conflict(format!("Only disks 0 to {} have a place as SATA, and this one is disk {number}", SATA_NUMBERS - 1)));
+        }
+        // The others keep the place that QEMU was giving them with this one as it was.
+        self.settle_seats();
+        // A VirtIO disk in a port is another model for its system than one on the root bus. The first one goes where the
+        // oldest systems start from, unless there is another in a port: that is the one whose driver is known to be there.
+        let ports = self.disks.iter().any(|d| d.bus == Bus::Virtio && Seat::is_port(d.seat));
+        self.disks[position].bus = bus;
+        self.disks[position].seat = if bus == Bus::Virtio && (position > 0 || ports) { self.free_port() } else { None };
+        self.settle_seats();
+        Ok(())
     }
 
     /// Moves the disks that would be in the place of a card, when they come from another moment.
@@ -1194,6 +1219,26 @@ mod tests {
         assert_eq!(vm.free_number(Bus::Virtio).unwrap(), 3, "a detached one keeps its number");
         vm.detached.clear();
         assert_eq!((vm.insert_disk(disk), vm.number(2)), (1, 2));
+
+        // Connected in another way, a disk keeps its number and nothing else moves.
+        let mut other = vm.clone();
+        other.change_bus(1, Bus::Virtio).unwrap();
+        assert_eq!((other.number(1), other.disks[1].seat), (1, Some(Seat::Port(0))));
+        other.change_bus(0, Bus::Sata).unwrap();
+        assert_eq!((other.disks[0].seat, other.disks[2].seat, other.settings.networks[0].seat), (None, vm.disks[2].seat, vm.settings.networks[0].seat));
+        other.change_bus(0, Bus::Virtio).unwrap();
+        assert_eq!(other.disks[0].seat, Some(Seat::Port(1)), "like the other one");
+        other.change_bus(1, Bus::Sata).unwrap();
+        assert_eq!(other.disks[1], vm.disks[1], "as it was");
+        other.change_bus(0, Bus::Sata).unwrap();
+        // Nor where a card is that was taken away for a while.
+        other.isolated = Some(vec![Card { slot: Some(0), mac: None, seat: Some(Seat::Fixed(3)), network: Network::default() }]);
+        other.change_bus(0, Bus::Virtio).unwrap();
+        assert_eq!(other.disks[0].seat, Some(Seat::Fixed(6)));
+        other.disks[2].number = Some(5);
+        assert!(other.change_bus(2, Bus::Sata).unwrap_err().message.contains("this one is disk 5") && other.disks[2].bus == Bus::Virtio);
+        other.next = Some(Settings { arch: Some(Arch::Aarch64), ..other.settings.clone() });
+        assert!(other.change_bus(0, Bus::Sata).unwrap_err().message.contains("wait for its next start"));
 
         // New cards go to ports, each one to its own, and what a request says of them does not count.
         let mut new = vm.settings.clone();

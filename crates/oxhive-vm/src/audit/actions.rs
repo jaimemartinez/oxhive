@@ -152,6 +152,7 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/disks", Normal, "disk.add", "add a disk to machine {vm}", "added a disk of {size_gib} GiB to machine {vm}", &["size_gib", "bus", "location"]),
     a("POST", "/vms/{id}/disks/{index}/resize", Normal, "disk.resize", "grow disk {index} of machine {vm}", "grew disk {index} of machine {vm} to {size_gib} GiB", &["size_gib"]),
     a("POST", "/vms/{id}/disks/{index}/move", Normal, "disk.move", "move disk {index} of machine {vm} to another location", "moved disk {index} of machine {vm} to another location", &["location"]),
+    a("POST", "/vms/{id}/disks/{index}/bus", Normal, "disk.bus", "change the kind of disk {index} of machine {vm}", "changed disk {index} of machine {vm} to {bus}", &["bus"]),
     a("POST", "/vms/{id}/disks/{index}/detach", Normal, "disk.detach", "detach disk {index} of machine {vm}", "detached disk {index} of machine {vm}", &["sure"]),
     a("POST", "/vms/{id}/detached/{index}/attach", Normal, "disk.attach", "attach the detached disk {index} of machine {vm}", "attached the detached disk {index} of machine {vm}", &[]),
     a("DELETE", "/vms/{id}/detached/{index}", Strict, "disk.delete", "delete the detached disk {index} of machine {vm}", "deleted the detached disk {index} of machine {vm}", &[]),

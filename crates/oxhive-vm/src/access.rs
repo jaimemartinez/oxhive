@@ -119,7 +119,7 @@ pub const CATALOGUE: &[About] = &[
     ] },
     About { permission: VmConfigure, of: Of::Machine, least: Administrator, text: "Change settings and disks", routes: &[
         ("PUT", "/vms/{id}"), ("PUT", "/vms/{id}/template"), ("PUT", "/vms/{id}/guest"), ("PUT", "/vms/{id}/security"), ("POST", "/vms/{id}/disks"), ("PUT", "/vms/{id}/snapshot-rule"), ("POST", "/vms/{id}/snapshot-rule/preview"),
-        ("POST", "/vms/{id}/disks/{index}/resize"), ("POST", "/vms/{id}/disks/{index}/move"), ("POST", "/vms/{id}/disks/{index}/detach"),
+        ("POST", "/vms/{id}/disks/{index}/resize"), ("POST", "/vms/{id}/disks/{index}/move"), ("POST", "/vms/{id}/disks/{index}/bus"), ("POST", "/vms/{id}/disks/{index}/detach"),
         ("POST", "/vms/{id}/detached/{index}/attach"), ("DELETE", "/vms/{id}/detached/{index}"), ("POST", "/vms/{id}/changes/check"), ("PUT", "/vms/{id}/disc"),
         ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/connect"), ("PUT", "/containers/{id}"),
     ] },

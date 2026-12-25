@@ -30,6 +30,7 @@ async fn what_waited_for_an_old_entry_does_not_touch_the_machine_that_has_its_nu
         ("update later", m.update(100, settings("changed"), true).boxed()),
         ("add_disk", m.add_disk(100, disk.clone()).boxed()),
         ("resize_disk", m.resize_disk(100, 0, 2).boxed()),
+        ("change_bus", m.change_bus(100, 0, crate::model::Bus::Sata).boxed()),
         ("start", m.start(100).boxed()),
         ("stop", m.stop(100).boxed()),
         ("shutdown", m.shutdown(100).boxed()),

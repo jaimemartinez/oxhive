@@ -132,6 +132,7 @@ async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     assert!(said(m.delete(VM).await).contains("protected"));
     assert!(said(m.snapshot_create(VM, "x").await).contains("protected"));
     assert!(said(m.resize_disk(VM, 0, 2).await).contains("protected"));
+    assert!(said(m.change_bus(VM, 0, Bus::Sata).await).contains("protected"));
     assert!(m.move_disk(VM, 0, None).await.is_err());
     assert!(m.add_disk(VM, NewDisk { size_gib: 1, ..Default::default() }).await.is_err());
 

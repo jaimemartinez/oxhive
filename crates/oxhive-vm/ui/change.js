@@ -1,8 +1,11 @@
 // Changes of a machine while it runs: its settings, its disc and its disks.
 
-import { api, ask, attempt, btn, h, mib, openDialog, run, select } from "./lib.js";
+import { api, ask, attempt, btn, date, h, mib, openDialog, run, select } from "./lib.js";
 import { reached } from "./nodes.js";
 import { can } from "./users.js";
+import { isWindows } from "./guest-tools.js";
+import { ownBackups } from "./backups.js";
+import { actions } from "./machines.js";
 
 /** What people and the node call a disk. It does not change when another one goes. */
 export const diskNumber = (vm, i) => vm.numbers?.[i] ?? i;
@@ -87,6 +90,34 @@ export function detachDisk(vm, i) {
       throw e;
     }
   });
+}
+
+/** What a disk would be instead of what it is. */
+export const otherBus = (d) => (d.bus === "sata" ? { bus: "virtio", name: "VirtIO" } : { bus: "sata", name: "SATA" });
+
+export function changeBus(vm, i) {
+  const n = diskNumber(vm, i), to = otherBus(vm.disks[i]), win = isWindows(vm);
+  const seen = vm.disks.some((d, k) => k !== i && d.bus !== "sata");
+  const save = win && actions(vm).backup, last = win && ownBackups(vm)[0];
+  const { dlg } = openDialog(`Change disk ${n} to ${to.name}`, to.bus === "sata" ? [
+    h("p", {}, "Almost any system starts from SATA without more drivers, but it is slower, and the disk is only detached with the machine off."),
+    !win && h("p", {}, "A Linux that calls its disks /dev/vda in its settings has to find them by their UUID.")]
+    : [h("p", {}, "VirtIO is faster, but the system inside needs its driver from the moment it starts."),
+      ...(win ? [h("div", { class: "line" }, h("p", {}, "Not tried yet with a real Windows: have a backup first. ", last ? `The last one is from ${date(last.created)}.` : "It has none on this node."),
+        // It has to end before the disk can change.
+        !vm.backup && btn("Back up now", () => { dlg.close(); save.run(); }, "plain", { why: save.why })),
+        h("p", {}, "Windows stops with INACCESSIBLE_BOOT_DEVICE if it never started with a VirtIO disk before. First:"),
+        h("ol", { class: "steps order" }, [
+          "Install the VirtIO drivers inside it (virtio-win-guest-tools), with its disk still on SATA.",
+          "Add another disk of 1 GiB to the machine, connected as VirtIO, and start Windows with it. It has to appear in the device manager without a warning.",
+          "Shut Windows down completely. This command does it, without the fast startup: shutdown /s /t 0",
+          "Change this disk. The small one can go once Windows has started.",
+        ].map((s) => h("li", {}, s))),
+        !seen && h("p", { class: "error" }, "This machine has no other VirtIO disk now, so Windows may not have loaded the driver yet."),
+        h("p", {}, "With BitLocker, have its recovery key at hand: it may ask for it.")]
+        : [h("p", {}, "Almost every Linux has it. One that calls its disks /dev/sda in its settings has to find them by their UUID.")]),
+      h("p", {}, "Nothing is written in the disk. If the system does not start, change it back to SATA.")],
+  `Change to ${to.name}`, () => run(`${vm.url}/disks/${n}/bus`, { method: "POST", body: { bus: to.bus } }));
 }
 
 const attach = (vm, x, to) => run(`${vm.url}/detached/${x.disk.number}/attach`, { method: "POST", body: { to } });

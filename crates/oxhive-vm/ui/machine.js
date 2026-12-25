@@ -18,7 +18,7 @@ import { confinementLines, securityLines } from "./security.js";
 import { snapshotsPanel } from "./snapshots.js";
 import { awayNote, awayText, editReplica, lagState } from "./replicas.js";
 import { backupMenu, checked, claim, earlierBackups, ownBackups, progress, unknownBackups } from "./backups.js";
-import { attachDisk, attachTo, deleteDetached, detachDisk, discDialog, diskNumber, takers, unsettledNotes } from "./change.js";
+import { attachDisk, attachTo, changeBus, deleteDetached, detachDisk, discDialog, diskNumber, otherBus, takers, unsettledNotes } from "./change.js";
 import { isolatedNotes } from "./looks.js";
 import { restoredKey, restoredNotes } from "./putback.js";
 import { resourcePanel } from "./resources.js";
@@ -130,6 +130,7 @@ export function vmPage(S, id, show) {
     const diskMenu = (d, i) => [
       { label: "Grow…", icon: "plus", why: diskBusy(vm) || (vm.template ? "Turn it back into a machine first" : older), run: () => grow(d, i) },
       { label: "Move…", icon: "open", why: diskBusy(vm) || (!canMove(S) && "There is only one storage location. Add another in Storage"), run: () => attempt(moveDisk(vm, i)) },
+      vm.numbers && !isArm(s) && { label: `Change to ${otherBus(d).name}…`, icon: "edit", why: diskBusy(vm) || (vm.template ? "Turn it back into a machine first" : !off ? "Shut it down first" : d.bus !== "sata" && n(i) > 4 && "Only disks 0 to 4 have a place as SATA"), run: () => changeBus(vm, i) },
       vm.numbers && { label: "Detach…", icon: "stop", why: diskBusy(vm) || (vm.template && "Turn it back into a machine first"), run: () => detachDisk(vm, i) },
     ].filter(Boolean);
     const looseMenu = (x) => [

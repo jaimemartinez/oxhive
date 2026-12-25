@@ -175,6 +175,48 @@ async fn a_disk_comes_and_goes_while_it_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_disk_is_connected_in_another_way_with_the_machine_off() {
+    let lab = Lab::new().await;
+    let m = lab.0.clone();
+    let vm = || m.entry(100).unwrap().vm();
+    let first = vm();
+    m.start(100).await.unwrap();
+    lab.guest(1, "write -P 7 0 1M").await;
+    assert!(message(m.change_bus(100, 1, Bus::Virtio)).await.contains("shut it down"));
+    // What waits for its next start goes on waiting.
+    m.update(100, Settings { cores: first.settings.cores + 1, ..first.settings.clone() }, true).await.unwrap();
+    m.stop(100).await.unwrap();
+    m.change_bus(100, 1, Bus::Virtio).await.unwrap();
+    let changed = vm();
+    assert_eq!((changed.disks[1].bus, changed.number(1), changed.next.is_some()), (Bus::Virtio, 1, true));
+    assert!(disk_path(&m.vm_dir(100), 1).exists());
+
+    // It starts with it, the guest reads the same, and the others are where they were.
+    m.start(100).await.unwrap();
+    lab.guest(1, "read -P 7 0 1M").await;
+    assert_eq!((vm().settings.cores, vm().disks[0].seat), (first.settings.cores + 1, first.disks[0].seat));
+    assert_eq!(vm().settings.networks.iter().map(|c| c.seat).collect::<Vec<_>>(), first.settings.networks.iter().map(|c| c.seat).collect::<Vec<_>>());
+    m.stop(100).await.unwrap();
+
+    // Also the first one, and back again, as if nothing had happened.
+    for bus in [Bus::Sata, Bus::Virtio] {
+        m.change_bus(100, 0, bus).await.unwrap();
+        m.start(100).await.unwrap();
+        m.stop(100).await.unwrap();
+    }
+    m.change_bus(100, 1, Bus::Sata).await.unwrap();
+    m.start(100).await.unwrap();
+    lab.guest(1, "read -P 7 0 1M").await;
+    m.stop(100).await.unwrap();
+    assert_eq!((vm().disks[1].bus, vm().disks[1].seat), (Bus::Sata, None));
+
+    m.detach_disk(100, 1, false).await.unwrap();
+    assert!(message(m.change_bus(100, 1, Bus::Virtio)).await.contains("attach it first"));
+    assert!(message(m.change_bus(100, 9, Bus::Virtio)).await.contains("does not exist"));
+    m.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_rest_stays_where_it_was_afterwards() {
     let lab = Lab::new().await;
     let m = lab.0.clone();

@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::confine::{Level, Program, Report};
-use crate::model::{Arch, Detached, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Shape, Vm, is_safe_name};
+use crate::model::{Arch, Bus, Detached, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Shape, Vm, is_safe_name};
 use crate::tasks::now;
 use crate::nodes::Nodes;
 use crate::qemu::{self, Tools, build_args, disk_path, port_taken, process_name};
@@ -1116,6 +1116,24 @@ impl Manager {
         let size = format!("{size_gib}G");
         qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()])
             .await?;
+        self.save(&e, vm)
+    }
+
+    /// Only with the machine off. Whether its system has the driver is known by nobody but whoever asks.
+    pub async fn change_bus(&self, id: u32, number: usize, bus: Bus) -> Result<()> {
+        let e = self.entry(id)?;
+        self.settle_handing().await?;
+        let _op = self.turn_of(&e).await?;
+        self.require_changeable_disks(&e).await?;
+        let mut vm = e.vm();
+        if vm.detached.iter().any(|d| d.disk.number.map(usize::from) == Some(number)) {
+            return Err(Error::conflict("That disk is detached: attach it first"));
+        }
+        let index = vm.position(number)?;
+        if e.runtime().is_some() {
+            return Err(Error::conflict("A disk can only be connected in another way with the machine off: shut it down first"));
+        }
+        vm.change_bus(index, bus)?;
         self.save(&e, vm)
     }
 

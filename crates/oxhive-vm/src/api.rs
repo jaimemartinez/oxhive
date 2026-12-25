@@ -11,7 +11,7 @@ use crate::ha_api;
 use crate::light::lighten;
 use crate::manager::{door, ports::written};
 use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
-use crate::model::{NewDisk, Settings, check_iso_name};
+use crate::model::{Bus, NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
 use crate::nodes::Peer;
@@ -115,6 +115,7 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/disks", post(add_disk))
         .route("/vms/{id}/disks/{index}/resize", post(resize_disk))
         .route("/vms/{id}/disks/{index}/move", post(move_disk))
+        .route("/vms/{id}/disks/{index}/bus", post(change_bus))
         .route("/vms/{id}/disks/{index}/detach", post(detach_disk))
         .route("/vms/{id}/detached/{index}/attach", post(attach_disk))
         .route("/vms/{id}/detached/{index}", delete(delete_detached))
@@ -1002,6 +1003,18 @@ async fn resize_disk(
         let _turn = bound.turn(step).await?;
         m.resize_disk(id, index, b.size_gib).await
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiskBus {
+    /// Its system has to have the driver already, or it does not start until this is changed back.
+    bus: Bus,
+}
+
+async fn change_bus(State(app): State<App>, Path((id, index)): Path<(u32, usize)>, Json(b): Json<DiskBus>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    Ok(app.run(&format!("change the kind of disk {index}"), Some(id), move |m| async move { m.change_bus(id, index, b.bus).await }))
 }
 
 #[derive(Deserialize)]

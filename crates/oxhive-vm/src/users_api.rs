@@ -221,6 +221,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
+    ("POST", "/vms/{id}/disks/{index}/bus", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/detach", Vm(Administrator)),
     ("POST", "/vms/{id}/detached/{index}/attach", Vm(Administrator)),
     ("DELETE", "/vms/{id}/detached/{index}", Vm(Administrator)),

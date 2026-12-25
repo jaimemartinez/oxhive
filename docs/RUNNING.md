@@ -27,6 +27,7 @@ is written on a disk is lost on the way.
 | Grow a disk | Yes; its partition is grown inside | No |
 | Detach a disk (VirtIO, not the first) | Yes | Yes |
 | SATA disks, the first disk | No | |
+| A disk [from SATA to VirtIO](#virtio-or-sata), or back | With the machine off | It has to have the driver |
 | More processors, up to 4 times those it started with | On Linux nodes | It has to turn them on |
 | More memory, up to 4 times what it started with (or 8 GiB more), and back down to that | On Linux nodes | Yes |
 | Fewer processors, less memory than it started with | At its next start | |
@@ -114,6 +115,28 @@ Given to another machine of the node, the file changes owner in steps written in
 (`handing.json`), which is finished before the next change of disks, or when the server starts again.
 Until then neither machine can be deleted or moved, and nothing cleans the file. A disk with snapshots has to be
 attached back first, because they belong to moments of its machine.
+
+## VirtIO or SATA
+
+VirtIO is faster, and SATA works with systems that have no driver for it. With the machine off, a disk
+changes from one to the other in its menu, "Change to VirtIO", or with `POST /vms/{id}/disks/{index}/bus`.
+
+- Nothing in the disk is touched and it keeps its number, so its file, its turn to start, its snapshots, its
+  backups and its alerts are the same. The other devices do not move.
+- The system inside needs the driver when it starts, and Oxhive cannot know if it does. For Windows
+  there are [some steps first](WINDOWS.md#its-disk-to-virtio). If it does not start, the disk goes back
+  to SATA and is as it was.
+- SATA has room for disks 0 to 4. One with a higher number was made as VirtIO and stays so: with another
+  number its backups and snapshots would be those of another disk.
+- A VirtIO disk goes to a port, like a new one. If it is the first disk it goes where the oldest systems
+  start from, unless another VirtIO disk of the machine is in a port: then it goes to a port too, so that its
+  system sees the same model of disk that it already has a driver for.
+- Settings that wait for the next start go on waiting. If they would not allow it, it is refused.
+- Going back to a snapshot does not change how the disks are connected. If the snapshot is from before the
+  system had the driver, change the disk back to SATA. Restoring the whole machine from a backup brings
+  the disks connected as they were in it.
+- A protected machine has to leave high availability first, as for any change of its disks.
+- An earlier version of Oxhive reads it as any other machine, and starts it as it is.
 
 ## Discs
 

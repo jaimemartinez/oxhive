@@ -773,6 +773,18 @@
         ],
         "type": "object"
       },
+      "DiskBus": {
+        "properties": {
+          "bus": {
+            "$ref": "#/components/schemas/Bus",
+            "description": "Its system has to have the driver already, or it does not start until this is changed back."
+          }
+        },
+        "required": [
+          "bus"
+        ],
+        "type": "object"
+      },
       "Disks": {
         "enum": [
           "stay",
@@ -10909,6 +10921,58 @@
           }
         },
         "summary": "Add a disk to machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/disks/{index}/bus": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiskBus"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the kind of disk `index` of machine `id`",
         "tags": [
           "Machines"
         ]
