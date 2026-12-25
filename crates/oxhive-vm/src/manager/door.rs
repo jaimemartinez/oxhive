@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::audit::{note, noted};
 use crate::model::{Network, Settings, Vm};
 use crate::networks::check_protection;
-use crate::users_api::{asking, check_networks, check_resources};
+use crate::users_api::{asking, check_networks, check_resources, network_of};
 use oxhive_box::proto::{Ask, BoxNetwork, Settings as BoxSettings};
 
 /// What whoever asks may put in a machine: all of it is new without `before`, and otherwise what there
@@ -66,11 +66,78 @@ pub(super) fn whole_box(made: &mut BoxSettings) {
     }
 }
 
+/// Something that a machine had at a moment to which it may return, and does not have now.
+pub(super) struct Brought {
+    pub what: String,
+    /// What whoever asks lacks to give it today.
+    pub lacks: Option<String>,
+}
+
+/// Returning to the memory of a machine brings its settings too. What was taken away since comes back only with
+/// whoever could give it today: nobody else gets it by having a snapshot of before.
+pub(super) fn brought(id: u32, now: &Settings, then: &Settings) -> Vec<Brought> {
+    let me = asking();
+    let mut all = vec![];
+    let mut has = |what: String, needs: &[(Permission, What)]| {
+        let no = needs.iter().find(|(p, over)| me.as_ref().is_some_and(|me| !me.access.may(*p, *over)));
+        all.push(Brought { what, lacks: no.map(|(p, over)| {
+            let place = match over { What::Machine(_) => "it".into(), What::Network(n) => format!("the network {n}"), _ => "the whole node".into() };
+            format!("\u{201c}{}\u{201d} over {place}", p.about().text)
+        }) });
+    };
+    let own = (VmConfigure, What::Machine(id));
+    let mut left: Vec<_> = now.networks.iter().map(|c| &c.network).collect();
+    for n in then.networks.iter().map(|c| &c.network) {
+        if let Some(i) = left.iter().position(|l| *l == n) {
+            left.remove(i);
+            continue;
+        }
+        let mut needs = vec![own, (NetworkUse, network_of(n))];
+        let what = match n {
+            Network::User { forwards } if !forwards.is_empty() => format!("a card in NAT with ports of the node: {}", forwards.iter().map(|f| f.host.to_string()).collect::<Vec<_>>().join(", ")),
+            Network::Named { addresses, any_address, dhcp_server, .. } if !addresses.is_empty() || *any_address || *dhcp_server => {
+                needs.insert(0, (VmConfigure, What::Node));
+                let how = [(!addresses.is_empty(), "with fixed addresses"), (*any_address, "without protection against false addresses"), (*dhcp_server, "without protection against other DHCP servers")];
+                format!("a card in {} {}", n.describe(), how.iter().filter(|h| h.0).map(|h| h.1).collect::<Vec<_>>().join(" and "))
+            }
+            _ => format!("a card in {}", n.describe()),
+        };
+        has(what, &needs);
+    }
+    if let Some(iso) = then.iso.as_ref().filter(|i| now.iso.as_ref() != Some(i)) {
+        has(format!("the disc {iso}"), &[own]);
+    }
+    for f in then.folders.iter().flatten() {
+        if !now.folders.iter().flatten().any(|n| n.name == f.name && (n.write || !f.write)) {
+            has(format!("the folder {} of the node{}", f.name, if f.write { ", to write in it" } else { "" }), &[(FolderShare, What::Node)]);
+        }
+    }
+    if then.cores > now.cores {
+        has(format!("{} processors instead of {}", then.cores, now.cores), &[own]);
+    }
+    if then.memory_mib > now.memory_mib {
+        has(format!("{} MiB of memory instead of {}", then.memory_mib, now.memory_mib), &[own]);
+    }
+    if then.screen != now.screen {
+        has("the screen and sound that it had".into(), &[own]);
+    }
+    all
+}
+
+/// Why whoever asks may not bring it back.
+pub(super) fn not_theirs(all: &[Brought]) -> Vec<String> {
+    all.iter().filter_map(|b| Some(format!("It would have again {}, which was taken away since. Somebody with {} may do it", b.what, b.lacks.as_ref()?))).collect()
+}
+
 const PROTECTED: &str = "protected";
 
 /// What the task that made one says, besides its number in the record.
 pub(crate) fn made(id: u32) -> Option<String> {
     note("new", id);
+    protected()
+}
+
+pub(crate) fn protected() -> Option<String> {
     noted(PROTECTED).then(|| "Its network cards come protected and without fixed addresses: somebody who may configure the whole node can change that".into())
 }
 
@@ -96,7 +163,7 @@ pub(super) fn container(ask: &Ask, now: impl Fn(u32) -> Option<BoxSettings>) -> 
         Ask::Logs { id, .. } => over(VmConsole, id),
         Ask::TermOpen { id, .. } | Ask::TermRead { id, .. } | Ask::TermWrite { id, .. } | Ask::TermSize { id, .. } | Ask::TermClose { id, .. } => over(VmTerminal, id),
         Ask::Systems {} | Ask::Pull { .. } | Ask::PullCancel {} | Ask::ImageDelete { .. } => need(ImagesManage, What::Node),
-        Ask::VolumeCreate { .. } | Ask::VolumeDelete { .. } => need(StorageManage, What::Node),
+        Ask::VolumeCreate { .. } | Ask::VolumeGrow { .. } | Ask::VolumeDelete { .. } => need(StorageManage, What::Node),
         Ask::Snapshot { id, .. } | Ask::SnapshotDelete { id, .. } | Ask::Rollback { id, .. } => over(VmSnapshot, id),
         Ask::Copy { .. } => need(VmClone, What::Node),
         Ask::BackupBegin { id } | Ask::BackupDisk { id, .. } | Ask::BackupEnd { id } => over(VmBackup, id),
@@ -282,7 +349,7 @@ mod tests {
             ("TermOpen", json!({ "id": 100, "rows": 1, "cols": 1 }), "ynn"), ("TermRead", json!({ "id": 100, "term": "t", "at": 0 }), "ynn"), ("TermWrite", json!({ "id": 100, "term": "t", "data": "" }), "ynn"),
             ("TermSize", json!({ "id": 100, "term": "t", "rows": 1, "cols": 1 }), "ynn"), ("TermClose", json!({ "id": 100, "term": "t" }), "ynn"),
             ("Images", json!({}), "nnn"), ("Systems", json!({}), "nnn"), ("Pull", json!({ "reference": "x" }), "nnn"), ("PullCancel", json!({}), "nnn"), ("ImageDelete", json!({ "image": "x" }), "nnn"),
-            ("Volumes", json!({}), "nnn"), ("VolumeCreate", json!({ "name": "v", "size_gib": 1 }), "nnn"), ("VolumeDelete", json!({ "name": "v" }), "nnn"),
+            ("Volumes", json!({}), "nnn"), ("VolumeCreate", json!({ "name": "v", "size_gib": 1 }), "nnn"), ("VolumeGrow", json!({ "name": "v", "size_gib": 2 }), "nnn"), ("VolumeDelete", json!({ "name": "v" }), "nnn"),
             ("Snapshot", json!({ "id": 100, "name": "s" }), "ynn"), ("SnapshotDelete", json!({ "id": 100, "name": "s" }), "ynn"), ("Rollback", json!({ "id": 100, "name": "s" }), "ynn"), ("Copy", json!({ "id": 100, "name": "d" }), "nnn"),
             ("BackupBegin", json!({ "id": 100 }), "ynn"), ("BackupDisk", json!({ "id": 100, "index": 0 }), "ynn"), ("BackupEnd", json!({ "id": 100 }), "ynn"),
             ("RestoreBegin", json!({ "saved": { "settings": plain, "image": oxhive_box::proto::Origin::default() }, "sizes": [] }), "nnn"), ("RestoreDisk", json!({ "id": 100, "index": 0 }), "nnn"), ("RestoreEnd", json!({ "id": 100, "good": true }), "nnn"),

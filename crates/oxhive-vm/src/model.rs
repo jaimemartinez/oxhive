@@ -32,6 +32,8 @@ pub enum Boot {
     #[default]
     Disk,
     Cdrom,
+    /// The drives of the node that it was given, then the disks and the CD. It is only accepted if it has one.
+    Device,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -112,6 +114,10 @@ pub struct Shape {
     pub memory_mib: u64,
     /// How much more it can be given while it runs; 0 if it cannot.
     pub more_mib: u64,
+    /// Its guest can give memory back. Here, and not only in the settings, because whoever goes on from its
+    /// memory has to build the same machine, whatever was chosen since then.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gives: bool,
 }
 
 impl Shape {
@@ -125,7 +131,7 @@ impl Shape {
         let most = memory_mib.min((s.memory_mib * 4).max(s.memory_mib + (8 << 10)));
         // In the pieces that Linux handles: 128 MiB.
         let more_mib = most.saturating_sub(s.memory_mib) / 128 * 128;
-        Self { cores: cores.min((s.cores * 4).max(8)).max(s.cores), queues: s.cores, memory_mib: s.memory_mib, more_mib, ..Self::new() }
+        Self { cores: cores.min((s.cores * 4).max(8)).max(s.cores), queues: s.cores, memory_mib: s.memory_mib, more_mib, gives: s.gives_back(), ..Self::new() }
     }
 }
 
@@ -195,7 +201,12 @@ pub enum Network {
         forwards: Vec<Forward>,
     },
     /// Existing host bridge (Linux only).
-    Bridge { bridge: String },
+    Bridge {
+        bridge: String,
+        /// Only while starting.
+        #[serde(skip)]
+        tap: Option<Tap>,
+    },
     /// Network of `oxhive-net`, which filters what the card may send and receive.
     Named {
         network: String,
@@ -227,7 +238,7 @@ impl Network {
     pub fn describe(&self) -> String {
         match self {
             Self::User { .. } => "NAT".into(),
-            Self::Bridge { bridge } => format!("the bridge {bridge}"),
+            Self::Bridge { bridge, .. } => format!("the bridge {bridge}"),
             Self::Named { network, .. } => format!("the network {network}"),
         }
     }
@@ -407,6 +418,11 @@ pub struct Settings {
     /// normal machine without limits. It takes a permission of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
+    /// Whether the memory that its guest has free goes back to the node. New machines do, if every paired
+    /// node could receive them while they run; those from before have to be asked to, because it is one device more. If it
+    /// does not come, it stays as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub give_back: Option<bool>,
     /// Folders of the node that it sees. If they do not come, they stay as they were. They are changed in a
     /// place of their own, with their own permission. An older node refuses the machine instead of starting it without them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -468,17 +484,107 @@ impl Seats {
     }
 }
 
+/// What a version already published does not know of the settings that count and of those that wait. It would
+/// refuse the machine with it, and with it every other one: beside them it is lost if somebody goes back, and nothing else.
+/// Whoever asks another node whether it can take a machine has to ask for this too (`migrate.rs`).
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Later {
+    #[serde(skip_serializing_if = "New::is_empty")]
+    now: New,
+    #[serde(skip_serializing_if = "New::is_empty")]
+    next: New,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct New {
+    #[serde(flatten)]
+    resources: crate::resources::Later,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    give_back: bool,
+    /// `Boot::Device`. In its place goes what such a version does: the disk first.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    given_first: bool,
+}
+
+impl Later {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl New {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn take(s: &mut Settings) -> Self {
+        let give_back = s.give_back.take() == Some(true);
+        let resources = s.resources.as_mut().map(Resources::take_later).unwrap_or_default();
+        s.resources = s.resources.filter(|r| !r.is_plain());
+        let given_first = s.boot == Boot::Device;
+        if given_first {
+            s.boot = Boot::Disk;
+        }
+        Self { resources, give_back, given_first }
+    }
+
+    fn put(self, s: &mut Settings) {
+        s.give_back = s.give_back.or(self.give_back.then_some(true));
+        if self.resources != Default::default() {
+            s.resources.get_or_insert_default().put_later(self.resources);
+        }
+        // An older version may have changed it since, and then that is what counts.
+        if self.given_first && s.boot == Boot::Disk {
+            s.boot = Boot::Device;
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Written {
     #[serde(flatten, with = "Vm")]
     vm: Vm,
     #[serde(default, skip_serializing_if = "Seats::is_empty")]
     seats: Seats,
+    #[serde(default, skip_serializing_if = "Later::is_empty")]
+    later: Later,
 }
 
+/// For files and for other nodes. A page gets it whole: see `VmView`.
 impl Serialize for Vm {
     fn serialize<S: Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
         let mut vm = self.clone();
+        let later = vm.take_later();
+        self.write(vm, later, to)
+    }
+}
+
+impl Vm {
+    pub fn later(&self) -> Later {
+        let mut vm = self.clone();
+        vm.take_later()
+    }
+
+    pub fn take_later(&mut self) -> Later {
+        Later { now: New::take(&mut self.settings), next: self.next.as_mut().map(New::take).unwrap_or_default() }
+    }
+
+    /// What it has already stays.
+    pub fn put_later(&mut self, l: Later) {
+        l.now.put(&mut self.settings);
+        if let Some(n) = &mut self.next {
+            l.next.put(n);
+        }
+    }
+
+    /// With its settings as whoever chose them knows them.
+    pub fn whole<S: Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+        self.write(self.clone(), Later::default(), to)
+    }
+
+    fn write<S: Serializer>(&self, mut vm: Vm, later: Later, to: S) -> std::result::Result<S::Ok, S::Error> {
         let seats = Seats {
             disks: self.every_disk().filter_map(|(n, d)| Some((n.to_string(), d.seat?))).collect(),
             cards: self.all_cards().filter_map(|c| Some((c.slot?.to_string(), c.seat?))).collect(),
@@ -488,13 +594,14 @@ impl Serialize for Vm {
         for (i, d) in vm.disks.iter_mut().enumerate() {
             d.number = d.number.filter(|n| usize::from(*n) != i);
         }
-        Written { vm, seats }.serialize(to)
+        Written { vm, seats, later }.serialize(to)
     }
 }
 
 impl<'de> Deserialize<'de> for Vm {
     fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
-        let Written { mut vm, seats } = Written::deserialize(from)?;
+        let Written { mut vm, seats, later } = Written::deserialize(from)?;
+        vm.put_later(later);
         for i in 0..vm.disks.len() {
             vm.disks[i].seat = seats.disks.get(&vm.number(i).to_string()).copied();
         }
@@ -537,6 +644,9 @@ pub struct Vm {
     /// The network cards that were taken away from it until somebody says that it can have them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated: Option<Vec<Card>>,
+    /// Those of this node that it has. They do not go with it to any other place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<crate::devices::Held>,
 }
 
 impl Vm {
@@ -596,6 +706,15 @@ impl Vm {
         let used: HashSet<u8> = self.every_disk().filter_map(|(_, d)| d.seat).chain(self.all_cards().filter_map(|c| c.seat))
             .filter_map(|s| if let Seat::Port(n) = s { Some(n) } else { None }).collect();
         (0..PORTS).find(|n| !used.contains(n)).map(Seat::Port)
+    }
+
+    /// An old machine with many disks may have one where the balloon goes.
+    pub fn check_place_to_give(&self, new: &Settings) -> Result<()> {
+        let taken = |s: Option<Seat>| s == Some(Seat::Fixed(crate::qemu::BALLOON_PLACE));
+        if new.gives_back() && !self.settings.gives_back() && (self.every_disk().any(|(_, d)| taken(d.seat)) || self.all_cards().any(|c| taken(c.seat))) {
+            return Err(Error::conflict("This machine cannot give its free memory back: one of its disks or cards has the place that it takes"));
+        }
+        Ok(())
     }
 
     /// Writes down where QEMU was putting by itself what has no place yet, in the same order, so
@@ -705,6 +824,22 @@ pub fn is_safe_name(s: &str, max: usize) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
+pub fn check_tags(tags: &[String]) -> Result<()> {
+    if tags.len() > MAX_TAGS {
+        return Err(Error::bad(format!("At most {MAX_TAGS} tags")));
+    }
+    let mut seen = HashSet::new();
+    for t in tags {
+        if !is_tag(t) {
+            return Err(Error::bad("Invalid tag: up to 32 letters, digits, spaces, '.', ':', '-' or '_'"));
+        }
+        if !seen.insert(t.to_lowercase()) {
+            return Err(Error::bad(format!("The tag {t} is repeated")));
+        }
+    }
+    Ok(())
+}
+
 pub fn is_tag(t: &str) -> bool {
     !t.is_empty() && t.chars().count() <= 32 && t.trim() == t && t.chars().all(|c| c.is_alphanumeric() || " ._:-".contains(c))
 }
@@ -743,10 +878,36 @@ impl Settings {
         Ok(())
     }
 
+    pub fn gives_back(&self) -> bool {
+        self.give_back == Some(true)
+    }
+
+    /// `before`: none for a new machine, which has it if nobody says otherwise and `everywhere` it can go knows it.
+    pub fn settle_give_back(&mut self, before: Option<&Settings>, everywhere: bool) -> Result<()> {
+        // Only Linux takes back what a guest has left free, and those for ARM do not have it yet.
+        let can = cfg!(target_os = "linux") && self.arch() != Arch::Aarch64;
+        if self.gives_back() && !can && before.is_none_or(|b| !b.gives_back()) {
+            return Err(Error::bad("This machine cannot give its free memory back: it takes a node with Linux and a machine that is not for ARM"));
+        }
+        self.give_back = match before {
+            None => Some(self.give_back.unwrap_or(can && everywhere)),
+            Some(b) => self.give_back.or(b.give_back),
+        }
+        .filter(|on| *on);
+        Ok(())
+    }
+
     /// Whoever changes something else does not need to repeat them. Those of a normal machine are not written
     /// down: an earlier version would refuse it.
     pub fn settle_resources(&mut self, before: Option<Resources>) {
         self.resources = self.resources.or(before).filter(|r| !r.is_plain());
+    }
+
+    /// Whether something was taken away. See `Resources::without_favours`.
+    pub fn drop_favours(&mut self) -> bool {
+        let before = self.resources;
+        self.resources = before.map(Resources::without_favours).filter(|r| !r.is_plain());
+        self.resources != before
     }
 
     /// Whether it could not start with its firmware. One that was already so stays as it was.
@@ -814,18 +975,7 @@ impl Settings {
         if self.autostart.is_some_and(|a| a.delay_secs > MAX_DELAY_SECS) {
             return Err(Error::bad(format!("The wait before the next machine is at most {MAX_DELAY_SECS} seconds")));
         }
-        if self.tags.len() > MAX_TAGS {
-            return Err(Error::bad(format!("At most {MAX_TAGS} tags")));
-        }
-        let mut seen = HashSet::new();
-        for t in &self.tags {
-            if !is_tag(t) {
-                return Err(Error::bad("Invalid tag: up to 32 letters, digits, spaces, '.', ':', '-' or '_'"));
-            }
-            if !seen.insert(t.to_lowercase()) {
-                return Err(Error::bad(format!("The tag {t} is repeated")));
-            }
-        }
+        check_tags(&self.tags)?;
         if self.note.chars().count() > MAX_NOTE || self.note.chars().any(|c| c.is_control() && !"\n\t".contains(c)) {
             return Err(Error::bad(format!("The note must be plain text of up to {MAX_NOTE} characters")));
         }
@@ -866,7 +1016,7 @@ impl Settings {
                     return Err(Error::bad("At most 16 addresses per card"));
                 }
             }
-            if let Network::Bridge { bridge } = &c.network {
+            if let Network::Bridge { bridge, .. } = &c.network {
                 if !cfg!(target_os = "linux") {
                     return Err(Error::bad("Bridge mode is only available on Linux"));
                 }
@@ -900,7 +1050,7 @@ mod tests {
     /// a machine whose configuration is refused is not on the list. To go back a version, nothing new
     /// may be written inside these. It is ignored beside `settings` and `disks`, and in a file of its own.
     mod published {
-        use super::{Boot, Bus, Firmware, Ipv4Addr, Value};
+        use super::{Bus, Firmware, Ipv4Addr, Value};
         use serde::Deserialize;
 
         #[derive(Debug, Deserialize)]
@@ -928,7 +1078,7 @@ mod tests {
             memory_mib: u64,
             iso: Option<String>,
             firmware: Firmware,
-            boot: Boot,
+            pub boot: Boot,
             secure_boot: bool,
             tpm: bool,
             pub networks: Vec<Card>,
@@ -981,6 +1131,13 @@ mod tests {
             guest: u16,
         }
 
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum Boot {
+            Disk,
+            Cdrom,
+        }
+
         #[derive(Debug, Deserialize)]
         #[serde(deny_unknown_fields)]
         #[allow(dead_code)]
@@ -993,16 +1150,19 @@ mod tests {
     /// Everything filled in and written out: a new field does not compile until somebody thinks of this.
     #[test]
     fn the_published_version_reads_what_this_one_writes() {
+        let newest = Resources { importance: Default::default(), cpu_share: None, cpu_limit: None, disk_limit: Some(1), disk_operations: Some(50), network_limit: Some(2), cpu_guaranteed: Some(10), memory_guaranteed: Some(64) };
         let card = |slot, network| Card { slot: Some(slot), mac: None, seat: Some(Seat::Port(slot)), network };
         let settings = Settings {
             name: "web-1".into(),
             cores: 2,
             memory_mib: 1024,
-            // Neither is written unless it is chosen, and that version has to refuse a machine with them.
+            // None of the first three is written unless it is chosen, and that version has to refuse a machine with them.
             arch: None,
             screen: Seen::default(),
             system: System::default(),
-            resources: None,
+            // What came later is written beside, and is only lost there.
+            resources: Some(newest),
+            give_back: Some(true),
             folders: None,
             iso: Some("a.iso".into()),
             firmware: Firmware::Uefi,
@@ -1011,7 +1171,7 @@ mod tests {
             tpm: true,
             networks: vec![
                 card(0, Network::User { forwards: vec![Forward { host: 2222, guest: 22 }] }),
-                card(1, Network::Bridge { bridge: "br0".into() }),
+                card(1, Network::Bridge { bridge: "br0".into(), tap: None }),
                 card(2, Network::Named { network: "lan".into(), addresses: vec![Ipv4Addr::new(192, 0, 2, 7)], any_address: true, dhcp_server: true, tap: None }),
             ],
             autostart: Some(Autostart { order: 1, delay_secs: 2 }),
@@ -1034,12 +1194,40 @@ mod tests {
             template: true,
             guest: None,
             isolated: None,
+            devices: vec![],
         };
         let read: published::Vm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
         assert_eq!((read.settings.name.as_str(), read.settings.networks.len(), read.disks.len(), read.next.is_some()), ("web-1", 3, 2, true));
         let again: Vm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
         let seats = |v: &Vm| (v.disks.iter().map(|d| d.seat).collect::<Vec<_>>(), v.all_cards().map(|c| c.seat).collect::<Vec<_>>());
         assert_eq!((seats(&again), again.shape, &again.detached), (seats(&vm), vm.shape, &vm.detached));
+        assert_eq!((&again.settings, &again.next), (&vm.settings, &vm.next));
+        // The version after that one knew the importance and the processor, and refuses the rest.
+        let mut both = vm.clone();
+        both.settings.resources = Some(Resources { cpu_limit: Some(150), ..newest });
+        let text = serde_json::to_value(&both).unwrap();
+        assert_eq!(text["settings"]["resources"], json!({ "importance": "normal", "cpu_limit": 150 }));
+        assert_eq!(text["next"].get("resources"), None);
+        assert_eq!(serde_json::from_value::<Vm>(text).unwrap().settings, both.settings);
+        #[derive(Serialize)]
+        struct Page<'a>(#[serde(serialize_with = "Vm::whole")] &'a Vm);
+        let page = serde_json::to_value(Page(&vm)).unwrap();
+        assert_eq!((&page["settings"]["resources"]["network_limit"], &page["next"]["give_back"], page.get("later")), (&json!(2), &json!(true), None));
+        // It starts from its disk, as if nobody had chosen what it does not know, and coming back it is still chosen.
+        let mut first = vm.clone();
+        (first.settings.boot, first.next.as_mut().unwrap().boot) = (Boot::Device, Boot::Device);
+        let text = serde_json::to_value(&first).unwrap();
+        let read: published::Vm = serde_json::from_value(text.clone()).unwrap();
+        assert!(read.settings.boot == published::Boot::Disk && read.next.unwrap().boot == published::Boot::Disk);
+        let again: Vm = serde_json::from_value(text.clone()).unwrap();
+        assert_eq!((again.settings, again.next), (first.settings.clone(), first.next.clone()));
+        // Unless something else was chosen there.
+        let mut other = text;
+        other["settings"]["boot"] = json!("cdrom");
+        assert_eq!(serde_json::from_value::<Vm>(other).unwrap().settings.boot, Boot::Cdrom);
+        let page = serde_json::to_value(Page(&first)).unwrap();
+        assert_eq!((&page["settings"]["boot"], &page["next"]["boot"], page.get("later")), (&json!("device"), &json!("device"), None));
+        assert_eq!(serde_json::to_value(&vm).unwrap()["later"]["now"].get("given_first"), None);
         // It would take disk 1 for the one that was detached.
         let mut gone = vm.clone();
         gone.disks.remove(0);
@@ -1137,7 +1325,7 @@ mod tests {
 
         assert_eq!(with(r#""network":{"mode":"none"}"#).unwrap().networks, []);
         let bridge = with(r#""network":{"mode":"bridge","bridge":"br0"}"#).unwrap().networks;
-        assert_eq!(bridge, [Card { slot: Some(0), mac: None, seat: None, network: Network::Bridge { bridge: "br0".into() } }]);
+        assert_eq!(bridge, [Card { slot: Some(0), mac: None, seat: None, network: Network::Bridge { bridge: "br0".into(), tap: None } }]);
         for bad in [
             r#""network":{"mode":"none"},"networks":[]"#,
             r#""networks":[{"mode":"none"}]"#,
@@ -1171,7 +1359,7 @@ mod tests {
         let mut s = with(r#""networks":[{"mode":"user"},{"mode":"user"},{"mode":"user"}]"#).unwrap();
         s.number_cards(&[]);
         s.validate().unwrap();
-        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None };
+        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![] };
         let macs = |vm: &Vm| vm.settings.networks.iter().map(|c| vm.mac(c)).collect::<Vec<_>>();
         let before = macs(&vm);
         assert_eq!(before, ["52:54:00:0f:42:3f", "52:54:00:1f:42:3f", "52:54:00:2f:42:3f"]);

@@ -25,7 +25,9 @@ const REST: Duration = Duration::from_secs(60);
 const MAX_NETWORKS: usize = 64;
 /// What this version can do that others may not. Nothing that another node does not understand may
 /// be turned on in a network that it is in.
-const UNDERSTANDS: [&str; 3] = [crate::shared::IPV6, crate::shared::NAMES, "newer-networks"];
+const UNDERSTANDS: [&str; 4] = [crate::shared::IPV6, crate::shared::NAMES, "newer-networks", RETURNS];
+/// It can receive while it runs a machine that gives its free memory back.
+const RETURNS: &str = "memory-returns";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct State {
@@ -212,6 +214,12 @@ impl Shared {
 
     fn state(&self) -> State {
         self.state.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn heard_as(&self, node: &str, understands: &[&str]) {
+        let h = serde_json::from_value(json!({ "key": null, "networks": [], "understands": understands })).unwrap();
+        self.hear("me", node, None, h).unwrap();
     }
 
     fn is_heard(&self, node: &str) -> bool {
@@ -552,6 +560,14 @@ impl Manager {
         }
     }
 
+    /// The paired nodes that could not receive, while it runs, a machine that gives its free memory back: those with
+    /// an earlier version, and those that have never said which one they have.
+    pub(super) fn without_returns(&self) -> Vec<String> {
+        let s = self.shared.state();
+        let knows = |p: &Peer| s.heard.get(&p.fingerprint).is_some_and(|h| h.understands.contains(RETURNS));
+        self.nodes.peers().into_iter().filter(|p| !knows(p)).map(|p| p.name).collect()
+    }
+
     // ---- With the other nodes ----
 
     async fn greet(&self, peer: &Peer) -> anyhow::Result<bool> {
@@ -734,7 +750,10 @@ impl Manager {
     /// `revision` is that of the version that was seen, so that nobody overwrites another one.
     pub fn edit_shared(&self, id: &str, revision: &str, e: SharedEdit) -> Result<()> {
         let me = &self.nodes.fingerprint;
+        let mine: Vec<_> = self.shared.mine.lock().unwrap().get(id).into_iter().flatten().map(|c| c.mac.clone()).collect();
         self.shared.change(|s| {
+            let theirs = s.heard.values().filter_map(|h| h.networks.get(id)).flat_map(|t| &t.cards).map(|c| c.mac.clone());
+            let cards: BTreeSet<_> = theirs.chain(mine).collect();
             let newer: Vec<_> = s.heard.iter().filter(|(_, h)| h.newer.contains(id)).map(|(n, _)| n.clone()).collect();
             let j = found(s, id)?;
             if j.definition.hash() != revision {
@@ -752,6 +771,12 @@ impl Manager {
             }
             if !e.members.contains(me) {
                 return Err(Error::bad("To take this node out of the network, leave it instead"));
+            }
+            for g in &e.groups {
+                let had = j.definition.groups.iter().find(|x| x.name == g.name);
+                if let Some(mac) = g.macs.iter().find(|m| !cards.contains(*m) && !had.is_some_and(|h| h.macs.contains(*m))) {
+                    return Err(Error::bad(format!("Group {} has {mac}, and no machine that this node knows of has that card on this network: make it first", g.name)));
+                }
             }
             let next = j.definition.edited(e, |f| self.nodes.peer(f).ok().map(|p| p.name)).map_err(Error::bad)?;
             require_understood(s, &next, me)?;
@@ -893,7 +918,7 @@ mod tests {
 
         // An older node reads what this one says: a field more in the greeting, and none in the rest.
         let ours = json!(s.hello(ME, OTHER));
-        assert_eq!(ours["understands"], json!(["ipv6", "names", "newer-networks"]));
+        assert_eq!(ours["understands"], json!(["ipv6", "memory-returns", "names", "newer-networks"]));
         let known: Vec<_> = ours["networks"][0]["definition"].as_object().unwrap().keys().cloned().collect();
         let today: Vec<_> = json!(definition(1)).as_object().unwrap().keys().cloned().collect();
         assert_eq!(known, today);

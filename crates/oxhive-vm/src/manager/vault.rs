@@ -50,7 +50,7 @@ pub(super) struct Vault {
     /// Remembers the unencrypted or older repository this one took over from.
     previous: Option<PathBuf>,
     /// With the `format.json` it was opened with: a passphrase takes a while on purpose.
-    open: Mutex<Option<(Vec<u8>, Arc<Repo>)>>,
+    pub(super) open: Mutex<Option<(Vec<u8>, Arc<Repo>)>>,
     offer: Mutex<Option<Offer>>,
 }
 

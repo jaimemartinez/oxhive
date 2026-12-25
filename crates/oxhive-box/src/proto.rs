@@ -62,6 +62,8 @@ pub enum Ask {
 
     Volumes {},
     VolumeCreate { name: String, size_gib: u64 },
+    /// Also while its container runs. Never smaller.
+    VolumeGrow { name: String, size_gib: u64 },
     VolumeDelete { name: String },
 
     Snapshot { id: u32, name: String },
@@ -345,6 +347,10 @@ pub struct View {
     pub missing: Vec<String>,
     /// Changes that wait for the next start.
     pub pending: bool,
+    /// Hundredths of a processor and MiB of memory that it has while it runs, which may not be yet those
+    /// of its settings. An older module does not say it.
+    #[serde(default)]
+    pub has: Option<(u32, u64)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -363,6 +369,13 @@ pub struct Usage {
     pub sent: u64,
     /// Used and size of its disk, as it sees it.
     pub disk: (u64, u64),
+    /// The same of each of its volumes. An older module does not measure them, which is not that they are empty.
+    #[serde(default)]
+    pub volumes: Option<BTreeMap<String, (u64, u64)>>,
+    /// How many of its programs the kernel has ended for lack of memory since it started, whether or not it
+    /// goes on without them. An older module does not say it.
+    #[serde(default)]
+    pub short: Option<u64>,
 }
 
 pub type Uses = BTreeMap<u32, Usage>;

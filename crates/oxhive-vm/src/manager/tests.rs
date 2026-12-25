@@ -50,6 +50,9 @@ async fn what_waited_for_an_old_entry_does_not_touch_the_machine_that_has_its_nu
         ("keep_restored", m.keep_restored(100).boxed()),
         ("go_back", m.go_back(100).boxed()),
         ("connect_isolated", m.connect_isolated(100).boxed()),
+        ("give_device", m.give_device(100, "usb:0951:1666:serial:A".parse().unwrap(), false).boxed()),
+        ("change_device", m.change_device(100, 2, true).boxed()),
+        ("take_device", m.take_device(100, 2).boxed()),
         ("claim_backups", m.claim_backups(100).boxed()),
     ];
     for (what, f) in &mut all {

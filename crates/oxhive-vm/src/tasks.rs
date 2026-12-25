@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEEP: usize = 200;
@@ -32,11 +32,37 @@ pub struct Task {
     pub id: u64,
     pub action: String,
     pub vm: Option<u32>,
+    /// The identity of that machine: when it is deleted its number is given to another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     pub user: String,
     pub started: u64,
     pub ended: Option<u64>,
     pub state: State,
     pub message: Option<String>,
+    /// The rule that did it, when it was not a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<By>,
+}
+
+/// Which kind of rule: what a reaction does never causes another.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    Schedule,
+    Reaction,
+}
+
+/// Told when a task begins and when it ends, then with the machines that it made.
+type Ear = Box<dyn Fn(&Task, &[u32]) + Send + Sync>;
+
+/// The identity of the machine that has a number now.
+type Whose = Box<dyn Fn(u32) -> Option<String> + Send + Sync>;
+
+/// The machines that a record or a task says that it made: one or several.
+pub fn numbers(v: &serde_json::Value) -> Vec<u32> {
+    let one = |v: &serde_json::Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+    v.as_array().map_or_else(|| one(v).into_iter().collect(), |all| all.iter().filter_map(one).collect())
 }
 
 /// What a task leaves written when it goes well: nothing, or a message.
@@ -74,6 +100,8 @@ pub struct Tasks {
     numbers: Mutex<Numbers>,
     /// The file may end in the middle of a line, and the next one would be lost with it.
     cut: AtomicBool,
+    ear: OnceLock<Ear>,
+    whose: OnceLock<Whose>,
 }
 
 /// A task is only in the file once it ends, so what is there does not say which numbers were given.
@@ -130,7 +158,7 @@ impl Tasks {
             list.pop_front();
         }
         let cut = AtomicBool::new(!text.is_empty() && !text.ends_with('\n'));
-        let this = Self { audit: Audit::new(file.with_file_name("audit")), list: Mutex::new(list), file, numbers, cut };
+        let this = Self { audit: Audit::new(file.with_file_name("audit")), list: Mutex::new(list), file, numbers, cut, ear: OnceLock::new(), whose: OnceLock::new() };
         this.tell_cut();
         this
     }
@@ -177,32 +205,67 @@ impl Tasks {
         }
     }
 
+    /// Only the first one is listened to.
+    pub fn tell(&self, ear: impl Fn(&Task, &[u32]) + Send + Sync + 'static) {
+        let _ = self.ear.set(Box::new(ear));
+    }
+
+    /// Only the first one is asked.
+    pub fn know_machines(&self, whose: impl Fn(u32) -> Option<String> + Send + Sync + 'static) {
+        let _ = self.whose.set(Box::new(whose));
+    }
+
+    fn whose(&self, vm: Option<u32>) -> Option<String> {
+        self.whose.get()?(vm?)
+    }
+
+    /// Whether it is of the machine that has its number now, and not of an earlier one. None if it is not known.
+    pub fn is_of_now(&self, t: &Task) -> Option<bool> {
+        t.machine.as_ref().map(|m| self.whose(t.vm).as_ref() == Some(m))
+    }
+
     /// Runs the operation detached from the HTTP request: it completes even if the client leaves.
     pub fn spawn<F, T: Summary>(self: &Arc<Self>, action: &str, vm: Option<u32>, user: &str, work: F) -> u64
     where
         F: Future<Output = Result<T>> + Send + 'static,
     {
-        let id = {
+        self.spawn_by(None, action, vm, user, work)
+    }
+
+    pub fn spawn_by<F, T: Summary>(self: &Arc<Self>, by: Option<By>, action: &str, vm: Option<u32>, user: &str, work: F) -> u64
+    where
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let machine = self.whose(vm);
+        let task = {
             let mut list = self.list.lock().unwrap();
             let id = self.numbers.lock().unwrap().take();
             list.push_back(Task {
                 id,
                 action: action.into(),
                 vm,
+                machine,
                 user: user.into(),
                 started: now(),
                 ended: None,
                 state: State::Running,
                 message: None,
+                by,
             });
+            let task = list.back().cloned().expect("just added");
             if list.len() > KEEP
                 && let Some(i) = list.iter().position(|t| t.state == State::Ok && t.action == SNAPSHOT).or_else(|| list.iter().position(|t| t.state != State::Running))
             {
                 list.remove(i);
             }
             self.note_open(&list);
-            id
+            task
         };
+        let id = task.id;
+        // Before the work: a machine may be gone when it ends.
+        if let Some(ear) = self.ear.get() {
+            ear(&task, &[]);
+        }
         let this = self.clone();
         // Nested task so that a panic is also recorded as an error.
         let job = Job::new(&self.audit, action, vm);
@@ -214,20 +277,28 @@ impl Tasks {
                 Err(e) => (State::Error, Some(format!("internal failure: {e}")), Outcome::Failed, None),
             };
             job.finish(result, code, id).await;
-            this.finish(id, state, message);
+            let made = job.noted("new").map(|v| numbers(&v)).unwrap_or_default();
+            this.finish(id, state, message, made);
         });
         id
     }
 
-    fn finish(&self, id: u64, state: State, message: Option<String>) {
+    fn finish(&self, id: u64, state: State, message: Option<String>, made: Vec<u32>) {
+        // One that was still on its way here had none when it began.
+        let machine = self.get(id).filter(|t| t.machine.is_none()).and_then(|t| self.whose(t.vm));
         let mut list = self.list.lock().unwrap();
         let Some(t) = list.iter_mut().rev().find(|t| t.id == id && t.state == State::Running) else { return };
+        t.machine = t.machine.take().or(machine);
         t.state = state;
         t.message = message;
         t.ended = Some(now());
         let t = t.clone();
         self.write(&t);
         self.note_open(&list);
+        drop(list);
+        if let Some(ear) = self.ear.get() {
+            ear(&t, &made);
+        }
     }
 
     fn write(&self, t: &Task) {
@@ -261,6 +332,40 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         id
+    }
+
+    #[tokio::test]
+    async fn the_tasks_of_a_machine_are_not_of_the_next_one_with_its_number() {
+        let file = folder().join("tasks.jsonl");
+        let here = Arc::new(Mutex::new(Some("one".to_string())));
+        let open = |known: bool| {
+            let (t, here) = (Arc::new(Tasks::load(file.clone())), here.clone());
+            if known {
+                t.know_machines(move |id| here.lock().unwrap().clone().filter(|_| id == 100));
+            }
+            t
+        };
+        let run = async |t: &Arc<Tasks>, vm| {
+            let id = t.spawn("force stop", vm, "a", async { Ok(()) });
+            t.finished(id).await;
+            id
+        };
+        let old = run(&open(false), Some(100)).await;
+        let t = open(true);
+        let (first, other, node) = (run(&t, Some(100)).await, run(&t, Some(200)).await, run(&t, None).await);
+        let of = |t: &Tasks, id| t.is_of_now(&t.get(id).unwrap());
+        assert_eq!([old, first, other, node].map(|id| of(&t, id)), [None, Some(true), None, None]);
+        // One that arrives while its task goes on.
+        *here.lock().unwrap() = None;
+        assert_eq!(of(&t, first), Some(false), "it was deleted");
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let comes = t.spawn("receive machine", Some(100), "a", async move { wait.await.map_err(|e| anyhow::anyhow!(e).into()) });
+        *here.lock().unwrap() = Some("two".into());
+        go.send(()).unwrap();
+        t.finished(comes).await;
+        for t in [t, open(true)] {
+            assert_eq!([old, first, comes].map(|id| of(&t, id)), [None, Some(false), Some(true)]);
+        }
     }
 
     #[tokio::test]

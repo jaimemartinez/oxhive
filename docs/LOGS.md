@@ -27,7 +27,7 @@ Nothing is copied to another place, so there is nothing more to limit or to dele
   they do not write the time. The supervisor writes down beside it, in `NAME.times`, how long the file was at each
   moment. A line is at most ten seconds older than what the page says, and usually one. Without a
   supervisor, or for what QEMU says, it is the last time that the file was written.
-- **By machine.** Its own log of QEMU, its tasks, and the messages that name it by its number or its name.
+- **By machine or container.** What QEMU said of the machine, its tasks, and the messages that name it by its number or its name.
 - **Only problems** takes what says that it is a warning or an error, by its words: the modules do not mark
   them in any other way. It may leave some out.
 - What could not be read is said above the list.

@@ -25,6 +25,14 @@ const each = async step => {
     }
   }
 };
+// Inside a function the same name again is allowed, and the one that was brought is then another thing for all of
+// it: the page opens, and breaks when it is used.
+await each(file => {
+  const text = readFileSync(file, "utf8"), brought = [...text.matchAll(/^import \{([^}]*)\}/gm)].flatMap(m => m[1].split(",").map(n => n.trim().split(" as ").pop()));
+  const given = [...text.matchAll(/(?:^|[;{(])\s*(?:const|let|function)\s+(?:([\w$]+)|[{[]([^=]*)[}\]]\s*=)/gm)].flatMap(m => m[1] ?? m[2].split(",").map(n => n.split(":").pop().trim()));
+  const twice = brought.filter(n => n && given.includes(n));
+  if (twice.length) throw new Error(`has another ${twice.join(", ")} of its own besides the one that it brings`);
+});
 await each(load);
 if (!bad.size) await each(async f => {
   if (load(f).status === "unlinked") await load(f).link((name, from) => load(resolve(from.identifier, "..", name)));
@@ -42,5 +50,5 @@ if (!process.argv[2] && !bad.size) {
   said("who has b.iso", usedBy("b.iso", vms), "mail from its next start, old");
   said("who has c.iso", usedBy("c.iso", vms), "");
 }
-console.log(`${files.length} scripts, ${bad.size} that the browser would refuse`);
+console.log(`${files.length} scripts, ${bad.size} with something wrong`);
 process.exitCode ||= bad.size ? 1 : 0;

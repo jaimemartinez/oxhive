@@ -191,6 +191,8 @@ pub struct Certs {
     names: Vec<String>,
     acme: Option<acme::Acme>,
     now: RwLock<Option<Arc<Pair>>>,
+    /// The self-signed one, certificate and key, while it cannot be written.
+    unsaved: Mutex<Option<(String, String)>>,
     /// Why HTTPS is not as it should.
     problem: Mutex<Option<String>>,
 }
@@ -208,7 +210,7 @@ impl Certs {
     pub fn new(o: Options) -> Arc<Self> {
         let names = o.names.iter().map(|n| n.to_ascii_lowercase()).collect();
         let acme = o.authority.map(|a| acme::Acme::new(a, o.folder.join("acme")));
-        Arc::new(Self { own: o.own, folder: o.folder, names, acme, now: Default::default(), problem: Default::default() })
+        Arc::new(Self { own: o.own, folder: o.folder, names, acme, now: Default::default(), unsaved: Default::default(), problem: Default::default() })
     }
 
     fn current(&self) -> Option<Arc<Pair>> {
@@ -249,9 +251,10 @@ impl Certs {
     /// The self-signed pair, made again if it is about to expire or lacks a name.
     fn own_making(&self, now: i64) -> Result<Pair> {
         let (cert, key) = (self.folder.join("cert.pem"), self.folder.join("key.pem"));
+        let good = |p: &Pair| p.starts <= now && p.ends - now > RENEW_DAYS * DAY && self.names.iter().all(|n| p.names.contains(n));
         match (std::fs::read(&cert), std::fs::read(&key)) {
             (Ok(c), Ok(k)) => match parse(&c, &k) {
-                Ok(p) if p.starts <= now && p.ends - now > RENEW_DAYS * DAY && self.names.iter().all(|n| p.names.contains(n)) => return Ok(p),
+                Ok(p) if good(&p) => return Ok(p),
                 Ok(_) => {}
                 Err(e) => eprintln!("Warning: the self-signed certificate is damaged ({e:#}); making another one"),
             },
@@ -259,6 +262,24 @@ impl Certs {
                 if let Some(e) = [c.err(), k.err()].into_iter().flatten().find(|e| e.kind() != ErrorKind::NotFound) {
                     return Err(e).context("cannot read the self-signed certificate");
                 }
+            }
+        }
+        let save = |c: &str, k: &str| -> Result<()> {
+            std::fs::create_dir_all(&self.folder)?;
+            // Halfway through this they do not match, and they are made again.
+            write_private(&key, k.as_bytes())?;
+            write_atomic(&cert, c.as_bytes())
+        };
+        // The one that is in use and could not be written: another one would have another fingerprint.
+        let mut unsaved = self.unsaved.lock().unwrap();
+        if let Some((c, k)) = &*unsaved {
+            let p = parse(c.as_bytes(), k.as_bytes())?;
+            if good(&p) {
+                if save(c, k).is_ok() {
+                    println!("The self-signed certificate is written");
+                    *unsaved = None;
+                }
+                return Ok(p);
             }
         }
         let mut names: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
@@ -274,12 +295,12 @@ impl Certs {
         p.not_before = time::OffsetDateTime::from_unix_timestamp(now - DAY)?;
         p.not_after = time::OffsetDateTime::from_unix_timestamp(now + VALID_DAYS * DAY)?;
         let k = KeyPair::generate()?;
-        let c = p.self_signed(&k)?.pem();
-        std::fs::create_dir_all(&self.folder)?;
-        // Halfway through this they do not match, and they are made again.
-        write_private(&key, k.serialize_pem().as_bytes())?;
-        write_atomic(&cert, c.as_bytes())?;
-        parse(c.as_bytes(), k.serialize_pem().as_bytes())
+        let (c, k) = (p.self_signed(&k)?.pem(), k.serialize_pem());
+        *unsaved = save(&c, &k).err().map(|e| {
+            eprintln!("Warning: the self-signed certificate could not be written, and a restart before it is would change it: {e:#}");
+            (c.clone(), k.clone())
+        });
+        parse(c.as_bytes(), k.as_bytes())
     }
 
     fn describe(&self) -> String {
