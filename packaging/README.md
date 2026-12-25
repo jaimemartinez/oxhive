@@ -140,8 +140,8 @@ network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM
 does not start without `/etc/oxhive/folders.toml`; it needs the package `virtiofsd`. It runs as root without
 network, with `CAP_SYS_ADMIN` to leave each `virtiofsd` alone with its folder and without root.
 
-`oxhive-node` reads the [health of the drives](../docs/DRIVES.md) and the messages of the services with
-root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
+`oxhive-node` reads the [health of the drives](../docs/DRIVES.md) the messages of the services, and whether the
+kernel ended a machine for lack of memory, with root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
 drives to read. `sudo systemctl disable --now oxhive-node` turns it off, and then the health of the drives is
 shown as not known. NVMe drives need nothing else; the rest, `smartmontools`, which is recommended.
 `sudo /usr/lib/oxhive/oxhive-node drives` shows the same in a terminal.

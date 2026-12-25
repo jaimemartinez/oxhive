@@ -24,6 +24,8 @@ mod folders_api;
 mod ha_api;
 pub mod https_api;
 mod downloads;
+#[cfg(target_os = "linux")]
+pub mod kept;
 mod light;
 mod listen;
 mod logs;

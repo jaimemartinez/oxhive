@@ -349,6 +349,13 @@ async fn serve(cli: Cli) -> Result<()> {
             let authority = https_acme.map(|a| tls::acme::Authority::new(&a, https_acme_agree, https_acme_mail, https_acme_ca.as_deref(), https_acme_http, &https_name)).transpose()?;
             // Two servers on the same disks would corrupt them.
             let lock = lock_soon(&data).await.context("another Oxhive is already using this data folder")?;
+            #[cfg(target_os = "linux")]
+            if supervised {
+                match oxhive_vm::kept::keep_program() {
+                    Ok(bytes) => println!("The program stays in memory: {} MiB", bytes.div_ceil(1 << 20)),
+                    Err(e) => eprintln!("Warning: the program cannot be kept in memory ({e}): if the node runs out, the page may take long to answer"),
+                }
+            }
 
             let tools = Tools { confine: confinement, ..Tools::find(qemu_dir.as_deref())? };
             let (auth, generated) = auth::Auth::load(&data)?;
@@ -374,6 +381,7 @@ async fn serve(cli: Cli) -> Result<()> {
             audit.limit(Limits { total: audit_mib << 20, days: audit_days });
             audit_api::know_names(&audit, &manager);
             manager.use_audit(audit.clone());
+            manager.use_tasks(tasks.clone());
             let started = audit::Draft::new("server.start", audit::Actor::System).field("version", env!("CARGO_PKG_VERSION"));
             audit.event(started, audit::Outcome::Ok).await;
             tokio::spawn(audit.clone().tend());
@@ -385,6 +393,7 @@ async fn serve(cli: Cli) -> Result<()> {
             tokio::spawn(manager.clone().follow_usage());
             manager.share_node();
             tokio::spawn(manager.clone().follow_shares());
+            tokio::spawn(manager.clone().follow_ends());
             tokio::spawn(manager.clone().follow_boxes(tasks.clone()));
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             tokio::spawn(manager.clone().schedule_snapshots(tasks.clone()));

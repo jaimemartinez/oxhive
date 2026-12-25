@@ -369,23 +369,6 @@ pub fn me() -> Arc<Identity> {
     ME.with(Arc::clone)
 }
 
-/// The same, or nobody: what the node does by itself.
-pub(crate) fn asking() -> Option<Arc<Identity>> {
-    ME.try_with(Arc::clone).ok()
-}
-
-/// Whoever asks now goes on being who asks inside `work`, wherever it runs.
-pub(crate) fn still_asking<F: Future>(work: F) -> impl Future<Output = F::Output> {
-    as_whoever(asking(), work)
-}
-
-pub(crate) async fn as_whoever<F: Future>(who: Option<Arc<Identity>>, work: F) -> F::Output {
-    match who {
-        Some(who) => ME.scope(who, work).await,
-        None => work.await,
-    }
-}
-
 /// Only the cookie of its kind counts: one set without encryption could come from anybody on the
 /// way.
 pub fn session_token(h: &HeaderMap, secure: Secured) -> Option<&str> {
@@ -617,6 +600,10 @@ pub async fn metrics(State(app): State<App>) -> impl IntoResponse {
 fn show_vm(mut v: Value, access: &Rights) -> Value {
     if !owner_of(&v, "address_of").is_none_or(|id| access.sees(id)) {
         v["address_of"] = Value::Null;
+    }
+    // How loaded the node is, and who else is on it.
+    if !access.everywhere() && v["ended_by"].is_object() {
+        v["ended_by"]["memory"] = Value::Null;
     }
     v
 }

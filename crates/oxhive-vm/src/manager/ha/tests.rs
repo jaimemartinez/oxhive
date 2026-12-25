@@ -99,6 +99,31 @@ fn said<T: std::fmt::Debug>(r: Result<T>) -> String {
     r.unwrap_err().message
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn one_without_memory_is_a_crash_that_says_so() {
+    let p = Pair::new("bios").await;
+    let (m, id, e) = (&p.a, p.identity(), p.a.entry(VM).unwrap());
+    let kill = async || {
+        // SAFETY: no pointers; a QEMU of this test.
+        unsafe { libc::kill(e.runtime().unwrap().pid as i32, libc::SIGKILL) };
+        until("it is off", async || is_off(m).await).await;
+    };
+    m.ha_start(VM, &id, 1, guard::now() + 60_000).await.unwrap();
+    kill().await;
+    assert!(state(m)["why"] == "crashed" && state(m)["starved"].is_null(), "{}", state(m));
+    // The proof comes afterwards.
+    m.starved_late(&e, By::Node);
+    let s = state(m);
+    assert!(s["why"] == "crashed" && s["starved"] == true && s["note"].as_str().unwrap().contains("ran out of memory"), "{s}");
+    let saved = std::fs::read_to_string(p.root.join(format!("a/protected/{VM}.json"))).unwrap();
+    assert!(saved.contains(r#""starved":true"#) || saved.contains(r#""starved": true"#), "it outlives the server: {saved}");
+    // The next one is another matter, and what it is told late does not reach it.
+    m.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    m.starved_late(&e, By::Node);
+    kill().await;
+    assert!(state(m)["why"] == "crashed" && state(m)["starved"].is_null(), "{}", state(m));
+}
+
 #[tokio::test]
 async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     let p = Pair::new("bios").await;

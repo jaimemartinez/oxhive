@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -29,7 +29,7 @@ mod boxes;
 mod brake;
 mod busy;
 mod changes;
-pub(crate) mod door;
+mod ended;
 mod folders;
 mod guest;
 mod ha;
@@ -173,6 +173,7 @@ struct Entry {
     /// The next start waits in the boot menu.
     menu: AtomicBool,
     share: Mutex<limits::Share>,
+    end: Mutex<ended::End>,
     /// Why its files cannot be read: then `vm` is only what could be known.
     unread: RwLock<Option<unread::Unread>>,
     /// Something that is tried again and again was already told.
@@ -235,8 +236,11 @@ pub struct VmView {
     confinement: Option<Report>,
     /// What it gets of the node and what is not limited; null while stopped.
     share: Option<limits::ShareView>,
-    /// Why it is off, if the system ended it for its memory.
+    /// Why it is off, if the system ended it for its memory or something outside did.
     ended: Option<&'static str>,
+    /// The same, with the memory of the node just before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_by: Option<ended::EndedView>,
     /// The move to or from another node, until it is settled.
     migration: Option<Value>,
     /// By high availability, which is the only one that starts it.
@@ -354,20 +358,46 @@ pub struct Manager {
     /// Records of moves that cannot be read.
     lost: Vec<unread::Lost>,
     shares: limits::Shares,
+    ends: ended::Ends,
     pub(crate) care: crate::care::Care,
     pub(crate) downloads: crate::downloads::Downloads,
     pub(crate) rollouts: crate::rollout::Rollouts,
     folders: folders::Folders,
 }
 
+/// The temporary files being written now. No other process writes ours: see `lock` in main.rs.
+static WRITING: (Mutex<BTreeSet<PathBuf>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+/// The turn to write one of them. Those of other files do not wait for it.
+struct Writing(PathBuf);
+
+impl Writing {
+    fn new(tmp: PathBuf, most: Duration) -> anyhow::Result<Self> {
+        let (mut all, waited) = WRITING.1.wait_timeout_while(WRITING.0.lock().unwrap(), most, |all| all.contains(&tmp)).unwrap();
+        anyhow::ensure!(!waited.timed_out(), "could not write {}: its drive does not finish an earlier write", tmp.display());
+        all.insert(tmp.clone());
+        Ok(Self(tmp))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.0.lock().unwrap().remove(&self.0);
+        WRITING.1.notify_all();
+    }
+}
+
+/// Two at once on the same file go one after the other: with the same temporary file, one would put
+/// in place what the other has half written. Whoever changes what it read needs a lock of its own.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
+    let writing = Writing::new(path.with_extension("tmp"), Duration::from_secs(30))?;
+    let tmp = &writing.0;
+    let mut f = std::fs::File::create(tmp).with_context(|| format!("could not write {}", tmp.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)?;
+    std::fs::rename(tmp, path).with_context(|| format!("could not write {}", path.display()))?;
     // Files on other drives are deleted counting on what this one says.
     Ok(storage::sync_folder(path)?)
 }
@@ -382,7 +412,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
 
 impl Entry {
     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), resumed: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
+        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), resumed: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), restored: Default::default(), arriving: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), menu: Default::default(), ha: Default::default(), share: Default::default(), end: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default() })
     }
 
     fn vm(&self) -> Vm {
@@ -519,6 +549,7 @@ impl Manager {
             saving: Default::default(),
             lost,
             shares: Default::default(),
+            ends: Default::default(),
             care: Default::default(),
             downloads,
             drives: Default::default(),
@@ -617,6 +648,7 @@ impl Manager {
             confinement: rt.map(|r| r.confinement.unwrap_or_else(|| Report::none("Started by a version of Oxhive without confinement: shut the machine down and start it"))),
             share: entry.share_view(),
             ended: entry.ended_by_system(),
+            ended_by: entry.ended_view(),
             migration: entry.migration(self),
             protected: entry.ha.is_marked(),
             numbers: (0..vm.disks.len()).map(|i| vm.number(i)).collect(),
@@ -699,9 +731,11 @@ impl Manager {
                 let _ = std::fs::remove_file(qemu::tools_path(&dir));
                 let _ = std::fs::remove_file(qemu::text_path(&dir));
             }
+            let since = rt.as_ref().map_or(0, |r| r.started);
             self.close_folders(rt.take().map(|r| r.folders).unwrap_or_default());
             *entry.folders.lock().unwrap() = Default::default();
-            self.has_ended(entry);
+            let proof = self.note_end(entry, pid, since, entry.ha.is_late());
+            self.has_ended(entry, proof);
             self.share_again();
             entry.forget_guest();
             entry.hot.forget();
@@ -812,6 +846,7 @@ impl Manager {
             }
             join_all(self.entries().iter().map(|e| self.refresh(e))).await;
             self.settle_devices_soon();
+            self.look_at_all_memory();
             if sampled.elapsed() >= Duration::from_secs(SAMPLE_SECS) {
                 sampled = Instant::now();
                 self.sample();
@@ -882,7 +917,6 @@ impl Manager {
     }
 
     pub async fn create(self: &Arc<Self>, id: Option<u32>, mut settings: Settings, disks: Vec<NewDisk>) -> Result<u32> {
-        door::settings(None, &mut settings)?;
         settings.validate()?;
         self.check_iso(&settings)?;
         self.check_security(&settings)?;
@@ -958,8 +992,6 @@ impl Manager {
 
     /// The same, with the folders that come.
     async fn update_with(&self, e: &Entry, mut settings: Settings, wait: bool) -> Result<()> {
-        // Against what it has now that nobody else is changing it, and not when it was asked for.
-        door::settings(Some(&e.vm().settings), &mut settings)?;
         settings.validate()?;
         let id = e.vm().id;
         e.require_not_handed()?;
@@ -1245,19 +1277,22 @@ impl Manager {
         }
         e.qmp.lock().await.close();
         *e.runtime.write().unwrap() = Some(rt);
+        e.is_child(pid);
         // From here on whoever clears it closes them.
         folders.1.clear();
         self.share_again();
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let failure = loop {
-            if child.try_wait()?.is_some() {
+            if let Some(s) = child.try_wait()? {
+                e.heard_end(pid, s);
                 let text = std::fs::read(&log_path).unwrap_or_default();
                 break format!("QEMU exited on startup: {}", String::from_utf8_lossy(&text).trim());
             }
             // By name: if its port was taken, whoever answers there may be another machine.
             if e.qmp("query-name", None).await.is_ok_and(|v| v["name"] == process_name(vm.id)) {
                 if let Some(until) = until && let Err(err) = self.let_go(e, dir, pid, until).await {
+                    e.we_end(pid);
                     let _ = child.kill().await;
                     break err.message;
                 }
@@ -1267,8 +1302,11 @@ impl Manager {
                 }
                 let (this, e2) = (self.clone(), e.clone());
                 tokio::spawn(async move {
-                    if child.wait().await.is_ok_and(|s| s.success()) {
-                        e2.ha.expect(Some(ha::Off::Asked));
+                    if let Ok(s) = child.wait().await {
+                        if s.success() {
+                            e2.ha.expect(Some(ha::Off::Asked));
+                        }
+                        e2.heard_end(pid, s);
                     }
                     this.clear_runtime(&e2, pid);
                 });
@@ -1276,6 +1314,7 @@ impl Manager {
                 return Ok(());
             }
             if Instant::now() > deadline {
+                e.we_end(pid);
                 let _ = child.kill().await;
                 break "QEMU did not answer after starting".to_string();
             }
@@ -1314,6 +1353,7 @@ impl Manager {
             if i == 50
                 && let Some(p) = self.sys.lock().unwrap().process(Pid::from_u32(rt.pid))
             {
+                e.we_end(rt.pid);
                 p.kill();
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

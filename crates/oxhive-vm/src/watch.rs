@@ -60,7 +60,7 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
         .iter()
         .map(|t| json!({ "id": t.id, "started": t.started, "ok": match t.state { TaskState::Running => None, s => Some(s == TaskState::Ok) } }))
         .collect();
-    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "backups": backups, "backups_error": error, "tasks": tasks, "audit": crate::audit_api::feed(&app.tasks.audit), "drives": crate::care::feed(&app) })))
+    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "memory_ends": app.manager.memory_ends(), "backups": backups, "backups_error": error, "tasks": tasks, "audit": crate::audit_api::feed(&app.tasks.audit), "drives": crate::care::feed(&app) })))
 }
 
 /// One that is not there has no space, but it has a reason.
@@ -78,6 +78,7 @@ fn machine(v: &Value, tasks: &[Task]) -> Value {
         "cores": v["settings"]["cores"], "cpu_percent": v["cpu_percent"], "memory": v["settings"]["memory_mib"].as_u64().unwrap_or(0) << 20,
         "memory_used": v["memory_used"], "started": v["started"], "disks": v["disks"].as_array().map_or(0, Vec::len),
         "stop_asked": stop_asked(id, tasks, now()),
+        "ended": v["ended"],
     })
 }
 

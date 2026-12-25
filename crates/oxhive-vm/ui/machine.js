@@ -27,6 +27,21 @@ import { actions, go, leaving, mainAction, nameOf, network, networks, returning,
 
 const usage = (percent, text) => [h("span", {}, text), meter(percent)];
 
+const ENDED = { node: "The node ran out of memory", early: "The node was running out of memory", limit: "There was no memory left for it", ceiling: "It took too much memory", outside: "It was ended from outside" };
+
+/** How full the node was when the system ended a machine, who had it, and what to do. */
+function memoryBefore(S, vm) {
+  const { by, memory: m } = vm.ended_by ?? {};
+  if (!["node", "early", "limit"].includes(by)) return [];
+  const had = m?.machines.map((x) => `${x.id === vm.id ? "this one" : S.vms.find((v) => v.id === x.id)?.settings.name ?? `machine ${x.id}`} ${bytes(x.memory)}`).join(", ");
+  const rest = m ? m.used - m.all_machines : 0;
+  return [
+    m && ` Just before, ${bytes(m.used)} of the ${bytes(m.total)} of the node were in use.${had ? ` The machines with most of it: ${had}.` : ""}${rest > 0 ? ` Everything else on the node had ${bytes(rest)}.` : ""}`,
+    by !== "limit" ? ` Before it is started again, shut down or move a machine, or give one less memory.${by === "node" ? " Its priority says which one is stopped first." : ""}`
+      : " Before it is started again, raise that limit, shut down or move a machine, or give one less memory.",
+  ].filter(Boolean);
+}
+
 /** Why it is off, as far as it is known, and what one asks before starting it again. */
 function restPanel(S, url) {
   const el = h("section", { class: "rest", "aria-label": "Why it is off" });
@@ -38,8 +53,11 @@ function restPanel(S, url) {
     if (away) return ["Off in this site", away];
     if (waiting(vm)) return ["It starts by itself soon", "Its turn in the automatic start has not come yet."];
     if (t?.state === "error" && ["start", "restart"].includes(t.action)) return ["It could not start", t.message];
+    if (vm.ended) return [ENDED[vm.ended_by?.by] ?? "The system ended it", [vm.ended, ...memoryBefore(S, vm)]];
     if (t?.action === "shut down") return ["Shut down", `Asked for ${by(t)}.`];
-    if (vm.ended) return ["The system ended it", vm.ended];
+    // Once the service starts again, only the activity remembers it.
+    const last = S.tasks.find((x) => x.vm === vm.id && x.ended && (x.action === "stop by the system" || /start|resume/.test(x.action)));
+    if (last?.action === "stop by the system" && last.id > (t?.id ?? 0)) return ["It was ended by the system or from outside", last.message];
     if (t?.action === "force stop") return ["Stopped by force", `Asked for ${by(t)}. The system had no time to close its files.`];
     if (t && ["start", "restart", "resume"].includes(t.action)) return ["It stopped by itself", `Nobody asked for it here after it was started ${by(t)}. It was shut down from inside, or it failed.`];
     if (!vm.security_fixed && vm.settings.firmware === "uefi") return ["It has never been started", vm.settings.iso ? `It will boot from ${vm.settings.iso}.` : vm.guest ? "Its system configures itself the first time." : "There is no disc in its drive. Put one in with Edit, or it finds nothing to boot from."];
@@ -55,7 +73,7 @@ function restPanel(S, url) {
     const [title, detail] = why(vm, t), now = JSON.stringify([title, detail, last?.id, last?.verified, doubt, seen, vm.disks.length]);
     if (now === key) return;
     key = now;
-    el.replaceChildren(h("h2", {}, title), h("p", {}, detail), h("dl", {},
+    el.replaceChildren(h("h2", {}, title), h("p", {}, ...[detail].flat()), h("dl", {},
       seen && !vm.template && h("div", {}, h("dt", {}, "Last seen on"), h("dd", {}, seen.rough ? new Date(seen.at * 1000).toLocaleDateString("en", { dateStyle: "medium" }) : date(seen.at))),
       vm.disks.length > 0 && h("div", {}, h("dt", {}, "Last backup"), h("dd", {}, S.backups.error ? "Not known" : last ? [date(last.created), ", ", checked(last)[0]] : doubt ? "None that is surely its own" : "None"))));
   } };

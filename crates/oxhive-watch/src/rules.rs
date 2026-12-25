@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[serde(rename_all = "snake_case")]
 pub enum Rule {
     VmStopped,
+    VmMemory,
     DiskSpace,
     Backup,
     BackupStore,
@@ -38,11 +39,13 @@ pub struct Spec {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 13] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::Audit, Rule::DriveFailing, Rule::DriveWorn, Rule::NoData];
+    pub const ALL: [Rule; 14] = [Rule::VmStopped, Rule::VmMemory, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::Audit, Rule::DriveFailing, Rule::DriveWorn, Rule::NoData];
 
     pub fn spec(self) -> Spec {
         let (name, label, critical, hold, clear) = match self {
             Rule::VmStopped => ("vm_stopped", "Machine stopped without being asked to", true, 30, 30),
+            // The machine may be back in seconds, and it is the same again an hour later.
+            Rule::VmMemory => ("vm_memory", "Machine stopped for its memory", true, 0, 0),
             Rule::DiskSpace => ("disk_space", "Disk space running out", true, 300, 600),
             Rule::Backup => ("backup", "Backup missing or damaged", false, 60, 60),
             Rule::BackupStore => ("backup_store", "Backups cannot be read", false, 600, 60),
@@ -97,11 +100,27 @@ struct SeenVm {
     since: u64,
 }
 
+/// A machine that the system ended for memory.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Short {
+    name: String,
+    at: u64,
+    own: bool,
+    why: String,
+    times: u32,
+    /// Off since then.
+    off: bool,
+    /// Somebody has seen it, or it was too long ago.
+    over: bool,
+}
+
 /// What has to be remembered between observations, also across restarts.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Memory {
     vms: BTreeMap<u32, SeenVm>,
+    short: BTreeMap<u32, Short>,
     /// Automatic backups: their interval and since when.
     schedule: Option<(u64, u64)>,
     /// (time, free bytes) of each store, one every few minutes.
@@ -118,6 +137,8 @@ struct Space {
 const SAMPLE: u64 = 300;
 const HOUR: u64 = 3600;
 const LONG: u64 = 6 * HOUR;
+/// What lasts the alert of a machine that is back.
+const DAY: u64 = 24 * HOUR;
 
 impl Space {
     fn add(&mut self, now: u64, total: u64, free: u64) {
@@ -186,7 +207,8 @@ pub fn evaluate(cfg: &Rules, m: &mut Memory, supervised: bool, obs: &Observation
         if let Some(h) = &feed.node.hostname {
             m.hostname.clone_from(h);
         }
-        machines(&mut f, m, obs.at, feed);
+        memory_ends(&mut f, m, obs.at, feed);
+        machines(&mut f, cfg, m, obs.at, feed);
         space(&mut f, cfg, m, obs.at, feed, active);
         backups(&mut f, m, obs.at, feed);
         drives(&mut f, feed);
@@ -237,7 +259,43 @@ pub fn evaluate(cfg: &Rules, m: &mut Memory, supervised: bool, obs: &Observation
     f
 }
 
-fn machines(f: &mut Findings, m: &mut Memory, now: u64, feed: &Feed) {
+/// Apart from `machines`: that it is back does not mean that there is memory now.
+fn memory_ends(f: &mut Findings, m: &mut Memory, now: u64, feed: &Feed) {
+    f.known.insert(Rule::VmMemory);
+    for d in &feed.memory_ends {
+        let s = m.short.entry(d.id).or_default();
+        if s.at != d.at {
+            let times = if s.over { 1 } else { s.times + 1 };
+            *s = Short { name: d.name.clone(), at: d.at, own: d.own, why: d.why.clone(), times, off: true, over: false };
+        }
+    }
+    m.short.retain(|id, s| {
+        let v = feed.vms.iter().find(|v| v.id == *id);
+        s.off &= v.is_some_and(|v| !v.stop_asked && matches!(v.status.as_str(), "stopped" | "starting" | "unknown"));
+        let recent = now.saturating_sub(s.at) < DAY;
+        s.over |= !s.off && !recent;
+        if !s.over {
+            let title = if s.own { format!("The system stopped machine {}: its process took too much memory", s.name) } else { format!("The system stopped machine {} for lack of memory", s.name) };
+            let mut detail = s.why.clone();
+            if s.times > 1 {
+                detail += &format!(" It has happened {} times since this alert began.", s.times);
+            }
+            match v {
+                _ if s.off => detail += " Its page says how much was in use and who had it.",
+                Some(v) if v.status == "running" => detail += " It is running again.",
+                Some(_) => {}
+                None => detail += " It is no longer on this node.",
+            }
+            if !s.own {
+                detail += " Shut down or move something, or give a machine less memory, or it may happen again.";
+            }
+            f.problems.push(Problem { rule: Rule::VmMemory, subject: id.to_string(), title, detail, acceptable: true });
+        }
+        !s.over || recent || feed.memory_ends.iter().any(|d| d.id == *id)
+    });
+}
+
+fn machines(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed) {
     f.known.insert(Rule::VmStopped);
     m.vms.retain(|id, _| feed.vms.iter().any(|v| v.id == *id));
     for v in &feed.vms {
@@ -250,8 +308,12 @@ fn machines(f: &mut Findings, m: &mut Memory, now: u64, feed: &Feed) {
                 f.unknown.insert(key(Rule::VmStopped, v.id));
             }
             "stopped" => {
-                seen.running &= !v.stop_asked;
-                if seen.running {
+                // One alert for each end is enough.
+                let told = m.short.get(&v.id).is_some_and(|s| s.off) && !cfg.disabled.iter().any(|d| covers(d, &key(Rule::VmMemory, v.id)));
+                seen.running &= !v.stop_asked && !told;
+                if seen.running && let Some(why) = &v.ended {
+                    problem(format!("Machine {} was ended by the system or from outside", v.name), why);
+                } else if seen.running {
                     problem(format!("Machine {} stopped by itself", v.name), "Nobody asked Oxhive to stop it: it was switched off from inside, or QEMU or the node failed.");
                 }
             }
@@ -380,6 +442,13 @@ impl Memory {
     pub fn accept_stop(&mut self, id: u32) {
         if let Some(v) = self.vms.get_mut(&id) {
             v.running = false;
+        }
+    }
+
+    /// Somebody has seen it: not a problem until it happens again.
+    pub fn accept_memory(&mut self, id: u32) {
+        if let Some(s) = self.short.get_mut(&id) {
+            s.over = true;
         }
     }
 }

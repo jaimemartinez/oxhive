@@ -334,7 +334,7 @@ impl World {
             self.wrong.get_or_insert(e);
         }
         if let Action::Shared(Say::Put { key, value: Some(v), expect }) = &action
-            && let Some(e) = self.gone_for_itself(n, key, v, *expect)
+            && let Some(e) = self.gone_for_itself(n, key, v, *expect).or_else(|| self.given_to_the_gone(n, key, v, *expect))
         {
             self.wrong.get_or_insert(e);
         }
@@ -933,6 +933,19 @@ impl World {
         gone.then(|| format!("n{} takes itself for gone and gives away {key}: {had:?}, {value}", n + 1))
     }
 
+    /// What moves away because its node is gone cannot go to one that is gone too, for whoever decides it.
+    fn given_to_the_gone(&self, n: usize, key: &str, value: &str, expect: u64) -> Option<String> {
+        if !matches!(self.weak, None | Some(Weak::GiveToTheGone)) || !key.starts_with("ha-vm-") {
+            return None;
+        }
+        let had: Machine = serde_json::from_str(&self.nodes[n].data.records.get(key).filter(|r| r.version == expect)?.value).unwrap();
+        let new: Machine = serde_json::from_str(value).unwrap();
+        // Whoever changes something else keeps the note.
+        let to = new.target.filter(|_| new.note != had.note)?;
+        let given = new.note.starts_with(&format!("assigned to n{to}: ")) && !self.nodes[n].ha.as_ref()?.alive(to, self.clock(n));
+        given.then(|| format!("n{} gives {key} to n{to}, which is gone for it: {value}", n + 1))
+    }
+
     /// Of one that was taken or sent from this node, with what the node knew when it decided it: whether nothing
     /// kept it from going on here. Nothing if it is not one of those, or what a person accepted can still be done.
     fn for_nothing(&self, n: usize, id: u32) -> Option<bool> {
@@ -1257,6 +1270,16 @@ fn many(count: u64, broken: Option<Broken>, weak: Option<Weak>, stop: impl Fn(u6
             });
         }
     });
+}
+
+/// The lease of a node lapses between two readings.
+#[test]
+fn nothing_is_given_to_a_node_that_is_gone() {
+    let count = |weak| (0..300).filter(|s| story(*s, None, weak, false).1.is_err_and(|e| e.contains("gone for it"))).count();
+    let without = count(Some(Weak::GiveToTheGone));
+    println!("{without} of 300 without looking at its lease again");
+    assert!(without > 0, "it proves nothing");
+    assert_eq!(count(None), 0);
 }
 
 #[test]

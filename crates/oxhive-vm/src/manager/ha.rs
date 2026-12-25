@@ -12,6 +12,8 @@ use crate::guard::{self, Held};
 use crate::tasks::Tasks;
 
 /// For who has to wait for something else about the same machine.
+use super::ended::By;
+
 const TURN: Duration = Duration::from_secs(4);
 /// Less than `oxhive-ha` waits for an answer.
 const LOOK: Duration = Duration::from_secs(4);
@@ -49,6 +51,8 @@ pub(super) struct Record {
     pub(super) epoch: u64,
     pub(super) note: String,
     pub(super) why: Off,
+    /// There is proof that it crashed because this node had no memory for it.
+    pub(super) starved: bool,
     /// Being moved to this node of the cluster, known here by that fingerprint.
     pub(super) leaving: Option<(u64, String)>,
     pub(super) moved: Option<Trace>,
@@ -207,6 +211,11 @@ impl Mine {
         }
     }
 
+    /// Its deadline has passed: its guard ends it.
+    pub(super) fn is_late(&self) -> bool {
+        self.until.lock().unwrap().is_some_and(|u| guard::now() + 200 >= u)
+    }
+
     pub(super) fn is_unsure(&self) -> bool {
         !self.is_marked() && self.held.lock().unwrap().is_some()
     }
@@ -238,6 +247,11 @@ impl Entry {
 
 fn last_line(text: &[u8]) -> String {
     String::from_utf8_lossy(text).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().chars().take(200).collect()
+}
+
+/// It goes in the middle of a sentence.
+fn in_note(by: By) -> String {
+    by.told().trim_end_matches('.').into()
 }
 
 impl Manager {
@@ -309,7 +323,12 @@ impl Manager {
                 // Not off, or it would be started, here or on another node: a person has to look at it.
                 json!({ "state": "moving" })
             } else {
-                json!({ "state": "off", "why": r.why })
+                let mut v = json!({ "state": "off", "why": r.why });
+                // Apart, because an earlier `oxhive-ha` does not read a list with a reason that it does not know.
+                if r.why == Off::Crashed && r.starved {
+                    v["starved"] = json!(true);
+                }
+                v
             };
             (v["id"], v["identity"], v["name"]) = (json!(vm.id), json!(identity), json!(vm.settings.name));
             (v["cpu"], v["memory_mib"]) = (json!(vm.settings.cores), json!(vm.settings.memory_mib));
@@ -406,7 +425,7 @@ impl Manager {
         if !old.marked && let Some(why) = self.objection_of(identity) {
             return Err(Error::conflict(why));
         }
-        self.ha.save(id, Record { marked: true, epoch, note: String::new(), leaving: None, moved: None, ..old })?;
+        self.ha.save(id, Record { marked: true, epoch, note: String::new(), starved: false, leaving: None, moved: None, ..old })?;
         let e = match found {
             Found::Here(e) => e,
             Found::Shared(copy) => self.claim(copy, epoch).await.map_err(|e| Error::conflict(e.message))?,
@@ -422,7 +441,7 @@ impl Manager {
                 e.ha.expect(Some(Off::Crashed));
                 self.end_now(&e, rt.pid).await?;
             }
-            self.change_record(&e, |r| (r.note, r.why) = (err.message.clone(), Off::Crashed))?;
+            self.change_record(&e, |r| (r.note, r.why, r.starved) = (err.message.clone(), Off::Crashed, false))?;
             return Err(Error::conflict(err.message));
         }
         self.share_soon(&e);
@@ -576,7 +595,7 @@ impl Manager {
             return;
         }
         *e.ha.hidden.lock().unwrap() = None;
-        self.has_ended(e);
+        self.has_ended(e, self.groups().and_then(|g| super::ended::proof(g, e.vm().id)));
     }
 
     /// Whether there was something to end.
@@ -702,6 +721,7 @@ impl Manager {
             if i % 20 == 0
                 && let Some(p) = self.sys.lock().unwrap().process(Pid::from_u32(pid))
             {
+                e.we_end(pid);
                 p.kill();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -828,10 +848,10 @@ impl Manager {
     }
 
     /// Its QEMU is gone: why, as far as it can be known.
-    pub(super) fn has_ended(&self, e: &Entry) {
-        let until = e.ha.until.lock().unwrap().take();
+    pub(super) fn has_ended(&self, e: &Entry, proof: Option<By>) {
+        let late = e.ha.is_late();
+        e.ha.until.lock().unwrap().take();
         let hint = e.ha.hint.lock().unwrap().take();
-        let late = until.is_some_and(|u| guard::now() + 200 >= u);
         let back = e.guest.returning.load(Ordering::SeqCst);
         let why = if back || late { Off::Ended } else { hint.unwrap_or(Off::Crashed) };
         if !e.ha.is_marked() {
@@ -841,8 +861,24 @@ impl Manager {
             self.tell(actions::DEADLINE, e.vm().id, None);
         }
         let log = || last_line(&std::fs::read(self.vm_dir(e.vm().id).join("qemu.log")).unwrap_or_default());
-        let note = if why == Off::Crashed { log() } else { String::new() };
-        if let Err(err) = self.change_record(e, |r| (r.why, r.note) = (why, note)) {
+        let proof = proof.filter(|_| why == Off::Crashed);
+        let note = match proof {
+            Some(by) => in_note(by),
+            None if why == Off::Crashed => log(),
+            None => String::new(),
+        };
+        if let Err(err) = self.change_record(e, |r| (r.why, r.starved, r.note) = (why, proof.is_some_and(By::starved), note)) {
+            eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
+        }
+    }
+
+    /// The proof may come after it was told as a crash. If it runs again, it is too late.
+    pub(super) fn starved_late(&self, e: &Entry, by: By) {
+        let r = self.record_of(e);
+        if !e.ha.is_marked() || e.runtime().is_some() || r.why != Off::Crashed || r.starved {
+            return;
+        }
+        if let Err(err) = self.change_record(e, |r| (r.starved, r.note) = (true, in_note(by))) {
             eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
         }
     }
