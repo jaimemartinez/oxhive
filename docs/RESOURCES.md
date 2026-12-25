@@ -28,6 +28,39 @@ tenth of the processor, because the page and the high availability depend on it.
 A healthy one never gets there. One that does has something wrong, or somebody has taken control of it, and the
 system ends only that one (first it goes on into the swap of the node, if there is any, with the same ceiling). The page says so instead of "it stopped by itself".
 
+**If the node itself runs out of memory**, the kernel ends the machine that suits it best, and people look for the fault inside that machine
+when it is in the node. So its page, the activity and the alert say it: *The node ran out of memory and the system stopped this machine*. The page
+adds how much was in use just before, the five machines with most of it, how much everything else on the node had, and what to do.
+Only whoever sees the whole node reads the amounts. It is only said with proof:
+
+| What is known | What is said |
+|---|---|
+| The group of the machine counts a death for lack of memory, and it was at its own ceiling | Its process took too much memory |
+| The same, it was not at its ceiling, and no group above has a limit | The node ran out of memory |
+| No group of its own, or one above has a limit: the kernel wrote that it killed that process. `oxhive-node` looks for it, and answers when it was and whether it was for a limit, nothing else | The node ran out of memory, or a limit that somebody put on Oxhive was reached |
+| `systemd-oomd`, if the node has it, ended it before there was none left: it writes so on the group of the machine | The node was running out of memory |
+| Signal 9 that Oxhive did not send, and nothing of the above | Something outside Oxhive ended its process |
+| Any other end | What was always said |
+
+A machine without a control group of its own (systemd earlier than 254, or a service that was changed) that `systemd-oomd` ends goes on being *something outside*:
+there is no group of the machine on which that could be written.
+
+The amounts are the fullest look of the last 30 seconds at which the machine still had its memory: once it is gone there is room again.
+
+Before the kernel ends anything, the server may spend a minute or two with everything almost stopped, reading again and again what it has
+just thrown away. The program that answers the page is kept in memory (`LimitMEMLOCK` in the service; its log says how much), so that it is not
+among what is read again. Nothing else is set apart: what is free on the node already leaves it out. Even so the page may be slow, or not
+answer, meanwhile. Oxhive does not take its own modules for hung then: a new one would have even more to
+read, and everybody would have to log in again. It gives them up to five minutes while the kernel says (`/proc/pressure/memory`) that
+nothing could go on for a tenth of the time or more.
+
+Nothing starts a machine again after this
+unless it is [protected](HA.md), which is told of it.
+
+The alert, `vm_memory`, is given at once and does not go away because the machine is back: one that is ended every hour and starts again in
+seconds would otherwise go unnoticed. It says how many times it has happened, and it ends when somebody says that they have seen it, or a day
+after the last time if the machine is not off. An end at its own ceiling gives the same alert, with its reason.
+
 Memory [given to a machine that runs](RUNNING.md) raises its ceiling before it is offered. If the guest never takes it, the change waits
 for the next start and the ceiling stays raised. If memory is taken back, the ceiling stays where it was, because the guest may be slow to
 give it, or never do it. So a ceiling only comes down at the next start.
@@ -88,6 +121,8 @@ The machines run all the same, and the page of each one says what is not limited
 
 - Guarantees: *at least* depends on which other machines run, and nothing is refused because of it.
 - Limits and shares of disk and network, and memory given back by the guest.
+- Being told why without a control group of its own and without `oxhive-node`: then it is only *something outside*. The same if the kernel wrote it and
+  the journal was not kept, or if `systemd-oomd` ended one without a control group of its own.
 - Containers: they have limits of their own, and are not counted in *at least*.
 - Other programs of the node. The service has twice the weight of any other one, but whatever somebody runs by hand
   in a session takes its part too.

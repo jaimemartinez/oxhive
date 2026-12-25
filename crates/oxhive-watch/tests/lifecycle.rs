@@ -16,7 +16,7 @@ fn vm(status: &str) -> Vm {
 fn feed(vms: Vec<Vm>) -> Feed {
     let node = Node { hostname: Some("hive1".into()), version: "1".into(), uptime: 5, cores: 4, cpu_percent: 50.0, memory_total: 8 * GIB, memory_used: GIB };
     let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB, problem: None }];
-    Feed { node, stores, vms, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None }
+    Feed { node, stores, vms, memory_ends: vec![], backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None }
 }
 
 struct Lab {
@@ -84,6 +84,84 @@ impl Lab {
 
 fn ev(key: &str, status: &str) -> (String, String) {
     (key.into(), status.into())
+}
+
+#[test]
+fn says_what_ended_it() {
+    for (ended, says) in [(None, "stopped by itself"), (Some("Something outside."), "from outside")] {
+        let mut l = Lab::new(vec![vm("running")]);
+        l.pass(60);
+        l.status("stopped");
+        l.feed().vms[0].ended = ended.map(Into::into);
+        l.pass(60);
+        let a = l.engine.firing().next().unwrap();
+        assert!(a.key == "vm_stopped:100" && a.title.contains(says) && a.detail.contains(ended.unwrap_or("Nobody asked")), "{} {}", a.title, a.detail);
+    }
+}
+
+fn starve(l: &mut Lab) {
+    let at = l.obs.at;
+    l.feed().memory_ends = vec![MemoryEnd { id: 100, name: "web".into(), at, own: false, why: "The node ran out of memory.".into() }];
+}
+
+#[test]
+fn a_lack_of_memory_is_told_at_once_and_stays_when_the_machine_is_back() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.pass(60);
+    // It was off and on again between two looks.
+    starve(&mut l);
+    l.pass(15);
+    assert_eq!(l.firing(), ["vm_memory:100"]);
+    let detail = |l: &Lab| l.engine.firing().next().unwrap().detail.clone();
+    assert!(detail(&l).contains("running again") && detail(&l).contains("less memory") && !detail(&l).contains("times"), "{}", detail(&l));
+    // Every hour, it is the same alert, also after a restart of this service.
+    for n in 2..5 {
+        l.pass(3600);
+        starve(&mut l);
+        l.pass(15);
+        l.restart(15);
+        assert!(detail(&l).contains(&format!("{n} times")), "{}", detail(&l));
+    }
+    assert_eq!(l.mail(), [[ev("vm_memory:100", "started")]]);
+    // The machine manager was restarted and forgot it.
+    l.feed().memory_ends.clear();
+    l.pass(23 * 3600);
+    assert_eq!(l.firing(), ["vm_memory:100"]);
+    l.pass(3600);
+    assert!(l.firing().is_empty());
+    assert_eq!(l.mail(), [[ev("vm_memory:100", "ended")]]);
+}
+
+#[test]
+fn a_lack_of_memory_is_one_alert_and_not_two() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.pass(60);
+    // First it is only known that it is off.
+    l.status("stopped");
+    l.pass(15);
+    starve(&mut l);
+    l.pass(2 * 24 * 3600);
+    assert_eq!(l.firing(), ["vm_memory:100"], "it is still off");
+    assert!(l.engine.firing().all(|a| a.detail.contains("Its page")));
+    l.engine.accept("vm_memory:100", l.obs.at).unwrap();
+    l.pass(3600);
+    assert!(l.firing().is_empty());
+    assert_eq!(l.mail(), [[ev("vm_memory:100", "started")], [ev("vm_memory:100", "ended")]]);
+    l.status("running");
+    l.pass(60);
+    starve(&mut l);
+    l.pass(15);
+    assert_eq!(l.firing(), ["vm_memory:100"], "it happened again");
+    // It went to another node.
+    l.feed().vms.clear();
+    l.pass(60);
+    assert!(l.engine.firing().all(|a| a.key == "vm_memory:100" && a.detail.contains("no longer on this node")) && l.firing().len() == 1);
+
+    let mut l = Lab::with(vec![vm("running")], true, "[rules]\ndisabled=['vm_memory']");
+    l.status("stopped");
+    starve(&mut l);
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"], "without that rule, at least that it is off");
 }
 
 #[test]

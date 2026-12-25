@@ -49,6 +49,12 @@ pub struct Policy {
     pub start_grace_secs: f64,
     /// Time for a clean shutdown before killing the process.
     pub stop_grace_secs: f64,
+    /// How long one that does not answer is given while the whole server is short of memory.
+    #[serde(skip)]
+    pub starved_secs: f64,
+    /// Where the kernel says how much the server waits for memory.
+    #[serde(skip)]
+    pub pressure: PathBuf,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -93,6 +99,8 @@ impl Default for Policy {
             health_failures: 3,
             start_grace_secs: 30.0,
             stop_grace_secs: 15.0,
+            starved_secs: 300.0,
+            pressure: "/proc/pressure/memory".into(),
         }
     }
 }

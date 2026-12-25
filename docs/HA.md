@@ -224,7 +224,8 @@ is done, and the rest are refused. The protected machine then starts on another 
 
 Each machine of the list has `id`, `identity`, `name`, `cpu`, `memory_mib`, `marked`, `epoch`, `note`
 (why the last start or move failed) and `state`: `running` with `until` (or `null` without a
-deadline), `off` with `why` (`idle`, `asked`, `crashed`, `ended`), `moving`, or `moved` with `to` (the
+deadline), `off` with `why` (`idle`, `asked`, `crashed`, `ended`) and, with a crash that has [proof](RESOURCES.md) of being because the node had no
+memory left, `starved` (that proof may come some seconds after the crash), `moving`, or `moved` with `to` (the
 identifier of the node in the cluster).
 
 Besides, and the safety of everything depends on it:

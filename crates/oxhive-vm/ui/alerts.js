@@ -29,7 +29,7 @@ export function placeOf(key) {
 }
 /** What can be done about an alert: what cures it, if there is something, and where to look. */
 function answer(N, x, act) {
-  const [rule, id] = [x.key.split(":")[0], x.key.split(":").at(-1)], vm = ["vm_stopped", "backup"].includes(rule) && N.vms.find((v) => String(v.id) === id), place = placeOf(x.key);
+  const [rule, id] = [x.key.split(":")[0], x.key.split(":").at(-1)], vm = ["vm_stopped", "vm_memory", "backup"].includes(rule) && N.vms.find((v) => String(v.id) === id), place = placeOf(x.key);
   const a = vm && actions(vm), cure = a && (rule === "backup" ? a.backup : vm.status === "stopped" && a.start), look = vm ? { label: "Open", href: vm.href } : act;
   if (cure && !cure.why) return { act: { label: cure.label, run: cure.run }, also: look };
   if (place?.startsWith("drive:")) return driveAct(N, id, act);
@@ -67,7 +67,7 @@ export function alertsPage(S) {
   const menu = (a) => [
     { label: "Silence…", icon: "pause", run: () => silence(a.key, `${a.title}. No messages about this will be sent.`) },
     { label: "Silence all like this…", icon: "pause", run: () => silence(a.key.split(":")[0], `No messages will be sent about: ${label(a.key.split(":")[0])}.`) },
-    ...(a.acceptable ? [{ label: "It is meant to be stopped", icon: "stop", run: () => attempt(run(`${S.base}/alerts/${encodeURIComponent(a.key)}/accept`, { method: "POST" })) }] : []),
+    ...(a.acceptable ? [{ label: a.key.startsWith("vm_memory:") ? "I have seen it" : "It is meant to be stopped", icon: "stop", run: () => attempt(run(`${S.base}/alerts/${encodeURIComponent(a.key)}/accept`, { method: "POST" })) }] : []),
   ];
 
   const signature = (a) => JSON.stringify(answer(S, a)), fix = (a) => { const { act } = answer(S, a); return act && (act.run ? btn(act.label, act.run) : h("a", { class: "btn", href: act.href }, act.label)); };

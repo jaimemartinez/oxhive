@@ -148,6 +148,11 @@ there is always a way to the end, except in the case for a person.
   A person decides. Starting it at the target also settles it.
 - No answer, or a target that knows nothing about the move: a person decides.
 
+A QEMU that could not open a disk again when it was told to go on accepts the next `cont`, and its guest would run
+without that disk. So nothing is told to go on again without looking first at whether every disk has something behind it. If the target
+lost one, its QEMU is ended, the machine is off there with what it wrote, and the page says why. The source asks once
+after `started` whether that happened, and then its task ends as a failure that says it.
+
 ## The pause
 
 What a guest notices is the time between its last instruction at the source and the next at the target.

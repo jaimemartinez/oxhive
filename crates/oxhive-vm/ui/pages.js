@@ -20,6 +20,7 @@ import { alertsPage, tell } from "./alerts.js";
 import { auditPage } from "./audit.js";
 import { backupsPage, copiesPage, editPolicy } from "./backups.js";
 import { clusterPage, modulesPage } from "./cluster.js";
+import { devicesPage } from "./devices.js";
 import { drivesPage, driveSigns, loadDrives } from "./drives.js";
 import { haPage, haSign, loadHa } from "./ha.js";
 import { isosPage } from "./images.js";
@@ -33,7 +34,7 @@ import { nameOf } from "./machines.js";
 import { nodesPage, pair } from "./migrate.js";
 import { crossingSign, loadCrossing, networksPage } from "./networks.js";
 import { certificatePage } from "./certificate.js";
-import { devicesPage } from "./vpn.js";
+import { devicesPage as vpnPage } from "./vpn.js";
 import { directoryPage } from "./directory.js";
 import { companyPage } from "./oidc.js";
 import { overviewPage } from "./overview.js";
@@ -54,6 +55,7 @@ export const PAGES = [
   { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space",
     acts: (N) => acts("storage-manage", { label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
   { path: "/drives", label: "Drives", under: "/storage", needs: all, make: drivesPage, sign: driveSigns, load: loadDrives, every: 120, find: "smart nvme ssd hard disk health failing temperature" },
+  { path: "/devices", label: "Devices", under: "/nodes", needs: may("devices-use"), make: devicesPage, find: "usb passthrough stick key printer serial port hardware" },
   { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, sign: crossingSign, load: loadCrossing, every: 60, find: "firewall vlan bridge rules groups switch" },
   { path: "/isos", label: "Images", tab: "Installation discs", icon: "iso", group: 1, needs: anyone, make: isosPage, find: "iso upload cd dvd" },
   { path: "/containers/images", label: "Container images", under: "/isos", needs: (N) => all() && N.containers.state !== "absent", make: containerImagesPage, find: "docker oci registry volumes" },
@@ -83,7 +85,7 @@ export const PAGES = [
   { path: "/users/roles", label: "Roles and groups", under: "/users", needs: here(admin), fleet: true, make: rolesPage, find: "permissions tags why access teams" },
   { path: "/users/company", label: "Company account", under: "/users", needs: here(admin), fleet: true, make: companyPage, find: "sso oidc single sign-on" },
   { path: "/users/directory", label: "Directory", under: "/users", needs: here(admin), fleet: true, make: directoryPage, find: "ldap active directory ad domain" },
-  { path: "/users/vpn", label: "Remote access", under: "/users", needs: here(admin), fleet: true, make: devicesPage, find: "vpn wireguard phone laptop devices" },
+  { path: "/users/vpn", label: "Remote access", under: "/users", needs: here(admin), fleet: true, make: vpnPage, find: "vpn wireguard phone laptop devices" },
   { path: "/audit", label: "Audit", under: "/users", needs: may("audit-view"), make: auditPage, find: "log who did history" },
 
   { path: "/screen", match: /^\/screen\/(\d+)$/, label: "Screen", hidden: true, needs: () => can("operator", "vm-console"), make: screenPage },

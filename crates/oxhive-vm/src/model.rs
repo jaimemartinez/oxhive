@@ -32,6 +32,8 @@ pub enum Boot {
     #[default]
     Disk,
     Cdrom,
+    /// The drives of the node that it was given, then the disks and the CD. It is only accepted if it has one.
+    Device,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -468,17 +470,89 @@ impl Seats {
     }
 }
 
+/// What a version already published does not know of the settings that count and of those that wait. It would
+/// refuse the machine with it, and with it every other one: beside them it is lost if somebody goes back, and nothing else.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Later {
+    #[serde(skip_serializing_if = "New::is_empty")]
+    now: New,
+    #[serde(skip_serializing_if = "New::is_empty")]
+    next: New,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct New {
+    /// `Boot::Device`. In its place goes what such a version does: the disk first.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    given_first: bool,
+}
+
+impl Later {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl New {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn take(s: &mut Settings) -> Self {
+        let given_first = s.boot == Boot::Device;
+        if given_first {
+            s.boot = Boot::Disk;
+        }
+        Self { given_first }
+    }
+
+    fn put(self, s: &mut Settings) {
+        // An older version may have changed it since, and then that is what counts.
+        if self.given_first && s.boot == Boot::Disk {
+            s.boot = Boot::Device;
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Written {
     #[serde(flatten, with = "Vm")]
     vm: Vm,
     #[serde(default, skip_serializing_if = "Seats::is_empty")]
     seats: Seats,
+    #[serde(default, skip_serializing_if = "Later::is_empty")]
+    later: Later,
 }
 
+/// For files and for other nodes. A page gets it whole: see `VmView`.
 impl Serialize for Vm {
     fn serialize<S: Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
         let mut vm = self.clone();
+        let later = vm.take_later();
+        self.write(vm, later, to)
+    }
+}
+
+impl Vm {
+    pub fn take_later(&mut self) -> Later {
+        Later { now: New::take(&mut self.settings), next: self.next.as_mut().map(New::take).unwrap_or_default() }
+    }
+
+    pub fn put_later(&mut self, l: Later) {
+        l.now.put(&mut self.settings);
+        if let Some(n) = &mut self.next {
+            l.next.put(n);
+        }
+    }
+
+    /// With its settings as whoever chose them knows them.
+    pub fn whole<S: Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+        self.write(self.clone(), Later::default(), to)
+    }
+
+    fn write<S: Serializer>(&self, mut vm: Vm, later: Later, to: S) -> std::result::Result<S::Ok, S::Error> {
         let seats = Seats {
             disks: self.every_disk().filter_map(|(n, d)| Some((n.to_string(), d.seat?))).collect(),
             cards: self.all_cards().filter_map(|c| Some((c.slot?.to_string(), c.seat?))).collect(),
@@ -488,13 +562,14 @@ impl Serialize for Vm {
         for (i, d) in vm.disks.iter_mut().enumerate() {
             d.number = d.number.filter(|n| usize::from(*n) != i);
         }
-        Written { vm, seats }.serialize(to)
+        Written { vm, seats, later }.serialize(to)
     }
 }
 
 impl<'de> Deserialize<'de> for Vm {
     fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
-        let Written { mut vm, seats } = Written::deserialize(from)?;
+        let Written { mut vm, seats, later } = Written::deserialize(from)?;
+        vm.put_later(later);
         for i in 0..vm.disks.len() {
             vm.disks[i].seat = seats.disks.get(&vm.number(i).to_string()).copied();
         }
@@ -537,6 +612,9 @@ pub struct Vm {
     /// The network cards that were taken away from it until somebody says that it can have them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated: Option<Vec<Card>>,
+    /// Those of this node that it has. They do not go with it to any other place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<crate::devices::Held>,
 }
 
 impl Vm {
@@ -900,7 +978,7 @@ mod tests {
     /// a machine whose configuration is refused is not on the list. To go back a version, nothing new
     /// may be written inside these. It is ignored beside `settings` and `disks`, and in a file of its own.
     mod published {
-        use super::{Boot, Bus, Firmware, Ipv4Addr, Value};
+        use super::{Bus, Firmware, Ipv4Addr, Value};
         use serde::Deserialize;
 
         #[derive(Debug, Deserialize)]
@@ -928,7 +1006,7 @@ mod tests {
             memory_mib: u64,
             iso: Option<String>,
             firmware: Firmware,
-            boot: Boot,
+            pub boot: Boot,
             secure_boot: bool,
             tpm: bool,
             pub networks: Vec<Card>,
@@ -979,6 +1057,13 @@ mod tests {
         struct Forward {
             host: u16,
             guest: u16,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum Boot {
+            Disk,
+            Cdrom,
         }
 
         #[derive(Debug, Deserialize)]
@@ -1034,12 +1119,30 @@ mod tests {
             template: true,
             guest: None,
             isolated: None,
+            devices: vec![],
         };
         let read: published::Vm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
         assert_eq!((read.settings.name.as_str(), read.settings.networks.len(), read.disks.len(), read.next.is_some()), ("web-1", 3, 2, true));
         let again: Vm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
         let seats = |v: &Vm| (v.disks.iter().map(|d| d.seat).collect::<Vec<_>>(), v.all_cards().map(|c| c.seat).collect::<Vec<_>>());
         assert_eq!((seats(&again), again.shape, &again.detached), (seats(&vm), vm.shape, &vm.detached));
+        // It starts from its disk, as if nobody had chosen what it does not know, and coming back it is still chosen.
+        let mut first = vm.clone();
+        (first.settings.boot, first.next.as_mut().unwrap().boot) = (Boot::Device, Boot::Device);
+        let text = serde_json::to_value(&first).unwrap();
+        let read: published::Vm = serde_json::from_value(text.clone()).unwrap();
+        assert!(read.settings.boot == published::Boot::Disk && read.next.unwrap().boot == published::Boot::Disk);
+        let again: Vm = serde_json::from_value(text.clone()).unwrap();
+        assert_eq!((again.settings, again.next), (first.settings.clone(), first.next.clone()));
+        // Unless something else was chosen there.
+        let mut other = text;
+        other["settings"]["boot"] = json!("cdrom");
+        assert_eq!(serde_json::from_value::<Vm>(other).unwrap().settings.boot, Boot::Cdrom);
+        #[derive(Serialize)]
+        struct Page<'a>(#[serde(serialize_with = "Vm::whole")] &'a Vm);
+        let page = serde_json::to_value(Page(&first)).unwrap();
+        assert_eq!((&page["settings"]["boot"], &page["next"]["boot"], page.get("later")), (&json!("device"), &json!("device"), None));
+        assert_eq!(serde_json::to_value(&vm).unwrap().get("later"), None);
         // It would take disk 1 for the one that was detached.
         let mut gone = vm.clone();
         gone.disks.remove(0);
@@ -1171,7 +1274,7 @@ mod tests {
         let mut s = with(r#""networks":[{"mode":"user"},{"mode":"user"},{"mode":"user"}]"#).unwrap();
         s.number_cards(&[]);
         s.validate().unwrap();
-        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None };
+        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![] };
         let macs = |vm: &Vm| vm.settings.networks.iter().map(|c| vm.mac(c)).collect::<Vec<_>>();
         let before = macs(&vm);
         assert_eq!(before, ["52:54:00:0f:42:3f", "52:54:00:1f:42:3f", "52:54:00:2f:42:3f"]);

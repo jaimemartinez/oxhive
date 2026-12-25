@@ -39,6 +39,7 @@ pub fn machine(vm: &Vm, dir: &Path, drives: &[Drive], iso_dir: &Path, uefi_code:
     }
     r.read.extend(vm.settings.iso.iter().map(|iso| iso_dir.join(iso)));
     r.read.extend(vm.guest.iter().map(|_| seed_path(dir)));
+    r.usb = true;
     r.kvm = accel.iter().any(|a| a.starts_with("kvm"));
     if vm.settings.networks.iter().any(|c| matches!(c.network, Network::User { .. })) {
         r.nat = Some(vm.settings.forwards().map(|f| f.host).collect());

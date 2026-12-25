@@ -175,7 +175,8 @@
       "Boot": {
         "enum": [
           "disk",
-          "cdrom"
+          "cdrom",
+          "device"
         ],
         "type": "string"
       },
@@ -652,6 +653,18 @@
         },
         "type": "object"
       },
+      "DeviceChange": {
+        "properties": {
+          "optional": {
+            "description": "Start the machine also when it is not there.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "optional"
+        ],
+        "type": "object"
+      },
       "DirectoryKind": {
         "enum": [
           "active",
@@ -830,6 +843,14 @@
         ],
         "type": "object"
       },
+      "FileFormat": {
+        "enum": [
+          "ova",
+          "qcow2",
+          "raw"
+        ],
+        "type": "string"
+      },
       "Filter": {
         "properties": {
           "action": {
@@ -962,6 +983,22 @@
         "required": [
           "role",
           "on"
+        ],
+        "type": "object"
+      },
+      "GivenDevice": {
+        "properties": {
+          "device": {
+            "description": "The `serial` of `GET /devices`, to know it in any port, or the `port`, to know it by where it is.",
+            "type": "string"
+          },
+          "optional": {
+            "description": "Start the machine also when it is not there. Otherwise the start says that it is missing.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "device"
         ],
         "type": "object"
       },
@@ -1171,6 +1208,13 @@
         ],
         "type": "object"
       },
+      "Kind": {
+        "enum": [
+          "proxmox",
+          "vsphere"
+        ],
+        "type": "string"
+      },
       "Leaving": {
         "properties": {
           "force": {
@@ -1360,6 +1404,40 @@
         ],
         "type": "object"
       },
+      "NewBring": {
+        "properties": {
+          "id": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "images": {
+            "description": "Images already in this node, one for each disk and in its order. If empty, the platform gives them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "locations": {
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "NewClone": {
         "properties": {
           "guest": {
@@ -1492,6 +1570,29 @@
         "required": [
           "url",
           "name"
+        ],
+        "type": "object"
+      },
+      "NewExport": {
+        "properties": {
+          "disk": {
+            "description": "In `qcow2` and `raw`, only this one. Without it, all of them: in a tar file if there are several.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "format": {
+            "$ref": "#/components/schemas/FileFormat"
+          },
+          "uncompressed": {
+            "description": "In an OVA, without compressing: it is ready at once and takes longer to arrive.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "format"
         ],
         "type": "object"
       },
@@ -1740,6 +1841,37 @@
         ],
         "type": "object"
       },
+      "NewOrigin": {
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "description": "SHA-256 of its certificate, if a person has looked at it there and it is that one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "password": {
+            "description": "The password, or the secret of a token of Proxmox VE. It is not kept.",
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "address",
+          "user",
+          "password"
+        ],
+        "type": "object"
+      },
       "NewPasskey": {
         "description": "What the browser gives for a new passkey. Everything in base64url, except the name.",
         "properties": {
@@ -1982,6 +2114,10 @@
       },
       "NewSnapshot": {
         "properties": {
+          "memory": {
+            "description": "With its memory too, to return to it running. Only of a running machine.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           }
@@ -2308,6 +2444,7 @@
           "vm-replicate",
           "vm-start-anyway",
           "vm-clone",
+          "vm-export",
           "vm-migrate",
           "vm-priority",
           "folder-share",
@@ -2315,6 +2452,7 @@
           "vm-restore",
           "network-use",
           "storage-use",
+          "devices-use",
           "node-view",
           "alerts-handle",
           "backups-copy",
@@ -2802,6 +2940,15 @@
           },
           "new_address": {
             "description": "Gives it a network address of its own instead of the one it had.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "Return": {
+        "properties": {
+          "memory": {
+            "description": "To the memory that it had too: it goes on running from that moment.",
             "type": "boolean"
           }
         },
@@ -6906,10 +7053,12 @@
               "enum": [
                 "start",
                 "start-menu",
+                "start-without-devices",
                 "stop",
                 "shutdown",
                 "reset",
                 "pause",
+                "suspend",
                 "resume",
                 "reboot"
               ],
@@ -7274,6 +7423,28 @@
         "summary": "Tell the size of the page to a terminal",
         "tags": [
           "Containers"
+        ]
+      }
+    },
+    "/devices": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The USB devices and the cards of the node: what each one is, where it is, the machine that has it, and why it cannot be given if it cannot",
+        "tags": [
+          "The node"
         ]
       }
     },
@@ -9083,6 +9254,220 @@
         ]
       }
     },
+    "/origins": {
+      "post": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewOrigin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Connect to Proxmox VE, ESXi or vCenter, only to read. Answers with its machines or, if its certificate is not trusted, with the fingerprint that a person has to accept",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/origins/{origin}": {
+      "delete": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Disconnect",
+        "tags": [
+          "Images"
+        ]
+      },
+      "get": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Its machines, and those that are arriving. The connection is forgotten after half an hour without use",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/origins/{origin}/machines/{machine}": {
+      "get": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "machine",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What a machine has there, what does not come and what will be different",
+        "tags": [
+          "Images"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "machine",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewBring"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Bring it: its disks come from there, if it gives them, or from images that are already in this node, one for each",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/origins/{origin}/machines/{machine}/cancel": {
+      "post": {
+        "description": "Needs: Administrator of all. Not from another node",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "machine",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stop bringing it",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
     "/plans/{name}": {
       "delete": {
         "description": "Needs: Administrator, only from the browser",
@@ -10838,6 +11223,135 @@
         ]
       }
     },
+    "/vms/{id}/devices": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GivenDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Give `device` to machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/devices/{slot}": {
+      "delete": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slot",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Take device `slot` away from machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slot",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change whether machine `id` starts without its device `slot`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/disc": {
       "put": {
         "description": "Needs: Administrator of the machine",
@@ -11134,6 +11648,139 @@
         ]
       }
     },
+    "/vms/{id}/export": {
+      "get": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What would stay behind if the machine were exported, and the export under way",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewExport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Export machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/export/cancel": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel the export of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/export/file": {
+      "get": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The file of the export, once it is ready. If the connection is cut, it can be asked for again",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/folders": {
       "get": {
         "description": "Needs: Administrator of all",
@@ -11422,6 +12069,70 @@
         ]
       }
     },
+    "/vms/{id}/memory": {
+      "delete": {
+        "description": "Needs: Operator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Forget the memory of a suspended machine: it will start from its disks, as after a power cut",
+        "tags": [
+          "Machines"
+        ]
+      },
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Of a machine that runs, why it cannot be suspended. Of a suspended one, since when, what its memory takes up and why it cannot go on with it",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/metrics": {
       "get": {
         "description": "Needs: Viewer of the machine",
@@ -11623,10 +12334,12 @@
               "enum": [
                 "start",
                 "start-menu",
+                "start-without-devices",
                 "stop",
                 "shutdown",
                 "reset",
                 "pause",
+                "suspend",
                 "resume",
                 "reboot"
               ],
@@ -11649,7 +12362,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Change the power of machine `id`: `start`, `start-menu`, `stop`, `shutdown`, `reset`, `pause`, `resume`, `reboot`",
+        "summary": "Change the power of machine `id`: `start`, `start-menu`, `start-without-devices`, `stop`, `shutdown`, `reset`, `pause`, `suspend`, `resume`, `reboot`",
         "tags": [
           "Machines"
         ]
@@ -12157,6 +12870,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "To the memory that it had too: it goes on running from that moment.",
+            "in": "query",
+            "name": "memory",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

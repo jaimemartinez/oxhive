@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -331,7 +332,7 @@ pub fn build_args(
         opt("device", disk_device(vm, i));
     }
     if s.iso.is_some() || shape.drive {
-        let index = if s.boot == Boot::Cdrom { 1 } else { 100 };
+        let index = match s.boot { Boot::Cdrom => 1, Boot::Disk => 100, Boot::Device => 2000 };
         if let Some(iso) = &s.iso {
             let file = esc(&iso_dir.join(iso));
             opt("drive", format!("if=none,id=cd,media=cdrom,readonly=on,format=raw,file={file}"));
@@ -428,9 +429,16 @@ pub fn disk_drive_live(vm: &Vm, position: usize, direct: bool, node: &str, files
     out
 }
 
+/// The place of the devices of the node in the order of start: after the disks and the CD, unless those are moved behind.
+/// What holds no system, as a network card, is always the last: trying it takes a while.
+/// Without one, UEFI does not look at them as soon as anything else has it, and the drive for the discs always does.
+pub fn given_order(may_start: bool, slot: u8, part: usize) -> usize {
+    (if may_start { 200 } else { 3000 }) + usize::from(slot) * 8 + part
+}
+
 pub fn disk_device(vm: &Vm, position: usize) -> String {
     let (d, number, name) = (&vm.disks[position], vm.number(position), disk_name(vm, position));
-    let first = if vm.settings.boot == Boot::Cdrom { 2 } else { 1 };
+    let first = match vm.settings.boot { Boot::Disk => 1, Boot::Cdrom => 2, Boot::Device => 1000 };
     let dev = match d.bus {
         Bus::Virtio => match vm.shape.map_or(0, |s| s.queues) {
             0 => "virtio-blk-pci".to_string(),
@@ -560,12 +568,67 @@ pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = 
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Every area that `qemu-img map` finds, one by one: a disk in small pieces has millions, and their text
+/// is not kept.
+pub async fn map<A: serde::de::DeserializeOwned, S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = S>, mut each: impl FnMut(A)) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let args: Vec<S> = args.into_iter().collect();
+    let (reach, _) = reach::image_tool(&tools.templates, &args).await?;
+    let mut cmd = Program::new(&tools.img, tools.confine, reach);
+    cmd.args(args).kill_on_drop(true).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, _) = cmd.spawn().await.context("could not run qemu-img")?;
+    let (out, err) = (child.stdout.take().context("qemu-img has no output")?, child.stderr.take().context("qemu-img has no output")?);
+    let areas = async {
+        let (mut lines, mut line, mut last) = (BufReader::new(out), String::new(), String::new());
+        while { line.clear(); lines.read_line(&mut line).await? > 0 } {
+            // A list with an area in each line.
+            let text = line.trim().trim_start_matches('[').trim_end_matches([',', ']']).trim();
+            if !text.is_empty() {
+                each(serde_json::from_str(text).with_context(|| format!("qemu-img said something else: {}", text.chars().take(200).collect::<String>()))?);
+            }
+            std::mem::swap(&mut last, &mut line);
+        }
+        Ok::<_, anyhow::Error>(last.trim_end().ends_with(']'))
+    };
+    let mut why = String::new();
+    let mut err = err.take(64 << 10);
+    let (whole, _) = tokio::join!(areas, err.read_to_string(&mut why));
+    drop(err);
+    let whole = match whole {
+        Ok(w) => w,
+        Err(e) => { let _ = child.kill().await; return Err(e) }
+    };
+    if !child.wait().await?.success() {
+        bail!("qemu-img: {}", why.trim());
+    }
+    if !whole {
+        bail!("qemu-img did not say all of the disk");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn vm(json: &str) -> Vm {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn what_was_given_starts_after_the_rest_unless_it_goes_first() {
+        for (boot, given_first) in [("disk", false), ("cdrom", false), ("device", true)] {
+            let vm = vm(&format!(r#"{{"id":100,"disks":[{{"size_gib":4}},{{"size_gib":1,"bus":"sata"}}],"settings":{{"name":"a","cores":1,"memory_mib":512,"iso":"x.iso","boot":"{boot}","networks":[]}}}}"#));
+            let drives = ["a", "b"].map(|p| Drive { path: p.into(), direct: false, bases: vec![], behind: None });
+            let s = build_args(&vm, Path::new("x"), &drives, Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None).join(" ");
+            let all: Vec<usize> = s.split("bootindex=").skip(1).map(|t| t.split([',', ' ']).next().unwrap().parse().unwrap()).collect();
+            assert_eq!(all.len(), 3, "{s}");
+            let of = |may| (2..=4).map(move |slot| given_order(may, slot, 0)).chain((11..=14).flat_map(move |slot| (0..8).map(move |i| given_order(may, slot, i)))).collect::<Vec<usize>>();
+            let (given, last) = (of(true), of(false));
+            assert!(all.iter().all(|i| given.iter().all(|g| (g < i) == given_first && g != i)), "{boot}: {all:?}");
+            assert!(last.iter().all(|l| all.iter().chain(&given).all(|i| i < l)), "{boot}: {all:?}");
+            assert_eq!(given.iter().collect::<std::collections::BTreeSet<_>>().len(), given.len());
+        }
     }
 
     #[test]

@@ -230,7 +230,10 @@ pub fn router(app: App) -> Router {
         .merge(advice::bridge())
         .merge(ha_api::bridge())
         .merge(crate::folders_api::bridge())
+        .merge(crate::export_api::bridge())
+        .merge(crate::origin_api::bridge())
         .merge(crate::care::bridge())
+        .merge(crate::devices::bridge())
         .merge(crate::downloads::bridge())
         .merge(crate::manager::shares::bridge())
         .merge(crate::logs::bridge())
@@ -319,9 +322,12 @@ pub fn router(app: App) -> Router {
         .route("/nodes.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/nodes.js"))))
         .route("/migrate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/migrate.js"))))
         .route("/folders.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/folders.js"))))
+        .route("/origin.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/origin.js"))))
+        .route("/export.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/export.js"))))
         .route("/ha.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/ha.js"))))
         .route("/audit.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/audit.js"))))
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
+        .route("/devices.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/devices.js"))))
         .route("/resources.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/resources.js"))))
         .route("/drives.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/drives.js"))))
         .route("/updates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/updates.js"))))
@@ -958,13 +964,15 @@ async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) 
     let vm = Some(id);
     Ok(match action.as_str() {
         "start" if app.manager.is_protected(id) => ha_api::start(&app, id),
-        "start" => app.run("start", vm, |m| async move { m.start(id).await }),
+        "start" => app.run("start", vm, move |m| async move { m.start(id).await.map(|_| m.clock_said(id)) }),
         "start-menu" => app.run("start", vm, |m| async move { m.start_with_menu(id).await }),
+        "start-without-devices" if !app.manager.is_protected(id) => app.run("start without its devices", vm, |m| async move { m.start_without_devices(id).await }),
         "stop" => app.run("force stop", vm, |m| async move { m.stop(id).await }),
         "shutdown" => app.run("shut down", vm, |m| async move { m.shutdown(id).await }),
         "reboot" => app.run("restart", vm, |m| async move { m.reboot(id).await }),
         "reset" => app.run("reset", vm, |m| async move { m.command(id, "system_reset").await }),
         "pause" => app.run("pause", vm, |m| async move { m.command(id, "stop").await }),
+        "suspend" => app.run("suspend", vm, |m| async move { m.suspend(id).await }),
         "resume" => app.run("resume", vm, |m| async move { m.command(id, "cont").await }),
         _ => return Err(Error::not_found("Unknown action")),
     })
@@ -1128,6 +1136,16 @@ async fn delete_unused(State(app): State<App>, Path((name, volume)): Path<(Strin
 #[derive(Deserialize)]
 struct NewSnapshot {
     name: String,
+    /// With its memory too, to return to it running. Only of a running machine.
+    #[serde(default)]
+    memory: bool,
+}
+
+#[derive(Deserialize)]
+struct Return {
+    /// To the memory that it had too: it goes on running from that moment.
+    #[serde(default)]
+    memory: bool,
 }
 
 async fn list_snapshots(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Vec<Snapshot>>> {
@@ -1140,12 +1158,12 @@ async fn create_snapshot(
     Json(b): Json<NewSnapshot>,
 ) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("create snapshot", Some(id), |m| async move { m.snapshot_create(id, &b.name).await }))
+    Ok(app.run("create snapshot", Some(id), |m| async move { if b.memory { m.snapshot_with_memory(id, &b.name).await } else { m.snapshot_create(id, &b.name).await } }))
 }
 
-async fn rollback_snapshot(State(app): State<App>, Path((id, name)): Path<(u32, String)>) -> Result<Accepted> {
+async fn rollback_snapshot(State(app): State<App>, Path((id, name)): Path<(u32, String)>, Query(q): Query<Return>) -> Result<Accepted> {
     app.manager.view(id)?;
-    Ok(app.run("restore snapshot", Some(id), |m| async move { m.snapshot_rollback(id, &name).await }))
+    Ok(app.run("restore snapshot", Some(id), |m| async move { if q.memory { m.snapshot_return(id, &name).await.map(|said| Some(said.into_iter().chain(m.clock_said(id)).collect::<Vec<_>>().join(". "))) } else { m.snapshot_rollback(id, &name).await.map(|_| None) } }))
 }
 
 async fn delete_snapshot(State(app): State<App>, Path((id, name)): Path<(u32, String)>) -> Result<Accepted> {
@@ -1284,7 +1302,8 @@ async fn delete_iso(State(app): State<App>, Path(name): Path<String>) -> Result<
     if !path.is_file() {
         return Err(Error::not_found("That ISO does not exist"));
     }
-    tokio::fs::remove_file(path).await?;
+    // A machine that started with it may still be running, although it is not in its drive any more.
+    tokio::task::spawn_blocking(move || crate::manager::discard(&path, crate::manager::When::After)).await??;
     // What was known of where it came from goes with it.
     let _ = app.manager.downloads.release(&name);
     Ok(StatusCode::NO_CONTENT)

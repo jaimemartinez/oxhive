@@ -1,0 +1,20 @@
+# Where the VM manager asks for the devices of the node. What gives them runs as root, so it only starts when
+# somebody asks, and ends by itself after a minute if no machine is set to have any.
+[Unit]
+Description=Oxhive devices for machines
+Documentation=file:///usr/share/doc/oxhive/README.md
+Before=oxhive.service
+
+[Socket]
+# Cards are given through this driver, which does nothing until it has one. It is loaded here, and not when somebody
+# asks: a service is only let use the devices of the drivers that are there when it starts, and the VM manager has
+# to be let use these. By the socket itself and not by another unit, because an update starts it without what it wants.
+ExecStartPre=-/usr/sbin/modprobe -q vfio-pci
+ListenStream=/run/oxhive-devices/vm.sock
+# Who is answered is decided by the service, for each connection.
+SocketMode=0666
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
