@@ -254,6 +254,7 @@ impl Manager {
         let name = base.as_ref().map(|b| self.base_name(b, &new.path));
         self.create_image(&new.path, Some(disk.size), name.as_deref()).await?;
         let drive = self.drive(number, new.path.clone()).await?;
+        self.tell_server(&drive.path).await;
         let m = Moving {
             disk: number,
             from: e.vm().disks[index].place.clone(),

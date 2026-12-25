@@ -488,6 +488,7 @@ impl Manager {
 
     async fn plug_disk(&self, e: &Entry, vm: &Vm, i: usize) -> Result<()> {
         let drive = self.drive(vm.number(i), self.disk_file(vm, i)?).await?;
+        self.tell_server(&drive.path).await;
         let node = format!("{}-{}", qemu::disk_name(vm, i), crate::auth::random_hex(4)?);
         let files = e.give_disk(&node, &drive).await?;
         let said = e.console(format!("drive_add 0 {}", qemu::quoted(&qemu::disk_drive_live(vm, i, drive.direct, &node, &files)))).await?;

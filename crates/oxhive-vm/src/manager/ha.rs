@@ -68,6 +68,8 @@ pub(super) struct Ha {
     /// Epochs of machines that are about to be protected: the other nodes hear of them before.
     announced: Mutex<BTreeMap<u32, u64>>,
     audit: std::sync::OnceLock<Arc<Audit>>,
+    /// The machines of other nodes that this one was asked about.
+    pub(super) looked: Mutex<BTreeMap<(u32, String), super::shared_copy::Looked>>,
 }
 
 /// The part of a machine that concerns this.
@@ -86,6 +88,8 @@ pub(super) struct Mine {
     departing: AtomicBool,
     /// What its shared copy was made from the last time.
     pub(super) copied: tokio::sync::Mutex<Option<String>>,
+    /// What the other nodes are told of that copy, to know when it is another one.
+    pub(super) seen: Mutex<String>,
 }
 
 const PROTECTED: &str = "This machine is protected by high availability, and another node may start it at any moment while it is off here. Remove its protection first";
@@ -106,7 +110,7 @@ impl Ha {
                 Err(e) => _ = lost.insert(id, unread::of_json(&path, &e, false)),
             }
         }
-        Ok(Self { folder, records: Mutex::new(records), lost: Mutex::new(lost), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default() })
+        Ok(Self { folder, records: Mutex::new(records), lost: Mutex::new(lost), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default(), looked: Default::default() })
     }
 
     pub(super) fn lost(&self, id: u32) -> Option<unread::Unread> {
@@ -312,6 +316,7 @@ impl Manager {
                 json!({ "state": "off", "why": r.why })
             };
             (v["id"], v["identity"], v["name"]) = (json!(vm.id), json!(identity), json!(vm.settings.name));
+            v["seen"] = json!(self.seen_of(&e));
             (v["cpu"], v["memory_mib"]) = (json!(vm.settings.cores), json!(vm.settings.memory_mib));
             (v["marked"], v["epoch"], v["note"]) = (json!(r.marked), json!(r.epoch), json!(e.unread().map_or(r.note, |u| u.to_string())));
             let marks = vm.disks.iter().filter_map(|d| Some(self.storage.site(Some(&d.place.as_ref()?.location)).ok()?.mark().to_string()));
@@ -328,8 +333,9 @@ impl Manager {
         json!({ "now": guard::now(), "machines": out, "drives": drives })
     }
 
-    pub async fn ha_can_start(self: &Arc<Self>, id: u32, identity: &str) -> Value {
-        let look = async { self.startable(id, identity).await.map_err(|e| e.message) };
+    /// `seen`: what the node that has it says of it in its list.
+    pub async fn ha_can_start(self: &Arc<Self>, id: u32, identity: &str, seen: &str) -> Value {
+        let look = async { self.startable_as(id, identity, Some(seen)).await.map_err(|e| e.message) };
         let r = tokio::time::timeout(LOOK, look).await.unwrap_or_else(|_| Err("Its storage location does not answer in time".into()));
         json!({ "yes": r.is_ok(), "why": r.err().unwrap_or_default() })
     }

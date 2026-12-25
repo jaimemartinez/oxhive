@@ -160,9 +160,25 @@ Its page says which disk it is and what to do. Free some space or move the disk 
 location, which works with the machine paused, and resume it: the request is repeated.
 
 After an error of the drive, resuming may fail again even if the drive works. An NFS server can forget
-the locks of a node that it does not hear. There is no length of cut that is sure to be harmless: in trials
-with Linux 6.8 on both sides, 30 seconds were enough when another node read the disk meanwhile, or only
-listed its folder, and 240 when nobody touched anything. The file that QEMU has open then gives an error
+the locks of a node that it does not hear, and there is no length of cut that is sure to be harmless:
+
+- **A cut shorter than the lease of the server** (90 seconds in Linux, unless somebody changed it): the machine waits and goes on.
+- **A longer one**: the server may forget the node at any moment, and must do it if somebody else wants what the node had. In trials
+  with Linux 6.8 on both sides, most cuts of up to 400 seconds went on, but one of 240 did not although nobody touched anything.
+  With a lease of 10 seconds, one of 25 did not either. Why the server forgot in those is not known.
+- **Reading a disk from another computer during the cut**, or only listing its folder, does not take its locks away: before QEMU
+  opens a disk, Oxhive makes the node give back the right that Linux servers give to whoever has just written a file, because with
+  it the server does not know those locks. For an instant the disk has a second name, `.NAME.known`. On a server without hard
+  links this is not done, and the log says so.
+
+What another program does in the same node, like opening the disk of a running machine to write, can bring that right back.
+
+**With a version that does not do this yet**, a machine that is started just after its disk was made can lose its locks in a short cut.
+Stopping it and starting it again a minute later was enough in the trials. On a server of your own with Linux, `sysctl fs.leases-enable=0` before
+starting the NFS service avoids it too. It costs something: all the clients of that server ask it more often for the files that only
+they use, and Samba on the same computer cannot use it either. A NAS may not have that setting. Current versions do not need it.
+
+If the server forgot, the file that QEMU has open then gives an error
 for ever. The page says so after the first resume that fails, with a button that stops the machine by
 force and starts it. What its system had not written yet is lost with that, as in a power cut. What is
 already on the drive stays.

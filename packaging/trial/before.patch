@@ -1,0 +1,646 @@
+diff --git a/crates/oxhive-vm/src/ha_api.rs b/crates/oxhive-vm/src/ha_api.rs
+index 7df61295..e5b7977c 100644
+--- a/crates/oxhive-vm/src/ha_api.rs
++++ b/crates/oxhive-vm/src/ha_api.rs
+@@ -76,7 +76,6 @@ async fn only_ha(State(app): State<App>, ConnectInfo(from): ConnectInfo<SocketAd
+ #[serde(default)]
+ struct HaOrder {
+     identity: String,
+-    seen: String,
+     epoch: Option<u64>,
+     until: Option<u64>,
+     to: Option<HaNode>,
+@@ -100,7 +99,7 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
+     let epoch = o.epoch.ok_or_else(missing);
+     let whose = Some(o.identity.as_str()).filter(|i| !i.is_empty());
+     match what.as_str() {
+-        "can-start" => return Ok(m.ha_can_start(id, &o.identity, &o.seen).await),
++        "can-start" => return Ok(m.ha_can_start(id, &o.identity).await),
+         "can-move" => return Ok(m.ha_can_move(id, &o.to.ok_or_else(missing)?.name).await),
+         "start" => {
+             let (epoch, until) = (epoch?, o.until.ok_or_else(missing)?);
+diff --git a/crates/oxhive-vm/src/manager.rs b/crates/oxhive-vm/src/manager.rs
+index de0d849e..ccfdaa79 100644
+--- a/crates/oxhive-vm/src/manager.rs
++++ b/crates/oxhive-vm/src/manager.rs
+@@ -802,10 +802,6 @@ impl Manager {
+ 
+     pub async fn monitor(self: Arc<Self>) {
+         self.adopt().await;
+-        let this = self.clone();
+-        tokio::spawn(async move {
+-            this.tell_servers().await;
+-        });
+         let (mut sampled, mut looked) = (Instant::now(), Instant::now());
+         loop {
+             {
+@@ -1191,9 +1187,6 @@ impl Manager {
+         }
+ 
+         let drives = self.drives_from(&vm, self.ready_arrival(e).await?).await?;
+-        for d in &drives {
+-            self.tell_server(&d.path).await;
+-        }
+         let dir = self.vm_dir(id);
+         self.prepare_firmware(&vm.settings, &dir)?;
+         if let Some(g) = &vm.guest {
+diff --git a/crates/oxhive-vm/src/manager/ha.rs b/crates/oxhive-vm/src/manager/ha.rs
+index e0bb9d61..275820ce 100644
+--- a/crates/oxhive-vm/src/manager/ha.rs
++++ b/crates/oxhive-vm/src/manager/ha.rs
+@@ -68,8 +68,6 @@ pub(super) struct Ha {
+     /// Epochs of machines that are about to be protected: the other nodes hear of them before.
+     announced: Mutex<BTreeMap<u32, u64>>,
+     audit: std::sync::OnceLock<Arc<Audit>>,
+-    /// The machines of other nodes that this one was asked about.
+-    pub(super) looked: Mutex<BTreeMap<(u32, String), super::shared_copy::Looked>>,
+ }
+ 
+ /// The part of a machine that concerns this.
+@@ -88,8 +86,6 @@ pub(super) struct Mine {
+     departing: AtomicBool,
+     /// What its shared copy was made from the last time.
+     pub(super) copied: tokio::sync::Mutex<Option<String>>,
+-    /// What the other nodes are told of that copy, to know when it is another one.
+-    pub(super) seen: Mutex<String>,
+ }
+ 
+ const PROTECTED: &str = "This machine is protected by high availability, and another node may start it at any moment while it is off here. Remove its protection first";
+@@ -110,7 +106,7 @@ impl Ha {
+                 Err(e) => _ = lost.insert(id, unread::of_json(&path, &e, false)),
+             }
+         }
+-        Ok(Self { folder, records: Mutex::new(records), lost: Mutex::new(lost), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default(), looked: Default::default() })
++        Ok(Self { folder, records: Mutex::new(records), lost: Mutex::new(lost), turns: Default::default(), announced: Default::default(), ready: Default::default(), audit: Default::default() })
+     }
+ 
+     pub(super) fn lost(&self, id: u32) -> Option<unread::Unread> {
+@@ -316,7 +312,6 @@ impl Manager {
+                 json!({ "state": "off", "why": r.why })
+             };
+             (v["id"], v["identity"], v["name"]) = (json!(vm.id), json!(identity), json!(vm.settings.name));
+-            v["seen"] = json!(self.seen_of(&e));
+             (v["cpu"], v["memory_mib"]) = (json!(vm.settings.cores), json!(vm.settings.memory_mib));
+             (v["marked"], v["epoch"], v["note"]) = (json!(r.marked), json!(r.epoch), json!(e.unread().map_or(r.note, |u| u.to_string())));
+             let marks = vm.disks.iter().filter_map(|d| Some(self.storage.site(Some(&d.place.as_ref()?.location)).ok()?.mark().to_string()));
+@@ -333,9 +328,8 @@ impl Manager {
+         json!({ "now": guard::now(), "machines": out, "drives": drives })
+     }
+ 
+-    /// `seen`: what the node that has it says of it in its list.
+-    pub async fn ha_can_start(self: &Arc<Self>, id: u32, identity: &str, seen: &str) -> Value {
+-        let look = async { self.startable_as(id, identity, Some(seen)).await.map_err(|e| e.message) };
++    pub async fn ha_can_start(self: &Arc<Self>, id: u32, identity: &str) -> Value {
++        let look = async { self.startable(id, identity).await.map_err(|e| e.message) };
+         let r = tokio::time::timeout(LOOK, look).await.unwrap_or_else(|_| Err("Its storage location does not answer in time".into()));
+         json!({ "yes": r.is_ok(), "why": r.err().unwrap_or_default() })
+     }
+diff --git a/crates/oxhive-vm/src/manager/ha/tests.rs b/crates/oxhive-vm/src/manager/ha/tests.rs
+index 08dbe4b9..5b6adfe7 100644
+--- a/crates/oxhive-vm/src/manager/ha/tests.rs
++++ b/crates/oxhive-vm/src/manager/ha/tests.rs
+@@ -209,13 +209,13 @@ async fn the_next_server_finds_the_deadline_and_ends_what_has_none() {
+ async fn another_node_takes_it_and_the_first_one_lets_go() {
+     let p = Pair::new("uefi").await;
+     let id = p.identity();
+-    assert!(p.b.ha_can_start(VM, &id, "").await["why"].as_str().unwrap().contains("does not see its configuration"));
++    assert!(p.b.ha_can_start(VM, &id).await["why"].as_str().unwrap().contains("does not see its configuration"));
+     p.a.start(VM).await.unwrap();
+     Pair::io(&p.a, "write -P 7 0 1M").await;
+     Pair::io(&p.a, "flush").await;
+     let vars = qemu::vars_path(&p.a.vm_dir(VM));
+     p.a.ha_extend(VM, None, 1, guard::now() + 6_000).await.unwrap();
+-    let told = p.b.ha_can_start(VM, &id, "").await;
++    let told = p.b.ha_can_start(VM, &id).await;
+     assert_eq!(told["yes"], true, "{told}");
+ 
+     // Too early, and with a wrong clock: the lock of QEMU is what is left.
+@@ -249,71 +249,7 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
+     assert!(p.b.entry(VM).is_err());
+     // Without protection nobody else may start it.
+     p.a.ha_free(VM, None, 4).await.unwrap();
+-    until("withdrawn", async || p.b.ha_can_start(VM, &id, state(&p.a)["seen"].as_str().unwrap()).await["yes"] == false).await;
+-}
+-
+-#[cfg(unix)]
+-#[tokio::test]
+-async fn the_question_that_is_repeated_touches_nothing_of_a_machine_that_runs_elsewhere() {
+-    use std::os::unix::fs::PermissionsExt;
+-    let p = Pair::new("uefi").await;
+-    let id = p.identity();
+-    p.a.start(VM).await.unwrap();
+-    p.a.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
+-    until("shared", async || state(&p.a)["seen"] != "").await;
+-    let seen = || state(&p.a)["seen"].as_str().unwrap().to_string();
+-    let first = seen();
+-    assert_eq!(p.b.ha_can_start(VM, &id, &first).await["yes"], true);
+-
+-    // From here on, whatever it touched would be refused.
+-    let disk = p.a.disk_file(&p.a.entry(VM).unwrap().vm(), 0).unwrap();
+-    let folder = p.root.join("shared/oxhive-machines").join(format!("{VM}-{id}"));
+-    let mode = |f: &Path, m: u32| std::fs::set_permissions(f, std::fs::Permissions::from_mode(m)).unwrap();
+-    mode(&disk, 0);
+-    mode(&folder, 0);
+-    for _ in 0..3 {
+-        assert_eq!(p.b.ha_can_start(VM, &id, &first).await["yes"], true);
+-    }
+-    // To start it, or if it changed, it is looked at.
+-    assert!(p.b.startable(VM, &id).await.is_err());
+-    assert_eq!(p.b.ha_can_start(VM, &id, "other").await["yes"], false);
+-    mode(&folder, 0o700);
+-    let told = p.b.ha_can_start(VM, &id, "other").await;
+-    assert!(told["why"].as_str().unwrap().contains("cannot be opened to write"), "{told}");
+-    // Not at once: that would be all the time, for one that never could.
+-    mode(&disk, 0o600);
+-    assert_eq!(p.b.ha_can_start(VM, &id, "other").await["yes"], false);
+-    assert_eq!(p.b.ha_can_start(VM, &id, &first).await["yes"], true);
+-
+-    // What this node cannot do is noticed without touching them.
+-    let own = p.root.join("shared/oxhive-disks").join(p.b.storage.server());
+-    mode(&own, 0o500);
+-    let told = p.b.ha_can_start(VM, &id, &first).await;
+-    assert!(told["why"].as_str().unwrap().contains("Nothing can be written in location store"), "{told}");
+-    mode(&own, 0o700);
+-    assert_eq!(p.b.ha_can_start(VM, &id, &first).await["yes"], true);
+-
+-    // A location that is not there is always looked at, and nothing of that is remembered.
+-    let (mark, away) = (p.root.join("shared"), p.root.join("away"));
+-    std::fs::rename(&mark, &away).unwrap();
+-    for seen in [first.as_str(), "newer"] {
+-        assert_eq!(p.b.ha_can_start(VM, &id, seen).await["yes"], false);
+-    }
+-    std::fs::rename(&away, &mark).unwrap();
+-    for seen in [first.as_str(), "newer"] {
+-        let told = p.b.ha_can_start(VM, &id, seen).await;
+-        assert_eq!(told["yes"], true, "{told}");
+-    }
+-
+-    // A new epoch does not make anybody look, and a change does.
+-    p.a.ha_extend(VM, None, 2, guard::now() + 60_000).await.unwrap();
+-    tokio::time::sleep(Duration::from_secs(1)).await;
+-    assert_eq!(seen(), first);
+-    let e = p.a.entry(VM).unwrap();
+-    let settings = crate::model::Settings { name: "renamed".into(), ..e.vm().settings };
+-    p.a.update(VM, settings, false).await.unwrap();
+-    p.a.share_soon(&e);
+-    until("told", async || !["".to_string(), first.clone()].contains(&seen())).await;
++    until("withdrawn", async || p.b.ha_can_start(VM, &id).await["yes"] == false).await;
+ }
+ 
+ /// What QEMU says that the processor has, for each thing that Windows looks for.
+@@ -360,7 +296,7 @@ async fn what_only_exists_on_a_node_is_said() {
+     let id = all["101"]["identity"].as_str().unwrap().to_string();
+     // It can be protected, but it only comes back here.
+     p.a.ha_start(101, &id, 1, guard::now() + 60_000).await.unwrap();
+-    assert_eq!(p.b.ha_can_start(101, &id, "").await["yes"], false);
++    assert_eq!(p.b.ha_can_start(101, &id).await["yes"], false);
+     p.a.ha_stop(101, None, 1).await.unwrap();
+ }
+ 
+@@ -372,7 +308,7 @@ async fn a_node_without_its_networks_cannot_start_it() {
+     let id = p.identity();
+     p.a.start(VM).await.unwrap();
+     p.a.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
+-    assert_eq!(p.b.ha_can_start(VM, &id, "").await["yes"], true);
++    assert_eq!(p.b.ha_can_start(VM, &id).await["yes"], true);
+     // On a network between nodes that the other one has not accepted.
+     vm.settings.networks = serde_json::from_value(json!([{ "mode": "named", "network": "blue" }])).unwrap();
+     let theirs = BTreeMap::from([("blue".to_string(), "1".repeat(32))]);
+diff --git a/crates/oxhive-vm/src/manager/hot.rs b/crates/oxhive-vm/src/manager/hot.rs
+index 233d346a..9ac79bfe 100644
+--- a/crates/oxhive-vm/src/manager/hot.rs
++++ b/crates/oxhive-vm/src/manager/hot.rs
+@@ -488,7 +488,6 @@ impl Manager {
+ 
+     async fn plug_disk(&self, e: &Entry, vm: &Vm, i: usize) -> Result<()> {
+         let drive = self.drive(vm.number(i), self.disk_file(vm, i)?).await?;
+-        self.tell_server(&drive.path).await;
+         let node = format!("{}-{}", qemu::disk_name(vm, i), crate::auth::random_hex(4)?);
+         let files = e.give_disk(&node, &drive).await?;
+         let said = e.console(format!("drive_add 0 {}", qemu::quoted(&qemu::disk_drive_live(vm, i, drive.direct, &node, &files)))).await?;
+diff --git a/crates/oxhive-vm/src/manager/move_disk.rs b/crates/oxhive-vm/src/manager/move_disk.rs
+index d07cd951..fc42617a 100644
+--- a/crates/oxhive-vm/src/manager/move_disk.rs
++++ b/crates/oxhive-vm/src/manager/move_disk.rs
+@@ -254,7 +254,6 @@ impl Manager {
+         let name = base.as_ref().map(|b| self.base_name(b, &new.path));
+         self.create_image(&new.path, Some(disk.size), name.as_deref()).await?;
+         let drive = self.drive(number, new.path.clone()).await?;
+-        self.tell_server(&drive.path).await;
+         let m = Moving {
+             disk: number,
+             from: e.vm().disks[index].place.clone(),
+diff --git a/crates/oxhive-vm/src/manager/shared_copy.rs b/crates/oxhive-vm/src/manager/shared_copy.rs
+index 67508482..5bc4024a 100644
+--- a/crates/oxhive-vm/src/manager/shared_copy.rs
++++ b/crates/oxhive-vm/src/manager/shared_copy.rs
+@@ -52,27 +52,6 @@ pub(super) struct Reachable {
+     site: Arc<Site>,
+ }
+ 
+-/// What was seen of a machine of another node the last time that anything of it was touched.
+-#[derive(Clone)]
+-pub(super) struct Looked {
+-    /// What the cluster said of it then: with anything else, it has changed.
+-    seen: String,
+-    at: Instant,
+-    site: Arc<Site>,
+-    copy: Copy,
+-    /// Why this node may not open its disks, with their location well. Anything else is looked at again the next time.
+-    trouble: Option<String>,
+-}
+-
+-/// If the cluster does not say when a machine changes, and to try again what could not be opened.
+-const LOOK_AGAIN: Duration = Duration::from_secs(300);
+-
+-impl Looked {
+-    fn holds(&self, seen: &str) -> bool {
+-        self.seen == seen && (!seen.is_empty() && self.trouble.is_none() || self.at.elapsed() < LOOK_AGAIN)
+-    }
+-}
+-
+ /// Whether the server of any of their drives takes both nodes for one. Of one that does not say it, it is not known.
+ fn is_same_client(ours: &BTreeMap<String, String>, theirs: &BTreeMap<String, String>) -> bool {
+     theirs.iter().any(|(mark, who)| ours.get(mark) == Some(who))
+@@ -108,7 +87,7 @@ fn read_newest(dir: &Path, server: &str) -> anyhow::Result<Option<Copy>> {
+     let Some(epoch) = epochs(dir, server)?.into_iter().max() else { return Ok(None) };
+     // Never the one before: it would be an old configuration.
+     let file = dir.join(format!("{epoch}.json"));
+-    let copy: Copy = serde_json::from_slice(&crate::nfs::read(&file)?).with_context(|| format!("damaged file: {}", file.display()))?;
++    let copy: Copy = serde_json::from_slice(&std::fs::read(&file)?).with_context(|| format!("damaged file: {}", file.display()))?;
+     anyhow::ensure!(copy.epoch == epoch, "damaged file: {}", file.display());
+     Ok(Some(copy))
+ }
+@@ -233,13 +212,6 @@ impl Manager {
+ 
+     /// Everything that has to be there to start a machine now, on this node.
+     pub(super) async fn startable(self: &Arc<Self>, id: u32, identity: &str) -> Result<Found> {
+-        self.startable_as(id, identity, None).await
+-    }
+-
+-    /// With `seen`, only a question, and one that is repeated all the time while the machine runs on another node: then neither
+-    /// its disks nor its folder are touched, not even to list them, unless it has changed. An NFS server that does not hear a node
+-    /// forgets all its locks as soon as anybody else touches one of its files, and its machines stop.
+-    pub(super) async fn startable_as(self: &Arc<Self>, id: u32, identity: &str, seen: Option<&str>) -> Result<Found> {
+         let no = |m: String| Err(Error::conflict(m));
+         if !crate::guard::available() {
+             return no(crate::guard::MISSING.into());
+@@ -252,19 +224,13 @@ impl Manager {
+             e.require_idle_disks()?;
+         }
+         let r = self.ha.of(id, Some(identity));
+-        let key = (id, identity.to_string());
+-        let known = seen.and_then(|seen| self.ha.looked.lock().unwrap().get(&key).filter(|l| l.holds(seen)).cloned());
+-        let (copy, trouble) = match &known {
+-            Some(l) => (Some((l.site.clone(), l.copy.clone())), None),
+-            None => self.look_for(id, identity).await,
+-        };
++        let (copy, trouble) = self.look_for(id, identity).await;
+         let theirs = copy.filter(|(_, c)| c.owner != self.storage.server() && (mine.is_none() || r.shared.is_some()));
+         let Some((site, copy)) = theirs else {
+             return match mine {
+                 Some(_) if r.shared.is_some() && trouble.is_some() => no(storage::capital(&trouble.unwrap_or_default())),
+                 Some(e) => {
+                     self.fits(&e.vm(), None, None).await?;
+-                    self.drives(&e.vm()).await?;
+                     Ok(Found::Here(e))
+                 }
+                 None => no(trouble.map_or("This node does not see its configuration in any storage location: they have to share the one with its disks".into(), |t| storage::capital(&t))),
+@@ -286,30 +252,13 @@ impl Manager {
+         if let Err(e) = vm.settings.validate() {
+             return no(e.message);
+         }
+-        self.find_here(&mut vm, &copy.locations, &copy.owner_name).await?;
+-        match &known {
+-            Some(Looked { trouble: Some(why), .. }) => return no(why.clone()),
+-            Some(_) => self.can_write_beside(&vm).await?,
+-            None => {
+-                let open = self.open_here(&vm).await;
+-                let trouble = open.as_ref().err().filter(|e| e.1).map(|e| e.0.clone());
+-                let open = open.map_err(|e| Error::conflict(e.0));
+-                if let Some(seen) = seen.filter(|_| open.is_ok() || trouble.is_some()) {
+-                    let now = Looked { seen: seen.into(), at: Instant::now(), site: site.clone(), copy: copy.clone(), trouble };
+-                    self.ha.looked.lock().unwrap().insert(key, now);
+-                }
+-                open?;
+-            }
+-        }
++        self.place_here(&mut vm, &copy.locations, &copy.owner_name).await?;
+         self.fits(&vm, copy.uefi, Some(&copy.between)).await?;
+-        if seen.is_none() {
+-            self.drives(&vm).await?;
+-        }
+-        let vars = match copy.vars.clone().filter(|_| known.is_none()) {
++        let vars = match copy.vars.clone() {
+             None => None,
+             Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') => {
+                 let file = folder(&site, id, identity).join(&name);
+-                let read = aside(LIMIT, move || crate::nfs::read(&file)).await.and_then(std::result::Result::ok);
++                let read = aside(LIMIT, move || std::fs::read(file)).await.and_then(std::result::Result::ok);
+                 let Some(vars) = read.filter(|v| name_of(v) == name) else { return no("Its shared UEFI variables are missing or damaged".into()) };
+                 Some(vars)
+             }
+@@ -321,12 +270,6 @@ impl Manager {
+     /// Finds the disks of a machine of another node, which has their locations by other names, and
+     /// checks that they could be used here. `marks` are the identities of those locations.
+     pub(super) async fn place_here(&self, vm: &mut Vm, marks: &BTreeMap<String, String>, owner: &str) -> Result<()> {
+-        self.find_here(vm, marks, owner).await?;
+-        self.open_here(vm).await.map_err(|e| Error::conflict(e.0))
+-    }
+-
+-    /// Where they are here, without touching them.
+-    async fn find_here(&self, vm: &mut Vm, marks: &BTreeMap<String, String>, owner: &str) -> Result<()> {
+         let no = |m: String| Err(Error::conflict(m));
+         for (i, d) in vm.disks.iter_mut().enumerate() {
+             let Some(p) = &mut d.place else { return no(format!("Disk {i} is not in a shared location")) };
+@@ -342,37 +285,14 @@ impl Manager {
+         for l in vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| p.location.clone()).collect::<std::collections::BTreeSet<_>>() {
+             self.free_in(&self.storage.site(Some(&l))?).await?;
+         }
+-        Ok(())
+-    }
+-
+-    /// Whether this node can write now in the locations of these disks, with a file that no other node reads.
+-    async fn can_write_beside(&self, vm: &Vm) -> Result<()> {
+-        for l in vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| &p.location).collect::<std::collections::BTreeSet<_>>() {
+-            let site = self.storage.site(Some(l))?;
+-            let file = site.disks().join(self.storage.server()).join(".try");
+-            let wrote = aside(LIMIT, move || std::fs::write(&file, b"").and_then(|()| std::fs::remove_file(&file))).await;
+-            match wrote {
+-                Some(Ok(())) => {}
+-                Some(Err(e)) => return Err(Error::conflict(format!("Nothing can be written in {}: {e}", site.words()))),
+-                None => return Err(Error::conflict(format!("{} does not answer", storage::capital(&site.words())))),
+-            }
+-        }
+-        Ok(())
+-    }
+-
+-    /// Whether they could be used here. It touches them. If not, why, and whether that lasts until somebody changes something.
+-    async fn open_here(&self, vm: &Vm) -> std::result::Result<(), (String, bool)> {
+-        for (i, f) in self.disk_files(vm).map_err(|e| (e.message, false))?.into_iter().enumerate() {
++        for (i, f) in self.disk_files(vm)?.into_iter().enumerate() {
+             // It changes nothing, and tells whether this user could write in it.
+-            let open = aside(LIMIT, move || crate::nfs::open_to_write(&f).and_then(|_| Ok(template::backing(&f)?.is_none()))).await;
++            let open = aside(LIMIT, move || std::fs::File::options().read(true).write(true).open(&f).and_then(|_| Ok(template::backing(&f)?.is_none()))).await;
+             match open {
+                 Some(Ok(true)) => {}
+-                Some(Ok(false)) => return Err((format!("Disk {i} depends on another one"), true)),
+-                Some(Err(e)) => {
+-                    let lasts = e.kind() == std::io::ErrorKind::PermissionDenied;
+-                    return Err((format!("Disk {i} cannot be opened to write: {e}. Oxhive has to run as the same user on every node that shares a location"), lasts));
+-                }
+-                None => return Err((format!("Disk {i} does not answer"), false)),
++                Some(Ok(false)) => return no(format!("Disk {i} depends on another one")),
++                Some(Err(e)) => return no(format!("Disk {i} cannot be opened to write: {e}. Oxhive has to run as the same user on every node that shares a location")),
++                None => return no(format!("Disk {i} does not answer")),
+             }
+         }
+         Ok(())
+@@ -406,12 +326,7 @@ impl Manager {
+         if let Some((_, mac)) = self.address_clash(vm) {
+             return Err(Error::conflict(format!("Another running machine has the same network address, {mac}")));
+         }
+-        Ok(())
+-    }
+-
+-    /// What tells the other nodes that they have to look at this machine again. Empty if it is not known.
+-    pub(super) fn seen_of(&self, e: &Entry) -> String {
+-        e.ha.seen.lock().unwrap().clone()
++        self.drives(vm).await.map(|_| ())
+     }
+ 
+     /// Makes the machine of another node this one's. The order that it is to start here is already
+@@ -449,7 +364,7 @@ impl Manager {
+         Ok(e)
+     }
+ 
+-    async fn write_ours(&self, site: &Arc<Site>, vm: &Vm, mut copy: Copy, vars: Option<Vec<u8>>) -> Result<String> {
++    async fn write_ours(&self, site: &Arc<Site>, vm: &Vm, mut copy: Copy, vars: Option<Vec<u8>>) -> Result<()> {
+         self.free_in(site).await?;
+         copy.owner = self.storage.server().into();
+         copy.owner_name = System::host_name().unwrap_or_else(|| "another node".into());
+@@ -467,12 +382,9 @@ impl Manager {
+         if copy.withdrawn.is_none() {
+             copy.vm = Some(vm.clone());
+         }
+-        // Neither its epoch nor its UEFI variables, which change at each start: they are for whoever starts it.
+-        let seen: String = Sha256::digest(serde_json::to_vec(&Copy { epoch: 0, vars: None, ..copy.clone() }).unwrap_or_default()).iter().take(12).map(|b| format!("{b:02x}")).collect();
+         let (dir, server) = (folder(site, vm.id, vm.identity.as_deref().unwrap_or_default()), self.storage.server().to_string());
+         let done = aside(LIMIT, move || write_copy(&dir, &copy, vars.as_deref(), &server)).await;
+-        done.ok_or_else(|| Error::conflict(format!("{} does not answer", storage::capital(&site.words()))))?.map_err(|e| Error::conflict(format!("Its shared configuration could not be written: {e:#}")))?;
+-        Ok(seen)
++        done.ok_or_else(|| Error::conflict(format!("{} does not answer", storage::capital(&site.words()))))?.map_err(|e| Error::conflict(format!("Its shared configuration could not be written: {e:#}")))
+     }
+ 
+     /// Leaves in the shared location what another node needs, or word that none may start it.
+@@ -492,9 +404,8 @@ impl Manager {
+         if r.shared.as_deref() != Some(site.mark()) {
+             self.ha.save(vm.id, Record { shared: Some(site.mark().into()), ..r })?;
+         }
+-        let seen = self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, ..Default::default() }, vars).await?;
++        self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, ..Default::default() }, vars).await?;
+         *last = Some(self.stamp(&vm, epoch));
+-        *e.ha.seen.lock().unwrap() = seen;
+         Ok(())
+     }
+ 
+@@ -540,8 +451,7 @@ impl Manager {
+             (_, Some(trouble)) => return Err(Error::conflict(storage::capital(&trouble))),
+             _ => {
+                 let why = "it is not protected there now, or its disks are not shared".to_string();
+-                let seen = self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), ..Default::default() }, None).await?;
+-                *e.ha.seen.lock().unwrap() = seen;
++                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), ..Default::default() }, None).await?;
+             }
+         }
+         let r = self.record_of(e);
+diff --git a/crates/oxhive-vm/src/manager/storage.rs b/crates/oxhive-vm/src/manager/storage.rs
+index 40dd1fde..5e2cea49 100644
+--- a/crates/oxhive-vm/src/manager/storage.rs
++++ b/crates/oxhive-vm/src/manager/storage.rs
+@@ -619,41 +619,6 @@ impl Manager {
+         Ok(out)
+     }
+ 
+-    /// Before QEMU opens a disk that this node may have written, or while it has it open: the NFS server learns who has it. Without
+-    /// that the machine works the same, so nothing here stops anybody.
+-    pub(super) async fn tell_server(&self, disk: &Path) {
+-        let site = self.storage.site_of(disk);
+-        if site.name().is_none() || !crate::nfs::is_on_nfs(disk) {
+-            return;
+-        }
+-        let f = disk.to_path_buf();
+-        let why = match aside(PATIENCE, move || crate::nfs::give_back(&f)).await {
+-            Some(Ok(())) => return,
+-            Some(Err(e)) => e.to_string(),
+-            None => "it does not answer".into(),
+-        };
+-        eprintln!("{}: if this node is cut off, the server may forget that {} is in use: {why}", capital(&site.words()), disk.display());
+-    }
+-
+-    /// The machines that were started by a version that did not tell the server, and what a node that was switched off left halfway.
+-    pub(super) async fn tell_servers(&self) {
+-        for e in self.entries() {
+-            // Whoever is moving it, or bringing it, does this at its time. The turn is kept, so that nobody begins meanwhile.
+-            let Ok(_op) = e.op.try_lock() else { continue };
+-            if e.runtime().is_some() && e.require_idle().is_ok() {
+-                for f in self.disk_files(&e.vm()).unwrap_or_default() {
+-                    self.tell_server(&f).await;
+-                }
+-            }
+-        }
+-        for site in self.storage.common() {
+-            let ours = site.disks().join(self.storage.server());
+-            if crate::nfs::is_on_nfs(&ours) && self.free_in(&site).await.is_ok() {
+-                aside(PATIENCE, move || crate::nfs::clean(&ours)).await;
+-            }
+-        }
+-    }
+-
+     pub(super) async fn drive(&self, index: usize, path: PathBuf) -> Result<Drive> {
+         self.drive_from(index, path, None).await
+     }
+diff --git a/crates/oxhive-vm/src/manager/template.rs b/crates/oxhive-vm/src/manager/template.rs
+index a2763e83..a95434cf 100644
+--- a/crates/oxhive-vm/src/manager/template.rs
++++ b/crates/oxhive-vm/src/manager/template.rs
+@@ -74,7 +74,7 @@ pub(super) fn kill_stray_copy(dir: &Path) -> bool {
+ 
+ /// The disk that `disk` was made from, if its header names one.
+ pub(crate) fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
+-    let mut f = crate::nfs::open_to_read(disk)?;
++    let mut f = std::fs::File::open(disk)?;
+     let mut head = vec![];
+     f.by_ref().take(20).read_to_end(&mut head)?;
+     // Something that is not a qcow2 disk cannot be opened by its machine either.
+diff --git a/crates/oxhive-vm/src/manager/unread/tests.rs b/crates/oxhive-vm/src/manager/unread/tests.rs
+index 0cc09e71..33a5798c 100644
+--- a/crates/oxhive-vm/src/manager/unread/tests.rs
++++ b/crates/oxhive-vm/src/manager/unread/tests.rs
+@@ -175,7 +175,7 @@ async fn high_availability_does_not_take_it_for_one_that_is_gone() {
+         let v = m.ha_list()["machines"][0].clone();
+         assert_eq!((&v["id"], &v["identity"], &v["state"]), (&json!(100), &json!(identity), &json!("moving")), "{v}");
+         assert!(v["note"].as_str().unwrap().contains("config.json"), "{v}");
+-        assert_eq!(m.ha_can_start(100, &identity, "").await["yes"], false);
++        assert_eq!(m.ha_can_start(100, &identity).await["yes"], false);
+     }
+ }
+ 
+diff --git a/crates/oxhive-vm/src/nfs.rs b/crates/oxhive-vm/src/nfs.rs
+index 2d461269..a5a5c7d4 100644
+--- a/crates/oxhive-vm/src/nfs.rs
++++ b/crates/oxhive-vm/src/nfs.rs
+@@ -22,63 +22,6 @@ pub fn is_on_nfs(path: &Path) -> bool {
+     std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| mount_of(&m, path).is_some_and(|(kind, _)| kind == "nfs4"))
+ }
+ 
+-/// While one of these exists in the folder of the disks of this node, somebody is giving one back.
+-static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+-const SECOND: &str = ".known";
+-const EMPTY: &str = ".empty";
+-
+-/// Makes the server know who has a disk open. A server of Linux lets the node that wrote a file go on alone with it, and then the
+-/// locks of QEMU are only known to this node: if it is cut off for a while, the server forgets them as soon as anybody asks for the
+-/// size of the file, and the machine cannot write any more. The node gives that right back when it replaces a file by another, so
+-/// a second name of the disk is replaced; its own name is never touched. QEMU opens without asking for the right again.
+-pub fn give_back(disk: &Path) -> std::io::Result<()> {
+-    let (Some(folder), Some(name)) = (disk.parent(), disk.file_name().and_then(|n| n.to_str())) else { return Ok(()) };
+-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+-    // Nobody takes them for a disk: those end in .qcow2 and do not start with a dot.
+-    let (second, empty) = (folder.join(format!(".{name}{SECOND}")), folder.join(format!(".{name}{EMPTY}")));
+-    let clean = || [&second, &empty].into_iter().try_for_each(|f| std::fs::remove_file(f).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }));
+-    clean()?;
+-    let done = std::fs::hard_link(disk, &second).and_then(|_| std::fs::File::create_new(&empty)).and_then(|_| std::fs::rename(&empty, &second));
+-    clean().and(done)
+-}
+-
+-/// What a node that was switched off half way left in its folder: a second name would keep the space of a deleted disk.
+-pub fn clean(folder: &Path) {
+-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+-    for f in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+-        let name = f.file_name();
+-        if name.to_str().is_some_and(|n| n.starts_with('.') && (n.ends_with(SECOND) || n.ends_with(EMPTY))) {
+-            let _ = std::fs::remove_file(f.path());
+-        }
+-    }
+-}
+-
+-/// Reads a file that another node may replace. Read as any other, the server would let this node keep it for a while, and the node
+-/// that replaces it would make the server forget all the locks of this one if it is cut off at that moment.
+-pub fn read(file: &Path) -> std::io::Result<Vec<u8>> {
+-    let mut all = vec![];
+-    std::io::Read::read_to_end(&mut open_to_read(file)?, &mut all)?;
+-    Ok(all)
+-}
+-
+-pub fn open_to_read(file: &Path) -> std::io::Result<std::fs::File> {
+-    without_keeping(file, std::fs::File::options().read(true))
+-}
+-
+-/// Opens the disk of a machine that another node may start later, and that would then have to wait for this one to give it back.
+-pub fn open_to_write(file: &Path) -> std::io::Result<std::fs::File> {
+-    without_keeping(file, std::fs::File::options().read(true).write(true))
+-}
+-
+-/// The kernel does not ask for the right to keep a file that is opened past its cache.
+-fn without_keeping(file: &Path, how: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+-    #[cfg(target_os = "linux")]
+-    if is_on_nfs(file) {
+-        std::os::unix::fs::OpenOptionsExt::custom_flags(how, rustix::fs::OFlags::DIRECT.bits() as i32);
+-    }
+-    how.open(file)
+-}
+-
+ /// Nothing if this node has not used NFS.
+ pub fn identity() -> Option<Identity> {
+     let own = std::fs::read_to_string(FILE).ok()?;
+@@ -93,36 +36,6 @@ fn understood(host: &str, own: &str) -> Identity {
+ mod tests {
+     use super::*;
+ 
+-    #[test]
+-    fn giving_a_disk_back_leaves_it_as_it_was() {
+-        let dir = std::env::temp_dir().join(format!("oxhive-back-{}", std::process::id()));
+-        std::fs::create_dir_all(&dir).unwrap();
+-        let disk = dir.join("one.qcow2");
+-        std::fs::write(&disk, "its data").unwrap();
+-        // What a node that was switched off half way may leave.
+-        std::fs::hard_link(&disk, dir.join(".one.qcow2.known")).unwrap();
+-        std::fs::write(dir.join(".one.qcow2.empty"), "").unwrap();
+-        #[cfg(unix)]
+-        let who = || std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&disk).unwrap());
+-        #[cfg(unix)]
+-        let before = who();
+-        for _ in 0..2 {
+-            give_back(&disk).unwrap();
+-            assert_eq!(std::fs::read_to_string(&disk).unwrap(), "its data");
+-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+-            #[cfg(unix)]
+-            assert_eq!((who(), std::os::unix::fs::MetadataExt::nlink(&std::fs::metadata(&disk).unwrap())), (before, 1));
+-        }
+-        // The disk was deleted or moved before the node came back.
+-        std::fs::hard_link(&disk, dir.join(".gone.qcow2.known")).unwrap();
+-        std::fs::write(dir.join(".gone.qcow2.empty"), "").unwrap();
+-        clean(&dir);
+-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+-        assert_eq!(std::fs::read_to_string(&disk).unwrap(), "its data");
+-        assert!(give_back(&dir.join("missing.qcow2")).is_err());
+-        std::fs::remove_dir_all(&dir).unwrap();
+-    }
+-
+     #[test]
+     fn knows_when_two_nodes_are_the_same_one() {
+         assert_eq!(understood("debian\n", "(null)\n"), understood("debian", ""));
+diff --git a/crates/oxhive-vm/tests/shared.rs b/crates/oxhive-vm/tests/shared.rs
+index fc31890d..0638c545 100644
+--- a/crates/oxhive-vm/tests/shared.rs
++++ b/crates/oxhive-vm/tests/shared.rs
+@@ -378,7 +378,7 @@ async fn a_protected_machine_takes_its_card_along_without_waiting() {
+         since.elapsed()
+     };
+     wait("it is of a", &|| owner().0 && !owner().1).await;
+-    let can = async || b.manager.ha_can_start(100, &id, "").await;
++    let can = async || b.manager.ha_can_start(100, &id).await;
+     for _ in 0..100 {
+         if can().await["yes"] == true {
+             break;

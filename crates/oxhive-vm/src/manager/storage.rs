@@ -619,6 +619,41 @@ impl Manager {
         Ok(out)
     }
 
+    /// Before QEMU opens a disk that this node may have written, or while it has it open: the NFS server learns who has it. Without
+    /// that the machine works the same, so nothing here stops anybody.
+    pub(super) async fn tell_server(&self, disk: &Path) {
+        let site = self.storage.site_of(disk);
+        if site.name().is_none() || !crate::nfs::is_on_nfs(disk) {
+            return;
+        }
+        let f = disk.to_path_buf();
+        let why = match aside(PATIENCE, move || crate::nfs::give_back(&f)).await {
+            Some(Ok(())) => return,
+            Some(Err(e)) => e.to_string(),
+            None => "it does not answer".into(),
+        };
+        eprintln!("{}: if this node is cut off, the server may forget that {} is in use: {why}", capital(&site.words()), disk.display());
+    }
+
+    /// The machines that were started by a version that did not tell the server, and what a node that was switched off left halfway.
+    pub(super) async fn tell_servers(&self) {
+        for e in self.entries() {
+            // Whoever is moving it, or bringing it, does this at its time. The turn is kept, so that nobody begins meanwhile.
+            let Ok(_op) = e.op.try_lock() else { continue };
+            if e.runtime().is_some() && e.require_idle().is_ok() {
+                for f in self.disk_files(&e.vm()).unwrap_or_default() {
+                    self.tell_server(&f).await;
+                }
+            }
+        }
+        for site in self.storage.common() {
+            let ours = site.disks().join(self.storage.server());
+            if crate::nfs::is_on_nfs(&ours) && self.free_in(&site).await.is_ok() {
+                aside(PATIENCE, move || crate::nfs::clean(&ours)).await;
+            }
+        }
+    }
+
     pub(super) async fn drive(&self, index: usize, path: PathBuf) -> Result<Drive> {
         self.drive_from(index, path, None).await
     }

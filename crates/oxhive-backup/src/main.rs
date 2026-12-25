@@ -138,9 +138,6 @@ fn main() -> Result<()> {
                 eprintln!("{id} was not copied: {e:#}");
             }
             println!("{} copied, {} repaired, {} already there, {} bytes written", r.copied.len(), r.repaired.len(), r.already, r.added);
-            if let Some(more) = r.resent() {
-                println!("{more}");
-            }
             ensure!(r.failed.is_empty(), "{} backups cannot be read in the source", r.failed.len());
             let none = r.copied.len() + r.repaired.len() + r.already == 0;
             ensure!(!none || what.owners.is_empty(), "there are no backups of {}", what.owners.join(", "));

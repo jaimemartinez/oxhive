@@ -802,6 +802,10 @@ impl Manager {
 
     pub async fn monitor(self: Arc<Self>) {
         self.adopt().await;
+        let this = self.clone();
+        tokio::spawn(async move {
+            this.tell_servers().await;
+        });
         let (mut sampled, mut looked) = (Instant::now(), Instant::now());
         loop {
             {
@@ -1187,6 +1191,9 @@ impl Manager {
         }
 
         let drives = self.drives_from(&vm, self.ready_arrival(e).await?).await?;
+        for d in &drives {
+            self.tell_server(&d.path).await;
+        }
         let dir = self.vm_dir(id);
         self.prepare_firmware(&vm.settings, &dir)?;
         if let Some(g) = &vm.guest {

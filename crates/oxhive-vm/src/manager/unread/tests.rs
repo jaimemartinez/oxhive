@@ -175,7 +175,7 @@ async fn high_availability_does_not_take_it_for_one_that_is_gone() {
         let v = m.ha_list()["machines"][0].clone();
         assert_eq!((&v["id"], &v["identity"], &v["state"]), (&json!(100), &json!(identity), &json!("moving")), "{v}");
         assert!(v["note"].as_str().unwrap().contains("config.json"), "{v}");
-        assert_eq!(m.ha_can_start(100, &identity).await["yes"], false);
+        assert_eq!(m.ha_can_start(100, &identity, "").await["yes"], false);
     }
 }
 

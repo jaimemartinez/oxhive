@@ -117,10 +117,10 @@ fn copy(from: &Repo, to: &Repo, to_dir: &Path, r: &Running) -> anyhow::Result<Sy
     })
 }
 
-/// An error if some could not be copied; the others were. If not, what is worth knowing.
-fn all_copied(s: &Synced) -> Result<Option<String>> {
+/// An error if some could not be copied; the others were.
+fn all_copied(s: &Synced) -> Result<()> {
     match s.failed.first() {
-        None => Ok(s.resent()),
+        None => Ok(()),
         Some((id, e)) => Err(anyhow::anyhow!("{} could not be copied, the first {id}: {e:#}", s.failed.len()).into()),
     }
 }
@@ -167,7 +167,7 @@ impl Manager {
     }
 
     /// Copies what is missing in the second repository. It can be repeated: it goes on from there.
-    pub async fn copy_backups(self: &Arc<Self>) -> Result<Option<String>> {
+    pub async fn copy_backups(self: &Arc<Self>) -> Result<()> {
         let second = self.second()?;
         let _one = self.copies.turn.lock().await;
         let turn = Turn::new(&self.copies.copying);
@@ -221,7 +221,7 @@ impl Manager {
 
     /// Brings the backups of the repository there was before, for example an unencrypted one,
     /// and reads them back. The old folder is left as it was.
-    pub async fn bring_backups(self: &Arc<Self>) -> Result<Option<String>> {
+    pub async fn bring_backups(self: &Arc<Self>) -> Result<()> {
         let _one = self.copies.turn.lock().await;
         let turn = Turn::new(&self.copies.bringing);
         let (this, r) = (self.clone(), turn.1.clone());

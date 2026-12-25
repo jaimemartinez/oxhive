@@ -209,13 +209,13 @@ async fn the_next_server_finds_the_deadline_and_ends_what_has_none() {
 async fn another_node_takes_it_and_the_first_one_lets_go() {
     let p = Pair::new("uefi").await;
     let id = p.identity();
-    assert!(p.b.ha_can_start(VM, &id).await["why"].as_str().unwrap().contains("does not see its configuration"));
+    assert!(p.b.ha_can_start(VM, &id, "").await["why"].as_str().unwrap().contains("does not see its configuration"));
     p.a.start(VM).await.unwrap();
     Pair::io(&p.a, "write -P 7 0 1M").await;
     Pair::io(&p.a, "flush").await;
     let vars = qemu::vars_path(&p.a.vm_dir(VM));
     p.a.ha_extend(VM, None, 1, guard::now() + 6_000).await.unwrap();
-    let told = p.b.ha_can_start(VM, &id).await;
+    let told = p.b.ha_can_start(VM, &id, "").await;
     assert_eq!(told["yes"], true, "{told}");
 
     // Too early, and with a wrong clock: the lock of QEMU is what is left.
@@ -249,7 +249,71 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     assert!(p.b.entry(VM).is_err());
     // Without protection nobody else may start it.
     p.a.ha_free(VM, None, 4).await.unwrap();
-    until("withdrawn", async || p.b.ha_can_start(VM, &id).await["yes"] == false).await;
+    until("withdrawn", async || p.b.ha_can_start(VM, &id, state(&p.a)["seen"].as_str().unwrap()).await["yes"] == false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_question_that_is_repeated_touches_nothing_of_a_machine_that_runs_elsewhere() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Pair::new("uefi").await;
+    let id = p.identity();
+    p.a.start(VM).await.unwrap();
+    p.a.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
+    until("shared", async || state(&p.a)["seen"] != "").await;
+    let seen = || state(&p.a)["seen"].as_str().unwrap().to_string();
+    let first = seen();
+    assert_eq!(p.b.ha_can_start(VM, &id, &first).await["yes"], true);
+
+    // From here on, whatever it touched would be refused.
+    let disk = p.a.disk_file(&p.a.entry(VM).unwrap().vm(), 0).unwrap();
+    let folder = p.root.join("shared/oxhive-machines").join(format!("{VM}-{id}"));
+    let mode = |f: &Path, m: u32| std::fs::set_permissions(f, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(&disk, 0);
+    mode(&folder, 0);
+    for _ in 0..3 {
+        assert_eq!(p.b.ha_can_start(VM, &id, &first).await["yes"], true);
+    }
+    // To start it, or if it changed, it is looked at.
+    assert!(p.b.startable(VM, &id).await.is_err());
+    assert_eq!(p.b.ha_can_start(VM, &id, "other").await["yes"], false);
+    mode(&folder, 0o700);
+    let told = p.b.ha_can_start(VM, &id, "other").await;
+    assert!(told["why"].as_str().unwrap().contains("cannot be opened to write"), "{told}");
+    // Not at once: that would be all the time, for one that never could.
+    mode(&disk, 0o600);
+    assert_eq!(p.b.ha_can_start(VM, &id, "other").await["yes"], false);
+    assert_eq!(p.b.ha_can_start(VM, &id, &first).await["yes"], true);
+
+    // What this node cannot do is noticed without touching them.
+    let own = p.root.join("shared/oxhive-disks").join(p.b.storage.server());
+    mode(&own, 0o500);
+    let told = p.b.ha_can_start(VM, &id, &first).await;
+    assert!(told["why"].as_str().unwrap().contains("Nothing can be written in location store"), "{told}");
+    mode(&own, 0o700);
+    assert_eq!(p.b.ha_can_start(VM, &id, &first).await["yes"], true);
+
+    // A location that is not there is always looked at, and nothing of that is remembered.
+    let (mark, away) = (p.root.join("shared"), p.root.join("away"));
+    std::fs::rename(&mark, &away).unwrap();
+    for seen in [first.as_str(), "newer"] {
+        assert_eq!(p.b.ha_can_start(VM, &id, seen).await["yes"], false);
+    }
+    std::fs::rename(&away, &mark).unwrap();
+    for seen in [first.as_str(), "newer"] {
+        let told = p.b.ha_can_start(VM, &id, seen).await;
+        assert_eq!(told["yes"], true, "{told}");
+    }
+
+    // A new epoch does not make anybody look, and a change does.
+    p.a.ha_extend(VM, None, 2, guard::now() + 60_000).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(seen(), first);
+    let e = p.a.entry(VM).unwrap();
+    let settings = crate::model::Settings { name: "renamed".into(), ..e.vm().settings };
+    p.a.update(VM, settings, false).await.unwrap();
+    p.a.share_soon(&e);
+    until("told", async || !["".to_string(), first.clone()].contains(&seen())).await;
 }
 
 /// What QEMU says that the processor has, for each thing that Windows looks for.
@@ -296,7 +360,7 @@ async fn what_only_exists_on_a_node_is_said() {
     let id = all["101"]["identity"].as_str().unwrap().to_string();
     // It can be protected, but it only comes back here.
     p.a.ha_start(101, &id, 1, guard::now() + 60_000).await.unwrap();
-    assert_eq!(p.b.ha_can_start(101, &id).await["yes"], false);
+    assert_eq!(p.b.ha_can_start(101, &id, "").await["yes"], false);
     p.a.ha_stop(101, None, 1).await.unwrap();
 }
 
@@ -308,7 +372,7 @@ async fn a_node_without_its_networks_cannot_start_it() {
     let id = p.identity();
     p.a.start(VM).await.unwrap();
     p.a.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
-    assert_eq!(p.b.ha_can_start(VM, &id).await["yes"], true);
+    assert_eq!(p.b.ha_can_start(VM, &id, "").await["yes"], true);
     // On a network between nodes that the other one has not accepted.
     vm.settings.networks = serde_json::from_value(json!([{ "mode": "named", "network": "blue" }])).unwrap();
     let theirs = BTreeMap::from([("blue".to_string(), "1".repeat(32))]);

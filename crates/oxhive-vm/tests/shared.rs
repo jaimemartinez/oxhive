@@ -378,7 +378,7 @@ async fn a_protected_machine_takes_its_card_along_without_waiting() {
         since.elapsed()
     };
     wait("it is of a", &|| owner().0 && !owner().1).await;
-    let can = async || b.manager.ha_can_start(100, &id).await;
+    let can = async || b.manager.ha_can_start(100, &id, "").await;
     for _ in 0..100 {
         if can().await["yes"] == true {
             break;

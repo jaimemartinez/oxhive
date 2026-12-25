@@ -76,6 +76,7 @@ async fn only_ha(State(app): State<App>, ConnectInfo(from): ConnectInfo<SocketAd
 #[serde(default)]
 struct HaOrder {
     identity: String,
+    seen: String,
     epoch: Option<u64>,
     until: Option<u64>,
     to: Option<HaNode>,
@@ -99,7 +100,7 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
     let epoch = o.epoch.ok_or_else(missing);
     let whose = Some(o.identity.as_str()).filter(|i| !i.is_empty());
     match what.as_str() {
-        "can-start" => return Ok(m.ha_can_start(id, &o.identity).await),
+        "can-start" => return Ok(m.ha_can_start(id, &o.identity, &o.seen).await),
         "can-move" => return Ok(m.ha_can_move(id, &o.to.ok_or_else(missing)?.name).await),
         "start" => {
             let (epoch, until) = (epoch?, o.until.ok_or_else(missing)?);

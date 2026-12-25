@@ -74,7 +74,7 @@ pub(super) fn kill_stray_copy(dir: &Path) -> bool {
 
 /// The disk that `disk` was made from, if its header names one.
 pub(crate) fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
-    let mut f = std::fs::File::open(disk)?;
+    let mut f = crate::nfs::open_to_read(disk)?;
     let mut head = vec![];
     f.by_ref().take(20).read_to_end(&mut head)?;
     // Something that is not a qcow2 disk cannot be opened by its machine either.

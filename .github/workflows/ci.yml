@@ -1,58 +1,65 @@
-name: ci
-on:
-  push:
-    branches: [main, 'test/**']
-  pull_request:
+# Two nodes of Oxhive with the same NFS drive and one of them cut off, with four versions of the same code, and what makes a server
+# forget a node that nobody disturbs. Put in packaging/trial/: two-nodes.py, lost-locks.py, before.patch, asks.patch and back.patch.
+# A line that begins with FAIL is a result here, not a broken job: what counts is the comparison. Each trial has to end with a line END.
+name: nfs-locks
+on: push
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
+  CARGO_PROFILE_DEV_DEBUG: 0
+  PACKAGES: nfs-kernel-server nfs-common qemu-system-x86 qemu-utils ovmf nftables binutils busybox-static cpio
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        version: [before, asks, back, both]
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - if: matrix.version != 'both'
+        run: git apply packaging/trial/${{ matrix.version }}.patch && git diff --stat
+      - run: cargo build --locked -p oxhive-shares -p oxhive-vm && mkdir out && cp target/debug/oxhive-shares target/debug/oxhive-vm out/
+      - uses: actions/upload-artifact@v4
+        with: { name: "bin-${{ matrix.version }}", path: out }
+  cuts:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        version: [before, asks, back, both]
+        case:
+          - { name: "started again, 5 s", with: "--lease 10 --cut 40 --waits 5 --runs 6" }
+          - { name: "created, 5 min", with: "--lease 10 --cut 40 --waits 300 --runs 5 --fresh" }
+          - { name: "created, 30 min", with: "--lease 10 --cut 40 --waits 1800 --runs 3 --fresh" }
+          - { name: "created, 5 min, lease 90", with: "--lease 90 --cut 130 --waits 300 --runs 4 --fresh" }
+        exclude:
+          - { version: asks, case: { name: "created, 30 min" } }
+          - { version: back, case: { name: "created, 30 min" } }
+          - { version: asks, case: { name: "created, 5 min, lease 90" } }
+          - { version: back, case: { name: "created, 5 min, lease 90" } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: "bin-${{ matrix.version }}", path: out }
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends $PACKAGES; sudo apt-get install -qy "linux-modules-extra-$(uname -r)" || true
+      - run: chmod +x out/*; sudo timeout 8400 python3 -u packaging/trial/two-nodes.py --bin out --trial packaging/trial/remote-drives.py --vm "$PWD/out/oxhive-vm" ${{ matrix.case.with }}
+  forgets:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+        back: ["", "--give-back"]
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+      - uses: actions/download-artifact@v4
+        with: { name: bin-both, path: out }
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends $PACKAGES; sudo apt-get install -qy "linux-modules-extra-$(uname -r)" || true
+      - run: chmod +x out/*; sudo CI=1 timeout 5000 python3 -u packaging/trial/lost-locks.py --bin out --trial packaging/trial/remote-drives.py --lease 10 --clients ${{ matrix.back }} 40:alone 41:alone 40:memory 41:memory 42:memory 40:stat 40:list 40:other

@@ -52,6 +52,27 @@ pub(super) struct Reachable {
     site: Arc<Site>,
 }
 
+/// What was seen of a machine of another node the last time that anything of it was touched.
+#[derive(Clone)]
+pub(super) struct Looked {
+    /// What the cluster said of it then: with anything else, it has changed.
+    seen: String,
+    at: Instant,
+    site: Arc<Site>,
+    copy: Copy,
+    /// Why this node may not open its disks, with their location well. Anything else is looked at again the next time.
+    trouble: Option<String>,
+}
+
+/// If the cluster does not say when a machine changes, and to try again what could not be opened.
+const LOOK_AGAIN: Duration = Duration::from_secs(300);
+
+impl Looked {
+    fn holds(&self, seen: &str) -> bool {
+        self.seen == seen && (!seen.is_empty() && self.trouble.is_none() || self.at.elapsed() < LOOK_AGAIN)
+    }
+}
+
 /// Whether the server of any of their drives takes both nodes for one. Of one that does not say it, it is not known.
 fn is_same_client(ours: &BTreeMap<String, String>, theirs: &BTreeMap<String, String>) -> bool {
     theirs.iter().any(|(mark, who)| ours.get(mark) == Some(who))
@@ -87,7 +108,7 @@ fn read_newest(dir: &Path, server: &str) -> anyhow::Result<Option<Copy>> {
     let Some(epoch) = epochs(dir, server)?.into_iter().max() else { return Ok(None) };
     // Never the one before: it would be an old configuration.
     let file = dir.join(format!("{epoch}.json"));
-    let copy: Copy = serde_json::from_slice(&std::fs::read(&file)?).with_context(|| format!("damaged file: {}", file.display()))?;
+    let copy: Copy = serde_json::from_slice(&crate::nfs::read(&file)?).with_context(|| format!("damaged file: {}", file.display()))?;
     anyhow::ensure!(copy.epoch == epoch, "damaged file: {}", file.display());
     Ok(Some(copy))
 }
@@ -212,6 +233,13 @@ impl Manager {
 
     /// Everything that has to be there to start a machine now, on this node.
     pub(super) async fn startable(self: &Arc<Self>, id: u32, identity: &str) -> Result<Found> {
+        self.startable_as(id, identity, None).await
+    }
+
+    /// With `seen`, only a question, and one that is repeated all the time while the machine runs on another node: then neither
+    /// its disks nor its folder are touched, not even to list them, unless it has changed. An NFS server that does not hear a node
+    /// forgets all its locks as soon as anybody else touches one of its files, and its machines stop.
+    pub(super) async fn startable_as(self: &Arc<Self>, id: u32, identity: &str, seen: Option<&str>) -> Result<Found> {
         let no = |m: String| Err(Error::conflict(m));
         if !crate::guard::available() {
             return no(crate::guard::MISSING.into());
@@ -224,13 +252,19 @@ impl Manager {
             e.require_idle_disks()?;
         }
         let r = self.ha.of(id, Some(identity));
-        let (copy, trouble) = self.look_for(id, identity).await;
+        let key = (id, identity.to_string());
+        let known = seen.and_then(|seen| self.ha.looked.lock().unwrap().get(&key).filter(|l| l.holds(seen)).cloned());
+        let (copy, trouble) = match &known {
+            Some(l) => (Some((l.site.clone(), l.copy.clone())), None),
+            None => self.look_for(id, identity).await,
+        };
         let theirs = copy.filter(|(_, c)| c.owner != self.storage.server() && (mine.is_none() || r.shared.is_some()));
         let Some((site, copy)) = theirs else {
             return match mine {
                 Some(_) if r.shared.is_some() && trouble.is_some() => no(storage::capital(&trouble.unwrap_or_default())),
                 Some(e) => {
                     self.fits(&e.vm(), None, None).await?;
+                    self.drives(&e.vm()).await?;
                     Ok(Found::Here(e))
                 }
                 None => no(trouble.map_or("This node does not see its configuration in any storage location: they have to share the one with its disks".into(), |t| storage::capital(&t))),
@@ -252,13 +286,30 @@ impl Manager {
         if let Err(e) = vm.settings.validate() {
             return no(e.message);
         }
-        self.place_here(&mut vm, &copy.locations, &copy.owner_name).await?;
+        self.find_here(&mut vm, &copy.locations, &copy.owner_name).await?;
+        match &known {
+            Some(Looked { trouble: Some(why), .. }) => return no(why.clone()),
+            Some(_) => self.can_write_beside(&vm).await?,
+            None => {
+                let open = self.open_here(&vm).await;
+                let trouble = open.as_ref().err().filter(|e| e.1).map(|e| e.0.clone());
+                let open = open.map_err(|e| Error::conflict(e.0));
+                if let Some(seen) = seen.filter(|_| open.is_ok() || trouble.is_some()) {
+                    let now = Looked { seen: seen.into(), at: Instant::now(), site: site.clone(), copy: copy.clone(), trouble };
+                    self.ha.looked.lock().unwrap().insert(key, now);
+                }
+                open?;
+            }
+        }
         self.fits(&vm, copy.uefi, Some(&copy.between)).await?;
-        let vars = match copy.vars.clone() {
+        if seen.is_none() {
+            self.drives(&vm).await?;
+        }
+        let vars = match copy.vars.clone().filter(|_| known.is_none()) {
             None => None,
             Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') => {
                 let file = folder(&site, id, identity).join(&name);
-                let read = aside(LIMIT, move || std::fs::read(file)).await.and_then(std::result::Result::ok);
+                let read = aside(LIMIT, move || crate::nfs::read(&file)).await.and_then(std::result::Result::ok);
                 let Some(vars) = read.filter(|v| name_of(v) == name) else { return no("Its shared UEFI variables are missing or damaged".into()) };
                 Some(vars)
             }
@@ -270,6 +321,12 @@ impl Manager {
     /// Finds the disks of a machine of another node, which has their locations by other names, and
     /// checks that they could be used here. `marks` are the identities of those locations.
     pub(super) async fn place_here(&self, vm: &mut Vm, marks: &BTreeMap<String, String>, owner: &str) -> Result<()> {
+        self.find_here(vm, marks, owner).await?;
+        self.open_here(vm).await.map_err(|e| Error::conflict(e.0))
+    }
+
+    /// Where they are here, without touching them.
+    async fn find_here(&self, vm: &mut Vm, marks: &BTreeMap<String, String>, owner: &str) -> Result<()> {
         let no = |m: String| Err(Error::conflict(m));
         for (i, d) in vm.disks.iter_mut().enumerate() {
             let Some(p) = &mut d.place else { return no(format!("Disk {i} is not in a shared location")) };
@@ -285,14 +342,37 @@ impl Manager {
         for l in vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| p.location.clone()).collect::<std::collections::BTreeSet<_>>() {
             self.free_in(&self.storage.site(Some(&l))?).await?;
         }
-        for (i, f) in self.disk_files(vm)?.into_iter().enumerate() {
+        Ok(())
+    }
+
+    /// Whether this node can write now in the locations of these disks, with a file that no other node reads.
+    async fn can_write_beside(&self, vm: &Vm) -> Result<()> {
+        for l in vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| &p.location).collect::<std::collections::BTreeSet<_>>() {
+            let site = self.storage.site(Some(l))?;
+            let file = site.disks().join(self.storage.server()).join(".try");
+            let wrote = aside(LIMIT, move || std::fs::write(&file, b"").and_then(|()| std::fs::remove_file(&file))).await;
+            match wrote {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(Error::conflict(format!("Nothing can be written in {}: {e}", site.words()))),
+                None => return Err(Error::conflict(format!("{} does not answer", storage::capital(&site.words())))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether they could be used here. It touches them. If not, why, and whether that lasts until somebody changes something.
+    async fn open_here(&self, vm: &Vm) -> std::result::Result<(), (String, bool)> {
+        for (i, f) in self.disk_files(vm).map_err(|e| (e.message, false))?.into_iter().enumerate() {
             // It changes nothing, and tells whether this user could write in it.
-            let open = aside(LIMIT, move || std::fs::File::options().read(true).write(true).open(&f).and_then(|_| Ok(template::backing(&f)?.is_none()))).await;
+            let open = aside(LIMIT, move || crate::nfs::open_to_write(&f).and_then(|_| Ok(template::backing(&f)?.is_none()))).await;
             match open {
                 Some(Ok(true)) => {}
-                Some(Ok(false)) => return no(format!("Disk {i} depends on another one")),
-                Some(Err(e)) => return no(format!("Disk {i} cannot be opened to write: {e}. Oxhive has to run as the same user on every node that shares a location")),
-                None => return no(format!("Disk {i} does not answer")),
+                Some(Ok(false)) => return Err((format!("Disk {i} depends on another one"), true)),
+                Some(Err(e)) => {
+                    let lasts = e.kind() == std::io::ErrorKind::PermissionDenied;
+                    return Err((format!("Disk {i} cannot be opened to write: {e}. Oxhive has to run as the same user on every node that shares a location"), lasts));
+                }
+                None => return Err((format!("Disk {i} does not answer"), false)),
             }
         }
         Ok(())
@@ -326,7 +406,12 @@ impl Manager {
         if let Some((_, mac)) = self.address_clash(vm) {
             return Err(Error::conflict(format!("Another running machine has the same network address, {mac}")));
         }
-        self.drives(vm).await.map(|_| ())
+        Ok(())
+    }
+
+    /// What tells the other nodes that they have to look at this machine again. Empty if it is not known.
+    pub(super) fn seen_of(&self, e: &Entry) -> String {
+        e.ha.seen.lock().unwrap().clone()
     }
 
     /// Makes the machine of another node this one's. The order that it is to start here is already
@@ -364,7 +449,7 @@ impl Manager {
         Ok(e)
     }
 
-    async fn write_ours(&self, site: &Arc<Site>, vm: &Vm, mut copy: Copy, vars: Option<Vec<u8>>) -> Result<()> {
+    async fn write_ours(&self, site: &Arc<Site>, vm: &Vm, mut copy: Copy, vars: Option<Vec<u8>>) -> Result<String> {
         self.free_in(site).await?;
         copy.owner = self.storage.server().into();
         copy.owner_name = System::host_name().unwrap_or_else(|| "another node".into());
@@ -382,9 +467,12 @@ impl Manager {
         if copy.withdrawn.is_none() {
             copy.vm = Some(vm.clone());
         }
+        // Neither its epoch nor its UEFI variables, which change at each start: they are for whoever starts it.
+        let seen: String = Sha256::digest(serde_json::to_vec(&Copy { epoch: 0, vars: None, ..copy.clone() }).unwrap_or_default()).iter().take(12).map(|b| format!("{b:02x}")).collect();
         let (dir, server) = (folder(site, vm.id, vm.identity.as_deref().unwrap_or_default()), self.storage.server().to_string());
         let done = aside(LIMIT, move || write_copy(&dir, &copy, vars.as_deref(), &server)).await;
-        done.ok_or_else(|| Error::conflict(format!("{} does not answer", storage::capital(&site.words()))))?.map_err(|e| Error::conflict(format!("Its shared configuration could not be written: {e:#}")))
+        done.ok_or_else(|| Error::conflict(format!("{} does not answer", storage::capital(&site.words()))))?.map_err(|e| Error::conflict(format!("Its shared configuration could not be written: {e:#}")))?;
+        Ok(seen)
     }
 
     /// Leaves in the shared location what another node needs, or word that none may start it.
@@ -404,8 +492,9 @@ impl Manager {
         if r.shared.as_deref() != Some(site.mark()) {
             self.ha.save(vm.id, Record { shared: Some(site.mark().into()), ..r })?;
         }
-        self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, ..Default::default() }, vars).await?;
+        let seen = self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, ..Default::default() }, vars).await?;
         *last = Some(self.stamp(&vm, epoch));
+        *e.ha.seen.lock().unwrap() = seen;
         Ok(())
     }
 
@@ -451,7 +540,8 @@ impl Manager {
             (_, Some(trouble)) => return Err(Error::conflict(storage::capital(&trouble))),
             _ => {
                 let why = "it is not protected there now, or its disks are not shared".to_string();
-                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), ..Default::default() }, None).await?;
+                let seen = self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), ..Default::default() }, None).await?;
+                *e.ha.seen.lock().unwrap() = seen;
             }
         }
         let r = self.record_of(e);
