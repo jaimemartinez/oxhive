@@ -72,6 +72,26 @@ the node died, the result is shown as unknown.
 | Before something that would be refused | Yes: if the power fails, it is there |
 | Everything else, and all the results | No: written at once and on disk within about a second |
 
+If the drive gives an error, the system may drop what it had not written yet, and go on showing it. So the server keeps what the
+drive has not confirmed, and writes it again in its place when it can, never over something else. If the server also dies before that, those
+records are lost: they are of the last second, or of actions that were refused.
+
+### If its drive stopped answering
+
+With room again, or after errors that pass, the log goes on by itself. After a drive that stopped answering it does not: the system closes
+the file system, and it stays closed even if the drive is well again, until somebody mounts it again.
+
+1. See which drive it is and what it says: `findmnt -T /var/lib/oxhive/audit` and `journalctl -k`. If it keeps failing, copy what you can
+   from it before anything else, and replace it.
+2. If it is the drive of the system, shut down the machines you can and restart the node.
+3. If it is another one, shut down the machines with something on it and stop Oxhive (`systemctl stop oxhive`): `umount` refuses while
+   something is open there. Then unmount it, check it with `e2fsck -f` (for ext4) on the device that `findmnt` said, and mount it again.
+   Never check it while it is mounted. Start Oxhive.
+4. Look at the chain with `oxhive-vm audit verify`.
+
+If Oxhive was not stopped, it goes on by itself once the folder is back, and writes what the drive had not confirmed. If it was, those
+records are lost: see above which they can be.
+
 ## Files
 
 In `audit` in the data folder, one record per line, never rewritten. Up to 64 MiB in 8 parts: when
