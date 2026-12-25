@@ -63,7 +63,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |
 | Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Done |
 | Compute | Guest agent | Shutdown, restart, addresses, clock after a pause, released space, and backups and snapshots with the file systems at rest. Nothing depends on it: what it says is limited, checked and shown as text | 4 | Done with Ubuntu 24.04 on KVM; not tested with Windows guests |
-| Compute | Hot changes and GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
+| Compute | Changes while it runs | Disc, network cards, disks, more processors and memory, saying first what waits for the next start and why ([how](RUNNING.md)) | 5 | Done; processors and memory only on Linux nodes |
+| Compute | GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
 | Compute | Confinement of each QEMU | Landlock and seccomp, with the level of each machine in sight ([how](CONFINEMENT.md)) | 4 | Done on Linux; tested on Ubuntu 24.04 with KVM |
 | Compute | Linux containers | Separate module (`oxhive-box`), always unprivileged, systems and OCI images. See [CONTAINERS.md](CONTAINERS.md) | 5 | Working, not yet tried in production |
 | Storage | Disks and snapshots | qcow2; running or stopped, all disks at the same instant | 1 | Done |
@@ -89,8 +90,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Protection | Rules and dates for the backups | By day, week, month and year, for all or for one machine, with a preview; protected until a date that nobody can bring forward, except whoever can write in the folder ([how](PROTECTION.md)) | 4 | Done |
 | Protection | Files inside a backup, restoring over the machine, starting from a backup | Nothing is mounted. What the machine had is kept until somebody decides, and it waits if the repository goes away ([how](PROTECTION.md)) | 4 | Done; not yet tried with a real guest |
 | Protection | Clean room | Says since when the backups look encrypted, and what was not looked at. The chosen one starts without network until a person connects it ([how](PROTECTION.md#clean-room)) | 4 | Done; not yet tried with real ransomware |
-| Protection | Backups in S3 or on another server | Encrypted before leaving, with keys that cannot delete ([how](PROTECTION.md#copies-far-away)) | 6 | In progress: written, not yet tried |
-| Protection | Replication to another site and recovery plans | The maximum loss is declared and measured. Rehearsed without touching production, and never two on the network without a person saying that the other is off ([how](PROTECTION.md#machines-copied-to-another-site)) | 6 | In progress: written, not yet tried |
+| Protection | Backups in S3 or on another server | Encrypted before leaving, with keys that cannot delete ([how](PROTECTION.md#copies-far-away)) | 6 | Working. Tried with cuts, another Oxhive server, MinIO, SeaweedFS and Garage; not yet with a provider on the internet |
+| Protection | Replication to another site and recovery plans | The maximum loss is declared and measured. Rehearsed without touching production, and never two on the network without a person saying that the other is off ([how](PROTECTION.md#machines-copied-to-another-site)) | 6 | Working. Tried with cuts at each step between two servers of one machine; not yet between two real sites |
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place; a route without a declared permission is refused | 5 | Done |
 | Administration | Built-in HTTPS | Remote access without a separate proxy; own certificate, reloaded when it changes, or a self-signed one that renews itself | 5 | Done |
 | Administration | Certificates from an authority (ACME) | Asked for and renewed without a restart; whatever fails, the one there was stays; no authority is asked without its address and its terms accepted; a page says when it renews and why it failed ([how](CERTIFICATES.md)) | 3 | In progress: tested with an authority made for the tests and with Pebble, not yet with a public one |
@@ -131,7 +132,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 2 | Snapshots with memory, and suspending to disk | One action, with the disks at the same instant |
 | 2 | Snapshots on a schedule | With the same policy as backups, and never forgotten until the drive is full |
 | 3 | Automatic balancing, machines together or apart, nodes switched off when they are not needed | It explains each move, does not go back and forth, and never lowers the protection of a machine |
-| 3 | Bond of the card through which the node is managed, [load balancer and remote access by VPN](NETWORKS-ACCESS.md) (designed) | A change that cuts the way to the node undoes itself |
+| 3 | Bond of the card through which the node is managed, [remote access by VPN](NETWORKS-ACCESS.md) (written) and load balancer (designed) | A change that cuts the way to the node undoes itself |
 | 3 | Network drives, iSCSI and NVMe over TCP connected from the page; encryption of disks; images and templates shared by all nodes; an ISO image from its address | An image is checked against its published sum. The key never lies beside the disk |
 | 3 | LDAP and Active Directory, passkeys, roles of one's own, groups and tags, quotas and self-service, scheduled actions, certificates from ACME | Permissions can be asked "why can this person do this?" |
 | 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place | Node by node, stopping by itself at the first problem |

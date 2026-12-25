@@ -89,6 +89,14 @@ impl Keys {
         Ok(read.1.clone())
     }
 
+    /// What was arriving when another process of this program ended. Only one has the folder.
+    pub fn tidy(&self) -> Result<()> {
+        for k in self.all()? {
+            self.shelf(&k).tidy()?;
+        }
+        Ok(())
+    }
+
     pub fn find(&self, key: &str) -> Option<Key> {
         self.all().inspect_err(|e| eprintln!("Error: {e:#}")).ok()?.into_iter().find(|k| k.key == key)
     }

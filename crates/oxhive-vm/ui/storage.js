@@ -40,7 +40,7 @@ export function storageSigns(N) {
 const where = (d) => d.place?.location ?? "";
 /** For a machine that QEMU paused because its disk could not be written. */
 export function cure(v) {
-  const i = Number(/disk (\d+)/.exec(v.problem)?.[1] ?? 0), disk = v.disks[i];
+  const n = Number(/disk (\d+)/.exec(v.problem)?.[1] ?? 0), i = v.numbers ? v.numbers.indexOf(n) : n, disk = v.disks[i];
   if (!disk || !/space/i.test(v.problem) || !limitTo(v.home.limit, () => everywhere("administrator", "storage-manage"))) return null;
   return v.home.storage.some((l) => l.ready && (l.name ?? "") !== where(disk) && l.free > disk.size_gib * 2 ** 30) ? { label: "Move the disk…", run: () => attempt(moveDisk(v, i)) } : { label: "Free space…", run: () => freeSpace(v.home, disk.place?.location ?? null) };
 }
@@ -89,15 +89,15 @@ export const canMove = (N) => N.storage.length > 1;
 export async function moveDisk(vm, i) {
   const N = vm.home;
   await readyStorage(N);
-  const from = where(vm.disks[i]);
+  const from = where(vm.disks[i]), n = vm.numbers?.[i] ?? i;
   const choice = locationField(N, N.storage.map((l) => l.name ?? "").find((n) => n !== from), { label: "Move to" });
   choice.querySelector(`option[value="${CSS.escape(from)}"]`)?.remove();
-  openDialog(`Move disk ${i} of ${vm.settings.name}`, [
+  openDialog(`Move disk ${n} of ${vm.settings.name}`, [
     choice,
     h("p", { class: "muted" }, vm.status === "stopped" ? "The copy is read back and compared before the original is deleted. The machine cannot start meanwhile."
       : "The machine goes on running. The original is deleted once the machine uses the new disk. Disks with snapshots can only be moved with the machine stopped."),
   // Without waiting for it: the progress is on the page.
-  ], "Move", (f) => { attempt(run(`${vm.url}/disks/${i}/move`, { method: "POST", body: { location: readLocation(f) } })); });
+  ], "Move", (f) => { attempt(run(`${vm.url}/disks/${n}/move`, { method: "POST", body: { location: readLocation(f) } })); });
 }
 
 const share = (p) => (p.total ? Math.min(99, (p.done / p.total) * 100) : 0);

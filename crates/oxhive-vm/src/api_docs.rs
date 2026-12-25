@@ -17,6 +17,8 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /me", "Who is asking, and what they may do"),
     ("POST /account/second-factor", "Ask for a passkey, to use it in the place of a code. Null if none works at this address"),
     ("GET /account/passkeys", "Your passkeys, and whether they can be used at this address"),
+    ("GET /account/devices", "Your devices for remote access, and the machines that they reach. Without their private keys, which this server never has"),
+    ("GET /vpn", "The devices of everybody, the settings of remote access, and what is open to it"),
     ("GET /account/tokens", "The API tokens of whoever asks, without their secrets"),
     ("GET /account/sign-ins", "The recent sign-ins of whoever asks"),
     ("GET /audit", "The audit log, from new to old, by pages"),
@@ -76,6 +78,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("PUT /vms/{id}/snapshot-rule", "Give the machine a rule of its own, or none to follow the general one"),
     ("POST /vms/{id}/snapshot-rule/preview", "The same for one machine"),
     ("GET /vms/{id}/screen", "What the machine has on screen, as a PNG image"),
+    ("POST /vms/{id}/changes/check", "What would change now with those settings, and what would wait for the next start and why"),
     ("POST /vms/{id}/migrate/check", "Whether the machine could move to another node, and what is against it"),
     ("GET /nodes", "The paired nodes and the migrations"),
     ("GET /fleet", "What is known now of the paired nodes, without waiting for them"),
@@ -141,7 +144,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Capacity and costs", &["/advice"]),
     ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
     ("Audit", &["/audit"]),
-    ("Users and accounts", &["/me", "/logout", "/account", "/users", "/access", "/projects", "/oidc", "/directory"]),
+    ("Users and accounts", &["/me", "/logout", "/account", "/vpn", "/users", "/access", "/projects", "/oidc", "/directory"]),
 ];
 
 const INTRO: &str = r##"# API
@@ -364,7 +367,7 @@ impl Code {
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
         for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

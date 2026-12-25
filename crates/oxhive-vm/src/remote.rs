@@ -855,6 +855,26 @@ struct MachineShape {
     disk_move: Option<ProgressShape>,
     problem: Option<String>,
     agent: Option<GuestShape>,
+    // Not from an older one.
+    numbers: Option<Vec<u32>>,
+    changes: Option<Vec<String>>,
+    detached: Option<Vec<DetachedShape>>,
+    unsettled: Option<UnsettledShape>,
+}
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct DetachedShape {
+    disk: DiskShape,
+    since: u64,
+}
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct UnsettledShape {
+    leaving: Vec<String>,
+    absent: Vec<String>,
+    disc_held: bool,
+    memory_mib: Option<u64>,
+    cores: Option<u32>,
 }
 /// What the guest says may be anything, but it has to be this.
 #[derive(Deserialize)]
@@ -876,6 +896,7 @@ struct AddressShape {
 #[allow(dead_code)]
 struct DiskShape {
     size_gib: u64,
+    number: Option<u32>,
     place: Option<PlaceShape>,
 }
 #[derive(Deserialize)]

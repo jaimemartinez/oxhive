@@ -80,7 +80,9 @@ impl Manager {
     fn rule(&self, vm: &Vm, weight: u32) -> Rule {
         let s = &vm.settings;
         let translated = self.accel_of(s).first().is_none_or(|a| a != "kvm") || !Path::new("/dev/kvm").exists();
-        Rule { weight, cpu_limit: s.resources.unwrap_or_default().cpu_limit, ceiling: Some(ceiling(s.memory_mib, translated)) }
+        // What it is about to be given counts before it takes it.
+        let memory = vm.next.as_ref().map_or(0, |n| n.memory_mib).max(s.memory_mib);
+        Rule { weight, cpu_limit: s.resources.unwrap_or_default().cpu_limit, ceiling: Some(ceiling(memory, translated)) }
     }
 
     /// The place where a machine about to start has to be from the beginning, so that all the memory that
@@ -145,11 +147,11 @@ impl Manager {
             if let Ok(g) = found {
                 let rule = self.rule(vm, each[&vm.id]);
                 match self.keep_in(g, vm.id, *pid, rule) {
-                    Ok(capped) => {
+                    Ok(ceiling) => {
                         let least = f64::from(rule.weight) / all * cores * 100.0;
                         s.least = Some(least.min(f64::from(vm.settings.cores) * 100.0).min(r.cpu_limit.map_or(f64::MAX, f64::from)).round() as u32);
-                        s.ceiling = rule.ceiling.filter(|_| capped);
-                        if !capped {
+                        s.ceiling = ceiling;
+                        if ceiling.is_none() {
                             s.missing.push("Its memory: it was already running when its limits came, so they count from its next start".into());
                         }
                     }
@@ -180,17 +182,16 @@ impl Manager {
         }
     }
 
-    /// Returns whether its memory is limited.
-    fn keep_in(&self, g: &Groups, id: u32, pid: u32, mut rule: Rule) -> std::io::Result<bool> {
+    /// Returns the ceiling of its memory, if it has one.
+    fn keep_in(&self, g: &Groups, id: u32, pid: u32, mut rule: Rule) -> std::io::Result<Option<u64>> {
         if !g.holds(id, pid) {
             g.bring(id, pid)?;
         }
-        let capped = g.is_capped(id);
-        if !capped {
-            rule.ceiling = None;
-        }
+        // It only goes up while it runs: a guest that was asked for memory back may take long to give it, and
+        // with less than what it still has it would be ended.
+        rule.ceiling = g.ceiling(id).map(|now| now.max(rule.ceiling.unwrap_or(0)));
         g.apply(id, &rule)?;
-        Ok(capped)
+        Ok(rule.ceiling)
     }
 
     pub async fn follow_shares(self: Arc<Self>) {

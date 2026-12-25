@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Wanted {
+pub(crate) enum Wanted {
     /// A socket where the program waits for others.
     Listen(PathBuf),
     Connect(PathBuf),

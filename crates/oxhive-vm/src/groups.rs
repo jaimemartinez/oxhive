@@ -145,9 +145,9 @@ impl Groups {
         set(&self.of(id).join("cgroup.procs"), &pid.to_string())
     }
 
-    /// Whether its memory is counted, and so limited.
-    pub fn is_capped(&self, id: u32) -> bool {
-        get(&self.of(id).join("memory.max")).is_ok_and(|t| t != "max")
+    /// In bytes. None if its memory is not counted, and so not limited.
+    pub fn ceiling(&self, id: u32) -> Option<u64> {
+        get(&self.of(id).join("memory.max")).ok()?.parse().ok()
     }
 
     /// Only writes what is different.

@@ -47,8 +47,8 @@ gives up what follows and then becomes the program, with the same process number
 
 What a program would need sockets for is opened by somebody else and handed over: at the start, by the
 launcher (control, TPM, network interfaces, the backup that a machine runs from); later, by the server, through the control socket
-(sharing disks for a backup, copying disks and memory to another node, and the new file when a disk is
-moved to another location). So a running QEMU never needs permission to connect to anything, and it cannot take the interface or the control socket of another
+(sharing disks for a backup, copying disks and memory to another node, the new file when a disk is
+moved to another location, and the disk, disc or network interface that is added while it runs; see [RUNNING.md](RUNNING.md)). So a running QEMU never needs permission to connect to anything, and it cannot take the interface or the control socket of another
 machine. Files that appear while it runs go in `aside`, which the server fills and empties.
 
 A machine that runs from its backup while its disks arrive cannot connect a second time to what reads

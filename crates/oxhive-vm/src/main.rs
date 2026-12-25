@@ -394,6 +394,7 @@ async fn serve(cli: Cli) -> Result<()> {
             let auth = Arc::new(auth);
             tokio::spawn(auth.clone().follow_directory(audit.clone()));
             let parts = api::App { manager: manager.clone(), tasks: tasks.clone(), auth, modules: Arc::new(modules) };
+            tokio::spawn(oxhive_vm::vpn_api::keep(parts.clone()));
             let app = api::router(parts.clone());
             let secure = https.map(|addr| {
                 let mut names = https_name;

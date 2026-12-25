@@ -72,6 +72,11 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/disks` | Add a disk to machine `id` | Administrator of the machine | [NewDisk](#newdisk) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/resize` | Grow disk `index` of machine `id` | Administrator of the machine | [Resize](#resize) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/move` | Move disk `index` of machine `id` to another location | Administrator of the machine | [Move](#move) | `202`, a task |
+| `POST /vms/{id}/disks/{index}/detach` | Detach disk `index` of machine `id` | Administrator of the machine | [Detach](#detach) | `202`, a task |
+| `POST /vms/{id}/detached/{index}/attach` | Attach the detached disk `index` of machine `id` | Administrator of the machine | [Attach](#attach) | `202`, a task |
+| `DELETE /vms/{id}/detached/{index}` | Delete the detached disk `index` of machine `id` | Administrator of the machine |  | `202`, a task |
+| `POST /vms/{id}/changes/check` | What would change now with those settings, and what would wait for the next start and why | Administrator of the machine | [Settings](#settings) | `200` |
+| `PUT /vms/{id}/disc` | Change the disc of machine `id` | Administrator of the machine | [Disc](#disc) | `202`, a task |
 | `POST /vms/{id}/move/cancel` | Cancel moving a disk of machine `id` | Administrator of the machine |  | `204` |
 | `GET /vms/{id}/snapshots` | The snapshots of a machine. `automatic` are those made by a rule, which deletes them | Viewer of the machine |  | `200` |
 | `GET /snapshot-rule` | When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted | Viewer, with what they see |  | `200` |
@@ -231,7 +236,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 
 | Route | | Needs | Sends | Answers |
 |---|---|---|---|---|
-| `GET /node` | The node: system, load, memory and what it supports. `nfs` is who it is for NFS servers: its host name and, in `own`, another name if it has one. It is null if it has not used NFS | Viewer, with what they see |  | `200` |
+| `GET /node` | The node: system, load, memory and what it supports | Viewer, with what they see |  | `200` |
 | `GET /history` | Processor and memory of the node and of each machine in the last 10 minutes, in percent | Viewer, with what they see |  | `200` |
 | `GET /metrics` | What is known now of the node and the machines, in the text format of Prometheus | Viewer, with what they see |  | `200`, text |
 | `GET /node/metrics` | The use of the node over a time: average and highest of each point, null if it was not measured | Viewer of all | `?` [Range](#range) | `200` |
@@ -325,6 +330,9 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /account/passkeys` | Start adding a passkey | Only from the browser | [Proof](#proof) | `200` |
 | `PUT /account/passkeys` | Add the passkey `name` | Only from the browser | [NewPasskey](#newpasskey) | `204` |
 | `DELETE /account/passkeys/{passkey}` | Remove the passkey `name` | Only from the browser | [Proof](#proof) | `204` |
+| `GET /account/devices` | Your devices for remote access, and the machines that they reach. Without their private keys, which this server never has | Only from the browser |  | `200` |
+| `POST /account/devices` | Add the device `name` for remote access | Only from the browser | [NewDevice](#newdevice) | `200` |
+| `DELETE /account/devices/{device}` | Remove the device `name` from remote access | Only from the browser |  | `200` |
 | `GET /account/tokens` | The API tokens of whoever asks, without their secrets | Only from the browser |  | `200` |
 | `POST /account/tokens` | Create the API token `name` | Only from the browser | [NewToken](#newtoken) | `200` |
 | `DELETE /account/tokens/{token}` | Revoke the API token `name` | Only from the browser |  | `204` |
@@ -337,6 +345,9 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /users/{name}` | Delete user `name` | Administrator, only from the browser |  | `204` |
 | `DELETE /users/{name}/totp` | Turn off the second factor of `name` | Administrator, only from the browser |  | `204` |
 | `DELETE /users/{name}/company` | Unlink user `name` from the company account | Administrator, only from the browser |  | `204` |
+| `GET /vpn` | The devices of everybody, the settings of remote access, and what is open to it | Administrator, only from the browser |  | `200` |
+| `PUT /vpn/settings` | Change the settings of remote access | Administrator, only from the browser | [RemoteAccess](#remoteaccess) | `200` |
+| `DELETE /vpn/{user}/{device}` | Cut the device `name` of `user` | Administrator, only from the browser |  | `200` |
 | `GET /access` | The roles, the groups, what is given to each person and the machines that each tag gives access to | Administrator, only from the browser |  | `200` |
 | `PUT /access/roles/{name}` | Change the role `name` | Administrator, only from the browser | [NewRole](#newrole) | `204` |
 | `DELETE /access/roles/{name}` | Delete the role `name` | Administrator, only from the browser |  | `204` |
@@ -406,6 +417,12 @@ What the browser gives when a passkey is used. Everything in base64url.
 | `authenticator_data` | text | Required. |
 | `signature` | text | Required. |
 | `user_handle` | text or null | What the device calls the user, if it says it. |
+
+### Attach
+
+| Field | Type | |
+|---|---|---|
+| `to` | number or null | Another machine of this node. Without it, the one it was in. |
 
 ### Autostart
 
@@ -568,6 +585,12 @@ Where to copy the backups, as somebody writes it.
 | `opens` | text or null | Passphrase or recovery key of the repository that is already there. |
 | `keep` | [Keep](#keep) or null | How many copies stay of what is deleted here; null keeps all of them. |
 
+### Detach
+
+| Field | Type | |
+|---|---|---|
+| `sure` | yes or no | Even if the system of the machine says that it is using it. |
+
 ### DirectoryKind
 
 - `active`: Active Directory, or Samba in its place.
@@ -600,6 +623,13 @@ What to try, before saving it.
 |---|---|---|
 | `settings` | [DirectorySettings](#directorysettings) | Required. |
 | `person` | text | Somebody to look for, without their password. |
+
+### Disc
+
+| Field | Type | |
+|---|---|---|
+| `iso` | text or null | Required. Null to leave the drive empty. |
+| `force` | yes or no | Take out the one there is even if the system of the machine is using it. |
 
 ### Disks
 
@@ -830,6 +860,14 @@ With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may
 |---|---|---|
 | `settings` | [BoxSettings](#boxsettings) | Required. |
 | `image` | text | Required. Name or checksum of an image that is already on the node. |
+
+### NewDevice
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `key` | text | Required. Its public key, in base64. The private one stays on the device. |
+| `proof` | [Proof](#proof) | Not asked of whoever signs in with a company account: they must have signed in within the last 15 minutes. |
 
 ### NewDisk
 
@@ -1102,6 +1140,7 @@ One thing that a role may include.
 
 - `vm-view`
 - `vm-console`
+- `vm-reach`
 - `vm-terminal`
 - `vm-power`
 - `vm-snapshot`
@@ -1261,6 +1300,15 @@ Over the machine that it was made from.
 | Field | Type | |
 |---|---|---|
 | `range` | text | Required. `hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now. |
+
+### RemoteAccess
+
+| Field | Type | |
+|---|---|---|
+| `on` | yes or no | Required. |
+| `address` | text | Required. Where the devices find this node from outside: a name or an address. |
+| `port` | number | Required. UDP. The same number has to arrive here through the router, if there is one. |
+| `range` | text | Required. Addresses of the devices, which only they use. |
 
 ### ReplicaRule
 
@@ -1542,12 +1590,13 @@ What system it carries, as far as its virtual processor has to know.
 ### UpdateAt
 
 - `next-start`
+- `now`
 
 ### UpdateWhen
 
 | Field | Type | |
 |---|---|---|
-| `at` | [UpdateAt](#updateat) or null | `next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. |
+| `at` | [UpdateAt](#updateat) or null | `next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. `now` changes at once what can be, and only what is left waits: `POST /vms/{id}/changes/check` says which is which. |
 
 ### UsageRange
 
