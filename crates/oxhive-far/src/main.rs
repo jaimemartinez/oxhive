@@ -32,6 +32,9 @@ enum What {
         /// Name or address by which the other servers find this one. It goes in the certificate
         #[arg(long = "name")]
         names: Vec<String>,
+        /// Shut down when standard input closes
+        #[arg(long)]
+        supervised: bool,
     },
     /// Makes a key and shows, once, what has to be written in the other server
     AddKey {
@@ -84,16 +87,27 @@ async fn when_needed(dir: &Path) -> Result<()> {
     }
 }
 
+/// In its own thread: a pending stdin read must not hold up the runtime shutdown.
+async fn stdin_closed() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        drop(tx);
+    });
+    let _ = rx.await;
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let keys = Keys::open(&cli.dir)?;
     match cli.what {
-        What::Serve { when_needed: true, .. } => tokio::select! {
+        What::Serve { when_needed: true, supervised, .. } => tokio::select! {
             r = when_needed(&cli.dir) => r,
             _ = tokio::signal::ctrl_c() => Ok(()),
+            _ = stdin_closed(), if supervised => Ok(()),
         },
-        What::Serve { listen, plain_http, names, .. } => {
+        What::Serve { listen, plain_http, names, supervised, .. } => {
             if !plain_http {
                 ensure!(cli.dir.join("certificate.pem").exists() || !names.is_empty(), "say with --name how the other servers find this one, or use --plain-http behind something with HTTPS");
                 tls::certificate(&cli.dir, &names)?;
@@ -103,6 +117,7 @@ async fn main() -> Result<()> {
             tokio::select! {
                 r = tls::serve(l, Far::new(keys), (!plain_http).then_some(&*cli.dir)) => r,
                 _ = tokio::signal::ctrl_c() => Ok(()),
+                _ = stdin_closed(), if supervised => Ok(()),
             }
         }
         What::AddKey { bucket, may, most_gib, name, port } => {

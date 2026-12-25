@@ -43,6 +43,9 @@ jobs:
       # Some tests start the programs themselves, which `--lib` alone does not build.
       - if: matrix.name == 'manager'
         run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
+      # The supervisor starts every module of the package.
+      - if: matrix.name == 'modules'
+        run: cargo build --locked --workspace --bins
       - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
       - name: Real network traffic in namespaces
         if: matrix.name == 'modules'
