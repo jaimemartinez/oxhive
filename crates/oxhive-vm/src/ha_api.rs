@@ -158,15 +158,16 @@ fn access(app: &App) -> Option<anyhow::Result<(SocketAddr, String)>> {
     })())
 }
 
+pub async fn state(app: &App) -> Value {
+    match access(app) {
+        None => json!({ "state": "absent" }),
+        Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
+        Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/ha", &token, "", Duration::from_secs(2)).await),
+    }
+}
+
 async fn status(State(app): State<App>) -> Json<Value> {
-    let ha = async {
-        match access(&app) {
-            None => json!({ "state": "absent" }),
-            Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
-            Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/ha", &token, "", Duration::from_secs(2)).await),
-        }
-    };
-    let (ha, here) = tokio::join!(ha, app.manager.sharing());
+    let (ha, here) = tokio::join!(state(&app), app.manager.sharing());
     let missing = if guard::available() { Value::Null } else { json!(guard::MISSING) };
     let containers: Vec<_> = app.manager.running_boxes().into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
     Json(json!({ "ha": ha, "here": here, "missing": missing, "containers": containers }))

@@ -55,6 +55,20 @@ pub struct Given {
 
 const ABSENT: &str = "The network module (oxhive-net) is not running on this node";
 
+/// Why systemd skips its unit, which has a condition and so does not fail: it is on, and what it needs is not there.
+fn skipped(root: &std::path::Path) -> bool {
+    let nft = std::fs::metadata(root.join("usr/sbin/nft"));
+    #[cfg(unix)]
+    let runs = nft.is_ok_and(|m| m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
+    #[cfg(not(unix))]
+    let runs = nft.is_ok();
+    !runs && root.join("etc/systemd/system/multi-user.target.wants/oxhive-net.service").symlink_metadata().is_ok()
+}
+
+fn absent() -> String {
+    if skipped(std::path::Path::new("/")) { format!("{ABSENT}: it needs the package nftables, which is not installed") } else { ABSENT.into() }
+}
+
 fn unavailable(m: impl Into<String>) -> Error {
     Error { status: StatusCode::SERVICE_UNAVAILABLE, message: m.into() }
 }
@@ -83,7 +97,7 @@ impl Net {
         let body = if body.is_null() { String::new() } else { body.to_string() };
         let (status, reply) = self.exchange(method, path, &body, Duration::from_secs(limit)).await.map_err(|e| {
             if cannot_connect(&e) {
-                unavailable(ABSENT)
+                unavailable(absent())
             } else {
                 unavailable(format!("The network module (oxhive-net) is not answering: {e:#}"))
             }
@@ -101,7 +115,7 @@ impl Net {
     async fn state(&self) -> Value {
         match self.call("GET", "/v1/vm/state", &Value::Null, 15).await {
             Ok(data) => json!({ "state": "ok", "data": data }),
-            Err(e) if e.message == ABSENT => json!({ "state": "absent" }),
+            Err(e) if e.message.starts_with(ABSENT) => json!({ "state": "absent", "skipped": e.message != ABSENT }),
             Err(e) => json!({ "state": "error", "message": e.message }),
         }
     }
@@ -113,15 +127,22 @@ fn net(app: &App) -> Result<Net> {
     app.manager.net().ok_or_else(|| unavailable("The network module is not configured on this node"))
 }
 
+/// The services of several machines that this node gives, by name. None if it cannot be known.
+pub async fn given(app: &App) -> Option<Vec<String>> {
+    let Some(net) = app.manager.net() else { return Some(vec![]) };
+    let all = net.call("GET", "/v1/vm/fronts", &Value::Null, 5).await.ok()?;
+    Some(all["fronts"].as_array()?.iter().filter_map(|f| f["name"].as_str().map(String::from)).collect())
+}
+
 /// Fixing addresses and turning protections off affects the other machines of the network, so
-/// having only some machines is not enough: what there was may only be kept, and a new one had nothing.
-pub fn check_protection(before: Option<&Settings>, after: &Settings) -> Result<()> {
+/// having only some machines is not enough: what there was may only be kept.
+pub fn check_protection(before: &Settings, after: &Settings) -> Result<()> {
     if me().access.may(VmConfigure, What::Node) {
         return Ok(());
     }
     let special = |n: &Network| matches!(n, Network::Named { addresses, any_address, dhcp_server, .. } if !addresses.is_empty() || *any_address || *dhcp_server);
     let new = after.networks.iter().map(|c| &c.network).filter(|n| special(n));
-    if new.into_iter().all(|n| before.is_some_and(|b| b.networks.iter().any(|c| c.network == *n))) {
+    if new.into_iter().all(|n| before.networks.iter().any(|c| c.network == *n)) {
         return Ok(());
     }
     let message = "Only an administrator of the whole node can fix addresses or turn off the protection of a card".into();
@@ -221,6 +242,11 @@ pub async fn talks(State(app): State<App>) -> Result<Json<Value>> {
     net(&app)?.call("GET", "/v1/vm/talks", &Value::Null, 30).await.map(Json)
 }
 
+/// Services that several machines give together, and how each of those machines is.
+pub async fn services(State(app): State<App>) -> Result<Json<Value>> {
+    net(&app)?.call("GET", "/v1/vm/fronts", &Value::Null, 15).await.map(Json)
+}
+
 // ---- Networks between nodes ----
 
 pub async fn shared(State(app): State<App>) -> Json<Value> {
@@ -263,4 +289,29 @@ pub struct Choice {
 
 pub async fn resolve_shared(State(app): State<App>, Path(id): Path<String>, Json(c): Json<Choice>) -> Accepted {
     app.run("choose a version of a network between nodes", None, |m| async move { m.resolve_shared(&id, &c.revision, &c.node, c.ours) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_service_that_systemd_skips_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("oxhive-skipped-{}", crate::auth::random_hex(6).unwrap()));
+        let (wants, sbin) = (root.join("etc/systemd/system/multi-user.target.wants"), root.join("usr/sbin"));
+        std::fs::create_dir_all(&wants).unwrap();
+        std::fs::create_dir_all(&sbin).unwrap();
+        // Nobody turned it on: that is another thing to say.
+        assert!(!skipped(&root));
+        std::os::unix::fs::symlink("/usr/lib/systemd/system/oxhive-net.service", wants.join("oxhive-net.service")).unwrap();
+        assert!(skipped(&root));
+        std::fs::write(sbin.join("nft"), "").unwrap();
+        std::fs::set_permissions(sbin.join("nft"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(skipped(&root));
+        std::fs::set_permissions(sbin.join("nft"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!skipped(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

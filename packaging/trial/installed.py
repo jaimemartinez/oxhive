@@ -6,7 +6,7 @@
 Only for a computer that is thrown away after: it leaves nothing, but it makes a machine and deletes it."""
 import http.client, json, os, re, subprocess, sys, time
 
-UNITS = ["oxhive.service", "oxhive-node.service", "oxhive-shares.service", "oxhive-update.service", "oxhive-machines.service"]
+UNITS = ["oxhive.service", "oxhive-keeper.service", "oxhive-node.service", "oxhive-shares.service", "oxhive-update.service", "oxhive-machines.service"]
 failed = []
 
 

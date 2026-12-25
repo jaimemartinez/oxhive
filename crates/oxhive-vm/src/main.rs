@@ -104,12 +104,12 @@ enum Cmd {
         /// Where oxhive-shares serves the VM manager: connecting network drives
         #[arg(long, env = "OXHIVE_SHARES", default_value = "/run/oxhive-shares/vm.sock")]
         shares: PathBuf,
-        /// Where oxhive-folders serves the VM manager, for folders of the node inside the machines
-        #[arg(long, env = "OXHIVE_FOLDERS", default_value = "/run/oxhive-folders/vm.sock")]
-        folders: PathBuf,
         /// Where oxhive-node serves the VM manager: the health of the drives and the messages of the services
         #[arg(long, env = "OXHIVE_NODE_SERVICE", default_value = "/run/oxhive-node/vm.sock")]
         node_service: PathBuf,
+        /// Where oxhive-keeper serves the VM manager: how the node is set up, and its repairs
+        #[arg(long, env = "OXHIVE_KEEPER", default_value = "/run/oxhive-keeper/vm.sock")]
+        keeper: PathBuf,
         /// Where oxhive-update serves the VM manager: changing the version of Oxhive
         #[arg(long, env = "OXHIVE_UPDATE_SERVICE", default_value = "/run/oxhive-update/vm.sock")]
         update_service: PathBuf,
@@ -343,7 +343,7 @@ async fn serve(cli: Cli) -> Result<()> {
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, shares, folders, node_service, update_service, boxes, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, shares, node_service, keeper, update_service, boxes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             let authority = https_acme.map(|a| tls::acme::Authority::new(&a, https_acme_agree, https_acme_mail, https_acme_ca.as_deref(), https_acme_http, &https_name)).transpose()?;
@@ -365,8 +365,8 @@ async fn serve(cli: Cli) -> Result<()> {
             });
             manager.use_volumes(volumes);
             manager.use_shares(shares);
-            manager.use_folders(folders);
             manager.use_node_service(node_service);
+            manager.use_keeper(keeper);
             manager.use_update_service(update_service);
             manager.use_boxes(boxes);
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
@@ -392,6 +392,7 @@ async fn serve(cli: Cli) -> Result<()> {
             let watch = tokio::spawn(manager.clone().watch_storage());
             manager.follow_downloads(&tasks);
             tokio::spawn(manager.clone().follow_drives());
+            tokio::spawn(manager.clone().follow_setup());
             tokio::spawn(manager.clone().keep_copies(tasks.clone()));
             tokio::spawn(manager.clone().keep_replicas());
             tokio::spawn(manager.clone().follow_site());
@@ -443,7 +444,8 @@ async fn serve(cli: Cli) -> Result<()> {
             });
             // The proxy speaks HTTPS with the browsers even if it does not say so.
             let app = if plain_http_behind_proxy { app.layer(axum::Extension(tls::Secured(true))) } else { app };
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            let app = app.layer(axum::middleware::from_fn(tls::plain));
+            axum::serve(listener, app.into_make_service_with_connect_info::<tls::Plain>())
                 .with_graceful_shutdown(async move {
                     let _ = stopped.wait_for(|s| *s).await;
                 })

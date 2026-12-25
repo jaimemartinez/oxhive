@@ -7,6 +7,7 @@ import { everywhere } from "./users.js";
 import { sharedNetworks } from "./shared.js";
 import { physicalCards } from "./cards.js";
 import { conversations } from "./talks.js";
+import { sharedServices } from "./services.js";
 
 const words = (text) => text.split(/[\s,]+/).filter(Boolean);
 
@@ -274,10 +275,10 @@ export function networksPage(S) {
       i.groups = old ? i.groups.map((g) => (g.name === old.name ? next : g)) : [...i.groups, next];
     }));
   }
-  const inUse = (g) => N.intent.rules.some((r) => r.to === g.name || r.from.group === g.name);
+  const inUse = (g) => (N.intent.rules.some((r) => r.to === g.name || r.from.group === g.name) ? "a rule" : N.intent.networks.some((n) => n.fronts?.some((f) => f.to === g.name || f.from === g.name)) && "a service");
   const groupMenu = (g) => [
     { label: "Edit…", icon: "edit", enabled: admin, run: () => groupDialog(g) },
-    { label: inUse(g) ? "Delete (used by a rule)" : "Delete…", icon: "trash", danger: true, enabled: admin && !inUse(g), run: () => attempt(propose(`Delete group ${g.name}`, (i) => { i.groups = i.groups.filter((x) => x.name !== g.name); }, true)) },
+    { label: inUse(g) ? `Delete (used by ${inUse(g)})` : "Delete…", icon: "trash", danger: true, enabled: admin && !inUse(g), run: () => attempt(propose(`Delete group ${g.name}`, (i) => { i.groups = i.groups.filter((x) => x.name !== g.name); }, true)) },
   ];
   const groupList = table({
     label: "Groups", id: (g) => g.name, sort: "name", menu: groupMenu,
@@ -357,10 +358,12 @@ export function networksPage(S) {
   const newRule = add("New rule", () => (N.intent.groups.length ? ruleDialog() : groupDialog()));
   const physical = physicalCards({ now: () => N, propose, admin });
   const talks = conversations(S);
+  const services = sharedServices({ S, now: () => N, propose, admin, vmName });
   const section = (title, ...tools) => h("div", { class: "bar" }, h("h2", {}, title), h("span", { class: "grow" }), tools);
   const content = [pending, notes, nets.el,
     section("Who may reach whom", newRule), ruleList.el,
     section("Groups", add("New group", () => groupDialog())), groupList.el,
+    section("Services of several machines", services.tool), services.el,
     section("Check a connection"), question, answer,
     section("Conversations", talks.tool), talks.el,
     section("Physical cards", physical.tool), physical.el, between.el];
@@ -380,17 +383,12 @@ export function networksPage(S) {
 
   function drawNotes() {
     const wrong = [...N.networks.flatMap((n) => (n.here ? n.problems.map((p) => `${n.name}: ${p}`) : [])), ...N.problems];
-    // Of any machine, also one that waits for its next start.
-    const open = admin ? S.vms.flatMap((v) => [...new Set([v.settings, v.next].flatMap((s) => s?.networks ?? []).filter((c) => c.any_address || c.dhcp_server).map((c) => `${c.network}: ${[c.any_address && "spoofing protection off", c.dhcp_server && "may serve DHCP"].filter(Boolean).join(", ")}`))].map((what) => ({ v, what }))) : [];
-    const key = JSON.stringify([wrong, N.warnings, S.vms.map((v) => v.settings.name), open.map((o) => o.what)]);
+    const key = JSON.stringify([wrong, N.warnings, S.vms.map((v) => v.settings.name)]);
     if (key !== noteKey) {
       noteKey = key;
       notes.replaceChildren(...(wrong.length ? [h("li", {}, h("div", { class: "line" }, h("b", { class: "grow" }, "The node is not as it was decided"),
         admin && btn("Repair", () => attempt(propose("Repair the networks", () => {})), "plain")), h("ul", { class: "steps" }, wrong.map((p) => h("li", {}, named(p)))))] : []),
-      ...N.warnings.map((w) => h("li", {}, named(w))),
-      ...(open.length ? [h("li", { class: "plain" }, h("b", {}, "Cards that can affect the other machines of their network"),
-        h("p", {}, "It is what a router or a DHCP server needs. If one of these is neither, turn it off in its settings."),
-        h("ul", { class: "steps names" }, open.map((o) => h("li", {}, h("a", { href: o.v.href }, o.v.settings.name), ` on ${o.what}`))))] : []));
+      ...N.warnings.map((w) => h("li", {}, named(w))));
     }
     const p = N.pending, at = JSON.stringify([p, keeping]);
     if (at === pendingKey) return;
@@ -407,6 +405,9 @@ export function networksPage(S) {
       shown = kind;
       out.replaceChildren(...(v.state === "ok" ? content : [v.state === "absent"
         ? !onLinux(S) ? off("Networks of your own need Linux", "Their service only exists for it. On this node, machines go out by NAT, and their ports can be published in the settings of each one.")
+        : v.skipped ? off("Networks of your own do not work: nftables is missing", "Their service is turned on, but it does not start without that package of the system.",
+          "Machines on NAT or on a bridge work all the same. Those on a network of this page cannot start, and the services of several machines do not answer.",
+          admin && [["Install it, and start their service.", "sudo apt install nftables\nsudo systemctl restart oxhive-net"]])
         : off("Networks of your own are turned off", "With them, machines have switches with addresses and names of their own, VLAN, a firewall by groups, and networks that reach other nodes.",
           "Machines on NAT or on a bridge work all the same. Those on a network of this page keep their traffic while they run, but cannot start.",
           admin && [["Their service changes the network of the node, so it is apart and has to be allowed.", "sudo apt install nftables\nsudo systemctl enable --now oxhive-net"]])
@@ -418,6 +419,7 @@ export function networksPage(S) {
     ruleList.set(N.intent.rules);
     groupList.set(N.intent.groups);
     physical.update();
+    services.update();
     ends.replaceChildren(...S.vms.filter((x) => usersOfAny(x.id)).map((x) => h("option", { value: x.settings.name })));
   }
 

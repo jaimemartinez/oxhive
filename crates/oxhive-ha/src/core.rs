@@ -57,8 +57,6 @@ struct Own {
     epoch: u64,
     until: Ms,
     renewed: Ms,
-    /// When it was asked for, or found here by a new process.
-    since: Ms,
 }
 
 /// Last renewal of somebody's lease and when this node saw it.
@@ -93,10 +91,6 @@ pub enum Weak {
     FlagBeforeEmpty,
     OpenUntilFlagged,
     FlagFromAnOldRecord,
-    CoordinateBeforeReading,
-    CoordinatorForEver,
-    WaitForEver,
-    SayNothing,
     /// Not a rule: it does as the first version did.
     EarlierVersion,
 }
@@ -143,8 +137,6 @@ pub struct Core {
     versions: BTreeMap<String, (u64, Ms)>,
     watches: BTreeMap<String, Watch>,
     presence: BTreeMap<u64, Presence>,
-    /// Nodes that did not take what they were given, and have written nothing since.
-    deaf: BTreeSet<u64>,
     own: BTreeMap<String, Own>,
     /// Last try on each lease or record, and why it was refused.
     tried: BTreeMap<String, Ms>,
@@ -339,7 +331,7 @@ impl Core {
                 self.quick = now < sent + QUICK;
                 // RULE: it counts from before asking, however long the answer took.
                 let from = if weak!(self, DeadlineFromReply) { now } else { sent };
-                let new = Own { epoch, until: from + lasts, renewed: sent, since: sent };
+                let new = Own { epoch, until: from + lasts, renewed: sent };
                 let o = self.own.entry(lease).or_insert(new);
                 if o.epoch < epoch {
                     *o = new;
@@ -387,15 +379,9 @@ impl Core {
             }
             self.versions.insert(key.clone(), (r.version, now));
             let number = |p: &str| key.strip_prefix(p).and_then(|n| n.parse::<u64>().ok());
-            if let Some(n) = number("ha-node-") {
-                self.deaf.remove(&n);
-            }
             let read = if let Some(id) = number("ha-vm-").and_then(|n| u32::try_from(n).ok()) {
                 serde_json::from_str(&r.value).map(|m: Machine| {
                     self.identities.insert(id, m.identity.clone());
-                    if m.claim.or(m.running).is_some() && let Some(n) = m.target {
-                        self.deaf.remove(&n);
-                    }
                     self.machines.insert(id, (m, r.version));
                 })
             } else if let Some(id) = number("ha-node-") {
@@ -515,31 +501,6 @@ impl Core {
         self.own.get(lease).copied().filter(|o| now < o.until)
     }
 
-    /// It was made coordinator and has not read yet what was written before that, or its renewals are answered and
-    /// it no longer sees them in what it reads.
-    fn behind(&self) -> bool {
-        let unread = self.own.get(COORDINATOR).is_some_and(|o| self.snap.applied < o.epoch);
-        (unread || self.unseen(COORDINATOR)) && !weak!(self, CoordinateBeforeReading)
-    }
-
-    /// The renewals of this lease of its own are answered, but it does not see them in what it reads. After a cut
-    /// it counts from when it got the lease back.
-    fn unseen(&self, lease: &str) -> bool {
-        let seen = self.watches.get(lease).map_or(0, |w| w.at);
-        self.own.get(lease).is_some_and(|o| o.since.max(seen) + 3 * self.s.renew_every < o.renewed)
-    }
-
-    /// RULE: a node that comes back is answered by the cluster before it has caught up. With what it knew when it
-    /// left, the others are gone.
-    fn coordinates(&self, now: Ms) -> bool {
-        self.holds(COORDINATOR, now).is_some() && !self.behind()
-    }
-
-    /// Whoever does not catch up lets the lease lapse, and gives the others time to take it.
-    fn stands_aside(&self, now: Ms) -> bool {
-        self.behind() && self.own.get(COORDINATOR).is_some_and(|o| now < o.until + 2 * self.s.lease) && !weak!(self, CoordinatorForEver)
-    }
-
     #[cfg(test)]
     pub fn holding(&self, now: Ms) -> Vec<(String, u64)> {
         self.own.iter().filter(|(_, o)| now < o.until).map(|(l, o)| (l.clone(), o.epoch)).collect()
@@ -569,21 +530,8 @@ impl Core {
         self.alive(node, now) || node == self.me() && self.snap.quorum && self.healthy(now)
     }
 
-    /// Its disk may hang: what it writes goes through the others, but it reads nothing new.
-    pub(crate) fn reads_nothing(&self) -> bool {
-        self.unseen(&node_key(self.me())) && !weak!(self, WaitForEver) && !weak!(self, StartWithoutClaim)
-    }
-
-    /// It says so itself.
-    fn deaf_by_itself(&self, node: u64, now: Ms) -> bool {
-        self.watches.get(&deaf_key(node)).is_some_and(|w| now < w.at + self.s.lease + self.s.lease / 10)
-    }
-
     /// Present for long enough, more so if it comes and goes.
-    pub(crate) fn stable(&self, node: u64, now: Ms) -> Result<(), String> {
-        if node == self.me() && self.reads_nothing() || self.deaf_by_itself(node, now) {
-            return Err("it does not read what the cluster writes: look at its disk".into());
-        }
+    fn stable(&self, node: u64, now: Ms) -> Result<(), String> {
         let Some(p) = self.presence.get(&node).filter(|p| p.up) else {
             return Err(if self.answers(node, now) { "its own lease has lapsed, and it asks for it again" } else { "it does not answer" }.into());
         };
@@ -633,13 +581,9 @@ impl Core {
     fn keep_leases(&mut self, now: Ms) {
         let healthy = self.healthy(now);
         let me = self.me();
-        let deaf = (self.reads_nothing() && !weak!(self, SayNothing)).then(|| deaf_key(me));
-        for lease in [node_key(me), COORDINATOR.to_string()].into_iter().chain(deaf) {
+        for lease in [node_key(me), COORDINATOR.to_string()] {
             if !healthy {
                 break;
-            }
-            if lease == COORDINATOR && self.stands_aside(now) {
-                continue;
             }
             match (self.holds(&lease, now), self.holder(&lease)) {
                 (Some(o), _) if now < o.renewed + self.s.renew_every => {}
@@ -686,11 +630,8 @@ impl Core {
             _ => None,
         });
         let ours = self.machines.get(&id).is_some_and(|(m, _)| m.target == Some(me) && (m.armed || m.moving.is_none()));
-        let off = self.local.get(&id).is_none_or(|l| matches!(l.state, State::Off { .. })) && !self.busy.contains(&Lane::Machine(id));
-        // It could do nothing with it, and the others would take it for running.
-        let idle = off && self.reads_nothing();
         // A manager that does not answer cannot move the deadline: better to let another node have it.
-        if healthy && !idle && (ours || deadline.is_some() || self.taking.contains(&id)) {
+        if healthy && (ours || deadline.is_some() || self.taking.contains(&id)) {
             match (own, holder) {
                 (Some(o), _) if now >= o.renewed + self.s.renew_every => {
                     self.renew(&lease, o.epoch, deadline.is_some(), now);
@@ -728,10 +669,6 @@ impl Core {
         }
         if self.flagged(self.me()) {
             self.refused.insert(lease, "this node is in maintenance".into());
-            return None;
-        }
-        if self.reads_nothing() {
-            self.refused.insert(lease, "this node does not read what the cluster writes".into());
             return None;
         }
         // While somebody else renews it, there is no point in asking.
@@ -1298,9 +1235,6 @@ impl Core {
     }
 
     fn says_yes(&self, id: u32, node: u64) -> Result<(), String> {
-        if self.deaf.contains(&node) {
-            return Err("it does not take what it is given".into());
-        }
         match self.reports.get(&node).and_then(|(r, _)| r.can_start.get(&id)) {
             Some(a) if a.yes => Ok(()),
             Some(a) => Err(a.why.clone()),
@@ -1308,23 +1242,8 @@ impl Core {
         }
     }
 
-    /// Its node renews its own lease, but this one is off and it does nothing: it may not read what is written.
-    /// A slow start does not count, because its lease is held meanwhile. The time covers waiting for others and
-    /// for the lease of before.
-    fn not_taken(&self, id: u32, m: &Machine, now: Ms) -> bool {
-        let key = machine_key(id);
-        let renewed = self.watches.get(&key).map_or(0, |w| w.at);
-        let held = now < renewed + self.s.lease + self.s.lease / 10;
-        // One that ran there has nobody to wait for, nor one whose node says that it reads nothing.
-        let known = m.running.is_some() || m.target.is_some_and(|t| self.deaf_by_itself(t, now));
-        let begin = if known { 0 } else { self.s.order_patience + self.backoff(id, m.attempts, now) };
-        let wait = 2 * self.s.lease + begin;
-        let since = self.versions.get(&key).map_or(now, |(_, t)| *t).max(renewed);
-        m.target != Some(self.me()) && !held && now >= since + wait && !weak!(self, WaitForEver)
-    }
-
     fn coordinate(&mut self, now: Ms) {
-        if !self.coordinates(now) || !self.snap.quorum {
+        if self.holds(COORDINATOR, now).is_none() || !self.snap.quorum {
             self.taking.clear();
             return;
         }
@@ -1370,11 +1289,9 @@ impl Core {
                 continue;
             }
             // Even in maintenance: only its node knows whether it runs, and it leaves what does not.
-            let not_taken = m.target.filter(|_| there && self.not_taken(id, &m, now));
-            if there && not_taken.is_none() {
+            if there {
                 continue;
             }
-            self.deaf.extend(not_taken);
             let w = world.get_or_insert_with(|| self.world(now));
             let place = |avoid: &[u64]| {
                 w.place(Key::Protected(id), &self.s, &|n| {
@@ -1392,8 +1309,7 @@ impl Core {
             let chosen = place(&m.avoid).or_else(|e| if m.avoid.is_empty() { Err(e) } else { place(&[]) });
             match chosen {
                 Ok(n) => {
-                    let what = if not_taken.is_some() { "has not taken it" } else { "stopped answering" };
-                    let gone = m.target.map(|t| format!("{} {what}", self.name(t)));
+                    let gone = m.target.map(|t| format!("{} stopped answering", self.name(t)));
                     let reason = gone.unwrap_or_else(|| if m.note.is_empty() { "it had no node".into() } else { m.note.clone() });
                     let note = format!("assigned to {}: {reason}", self.name(n));
                     w.put(Key::Protected(id), n);

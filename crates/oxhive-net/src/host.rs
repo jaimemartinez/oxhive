@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::cards::Facts;
 use crate::door::{Door, Seen};
-use crate::model::{BOND, BRIDGE, BondMode, DOOR, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
+use crate::model::{BOND, BRIDGE, BondMode, DOOR, FRONT, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
 use crate::plan::{ALIAS, Filter, Joined, Link, LinkKind, Mesh, NodeState, Step};
 use crate::rules::{MARK, RESET, TABLE};
 use serde_json::Value;
@@ -65,6 +65,14 @@ pub trait Host: Send + Sync {
     fn door(&self, _want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
         Err(Error::Unsupported("Remote access only works on Linux".into()))
     }
+    /// The same, without doing anything, if it was left like this a moment ago and still looks so.
+    /// Puts the cards of the services, who gets to them and nothing else. Returns what is not right.
+    fn fronts(&self, _want: &[crate::front::Place]) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+    fn door_as_left(&self, _want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+        None
+    }
 }
 
 /// Raw JSON output of the programs.
@@ -118,7 +126,7 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         if let Some(below) = text(l, "link").filter(|_| l["linkinfo"]["info_kind"] != "veth") {
             env.uppers.entry(below).or_default().push(name.clone());
         }
-        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND, DOOR].iter().any(|p| name.starts_with(p));
+        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND, DOOR, FRONT].iter().any(|p| name.starts_with(p));
         let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
         match owned.then(|| link_kind(l, raw.owners.get(&name))).flatten() {
             Some(kind) => {
@@ -205,6 +213,7 @@ fn link_kind(l: &Value, owner: Option<&u32>) -> Option<LinkKind> {
         "tun" => Some(LinkKind::Tap { owner: *owner? }),
         "veth" if l["ifname"].as_str()?.starts_with(TAP) => Some(LinkKind::Cable),
         "veth" if l["ifname"].as_str()?.starts_with(DOOR) => Some(LinkKind::Door),
+        "veth" if l["ifname"].as_str()?.starts_with(FRONT) => Some(LinkKind::Front),
         _ => None,
     }
 }
@@ -299,6 +308,12 @@ impl Host for Box<dyn Host> {
     fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
         (**self).door(want)
     }
+    fn fronts(&self, want: &[crate::front::Place]) -> Result<Vec<String>> {
+        (**self).fronts(want)
+    }
+    fn door_as_left(&self, want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+        (**self).door_as_left(want)
+    }
 }
 
 /// A node that only exists in memory, with three network cards, to try everything without
@@ -353,6 +368,18 @@ impl Host for Simulated {
 pub struct SystemHost {
     /// File with the private key of the node; only read when it has to go to the kernel.
     pub key: PathBuf,
+    #[cfg(target_os = "linux")]
+    left: std::sync::Mutex<Option<crate::door::linux::Left>>,
+}
+
+impl SystemHost {
+    pub fn new(key: PathBuf) -> Self {
+        Self {
+            key,
+            #[cfg(target_os = "linux")]
+            left: Default::default(),
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -556,7 +583,19 @@ pub(crate) mod linux {
         }
 
         fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
-            crate::door::linux::settle(want, &self.key.with_file_name(crate::door::KEY))
+            // Forgotten first: if it is only half done, it is not as it was left.
+            *self.left.lock().unwrap() = None;
+            let (devices, problems) = crate::door::linux::settle(want, &self.key.with_file_name(crate::door::KEY))?;
+            *self.left.lock().unwrap() = want.map(|w| crate::door::linux::Left::now(w, &problems));
+            Ok((devices, problems))
+        }
+
+        fn fronts(&self, want: &[crate::front::Place]) -> Result<Vec<String>> {
+            crate::front::linux::settle(want)
+        }
+
+        fn door_as_left(&self, want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+            self.left.lock().unwrap().as_ref()?.still(want)
         }
     }
 }

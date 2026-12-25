@@ -129,7 +129,6 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/power/resume", Normal, "vm.resume", "resume machine {vm}", "resumed machine {vm}", &[]),
     a("POST", "/vms/{id}/power/{action}", Normal, "vm.power", "send “{action}” to machine {vm}", "sent “{action}” to machine {vm}", &[]),
     a("POST", "/vms/{id}/clone", Normal, "vm.clone", "copy machine {vm} to {name}", "copied machine {vm} to {new} {name}", &["id", "name", "linked", "locations"]),
-    a("PUT", "/vms/{id}/folders", Strict, "vm.folders", "change the folders of the node that machine {vm} sees", "changed the folders of the node that machine {vm} sees", &["folders.*.name", "folders.*.write"]),
     a("POST", "/vms/{id}/clone/cancel", Normal, "vm.clone_cancel", "cancel the copy of machine {vm}", "cancelled the copy of machine {vm}", &[]),
     a("POST", "/vms/{id}/migrate", Strict, "vm.migrate", "move machine {vm} to {to}", "moved machine {vm} to {to}", &["node", "location", "limit_mib"]),
     quiet("POST", "/vms/{id}/migrate/check"),
@@ -249,6 +248,15 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/downloads/{name}", Strict, "image.forget", "remove {name} from the downloads", "removed {name} from the downloads", &[]),
     a("PUT", "/isos/{name}", Normal, "iso.upload", "upload the ISO {name}", "uploaded the ISO {name}", &[]),
     a("DELETE", "/isos/{name}", Strict, "iso.delete", "delete the ISO {name}", "deleted the ISO {name}", &[]),
+    a("PUT", "/setup/definition", Strict, "setup.define", "change how the node should be", "changed how the node should be", &["ntp", "dns", "ksm"]),
+    a("PUT", "/setup/kept/{point}", Strict, "setup.keep", "keep {point} as it is", "kept {point} as it is", &[]),
+    a("DELETE", "/setup/kept/{point}", Strict, "setup.unkeep", "stop keeping {point} as it is", "stopped keeping {point} as it is", &[]),
+    quiet("POST", "/setup/show"),
+    a("POST", "/setup/make", Strict, "setup.make", "change the system of the node ({points})", "changed the system of the node ({points})", &["thing", "points"]),
+    a("POST", "/setup/confirm", Strict, "setup.confirm", "confirm a change of the system of the node", "confirmed a change of the system of the node", &[]),
+    a("POST", "/setup/drop", Strict, "setup.drop", "undo a change of the system of the node that waited", "undid a change of the system of the node that waited", &[]),
+    quiet("POST", "/setup/back/show"),
+    a("POST", "/setup/back", Strict, "setup.back", "put back what Oxhive changed in the system of the node ({thing})", "put back what Oxhive had changed in the system of the node ({thing})", &["thing"]),
     a("PUT", "/updates/package", Normal, "update.upload", "upload a version of Oxhive", "uploaded version {version} of Oxhive", &[]),
     a("DELETE", "/updates/package", Strict, "update.drop", "discard the version that was uploaded", "discarded the version that was uploaded", &[]),
     a("POST", "/updates/start", Strict, "update.start", "update this node to version {version}", "began to update this node to version {version}", &["version", "no_return"]),
@@ -261,7 +269,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/passkeys", "/account/devices", "/vpn", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/vms/{id}/folders", "/nodes",
+    "/me", "/account/passkeys", "/account/devices", "/vpn", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/networks/services", "/modules", "/drives", "/setup", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
     "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/shares", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];

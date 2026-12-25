@@ -23,6 +23,7 @@ import { clusterPage, modulesPage } from "./cluster.js";
 import { drivesPage, driveSigns, loadDrives } from "./drives.js";
 import { haPage, haSign, loadHa } from "./ha.js";
 import { isosPage } from "./images.js";
+import { loadSetup, setupPage, setupSigns } from "./setup.js";
 import { loadUpdates, updateSigns, updatesPage } from "./updates.js";
 import { logsPage } from "./logs.js";
 import { filesPage } from "./files.js";
@@ -75,6 +76,7 @@ export const PAGES = [
   { path: "/advice", label: "Capacity", under: "/nodes", needs: all, make: advicePage, sign: adviceSigns, load: loadAdvice, every: 60, find: "advice forecast waste what if costs" },
   { path: "/cluster", label: "Cluster", under: "/nodes", needs: all, make: clusterPage, find: "quorum maintenance leader" },
   { path: "/modules", label: "Services", under: "/nodes", needs: all, make: modulesPage, find: "modules supervisor processes" },
+  { path: "/setup", label: "How it should be", under: "/nodes", needs: admin, make: setupPage, load: loadSetup, every: 300, sign: setupSigns, find: "drift hardening ssh ntp time dns ksm security configuration system repair" },
   { path: "/updates", label: "Updates", under: "/nodes", needs: admin, make: updatesPage, load: loadUpdates, every: 60, sign: updateSigns, find: "version upgrade package return" },
   { path: "/logs", label: "Logs", under: "/nodes", needs: may("logs-view"), make: (N) => logsPage(N), find: "messages errors journal report support" },
   { path: "/logs/of", match: /^\/logs\/([a-z0-9_-]+)$/, label: "Logs", under: "/nodes", hidden: true, needs: may("logs-view"), make: logsPage },

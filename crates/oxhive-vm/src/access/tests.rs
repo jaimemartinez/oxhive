@@ -136,7 +136,7 @@ fn some_machines_do_not_give_the_logs_and_no_role_of_ones_own_updates() {
         assert_eq!((r.may(LogsView, What::Node), r.may(AuditView, What::Node)), (over == Over::All {}, false));
     }
     let god = one(&t, vec![grant("god", Over::All {})]);
-    for (method, path, _) in RULES.iter().filter(|(_, p, _)| p.starts_with("/updates")) {
+    for (method, path, _) in RULES.iter().filter(|(_, p, _)| p.starts_with("/updates") || p.starts_with("/setup")) {
         assert_eq!(Permission::of(method, path), None, "{method} {path}");
         assert!(!god.pass(Administrator, None, What::Node));
     }

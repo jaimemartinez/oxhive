@@ -48,15 +48,7 @@ changed them since they were read.
 - **Lease of a node** (`ha-node-2`): renewed only while its VM manager answers. When it stops being
   renewed, the node is considered gone.
 - **Lease of the coordinator**: one node decides where machines go. It is only there to avoid useless
-  work: with two coordinators, the records would still allow only one decision. It decides nothing until
-  it has read all that was written before it got the lease: a node that has just come back would take the
-  others for gone. If it does not manage to, or later stops seeing its own renewals in what it reads, it
-  lets the lease lapse and another node takes it. What a node is given and does not begin with in 100 s,
-  although it renews its lease, goes to another: its disk may hang, and then it reads nothing new. A slow
-  start is not cut short, because the lease of the machine is held meanwhile. A node that reads nothing for
-  15 s goes on with the machines that run on it and lets the leases of the others lapse, so one that stops
-  there starts on another node some 40 s after its last renewal. It says so to the others with a lease of
-  its own (`ha-deaf-2`), and is given nothing while it lasts.
+  work: with two coordinators, the records would still allow only one decision.
 
 Each running protected machine has a **deadline** that its host enforces: if nobody extends it, the
 machine is killed, even if the VM manager and this module are dead. This is what makes it possible

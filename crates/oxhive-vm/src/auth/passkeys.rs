@@ -227,6 +227,15 @@ impl Auth {
         Ok(hash)
     }
 
+    /// For what can shut people out of the node: a session left open is not enough for whoever has a second factor.
+    pub fn prove_second(&self, who: &Identity, given: &Second) -> Result<()> {
+        let mut s = self.state();
+        if s.needs_second(&who.user) && !(given.given() && self.second(&mut s, &who.user, given, &Aim::Prove(who))?) {
+            return Err(forbidden(WRONG_CODE));
+        }
+        Ok(())
+    }
+
     /// To prove it with a passkey. Null if there is none that works here.
     pub fn begin_proof(&self, who: &Identity, at: Option<&Origin>) -> Result<Value> {
         Ok(json!(self.ask(&self.state(), &who.user, at, &Aim::Prove(who))?))

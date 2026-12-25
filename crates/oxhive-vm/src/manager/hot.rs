@@ -160,11 +160,6 @@ fn differences(vm: &Vm, new: &Settings, drive: bool, rt: Option<&Runtime>, absen
         let windows = new.system == crate::model::System::Windows;
         wait((if windows { "prepared for Windows" } else { "no longer prepared for Windows" }).into(), "It is told when it starts");
     }
-    if old.folders != new.folders {
-        let names = |s: &Settings| s.folders.iter().flatten().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
-        let text = if new.folders.is_none() { "without folders of the node".into() } else { format!("with {} of the node", names(new)) };
-        wait(text, "They are there from when it starts");
-    }
     if old.screen != new.screen {
         wait("another screen or pointer".into(), "They are there from when it starts");
     }
@@ -312,9 +307,6 @@ impl Entry {
         let n = self.vm().detached.len();
         if n > 0 {
             no.push(format!("It has {n} detached disks, which would stay behind: attach them or delete them first"));
-        }
-        if let Some(g) = self.runtime().and_then(|r| r.folders.first().cloned()) {
-            no.push(format!("It sees the folder {} of this node, which stays here: shut it down first. In the other node it does not start until its folders are accepted there or taken away", g.name));
         }
         if self.is_on() {
             for of in self.hot.leaving.lock().unwrap().keys() {
@@ -874,9 +866,7 @@ impl Manager {
         sys.refresh_memory();
         // Where Linux only promises what it has (2), the room to grow would be taken from the others.
         let strict = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").is_ok_and(|t| t.trim() == "2");
-        // Whoever serves the folders has the memory open, and would have to be told of the new one.
-        let fixed = strict || s.folders.is_some();
-        Some(Shape::with_room(s, cores, if fixed { 0 } else { sys.total_memory() >> 20 }))
+        Some(Shape::with_room(s, cores, if strict { 0 } else { sys.total_memory() >> 20 }))
     }
 
     /// QEMU knows how many it has and how much it was asked for, even if we died before writing it.

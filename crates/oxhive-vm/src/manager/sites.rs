@@ -527,8 +527,6 @@ impl Manager {
             } else {
                 vm.settings.networks = translate(std::mem::take(&mut vm.settings.networks), &plan.networks)?;
             }
-            // They are of the other node, and nobody may be there to say that it starts without them.
-            vm.settings.folders = None;
             // Before the machine exists: it is never here without saying where it came from.
             Ok(write_atomic(&dir.join(CAME), &serde_json::to_vec(&note)?)?)
         }).await?;

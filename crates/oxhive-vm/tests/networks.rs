@@ -45,7 +45,7 @@ impl Lab {
         let token = net_api::load_token(&token_file).unwrap();
         let host: net_api::DynHost = Box::<Simulated>::default();
         let engine = Arc::new(Engine { host, dir: data.join("net"), node: "a".into() });
-        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None, ..Limits::default() } });
+        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None, ..Limits::default() }, front: std::path::Path::new("/nowhere").into() });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let module = tokio::spawn(async move { axum::serve(l, module).await.unwrap() });
@@ -179,6 +179,7 @@ async fn without_the_module_only_the_machines_that_need_it_stay_off() {
     assert_eq!(lab.call(&lab.admin, "GET", "/networks", Value::Null).await.1["state"], "absent");
     assert_eq!(lab.call(&lab.admin, "POST", "/networks/explain", json!({ "from": "a", "to": "b", "service": "icmp" })).await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(lab.call(&lab.admin, "GET", "/networks/talks", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(lab.call(&lab.admin, "GET", "/networks/services", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
     lab.create(100, json!([{ "mode": "named", "network": "lan" }])).await;
     lab.create(101, json!([{ "mode": "user" }])).await;
     let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();

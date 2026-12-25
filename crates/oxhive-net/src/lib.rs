@@ -8,10 +8,12 @@ pub mod door;
 pub mod engine;
 pub mod error;
 pub mod explain;
+pub mod front;
 pub mod giver;
 pub mod giver6;
 pub mod names;
 pub mod host;
+mod kept;
 #[cfg(target_os = "linux")]
 pub mod links;
 #[cfg(target_os = "linux")]

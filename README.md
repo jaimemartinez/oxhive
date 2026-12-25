@@ -1,63 +1,41 @@
 # Oxhive
 
-An open source hypervisor platform for Linux servers: virtual machines, containers, networks, storage and
-backups, managed from one web interface. Machines run on KVM, the hypervisor inside the Linux kernel, with
-QEMU. Everything around them is written in Rust: a set of modules that are processes of their own, so that
-one that fails does not take the others with it.
-
-There is one edition, under Apache-2.0, with everything in it.
-
-> **Early stage: do not use it in production yet.** Nearly everything has been tried only in test
-> machines, often with several nodes on one computer. Each page of the documents says what was tried and
-> what was not, and the [known limits](docs/LIMITS.md) are in one place.
+A modular QEMU virtual machine manager written in Rust, with a web interface.
+Independent project at an early stage: **do not use it in production yet**.
 
 Oxhive is made for Linux, and only there is it checked before each version. It may start on Windows, but
-nothing new is made for it. Machines with Windows inside are another matter: they matter as much as those
-with Linux.
+nothing new is made for it. Machines with Windows inside are another matter: they matter as much as those with Linux.
 
-## What it does
+## What works today
 
-**Machines.** Linux and [Windows](docs/WINDOWS.md) guests, with UEFI or BIOS, Secure Boot and TPM 2.0. Templates, full and
-linked copies, cloud-init, and import of disk images and OVA files. Processors, memory, disks and network cards
-[change while it runs](docs/RUNNING.md), with [priorities and limits](docs/RESOURCES.md) for each machine. A [screen in the browser](docs/SCREEN.md)
-with sound and clipboard. Machines for ARM also run, [translated and slow](docs/ARM.md).
+A single node: create, start, pause, shut down and delete VMs; add and grow disks;
+snapshots and verified backups of running or stopped VMs; addresses and system of each VM, and a
+clean shutdown, through the QEMU guest agent; copies and templates, with full or linked
+disks; disks in several storage locations (other drives, or mounted network drives), moved between
+them even while the VM runs; Secure Boot and TPM 2.0 for Windows 11 (Linux only, with `swtpm` and
+`ovmf`; not yet tested with a real Windows); initial guest configuration through cloud-init; import of disk images and OVA files; a
+console in the browser; ISO uploads, also of systems for ARM, which are translated and slow ([how slow](docs/ARM.md)); NAT networking with published ports (or a bridge on Linux),
+with up to 8 network cards per VM; automatic start with the node, in order; an activity log and an
+[audit log](docs/AUDIT.md); what each machine and the node used in the last hour, day, week, month and year
+([how it is kept](docs/METRICS.md)); when each drive will fill, what is wasted, what if a node fails
+and what each machine costs ([how often it is right](docs/ADVICE.md)); metrics for Prometheus; and alerts by webhook or e-mail ([how to set them up](crates/oxhive-watch/README.md)).
+Everything goes through a [documented API](docs/API.md).
 
-**Containers.** Whole Linux systems and applications published as OCI images, [always unprivileged](docs/CONTAINERS.md), with the same
-permissions, networks and backups as a machine.
+Machines can be moved to another node, running or stopped, without shared storage. Tested between two
+servers with KVM; with slow hard drives and a busy machine it stopped for almost 3 seconds, which we want
+to bring under one.
 
-**Storage.** Folders, LVM thin pools, ZFS, and [network drives](docs/STORAGE.md) (NFS, SMB, iSCSI and NVMe over TCP) connected from the page.
-Disks move between them while the machine runs. [Snapshots](docs/SNAPSHOTS.md) by hand or on a schedule, [folders of the node](docs/FOLDERS.md) inside a
-machine, and the [health of the drives](docs/DRIVES.md).
+On Linux, also virtual switches, VLANs and tunnels between nodes, with a firewall written as "web
+may reach db on tcp/5432" and protection against false addresses and DHCP servers. Tried on
+Ubuntu 24.04 with two machines, whose traffic goes on even if both processes of Oxhive are killed.
 
-**Networks.** Virtual switches, VLANs and [encrypted networks between nodes](docs/NETWORKS.md), with a firewall written as "web may reach db on
-tcp/5432", names for the machines, IPv4 and IPv6, and protection against false addresses. [Remote access](docs/NETWORKS-ACCESS.md) from a laptop
-or a phone through WireGuard.
+On Linux, each QEMU and its helpers can only touch the files of their own machine, without root or
+changes to the system. The page of each machine says how confined it is
+([what that protects and what it does not](docs/CONFINEMENT.md)). Tried on Ubuntu 24.04.
 
-**Backups.** [Deduplicated, checked by reading them back, and encrypted if you want](docs/PROTECTION.md), of machines that go on running.
-Copies on another drive, on another Oxhive or in S3-compatible storage. A machine can start directly from its
-backup, or single files be taken out. Test restores, a clean room after an attack, and copies of machines at
-another site.
-
-**Several nodes.** Machines [move while they run](docs/MIGRATION.md), with or without shared storage. [High availability](docs/HA.md) starts a protected
-machine on another node when its own is lost (three nodes or more), and empties a node before maintenance. All of them are [managed from any
-one](docs/NODES.md) that is allowed to.
-
-**People.** Roles, groups, projects with limits, and an answer to ["why can this person do this?"](docs/ACCESS.md) Second factor,
-[passkeys](docs/PASSKEYS.md), company accounts through OpenID Connect, [LDAP and Active Directory](docs/DIRECTORY.md), and an [audit log](docs/AUDIT.md) where a change in what was written shows.
-
-**Every day.** [A year of history](docs/METRICS.md) for each machine, [advice](docs/ADVICE.md) about what will run out, what is wasted and what each machine costs,
-[alerts](crates/oxhive-watch/README.md) by webhook or e-mail, metrics for Prometheus, [logs in one place](docs/LOGS.md), [updates that do not stop the
-machines](docs/UPDATES.md), and a [documented API](docs/API.md), which is all that the web interface uses.
-
-Each QEMU can only touch the files of its own machine, and the page of the machine says
-[how confined it is](docs/CONFINEMENT.md).
-
-### Not there yet
-
-- An [image that installs it](docs/ISO.md) on an empty server exists, but nobody has tried it on a real one and it is not published.
-- Storage replicated between nodes is [an experiment](crates/oxhive-store/README.md): it is not connected to the machines, and must not be trusted with data.
-- Containers do not move between nodes, and high availability does not cover them.
-- What comes next is in the [plan](docs/PLAN.md).
+[High availability](docs/HA.md) (Linux, three nodes or more) starts a protected machine on another node when its own is lost,
+if all its disks are in a storage location that both see, and empties a node for maintenance. The web interface says first what is not protected and why.
+It has only been tried with three nodes on one computer: do not rely on it yet. The web interface also shows the state of the cluster and the modules. Storage is experimental: do not trust it with data.
 
 ## Usage
 
@@ -151,6 +129,92 @@ To encrypt existing backups, give a new folder: the page offers to bring the pre
 Virtual networks need [`oxhive-net`](crates/oxhive-net/README.md) running as root, with the user
 that runs `oxhive-vm`: `oxhive-net serve --node NAME --restore --vm-user USER`. Without it, the
 machines on NAT or on a bridge work all the same.
+
+## Limitations
+
+- Each user has a role (viewer, operator or administrator) over everything or over a list of VMs. Roles of your
+  own and groups can be given over machines, tags, networks and storage locations, and the page says why somebody
+  can or cannot do something. People can create their own machines inside a project, up to its limits.
+  [How it works](docs/ACCESS.md).
+  The key of the second factor is shown as text, without
+  a QR code.
+- Leaving a group at the provider is noticed the next time the person signs in: until then the open
+  session goes on, for as many hours as you set (12 at most). Signing out at the provider does not
+  end it either. Users created by the provider cannot make API tokens, which take a password.
+- Groups are read from the ID token only. Providers that leave them out when there are many (such as
+  Entra ID) need to be told to send only those of the application.
+- Login attempts are limited by address: behind a proxy, everyone shares the same limit.
+- The self-signed certificate lasts a bit over two years and is replaced a month before it ends:
+  the browser then warns again, and the new fingerprint is in the log.
+- The TPM of a machine is a file in its folder, and it is also in its backups: whoever has them can
+  open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. It travels
+  with the machine when it [moves to another node](docs/MIGRATION.md#machines-with-a-tpm), off or running. The
+  TPM has no manufacturer certificate, so remote attestation does not work. If AppArmor confines
+  `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`. The package
+  adds the one for `/var/lib/oxhive` and takes it away when it is removed.
+- On Windows machines are not confined: whoever broke out of QEMU would have the permissions of the
+  user that runs Oxhive.
+- Windows has no driver for the network card: install it from the ISO of the VirtIO drivers.
+- On Windows, QEMU is controlled through a 127.0.0.1 port without a password, so other
+  programs on the same machine could control the VMs. Linux uses a private socket.
+- On Windows, VMs with legacy BIOS run without acceleration, because WHPX stops with it.
+  Use UEFI whenever you can.
+- Automatic start runs once per boot of the node, so restarting Oxhive never starts a VM you had
+  switched off. Windows does not count as a boot a shutdown with Fast Startup; a restart does.
+- The guest agent is never needed for anything. VMs started by an earlier version connect it the
+  next time that they are shut down and started, not when they restart from inside.
+- Snapshots cover the disks, not the memory or the configuration; the UEFI variables, only in
+  machines with a TPM, together with it. Going
+  back to one needs the VM stopped.
+- A backup or snapshot of a running VM is taken with the file systems of the guest at rest if it has
+  `qemu-guest-agent`. Without it, or if it does not answer, it is what a power cut would leave, and
+  it is marked as such: the guest recovers as it would after one. Databases may still need their own
+  copy. Tried with Ubuntu 24.04; not with Windows. A restored VM is always a new one and keeps the
+  network address it had, unless you ask for another. By default backups are not encrypted and are
+  stored next to the VMs: see above.
+- Storage locations are folders, or on Linux also LVM thin pools and ZFS datasets, which need
+  [a separate process with root](docs/STORAGE.md#lvm-and-zfs-volumes). A VM whose drive fills up or fails
+  is paused until you fix it and resume it. Moving a disk of a running VM is refused if it has
+  snapshots. Tested on Windows and Linux, with a real NFS drive also cut
+  off, but not with SMB nor with two computers sharing a drive.
+  See [storage locations](docs/STORAGE.md).
+- On Windows nothing stops another program or computer from opening a disk that is in use.
+- The second copy is made after each backup. In a folder nothing is ever deleted automatically,
+  because it may be shared with other servers: old copies are deleted by hand. A copy is only read
+  back when you ask for it.
+- Automatic backups are only deleted by themselves when they are known to be of a machine of this
+  server. Those of deleted machines stay until somebody deletes them, and those made before machines
+  had an identity, until an administrator says on the page whose they are. Every server that shares
+  a repository has to be updated: an older one still chooses by the number of the machine.
+- A test restore starts the last backup in a temporary VM without network and with at most 2 cores
+  and 4 GiB. "Started" means that an operating system took control and went on using its disks, not
+  that its services work. It is off by default and always uses the first repository.
+- While a VM is being backed up, a write may wait for up to 10 seconds for the old contents to
+  be set aside; beyond that, the backup fails, saying so, and the VM goes on without losing anything. That needs free space in the
+  data folder, at most what the guest overwrites meanwhile.
+- Only a stopped VM can be copied, without its snapshots or published ports. A linked VM needs its
+  template, which cannot change meanwhile; its backups are complete and restore without it.
+- Backing up a running linked VM reads the whole disk, even the empty parts.
+- The initial configuration needs cloud-init in the guest. Its password is stored only as a hash,
+  which is also in the backups, and cloud-init lets whoever is root in the guest read it.
+- An imported system keeps the drivers it had: if it does not start, try the other firmware. The
+  checksums of an OVA are not checked.
+- A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM
+  both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
+- On a node that is itself a virtual machine, a reset in the first moments of a VM can leave its
+  firmware stuck, or stopped by an internal error of KVM, and another reset did not help. It was seen
+  in half of the tries (7 of 14) on one kind of processor, Intel Xeon 6975P-C, and in none of 42 on others.
+- From the interface of another node it is not possible to handle users, API tokens or paired nodes, nor to
+  create an encrypted repository of backups. Users limited to some VMs do not see other nodes.
+- Virtual networks carry IPv4 only, and VXLAN tunnels between nodes are not encrypted.
+  [Networks between paired nodes](docs/NETWORKS.md) are, and have one definition for all of them; the
+  rest are of each node, with their groups and rules.
+- A user who only manages some VMs can connect them to any network, but not fix their addresses or
+  turn off their protection.
+- The screen of a machine shows one monitor. A film in a window is fluid; full screen video is not
+  what it is made for. See [docs/SCREEN.md](docs/SCREEN.md).
+- Windows costs the node much less in a machine prepared for it, which is chosen in the settings of those
+  that already existed. See [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ## Development
 

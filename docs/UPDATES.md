@@ -29,7 +29,7 @@ root, in `crates/oxhive-update`.
 
 A service that the version before did not have is started by the package itself, unless its unit comes disabled. One that somebody
 stopped or disabled stays so. If the version before comes back, that service is stopped before its file goes, and it counts as new the
-next time. The package writes down in `/var/lib/oxhive-update/new-units` which version did not have each one.
+next time. The same goes for one that another service brings, such as `oxhive-front`, which `oxhive-net` starts. The package writes down in `/var/lib/oxhive-update/new-units` which version did not have each one.
 
 With the first thing that fails, the files of the version before are put back and the modules that had changed
 change back in the same way. If that does not work either, it stops there, says both reasons, and
@@ -97,6 +97,11 @@ understands (the program writes that list itself, from the code that reads them)
 going back, which machines the earlier version would not read. Versions without that field cannot be known about, and
 the page says so. **They do not open their page at all if they meet such a machine**, though the machines go on running;
 it is cured by installing the newer version again.
+
+The same field has `node:services` if the version gives [services of several machines](FRONT.md). The page says by name
+which ones stop with a version that does not. They are kept, and the networks do not notice.
+
+The page also tells before going back which programs the [firewall of the node](SETUP.md#firewall) closes: a version without that module leaves them open again.
 
 From the first version with that field on, only that machine waits, and it is shown with its reason and what can be
 done. Meanwhile:

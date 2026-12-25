@@ -1505,13 +1505,12 @@ impl Manager {
     /// what is new in it.
     async fn unknown_there(&self, peer: &Peer, mut offer: Offer) -> Option<String> {
         let whole = offer.clone();
-        let (mut windows, mut limits, mut folders) = (false, false, false);
+        let (mut windows, mut limits) = (false, false);
         for s in std::iter::once(&mut offer.vm.settings).chain(offer.vm.next.as_mut()) {
             windows |= !std::mem::take(&mut s.system).is_other();
             limits |= s.resources.take().is_some();
-            folders |= s.folders.take().is_some();
         }
-        let new: Vec<_> = [(windows, "machines for Windows"), (limits, "priorities nor limits"), (folders, "folders of the node")].into_iter().filter(|n| n.0).map(|n| n.1).collect();
+        let new: Vec<_> = [(windows, "machines for Windows"), (limits, "priorities nor limits")].into_iter().filter(|n| n.0).map(|n| n.1).collect();
         if new.is_empty() {
             return None;
         }
@@ -2644,7 +2643,7 @@ impl Manager {
         cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm));
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat, folders: vec![] };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat };
         if let Err(e) = self.mark(m, |r| r.runtime = Some(rt.clone())) {
             let _ = child.kill().await;
             return Err(e);

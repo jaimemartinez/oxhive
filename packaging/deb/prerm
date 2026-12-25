@@ -13,8 +13,7 @@ if [ "$1" = upgrade ] && [ -s "$units" ]; then
                 systemctl stop "$unit" "${unit%.*}.service" >/dev/null 2>&1 || true
                 systemctl reset-failed "$unit" "${unit%.*}.service" >/dev/null 2>&1 || true
             fi
-            # The one of the folders comes disabled, so nobody finds it on again.
-            if [ "$unit" = oxhive-folders.service ] || deb-systemd-helper --quiet was-enabled "$unit"; then
+            if deb-systemd-helper --quiet was-enabled "$unit"; then
                 deb-systemd-helper purge "$unit" >/dev/null || true
                 continue
             fi
@@ -30,7 +29,7 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     if systemctl is-active --quiet oxhive-box.service; then
         /usr/lib/oxhive/oxhive-box stop-all || true
     fi
-    deb-systemd-invoke stop oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
+    deb-systemd-invoke stop oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-front.service oxhive-keeper.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-box.service >/dev/null || true
     if command -v pgrep >/dev/null; then
         running=$(pgrep -c -u oxhive qemu-system || true)
         if [ "${running:-0}" -gt 0 ]; then

@@ -1,12 +1,13 @@
 // Updates: the version of a node, a new one, and how it goes module by module. The server restarts in
 // the middle, so a silence is expected and is told as such.
 
-import { api, btn, bytes, date, h, head, openDialog, state } from "./lib.js";
+import { api, attempt, btn, bytes, date, h, head, openDialog, state } from "./lib.js";
 import { off, onLinux } from "./steps.js";
+import { lostWithoutKeeper } from "./setup.js";
 
 const UNDER_WAY = ["installing", "restarting", "undoing", "returning"];
 const STEP = { waiting: ["stopped", "Waiting"], running: ["busy", "Under way"], ok: ["running", "Done"], failed: ["failed", "Failed"] };
-const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
+const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-front": "Services of several machines", "oxhive-keeper": "How the node is set up", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-volumes": "Volumes" };
 
 /** The reasons begin with the name of a module, which a person knows by another one. */
 const said = (w) => (w ?? "").replace(/^[a-z-]+(?= )/, (m) => NAMES[m] ?? m);
@@ -65,10 +66,12 @@ export function updatesPage(N) {
     });
   }
   const begin = (path, body) => async () => { await api(`${N.base}/updates/${path}`, { method: "POST", body }); await again(); };
-  function install(d) {
+  async function install(d) {
+    const shared = await api(`${N.base}/networks/services`).then((v) => v.fronts.length > 0, () => false);
     const r = d.ready, stays = r.data === d.installed?.data, others = N.modules?.data?.modules?.some((m) => m.name === "ha");
     openDialog(`Update to ${r.version}`, [
       h("p", {}, "The machines go on running. The modules change one by one, and this page stops answering for some seconds."),
+      shared && h("p", {}, "The connections that are open with its services of several machines have 5 minutes to end. What is still open then is cut. New ones do not notice."),
       others && h("p", {}, "This node protects machines with high availability. Put it in maintenance first, so that none depends on it meanwhile."),
       h("p", {}, stays ? `If one of them does not work, ${d.installed.version} is put back by itself.` : `Version ${r.version} changes the format of the data, and ${d.installed?.version} could not read it: there is no way back, not even if something does not work. Make a backup of the node first.`)],
     stays ? "Update" : "Update without a way back", begin("start", { version: r.version, no_return: !stays }), { danger: !stays });
@@ -104,13 +107,14 @@ export function updatesPage(N) {
     return [h("p", {}, `Version ${version} would not read ${u.machines.length === 1 ? "this machine" : "these machines"}, because of settings that are newer than it. What runs goes on running, but it could not be changed, started or backed up there until a newer version is back:`),
       h("ul", {}, u.machines.map((m) => h("li", {}, `${m.name} (${m.id})`)))];
   }
-  /** What the roles would not give there. */
-  function less(version, u) {
-    if (!u?.roles?.length) return null;
-    return [h("p", {}, `Version ${version} does not know something that these roles give, so nobody would have it there. The rest of each role stays. It comes back with a newer version, if no group, role or tag that gives access is changed meanwhile:`),
-      h("ul", {}, u.roles.map((r) => h("li", {}, `${r.role}: ${r.permissions.join("; ")}`)))];
+  /** The services of several machines that it does not know of. They are kept, and only stop. */
+  function stopping(version, u) {
+    if (!u || u.services?.length === 0) return null;
+    if (!u.services) return h("p", {}, `If this node gives services of several machines, they may stop with version ${version}. Which ones cannot be known now, because the network module does not answer.`);
+    return [h("p", {}, `Version ${version} does not give services of several machines. ${u.services.length === 1 ? "This one stops" : "These stop"}, and ${u.services.length === 1 ? "comes" : "come"} back with a version that does. The networks and their rules go on as they are:`),
+      h("ul", {}, u.services.map((s) => h("li", {}, s)))];
   }
-  const back = (d) => openDialog(`Return to ${d.previous.version}`, [lost(d.previous.version, N.updates.unread_by_previous), less(d.previous.version, N.updates.unread_by_previous), h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`)].flat(), "Return", begin("back", { version: d.previous.version }));
+  const back = async (d) => openDialog(`Return to ${d.previous.version}`, [lost(d.previous.version, N.updates.unread_by_previous), stopping(d.previous.version, N.updates.unread_by_previous), await lostWithoutKeeper(N, d.previous.version), h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`)].flat().filter(Boolean), "Return", begin("back", { version: d.previous.version }));
 
   function result(j) {
     const to = j.to?.version, from = j.from?.version;
@@ -146,7 +150,7 @@ export function updatesPage(N) {
       !busy && d.keys === 0 && h("ul", { class: "notes" }, h("li", {}, "This node trusts no key yet, so it cannot know who made a package, and it takes none. The key comes with the package of whoever publishes Oxhive; a key of your own goes in /etc/oxhive/update-keys.")),
       !busy && d.ready && h("div", {}, h("h2", {}, `Version ${d.ready.version} is ready`), h("p", { class: "muted" }, "It is signed by a key that this node trusts, and this system has what it needs."),
         h("div", { class: "line" }, btn("Update this node…", () => install(d), "primary"), others().length > 0 && d.ready.data === d.installed?.data && btn("Update several nodes…", () => installAll(d)), btn("Discard", () => api(`${N.base}/updates/package`, { method: "DELETE" }).then(again, (e) => openDialog("It could not be discarded", h("p", {}, e.message), "Close", () => {}, { only: true }))))),
-      !busy && h("div", { class: "line" }, btn("Choose a new version…", choose, "", { disabled: d.keys === 0 }), d.previous && btn(`Return to ${d.previous.version}…`, () => back(d))),
+      !busy && h("div", { class: "line" }, btn("Choose a new version…", choose, "", { disabled: d.keys === 0 }), d.previous && btn(`Return to ${d.previous.version}…`, () => attempt(back(d)))),
       !busy && d.no_return && h("p", { class: "muted" }, `There is no way back to ${d.job.from?.version}: ${d.no_return}.`),
       several(all), ...(job(d, v.silent) ?? [])].filter(Boolean));
   }
