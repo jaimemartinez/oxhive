@@ -1,0 +1,45 @@
+# Three separate servers inside each computer: see packaging/trial/servers.py.
+name: servers
+on:
+  push:
+    branches: ['test/servers**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: servers-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RUST: 1.100.1
+jobs:
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: raise, options: '' }
+          - { name: forgets, options: '--forgets 0.5' }
+          - { name: product, options: '--deb target/deb/oxhive.deb' }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils genisoimage nftables binutils && { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" || true; } && df -h / && free -m
+      - name: The image of Debian
+        run: |
+          cd /var/tmp
+          at=https://cloud.debian.org/images/cloud/trixie/latest
+          curl -fsSLO --retry 5 "$at/debian-13-generic-amd64.qcow2"
+          curl -fsSL --retry 5 "$at/SHA512SUMS" | grep ' debian-13-generic-amd64.qcow2$' | sha512sum -c
+      - name: The package
+        if: matrix.name == 'product'
+        run: |
+          rustup toolchain install $RUST --profile minimal && rustup default $RUST
+          cargo build --release --locked
+          packaging/build-deb.sh
+          mv target/deb/oxhive_*.deb target/deb/oxhive.deb
+      - run: sudo python3 packaging/trial/servers.py --throwaway --image /var/tmp/debian-13-generic-amd64.qcow2 ${{ matrix.options }}
+      - name: What each server said
+        if: failure()
+        run: sudo sh -c 'cd /var/tmp/oxhive-servers && for f in */qemu.log */serial.log */logs/*; do echo "==== $f"; tail -n 60 "$f"; done'

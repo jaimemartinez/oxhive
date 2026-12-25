@@ -67,7 +67,7 @@ async fn create(State(app): State<App>, Json(n): Json<NewContainer>) -> Result<A
 
 /// Addresses and volumes are of the whole node: whoever may not change every container keeps what
 /// there was. New cards only go to the networks that whoever asks may use.
-fn check_reach(before: Option<&BoxSettings>, after: &BoxSettings) -> Result<()> {
+pub(crate) fn check_reach(before: Option<&BoxSettings>, after: &BoxSettings) -> Result<()> {
     let refuse = |message: String| Err(Error { status: StatusCode::FORBIDDEN, message });
     let had = before.map_or(&[][..], |b| b.networks.as_slice());
     for n in after.networks.iter().filter(|n| !had.contains(n)) {
