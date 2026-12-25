@@ -566,6 +566,10 @@ dialog h3 { margin: 16px 0 6px; font-size: inherit; font-weight: 600; }
 .facts .state { white-space: normal; }
 .versions h2 { margin: 18px 0 2px; }
 .versions .line { margin: 8px 0; }
+.difference span { display: block; }
+.difference .goes { color: var(--bad); }
+.difference .comes { color: var(--ok); }
+.waiting .missing { margin-bottom: 16px; }
 .zone > .scroll:not([hidden]) + .scroll { margin-top: 16px; }
 .fields.inner:empty { display: none; }
 .alert-text.tight { min-width: 90px; }

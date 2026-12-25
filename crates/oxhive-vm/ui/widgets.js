@@ -12,8 +12,8 @@ export function closeMenu() {
   from?.focus?.();
 }
 
-/** `items`: { label, icon, run, enabled, why, danger, on } or null for a separator. What cannot be done now can
- * still be reached, and its reason is above it, once for all that share it. */
+/** `items`: { label, icon, run, why, danger, on } or null for a separator. What cannot be done now can still be
+ * reached, and `why` is above it, once for all that share it. It is the only thing that switches an action off. */
 export function showMenu(x, y, items, from) {
   closeMenu();
   const el = h("div", { class: "menu", role: "menu" }, rows(items));
@@ -36,6 +36,8 @@ function rows(items) {
   let reason = "", id = "";
   return items.map((i) => {
     if (i === null) { reason = ""; return h("hr"); }
+    // Whoever has the page open still gets the rest of the menu; the tests and the trials stop here.
+    if (i.enabled === false && !i.why) reportError(new Error(`The action "${i.label}" is off and does not say why`));
     const off = i.enabled === false || Boolean(i.why), say = off && i.why && i.why !== reason;
     reason = off ? i.why ?? "" : "";
     if (say) id = `why-${++whys}`;

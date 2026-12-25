@@ -2,6 +2,7 @@ pub mod access;
 pub mod access_api;
 pub mod advice;
 pub mod agent;
+mod alone;
 pub mod api;
 #[cfg(test)]
 mod api_docs;
@@ -48,6 +49,7 @@ pub mod remote;
 pub mod screen;
 pub mod serial;
 pub mod seed;
+mod setup;
 pub mod shared;
 mod snapshots_api;
 pub mod tasks;

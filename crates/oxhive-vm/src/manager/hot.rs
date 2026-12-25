@@ -281,7 +281,7 @@ impl Entry {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        conflict("Its system has not let go of it yet, so it is still connected. That can be because it is starting, or because it does not know how to do it. If it lets go later, or restarts, it is taken out then")
+        conflict("Its system has not let go of it yet, so it is still connected. That can be because a program inside is using it, because it is starting, or because it does not know how to do it. If it lets go later, or restarts, it is taken out then")
     }
 
     /// In MiB, besides what it started with: what it was offered and what its guest has taken.

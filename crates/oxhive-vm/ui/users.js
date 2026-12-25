@@ -24,7 +24,14 @@ export function limitTo(role, fn) {
   try { return fn(); } finally { ceiling = before; }
 }
 export const me = () => current;
-export async function loadMe() { current = await api("/me"); }
+export async function loadMe(signal) { current = await api("/me", { signal }); }
+/** Whether what they may do is not what it was when `drawn` was read. `known` are the numbers that are on the page: a new
+ * machine, or one that is gone, changes the lists of whoever has a tag, and its row says it already. */
+export function changedSince(drawn, known) {
+  const seen = known.filter((id) => limitTo(null, () => can("viewer", "vm-view", id)));
+  const key = (rights = []) => JSON.stringify(rights.map((r) => ({ ...r, on: r.on.machines ? { ...r.on, machines: r.on.machines.filter((id) => seen.includes(id)).sort((a, b) => a - b) } : r.on })));
+  return key(drawn) !== key(current.rights);
+}
 /** Another node only takes the built-in roles over everything, so there a permission of one's own counts for nothing. */
 function has(role, what, over) {
   const enough = (r) => RANK.indexOf(r) >= RANK.indexOf(role), far = ceiling !== null;
@@ -41,14 +48,26 @@ export const everywhere = (role = "viewer", what = role === "viewer" ? "node-vie
 /** Some machine, or the node with all of them. Without this the server refuses their lists, and each refusal is recorded. */
 export const sees = () => has("viewer", "vm-view", () => true);
 
-export const beyond = (role) => `Your role does not include this: it needs ${ROLES[role]}`;
+/** The permissions that the page names when one is missing, with the words of the server. */
+export const NAMES = {
+  "vm-power": "Start, stop and pause", "vm-snapshot": "Make, restore and delete snapshots", "vm-backup": "Back up, verify and look for signs of an attack", "vm-files": "Read and download the files inside the backups",
+  "vm-configure": "Change settings and disks", "vm-delete": "Delete machines and containers", "vm-delete-backups": "Delete backups, protect them and decide how long they stay", "vm-put-back": "Restore a backup over its machine, and undo it",
+  "vm-clone": "Copy machines and containers", "vm-migrate": "Move machines to other nodes", "vm-priority": "Decide what each machine gets of the node: its importance and its limits", "folder-share": "Share folders of the node with machines",
+  "vm-restore": "Restore backups as new machines, and test them", "backups-copy": "Make and verify second copies", "backups-manage": "Decide when backups and snapshots are made and how long they are kept", "networks-manage": "Change networks and the firewall",
+};
+/** What is missing, and the first of the built-in roles that has it. On another node only those count. */
+export const beyond = (role, what) => `Your role does not include this: it needs ${NAMES[what] && ceiling === null ? `“${NAMES[what]}”, which ${ROLES[role]} has` : ROLES[role]}`;
+/** Why somebody cannot do it, or null. The second also needs to see the whole node. */
+export const less = (role, what, vm) => (can(role, what, vm) ? null : beyond(role, what));
+export const lessHere = (role, what) => less(role, what) ?? (everywhere(role, what) ? null : "You see only some machines, and this is for those who see the whole node");
 const OPERATOR = ["start", "menu", "shutdown", "reboot", "trim", "pause", "reset", "stop", "backup"];
 const PERMISSION = { backup: "vm-backup", migrate: "vm-migrate", linked: "vm-clone", clone: "vm-clone", remove: "vm-delete", edit: "vm-configure", guest: "vm-configure", security: "vm-configure", template: "vm-configure" };
 /** Says which actions on a machine are beyond the role; an unknown one needs an administrator. */
 export function allow(actions, id) {
   for (const [key, a] of Object.entries(actions)) {
     const role = OPERATOR.includes(key) ? "operator" : "administrator";
-    if (!can(role, PERMISSION[key] ?? (role === "operator" ? "vm-power" : undefined), id)) a.why = beyond(role);
+    const what = PERMISSION[key] ?? (role === "operator" ? "vm-power" : undefined);
+    if (!can(role, what, id)) a.why = beyond(role, what);
   }
   return actions;
 }
@@ -111,18 +130,19 @@ export function usersPage(S) {
   ], "Change", (f) => send(url(u), "PUT", { access: u.access, disabled: u.disabled, password: f.get("new") }));
   const enable = (u, disabled) => send(url(u), "PUT", { access: u.access, disabled });
   const menu = (u) => {
-    const mine = u.name === current.user;
+    const mine = u.name === current.user, theirs = u.directory ? "directory" : "company account";
+    const own = mine && "You change yours in My account", self = mine && "You cannot do this to your own user";
     return [
-      { label: "Access…", icon: "edit", enabled: !u.managed, run: () => access(u) },
+      { label: "Access…", icon: "edit", why: u.managed && `Their access comes from the rules of the ${theirs}`, run: () => access(u) },
       { label: "Roles…", icon: "shield", run: () => attempt(editGrants(S, u.name, load)) },
       { label: "What can they do, and why?", icon: "search", run: () => attempt(why(S, u.name)) },
-      { label: "New password…", icon: "reset", enabled: !mine && !u.managed, run: () => password(u) },
+      { label: "New password…", icon: "reset", why: own || (u.managed && `Their password is the one of the ${theirs}`), run: () => password(u) },
       ...(u.company && !u.managed ? [{ label: "Unlink company account…", icon: "exit", run: () => ask(`Unlink the company account of ${u.name}`, `They will sign in only with their password, and their sessions end. The account is ${u.company}.`, "Unlink", () => send(`${url(u)}/company`, "DELETE")) }] : []),
-      { label: u.passkeys ? "Remove second factor and passkeys…" : "Turn off second factor…", icon: "stop", enabled: !mine && (u.second_factor || u.passkeys > 0), run: () => ask(`Turn off the second factor of ${u.name}`, `Do it only if you are sure who is asking. The password alone will be enough until it is set up again.${u.passkeys ? ` Their passkeys (${u.passkeys}) are removed too.` : ""}`, "Turn off", () => send(`${url(u)}/totp`, "DELETE")) },
+      { label: u.passkeys ? "Remove second factor and passkeys…" : "Turn off second factor…", icon: "stop", why: own || (!u.second_factor && !u.passkeys && "They have no second factor here"), run: () => ask(`Turn off the second factor of ${u.name}`, `Do it only if you are sure who is asking. The password alone will be enough until it is set up again.${u.passkeys ? ` Their passkeys (${u.passkeys}) are removed too.` : ""}`, "Turn off", () => send(`${url(u)}/totp`, "DELETE")) },
       null,
       u.disabled ? { label: "Enable", icon: "play", run: () => attempt(enable(u, false)) }
-        : { label: "Disable…", icon: "pause", enabled: !mine, run: () => ask(`Disable ${u.name}`, "They cannot get in, not even with an account of the company. Their sessions end, their API tokens are revoked and their devices are cut and removed. You can enable the user again.", "Disable", () => enable(u, true)) },
-      { label: "Delete…", icon: "trash", danger: true, enabled: !mine, run: () => ask(`Delete ${u.name}`, `The user, their sessions and their API tokens are deleted. Machines are not affected.${u.managed ? " If a rule still gives them access, they are created again when they sign in: to keep them out, disable them instead." : ""}`, "Delete", () => send(url(u), "DELETE")) },
+        : { label: "Disable…", icon: "pause", why: self, run: () => ask(`Disable ${u.name}`, "They cannot get in, not even with an account of the company. Their sessions end, their API tokens are revoked and their devices are cut and removed. You can enable the user again.", "Disable", () => enable(u, true)) },
+      { label: "Delete…", icon: "trash", danger: true, why: self, run: () => ask(`Delete ${u.name}`, `The user, their sessions and their API tokens are deleted. Machines are not affected.${u.managed ? " If a rule still gives them access, they are created again when they sign in: to keep them out, disable them instead." : ""}`, "Delete", () => send(url(u), "DELETE")) },
     ];
   };
   const list = table({

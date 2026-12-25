@@ -74,6 +74,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/disks` | Add a disk to machine `id` | Administrator of the machine | [NewDisk](#newdisk) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/resize` | Grow disk `index` of machine `id` | Administrator of the machine | [Resize](#resize) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/move` | Move disk `index` of machine `id` to another location | Administrator of the machine | [Move](#move) | `202`, a task |
+| `POST /vms/{id}/disks/{index}/bus` | Change the kind of disk `index` of machine `id` | Administrator of the machine | [DiskBus](#diskbus) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/detach` | Detach disk `index` of machine `id` | Administrator of the machine | [Detach](#detach) | `202`, a task |
 | `POST /vms/{id}/detached/{index}/attach` | Attach the detached disk `index` of machine `id` | Administrator of the machine | [Attach](#attach) | `202`, a task |
 | `DELETE /vms/{id}/detached/{index}` | Delete the detached disk `index` of machine `id` | Administrator of the machine |  | `202`, a task |
@@ -222,6 +223,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /networks/revert` | Undo the network change | Administrator of all |  | `202`, a task |
 | `POST /networks/explain` | Whether a machine may reach another one, and why | Viewer of all | [Question](#question) | `200` |
 | `GET /networks/talks` | Who talks to whom, and how much. It is counted from the first question until a minute after the last one | Viewer of all |  | `200` |
+| `GET /networks/services` | Services that several machines give together: where each one is, and which machines answer | Viewer of all |  | `200` |
 | `GET /networks/shared` | The networks that span several nodes, and how this one is connected to the others | Viewer of all |  | `200` |
 | `POST /networks/shared` | Create the network between nodes `name` | Administrator of all | [NewShared](#newshared) | `202`, a task |
 | `PUT /networks/shared/{id}` | Change the network between nodes `id` | Administrator of all | [SharedChange](#sharedchange) | `202`, a task |
@@ -261,6 +263,16 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /drives` | The drives of the node and how they are, with the reason when it is not known | Viewer of all |  | `200` |
 | `GET /logs` | The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read | Administrator of all | `?` [Search](#search) | `200` |
 | `GET /logs/report` | A text with the state and the logs of the node to send to somebody, without passwords, names or addresses | Administrator of all |  | `200` |
+| `GET /setup` | How the node is set up, how it should be, since when it differs, and the change that waits to be confirmed | Administrator of all |  | `200` |
+| `PUT /setup/definition` | What a site chooses: its servers of time (`ntp`) and of names (`dns`), and whether equal memory is kept once (`ksm`, null not to look at it) | Administrator of all | [NodeDefinition](#nodedefinition) | `204` |
+| `PUT /setup/kept/{point}` | Keep something as it is, with the reason. It counts only for the value `is`: if it changes, it is told again | Administrator of all | [KeepSo](#keepso) | `204` |
+| `DELETE /setup/kept/{point}` | Tell again that it differs | Administrator of all |  | `204` |
+| `POST /setup/show` | The exact change that would repair those points. It touches nothing | Administrator of all | [SetupChoice](#setupchoice) | `200` |
+| `POST /setup/make` | Make the change that was shown, by its `sum`. If it can cut the way to the node it undoes itself after `seconds` unless it is confirmed. It asks for the second factor, if there is one | Administrator of all | [MakeChange](#makechange) | `200` |
+| `POST /setup/confirm` | Keep the change that waits | Administrator of all | [WaitingChange](#waitingchange) | `204` |
+| `POST /setup/drop` | Undo the change that waits | Administrator of all | [WaitingChange](#waitingchange) | `204` |
+| `POST /setup/back/show` | The change that would put a thing back as it was before Oxhive changed it | Administrator of all | [ShowBack](#showback) | `200` |
+| `POST /setup/back` | Put it back, by the `sum` of what was shown. It asks for the second factor, if there is one | Administrator of all | [BackChange](#backchange) | `200` |
 | `GET /updates` | The installed version of Oxhive, the one that is ready and the last update, step by step | Administrator of all |  | `200` |
 | `PUT /updates/package` | Upload a package (.deb) of Oxhive as the body. `size` is its bytes, and `signature` the text of its .minisig file | Administrator of all | `?` [Package](#package), the file | `200` |
 | `DELETE /updates/package` | Discard the package that was uploaded | Administrator of all |  | `204` |
@@ -439,6 +451,16 @@ Start together with the node.
 |---|---|---|
 | `order` | number | Lowest first; on a tie, by id. |
 | `delay_secs` | number | Wait before starting the next one. |
+
+### BackChange
+
+| Field | Type | |
+|---|---|---|
+| `thing` | text | Required. |
+| `sum` | text | Required. |
+| `seconds` | number or null | Until it is undone if nobody confirms it. Only counts for what can cut the way to the node. |
+| `accept` | text or null | Of `way` in a cluster: the `cluster.accept` that was shown, if there was one. |
+| `proof` | [Proof](#proof) |  |
 
 ### Boot
 
@@ -638,6 +660,12 @@ What to try, before saving it.
 | `iso` | text or null | Required. Null to leave the drive empty. |
 | `force` | yes or no | Take out the one there is even if the system of the machine is using it. |
 
+### DiskBus
+
+| Field | Type | |
+|---|---|---|
+| `bus` | [Bus](#bus) | Required. Its system has to have the driver already, or it does not start until this is changed back. |
+
 ### Disks
 
 - `stay`: Without copying them, or it does not move.
@@ -780,6 +808,13 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | `monthly` | number | Required. |
 | `yearly` | number | Required. |
 
+### KeepSo
+
+| Field | Type | |
+|---|---|---|
+| `is` | text | Required. How it was when it was decided. |
+| `reason` | text | Required. |
+
 ### Leaving
 
 | Field | Type | |
@@ -810,6 +845,18 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | Field | Type | |
 |---|---|---|
 | `active` | yes or no | Required. |
+
+### MakeChange
+
+| Field | Type | |
+|---|---|---|
+| `thing` | text | Required. |
+| `points` | list of text | Required. |
+| `cards` | [WayCards](#waycards) or null |  |
+| `sum` | text | Required. Of what was shown: another change is refused. |
+| `seconds` | number or null | The time to confirm it. 180 without it. |
+| `accept` | text or null | Of `way` in a cluster: the `cluster.accept` that was shown, if there was one. |
+| `proof` | [Proof](#proof) | The code or the passkey of whoever has a second factor. |
 
 ### Mount
 
@@ -1089,6 +1136,14 @@ To create an encrypted repository where there is none. The recovery key is given
 |---|---|---|
 | `name` | text | Required. |
 | `size_gib` | number | Required. |
+
+### NodeDefinition
+
+| Field | Type | |
+|---|---|---|
+| `ntp` | list of text | Required. |
+| `dns` | list of IP address | Required. |
+| `ksm` | yes or no or null |  |
 
 ### OneRule
 
@@ -1523,6 +1578,14 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `resources` | [Resources](#resources) or null | What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own. |
 | `folders` | list of [SharedFolder](#sharedfolder) or null | Folders of the node that it sees. If they do not come, they stay as they were. They are changed in a place of their own, with their own permission. An older node refuses the machine instead of starting it without them. |
 
+### SetupChoice
+
+| Field | Type | |
+|---|---|---|
+| `thing` | text | Required. `time`, `names`, `ssh`, `updates`, `kernel`, `services`, `firewall` or `way`. |
+| `points` | list of text | Required. |
+| `cards` | [WayCards](#waycards) or null | Only for `way`, whose only point is `way.cards`. |
+
 ### ShareKind
 
 - `nfs`
@@ -1565,6 +1628,12 @@ By the name that the administrator of the node gave it, which is also what the g
 | Field | Type | |
 |---|---|---|
 | `what` | text | Required. `machines` or `advice`. |
+
+### ShowBack
+
+| Field | Type | |
+|---|---|---|
+| `thing` | text | Required. |
 
 ### Silence
 
@@ -1688,11 +1757,34 @@ What system it carries, as far as its virtual processor has to know.
 - `virtio`: Takes the size of the window. Linux has its driver; Windows, in the VirtIO disc.
 - `cirrus`: For systems older than 2000.
 
+### WaitingChange
+
+| Field | Type | |
+|---|---|---|
+| `id` | text | Required. |
+
 ### Way
 
 - `rehearse`
 - `move`
 - `take`
+
+### WayCards
+
+Two cards for the way to the node: the one that it uses now, and the one that comes in.
+
+| Field | Type | |
+|---|---|---|
+| `card` | text | Required. |
+| `with` | text | Required. |
+| `mode` | [WayMode](#waymode) | `backup` without it. |
+
+### WayMode
+
+`backup`: the new one works and the other one waits. `lacp`: both at once, and the switch needs those ports in one group.
+
+- `backup`
+- `lacp`
 
 ### Why
 

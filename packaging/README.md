@@ -130,7 +130,11 @@ start them without full confinement, add `"--confinement", "required"` to the ar
 `oxhive-net` does need to change the network of the node, so it has its own unit,
 `oxhive-net.service`, which runs as root with only `CAP_NET_ADMIN`. It is **not enabled**: a node
 with only NAT does not need it. To use its networks: `sudo apt install nftables` and
-`sudo systemctl enable --now oxhive-net`.
+`sudo systemctl enable --now oxhive-net`. Without that package systemd skips it, and the page of networks says so.
+
+It starts `oxhive-front.service` with it, which shares the connections to the
+[services of several machines](../docs/FRONT.md). It has a user that only exists while it runs, and may
+only listen at the first 1024 ports.
 
 [Networks between nodes](../docs/NETWORKS.md) use UDP port 14790, which has to be open between them.
 To change it, the same on every node, add `--nodes-port`. The kernel loads `wireguard` and `geneve` by
@@ -159,11 +163,19 @@ is enabled on install and does nothing until there is one. It runs as root, beca
 it mounts is seen by the whole node, in `/var/lib/oxhive-shares/at`. Passwords of SMB are in `private/shares.json` beside it, only for
 root and not encrypted. `sudo systemctl disable --now oxhive-shares` turns it off; what was connected stays until the next restart.
 
+`oxhive-keeper` tells [how the node is set up](../docs/SETUP.md), and repairs it when a person accepts the exact change on the page. It is enabled
+on install and changes nothing by itself. It runs as root, can only write in the four folders where it has a file of its own, and opens no
+connections. `sudo systemctl disable --now oxhive-keeper` turns it off. `sudo /usr/lib/oxhive/oxhive-keeper look` shows the same in a terminal,
+`undo` undoes the change that waits for a confirmation, and `log` shows all that it changed. `trial/way.py` tries the
+[two cards for the way to the node](../docs/NETWORKS-NODE.md) in a test machine, with cables and power that are cut. `trial/way_cluster.py` does it in a cluster of three
+separate servers with protected machines.
+
 `oxhive-update` changes the version when it is asked from the [page of updates](../docs/UPDATES.md). It installs
 packages, so it is root without limits, and it only takes what was signed by a key in
 `/etc/oxhive/update-keys` or in the package, which brings none yet. `sudo systemctl disable --now oxhive-update` turns it off.
 `trial/run.sh` tries it with real packages and power cuts, in a test machine that it makes.
 `trial/cards.py` tries the network cards of a real Ubuntu on its first starts, on a computer that is thrown away after.
+`trial/agent.py` does it with the guest agent, when the first start is cut or has no network.
 
 `oxhive-box` runs [Linux containers](../docs/CONTAINERS.md). It is **not enabled** either: install
 `runc xz-utils dmsetup nftables` and run `sudo systemctl enable --now oxhive-box`. It runs as root, and the
@@ -191,7 +203,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-front.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

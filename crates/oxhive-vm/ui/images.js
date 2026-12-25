@@ -7,19 +7,21 @@ import { sendFile } from "./upload.js";
 import { meter, table } from "./widgets.js";
 import { everywhere } from "./users.js";
 
+/** Which machines have a disc. The server deletes none that somebody has, also if it waits for a start. */
+export const usedBy = (name, vms) => vms.filter((v) => [v.settings, v.next].some((s) => s?.iso === name)).map((v) => (v.settings.iso === name ? v.settings.name : `${v.settings.name} from its next start`)).join(", ");
+
 export function isosPage(S) {
   const input = h("input", { type: "file", accept: ".iso", hidden: true, onchange: () => { if (input.files[0]) upload(input.files[0]); input.value = ""; } });
   const progress = h("div", { class: "bulk", role: "status", hidden: true });
   const pick = btn([icon("plus"), "Upload ISO"], () => input.click(), "primary", { hidden: !everywhere("administrator", "images-manage") });
   let isos = [];
-  const used = (name) => S.vms.filter((v) => v.settings.iso === name).map((v) => v.settings.name).join(", ");
   const remove = (i) => ask(`Delete ${i.name}`, "The file is deleted from this node.", "Delete", async () => { await api(`${S.base}/isos/${encodeURIComponent(i.name)}`, { method: "DELETE" }); await load(); });
   const list = table({
     label: "Installation discs", id: (i) => i.name, sort: "name",
     columns: [
       { id: "name", label: "Name", value: (i) => i.name, sig: (i) => `${i.name} ${checkedAs(far.of(i.name))}`, cell: (i) => [h("span", { class: "name", title: i.name }, i.name), unchecked(far.of(i.name))] },
       { id: "arch", label: "For", hide: "narrow", value: discFor },
-      { id: "used", label: "Used by", hide: "narrow", value: (i) => used(i.name) },
+      { id: "used", label: "Used by", hide: "narrow", value: (i) => usedBy(i.name, S.vms) },
       { id: "checked", label: "Checked", hide: "narrow", value: (i) => checkedAs(far.of(i.name)) },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
       { id: "act", label: "", value: () => 0, cell: (i) => everywhere("administrator", "images-manage") && btn("Delete", () => remove(i), "plain") },

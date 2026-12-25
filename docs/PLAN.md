@@ -24,6 +24,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-shares` | Connects network drives (NFS, SMB, iSCSI, NVMe over TCP) for `oxhive-vm`, which has no privileges, and keeps them connected (Linux) | — |
 | `oxhive-folders` | Starts a confined `virtiofsd` for each folder of the node that a machine sees (Linux) | — |
 | `oxhive-node` | Reads what only root can for `oxhive-vm`: the health of the drives and the messages of the services (Linux). It changes nothing | — |
+| `oxhive-keeper` | Tells how the system of the node is set up for `oxhive-vm`, and repairs it with changes that a person saw and that can be undone (Linux) | — |
 | `oxhive-update` | Changes the version of the node module by module, and goes back by itself (Linux). It runs as root and only installs what a trusted key signed | — |
 | `oxhive-box` | Runs Linux containers for `oxhive-vm`, with images from registries, volumes, terminals and limits (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
@@ -104,14 +105,15 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Passkeys | Alone or after the password, tied to the name of the server, and never a way around the second factor ([how](PASSKEYS.md)) | 3 | In progress: tried with a device made for the tests, not yet with a real one |
 | Administration | Roles of one's own, groups and tags | Everything given adds up and one function decides; who gains and loses what is seen before saving, and why somebody can do something can be asked ([how](ACCESS.md)) | 3 | In progress |
 | Administration | Quotas and self-service | A tag with limits is a project: what its machines are given is counted once, also with many requests at once, and people create their own inside it ([how](ACCESS.md#projects)) | 3 | In progress |
-| Administration | Single sign-on (OIDC) | Through the same path; the groups of the company give the access, nothing is joined by e-mail, and an administrator with a password always remains | 5 | In progress: tested with a fake provider, not yet with a real one |
-| Administration | LDAP and Active Directory | Only over TLS with the certificate checked; the same path and rules as single sign-on; no password of the directory is kept, and who leaves it loses the sessions in minutes ([how](DIRECTORY.md)) | 3 | In progress: tested with a server made for the tests, with OpenLDAP and with Samba as a domain controller, not with Windows Server |
+| Administration | Single sign-on (OIDC) | Through the same path; the groups of the company give the access, nothing is joined by e-mail, and an administrator with a password always remains | 5 | In progress: tried with Keycloak, not with another provider |
+| Administration | LDAP and Active Directory | Only over TLS with the certificate checked; the same path and rules as single sign-on; no password of the directory is kept, and who leaves it loses the sessions in minutes ([how](DIRECTORY.md)) | 3 | In progress: tried with OpenLDAP and with Samba as a domain controller, not with Windows Server |
 | Administration | Metrics, history and alerts | Prometheus; few alerts, told once when they start and once when they end; no data is never "all well" | 5 | Done; tested with fake receivers, not with a real mail server or several nodes. A year of history in 1.5 MiB for each machine ([how](METRICS.md)) |
 | Administration | Linux package | `.deb` with a user of its own, no privileges, and machines that outlive the service | 5 | Done; tried on Ubuntu 24.04 |
 | Administration | Several nodes from one web interface | Granted by the managed node, up to a role; checked there against its own permissions ([how](NODES.md)) | 3 | Done; tested with several nodes on one computer, not between real servers |
 | Administration | Import VMs from other platforms | From qcow2, VMDK, VDI, VHD, VHDX, raw or OVA; never opens other files that the image names | 5 | Done |
 | Administration | Updates without stopping VMs | [Module by module, going back by itself, and node by node](UPDATES.md). Missing: a key to publish packages with, and Windows | 5 | In progress |
 | Administration | Health of the drives of the node | [NVMe by itself, the others with smartctl](DRIVES.md); what was not read is never called good. Not on Windows. Untested on real drives | 5 | In progress |
+| Administration | How the node should be | [What differs, since when and why, with a repair that is shown first and can be undone](SETUP.md). SSH, the firewall and the servers of names undo themselves unless confirmed. Missing: alerts, and rules by address | 5 | In progress |
 | Administration | Logs of everything in one place | [Search, by machine, and a report without private data](LOGS.md) | 5 | In progress |
 | Administration | An ISO image or a disk from its address | The node [downloads it, checks its published sum and goes on after a cut](IMAGES.md); tested only with servers made for the tests | 5 | Done |
 | Administration | An image that installs a node | [A first version, never on a real server](ISO.md) | 5 | Pending |
@@ -136,7 +138,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 2 | Snapshots with memory, and suspending to disk | One action, with the disks at the same instant |
 | 2 | Snapshots on a schedule | With the same policy as backups, and never forgotten until the drive is full |
 | 3 | Automatic balancing, machines together or apart, nodes switched off when they are not needed | It explains each move, does not go back and forth, and never lowers the protection of a machine |
-| 3 | Bond of the card through which the node is managed, [remote access by VPN](NETWORKS-ACCESS.md) (written) and load balancer (designed) | A change that cuts the way to the node undoes itself |
+| 3 | Bond of the card through which the node is managed, [remote access by VPN](NETWORKS-ACCESS.md) (written) and [load balancer](FRONT.md) (written inside a network; at a port of the node and HTTPS, designed) | A change that cuts the way to the node undoes itself |
 | 3 | Network drives, iSCSI and NVMe over TCP connected from the page; encryption of disks; images and templates shared by all nodes; an ISO image from its address | An image is checked against its published sum. The key never lies beside the disk |
 | 3 | LDAP and Active Directory, passkeys, roles of one's own, groups and tags, quotas and self-service, scheduled actions, certificates from ACME | Permissions can be asked "why can this person do this?" |
 | 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place | Node by node, stopping by itself at the first problem |
@@ -173,7 +175,7 @@ and its manager of several centres. What is already in a wave above is not repea
 | 3 | Load balancer with certificates and web protection | A service has a name and machines behind; the rest is derived |
 | 4 | Self-service: catalogue, projects isolated from each other, quotas, approval, machines with an end date, spending for each project | A person asks for "a web server for two weeks", not for processors. Nothing expires without notice and a way back |
 | 4 | Kubernetes clusters | Machines like any other underneath, replaced one by one in updates, with their volumes and load balancer |
-| 4 | Declared configuration of the nodes, drift, and checks against known guides (CIS) with a repair | It shows the difference before touching, and can be undone |
+| 4 | Declared configuration of the nodes, drift, and checks against known guides (CIS) with a repair | It shows the difference before touching, and can be undone. [Done](SETUP.md) |
 | 4 | New nodes by network boot; the kernel patched or restarted without waiting for the hardware | One node is a test for the others |
 | 4 | Several centres in one view; updates without internet; a tested channel of packages | The same tested packages for everybody |
 | 4 | Secrets and certificates that renew themselves, external key servers (KMIP), access with a second person's approval, recorded sessions | A key that nobody can recover is said on the day it is made |

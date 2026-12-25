@@ -34,9 +34,10 @@ async function choices(S) {
 
 // ---- What is given ----
 
+let lists = 0;
 /** A list of roles, each over something. `value()` is what the API takes. */
 function grantsField(all, vms, there, initial) {
-  const rows = h("div", { class: "fields given" }), tags = [...new Set(vms.flatMap((v) => v.settings.tags ?? []))].sort();
+  const rows = h("div", { class: "fields given" }), tags = [...new Set([...vms.flatMap((v) => v.settings.tags ?? []), ...Object.keys(all.projects ?? {})])].sort();
   const kinds = [["all", "Everything"], ["machines", "Some machines"], ["tag", "Machines with a tag"], ["network", "A network"], ["location", "A storage location"]];
   const list = [];
   const add = (g) => {
@@ -63,11 +64,19 @@ function grantsField(all, vms, there, initial) {
           };
           return h("div", { class: "choices" }, boxes.length ? boxes : muted("There are no machines"));
         },
-        tag: () => one("Tag", tags.map((t) => [t, t]), on.tag, "No machine has a tag yet", (tag) => ({ tag })),
+        // It is written, and not only chosen: access is given before there is any machine with that tag.
+        tag: () => {
+          const id = `given-tags-${++lists}`, el = field("Tag", "", { value: on.tag ?? "", maxlength: 32, autocomplete: "off", list: id, placeholder: "laboratory" }), input = el.querySelector("input");
+          const written = () => input.setCustomValidity(input.value.trim() ? "" : "Write a tag");
+          input.addEventListener("input", written);
+          written();
+          read = () => ({ tag: input.value.trim() });
+          return [el, h("datalist", { id }, tags.map((t) => h("option", { value: t })))];
+        },
         network: () => one("Network", there.networks.map((n) => [n, n]), on.network, "There are no networks to choose", (network) => ({ network })),
         location: () => one("Location", there.locations.map((l) => [l ?? "", l ?? "Data folder"]), on.location === undefined ? undefined : on.location ?? "", "There are no storage locations", (l) => ({ location: l || null })),
       };
-      target.replaceChildren(...[draws[pick.value]()].filter(Boolean));
+      target.replaceChildren(...[draws[pick.value]()].flat().filter(Boolean));
     };
     pick.addEventListener("change", () => {
       if (["network", "location"].includes(pick.value)) role.querySelector("select").value = "user";

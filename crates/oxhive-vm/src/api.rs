@@ -11,7 +11,7 @@ use crate::ha_api;
 use crate::light::lighten;
 use crate::manager::{door, ports::written};
 use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
-use crate::model::{NewDisk, Settings, check_iso_name};
+use crate::model::{Bus, NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
 use crate::nodes::Peer;
@@ -95,6 +95,7 @@ pub fn router(app: App) -> Router {
         .route("/networks/revert", post(networks::revert))
         .route("/networks/explain", post(networks::explain))
         .route("/networks/talks", get(networks::talks))
+        .route("/networks/services", get(networks::services))
         .route("/networks/shared", get(networks::shared).post(networks::create_shared))
         .route("/networks/shared/{id}", put(networks::edit_shared).delete(networks::leave_shared))
         .route("/networks/shared/{id}/accept", post(networks::accept_shared))
@@ -115,6 +116,7 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/disks", post(add_disk))
         .route("/vms/{id}/disks/{index}/resize", post(resize_disk))
         .route("/vms/{id}/disks/{index}/move", post(move_disk))
+        .route("/vms/{id}/disks/{index}/bus", post(change_bus))
         .route("/vms/{id}/disks/{index}/detach", post(detach_disk))
         .route("/vms/{id}/detached/{index}/attach", post(attach_disk))
         .route("/vms/{id}/detached/{index}", delete(delete_detached))
@@ -233,6 +235,7 @@ pub fn router(app: App) -> Router {
         .merge(crate::downloads::bridge())
         .merge(crate::manager::shares::bridge())
         .merge(crate::logs::bridge())
+        .merge(crate::setup::bridge())
         .merge(crate::updates::bridge())
         .merge(crate::vpn_api::bridge())
         .merge(crate::snapshots_api::bridge())
@@ -278,6 +281,8 @@ pub fn router(app: App) -> Router {
         .route("/networks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/networks.js"))))
         .route("/projects.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/projects.js"))))
         .route("/access.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/access.js"))))
+        .route("/services.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/services.js"))))
+        .route("/way.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/way.js"))))
         .route("/talks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/talks.js"))))
         .route("/cards.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cards.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
@@ -323,6 +328,7 @@ pub fn router(app: App) -> Router {
         .route("/usage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/usage.js"))))
         .route("/resources.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/resources.js"))))
         .route("/drives.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/drives.js"))))
+        .route("/setup.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/setup.js"))))
         .route("/updates.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/updates.js"))))
         .route("/logs.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/logs.js"))))
         .route("/style.css", get(async || asset("text/css; charset=utf-8", include_str!("../ui/style.css"))))
@@ -1006,6 +1012,18 @@ async fn resize_disk(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DiskBus {
+    /// Its system has to have the driver already, or it does not start until this is changed back.
+    bus: Bus,
+}
+
+async fn change_bus(State(app): State<App>, Path((id, index)): Path<(u32, usize)>, Json(b): Json<DiskBus>) -> Result<Accepted> {
+    app.manager.view(id)?;
+    Ok(app.run(&format!("change the kind of disk {index}"), Some(id), move |m| async move { m.change_bus(id, index, b.bus).await }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Detach {
     /// Even if the system of the machine says that it is using it.
     #[serde(default)]
@@ -1271,7 +1289,8 @@ async fn delete_iso(State(app): State<App>, Path(name): Path<String>) -> Result<
     if !path.is_file() {
         return Err(Error::not_found("That ISO does not exist"));
     }
-    tokio::fs::remove_file(path).await?;
+    // A machine that started with it may still be running, although it is not in its drive any more.
+    tokio::task::spawn_blocking(move || crate::manager::discard(&path, crate::manager::When::After)).await??;
     // What was known of where it came from goes with it.
     let _ = app.manager.downloads.release(&name);
     Ok(StatusCode::NO_CONTENT)

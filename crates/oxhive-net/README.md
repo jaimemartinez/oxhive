@@ -128,7 +128,8 @@ which has no privileges:
 - [Networks between paired nodes](../../docs/NETWORKS.md) do go encrypted, through WireGuard on UDP
   port 14790 (`--nodes-port`). The private key is `nodes.key` in the data folder; it never leaves it.
 - Only these are touched: `oxb-`, `oxv-`, `oxx-` and `oxn-` (groups of cards) interfaces marked `oxhive-net`, `oxw-nodes`,
-  `oxp…` and `oxd-…` for the networks between nodes, `oxr-`, `oxs-`, `oxw-door`, the `oxhive_door` table and the routes of table 14793 for
+  `oxp…` and `oxd-…` for the networks between nodes, `oxf-`, `oxg-`, the `oxhive_front` table and the routes of table 14794 for
+  [services of several machines](../../docs/FRONT.md), `oxr-`, `oxs-`, `oxw-door`, the `oxhive_door` table and the routes of table 14793 for
   [remote access](../../docs/NETWORKS-ACCESS.md) (UDP port 14794, private key `door.key`), the
   `oxhive_net` tables, and the physical interfaces that you declare in a `vlan` network or a group,
   [unless another program keeps them](../../docs/NETWORKS.md#cards-of-the-node).
@@ -138,6 +139,11 @@ which has no privileges:
   required, and the change undoes itself unless you run `confirm` in time.
 - The network lives in the kernel: it keeps working without this process and without quorum.
   After a reboot, put it back with `serve --restore` or `apply`.
+
+A network of the node may have the same block as one that the node reaches by itself: it gives the node no address and no route, so
+nothing is cut, and there is a warning that its machines do not reach those computers. The address by which remote access comes in is
+the node's own, and so are those of the services of several machines, so one that is that of its router, its DNS server or itself is refused. A declaration that was already like this only
+gets the warning.
 
 ## API
 
@@ -162,17 +168,33 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 | `GET /v1/vm/shared` | —. Networks between nodes: public key, problems and who is heard |
 | `PUT /v1/vm/shared` | `{networks}`, all of them, with the cards of the other nodes |
 | `GET /v1/vm/door` | —. Remote access: public key, open networks, which cards are reached and when each device was last there |
+| `GET /v1/vm/fronts` | —. [Services of several machines](../../docs/FRONT.md): where each one is and how its machines are |
 | `PUT /v1/vm/door` | `{on, port, range, devices}`, all of them. Whoever is missing is out when it answers |
 | `POST /v1/vm/preview` | `{change}`, without the wrapper |
 | `POST /v1/vm/change` | `{change, accept_risk?, confirm_secs?}` |
-| `POST /v1/vm/explain`, `/confirm`, `/revert` | As above |
+| `POST /v1/vm/explain`, `/confirm`, `/revert` | As above. `explain` counts a change that is not confirmed yet |
 
 ## Limitations
 
 - Removing a rule does not cut connections already established.
 - A manual edit of the filter that keeps the number of rules is not detected.
-- With `br_netfilter` active (Docker usually enables it), the host's IP firewall also filters
-  traffic between VMs. You get a warning, but it is not changed.
+- Another firewall of the node can stop what crosses it: containers with NAT, remote access and,
+  with `br_netfilter` active, the traffic between the VMs of a network. It can also stop what ends in
+  it: the services of several machines. `GET /v1/vm/state` says so in
+  `crossing`, with the lines that let it through, but it is never changed. If one of its rules asks
+  something that is not known here, it says that it may. Rules of `iptables-legacy` are only told to
+  be there, since the service may not read them.
+
+  Lines typed in Docker's chain are lost when the node starts again. To keep them, write each one in
+  `/etc/systemd/system/docker.service.d/oxhive.conf`, and then `sudo systemctl daemon-reload`:
+
+  ```ini
+  [Service]
+  ExecStartPost=/bin/sh -c '/usr/sbin/iptables -C DOCKER-USER -i oxc-+ -j ACCEPT 2>/dev/null || /usr/sbin/iptables -I DOCKER-USER -i oxc-+ -j ACCEPT'
+  ExecStartPost=/bin/sh -c '/usr/sbin/iptables -C DOCKER-USER -o oxc-+ -j ACCEPT 2>/dev/null || /usr/sbin/iptables -I DOCKER-USER -o oxc-+ -j ACCEPT'
+  ```
+
+  Those of `ufw` and firewalld stay by themselves.
 - `explain` answers about IPv4 addresses and machines, not about IPv6 addresses.
 - Except for the networks between paired nodes, each node has its own declaration. VXLAN networks have to be created on each one, and
   groups only cover VMs of the same node; for those of others, write rules from a CIDR.
@@ -186,9 +208,9 @@ with real traffic need Linux and `sudo`:
 ```sh
 sudo apt-get install -y iproute2 nftables
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -n" \
-  cargo test -p oxhive-net --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns -- --ignored --test-threads=1
+  cargo test -p oxhive-net --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --test front_netns -- --ignored --test-threads=1
 ```
 
-They work inside `oxhtest-…`, `oxtest-…`, `oxhcard-…`, `oxhsix-…`, `oxhname-…` and `oxhdoor-…` network namespaces and delete them when done. With
+They work inside `oxhtest-…`, `oxtest-…`, `oxhcard-…`, `oxhsix-…`, `oxhname-…`, `oxhdoor-…` and `oxhfront-…` network namespaces and delete them when done. With
 `qemu-system-x86_64` installed, QEMU also opens a tap as an unprivileged user. If the kernel
 lacks `vxlan`, `geneve`, `wireguard` or `nf_conntrack_bridge`, install `linux-modules-extra-$(uname -r)`.

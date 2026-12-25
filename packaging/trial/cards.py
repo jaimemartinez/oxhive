@@ -5,7 +5,8 @@
 
 One machine has a card where the node gives the addresses and another with a fixed one, and later a third. Another
 machine is as those configured before Oxhive set up every card: what was changed by hand in it has to stay until it is
-saved again. In both, what somebody wrote in a file of their own stays.
+saved again. In both, what somebody wrote in a file of their own stays. A third one is new, and somebody follows old
+notes in it: a file of their own for the second card, by its address (MAC), when it is already set up.
 
 Each start writes down inside what it sees and shuts down, and it is read from the disk. Needs KVM, nftables and root.
 Only for a computer that is thrown away after: it changes its networks and makes machines."""
@@ -15,8 +16,9 @@ sys.dont_write_bytecode = True
 import installed as t
 from installed import check, sh, wait
 
-LAN, DB = "10.60.0.", "10.61.0."
+LAN, DB, INSIDE = "10.60.0.", "10.61.0.", "10.62.0."
 HAND, OWN = DB + "99", LAN + "77"
+NOTED = 9103
 MACHINES = "/var/lib/oxhive/vms"
 
 # Inside of the machine, at each start.
@@ -47,18 +49,23 @@ seen = {
     "search": sh("resolvectl", "domain"), "waited": times, "user": sh("id", "trial"), "host": sh("hostname"),
 }
 if n == 1:
-    # Somebody changes the file of cloud-init for the second card, by the name that it has, and writes one of their own.
     second = next(name for name, c in cards.items() if c["mac"].startswith("52:54:00:10:"))
+    own = "    eth0:\n      addresses: [OWN/24]\n"
+if n == 1 and seen["host"] == "cards-NOTED":
+    own = "    inside:\n      match: {macaddress: \"%s\"}\n      dhcp4: true\n" % cards[second]["mac"]
+elif n == 1:
+    # Somebody changes the file of cloud-init for the second card, by the name that it has, and writes one of their own.
     seen["by_hand"] = second + " " + sh("netplan", "set", "--origin-hint", "50-cloud-init", "ethernets.%s.addresses=[HAND/24]" % second)
     seen["file_after"] = read(FILE)
+if n == 1:
     with open("/etc/netplan/60-inside.yaml", "w") as f:
-        f.write("network:\n  version: 2\n  ethernets:\n    eth0:\n      addresses: [OWN/24]\n")
+        f.write("network:\n  version: 2\n  ethernets:\n" + own)
     os.chmod("/etc/netplan/60-inside.yaml", 0o600)
 with open("%s/start-%d.json" % (at, n), "w") as f:
     json.dump(seen, f)
 os.sync()
 subprocess.run(["systemctl", "poweroff"])
-""".replace("HAND", HAND).replace("OWN/", OWN + "/")
+""".replace("HAND", HAND).replace("OWN/", OWN + "/").replace("NOTED", str(NOTED))
 
 UNIT = """[Unit]
 Description=Trial of the network cards
@@ -162,6 +169,7 @@ class Node(t.Api):
         intent, here = now["intent"], {"local": {"node": now["node"]}}
         intent["networks"] = [
             {"name": "lan", "kind": here, "cidrs": [LAN + "0/24"], "gateway": LAN + "1", "dhcp": {"names": True}},
+            {"name": "inside", "kind": here, "cidrs": [INSIDE + "0/24"], "gateway": INSIDE + "1", "dhcp": {"names": True}},
             {"name": "db", "kind": here, "cidrs": [DB + "0/24"]},
         ]
         self.do("PUT", "/networks", {"revision": now["revision"], "intent": intent})
@@ -169,13 +177,13 @@ class Node(t.Api):
         if pending:
             self.do("POST", "/networks/confirm", {"id": pending["id"]})
 
-    def machine(self, id, image, fixed):
-        """Two cards: one where the node gives the addresses, and one with a fixed address."""
+    def machine(self, id, image, second):
+        """Two cards. In the first one the node gives the addresses."""
         name = f"cards-{id}.qcow2"
         self.upload(name, image)
         self.do("POST", f"/imports/{name}", {"id": id, "name": f"cards-{id}", "cores": 2, "memory_mib": 1536, "bus": "virtio", "guest": guest(id)})
         # The slot of the first card is kept: its name comes from it.
-        self.settings(id, lambda s: s.update(networks=[{"mode": "named", "network": "lan", "slot": s["networks"][0]["slot"]}, {"mode": "named", "network": "db", "addresses": [fixed]}]))
+        self.settings(id, lambda s: s.update(networks=[{"mode": "named", "network": "lan", "slot": s["networks"][0]["slot"]}, {"mode": "named", **second}]))
 
     def settings(self, id, change):
         s = self.call("GET", f"/vms/{id}")[1]["settings"]
@@ -239,7 +247,7 @@ def main(a):
     api.make_networks()
 
     new, fixed = 9101, DB + "5"
-    api.machine(new, ready, fixed)
+    api.machine(new, ready, {"network": "db", "addresses": [fixed]})
     one = api.turn(new, 1, a.work)
     calm(new, one, 1)
     check(ips(one, "eth1") == [fixed + "/24"], new, "the second card has its fixed address", one["cards"])
@@ -257,7 +265,7 @@ def main(a):
 
     # As a version before kept it: without saying that it follows its cards.
     old, fixed = 9102, DB + "6"
-    api.machine(old, ready, fixed)
+    api.machine(old, ready, {"network": "db", "addresses": [fixed]})
     sh("systemctl", "stop", "oxhive.service")
     at = f"{MACHINES}/{old}/config.json"
     with open(at) as f:
@@ -285,7 +293,17 @@ def main(a):
     calm(old, three, 3)
     check(three["instance"] != two["instance"] and ips(three, "eth1") == [fixed + "/24"], old, "saved again, all its cards are set up", three["cards"])
     check(HAND not in three["file"] and OWN + "/24" in ips(three, "eth0"), old, "only the file of cloud-init is written again", three["file"])
-    for id in (new, old):
+
+    api.machine(NOTED, ready, {"network": "inside"})
+    one = api.turn(NOTED, 1, a.work)
+    calm(NOTED, one, 1)
+    mine = ips(one, "eth1")
+    check(len(mine) == 1 and mine[0].startswith(INSIDE), NOTED, "the second card has the address that the node gives", one["cards"])
+    two = api.turn(NOTED, 2, a.work)
+    # The network of that card has a way out too, and the file of their own does not say that it is not to be used.
+    calm(NOTED, two, 2)
+    check("inside:" in two["own"] and ips(two, "eth1") == mine, NOTED, "with the old notes followed, it goes on the same", two["cards"], two["own"])
+    for id in (new, old, NOTED):
         api.do("DELETE", f"/vms/{id}")
 
 

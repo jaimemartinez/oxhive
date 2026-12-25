@@ -172,6 +172,39 @@
         },
         "type": "object"
       },
+      "BackChange": {
+        "properties": {
+          "accept": {
+            "description": "Of `way` in a cluster: the `cluster.accept` that was shown, if there was one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proof": {
+            "$ref": "#/components/schemas/Proof"
+          },
+          "seconds": {
+            "description": "Until it is undone if nobody confirms it. Only counts for what can cut the way to the node.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sum": {
+            "type": "string"
+          },
+          "thing": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thing",
+          "sum"
+        ],
+        "type": "object"
+      },
       "Boot": {
         "enum": [
           "disk",
@@ -773,6 +806,18 @@
         ],
         "type": "object"
       },
+      "DiskBus": {
+        "properties": {
+          "bus": {
+            "$ref": "#/components/schemas/Bus",
+            "description": "Its system has to have the driver already, or it does not start until this is changed back."
+          }
+        },
+        "required": [
+          "bus"
+        ],
+        "type": "object"
+      },
       "Disks": {
         "enum": [
           "stay",
@@ -1159,6 +1204,22 @@
         ],
         "type": "object"
       },
+      "KeepSo": {
+        "properties": {
+          "is": {
+            "description": "How it was when it was decided.",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "is",
+          "reason"
+        ],
+        "type": "object"
+      },
       "Leaving": {
         "properties": {
           "force": {
@@ -1216,6 +1277,58 @@
         },
         "required": [
           "active"
+        ],
+        "type": "object"
+      },
+      "MakeChange": {
+        "properties": {
+          "accept": {
+            "description": "Of `way` in a cluster: the `cluster.accept` that was shown, if there was one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cards": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WayCards"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/Proof",
+            "description": "The code or the passkey of whoever has a second factor."
+          },
+          "seconds": {
+            "description": "The time to confirm it. 180 without it.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sum": {
+            "description": "Of what was shown: another change is refused.",
+            "type": "string"
+          },
+          "thing": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thing",
+          "points",
+          "sum"
         ],
         "type": "object"
       },
@@ -2073,6 +2186,33 @@
         "required": [
           "name",
           "size_gib"
+        ],
+        "type": "object"
+      },
+      "NodeDefinition": {
+        "properties": {
+          "dns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ksm": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ntp": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ntp",
+          "dns"
         ],
         "type": "object"
       },
@@ -3167,6 +3307,36 @@
         ],
         "type": "object"
       },
+      "SetupChoice": {
+        "properties": {
+          "cards": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WayCards"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only for `way`, whose only point is `way.cards`."
+          },
+          "points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "thing": {
+            "description": "`time`, `names`, `ssh`, `updates`, `kernel`, `services`, `firewall` or `way`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "thing",
+          "points"
+        ],
+        "type": "object"
+      },
       "ShareKind": {
         "enum": [
           "nfs",
@@ -3273,6 +3443,17 @@
         },
         "required": [
           "what"
+        ],
+        "type": "object"
+      },
+      "ShowBack": {
+        "properties": {
+          "thing": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thing"
         ],
         "type": "object"
       },
@@ -3583,11 +3764,50 @@
         ],
         "type": "string"
       },
+      "WaitingChange": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
       "Way": {
         "enum": [
           "rehearse",
           "move",
           "take"
+        ],
+        "type": "string"
+      },
+      "WayCards": {
+        "description": "Two cards for the way to the node: the one that it uses now, and the one that comes in.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/WayMode",
+            "description": "`backup` without it."
+          },
+          "with": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "card",
+          "with"
+        ],
+        "type": "object"
+      },
+      "WayMode": {
+        "description": "`backup`: the new one works and the other one waits. `lacp`: both at once, and the switch needs those ports in one group.",
+        "enum": [
+          "backup",
+          "lacp"
         ],
         "type": "string"
       },
@@ -8496,6 +8716,28 @@
         ]
       }
     },
+    "/networks/services": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Services that several machines give together: where each one is, and which machines answer",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
     "/networks/shared": {
       "get": {
         "description": "Needs: Viewer of all",
@@ -9285,6 +9527,299 @@
         "summary": "Set the most that the machines with a tag have together, which makes it a project",
         "tags": [
           "Users and accounts"
+        ]
+      }
+    },
+    "/setup": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "How the node is set up, how it should be, since when it differs, and the change that waits to be confirmed",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/back": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put it back, by the `sum` of what was shown. It asks for the second factor, if there is one",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/back/show": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShowBack"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The change that would put a thing back as it was before Oxhive changed it",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/confirm": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaitingChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Keep the change that waits",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/definition": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeDefinition"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What a site chooses: its servers of time (`ntp`) and of names (`dns`), and whether equal memory is kept once (`ksm`, null not to look at it)",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/drop": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaitingChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Undo the change that waits",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/kept/{point}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "point",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Tell again that it differs",
+        "tags": [
+          "The node"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "point",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeepSo"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Keep something as it is, with the reason. It counts only for the value `is`: if it changes, it is told again",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/make": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MakeChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Make the change that was shown, by its `sum`. If it can cut the way to the node it undoes itself after `seconds` unless it is confirmed. It asks for the second factor, if there is one",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/show": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupChoice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The exact change that would repair those points. It touches nothing",
+        "tags": [
+          "The node"
         ]
       }
     },
@@ -10909,6 +11444,58 @@
           }
         },
         "summary": "Add a disk to machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/disks/{index}/bus": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiskBus"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the kind of disk `index` of machine `id`",
         "tags": [
           "Machines"
         ]

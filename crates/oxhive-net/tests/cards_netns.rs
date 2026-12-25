@@ -1,4 +1,5 @@
-//! Groups of cards with real interfaces and a real `systemd-networkd` beside them. As in
+//! Groups of cards with real interfaces and a real `systemd-networkd` beside them, and what the node
+//! itself needs of its cards. As in
 //! `netns.rs`, everything is inside `oxhcard-…` namespaces that are deleted at the end.
 //!
 //!   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -n" \
@@ -10,6 +11,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 const NETWORKD: &str = "/usr/lib/systemd/systemd-networkd";
@@ -75,7 +77,7 @@ impl Lab {
         let mut c = Command::new("ip");
         let dir = self.dir.display();
         c.args(["netns", "exec", &format!("{}node", self.prefix), "sh", "-ec"]);
-        c.arg(format!("mkdir -p /run/systemd/netif; mount --bind {dir}/netif /run/systemd/netif; {script}")).stdin(Stdio::null());
+        c.arg(format!("mkdir -p /run/systemd/netif; mount --bind {dir}/netif /run/systemd/netif; [ ! -e {dir}/resolv.conf ] || mount --bind {dir}/resolv.conf /etc/resolv.conf; {script}")).stdin(Stdio::null());
         c
     }
 
@@ -313,4 +315,105 @@ fn beside_networkd() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(lab.found(), ours, "networkd undid the group");
     assert!(lab.state()["problems"] == json!([]) && lab.card("oxn-up")["problems"] == json!([]), "{}", lab.state());
+}
+
+/// The way of the node is read from the real kernel: nothing that is made here takes it away.
+#[test]
+#[ignore = "needs Linux, root, iproute2 and nftables"]
+fn the_node_keeps_its_way_out() {
+    let mut lab = Lab::new("way");
+    std::fs::write(lab.dir.join("resolv.conf"), "nameserver 192.0.2.53\n").unwrap();
+    lab.ip("node", "addr add 10.9.0.7/24 dev c1");
+    lab.ip("node", "addr add 2001:db8:9::7/64 dev c1 nodad");
+    lab.ip("switch", "addr add 10.9.0.1/24 dev p1");
+    lab.ip("switch", "addr add 192.0.2.53/32 dev lo");
+    lab.ip("node", "route add default via 10.9.0.1");
+    lab.serve();
+    let out = |lab: &Lab| {
+        for ip in ["10.9.0.1", "192.0.2.53"] {
+            sh(&format!("ip netns exec {}node ping -c1 -W5 {ip}", lab.prefix));
+        }
+    };
+    out(&lab);
+    let with = |cidr: &str, door: Option<&str>| {
+        let mut n = json!({ "name": "new", "kind": { "local": { "node": "a" } }, "cidrs": [cidr] });
+        door.iter().for_each(|d| n["door"] = (*d).into());
+        json!([n])
+    };
+    for (cidr, door, why) in [("10.9.0.0/24", "10.9.0.1", "is the router of this node"), ("10.9.0.0/24", "10.9.0.7", "is of this node, in c1"), ("192.0.2.0/24", "192.0.2.53", "this node asks for names")] {
+        let e = lab.change(60, |i| i["networks"] = with(cidr, Some(door))).unwrap_err();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(lab.state()["intent"]["networks"], json!([]));
+        out(&lab);
+    }
+    // The same block, by itself, only costs its machines those computers.
+    let r = lab.change(60, |i| {
+        i["networks"] = with("10.9.0.0/24", None);
+        i["networks"][0]["ipv6"] = json!({ "cidr": "2001:db8:9::/64" });
+    });
+    lab.keep(r);
+    out(&lab);
+    let said = lab.state()["warnings"].to_string();
+    for block in ["10.9.0.0/24", "2001:db8:9::/64"] {
+        assert!(said.contains(&format!("{block} (new) is also what this node reaches through c1")), "{said}");
+    }
+}
+
+/// What a check answers is what the filter of the kernel does at that moment.
+#[test]
+#[ignore = "needs Linux, root, iproute2 and nftables"]
+fn a_check_says_what_the_filter_does() {
+    let mut lab = Lab::new("check");
+    lab.answer("p1");
+    lab.serve();
+    lab.keep(lab.change(60, |i| i["networks"] = lan("c1")));
+    lab.plug();
+    lab.reaches("the machine reaches the other end");
+    let same = |lab: &Lab, enters: bool| {
+        let v = lab.call("POST", "/v1/vm/explain", json!({ "from": "10.20.0.1", "to": "vm-1", "service": "icmp" })).unwrap();
+        assert_eq!(v["verdict"], if enters { "allowed" } else { "blocked" }, "{v}");
+        let ping = Command::new("ip").args(["netns", "exec", &format!("{}switch", lab.prefix), "ping", "-c2", "-W2", "10.20.0.2"]).stdout(Stdio::null()).status().unwrap();
+        assert_eq!(ping.success(), enters);
+    };
+    same(&lab, false);
+    let look = |i: &mut Value| {
+        i["groups"] = json!([{ "name": "db", "vms": ["vm-1"] }]);
+        i["rules"] = json!([{ "name": "look", "from": { "cidr": "10.20.0.1/32" }, "to": "db", "services": ["icmp"] }]);
+    };
+    // Only the filter: it stays at once, and it is taken away with another change.
+    assert!(lab.change(60, look).unwrap()["pending"].is_null());
+    same(&lab, true);
+    assert!(lab.change(60, |i| i["rules"] = json!([])).unwrap()["pending"].is_null());
+    same(&lab, false);
+
+    // With a network too it waits for somebody to keep it. Nobody has yet, and it already counts.
+    let r = lab.change(60, |i| {
+        look(i);
+        i["networks"].as_array_mut().unwrap().push(json!({ "name": "more", "kind": { "local": { "node": "a" } }, "cidrs": ["10.30.0.0/24"] }));
+    });
+    assert!(r.unwrap()["pending"]["id"].is_string());
+    same(&lab, true);
+    // Asked without a pause while it is undone: once the kernel no longer lets it in, nor does the answer.
+    let filter = || sh(&format!("ip netns exec {}node nft list ruleset", lab.prefix)).contains("10.20.0.1");
+    assert!(filter());
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| {
+            let mut after = 0;
+            while !over.load(SeqCst) || after == 0 {
+                let there = filter();
+                let v = lab.call("POST", "/v1/vm/explain", json!({ "from": "10.20.0.1", "to": "vm-1", "service": "icmp" })).unwrap();
+                if !there {
+                    after += 1;
+                    assert_eq!(v["verdict"], "blocked", "the filter no longer has the rule: {v}");
+                }
+            }
+            after
+        });
+        let undone = lab.call("POST", "/v1/vm/revert", json!({}));
+        over.store(true, SeqCst);
+        assert_eq!(undone.unwrap()["reverted"], true);
+        println!("asked {} times after it was gone", asked.join().unwrap());
+    });
+    same(&lab, false);
 }

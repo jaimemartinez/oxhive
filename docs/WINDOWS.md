@@ -28,6 +28,24 @@ node, are not used (`hv-passthrough`, `hv-no-nonarch-coresharing`, `hv-reenlight
 We do not know if Windows asks to be activated again after this change. The identity of the machine,
 its disks and its network cards are the same, but it was only tried with an evaluation copy.
 
+## Its disk to VirtIO
+
+A new machine for Windows has its disk on SATA, because the installer of Windows has no driver for
+VirtIO. Once it is installed, the disk [can change](RUNNING.md#virtio-or-sata), but Windows has to load the driver
+from the moment it starts, and it only does so if it has already seen a VirtIO disk. Otherwise it stops with
+`INACCESSIBLE_BOOT_DEVICE`. The order that the page gives:
+
+1. Install the drivers (virtio-win-guest-tools) with the disk still on SATA.
+2. Add a VirtIO disk of 1 GiB and start Windows with it. It has to appear in the device manager without a warning.
+3. Shut Windows down completely, with `shutdown /s /t 0`: the fast startup leaves it half asleep.
+4. Change the disk to VirtIO and start. When it has started, the small one can go.
+
+If it does not start, change it back to SATA. With BitLocker it may ask for the recovery key.
+
+This is how Windows is known to behave. **We have not tried it yet with a Windows inside**, neither the
+change nor the way back: only that the machine starts with its disk connected in each way and that the
+disk holds the same.
+
 ## What it gives
 
 Windows Server 2025, 3 cores and 3 GiB, always from the same disk, on QEMU 8.2.2. Six rounds: two

@@ -185,7 +185,7 @@ fn a_version_says_all_that_it_understands() {
     for c in CHOICES {
         assert!(all.iter().filter(|w| w.starts_with(&format!("{c}="))).count() > 1 && all.contains(c), "{c}: {all:?}");
     }
-    for w in ["name", "autostart.delay_secs", "networks.mode=user", "networks.mac", "networks.forwards.guest", "disks.size_gib", "disks.place", "resources.cpu_limit", "folders.name", "folders.write"] {
+    for w in ["name", "autostart.delay_secs", "networks.mode=user", "networks.mac", "networks.forwards.guest", "disks.size_gib", "disks.place", "resources.cpu_limit", "folders.name", "folders.write", SERVICES] {
         assert!(all.contains(w), "{w}: {all:?}");
     }
     assert!(all.iter().all(|w| !w.contains(['?', ' ', ',']) && w.is_ascii()), "{all:?}");

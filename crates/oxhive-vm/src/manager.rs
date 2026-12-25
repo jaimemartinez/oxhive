@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::confine::{Level, Program, Report};
-use crate::model::{Arch, Detached, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Shape, Vm, is_safe_name};
+use crate::model::{Arch, Bus, Detached, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Shape, Vm, is_safe_name};
 use crate::tasks::now;
 use crate::nodes::Nodes;
 use crate::qemu::{self, Tools, build_args, disk_path, port_taken, process_name};
@@ -76,7 +76,7 @@ pub use files::{Download, this_is_the_program};
 pub use retain::{OwnRule, Policy};
 pub use snap_rule::SnapshotRule;
 pub use storage::{SafeWrites, free_space};
-pub(crate) use storage::{aside as apart, is_volume, normal, sync_folder};
+pub(crate) use storage::{aside as apart, When, discard, is_volume, normal, sync_folder};
 pub use template::NewClone;
 pub(crate) use template::backing;
 pub use trial::TrialPolicy;
@@ -358,6 +358,7 @@ pub struct Manager {
     lost: Vec<unread::Lost>,
     shares: limits::Shares,
     pub(crate) care: crate::care::Care,
+    pub(crate) setup: crate::setup::Setup,
     pub(crate) downloads: crate::downloads::Downloads,
     pub(crate) rollouts: crate::rollout::Rollouts,
     folders: folders::Folders,
@@ -467,6 +468,7 @@ impl Manager {
         let storage = storage::Storage::load(&data)?;
         let (moves, lost) = migrate::load(&data, &storage)?;
         let ha = ha::Ha::load(&data)?;
+        let setup = crate::setup::Setup::load(&data);
         let needed = put_back::finish_all(&data.join("vms"))?;
         let mut vms = BTreeMap::new();
         for e in std::fs::read_dir(data.join("vms"))? {
@@ -549,6 +551,7 @@ impl Manager {
             lost,
             shares: Default::default(),
             care: Default::default(),
+            setup,
             downloads,
             drives: Default::default(),
             rollouts: Default::default(),
@@ -771,10 +774,11 @@ impl Manager {
                 let problem = if paused_itself {
                     let blocks = c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default();
                     // Once it stopped, it is known whether that was because of the resume, and it stays so.
-                    let known = entry.problem.lock().unwrap().as_ref().map(|p| p.again);
+                    let (known, moved) = entry.problem.lock().unwrap().as_ref().map(|p| (p.again, p.moved.clone())).unzip();
+                    let moved = moved.unwrap_or_default();
                     let again = known.unwrap_or_else(|| entry.resumed.lock().unwrap().take().is_some_and(|(pid, at)| pid == rt.pid && at.elapsed() < AGAIN));
-                    let arriving = entry.arriving_problem().map(|text| storage::Fault { text, failed: false, again: false });
-                    arriving.or(storage::fault(&entry.vm(), &blocks, again))
+                    let arriving = entry.arriving_problem().map(|text| storage::Fault { text, failed: false, again: false, moved: moved.clone() });
+                    arriving.or(storage::fault(&entry.vm(), &blocks, again, moved))
                 } else {
                     None
                 };
@@ -1056,7 +1060,8 @@ impl Manager {
             self.vms.write().unwrap().insert(id, e.clone());
             return Err(err);
         }
-        if let Err(err) = tokio::fs::remove_dir_all(self.vm_dir(id)).await {
+        let dir = self.vm_dir(id);
+        if let Err(err) = tokio::task::spawn_blocking(move || storage::remove_folder(&dir)).await.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
             if self.vm_dir(id).join("config.json").exists() {
                 self.vms.write().unwrap().insert(id, e.clone());
             }
@@ -1116,6 +1121,24 @@ impl Manager {
         let size = format!("{size_gib}G");
         qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()])
             .await?;
+        self.save(&e, vm)
+    }
+
+    /// Only with the machine off. Whether its system has the driver is known by nobody but whoever asks.
+    pub async fn change_bus(&self, id: u32, number: usize, bus: Bus) -> Result<()> {
+        let e = self.entry(id)?;
+        self.settle_handing().await?;
+        let _op = self.turn_of(&e).await?;
+        self.require_changeable_disks(&e).await?;
+        let mut vm = e.vm();
+        if vm.detached.iter().any(|d| d.disk.number.map(usize::from) == Some(number)) {
+            return Err(Error::conflict("That disk is detached: attach it first"));
+        }
+        let index = vm.position(number)?;
+        if e.runtime().is_some() {
+            return Err(Error::conflict("A disk can only be connected in another way with the machine off: shut it down first"));
+        }
+        vm.change_bus(index, bus)?;
         self.save(&e, vm)
     }
 

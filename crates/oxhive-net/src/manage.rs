@@ -4,6 +4,7 @@
 //! here lets it name an interface to create, choose who may open one or touch what is foreign.
 
 use crate::cards::Facts;
+use crate::crossing::Crossing;
 use crate::compile::compile;
 use crate::engine::{now, Applied, Engine, Guard, Options, Pending, Saved, check};
 use crate::error::{Error, Result};
@@ -107,17 +108,20 @@ pub struct Intent {
     pub networks: Vec<Network>,
     pub groups: Vec<Group>,
     pub rules: Vec<Rule>,
+    /// Services that are not given. They can be taken out of here, and nothing can be put in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken: Vec<Broken>,
 }
 
 impl Intent {
     /// Without the networks between nodes, which are not changed from here.
     fn of(d: &Desired) -> Self {
         let networks = d.networks.iter().filter(|n| n.shared().is_none()).cloned().collect();
-        Self { nodes: d.nodes.clone(), bonds: d.bonds.clone(), networks, groups: d.groups.clone(), rules: d.rules.clone() }
+        Self { nodes: d.nodes.clone(), bonds: d.bonds.clone(), networks, groups: d.groups.clone(), rules: d.rules.clone(), broken: d.broken.clone() }
     }
 
     fn with(self, ports: Vec<Port>) -> Desired {
-        Desired { nodes: self.nodes, bonds: self.bonds, networks: self.networks, ports, groups: self.groups, rules: self.rules }
+        Desired { nodes: self.nodes, bonds: self.bonds, networks: self.networks, ports, groups: self.groups, rules: self.rules, broken: self.broken }
     }
 
     /// Changes whenever the intent does, so that nobody overwrites what they have not seen.
@@ -295,6 +299,8 @@ pub struct Overview {
     /// Of the node as a whole.
     pub problems: Vec<String>,
     pub warnings: Vec<String>,
+    /// Another firewall of the node that stops, or may stop, what is ours.
+    pub crossing: Option<Crossing>,
     pub ports: Vec<PortState>,
     pub interfaces: Vec<Interface>,
     pub addresses: Vec<Ipv4Addr>,
@@ -333,6 +339,9 @@ impl<H: Host> Engine<H> {
         }
         if c.intent.networks.iter().any(|n| n.shared().is_some()) {
             return Err(Error::invalid("A network between nodes is not declared here"));
+        }
+        if c.intent.broken.iter().any(|b| !now.broken.contains(b)) {
+            return Err(Error::invalid("A service that is not given can be repaired or deleted, and not declared"));
         }
         for n in now.networks.iter().filter(|n| n.shared().is_none()) {
             let users: BTreeSet<_> = now.ports.iter().filter(|p| p.network == n.name).map(|p| p.vm.as_str()).collect();
@@ -439,7 +448,7 @@ impl<H: Host> Engine<H> {
             let Some(n) = gives(&next, c) else { continue };
             let known = old.iter().find(|p| p.mac == c.mac && p.network == c.network).and_then(|p| p.ips.first()).copied();
             // One that somebody chose for another machine is left to it, but never while in use.
-            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && n.gateway != Some(*ip) && n.door != Some(*ip) && n.giver().is_none_or(|g| g.1 != *ip);
+            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && !n.is_own(*ip);
             if let Some(ip) = known.filter(good).filter(|ip| c.running || !fixed.contains(ip)) {
                 held.entry(ip).or_insert(c.mac);
             }
@@ -595,6 +604,7 @@ impl<H: Host> Engine<H> {
                 ipv6: a.ipv6.map(|cidr| Six { cidr, router: None }),
                 dhcp: None,
                 door: None,
+                fronts: vec![],
             };
             next.networks.push(n);
             let problems = match next.validate() {
@@ -776,6 +786,8 @@ impl<H: Host> Engine<H> {
         let p = plan(&actual, &cfg.state);
         let (mut problems, mut warnings) = (Vec::new(), p.warnings);
         warnings.extend(d.warnings());
+        let clashes = crate::clash::clashes(&d, &self.node, &env);
+        warnings.extend(clashes.warnings.into_iter().chain(clashes.errors.into_iter().map(|(_, why)| why)));
         warnings.extend(env.warnings.clone());
         if let Err(e) = check(&cfg.state, &p.steps, &env) {
             problems.extend(e.to_string().lines().map(str::to_string));
@@ -787,6 +799,7 @@ impl<H: Host> Engine<H> {
             names.extend(n.uplink(&self.node).map(|u| (u, n.name.as_str())));
             names.extend(n.giver().map(|_| (n.giver_tap(), n.name.as_str())));
             names.extend(n.door().map(|_| (n.door_link(), n.name.as_str())));
+            names.extend(n.front().map(|_| (n.front_link(), n.name.as_str())));
             names.extend(n.shared().into_iter().flat_map(|s| &s.peers).map(|p| (p.tunnel(&n.name), n.name.as_str())));
         }
         names.extend(d.ports.iter().map(|p| (p.tap(), p.network.as_str())));
@@ -841,6 +854,7 @@ impl<H: Host> Engine<H> {
             networks,
             problems,
             warnings,
+            crossing: self.host.crossing(),
             ports,
             interfaces,
             addresses: env.addresses.keys().copied().collect(),

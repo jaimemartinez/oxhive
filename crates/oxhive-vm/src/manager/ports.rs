@@ -9,6 +9,7 @@ use crate::model::Tap;
 use crate::networks::{Net, Plugged};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Notify;
 
 /// In case nobody tells us that the module is back.
@@ -20,6 +21,9 @@ pub(super) struct Ports {
     /// About to run: their process does not exist yet, but their ports have to.
     starting: Mutex<BTreeSet<u32>>,
     pub(super) changed: Notify,
+    /// How many changes there have been, and how many of them the module knows.
+    asked: AtomicU64,
+    told: AtomicU64,
     /// One at a time, so that an older list never arrives after a newer one.
     turn: tokio::sync::Mutex<()>,
 }
@@ -30,7 +34,14 @@ pub(super) struct Hold<'a>(&'a Ports, u32);
 impl Drop for Hold<'_> {
     fn drop(&mut self) {
         self.0.starting.lock().unwrap().remove(&self.1);
-        self.0.changed.notify_one();
+        self.0.check();
+    }
+}
+
+impl Ports {
+    fn check(&self) {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_one();
     }
 }
 
@@ -80,7 +91,16 @@ impl Manager {
 
     /// Asks for a check soon.
     pub fn check_ports(&self) {
-        self.ports.changed.notify_one();
+        self.ports.check();
+    }
+
+    /// Waits until the module knows of every change that there was when it was asked.
+    pub async fn ports_told(&self) -> Result<()> {
+        let asked = self.ports.asked.load(Ordering::SeqCst);
+        if self.ports.told.load(Ordering::SeqCst) < asked {
+            self.sync_ports().await?;
+        }
+        Ok(())
     }
 
     /// Everything there is for the module: its ports, the networks between nodes, and the cards
@@ -141,11 +161,13 @@ impl Manager {
     pub(super) async fn sync_ports(&self) -> Result<Vec<Plugged>> {
         let net = self.net().ok_or_else(|| Error::conflict("The network module (oxhive-net) is not configured on this node"))?;
         let _turn = self.ports.turn.lock().await;
+        let asked = self.ports.asked.load(Ordering::SeqCst);
         let (cards, shared, refused) = self.cards()?;
         self.share_networks(&net, &shared).await?;
         let reply = net.call("PUT", "/v1/vm/ports", &cards, 60).await?;
         let mut ports: Vec<Plugged> = serde_json::from_value(reply)?;
         ports.extend(refused);
+        self.ports.told.fetch_max(asked, Ordering::SeqCst);
         Ok(ports)
     }
 

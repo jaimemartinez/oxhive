@@ -2,6 +2,7 @@
 
 import { attempt, btn, bytes, field, h, openDialog, plural, select, state } from "./lib.js";
 import { menuButton, table } from "./widgets.js";
+import { lessHere } from "./users.js";
 
 const speed = (m) => (m >= 1000 ? `${m / 1000} Gb/s` : `${m} Mb/s`);
 const LINK = "oxn-";
@@ -96,9 +97,10 @@ export function physicalCards({ now, propose, admin }) {
       move(i, [LINK + b.name], to);
     }, true);
   };
+  const lacks = lessHere("administrator", "networks-manage");
   const menu = (i) => (i.group && bondOf(i) ? [
-    { label: "Edit…", icon: "edit", enabled: admin, run: () => dialog(bondOf(i)) },
-    { label: "Undo the group…", icon: "trash", danger: true, enabled: admin, run: () => attempt(remove(bondOf(i))) },
+    { label: "Edit…", icon: "edit", why: lacks, run: () => dialog(bondOf(i)) },
+    { label: "Undo the group…", icon: "trash", danger: true, why: lacks, run: () => attempt(remove(bondOf(i))) },
   ] : []);
 
   const list = table({

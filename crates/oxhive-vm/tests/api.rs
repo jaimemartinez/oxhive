@@ -212,6 +212,12 @@ async fn disks_and_snapshots() {
     s.task("POST", "/api/vms/100/snapshots/base/rollback", None).await.unwrap();
     assert_eq!(s.json("/api/vms/100").await["disks"][0]["size_gib"], 1, "restoring brings the size back");
 
+    for bus in ["sata", "virtio"] {
+        s.task("POST", "/api/vms/100/disks/0/bus", Some(json!({ "bus": bus }))).await.unwrap();
+        assert_eq!(s.json("/api/vms/100").await["disks"][0]["bus"], bus);
+    }
+    assert!(s.task("POST", "/api/vms/100/disks/7/bus", Some(json!({ "bus": "sata" }))).await.unwrap_err().contains("does not exist"));
+
     s.task("POST", "/api/vms/100/disks", Some(json!({"size_gib":1,"bus":"sata"}))).await.unwrap();
     let e = s.task("POST", "/api/vms/100/snapshots/base/rollback", None).await.unwrap_err();
     assert!(e.contains("all disks"), "{e}");

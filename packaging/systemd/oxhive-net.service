@@ -5,6 +5,8 @@
 Description=Oxhive virtual networks
 Documentation=file:///usr/share/doc/oxhive/README.md
 After=network.target
+# It shares the connections to the services of several machines, and does nothing without them.
+Wants=oxhive-front.service
 ConditionFileIsExecutable=/usr/sbin/nft
 
 [Service]

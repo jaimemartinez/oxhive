@@ -65,7 +65,7 @@ export function resourcePanel(find) {
       s?.memory_ceiling && ["Memory with its process", [`At most ${bytes(s.memory_ceiling)}`, h("small", {}, "Past that only this machine is ended")]],
       s?.missing.length > 0 && ["Not limited", s.missing.map((m) => h("small", {}, m))],
     ].filter(Boolean);
-    el.replaceChildren(h("header", {}, h("h2", {}, "Priority and limits"), btn("Change", () => edit(find() ?? vm), "plain", { why: !reached ? "Its node does not answer" : vm.unread ? "Its files cannot be read" : !mayChange() && beyond("administrator") })),
+    el.replaceChildren(h("header", {}, h("h2", {}, "Priority and limits"), btn("Change", () => edit(find() ?? vm), "plain", { why: !reached ? "Its node does not answer" : vm.unread ? "Its files cannot be read" : !mayChange() && beyond("administrator", "vm-priority") })),
       h("dl", {}, rows.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))));
     if (focused) el.querySelector("button")?.focus();
   } };

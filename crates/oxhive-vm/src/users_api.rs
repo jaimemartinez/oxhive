@@ -139,6 +139,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // It changes nothing, but it talks about any machine.
     ("POST", "/networks/explain", Node(Viewer)),
     ("GET", "/networks/talks", Node(Viewer)),
+    ("GET", "/networks/services", Node(Viewer)),
     // It lists machines of every node.
     ("GET", "/networks/shared", Node(Viewer)),
     ("POST", "/networks/shared", Node(Administrator)),
@@ -151,6 +152,17 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // They name machines, people and addresses.
     ("GET", "/logs", Node(Administrator)),
     ("GET", "/logs/report", Node(Administrator)),
+    // It names who may be root. What is changed there needs the second factor too, if there is one.
+    ("GET", "/setup", Node(Administrator)),
+    ("PUT", "/setup/definition", Node(Administrator)),
+    ("PUT", "/setup/kept/{point}", Node(Administrator)),
+    ("DELETE", "/setup/kept/{point}", Node(Administrator)),
+    ("POST", "/setup/show", Node(Administrator)),
+    ("POST", "/setup/make", Node(Administrator)),
+    ("POST", "/setup/confirm", Node(Administrator)),
+    ("POST", "/setup/drop", Node(Administrator)),
+    ("POST", "/setup/back/show", Node(Administrator)),
+    ("POST", "/setup/back", Node(Administrator)),
     ("GET", "/updates", Node(Administrator)),
     ("PUT", "/updates/package", Node(Administrator)),
     ("DELETE", "/updates/package", Node(Administrator)),
@@ -221,6 +233,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
+    ("POST", "/vms/{id}/disks/{index}/bus", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/detach", Vm(Administrator)),
     ("POST", "/vms/{id}/detached/{index}/attach", Vm(Administrator)),
     ("DELETE", "/vms/{id}/detached/{index}", Vm(Administrator)),
@@ -923,6 +936,7 @@ mod tests {
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("setup.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("vpn_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("snapshots_api.rs"), "pub fn bridge()", "\n}"));

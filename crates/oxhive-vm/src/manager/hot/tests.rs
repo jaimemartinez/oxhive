@@ -175,6 +175,48 @@ async fn a_disk_comes_and_goes_while_it_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_disk_is_connected_in_another_way_with_the_machine_off() {
+    let lab = Lab::new().await;
+    let m = lab.0.clone();
+    let vm = || m.entry(100).unwrap().vm();
+    let first = vm();
+    m.start(100).await.unwrap();
+    lab.guest(1, "write -P 7 0 1M").await;
+    assert!(message(m.change_bus(100, 1, Bus::Virtio)).await.contains("shut it down"));
+    // What waits for its next start goes on waiting.
+    m.update(100, Settings { cores: first.settings.cores + 1, ..first.settings.clone() }, true).await.unwrap();
+    m.stop(100).await.unwrap();
+    m.change_bus(100, 1, Bus::Virtio).await.unwrap();
+    let changed = vm();
+    assert_eq!((changed.disks[1].bus, changed.number(1), changed.next.is_some()), (Bus::Virtio, 1, true));
+    assert!(disk_path(&m.vm_dir(100), 1).exists());
+
+    // It starts with it, the guest reads the same, and the others are where they were.
+    m.start(100).await.unwrap();
+    lab.guest(1, "read -P 7 0 1M").await;
+    assert_eq!((vm().settings.cores, vm().disks[0].seat), (first.settings.cores + 1, first.disks[0].seat));
+    assert_eq!(vm().settings.networks.iter().map(|c| c.seat).collect::<Vec<_>>(), first.settings.networks.iter().map(|c| c.seat).collect::<Vec<_>>());
+    m.stop(100).await.unwrap();
+
+    // Also the first one, and back again, as if nothing had happened.
+    for bus in [Bus::Sata, Bus::Virtio] {
+        m.change_bus(100, 0, bus).await.unwrap();
+        m.start(100).await.unwrap();
+        m.stop(100).await.unwrap();
+    }
+    m.change_bus(100, 1, Bus::Sata).await.unwrap();
+    m.start(100).await.unwrap();
+    lab.guest(1, "read -P 7 0 1M").await;
+    m.stop(100).await.unwrap();
+    assert_eq!((vm().disks[1].bus, vm().disks[1].seat), (Bus::Sata, None));
+
+    m.detach_disk(100, 1, false).await.unwrap();
+    assert!(message(m.change_bus(100, 1, Bus::Virtio)).await.contains("attach it first"));
+    assert!(message(m.change_bus(100, 9, Bus::Virtio)).await.contains("does not exist"));
+    m.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_rest_stays_where_it_was_afterwards() {
     let lab = Lab::new().await;
     let m = lab.0.clone();
@@ -531,6 +573,61 @@ async fn a_confined_machine_is_handed_what_is_added() {
     assert_eq!(plan["changes"][0]["now"] == false, report.landlock.is_some_and(|v| v >= 4), "{plan}");
     m.stop(alone).await.unwrap();
     std::fs::remove_dir_all(far).unwrap();
+}
+
+/// The kernel keeps what a confined QEMU was allowed to touch while it runs, whatever it is called and even
+/// if nobody has it open.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_running_machine_no_longer_has_takes_no_space() {
+    use super::super::storage::{When, discard, tests::watched};
+    use std::os::unix::fs::MetadataExt;
+    let d = Drives::new().await;
+    let m = d.lab.0.clone();
+    std::fs::write(m.iso_dir().join("big.iso"), vec![1; 4 << 20]).unwrap();
+    m.set_disc(100, Some("big.iso".into()), false).await.unwrap();
+    m.add_disk(100, new_disk()).await.unwrap();
+    // So that what is written is in the files that it has when it starts.
+    m.start(100).await.unwrap();
+    for disk in [0, 2] {
+        d.lab.fill(disk, 7, 8).await;
+    }
+    let e = m.entry(100).unwrap();
+    let report = e.runtime().unwrap().confinement.unwrap();
+    assert!(report.level != Level::None, "{report:?}");
+    let files = [disk_path(&m.vm_dir(100), 0), disk_path(&m.vm_dir(100), 2), m.iso_dir().join("big.iso")];
+    let seen = files.each_ref().map(|f| watched(f));
+    // Blocks of 512 bytes, and whether it has a name.
+    let left = |i: usize| seen[i].metadata().map(|f| (f.blocks(), f.nlink())).unwrap();
+    assert!((0..3).all(|i| left(i).0 >= 4 << 11 && left(i).1 == 1));
+
+    m.move_disk(100, 0, Some("a".into())).await.unwrap();
+    m.clean_leftovers().await;
+    {
+        let _obeys = Obeys::new(&e);
+        m.detach_disk(100, 2, false).await.unwrap();
+    }
+    m.delete_detached(100, 2).await.unwrap();
+    m.clean_leftovers().await;
+    m.set_disc(100, None, false).await.unwrap();
+    discard(&files[2], When::After).unwrap();
+    for (i, file) in files.iter().enumerate() {
+        assert!(!file.exists() && left(i).0 < 64 && left(i).1 == 0, "{}: {:?}", file.display(), left(i));
+    }
+    assert!(m.entry(100).unwrap().is_on());
+
+    // As if the server had died between emptying the old one and deleting it.
+    std::fs::write(&files[0], b"").unwrap();
+    let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
+    std::mem::forget(old);
+    m.stop(100).await.unwrap();
+    m.disconnect().await;
+    let second = Lab::open(&d.lab.1);
+    second.clean_leftovers().await;
+    let now = second.disk_file(&second.entry(100).unwrap().vm(), 0).unwrap();
+    assert!(!files[0].exists() && now.starts_with(d.root.0.join("a")), "{}", now.display());
+    assert_eq!(content(&second, &now, 0).await, 7);
+    second.disconnect().await;
 }
 
 /// Nothing here takes memory, as in a system without the driver. The processors QEMU adds by itself.

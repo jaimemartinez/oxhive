@@ -24,6 +24,26 @@ pub(super) fn close_on_exec() -> Result<()> {
     Ok(())
 }
 
+/// Whether nobody else has this file open, in any process. While it stays open here nobody else can open it.
+/// What a confined program may touch does not count, and many file systems of the network cannot tell.
+pub(crate) fn hold_alone(file: &File) -> io::Result<()> {
+    const F_SETSIG: libc::c_int = 10;
+    let set = |what, to: libc::c_int| {
+        // SAFETY: a number for a descriptor that is open.
+        if unsafe { libc::fcntl(file.as_raw_fd(), what, to) } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    };
+    // Whoever wants to open it meanwhile makes the kernel send us a signal, and the usual one would end us.
+    set(F_SETSIG, libc::SIGURG)?;
+    // Somebody may be reading it for a moment.
+    for _ in 0..10 {
+        match set(libc::F_SETLEASE, libc::F_WRLCK) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(20)),
+            done => return done,
+        }
+    }
+    Err(io::ErrorKind::WouldBlock.into())
+}
+
 /// Opens an interface that already exists and belongs to us, as QEMU would.
 pub(super) fn tap(name: &str) -> Result<OwnedFd> {
     ensure!(!name.is_empty() && name.len() < libc::IFNAMSIZ && !name.contains('%'), "invalid interface name");

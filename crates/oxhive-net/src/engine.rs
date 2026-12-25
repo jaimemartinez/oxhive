@@ -4,6 +4,8 @@
 use crate::compile::{NodeConfig, Tap, compile};
 use crate::error::{Error, Result};
 use crate::host::{Env, Host};
+pub use crate::kept::Saved;
+use crate::kept::{read_journal, write_journal};
 use crate::model::{Desired, Key, VXLAN_OVERHEAD};
 use crate::plan::{Joined, LinkKind, NodeState, Step, plan};
 use serde::{Deserialize, Serialize};
@@ -18,13 +20,8 @@ pub(crate) type Stamp = [Option<(u64, u64, i64, i64)>; 2];
 
 pub const MIN_CONFIRM: u64 = 2;
 pub const MAX_CONFIRM: u64 = 3600;
-
-/// Last declaration applied (and confirmed, if that was needed).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Saved {
-    pub desired: Desired,
-    pub accept_risk: bool,
-}
+/// What a question waits for a change that is being made.
+const SETTLES: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Journal {
@@ -117,9 +114,13 @@ fn uptime() -> Option<u64> {
 
 /// Atomic replacement: after a power cut there is the old file or the new one, never half.
 pub(crate) fn write_atomic(path: &Path, v: &impl Serialize) -> Result<()> {
+    write_whole(path, &serde_json::to_vec_pretty(v)?)
+}
+
+pub(crate) fn write_whole(path: &Path, text: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = File::create(&tmp)?;
-    std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(v)?)?;
+    std::io::Write::write_all(&mut f, text)?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)?;
@@ -177,7 +178,7 @@ pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>>
     let mut missing_ip = Vec::new();
     for l in want.links.values() {
         match &l.kind {
-            LinkKind::Bridge | LinkKind::Bond { .. } | LinkKind::Tap { .. } | LinkKind::Cable | LinkKind::Door | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
+            LinkKind::Bridge | LinkKind::Bond { .. } | LinkKind::Tap { .. } | LinkKind::Cable | LinkKind::Door | LinkKind::Front | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
             LinkKind::Vlan { parent: p, .. } => parent(p, l.mtu),
             LinkKind::Vxlan { local, .. } => match env.addresses.get(local) {
                 Some(i) => parent(i, l.mtu + VXLAN_OVERHEAD),
@@ -236,9 +237,6 @@ impl<H: Host> Engine<H> {
     fn journal(&self) -> PathBuf {
         self.dir.join("change.json")
     }
-    fn saved(&self) -> PathBuf {
-        self.dir.join("applied.json")
-    }
 
     pub fn key_file(dir: &Path) -> PathBuf {
         dir.join("nodes.key")
@@ -277,20 +275,33 @@ impl<H: Host> Engine<H> {
         Ok(f)
     }
 
-    pub fn current(&self) -> Result<Option<Saved>> {
-        read_json(&self.saved())
-    }
-
     /// The change waiting for confirmation and the time it has left.
     pub fn pending(&self) -> Result<Option<Pending>> {
-        let j = read_json::<Journal>(&self.journal())?;
+        let j = read_journal::<Journal>(&self.journal())?;
         Ok(j.and_then(|j| Some(Pending { seconds: j.left()?, id: j.id })))
     }
 
     /// What the node should look like now: also a change that is not confirmed yet.
     pub(crate) fn in_effect(&self) -> Result<Option<Saved>> {
-        let j = read_json::<Journal>(&self.journal())?.filter(|j| j.deadline.is_some() && !j.is_of_another_boot());
+        let j = read_journal::<Journal>(&self.journal())?.filter(|j| j.deadline.is_some() && !j.is_of_another_boot());
         Ok(j.map(|j| j.next).or(self.current()?))
+    }
+
+    /// What the kernel does at this moment. While a change is being made or undone it is neither the
+    /// one before nor the one after, so it waits for it to end, but not for one that does not.
+    pub(crate) fn settled(&self) -> Result<Option<Saved>> {
+        let (lock, start) = (File::create(self.dir.join("lock"))?, std::time::Instant::now());
+        while let Err(e) = lock.try_lock() {
+            match e {
+                std::fs::TryLockError::Error(e) => return Err(e.into()),
+                _ if start.elapsed() > SETTLES => return Err(Error::conflict("The networks are being changed. Ask again in a moment")),
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        if read_json::<Journal>(&self.journal())?.is_some_and(|j| j.left().is_none()) {
+            return Err(Error::conflict("A change of the networks is being undone. Ask again in a moment"));
+        }
+        self.in_effect()
     }
 
     /// Changes whenever `in_effect` may, whichever process did it, and costs much less.
@@ -366,6 +377,16 @@ impl<H: Host> Engine<H> {
         let mut warnings = p.warnings;
         warnings.extend(missing.into_iter().map(|(_, why)| why));
         warnings.extend(desired.warnings());
+        let clashes = crate::clash::clashes(desired, &self.node, &env);
+        warnings.extend(clashes.warnings);
+        // One that was already like this does not stop other changes, nor the start of the node.
+        let before = self.current()?.map(|s| s.desired).unwrap_or_default();
+        let old = |n: &str| restoring || desired.network(n).is_some() && desired.network(n) == before.network(n);
+        let (known, new): (Vec<_>, Vec<_>) = clashes.errors.into_iter().partition(|(n, _)| old(n));
+        warnings.extend(known.into_iter().map(|(_, why)| why));
+        if !new.is_empty() {
+            return Err(Error::Conflict(new.into_iter().map(|(_, why)| why).collect::<Vec<_>>().join("\n")));
+        }
         warnings.extend(env.warnings);
         let parents = cfg.state.links.values().filter_map(|l| if let LinkKind::Vlan { parent, .. } = &l.kind { Some(parent) } else { None });
         let used: BTreeSet<_> = parents.chain(cfg.state.attached.keys()).collect();
@@ -388,7 +409,8 @@ impl<H: Host> Engine<H> {
     }
 
     pub fn apply(&self, desired: &Desired, opts: &Options, guard: Guard) -> Result<Applied> {
-        self.apply_with(|_| Ok(desired.clone()), opts, guard)
+        // What cannot be given is not in a declaration, so nobody took it out of this one.
+        self.apply_with(|now| Ok(Desired { broken: now.map(|n| n.broken).unwrap_or_default(), ..desired.clone() }), opts, guard)
     }
 
     /// `make` gets the last applied declaration, which nobody else can change meanwhile.
@@ -428,7 +450,7 @@ impl<H: Host> Engine<H> {
         physical.extend(cfg.state.joined.keys().cloned());
         let next = Saved { desired: desired.clone(), accept_risk: !p.risks.is_empty() || kept_risk };
         if p.steps.is_empty() {
-            write_atomic(&self.saved(), &next)?;
+            self.save(&next)?;
             return Ok(Applied { changed: false, warnings: p.warnings, pending: None, taps: p.taps });
         }
         let links = p.steps.iter().any(|s| s.subject().is_some());
@@ -459,7 +481,7 @@ impl<H: Host> Engine<H> {
         let joined = &previous.joined;
         previous.cards.retain(|n, _| touched(n) && !joined.contains_key(n));
         let mut j = Journal { id: crate::api::random_hex(8)?, previous, creating: creating.collect(), physical, next, deadline: None, until: None, boot: boot() };
-        write_atomic(&self.journal(), &j)?;
+        write_journal(&self.journal(), &j)?;
         if let Some((_, guard)) = &timer
             && let Err(e) = guard(&j.id)
         {
@@ -475,7 +497,7 @@ impl<H: Host> Engine<H> {
         Ok(match timer {
             Some((seconds, _)) => {
                 (j.deadline, j.until) = (Some(now() + seconds), uptime().map(|u| u + seconds));
-                write_atomic(&self.journal(), &j)?;
+                write_journal(&self.journal(), &j)?;
                 Some(Pending { id: j.id, seconds })
             }
             None => {
@@ -485,12 +507,8 @@ impl<H: Host> Engine<H> {
         })
     }
 
-    pub(crate) fn save(&self, s: &Saved) -> Result<()> {
-        write_atomic(&self.saved(), s)
-    }
-
     fn commit(&self, j: &Journal) -> Result<()> {
-        write_atomic(&self.saved(), &j.next)?;
+        self.save(&j.next)?;
         std::fs::remove_file(self.journal())?;
         Ok(())
     }
@@ -542,14 +560,14 @@ impl<H: Host> Engine<H> {
     /// returns its identifier.
     pub fn recover(&self) -> Result<Option<String>> {
         let _lock = self.lock()?;
-        match read_json::<Journal>(&self.journal())? {
+        match read_journal::<Journal>(&self.journal())? {
             Some(j) if j.left().is_some() => Ok(Some(j.id)),
             _ => self.recover_locked().map(|()| None),
         }
     }
 
     pub(crate) fn recover_locked(&self) -> Result<()> {
-        match read_json::<Journal>(&self.journal())? {
+        match read_journal::<Journal>(&self.journal())? {
             None => Ok(()),
             Some(j) if j.left().is_some() => {
                 Err(Error::conflict(format!("There is an unconfirmed change ({}). Confirm or revert it before applying another.", j.id)))
@@ -560,7 +578,7 @@ impl<H: Host> Engine<H> {
 
     pub fn confirm(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
-        match read_json::<Journal>(&self.journal())? {
+        match read_journal::<Journal>(&self.journal())? {
             Some(j) if j.id == id && j.left().is_some() => self.commit(&j),
             _ => Err(Error::conflict("That change is no longer pending: it was confirmed or undone")),
         }
@@ -569,7 +587,7 @@ impl<H: Host> Engine<H> {
     /// Returns whether there was anything to undo.
     pub fn revert(&self) -> Result<bool> {
         let _lock = self.lock()?;
-        let j = read_json::<Journal>(&self.journal())?;
+        let j = read_journal::<Journal>(&self.journal())?;
         j.map(|j| self.undo(&j)).transpose().map(|r| r.is_some())
     }
 
@@ -579,7 +597,7 @@ impl<H: Host> Engine<H> {
         loop {
             let wait = {
                 let _lock = self.lock()?;
-                match read_json::<Journal>(&self.journal())? {
+                match read_journal::<Journal>(&self.journal())? {
                     Some(j) if j.id == id => match j.left() {
                         Some(s) => s,
                         None => match self.undo(&j) {

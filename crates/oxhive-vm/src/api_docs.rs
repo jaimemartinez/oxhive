@@ -47,11 +47,22 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /networks", "The virtual networks and what they are waiting for. Only their names for whoever sees some machines"),
     ("POST /networks/preview", "What a change of the networks would do, without doing it"),
     ("POST /networks/explain", "Whether a machine may reach another one, and why"),
+    ("GET /networks/services", "Services that several machines give together: where each one is, and which machines answer"),
     ("GET /networks/talks", "Who talks to whom, and how much. It is counted from the first question until a minute after the last one"),
     ("GET /modules", "The modules, as the supervisor sees them"),
     ("GET /drives", "The drives of the node and how they are, with the reason when it is not known"),
     ("GET /logs", "The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read"),
     ("GET /logs/report", "A text with the state and the logs of the node to send to somebody, without passwords, names or addresses"),
+    ("GET /setup", "How the node is set up, how it should be, since when it differs, and the change that waits to be confirmed"),
+    ("PUT /setup/definition", "What a site chooses: its servers of time (`ntp`) and of names (`dns`), and whether equal memory is kept once (`ksm`, null not to look at it)"),
+    ("PUT /setup/kept/{point}", "Keep something as it is, with the reason. It counts only for the value `is`: if it changes, it is told again"),
+    ("DELETE /setup/kept/{point}", "Tell again that it differs"),
+    ("POST /setup/show", "The exact change that would repair those points. It touches nothing"),
+    ("POST /setup/make", "Make the change that was shown, by its `sum`. If it can cut the way to the node it undoes itself after `seconds` unless it is confirmed. It asks for the second factor, if there is one"),
+    ("POST /setup/confirm", "Keep the change that waits"),
+    ("POST /setup/drop", "Undo the change that waits"),
+    ("POST /setup/back/show", "The change that would put a thing back as it was before Oxhive changed it"),
+    ("POST /setup/back", "Put it back, by the `sum` of what was shown. It asks for the second factor, if there is one"),
     ("GET /updates", "The installed version of Oxhive, the one that is ready and the last update, step by step"),
     ("PUT /updates/package", "Upload a package (.deb) of Oxhive as the body. `size` is its bytes, and `signature` the text of its .minisig file"),
     ("DELETE /updates/package", "Discard the package that was uploaded"),
@@ -146,7 +157,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Other sites", &["/sites", "/plans"]),
     ("Images", &["/isos", "/imports", "/downloads"]),
     ("Storage and networks", &["/storage", "/shares", "/networks"]),
-    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
+    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/setup", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
     ("Capacity and costs", &["/advice"]),
     ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
@@ -374,7 +385,7 @@ impl Code {
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
         for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("folders_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("setup.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

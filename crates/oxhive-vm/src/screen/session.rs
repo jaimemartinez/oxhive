@@ -31,7 +31,9 @@ use tokio::sync::Notify;
 /// How often it is checked that whoever looks still may, and that somebody is there.
 const CHECK: Duration = Duration::from_secs(2);
 const SILENCE: Duration = Duration::from_secs(45);
-const PING: Duration = Duration::from_secs(15);
+pub const PING: Duration = Duration::from_secs(15);
+/// What is told when it is not heard any more. It may be there again, as a laptop that slept.
+pub const SILENT: &str = "This browser stopped answering, so the connection was closed";
 /// With room for a text of the clipboard, which JSON may make longer.
 const MAX_MESSAGE: usize = 3 << 20;
 /// In the whole node.
@@ -139,18 +141,22 @@ enum Said {
 /// Of a visit that lasts: when the browser was last heard, and whether it did something.
 pub struct Watch {
     used: AtomicBool,
-    heard: Mutex<Instant>,
+    heard: Mutex<tokio::time::Instant>,
 }
 
 impl Default for Watch {
     fn default() -> Self {
-        Self { used: false.into(), heard: Mutex::new(Instant::now()) }
+        Self { used: false.into(), heard: Mutex::new(tokio::time::Instant::now()) }
     }
 }
 
 impl Watch {
     pub fn heard(&self) {
-        *self.heard.lock().unwrap() = Instant::now();
+        *self.heard.lock().unwrap() = tokio::time::Instant::now();
+    }
+
+    pub fn is_silent(&self) -> bool {
+        self.heard.lock().unwrap().elapsed() > SILENCE
     }
 
     pub fn used(&self) {
@@ -173,8 +179,8 @@ pub async fn watch(w: &Watch, visit: &Visit) -> &'static str {
         if !(visit.still)() {
             return "Your permission to see this machine has ended";
         }
-        if w.heard.lock().unwrap().elapsed() > SILENCE {
-            return "";
+        if w.is_silent() {
+            return SILENT;
         }
         if w.used.swap(false, Ordering::Relaxed) {
             visit.used().await;

@@ -2,8 +2,9 @@
 
 use crate::error::{Error, Result};
 use crate::cards::Facts;
+use crate::crossing::Crossing;
 use crate::door::{Door, Seen};
-use crate::model::{BOND, BRIDGE, BondMode, DOOR, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
+use crate::model::{BOND, BRIDGE, BondMode, DOOR, FRONT, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
 use crate::plan::{ALIAS, Filter, Joined, Link, LinkKind, Mesh, NodeState, Step};
 use crate::rules::{MARK, RESET, TABLE};
 use serde_json::Value;
@@ -29,6 +30,7 @@ pub struct Env {
     /// Interface → why losing it may cut off access to the node.
     pub protected: BTreeMap<String, String>,
     pub addresses: BTreeMap<Ipv4Addr, String>,
+    pub ways: crate::clash::Ways,
     /// Foreign interfaces (mostly VM taps) plugged into each of our switches.
     pub members: BTreeMap<String, Vec<String>>,
     /// Interface → whatever stands on it, such as its VLANs, ours too.
@@ -60,10 +62,22 @@ pub trait Host: Send + Sync {
     fn looked(&self) -> Result<String> {
         self.look(false).map(|()| String::new())
     }
+    /// What another firewall of the node does with what is ours and crosses it.
+    fn crossing(&self) -> Option<Crossing> {
+        None
+    }
     /// Lets in these devices and no other, or takes everything away. Returns what is known of them
     /// and what does not work.
     fn door(&self, _want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
         Err(Error::Unsupported("Remote access only works on Linux".into()))
+    }
+    /// Puts the cards of the services, who gets to them and nothing else. Returns what is not right.
+    fn fronts(&self, _want: &[crate::front::Place]) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+    /// The same as `door`, without doing anything, if it was left like this a moment ago and still looks so.
+    fn door_as_left(&self, _want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+        None
     }
 }
 
@@ -118,7 +132,7 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         if let Some(below) = text(l, "link").filter(|_| l["linkinfo"]["info_kind"] != "veth") {
             env.uppers.entry(below).or_default().push(name.clone());
         }
-        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND, DOOR].iter().any(|p| name.starts_with(p));
+        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND, DOOR, FRONT].iter().any(|p| name.starts_with(p));
         let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
         match owned.then(|| link_kind(l, raw.owners.get(&name))).flatten() {
             Some(kind) => {
@@ -205,6 +219,7 @@ fn link_kind(l: &Value, owner: Option<&u32>) -> Option<LinkKind> {
         "tun" => Some(LinkKind::Tap { owner: *owner? }),
         "veth" if l["ifname"].as_str()?.starts_with(TAP) => Some(LinkKind::Cable),
         "veth" if l["ifname"].as_str()?.starts_with(DOOR) => Some(LinkKind::Door),
+        "veth" if l["ifname"].as_str()?.starts_with(FRONT) => Some(LinkKind::Front),
         _ => None,
     }
 }
@@ -228,6 +243,9 @@ fn protect(raw: &Raw, links: &[Value], env: &mut Env) -> Result<()> {
             }
         }
     }
+    for r in &raw.routes {
+        ways(&array(r)?, &mut env.ways);
+    }
     // Whatever supports a protected interface (the parent of a VLAN, the ports of a
     // bond) is protected too.
     loop {
@@ -245,6 +263,30 @@ fn protect(raw: &Raw, links: &[Value], env: &mut Env) -> Result<()> {
             return Ok(());
         }
         env.protected.extend(more);
+    }
+}
+
+/// Of the table that everybody uses. Remote access has one of its own, and nobody else looks at it.
+fn ways(routes: &[Value], w: &mut crate::clash::Ways) {
+    let ours = |dev: &str| [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, DOOR].iter().any(|p| dev.starts_with(p));
+    for r in routes.iter().filter(|r| r["table"].is_null() && r["type"].as_str().is_none_or(|t| t == "unicast")) {
+        let hops: Vec<_> = r["nexthops"].as_array().into_iter().flatten().chain([r]).collect();
+        if r["dst"] == "default" {
+            let routers = hops.iter().filter_map(|h| h["gateway"].as_str()?.parse().ok());
+            w.needed.extend(routers.map(|ip| (ip, "is the router of this node".to_string())));
+            continue;
+        }
+        let (Some(dst), Some(dev)) = (r["dst"].as_str(), hops.iter().find_map(|h| text(h, "dev"))) else { continue };
+        if dev == "lo" || ours(&dev) {
+            continue;
+        }
+        if let Ok(b) = dst.parse() {
+            w.blocks.push((b, dev));
+        } else if let Ok(b) = dst.parse::<crate::model::Cidr6>()
+            && !b.overlaps(crate::model::Cidr6::LINK)
+        {
+            w.blocks6.push((b, dev));
+        }
     }
 }
 
@@ -281,6 +323,9 @@ fn parse_filter(raw: &Raw, env: &mut Env) -> Result<Option<Filter>> {
 }
 
 impl Host for Box<dyn Host> {
+    fn crossing(&self) -> Option<Crossing> {
+        (**self).crossing()
+    }
     fn read(&self, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         (**self).read(mine)
     }
@@ -298,6 +343,12 @@ impl Host for Box<dyn Host> {
     }
     fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
         (**self).door(want)
+    }
+    fn fronts(&self, want: &[crate::front::Place]) -> Result<Vec<String>> {
+        (**self).fronts(want)
+    }
+    fn door_as_left(&self, want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+        (**self).door_as_left(want)
     }
 }
 
@@ -353,6 +404,21 @@ impl Host for Simulated {
 pub struct SystemHost {
     /// File with the private key of the node; only read when it has to go to the kernel.
     pub key: PathBuf,
+    /// The last time that the firewalls were read.
+    pub crossed: std::sync::Mutex<Option<crate::crossing::Known>>,
+    #[cfg(target_os = "linux")]
+    left: std::sync::Mutex<Option<crate::door::linux::Left>>,
+}
+
+impl SystemHost {
+    pub fn new(key: PathBuf) -> Self {
+        Self {
+            key,
+            crossed: Default::default(),
+            #[cfg(target_os = "linux")]
+            left: Default::default(),
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -472,14 +538,18 @@ pub(crate) mod linux {
             }
             let (state, mut env) = parse(&raw, mine)?;
             let numbers = array(&raw.links)?.iter().filter_map(|l| Some((text(l, "ifname")?, l["ifindex"].as_u64()?))).collect();
-            env.keepers = crate::cards::keepers(std::path::Path::new("/"), &numbers);
-            if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables").is_ok_and(|s| s.trim() == "1") {
-                env.warnings.push(
-                    "br_netfilter is active (Docker usually enables it): the host's IP firewall also filters traffic between machines and may block it."
-                        .into(),
-                );
+            for f in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+                let asked = crate::clash::servers(&std::fs::read_to_string(f).unwrap_or_default());
+                for ip in asked {
+                    env.ways.needed.entry(ip).or_insert_with(|| "this node asks for names".into());
+                }
             }
+            env.keepers = crate::cards::keepers(std::path::Path::new("/"), &numbers);
             Ok((state, env))
+        }
+
+        fn crossing(&self) -> Option<Crossing> {
+            crate::crossing::now(&self.crossed)
         }
 
         fn run(&self, steps: &[Step]) -> Result<()> {
@@ -556,7 +626,19 @@ pub(crate) mod linux {
         }
 
         fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
-            crate::door::linux::settle(want, &self.key.with_file_name(crate::door::KEY))
+            // Forgotten first: if it is only half done, it is not as it was left.
+            *self.left.lock().unwrap() = None;
+            let (devices, problems) = crate::door::linux::settle(want, &self.key.with_file_name(crate::door::KEY))?;
+            *self.left.lock().unwrap() = want.map(|w| crate::door::linux::Left::now(w, &problems));
+            Ok((devices, problems))
+        }
+
+        fn fronts(&self, want: &[crate::front::Place]) -> Result<Vec<String>> {
+            crate::front::linux::settle(want)
+        }
+
+        fn door_as_left(&self, want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+            self.left.lock().unwrap().as_ref()?.still(want)
         }
     }
 }

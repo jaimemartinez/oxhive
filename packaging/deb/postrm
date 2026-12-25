@@ -6,6 +6,8 @@ if [ -d /run/systemd/system ]; then
 fi
 
 if [ "$1" = remove ] || [ "$1" = purge ]; then
+    # If it is still there. Nobody would look any more at whom it closes.
+    if command -v nft >/dev/null; then nft delete table inet oxhive_keeper 2>/dev/null || true; fi
     if grep -qs "# Oxhive$" /etc/apparmor.d/local/usr.bin.swtpm; then
         sed -i '/# Oxhive$/d' /etc/apparmor.d/local/usr.bin.swtpm
         if [ ! -e /etc/apparmor.d/usr.bin.swtpm ]; then
@@ -16,10 +18,16 @@ if [ "$1" = remove ] || [ "$1" = purge ]; then
     fi
 fi
 
+if [ "$1" = remove ] && ls /var/lib/oxhive-keeper/done-*.json >/dev/null 2>&1; then
+    echo "What Oxhive changed in the system of this node stays as it is: the files that say \"Written by Oxhive\""
+    echo "in /etc/ssh/sshd_config.d, /etc/systemd, /etc/apt/apt.conf.d and /etc/tmpfiles.d. Delete them to have it"
+    echo "as before. How it was is in /var/lib/oxhive-keeper. The firewall closes nothing any more."
+fi
+
 if [ "$1" = purge ]; then
     if command -v deb-systemd-helper >/dev/null; then
-        deb-systemd-helper purge oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
-        deb-systemd-helper unmask oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
+        deb-systemd-helper purge oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-front.service oxhive-keeper.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
+        deb-systemd-helper unmask oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-front.service oxhive-keeper.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
     fi
     rm -f /var/lib/oxhive-update/new-units
     # Only the list of network drives, with its passwords. Never the folder above: the drives can still be mounted in it.

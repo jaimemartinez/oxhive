@@ -510,7 +510,7 @@ export function containerPage(N, id) {
     })] : held(c, n)))) : h("p", { class: "muted" }, "Not connected"));
     data.hidden = !s.mounts.length;
     data.replaceChildren(panel("Volumes"), h("ul", {}, s.mounts.map((m) => h("li", {}, h("span", { class: "grow" }, m.volume, h("small", {}, `${m.path}${m.read_only ? ", read only" : ""}`))))));
-    const no = !can("operator", "vm-snapshot", id) ? beyond("operator") : c.busy ? `It is ${c.busy}` : undefined;
+    const no = !can("operator", "vm-snapshot", id) ? beyond("operator", "vm-snapshot") : c.busy ? `It is ${c.busy}` : undefined;
     const take = () => openDialog("Take snapshot", [field("Name", "name", { ...NAME, maxlength: 40, placeholder: "before-upgrade" }), h("p", { class: "muted" }, `Of its disk${s.mounts.length ? ", not of its volumes" : ""}. It may go on running.`)], "Take", (f) => post(`${at}/snapshots`, { name: f.get("name") }));
     const items = (x) => {
       const one = `${at}/snapshots/${encodeURIComponent(x.name)}`;

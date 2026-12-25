@@ -36,7 +36,7 @@ export function textConsole(at, { vm, screen }) {
     s.onclose = () => {
       if (ws !== s) return;
       ws = null;
-      say(end || "The connection was cut. Trying again…");
+      say(`${end || "The connection was cut"}. Trying again…`);
       if (on && !stopped) timer = setTimeout(connect, end ? 5000 : Math.min(5000, 250 * 2 ** tries++));
     };
   }

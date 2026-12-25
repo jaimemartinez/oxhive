@@ -3,7 +3,7 @@
 import { passkeyLogin, passkeySecond, possible } from "./passkeys.js";
 import { api, attempt, btn, clock, field, h, icon, sleep, statusName, whenChanged, whenExpired } from "./lib.js";
 import { menuButton, palette } from "./widgets.js";
-import { everywhere, limitTo, loadMe, me, sees } from "./users.js";
+import { changedSince, everywhere, limitTo, loadMe, me, sees } from "./users.js";
 import { directoryChoice } from "./directory.js";
 import { companyLogin, sayEnding } from "./oidc.js";
 import { adopt, fleet, reached, waitingPage, whereabouts } from "./nodes.js";
@@ -52,12 +52,30 @@ const SLOW = { tasks: "activity", history: "usage", cluster: "the cluster", modu
 const WITHOUT = { ...blank(), node: { refused: true, memory_used: null, memory_total: Infinity, security: {} }, fleet: { nodes: [] } };
 const without = (key) => (e) => { if (e.status !== 403) throw e; return WITHOUT[key]; };
 
+/** Somebody may have given them something, or taken it away, while the page was open. It is asked for before the rest,
+ * because what they no longer may see would be refused, and each refusal is recorded. */
+async function newRights(mine) {
+  try { await loadMe(AbortSignal.timeout(3000)); } catch { return false; /* the rest says what is wrong */ }
+  if (mine !== shell) return false;
+  const changed = changedSince(mine.rights, [...S.vms, ...(S.containers.data ?? [])].map((v) => v.id));
+  mine.rights = me().rights;
+  return changed;
+}
+
 /** One refresh at a time; if asked during one, it runs again when that ends. */
 async function refresh() {
   if (!shell) return;
   if (busy) { again = true; return; }
   busy = true;
   const mine = shell, waiting = new Set();
+  if (S.node && await newRights(mine)) {
+    busy = again = false;
+    // Everything is asked for again: neither what they saw before nor its buttons are of use.
+    begin();
+    start();
+    return;
+  }
+  if (mine !== shell) { busy = again = false; refresh(); return; }
   // Only for what was asked and has no answer. A tab that was asleep finds the timer and the answers
   // at the same time, so the timer that comes late counts again.
   let late, told = false;
@@ -255,22 +273,25 @@ function start() {
   }
   el.addEventListener("pointerdown", (e) => { if (el.classList.contains("open") && !side.el.contains(e.target) && !drawer.contains(e.target)) drawn(false); });
   el.addEventListener("keydown", (e) => { if (e.key === "Escape" && el.classList.contains("open")) { drawn(false); drawer.focus(); } });
-  shell = { el, side, doing, main, lost, blind, where, tabs, drawn };
+  shell = { el, side, doing, main, lost, blind, where, tabs, drawn, rights: me().rights };
   root.replaceChildren(el);
   sayEnding();
   route();
 }
 
-function showLogin() {
+/** Nothing stays of what was read: whoever comes next may see less. */
+function begin() {
   listing = null;
   page?.stop?.();
   page = shell = null;
-  // The next user may see less than this one.
-  Object.assign(S, blank());
+  Object.assign(S, blank(), { loaded: {}, lost: null, known: null });
   fleet.forget();
   limitTo(null);
+}
+
+function showLogin() {
+  begin();
   document.querySelectorAll("dialog").forEach((d) => d.close());
-  S.lost = S.known = null;
   const error = h("p", { class: "error", role: "alert" });
   const code = field("Code", "code", { required: false, autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" });
   code.hidden = true;

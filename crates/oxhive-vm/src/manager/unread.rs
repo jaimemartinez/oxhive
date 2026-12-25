@@ -364,6 +364,9 @@ fn said_by(vm: &Value) -> BTreeSet<String> {
     out
 }
 
+/// It gives the services of several machines. Not a setting of a machine, hence the sign.
+pub const SERVICES: &str = "node:services";
+
 /// All that this version understands, asked of the code that reads it. It goes in the package, so that a
 /// later version can say what is lost by going back to this one.
 pub fn understood() -> BTreeSet<String> {
@@ -372,7 +375,7 @@ pub fn understood() -> BTreeSet<String> {
         e.split_once("expected").map(|(_, l)| l.split('`').skip(1).step_by(2).map(String::from).collect()).unwrap_or_default()
     }
     let strange = || json!({ "?": 0 });
-    let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().collect();
+    let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().chain([SERVICES.into()]).collect();
     all.extend(crate::access::CATALOGUE.iter().map(|a| format!("permission={}", a.permission.word())));
     let mut add = |path: &str, sign: char, words: Vec<String>| all.extend(words.into_iter().map(|w| format!("{path}{sign}{w}")));
     add("autostart", '.', expected::<crate::model::Autostart>(strange()));

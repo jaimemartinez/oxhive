@@ -45,7 +45,7 @@ impl Lab {
         let token = net_api::load_token(&token_file).unwrap();
         let host: net_api::DynHost = Box::<Simulated>::default();
         let engine = Arc::new(Engine { host, dir: data.join("net"), node: "a".into() });
-        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None, ..Limits::default() } });
+        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None, ..Limits::default() }, front: std::path::Path::new("/nowhere").into() });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let module = tokio::spawn(async move { axum::serve(l, module).await.unwrap() });
@@ -169,6 +169,50 @@ async fn the_module_knows_every_card_and_only_start_plugs_them() {
     lab.until("the cards are forgotten", |v| v["ports"] == json!([])).await;
 }
 
+/// The answer is of what there is when it is given: never with an address that was already taken away.
+#[tokio::test]
+async fn a_connection_is_checked_with_what_there_is_now() {
+    let lab = Lab::new().await;
+    let edit = |f: fn(&mut Value)| {
+        let lab = &lab;
+        async move {
+            let now = lab.networks().await;
+            let mut intent = now["intent"].clone();
+            f(&mut intent);
+            lab.task("PUT", "/networks", json!({ "revision": now["revision"], "intent": intent })).await.unwrap();
+        }
+    };
+    let ask = || async {
+        let (status, v) = lab.call(&lab.admin, "POST", "/networks/explain", json!({ "from": "vm-100", "to": "vm-101", "service": "tcp/22" })).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        (v["verdict"].as_str().unwrap().to_string(), v["changing"] == true)
+    };
+    edit(|i| i["networks"] = json!([{ "name": "lan", "kind": { "local": { "node": "a" } }, "cidrs": ["10.1.0.0/24"], "dhcp": {} }])).await;
+    lab.keep().await;
+    for id in [100, 101] {
+        lab.create(id, json!([{ "mode": "named", "network": "lan" }])).await;
+    }
+    edit(|i| {
+        i["groups"] = json!([{ "name": "db", "vms": ["vm-101"] }]);
+        i["rules"] = json!([{ "name": "half", "from": { "cidr": "10.1.0.0/25" }, "to": "db", "services": ["tcp/22"] }]);
+    }).await;
+    // The node gives addresses of the second half.
+    assert_eq!(ask().await, ("blocked".into(), false));
+    // It no longer does, so the machine may have any.
+    edit(|i| drop(i["networks"][0].as_object_mut().unwrap().remove("dhcp"))).await;
+    if !lab.networks().await["pending"].is_null() {
+        assert!(ask().await.1);
+        lab.keep().await;
+    }
+    assert_eq!(ask().await, ("depends_on_ip".into(), false));
+    // The same with what is changed in a machine.
+    let v = lab.call(&lab.admin, "GET", "/vms/100", Value::Null).await.1;
+    let mut settings = v["settings"].clone();
+    settings["networks"][0]["addresses"] = json!(["10.1.0.9"]);
+    lab.task("PUT", "/vms/100", settings).await.unwrap();
+    assert_eq!(ask().await, ("allowed".into(), false));
+}
+
 #[tokio::test]
 async fn without_the_module_only_the_machines_that_need_it_stay_off() {
     let lab = Lab::new().await;
@@ -179,6 +223,7 @@ async fn without_the_module_only_the_machines_that_need_it_stay_off() {
     assert_eq!(lab.call(&lab.admin, "GET", "/networks", Value::Null).await.1["state"], "absent");
     assert_eq!(lab.call(&lab.admin, "POST", "/networks/explain", json!({ "from": "a", "to": "b", "service": "icmp" })).await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(lab.call(&lab.admin, "GET", "/networks/talks", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(lab.call(&lab.admin, "GET", "/networks/services", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
     lab.create(100, json!([{ "mode": "named", "network": "lan" }])).await;
     lab.create(101, json!([{ "mode": "user" }])).await;
     let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();

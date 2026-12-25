@@ -54,4 +54,5 @@ gets in with the password alone until the next update.
 
 ## What was tried
 
-It has been tried with a device made for the tests, not yet with real ones.
+It has been tried with a device made for the tests, and in a real Chrome with the simulated one that Chrome brings, alone and
+after the password or the company account. Not yet with a real one, such as a security key or a phone.

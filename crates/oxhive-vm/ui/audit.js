@@ -92,7 +92,8 @@ export function auditPage(S) {
     const r = checked?.report;
     if (r) title.textContent = `${plural(r.records, "record")}${r.since ? ` since ${date(r.since)}` : ""}. ${checked.sound ? "None was changed or removed" : "The log was changed or damaged"}`;
     const warnings = [
-      ...(failing ? [`The log cannot be written: ${failing}. Until it can, nothing can be deleted and no permission changed; the rest works without a record.`] : []),
+      ...(failing ? [`The log cannot be written: ${failing}. Until it can, nothing can be deleted and no permission changed; the rest works without a record.`,
+        "It goes on by itself once there is room or the errors pass. If its drive stopped answering it does not: on the node, stop what uses that drive, unmount it, check it and mount it again. If it is the drive of the system, restart the node."] : []),
       ...(checked && !checked.sound ? r.problems.slice(0, 10).map((p) => `${p}.`) : [])];
     if (notes.dataset.key !== warnings.join("\n")) { notes.dataset.key = warnings.join("\n"); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
   }

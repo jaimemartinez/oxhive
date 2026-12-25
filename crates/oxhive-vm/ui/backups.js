@@ -10,7 +10,7 @@ import { putBack } from "./putback.js";
 import { generalSnapshots } from "./snapshots.js";
 import { restoreNote } from "./security.js";
 import { copiedField, readCopied, readyStorage } from "./storage.js";
-import { beyond, can, everywhere, me } from "./users.js";
+import { can, everywhere, less, lessHere, me } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 import { actions, nameOf, placeOf } from "./machines.js";
 import { driveOf, guide, onLinux, withOptions } from "./steps.js";
@@ -176,9 +176,6 @@ const result = (b) => show(`Test restore of ${b.name}`, h("p", {}, state(...TRIA
   h("p", { class: "muted" }, `Tested on ${date(b.trial.at)} with the backup of ${date(b.created)}.`),
   b.trial.screen && can("operator", "vm-console", b.vm) && [h("p", {}, "The last thing on its screen:"), h("img", { class: "shot", src: `/api${b.url}/trial/screen`, alt: "Screen of the temporary machine" })]);
 
-/** Why somebody cannot do it, or null. The second also needs to see the whole node. */
-const less = (role, what, vm) => (can(role, what, vm) ? null : beyond(role));
-const lessHere = (role, what) => less(role, what) ?? (everywhere(role, what) ? null : "You see only some machines, and this is for those who see the whole node");
 /** The machine it was made from, if it is still there. */
 const mine = (b, S) => b.of === "own" && S.vms.find((v) => v.id === b.vm);
 export const backupMenu = (b, S) => [

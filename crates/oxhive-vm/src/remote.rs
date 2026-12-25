@@ -14,6 +14,7 @@ use crate::model::is_safe_name;
 use crate::nodes::{Link, Nodes, Peer};
 use crate::screen::{Visit, same_site};
 use crate::tasks::Task;
+use crate::tls::Ends;
 use crate::users::{self, Access, Role};
 use crate::users_api::{Need, RULES, me};
 use axum::{
@@ -31,7 +32,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -303,7 +303,7 @@ async fn attend(manager: Arc<Manager>, app: Router, peer: Peer, link: Link) {
     let Ok(_place) = remote.other(&peer.fingerprint).attended.clone().try_acquire_owned() else { return };
     let mut changed = remote.changed.subscribe();
     let mut last = remote.granted(&peer.fingerprint);
-    let from = link.0.get_ref().get_ref().0.peer_addr().ok();
+    let from = Ends::of(link.0.get_ref().get_ref().0);
     let service = service_fn(|req: hyper::Request<Incoming>| {
         let (manager, app, fingerprint) = (&manager, app.clone(), &peer.fingerprint);
         async move {
@@ -335,7 +335,7 @@ async fn attend(manager: Arc<Manager>, app: Router, peer: Peer, link: Link) {
     }
 }
 
-async fn answer(mut app: Router, node: &Peer, from: Option<SocketAddr>, most: Role, req: hyper::Request<Incoming>) -> Response {
+async fn answer(mut app: Router, node: &Peer, from: Option<Ends>, most: Role, req: hyper::Request<Incoming>) -> Response {
     let Some(who) = caller(req.headers(), &node.name, most) else { return refusal(StatusCode::BAD_REQUEST, "It does not say who asks") };
     let path = req.uri().path().strip_prefix("/api").unwrap_or_default();
     if !travels(req.method(), path) {
@@ -362,8 +362,9 @@ async fn answer(mut app: Router, node: &Peer, from: Option<SocketAddr>, most: Ro
         req.extensions_mut().insert(on);
         upgrade_headers(&parts.headers, req.headers_mut());
     }
-    if let Some(a) = from {
-        req.extensions_mut().insert(ConnectInfo(a));
+    if let Some(e) = from {
+        req.extensions_mut().insert(ConnectInfo(e.there));
+        req.extensions_mut().insert(e);
     }
     let res = app.call(req).await.unwrap_or_else(|e| match e {});
     if !empty && !res.status().is_success() {
@@ -559,6 +560,10 @@ async fn pass_on(app: &App, mut req: Request) -> Result<Response> {
     let query = req.uri().query().map_or(String::new(), |q| format!("?{q}"));
     let target: PathAndQuery = format!("/api{path}{query}").parse().map_err(|_| Error::bad("Strange address"))?;
     *req.uri_mut() = target.into();
+    // The other node does not know this person: the second factor is asked for here.
+    if crate::setup::PROVED.contains(&path.as_str()) {
+        req = crate::setup::prove_here(app, req).await?;
+    }
     let (me, changes) = (me(), req.method() != Method::GET);
     let mut near = None;
     if live(req.method(), &path) && req.headers().contains_key(header::UPGRADE) {

@@ -73,6 +73,38 @@ impl Secured {
     }
 }
 
+/// The two ends of the connection that a request came through. Not there if this server does not know them.
+#[derive(Clone, Copy, Debug)]
+pub struct Ends {
+    pub here: SocketAddr,
+    pub there: SocketAddr,
+}
+
+impl Ends {
+    pub fn of(tcp: &TcpStream) -> Option<Self> {
+        Some(Self { here: tcp.local_addr().ok()?, there: tcp.peer_addr().ok()? })
+    }
+}
+
+/// Of the port without TLS, which axum serves by itself.
+#[derive(Clone)]
+pub struct Plain(SocketAddr, Option<Ends>);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>> for Plain {
+    fn connect_info(s: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
+        Self(*s.remote_addr(), Ends::of(s.io()))
+    }
+}
+
+/// As the rest of the server expects it.
+pub async fn plain(ConnectInfo(p): ConnectInfo<Plain>, mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    req.extensions_mut().insert(ConnectInfo(p.0));
+    if let Some(e) = p.1 {
+        req.extensions_mut().insert(e);
+    }
+    next.run(req).await
+}
+
 impl<S: Sync> FromRequestParts<S> for Secured {
     type Rejection = Infallible;
     async fn from_request_parts(p: &mut Parts, _: &S) -> std::result::Result<Self, Infallible> {
@@ -469,6 +501,7 @@ impl Server {
             let _ = tokio::time::timeout(self.limits.handshake, stream.shutdown()).await;
             return;
         }
+        let ends = Ends::of(stream.get_ref().0);
         let service = service_fn(|req: hyper::Request<Incoming>| {
             let (this, mut app) = (self.clone(), self.app.clone());
             async move {
@@ -476,6 +509,9 @@ impl Server {
                 let mut req = req.map(Body::new);
                 req.extensions_mut().insert(ConnectInfo(peer));
                 req.extensions_mut().insert(Secured(true));
+                if let Some(e) = ends {
+                    req.extensions_mut().insert(e);
+                }
                 let mut res = app.call(req).await?;
                 // It covers every port of the name, so not for one shared with other programs, nor
                 // with a certificate that may have to be accepted by hand.

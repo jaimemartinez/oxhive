@@ -2,7 +2,7 @@
 
 import { api, ask, attempt, btn, clock, date, field, h, openDialog, plural, run, select, state } from "./lib.js";
 import { menuButton, table } from "./widgets.js";
-import { everywhere } from "./users.js";
+import { everywhere, lessHere } from "./users.js";
 
 const words = (text) => text.split(/[\s,]+/).filter(Boolean);
 const LABEL = { maxlength: 32, pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore", autocomplete: "off" };
@@ -10,15 +10,15 @@ const when = (s) => (new Date(s * 1000).toDateString() === new Date().toDateStri
 const source = (r) => r.from.group ?? r.from.cidr;
 
 export function sharedNetworks(S) {
-  const admin = everywhere("administrator", "networks-manage"), url = `${S.base}/networks/shared`;
+  const admin = everywhere("administrator", "networks-manage"), lacks = lessHere("administrator", "networks-manage"), url = `${S.base}/networks/shared`;
   const el = h("div"), notes = h("ul", { class: "notes" });
   let V = { networks: [], nodes: [], me: "" }, shown = "", stopped = false;
 
   const find = (id) => V.networks.find((n) => n.id === id);
   const others = (n) => n.members.filter((m) => !m.me);
   const name = (n) => n.definition.name;
-  /** Editing is possible while there is one version of it and this node is in it. */
-  const editable = (n) => admin && n.accepted && n.member && !n.conflicts.length;
+  /** Why it cannot be edited: that takes this node in it, and one version of it. */
+  const fixed = (n) => lacks ?? (!n.member ? "This node was taken out of it" : n.conflicts.length > 0 && "It has two versions: choose one first");
   const cardsOf = (n) => n.members.flatMap((m) => m.cards.map((c) => ({ ...c, node: m.name })));
   const machine = (n, mac) => cardsOf(n).find((c) => c.mac === mac)?.name ?? mac;
 
@@ -107,13 +107,13 @@ export function sharedNetworks(S) {
   }
 
   const menu = (n) => (n.accepted ? [
-    { label: "Edit…", icon: "edit", enabled: editable(n), run: () => edit(n) },
-    { label: "New group…", icon: "plus", enabled: editable(n), run: () => groupDialog(n) },
-    { label: n.definition.groups.length ? "New rule…" : "New rule (needs a group)", icon: "plus", enabled: editable(n) && n.definition.groups.length > 0, run: () => ruleDialog(n) },
-    { label: "Leave…", icon: "exit", danger: true, enabled: admin, run: () => leave(n) },
+    { label: "Edit…", icon: "edit", why: fixed(n), run: () => edit(n) },
+    { label: "New group…", icon: "plus", why: fixed(n), run: () => groupDialog(n) },
+    { label: "New rule…", icon: "plus", why: fixed(n) || (!n.definition.groups.length && "A rule needs a group: make one first"), run: () => ruleDialog(n) },
+    { label: "Leave…", icon: "exit", danger: true, why: lacks, run: () => leave(n) },
   ] : [
-    { label: "Accept…", icon: "plus", enabled: admin, run: () => accept(n) },
-    { label: "Decline…", icon: "trash", danger: true, enabled: admin, run: () => leave(n) },
+    { label: "Accept…", icon: "plus", why: lacks, run: () => accept(n) },
+    { label: "Decline…", icon: "trash", danger: true, why: lacks, run: () => leave(n) },
   ]);
   const nets = table({
     label: "Networks between nodes", id: (n) => n.id, sort: "name", menu,
@@ -172,12 +172,12 @@ export function sharedNetworks(S) {
   const drop = (n, what, item) => ask(`Delete ${item.name}`, `It is deleted from ${name(n)} on every node.`, "Delete", () => change(n, { [what]: n.definition[what].filter((x) => x.name !== item.name) }));
   const used = (n, g) => n.definition.rules.some((r) => r.to === g.name || r.from.group === g.name);
   const groupMenu = ({ n, x }) => [
-    { label: "Edit…", icon: "edit", enabled: editable(n), run: () => groupDialog(n, x) },
-    { label: used(n, x) ? "Delete (used by a rule)" : "Delete…", icon: "trash", danger: true, enabled: editable(n) && !used(n, x), run: () => drop(n, "groups", x) },
+    { label: "Edit…", icon: "edit", why: fixed(n), run: () => groupDialog(n, x) },
+    { label: "Delete…", icon: "trash", danger: true, why: fixed(n) || (used(n, x) && "A rule uses it: delete the rule first"), run: () => drop(n, "groups", x) },
   ];
   const ruleMenu = ({ n, x }) => [
-    { label: "Edit…", icon: "edit", enabled: editable(n), run: () => ruleDialog(n, x) },
-    { label: "Delete…", icon: "trash", danger: true, enabled: editable(n), run: () => drop(n, "rules", x) },
+    { label: "Edit…", icon: "edit", why: fixed(n), run: () => ruleDialog(n, x) },
+    { label: "Delete…", icon: "trash", danger: true, why: fixed(n), run: () => drop(n, "rules", x) },
   ];
   const of = (what) => V.networks.filter((n) => n.accepted).flatMap((n) => n.definition[what].map((x) => ({ n, x })));
   const more = (what, items) => ({ id: "more", label: "", value: () => 0, cell: (r) => menuButton(() => items(of(what).find((y) => y.n.id === r.n.id && y.x.name === r.x.name) ?? r), `Actions for ${r.x.name}`) });

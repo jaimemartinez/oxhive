@@ -502,3 +502,66 @@ fn a_small_network_runs_out_and_says_so() {
     let ips: BTreeSet<_> = lab.engine().overview(&lab.limits).unwrap().ports.iter().flat_map(|p| p.ips.clone()).map(|ip| ip.octets()[3]).collect();
     assert_eq!(ips, (1..=12).collect());
 }
+
+#[test]
+fn a_network_does_not_take_what_the_node_needs() {
+    let lab = Lab::with_networks();
+    lab.state(|_, env| {
+        env.addresses.insert("10.9.0.7".parse().unwrap(), "eno1".into());
+        env.ways.blocks = vec![("10.9.0.0/24".parse().unwrap(), "eno1".into())];
+        env.ways.blocks6 = vec![("2001:db8:9::/64".parse().unwrap(), "eno1".into())];
+        env.ways.needed = [("10.9.0.1".parse().unwrap(), "is the router of this node".into()), ("192.0.2.53".parse().unwrap(), "this node asks for names".into())].into();
+    });
+    let add = |kind: Value, cidr: &str, door: Option<&str>| {
+        lab.edit(|i| {
+            let mut n = network("new", kind, cidr);
+            n.door = door.map(|d| d.parse().unwrap());
+            i.networks.push(n);
+        })
+    };
+    let local = || json!({ "local": { "node": "a" } });
+    // The same block takes nothing from the node, and it is said why it is a bad idea.
+    let seen = |c: &Change| lab.engine().preview_change(c, &lab.limits).unwrap().warnings.join("; ");
+    let said = seen(&add(local(), "10.9.0.0/16", None));
+    assert!(said.contains("10.9.0.0/16 (new) is also what this node reaches through eno1"), "{said}");
+    // In a network that is that same cable it is what has to be.
+    assert!(!seen(&add(vlan(None, "eno2"), "10.9.0.0/24", None)).contains("reach"));
+    assert!(!seen(&add(local(), "10.8.0.0/24", Some("10.8.0.9"))).contains("reach"));
+    let mut six = add(local(), "10.8.0.0/24", None);
+    six.intent.networks.last_mut().unwrap().ipv6 = Some(Six { cidr: "2001:db8:9::/64".parse().unwrap(), router: None });
+    assert!(seen(&six).contains("2001:db8:9::/64 (new) is also"));
+
+    // The address of remote access is of the node itself: whoever has it elsewhere is lost.
+    for (cidr, door, why) in [("10.9.0.0/24", "10.9.0.1", "is the router of this node"), ("10.9.0.0/24", "10.9.0.7", "is of this node, in eno1"), ("192.0.2.0/24", "192.0.2.53", "this node asks for names")] {
+        for kind in [local(), vlan(None, "eno2")] {
+            let c = add(kind, cidr, Some(door));
+            for e in [lab.engine().preview_change(&c, &lab.limits).unwrap_err(), lab.apply(&c, true).unwrap_err()] {
+                assert!(e.to_string().contains(why), "{e}");
+            }
+        }
+    }
+    // That of a service too.
+    let service = |ip: &str| {
+        let mut c = add(vlan(None, "eno2"), "10.9.0.0/24", None);
+        c.intent.groups.push(Group { name: "web".into(), vms: ["vm-100".to_string()].into() });
+        c.intent.networks.last_mut().unwrap().fronts = vec![serde_json::from_value(json!({ "name": "shop", "address": ip, "port": 80, "to": "web" })).unwrap()];
+        c
+    };
+    for (ip, why) in [("10.9.0.1", "is the router of this node"), ("10.9.0.7", "is of this node, in eno1")] {
+        for e in [lab.engine().preview_change(&service(ip), &lab.limits).unwrap_err(), lab.apply(&service(ip), true).unwrap_err()] {
+            assert!(e.to_string().contains(why) && e.to_string().contains("The service shop of new"), "{e}");
+        }
+    }
+    assert!(seen(&service("10.9.0.9")).contains("The service shop of new is at 10.9.0.9: if a computer"));
+
+    let c = add(vlan(None, "eno2"), "10.9.0.0/24", Some("10.9.0.9"));
+    assert!(seen(&c).contains("has that address, the node no longer reaches it"));
+
+    // The node got that router later: neither another change nor its start is stopped.
+    lab.done(&c);
+    lab.state(|_, env| env.ways.needed.insert("10.9.0.9".parse().unwrap(), "is the router of this node".into()));
+    lab.done(&lab.edit(|i| i.networks.retain(|n| n.name != "dmz")));
+    lab.engine().restore().unwrap();
+    let o = lab.engine().overview(&lab.limits).unwrap();
+    assert!(o.warnings.iter().any(|w| w.contains("by 10.9.0.9, which is the router")), "{:?}", o.warnings);
+}

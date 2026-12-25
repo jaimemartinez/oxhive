@@ -29,5 +29,18 @@ await each(load);
 if (!bad.size) await each(async f => {
   if (load(f).status === "unlinked") await load(f).link((name, from) => load(resolve(from.identifier, "..", name)));
 });
+// What the page says without the server is tried here, with a browser of which nobody sees anything.
+if (!process.argv[2] && !bad.size) {
+  const said = (what, got, want) => { if (got !== want) { console.error(`${what}: "${got}" and not "${want}"`); process.exitCode = 1; } };
+  const anything = new Proxy(function () {}, { get: (_, k) => (k === Symbol.toPrimitive ? () => "" : k === Symbol.iterator ? [][k].bind([]) : anything), set: () => true, apply: () => anything, construct: () => anything });
+  for (const name of ["document", "window", "matchMedia", "addEventListener", "localStorage", "location"]) Object.defineProperty(globalThis, name, { value: anything, configurable: true });
+  const page = load(join(root, "images.js"));
+  await page.evaluate();
+  const { usedBy } = page.namespace;
+  const vms = [["shop", "a.iso"], ["web", null, "a.iso"], ["mail", "a.iso", "b.iso"], ["old", "b.iso", null], ["none", null]].map(([name, iso, next]) => ({ settings: { name, iso }, next: next === undefined ? null : { name, iso: next } }));
+  said("who has a.iso", usedBy("a.iso", vms), "shop, web from its next start, mail");
+  said("who has b.iso", usedBy("b.iso", vms), "mail from its next start, old");
+  said("who has c.iso", usedBy("c.iso", vms), "");
+}
 console.log(`${files.length} scripts, ${bad.size} that the browser would refuse`);
-process.exitCode = bad.size ? 1 : 0;
+process.exitCode ||= bad.size ? 1 : 0;

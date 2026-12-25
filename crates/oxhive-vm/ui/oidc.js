@@ -124,8 +124,8 @@ export function rulesPanel(S, { get, save, group, from, empty }) {
     const at = get().findIndex((x) => x.group === r.group);
     return [
       { label: "Edit…", icon: "edit", run: () => rule(r) },
-      { label: "Move up", icon: "up", enabled: at > 0, run: () => move(r, -1) },
-      { label: "Move down", icon: "down", enabled: at < get().length - 1, run: () => move(r, 1) },
+      { label: "Move up", icon: "up", why: at <= 0 && "It is the first one", run: () => move(r, -1) },
+      { label: "Move down", icon: "down", why: at >= get().length - 1 && "It is the last one", run: () => move(r, 1) },
       null,
       { label: "Delete…", icon: "trash", danger: true, run: () => ask(`Delete the rule for ${r.group}`, `Whoever only had access through it loses it. Sessions opened with ${from} end, except yours.`, "Delete", () => save(get().filter((x) => x.group !== r.group))) },
     ];

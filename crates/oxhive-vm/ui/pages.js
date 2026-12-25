@@ -23,6 +23,7 @@ import { clusterPage, modulesPage } from "./cluster.js";
 import { drivesPage, driveSigns, loadDrives } from "./drives.js";
 import { haPage, haSign, loadHa } from "./ha.js";
 import { isosPage } from "./images.js";
+import { loadSetup, setupPage, setupSigns } from "./setup.js";
 import { loadUpdates, updateSigns, updatesPage } from "./updates.js";
 import { logsPage } from "./logs.js";
 import { filesPage } from "./files.js";
@@ -31,7 +32,7 @@ import { screenPage } from "./machine.js";
 import { containerImagesPage, containerPage, containerSigns } from "./containers.js";
 import { nameOf } from "./machines.js";
 import { nodesPage, pair } from "./migrate.js";
-import { networksPage } from "./networks.js";
+import { crossingSign, loadCrossing, networksPage } from "./networks.js";
 import { certificatePage } from "./certificate.js";
 import { devicesPage } from "./vpn.js";
 import { directoryPage } from "./directory.js";
@@ -54,7 +55,7 @@ export const PAGES = [
   { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space",
     acts: (N) => acts("storage-manage", { label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
   { path: "/drives", label: "Drives", under: "/storage", needs: all, make: drivesPage, sign: driveSigns, load: loadDrives, every: 120, find: "smart nvme ssd hard disk health failing temperature" },
-  { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, find: "firewall vlan bridge rules groups switch" },
+  { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, sign: crossingSign, load: loadCrossing, every: 60, find: "firewall vlan bridge rules groups switch" },
   { path: "/isos", label: "Images", tab: "Installation discs", icon: "iso", group: 1, needs: anyone, make: isosPage, find: "iso upload cd dvd" },
   { path: "/containers/images", label: "Container images", under: "/isos", needs: (N) => all() && N.containers.state !== "absent", make: containerImagesPage, find: "docker oci registry volumes" },
   { path: "/containers", match: /^\/containers\/(\d+)$/, label: "Container", under: "/", hidden: true, needs: anyone, make: containerPage, sign: containerSigns },
@@ -75,6 +76,7 @@ export const PAGES = [
   { path: "/advice", label: "Capacity", under: "/nodes", needs: all, make: advicePage, sign: adviceSigns, load: loadAdvice, every: 60, find: "advice forecast waste what if costs" },
   { path: "/cluster", label: "Cluster", under: "/nodes", needs: all, make: clusterPage, find: "quorum maintenance leader" },
   { path: "/modules", label: "Services", under: "/nodes", needs: all, make: modulesPage, find: "modules supervisor processes" },
+  { path: "/setup", label: "How it should be", under: "/nodes", needs: admin, make: setupPage, load: loadSetup, every: 300, sign: setupSigns, find: "drift hardening ssh ntp time dns ksm security configuration system repair" },
   { path: "/updates", label: "Updates", under: "/nodes", needs: admin, make: updatesPage, load: loadUpdates, every: 60, sign: updateSigns, find: "version upgrade package return" },
   { path: "/logs", label: "Logs", under: "/nodes", needs: may("logs-view"), make: (N) => logsPage(N), find: "messages errors journal report support" },
   { path: "/logs/of", match: /^\/logs\/([a-z0-9_-]+)$/, label: "Logs", under: "/nodes", hidden: true, needs: may("logs-view"), make: logsPage },

@@ -8,6 +8,7 @@ use axum::extract::{Path as At, Query, State as Has};
 use axum::routing::{delete, get, post};
 use oxhive_shares::client;
 use oxhive_shares::proto::{Ask, Fault, Found, SOCKET, Secret, Shares, State, What, Why, check_password};
+use std::process::Stdio;
 
 /// The service gives up before: after 40 s for a server that does not answer, and 150 s to prepare a drive.
 /// But the kernel may need 12 minutes to be sure that no other node has it.
@@ -21,14 +22,20 @@ struct Yes {
     take: bool,
 }
 const LOOK: Duration = Duration::from_secs(5);
+/// An NFS server gives no new locks for a while after it starts, so that whoever had them can ask for them again: 90 s
+/// in Linux if nobody changed it. This is longer, so that one that has just started is not refused.
+const FOR_LOCKS: Duration = Duration::from_secs(if cfg!(test) { 22 } else { 120 });
 
-pub(super) struct Socket(RwLock<PathBuf>);
+/// Where it is asked, and the drives that wait for the locks of their server, with how to stop waiting.
+pub(super) struct Socket(RwLock<PathBuf>, Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>);
 
 impl Default for Socket {
     fn default() -> Self {
-        Self(RwLock::new(SOCKET.into()))
+        Self(RwLock::new(SOCKET.into()), Default::default())
     }
 }
+
+const NO_LOCKS: &str = "its server answers, and gives no locks yet. A server that has just started does so for a while. It is waited for up to 2 minutes";
 
 fn told(e: Fault) -> Error {
     let m = storage::capital(&e.message);
@@ -50,6 +57,37 @@ impl Manager {
         answer.unwrap_or_else(|| Err(Fault::new(Why::Absent, "the network drives module (oxhive-shares) does not answer")))
     }
 
+    /// Whether the server gives locks, which may take a while. In a program apart: the question cannot be taken back, and
+    /// while it is open the drive cannot be disconnected.
+    async fn locks_given(&self, name: &str, folder: &Path) -> Result<()> {
+        let file = folder.join(format!(".oxhive-lock-{}", self.storage.server_id()));
+        let mut flock = tokio::process::Command::new("flock");
+        flock.arg("--nonblock").arg(&file).arg("true");
+        #[cfg(test)]
+        if folder.join("no-locks").exists() {
+            flock = tokio::process::Command::new("sh");
+            flock.arg("-c").arg("while [ -e \"$0\" ]; do sleep 0.1; done").arg(folder.join("no-locks"));
+        }
+        // What goes wrong here is told by what comes after, which takes the real one.
+        let Ok(mut asked) = flock.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn() else { return Ok(()) };
+        let mut r = Ok(());
+        if tokio::time::timeout(Duration::from_secs(1), asked.wait()).await.is_err() {
+            let quit = Arc::new(tokio::sync::Notify::new());
+            self.drives.1.lock().unwrap().insert(name.into(), quit.clone());
+            r = tokio::select! {
+                _ = asked.wait() => Ok(()),
+                _ = quit.notified() => Err(Error::conflict("It was not connected: somebody cancelled it")),
+                _ = tokio::time::sleep(FOR_LOCKS) => Err(Error::conflict(format!("It was not connected: its server answers, but in {} seconds it has given no locks, and without them two nodes could write to the same disk. Look at the locks of the server", FOR_LOCKS.as_secs()))),
+            };
+            self.drives.1.lock().unwrap().remove(name);
+            if r.is_err() {
+                let _ = tokio::time::timeout(LOOK, asked.kill()).await;
+            }
+        }
+        storage::aside(LOOK, move || drop(std::fs::remove_file(file))).await;
+        r
+    }
+
     /// Connects it and makes it a location. With the name of one that is there, it changes its password.
     async fn connect_share(&self, name: &str, what: What, password: Option<Secret>, safe: Option<SafeWrites>, yes: Yes) -> Result<()> {
         storage::check_name(name)?;
@@ -68,7 +106,12 @@ impl Manager {
             self.ready(Some(name)).await?;
             return safe.map_or(Ok(()), |s| self.set_safe_writes(name, s));
         }
-        let Err(mut e) = self.add_location(name, &folder.to_string_lossy()).await else { return safe.map_or(Ok(()), |s| self.set_safe_writes(name, s)) };
+        let given = if matches!(what, What::Nfs { .. }) { self.locks_given(name, &folder).await } else { Ok(()) };
+        let added = match given {
+            Ok(()) => self.add_location(name, &folder.to_string_lossy()).await,
+            e => e,
+        };
+        let Err(mut e) = added else { return safe.map_or(Ok(()), |s| self.set_safe_writes(name, s)) };
         // Nothing half done: it was only connected for this.
         if old.is_none() {
             let _ = self.ask_shares::<Option<String>>(Ask::Disconnect { name: name.into(), force: false }, CHANGE).await;
@@ -85,6 +128,11 @@ impl Manager {
 
     /// Forgets the location, if no machine has disks there, and disconnects the drive. What is in it stays.
     async fn disconnect_share(&self, name: &str, force: bool) -> Result<()> {
+        // It undoes by itself what it had done.
+        if let Some(quit) = self.drives.1.lock().unwrap().get(name) {
+            quit.notify_one();
+            return Ok(());
+        }
         let now: Shares = self.ask_shares(Ask::Look {}, LOOK).await.map_err(told)?;
         let share = now.shares.iter().find(|s| s.name == name).ok_or_else(|| Error::not_found(format!("There is no network drive called {}", name.escape_debug())))?;
         let location = self.storage.site(Some(name)).ok().filter(|l| l.root() == share.folder);
@@ -141,7 +189,13 @@ pub(crate) fn bridge() -> axum::Router<App> {
 
 async fn list(Has(app): Has<App>) -> Json<Value> {
     Json(match app.manager.ask_shares::<Shares>(Ask::Look {}, LOOK).await {
-        Ok(s) => json!({ "state": "ok", "user": s.uid, "shares": s.shares }),
+        Ok(mut s) => {
+            let waiting = app.manager.drives.1.lock().unwrap();
+            for s in s.shares.iter_mut().filter(|s| waiting.contains_key(&s.name)) {
+                (s.state, s.problem) = (State::Changing, Some(NO_LOCKS.into()));
+            }
+            json!({ "state": "ok", "user": s.uid, "shares": s.shares })
+        }
         Err(e) => json!({ "state": "absent", "message": e.message, "shares": [] }),
     })
 }
@@ -288,6 +342,57 @@ mod tests {
 
     fn smb() -> What {
         What::Smb { server: "nas".into(), share: "machines".into(), user: "ana".into(), domain: String::new() }
+    }
+
+    /// As the server of NFS does for a while after it starts, or for ever.
+    #[tokio::test]
+    async fn a_server_that_gives_no_locks_yet_is_waited_for() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        let (socket, fake) = begin(d.root.0.clone());
+        m.use_shares(socket);
+        let nfs = || What::Nfs { server: "nas".into(), path: "/machines".into() };
+        let no = d.root.0.join("far/nas/no-locks");
+        std::fs::create_dir_all(no.parent().unwrap()).unwrap();
+        std::fs::write(&no, "").unwrap();
+        let connect = || tokio::spawn({ let m = m.clone(); async move { m.connect_share("nas", nfs(), None, None, Yes::default()).await } });
+        let none = || fake.lock().unwrap().shares.is_empty() && m.storage.site(Some("nas")).is_err();
+        let waits = async || while !m.drives.1.lock().unwrap().contains_key("nas") { tokio::time::sleep(Duration::from_millis(20)).await };
+        // Never.
+        let e = connect().await.unwrap().unwrap_err().message;
+        assert!(e.contains("has given no locks") && none(), "{e}");
+        // Cancelled.
+        let new = connect();
+        waits().await;
+        m.disconnect_share("nas", false).await.unwrap();
+        let e = new.await.unwrap().unwrap_err().message;
+        assert!(e.contains("cancelled") && none(), "{e}");
+        // Late.
+        let new = connect();
+        waits().await;
+        assert!(m.storage.site(Some("nas")).is_err());
+        std::fs::remove_file(&no).unwrap();
+        new.await.unwrap().unwrap();
+        assert!(m.drives.1.lock().unwrap().is_empty() && m.storage.site(Some("nas")).is_ok());
+        assert!(std::fs::read_dir(d.root.0.join("far/nas")).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().starts_with(".oxhive-lock")));
+    }
+
+    /// It takes longer than what a drive that does not answer is waited for.
+    #[tokio::test]
+    async fn a_drive_whose_server_gives_its_locks_late_is_connected() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        let (socket, _fake) = begin(d.root.0.clone());
+        m.use_shares(socket);
+        let no = d.root.0.join("far/nas/no-locks");
+        std::fs::create_dir_all(no.parent().unwrap()).unwrap();
+        std::fs::write(&no, "").unwrap();
+        let what = What::Nfs { server: "nas".into(), path: "/machines".into() };
+        let new = tokio::spawn({ let m = m.clone(); async move { m.connect_share("nas", what, None, None, Yes::default()).await } });
+        tokio::time::sleep(storage::PATIENCE + Duration::from_secs(3)).await;
+        std::fs::remove_file(&no).unwrap();
+        new.await.unwrap().unwrap();
+        assert!(m.storage.site(Some("nas")).is_ok());
     }
 
     #[tokio::test]

@@ -256,6 +256,76 @@ fn a_failure_is_not_final_and_leaves_a_mark() {
     assert!(!lab.report().sound());
 }
 
+/// The drive fails, and the system drops what it had for it. `there` says what is left in its place.
+fn dropped(a: &Audit, there: impl Fn(&[u8]) -> Vec<u8>) {
+    let mut log = a.log();
+    let c = log.current.as_ref().unwrap();
+    let (path, kept) = (c.path.clone(), c.paper.kept.load(SeqCst) as usize);
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() > kept, "all of it was safe");
+    let rest = there(&bytes[kept..]);
+    bytes.truncate(kept);
+    std::fs::write(&path, [bytes, rest].concat()).unwrap();
+    log.failed(&anyhow::anyhow!("Input/output error"));
+}
+
+#[test]
+fn what_a_drive_that_failed_dropped_is_written_again() {
+    type Left = fn(&[u8]) -> Vec<u8>;
+    let left: [(&str, Left); 4] = [
+        ("zeros", |b| vec![0; b.len()]),
+        ("nothing", |_| vec![]),
+        ("half of it", |b| b.iter().enumerate().map(|(i, b)| if i < 700 { *b } else { 0 }).collect()),
+        ("all, which the system still shows", |b| b.to_vec()),
+    ];
+    for (what, there) in left {
+        let lab = Lab::new();
+        let a = lab.open();
+        assert!(a.begin_now(draft("eva"), true).seq.is_some());
+        (0..20).for_each(|i| act(&a, &format!("n{i}")));
+        dropped(&a, there);
+        act(&a, "refused");
+        std::thread::sleep(RETRY);
+        assert!(a.begin_now(draft("zoe"), true).seq.is_some(), "{what}");
+        let told = all(&a);
+        assert!((0..20).all(|i| told.contains(&(format!("ana deleted user n{i}"), "ok"))), "{what}: {told:?}");
+        a.close();
+        let r = lab.report();
+        assert!(r.sound() && r.torn == 0, "{what}: {r:?}");
+    }
+    // But never over what somebody else wrote there.
+    let lab = Lab::new();
+    let a = lab.open();
+    assert!(a.begin_now(draft("eva"), true).seq.is_some());
+    act(&a, "leo");
+    dropped(&a, |b| String::from_utf8(b.to_vec()).unwrap().replace("leo", "max").into_bytes());
+    std::thread::sleep(RETRY);
+    act(&a, "zoe");
+    a.close();
+    assert!(!lab.report().sound());
+}
+
+#[test]
+fn many_at_once_wait_for_the_drive_and_each_one_is_there() {
+    let lab = Lab::new();
+    let a = lab.open();
+    a.limit(Limits { total: FILES * 4096, days: None });
+    std::thread::scope(|s| {
+        for t in 0..8 {
+            let a = &a;
+            s.spawn(move || (0..10).for_each(|i| {
+                let open = a.begin_now(draft(&format!("n{t}-{i}")), true);
+                let seq = open.seq.expect("it was written");
+                let log = a.log();
+                let c = log.current.as_ref().unwrap();
+                assert!(seq < log.head.seq || c.fresh.is_empty(), "{seq} did not wait");
+            }));
+        }
+    });
+    a.close();
+    assert!(lab.report().sound());
+}
+
 #[test]
 fn whoever_insists_does_not_keep_it_closed() {
     let lab = Lab::new();
