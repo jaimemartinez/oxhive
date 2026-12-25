@@ -1,0 +1,62 @@
+# Backups in folders of real NFS and SMB servers, with two nodes that use them at once.
+name: backup-drives
+on:
+  push:
+    branches: ['test/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: backup-drives-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RUST: 1.100.1
+jobs:
+  programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: |
+          cargo build --locked -p oxhive-vm -p oxhive-box -p oxhive-shares -p oxhive-backup --bins
+          mkdir -p programs/now programs/before
+          for p in oxhive-vm oxhive-box oxhive-shares oxhive-backup; do strip -o programs/now/$p target/debug/$p; done
+      - name: The same, without being able to read the file of the lock
+        run: |
+          sed -i '/fn lock(&self/,/^    }/s/\.read(true)//' crates/oxhive-backup/src/place.rs
+          git diff --stat --exit-code -- crates && exit 1
+          cargo build --locked -p oxhive-vm -p oxhive-backup --bin oxhive-vm --bin oxhive-backup
+          cp programs/now/* programs/before/
+          for p in oxhive-vm oxhive-backup; do strip -o programs/before/$p target/debug/$p; done
+      - run: tar cf programs.tar programs
+      - uses: actions/upload-artifact@v4
+        with: { name: programs, path: programs.tar, retention-days: 1 }
+
+  drives:
+    needs: programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: nfs4 before, kind: nfs4, with: before, more: --before }
+          - { name: nfs4, kind: nfs4, with: now }
+          - { name: nfs3, kind: nfs3, with: now }
+          - { name: smb, kind: smb, with: now }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: { name: programs }
+      - run: tar xf programs.tar
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends nfs-kernel-server nfs-common samba runc busybox-static dmsetup e2fsprogs iproute2 nftables xz-utils qemu-system-x86 qemu-utils
+      - name: The modules, and nothing of Docker in the way
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service || true
+          sudo nft flush ruleset
+          m="loop dm_mod dm_snapshot nfs nfsv3 nfsv4 nfsd cifs"
+          sudo modprobe -a $m || { sudo apt-get install -yq "linux-modules-extra-$(uname -r)"; sudo modprobe -a $m; }
+      - name: The trial
+        run: sudo env CI=true python3 packaging/trial/backup-drives.py --bin programs/${{ matrix.with }} --older programs/before/oxhive-backup ${{ matrix.kind }} ${{ matrix.more }}
