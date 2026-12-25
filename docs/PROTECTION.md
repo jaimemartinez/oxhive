@@ -174,6 +174,12 @@ and has been synced. That is written down before the mark goes; if a cut falls i
 done again. Other platforms ask for the copy to be ended by hand, or leave the machine depending on
 the backup until somebody remembers.
 
+If the drive gives an error while the disk arrives, the disk is never taken for whole, also if the drive
+is well again: Linux forgets what it could not write out, and says yes the next time. The page says so,
+the backup stays held, and the machine has to be made again on a good drive. The system tells such an
+error only to the programs that had the file open. So one case is not covered: the drive fails, QEMU ends,
+and Oxhive ends too before it has looked, all within a few seconds. Then nobody is left who knows it.
+
 ## Clean room
 
 After an attack the question is which backup to trust. **Signs of an attack**, in the menu of any

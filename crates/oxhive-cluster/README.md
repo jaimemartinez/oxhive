@@ -25,6 +25,13 @@ does not vote until it has started and caught up.
 - **Maintenance**: a single value per node. It blocks new leases; existing ones can be renewed.
 - **Disk**: votes and log entries are acknowledged after redb's fsync. If `raft.redb` is missing, the
   node refuses to start: a voter without memory can split the cluster.
+- **A drive that gives errors**: after one, Linux goes on showing what the drive does not have. So every
+  time the node starts, `raft.redb` is read from the drive itself (Linux). If the drive lacks something, it
+  was never confirmed, and the node goes on from the last thing that was. If the system does not let go of
+  what it shows, or the drive gave an error and cannot be read directly, the node does not start and asks
+  for the host to be restarted. If the database is damaged, it does not start either. It does not cover a
+  drive that says that it has kept something and loses it later. In all these cases the machines
+  without high availability go on; the protected ones stop, and start on another node if there is a majority.
 - **Network**: Noise `IKpsk2` (a key per node plus a cluster key), no certificates. Unknown peers are
   rejected. Keys live in `node.json` and `api.token` (0600 on Unix; on Windows, the directory's
   permissions apply).

@@ -46,6 +46,12 @@ pub fn routes(node: Arc<Node>, token: String) -> Router {
     Router::new().route("/healthz", get(async || "ok")).merge(protected).with_state(node)
 }
 
+/// While the node opens its database, which on a busy drive takes long: alive, and nothing more.
+pub fn starting() -> Router {
+    let body = || Json(json!({ "error": "starting", "message": "the node is starting" }));
+    Router::new().route("/healthz", get(async || "ok")).fallback(async move || (StatusCode::SERVICE_UNAVAILABLE, body()))
+}
+
 async fn require_token(State(token): State<Arc<str>>, r: Request, next: Next) -> Response {
     let given = r.headers().get(header::AUTHORIZATION).and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
     if token.is_empty() || !given.is_some_and(|d| bool::from(d.ct_eq(token.as_bytes()))) {

@@ -156,7 +156,13 @@ async fn serve(dir: &Path, api_addr: SocketAddr, listen: Option<String>, supervi
     let peers = tokio::net::TcpListener::bind(&bind_addr).await.with_context(|| format!("cannot listen on {bind_addr}"))?;
     let http = tokio::net::TcpListener::bind(api_addr).await.with_context(|| format!("cannot listen on {api_addr}"))?;
     let transport = Arc::new(NoiseTransport(me.clone()));
+    // The supervisor would take a slow drive for a node that hangs.
+    let http = http.into_std()?;
+    let starting = tokio::spawn(axum::serve(tokio::net::TcpListener::from_std(http.try_clone()?)?, api::starting()).into_future());
     let node = Node::open(me.clone(), &identity::log_path(dir), transport, Settings::default()).await?;
+    starting.abort();
+    let _ = starting.await;
+    let http = tokio::net::TcpListener::from_std(http)?;
     let serve_peers = tokio::spawn(noise::serve(peers, node.clone()));
 
     // For `invite`, which runs as a separate process.

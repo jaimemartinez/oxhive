@@ -1,0 +1,305 @@
+diff --git a/crates/oxhive-vm/src/manager/arrive.rs b/crates/oxhive-vm/src/manager/arrive.rs
+index 5917424e..256063ab 100644
+--- a/crates/oxhive-vm/src/manager/arrive.rs
++++ b/crates/oxhive-vm/src/manager/arrive.rs
+@@ -8,6 +8,11 @@
+ //! as zeros. So until it is whole its header names a disk that does not exist, `MARK`, and nobody
+ //! can open it unless told what is behind. It is whole when the file itself, read from outside
+ //! QEMU and synced, has everything; only then is it written down and the mark taken away.
++//!
++//! After an error of the drive the system forgets what it could not write out, goes on showing it, and
++//! says yes the next time it is asked. So one error is enough for a disk never to be called whole:
++//! what it comes from stays held until it is made again. The system tells it once to each one who had
++//! the file open: QEMU, which remembers it while it runs, and us, who have it open all along.
+ 
+ use super::backup::{Helper, blocking, is_disk, own_state};
+ use super::feed::{Feed, Source, State};
+@@ -47,6 +52,9 @@ pub(super) struct Note {
+     left: Vec<usize>,
+     /// Of those, the ones that were checked to have everything.
+     whole: Vec<usize>,
++    /// The ones whose drive gave an error meanwhile. They may lack something, and nobody can know what.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    spoiled: Vec<usize>,
+     /// The name of the disks to share has it, so that nobody else on this node reads them.
+     tag: String,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -68,6 +76,10 @@ struct Live {
+     ends: AtomicU64,
+     /// Copies the disks while the machine is off.
+     helper: tokio::sync::Mutex<Option<Helper>>,
++    /// The disks, open since the first look. The errors of the drive are told here too.
++    watched: Mutex<BTreeMap<usize, Arc<std::fs::File>>>,
++    /// That one is spoiled could not be written down yet.
++    unsaid: AtomicBool,
+ }
+ 
+ #[derive(Clone)]
+@@ -92,6 +104,10 @@ pub(super) fn marked(disk: &Path) -> std::io::Result<bool> {
+     Ok(template::backing(disk)?.is_some_and(|b| b.ends_with(MARK)))
+ }
+ 
++fn spoiled(disk: usize) -> String {
++    format!("the drive gave an error while disk {disk} was arriving, so it may lack something and is never taken for whole. What it comes from stays held. Check the drive, and make the machine again on a good one")
++}
++
+ fn node(i: usize) -> String {
+     format!("from{i}")
+ }
+@@ -152,12 +168,16 @@ impl Entry {
+         let total: u64 = (0..vm.disks.len()).map(size).sum();
+         let here: u64 = (0..vm.disks.len()).filter(|i| !a.note.left.contains(i)).map(size).sum();
+         let done = (here + a.live.done.load(Ordering::Relaxed)).min(total);
+-        Some(json!({ "backup": a.note.backup, "created": a.note.created, "since": a.note.since, "done": done, "total": total, "trouble": *a.live.trouble.lock().unwrap() }))
++        Some(json!({ "backup": a.note.backup, "created": a.note.created, "since": a.note.since, "done": done, "total": total, "trouble": *a.live.trouble.lock().unwrap(), "spoiled": !a.note.spoiled.is_empty() }))
+     }
+ 
+     /// Why it is paused, if it is because of us.
+     pub(super) fn arriving_problem(&self) -> Option<String> {
+-        let why = self.arriving()?.live.trouble.lock().unwrap().clone()?;
++        let a = self.arriving()?;
++        let why = a.live.trouble.lock().unwrap().clone()?;
++        if !a.note.spoiled.is_empty() {
++            return Some(format!("Paused: {why}"));
++        }
+         Some(format!("Paused: it is still running from its backup, which cannot be read now ({why}). Nothing was lost, and it goes on by itself as soon as the backup can be read"))
+     }
+ }
+@@ -207,7 +227,7 @@ impl Manager {
+         for i in &images {
+             self.set_mark(i, true).await?;
+         }
+-        let note = Note { backup, created, since: now(), left: which, whole: vec![], tag: crate::auth::random_hex(16)?, port: None, site: None };
++        let note = Note { backup, created, since: now(), left: which, whole: vec![], spoiled: vec![], tag: crate::auth::random_hex(16)?, port: None, site: None };
+         write_atomic(&dir.join(JOURNAL), &serde_json::to_vec(&note)?)?;
+         // Until here they kept what they read from being cleaned.
+         drop(readers);
+@@ -295,6 +315,68 @@ impl Manager {
+         Ok(())
+     }
+ 
++    // ---- What the drive says ----
++
++    /// From now on for ever, also if it cannot be written down yet.
++    fn spoil(&self, e: &Entry, note: &mut Note, i: usize, why: &anyhow::Error) {
++        eprintln!("The drive of disk {i} of machine {} gave an error while the disk was arriving: {why:#}", e.vm().id);
++        if !note.spoiled.contains(&i) {
++            note.spoiled.push(i);
++        }
++        let Some(a) = e.arriving.write().unwrap().as_mut().map(|a| { a.note = note.clone(); a.clone() }) else { return };
++        a.live.unsaid.store(self.save_note(e, note.clone()).is_err(), Ordering::Relaxed);
++    }
++
++    /// Opens the ones that are not open yet.
++    async fn watch(&self, e: &Entry, a: &Arriving) -> anyhow::Result<()> {
++        for i in &a.note.left {
++            if !a.live.watched.lock().unwrap().contains_key(i) {
++                let path = self.disk_file(&e.vm(), *i).map_err(|e| anyhow::anyhow!(e.message))?;
++                let file = blocking(move || Ok(std::fs::File::open(path)?)).await?;
++                a.live.watched.lock().unwrap().insert(*i, Arc::new(file));
++            }
++        }
++        Ok(())
++    }
++
++    /// Waits for the drive with what we have open, and notes the ones that had an error since then.
++    async fn ask_drives(&self, e: &Entry, a: &Arriving, note: &mut Note, only: Option<usize>) {
++        let files: Vec<_> = a.live.watched.lock().unwrap().iter().filter(|(i, _)| only.is_none_or(|o| o == **i) && !note.whole.contains(i)).map(|(i, f)| (*i, f.clone())).collect();
++        for (i, file) in files {
++            if let Err(err) = blocking(move || Ok(file.sync_all()?)).await {
++                self.spoil(e, note, i, &err);
++            }
++        }
++    }
++
++    /// Makes QEMU write out what it has of a disk. Asked through NBD because its own order for that says nothing when it fails.
++    async fn flush(&self, q: &mut Asked<'_>, dir: &Path, node: &str) -> anyhow::Result<std::result::Result<(), anyhow::Error>> {
++        #[cfg(test)]
++        if tests::fails(dir) {
++            return Ok(Err(anyhow::anyhow!("error of the test")));
++        }
++        // One that was left halfway.
++        q.unshare().await?;
++        let address = backup::share_address(dir)?;
++        let done = async {
++            for (cmd, args) in backup::share_commands(&address, &[node.to_string()], false) {
++                q.ask(cmd, Some(args)).await?;
++            }
++            blocking(move || {
++                let mut c = nbd::Client::connect(&address, "disk0")?;
++                Ok(match c.flush() {
++                    // The answer did not arrive: it is asked again.
++                    Err(e) if e.is::<std::io::Error>() => return Err(e),
++                    said => said,
++                })
++            })
++            .await
++        }
++        .await;
++        q.unshare().await?;
++        done
++    }
++
+     // ---- The process that reads the backup ----
+ 
+     /// Whether it is there and answers. Its trouble is another matter.
+@@ -384,7 +466,9 @@ impl Manager {
+         let mut behind = vec![None; vm.disks.len()];
+         let Some(a) = e.arriving() else { return Ok(behind) };
+         self.close_helper(&a).await;
+-        let mut note = a.note;
++        let mut note = a.note.clone();
++        // The QEMU before this one took what it was told with it.
++        self.ask_drives(e, &a, &mut note, None).await;
+         for i in note.left.clone() {
+             let path = self.disk_file(&vm, i)?;
+             let has = marked(&path)?;
+@@ -488,6 +572,11 @@ impl Manager {
+         let Some(a) = e.arriving() else { return Ok(()) };
+         let (vm, live) = (e.vm(), a.live.clone());
+         let dir = self.vm_dir(vm.id);
++        if live.unsaid.load(Ordering::Relaxed) {
++            self.save_note(e, a.note.clone())?;
++            live.unsaid.store(false, Ordering::Relaxed);
++        }
++        self.watch(e, &a).await?;
+         let running = e.runtime().is_some();
+         if !running && live.helper.lock().await.is_none() {
+             // It is also what finishes what a cut left halfway.
+@@ -524,13 +613,22 @@ impl Manager {
+         let mut note = a.note.clone();
+         let mut done = 0;
+         for i in a.note.left.clone() {
++            if note.spoiled.contains(&i) {
++                continue;
++            }
+             let device = if running { qemu::disk_name(&vm, i) } else { format!("image{i}") };
+             match progress(&jobs, i) {
+                 Some(p) => {
+                     done += p.done;
+                     if p.pending {
+-                        let said = q.ask("human-monitor-command", Some(json!({ "command-line": format!("qemu-io {device} flush") }))).await?;
+-                        ensure!(said.as_str().is_none_or(str::is_empty), "QEMU did not write what it had: {said}");
++                        let from = if running { e.block_devices(vm.disks.len()).await.map_err(|e| anyhow::anyhow!(e.message))?.swap_remove(i).node } else { device.clone() };
++                        if let Err(err) = self.flush(&mut q, &dir, &from).await? {
++                            self.spoil(e, &mut note, i, &err);
++                        }
++                        self.ask_drives(e, &a, &mut note, Some(i)).await;
++                        if note.spoiled.contains(&i) {
++                            continue;
++                        }
+                         if !note.whole.contains(&i) && self.has_everything(&self.disk_file(&vm, i).map_err(|e| anyhow::anyhow!(e.message))?).await? {
+                             note.whole.push(i);
+                             self.save_note(e, note.clone())?;
+@@ -550,6 +648,7 @@ impl Manager {
+                 None if note.whole.contains(&i) => {
+                     q.ask("blockdev-del", Some(json!({ "node-name": node(i) }))).await?;
+                     note.left.retain(|l| *l != i);
++                    live.watched.lock().unwrap().remove(&i);
+                     self.save_note(e, note.clone())?;
+                 }
+                 None => {
+@@ -559,6 +658,9 @@ impl Manager {
+         }
+         live.done.store(done, Ordering::Relaxed);
+         drop(helper);
++        if let Some(i) = note.spoiled.first() {
++            *live.trouble.lock().unwrap() = Some(spoiled(vm.number(*i)));
++        }
+         self.settle_arrival(e).await.map_err(|e| anyhow::anyhow!(e.message))?;
+         Ok(())
+     }
+@@ -582,6 +684,8 @@ impl Manager {
+         for e in self.entries() {
+             if let Some(a) = e.arriving() {
+                 self.close_helper(&a).await;
++                // The next server does not have them open yet.
++                self.ask_drives(&e, &a, &mut a.note.clone(), None).await;
+             }
+         }
+     }
+@@ -656,6 +760,18 @@ impl Asked<'_> {
+             None => self.e.qmp(cmd, args).await.map_err(|e| anyhow::anyhow!(e.message)),
+         }
+     }
++
++    /// Until nothing is shared: the next one uses the same names.
++    async fn unshare(&mut self) -> anyhow::Result<()> {
++        let _ = self.ask("nbd-server-stop", None).await;
++        for _ in 0..500 {
++            if self.ask("query-block-exports", None).await?.as_array().is_none_or(Vec::is_empty) {
++                return Ok(());
++            }
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++        anyhow::bail!("QEMU does not stop sharing a disk")
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -754,6 +870,65 @@ mod tests {
+         lab.end().await;
+     }
+ 
++    static FAILS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
++
++    /// Whether the drive of this machine gives an error now, once.
++    pub(super) fn fails(dir: &Path) -> bool {
++        FAILS.lock().unwrap().remove(dir)
++    }
++
++    /// The drive says yes from the second time on, although it did not keep what it was given.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn after_one_error_of_the_drive_it_is_never_whole() {
++        for start in [true, false] {
++            let (mut lab, b) = made(8).await;
++            let mut m = lab.0.clone();
++            let id = m.run_backup(b.clone(), None, false, vec![], start, false).await.unwrap();
++            let dir = m.vm_dir(id);
++            assert!(FAILS.lock().unwrap().insert(dir.clone()));
++            let until = Instant::now() + Duration::from_secs(60);
++            while read(&dir).unwrap().note.spoiled.is_empty() {
++                assert!(Instant::now() < until);
++                tend(&m, id).await;
++                tokio::time::sleep(Duration::from_millis(50)).await;
++            }
++            let which = read(&dir).unwrap().note.spoiled[0];
++            while read(&dir).unwrap().note.left != [which] {
++                assert!(Instant::now() < until, "the other one does not arrive");
++                tend(&m, id).await;
++                tokio::time::sleep(Duration::from_millis(50)).await;
++            }
++            // Whatever is started again, and however many times it is looked at.
++            for again in 0..3 {
++                for _ in 0..5 {
++                    tend(&m, id).await;
++                }
++                let e = m.entry(id).unwrap();
++                let (note, view) = (e.arriving().expect("it stays").note, e.arriving_view().unwrap());
++                assert!(note.left == [which] && note.whole.is_empty() && note.spoiled == [which], "{again}: {view}");
++                assert!(view["spoiled"] == true && view["trouble"].as_str().unwrap().contains("make the machine again"), "{view}");
++                assert!(marked(&m.disk_file(&e.vm(), which).unwrap()).unwrap());
++                assert!(m.delete_backup(Place::First, b.clone()).await.map(|_| ()).unwrap_err().message.contains("in use by"));
++                if again == 0 {
++                    m.disconnect().await;
++                    m = Lab::open(&lab.1);
++                    m.adopt().await;
++                } else if e.runtime().is_some() {
++                    m.stop(id).await.unwrap();
++                } else {
++                    m.start(id).await.unwrap();
++                }
++            }
++            if m.entry(id).unwrap().runtime().is_some() {
++                m.stop(id).await.unwrap();
++            }
++            m.delete(id).await.unwrap();
++            m.delete_backup(Place::First, b).await.unwrap();
++            lab.0 = m;
++            lab.end().await;
++        }
++    }
++
+     fn feed_pid(m: &Manager, id: u32) -> Option<u32> {
+         std::fs::read_to_string(m.vm_dir(id).join(PID)).ok()?.trim().parse().ok()
+     }

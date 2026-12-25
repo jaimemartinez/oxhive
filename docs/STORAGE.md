@@ -168,6 +168,11 @@ for ever. The page says so after the first resume that fails, with a button that
 force and starts it. What its system had not written yet is lost with that, as in a power cut. What is
 already on the drive stays.
 
+On a location without `O_DIRECT` (`cache.direct` is `off` there) more care is needed after an error while
+writing. Linux forgets what it could not write out and goes on showing it, so the machine that starts again
+may read something that the drive does not have, and that is gone after the next restart of the node. Once
+the drive is well, restart the node before starting the machine again, or restore a backup.
+
 The price is that a machine whose drive has an unreadable sector is paused each time it reads it.
 Restore a backup on another drive.
 

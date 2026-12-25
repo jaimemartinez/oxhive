@@ -320,7 +320,7 @@ impl<'a> Web<'a> {
                 let _ = std::fs::remove_file(&part);
                 return Err(refused("What was downloaded is not what the image declares: its checksum is different. Nothing was kept"));
             }
-            f.sync_all()?;
+            crate::image::keep(&f, &part)?;
             std::fs::rename(&part, self.job.dir.join(name))?;
             at.done = before + size;
             say(&Said::Progress(at.clone()));

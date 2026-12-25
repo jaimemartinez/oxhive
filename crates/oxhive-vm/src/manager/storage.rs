@@ -1056,8 +1056,9 @@ fn mark(path: &Path, server: &str, data: &Path) -> anyhow::Result<String> {
     let file = path.join(MARK);
     match File::options().write(true).create_new(true).open(&file) {
         Ok(mut f) => {
-            f.write_all(&serde_json::to_vec(&Mark { id: crate::auth::random_hex(12)? })?)?;
-            f.sync_all()?;
+            let id = serde_json::to_vec(&Mark { id: crate::auth::random_hex(12)? })?;
+            // After an error the system would say later that the drive has it.
+            f.write_all(&id).and_then(|_| f.sync_all()).inspect_err(|_| drop(std::fs::remove_file(&file)))?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e).context("nothing can be written in that folder"),
