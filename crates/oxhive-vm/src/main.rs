@@ -101,12 +101,6 @@ enum Cmd {
         /// Where oxhive-volumes serves the VM manager, for disks on LVM or ZFS volumes
         #[arg(long, env = "OXHIVE_VOLUMES", default_value = "/run/oxhive-volumes/vm.sock")]
         volumes: PathBuf,
-        /// Where oxhive-node serves the VM manager: the health of the drives and the messages of the services
-        #[arg(long, env = "OXHIVE_NODE_SERVICE", default_value = "/run/oxhive-node/vm.sock")]
-        node_service: PathBuf,
-        /// Where oxhive-update serves the VM manager: changing the version of Oxhive
-        #[arg(long, env = "OXHIVE_UPDATE_SERVICE", default_value = "/run/oxhive-update/vm.sock")]
-        update_service: PathBuf,
         /// Where oxhive-box serves the VM manager, for containers
         #[arg(long, env = "OXHIVE_BOXES", default_value = "/run/oxhive-box/vm.sock")]
         boxes: PathBuf,
@@ -146,12 +140,7 @@ enum Cmd {
         /// Also turn off the second factor, for someone who lost it
         #[arg(long)]
         drop_second_factor: bool,
-        /// What comes is not the password but what hash-password gave
-        #[arg(long)]
-        hashed: bool,
     },
-    /// Read a password and write what is kept of it, for the answers of the installer
-    HashPassword,
     /// Takes the limits off the disks of a machine when standard input closes
     #[command(hide = true)]
     ReleaseDisks { qmp: String },
@@ -275,14 +264,6 @@ async fn serve(cli: Cli) -> Result<()> {
     if let Cmd::ReleaseDisks { qmp } = &cli.command {
         return manager::stand_guard(qmp).await;
     }
-    // It needs no data folder.
-    if let Cmd::HashPassword = cli.command {
-        eprintln!("Password (it will be visible as you type):");
-        let mut p = String::new();
-        std::io::stdin().read_line(&mut p)?;
-        println!("{}", auth::hash_password(p.trim_end_matches(['\r', '\n'])).map_err(|e| anyhow::anyhow!(e.message))?);
-        return Ok(());
-    }
     let data = match cli.data {
         Some(d) => d,
         None => std::env::home_dir().context("cannot find your home folder; use --data")?.join(".oxhive"),
@@ -296,7 +277,7 @@ async fn serve(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Cmd::ReadFiles { .. } | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } | Cmd::HashPassword => unreachable!("done before"),
+        Cmd::ReadFiles { .. } | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } => unreachable!("done before"),
         Cmd::LeaveWithNode { each, all, now } => {
             if !now && !node_is_leaving().await {
                 return Ok(());
@@ -314,7 +295,7 @@ async fn serve(cli: Cli) -> Result<()> {
             tasks.audit.close();
             println!("Done.");
         }
-        Cmd::Passwd { user, drop_second_factor, hashed } => {
+        Cmd::Passwd { user, drop_second_factor } => {
             // A running server would overwrite the change.
             let _lock = lock(&data).context("stop Oxhive first: it is using this data folder")?;
             eprintln!("New password (it will be visible as you type):");
@@ -322,15 +303,14 @@ async fn serve(cli: Cli) -> Result<()> {
             std::io::stdin().read_line(&mut p)?;
             let linked = oxhive_vm::users::load(&data)?.is_some_and(|u| u.get(&user).is_some_and(|u| u.company.is_some()));
             let fields = [("name", user.as_str().into()), ("drop_second_factor", drop_second_factor.into()), ("unlinks_company_account", linked.into())];
-            let set = if hashed { auth::set_hash } else { auth::set_password };
-            let change = || set(&data, &user, p.trim_end_matches(['\r', '\n']), drop_second_factor);
+            let change = || auth::set_password(&data, &user, p.trim_end_matches(['\r', '\n']), drop_second_factor);
             audit_api::from_command(&Audit::new(data.join("audit")), "cli.passwd", &fields, change).map_err(|e| anyhow::anyhow!(e.message))?;
             eprintln!("Password changed; the API tokens of {user} are revoked.");
         }
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, node_service, update_service, boxes, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, boxes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             let authority = https_acme.map(|a| tls::acme::Authority::new(&a, https_acme_agree, https_acme_mail, https_acme_ca.as_deref(), https_acme_http, &https_name)).transpose()?;
@@ -351,8 +331,6 @@ async fn serve(cli: Cli) -> Result<()> {
                 Err(_) => Net::Socket(net.into()),
             });
             manager.use_volumes(volumes);
-            manager.use_node_service(node_service);
-            manager.use_update_service(update_service);
             manager.use_boxes(boxes);
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
             let audit = tasks.audit.clone();
@@ -372,7 +350,6 @@ async fn serve(cli: Cli) -> Result<()> {
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             tokio::spawn(manager.clone().follow_arrivals());
             let watch = tokio::spawn(manager.clone().watch_storage());
-            tokio::spawn(manager.clone().follow_drives());
             tokio::spawn(manager.clone().keep_copies(tasks.clone()));
             tokio::spawn(manager.clone().keep_replicas());
             tokio::spawn(manager.clone().follow_site());
@@ -389,8 +366,7 @@ async fn serve(cli: Cli) -> Result<()> {
             let modules = Modules { cluster_dir: cluster_dir.unwrap_or_else(|| data.join("cluster")), supervisor };
             let auth = Arc::new(auth);
             tokio::spawn(auth.clone().follow_directory(audit.clone()));
-            let parts = api::App { manager: manager.clone(), tasks: tasks.clone(), auth, modules: Arc::new(modules) };
-            let app = api::router(parts.clone());
+            let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth, modules: Arc::new(modules) });
             let secure = https.map(|addr| {
                 let mut names = https_name;
                 names.extend((!addr.ip().is_unspecified()).then(|| addr.ip().to_string()));
@@ -402,7 +378,6 @@ async fn serve(cli: Cli) -> Result<()> {
                 None => app,
             };
             oxhive_vm::remote::open(&manager, app.clone());
-            oxhive_vm::open_rollouts(&parts, app.clone());
             // Only now: finishing a move frees an id, and the router says what that takes.
             let moves = tokio::spawn(manager.clone().follow_moves(tasks.clone()));
             if let Some(address) = node_listen {

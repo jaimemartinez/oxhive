@@ -1,7 +1,8 @@
 # oxhive-store
 
-4 KiB blocks replicated across nodes. **Experimental: do not store anything here that you
-cannot afford to lose.** It is not connected to VMs yet.
+4 KiB blocks replicated across nodes, and the service that serves them to QEMU as disks.
+**Experimental: do not store anything here without a backup.** What a person sees, how it is used and
+what it does when something fails is in [docs/REPLICATED.md](../../docs/REPLICATED.md); this is the inside.
 
 ## Failure model
 
@@ -30,6 +31,7 @@ segment: a guest cannot write anything on its disk that looks like a record.
 | **M5. No carrying on after a failed fsync** | Any write error takes the engine out of service. On reopening, whatever follows the last safe point is rewritten and fsynced before use, since it may live only in the cache |
 | **M6. Compaction survives a cut at any step** | Everything live is copied to a new segment, which is sealed; the next active one is created; only then is the old data deleted. If the old data is complete, the compacted copy is discarded; if anything is missing, the copy was already definitive |
 | **M7. No segment disappears silently** | Each segment names the previous one, and opening walks the chain |
+| **M8. What is wrong is seen until it is written down** | Opening may fail halfway. If something unknown is missing nothing is trimmed or deleted until a complete copy, which says that the replica is suspect, is on disk. The end of a segment is sealed before it is trimmed, as the length of the file may be all that says that its last batch was confirmed |
 
 An empty disk is not simply put to use: it must be formatted as `new` (votes) or as
 `replacement` (does not vote until rebuilt). Otherwise a swapped disk would say "there is
@@ -66,23 +68,50 @@ Each block is confirmed on its own: there are no atomic multi-block writes.
 `Writer::maintain` performs one repair or scrub step, within a bandwidth limit, and returns
 without sleeping, so it does not hold up writes. Call it periodically.
 
-## Transport
+### Witness
 
-The `Transport` trait tolerates loss, repeats and reordering. There are two: the simulated
-network (`sim`) and TCP, which **only accepts loopback** because it neither encrypts nor
-authenticates. Between machines, traffic will use the encrypted channel of `oxhive-cluster`.
+At most one voter keeps no data. It stores only the epochs that it promised and sealed. While it is
+there, a write is confirmed by **every** copy that sealed the current epoch, because any of them could
+be the one left with the witness. To go on without a copy, the writer moves to the next epoch: the
+copies that stay seal it first and the witness last, and nothing is confirmed in between. From then on
+the copy that was left out has an older seal than the witness, so both together are not enough to
+decide what the disk contains until it is up to date again.
 
-## Executable
+### Epochs
+
+Each time that a disk is taken, its epoch grows by at least 65536; the ones in between are for the
+changes that the same writer tells the witness. The *guard* is the epoch of whoever decides where a
+machine runs (high availability). It is stored next to the promise, only grows, and a replica
+refuses anyone who comes with a lower one.
+
+## The service
+
+| File | What it does |
+|---|---|
+| `node.rs`, `link.rs` | Identity of the node and connections with the others: TLS 1.3 with the certificates of the paired nodes, one connection for each pair, and what each one tells the others |
+| `keeper.rs` | The only thread that uses the engine of a location. It groups the writes that arrive together in one fsync, and scrubs |
+| `writer.rs` | The writer of a part of a disk: writes in flight, reads, repairs |
+| `export.rs` | A disk is 8 parts in turns of 256 KiB, each with its writer |
+| `nbd.rs` | Serves a disk to QEMU through a unix socket. `client.rs` is the other end, for the manager |
+| `relay.rs` | Keeps the only connection of a QEMU that cannot make another one, whatever happens to the service |
+| `notes.rs` | Small texts that more than half of the nodes of a location keep: the configuration of a protected machine |
+| `daemon.rs` | Locations, disks, who may use each one, completing the disks that nobody uses |
+| `api.rs` | What the manager can ask, one line of JSON through `store/control.sock` |
 
 ```sh
-oxhive-store --data DIR --format new   # first time only
-oxhive-store --data DIR [--listen 127.0.0.1:8093] [--replica 127.0.0.1:8094] [--supervised]
+oxhive-store --data DIR [--nodes 0.0.0.0:14793] [--listen 127.0.0.1:8093] [--repair MIB/S] [--scrub MIB/S] [--supervised]
 ```
 
-`GET /healthz` and `GET /v1/status`. If the engine does not open, it still answers and
-explains why. This interface reports the local replica; only the writer of a volume knows
-whether it is healthy, degraded or without quorum (`Writer::status`). `--replica` opens the
-block port without authentication: any program on the machine could use it.
+`DIR` is the data folder of the VM manager. `GET /healthz` and `GET /v1/status` are at `--listen`,
+only on loopback. If it cannot work, it still answers and explains why.
+
+**A machine that comes from another node** (`Follow`) reads its disk here before it has it: the node that uses the
+disk answers for it. Its writes wait. It takes the disk with `Open` once the other node has given the machine up, and then its
+connections end and come back, now to the disk itself.
+
+**A request that goes twice through two connections is safe, and through one it would not be**: after the first one is
+answered another write could go in between, and the second one would undo it. So whoever connects again only repeats what had
+no answer, and the service forgets what was left to read in a connection that it closed.
 
 ## Limitations
 
@@ -97,12 +126,14 @@ block port without authentication: any program on the machine could use it.
 - A volume first created while most replicas are suspect cannot be opened.
 - A sector that cannot be read at startup keeps the engine from opening; format a new disk
   as `replacement`.
-- The index is in memory, each replica serves one request at a time, and compaction stalls
-  it: it copies all live data and needs that much free space. Provide twice `--capacity`.
-- Volumes cannot be resized or deleted; there is no discard and no membership change.
+- The index is in memory, and compaction stalls the replica while it copies the live data of a
+  segment.
+- The nodes of a disk do not change, except when another one takes the place of one of them.
 - If the disk is really full (not just `--capacity`) the engine does not open until space is
   freed.
-- Tests use a simulated disk and network. They are no substitute for real power cuts.
+- The power of a real computer was never cut. The tests lose what the kernel had not written, by killing the
+  virtual machine where the nodes are, and what the drive had accepted and not flushed, with dm-log-writes. A
+  drive that says that it flushed and did not is not covered.
 
 ## Tests
 
@@ -110,4 +141,8 @@ block port without authentication: any program on the machine could use it.
 cargo test -p oxhive-store
 OXHIVE_SEED=123 cargo test -p oxhive-store --test histories one_seed -- --ignored --nocapture
 OXHIVE_SECONDS=300 cargo test -p oxhive-store --test histories long -- --ignored --nocapture
+# Three services in a small virtual machine that loses power OXHIVE_ROUNDS times, also while it recovers.
+OXHIVE_KERNEL=/path/to/vmlinuz cargo test -p oxhive-store --test nodes -- --ignored --nocapture --exact power::every_node_loses_power_at_once
+# The same three, losing also what their drive had not flushed. With NOSYNC=1 it has to fail.
+sudo python3 crates/oxhive-store/tests/real/drive_cache.py target/release/oxhive-store 100 20
 ```

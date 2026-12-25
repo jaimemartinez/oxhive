@@ -201,6 +201,7 @@ td:last-child, th:last-child { text-align: right; }
 td:last-child:has(.btn) { position: sticky; right: 0; background: var(--bg); }
 tbody tr:hover td:last-child:has(.btn) { background: linear-gradient(var(--hover), var(--hover)), var(--bg); }
 tbody tr.on td:last-child:has(.btn) { background: var(--tint); }
+td .wrap { display: block; min-width: 220px; padding: 6px 0; white-space: normal; }
 td .name { display: inline-block; max-width: 260px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .pick { width: 34px; padding-right: 0; }
 .none { padding: 26px 10px; color: var(--muted); display: grid; justify-items: start; gap: 10px; }
@@ -537,28 +538,6 @@ tr.within .origin { display: none; }
 .looks > li.strong { border-color: var(--bad); }
 .looks ul { margin: 4px 0 4px 18px; }
 .looks summary { cursor: pointer; color: var(--muted); }
-
-/* Logs: a line for each message; on the phone, its time and origin go above it. */
-.log h2 { margin: 14px 0 4px; }
-.log p { display: grid; grid-template-columns: 62px 120px minmax(0, 1fr); gap: 10px; padding: 3px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-.log p > :is(time, .from) { color: var(--muted); font-variant-numeric: tabular-nums; }
-.log .from { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.log p.bad .said-text { color: var(--bad); }
-.log p.warn .said-text { color: var(--warn); }
-.report { max-height: 45vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-@media (max-width: 640px) {
-  .log p { grid-template-columns: auto minmax(0, 1fr); gap: 0 8px; padding: 6px 0; }
-  .log .said-text { grid-column: 1 / -1; }
-}
-
-/* Facts of a drive and steps of an update */
-.facts { max-width: 560px; margin: 8px 0; }
-.facts > div { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; padding: 3px 0; overflow-wrap: anywhere; }
-.facts dt { color: var(--muted); }
-.facts .state { white-space: normal; }
-.versions h2 { margin: 18px 0 2px; }
-.versions .line { margin: 8px 0; }
-.alert-text.tight { min-width: 90px; }
 
 /* Containers */
 .box-view { margin-bottom: 20px; }

@@ -385,7 +385,7 @@ impl Manager {
         let mut nodes = vec![];
         for (i, image) in images.iter().enumerate() {
             let node = format!("image{i}");
-            let file = json!({ "driver": storage::driver_of(image), "filename": image.to_string_lossy() });
+            let file = storage::file_of(image, None);
             h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "file": file }))).await?;
             nodes.push(node);
         }
@@ -845,11 +845,16 @@ impl Manager {
         closed
     }
 
-    /// An empty disk like the one of the machine in the backup, which gets its new place.
-    pub(super) async fn create_as(self: &Arc<Self>, dir: &Path, i: usize, vm: &mut Vm, locations: &[Option<String>]) -> anyhow::Result<storage::NewFile> {
+    /// Where a disk of the machine in a backup goes, if it is not the data folder.
+    pub(super) fn location_as(&self, i: usize, vm: &Vm, locations: &[Option<String>]) -> Option<String> {
         // One that this server does not know is of another: it goes to the data folder.
         let was = || vm.disks[i].place.as_ref().map(|p| p.location.clone()).filter(|l| self.storage.site(Some(l)).is_ok());
-        let location = storage::choice(locations, i).cloned().unwrap_or_else(was);
+        storage::choice(locations, i).cloned().unwrap_or_else(was)
+    }
+
+    /// An empty disk like the one of the machine in the backup, which gets its new place.
+    pub(super) async fn create_as(self: &Arc<Self>, dir: &Path, i: usize, vm: &mut Vm, locations: &[Option<String>]) -> anyhow::Result<storage::NewFile> {
+        let location = self.location_as(i, vm, locations);
         let disk = NewDisk { size_gib: vm.disks[i].size_gib, bus: vm.disks[i].bus, location };
         let new = self.create_disk(dir, i, &vm.settings.name, &disk).await.map_err(|e| anyhow::anyhow!(e.message))?;
         vm.disks[i] = disk.at(new.place.clone());

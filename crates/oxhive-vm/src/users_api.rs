@@ -138,18 +138,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/networks/shared/{id}/accept", Node(Administrator)),
     ("POST", "/networks/shared/{id}/resolve", Node(Administrator)),
     ("GET", "/modules", Node(Viewer)),
-    ("GET", "/drives", Node(Viewer)),
-    // They name machines, people and addresses.
-    ("GET", "/logs", Node(Administrator)),
-    ("GET", "/logs/report", Node(Administrator)),
-    ("GET", "/updates", Node(Administrator)),
-    ("PUT", "/updates/package", Node(Administrator)),
-    ("DELETE", "/updates/package", Node(Administrator)),
-    ("POST", "/updates/start", Node(Administrator)),
-    ("POST", "/updates/back", Node(Administrator)),
-    // They go to the other nodes in the name of a user of this one.
-    ("POST", "/updates/nodes", Need::Here(Administrator)),
-    ("DELETE", "/updates/nodes", Need::Here(Administrator)),
     // It tells what an authority answered, and asking uses up what it allows.
     ("GET", "/https", Node(Administrator)),
     ("POST", "/https/renew", Node(Administrator)),
@@ -211,6 +199,10 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/storage", Need::Some(Viewer)),
     ("POST", "/storage", Node(Administrator)),
     ("GET", "/storage/pools", Node(Administrator)),
+    ("GET", "/storage/replicated", Node(Viewer)),
+    ("POST", "/storage/replicated", Node(Administrator)),
+    ("DELETE", "/storage/replicated/{name}", Node(Administrator)),
+    ("DELETE", "/storage/replicated/{name}/disks/{volume}", Node(Administrator)),
     ("DELETE", "/storage/{name}", Node(Administrator)),
     ("DELETE", "/storage/{name}/unused/{volume}", Node(Administrator)),
     ("GET", "/vms/{id}/snapshots", Vm(Viewer)),
@@ -471,6 +463,8 @@ pub(crate) fn check_networks(before: &[&Settings], after: &Settings) -> Result<(
 }
 
 pub(crate) fn check_location(location: Option<&str>) -> Result<()> {
+    // How many copies there are is of the disk, not of the location.
+    let location = location.map(|l| l.split_once(':').map_or(l, |(name, _)| name));
     if me().access.may(StorageUse, What::Location(location)) {
         return Ok(());
     }
@@ -585,7 +579,14 @@ pub async fn storage(State(app): State<App>) -> Json<Vec<Value>> {
         return Json(all);
     }
     let mine = |s: &Value| me().access.told(StorageUse, What::Location(s["name"].as_str()));
-    Json(all.into_iter().filter(mine).map(|s| json!({ "name": s["name"], "ready": s["ready"] })).collect())
+    Json(all.into_iter().filter(mine).map(|s| {
+        let mut v = json!({ "name": s["name"], "ready": s["ready"] });
+        // Of one kept in several nodes, how safe it is and how a disk can be kept there, but not in which nodes.
+        if s["several"].is_object() {
+            v["several"] = json!({ "health": s["several"]["health"], "choices": s["several"]["choices"] });
+        }
+        v
+    }).collect())
 }
 
 pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
@@ -845,9 +846,6 @@ mod tests {
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("containers.rs"), "pub fn router()", "\n}"));
         let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
         routes.sort();

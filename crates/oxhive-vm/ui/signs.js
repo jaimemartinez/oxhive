@@ -7,6 +7,7 @@ import { alertSigns, placeOf } from "./alerts.js";
 import { backupSigns } from "./backups.js";
 import { cure, storageSigns } from "./storage.js";
 import { reached } from "./nodes.js";
+import { replicatedSigns } from "./replicated.js";
 import { shortForSecure } from "./security.js";
 import { actions } from "./machines.js";
 import { PAGES } from "./pages.js";
@@ -50,7 +51,7 @@ export function signsOf(N) {
     const from = (fn) => { try { return fn(); } catch (e) { console.error(e); return []; } };
     // Of another node, its own page may have read something newer.
     const known = N.base && !N.slow ? Object.assign(Object.create(N), Object.fromEntries(Object.entries(N.health ?? {}).filter(([, v]) => v))) : N;
-    const own = [...from(() => machineSigns(N)), ...(everywhere() ? [() => nodeSigns(known), () => storageSigns(known), () => alertSigns(known)].flatMap(from) : []), ...from(() => backupSigns(known)),
+    const own = [...from(() => machineSigns(N)), ...(everywhere() ? [() => nodeSigns(known), () => storageSigns(known), () => alertSigns(known)].flatMap(from) : []), ...from(() => backupSigns(known)), ...from(() => replicatedSigns(known)),
       ...PAGES.flatMap((p) => (p.sign && p.needs(N) ? from(() => [p.sign(N)].flat().filter(Boolean).map((s) => ({ key: p.path, path: p.path, act: { label: "Open", href: `${N.link}${p.path}` }, ...s }))) : []))];
     // The alerts tell again what is already here, with less to do about it.
     const SAME = { audit: "audit", module: "services", backup_store: "backups" };

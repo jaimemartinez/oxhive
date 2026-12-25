@@ -1,7 +1,7 @@
 [Unit]
 Description=Oxhive virtual machine manager
 Documentation=file:///usr/share/doc/oxhive/README.md
-After=network.target oxhive-volumes.service
+After=network.target oxhive-volumes.service oxhive-store.service
 RequiresMountsFor=/var/lib/oxhive
 
 [Service]

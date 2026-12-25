@@ -21,15 +21,13 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-ha` | Decides where protected machines run, never in two places, and empties a node for maintenance. Linux only ([design](HA.md)) | `oxhive-cluster` |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
 | `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
-| `oxhive-node` | Reads what only root can for `oxhive-vm`: the health of the drives and the messages of the services (Linux). It changes nothing | — |
-| `oxhive-update` | Changes the version of the node module by module, and goes back by itself (Linux). It runs as root and only installs what a trusted key signed | — |
 | `oxhive-box` | Runs Linux containers for `oxhive-vm`, with images from registries, volumes, terminals and limits (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
 | `oxhive-far` | Keeps the encrypted backups of other servers, with keys that cannot delete ([README](../crates/oxhive-far/README.md)) | `oxhive-backup` |
 | `oxhive-files` | Reads the files inside a disk without mounting it: ext2 to ext4, XFS, NTFS and FAT, in a process with nothing but a pipe | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
+| `oxhive-store` | Keeps the disks of machines on several nodes at once (Linux, **experimental**, [design](REPLICATED.md)) | — |
 | `oxhive-advice` | When things run out, what is wasted, what if and what each machine costs. It only reads ([design](ADVICE.md)) | `oxhive-placement` |
-| `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
 
 ### Module contract
 
@@ -46,7 +44,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 - [ ] **3. Integration**: several nodes in the web interface, placement, maintenance and shared networks.
 - [ ] **4. Continuity**: verified backups, high availability and live migration.
 - [ ] **5. Administration**: roles, templates, containers, metrics and alerts.
-- [ ] **6. VM disks on `oxhive-store`**, after prolonged fault testing.
+- [ ] **6. VM disks on `oxhive-store`**. Machines can use them, on Linux; prolonged tests on several real computers are missing.
 
 ## Feature catalogue
 
@@ -57,7 +55,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 |---|---|---|---|---|
 | Compute | Lifecycle, console, UEFI and BIOS | QEMU processes that outlive the server | 1 | Done |
 | Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
-| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored or moved machine keeps the one it had | 4 | Partial: Linux only, tested with `swtpm` but not yet with Windows |
+| Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored machine keeps the one it had | 4 | Partial: Linux only, tested with `swtpm` but not yet with Windows |
 | Compute | Automatic start | Order and delay between VMs, once per boot of the node; failures are retried without holding up the rest | 4 | Done |
 | Compute | Shutdown with the node | In the opposite order, with a limit for each VM and for all, also if the server is stopped, killed or hung ([how](../packaging/README.md#shutting-down-the-node)) | 4 | Done with the package of Ubuntu 24.04. Without the package, and on Windows, VMs are still cut off |
 | Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |
@@ -72,7 +70,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Storage | Move a disk, running or stopped | The original is deleted only once the new one is in use; interrupted at each step in the tests, on Windows and on Linux with KVM | 5 | Done |
 | Storage | Pause instead of failing when a drive fills up | It says why and goes on where it was; tested with a file system that was really full, on Linux | 5 | Done |
 | Storage | LVM and ZFS volumes | Thin pools and datasets, through a [small helper with root](STORAGE.md#lvm-and-zfs-volumes) that only touches what it created. Tested on Linux with real pools over files: full, suspended, and interrupted | 5 | Done |
-| Storage | Storage replicated across nodes | Each VM declares copies and failures to tolerate | 2 and 6 | In progress |
+| Storage | Storage replicated across nodes | Each disk declares copies and failures to survive, and says in plain words when it cannot keep them. A small third node that only votes is enough for two ([design](REPLICATED.md)) | 2 and 6 | Experimental: Linux only, tested on one computer |
 | Network | NAT and published ports | Loopback only by default | 1 | Done |
 | Network | Several network cards per VM | Up to 8, each one on its own network and with an address that does not change | 3 | Done |
 | Network | Per-node and shared switches, VLANs | Intent-based networks. Machines use them from the web interface, on each node. Tried with two real machines. [Between paired nodes](NETWORKS.md), encrypted, with one definition; tried with namespaces, not yet with several real computers | 2 and 3 | In progress |
@@ -104,10 +102,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Linux package | `.deb` with a user of its own, no privileges, and machines that outlive the service | 5 | Done; tried on Ubuntu 24.04 |
 | Administration | Several nodes from one web interface | Granted by the managed node, up to a role; checked there against its own permissions ([how](NODES.md)) | 3 | Done; tested with several nodes on one computer, not between real servers |
 | Administration | Import VMs from other platforms | From qcow2, VMDK, VDI, VHD, VHDX, raw or OVA; never opens other files that the image names | 5 | Done |
-| Administration | Updates without stopping VMs | [Module by module, going back by itself, and node by node](UPDATES.md). Missing: a key to publish packages with, and Windows | 5 | In progress |
-| Administration | Health of the drives of the node | [NVMe by itself, the others with smartctl](DRIVES.md); what was not read is never called good. Not on Windows. Untested on real drives | 5 | In progress |
-| Administration | Logs of everything in one place | [Search, by machine, and a report without private data](LOGS.md) | 5 | In progress |
-| Administration | An image that installs a node | [A first version, never on a real server](ISO.md) | 5 | Pending |
+| Administration | Updates without stopping VMs | Module by module, with rollback | 5 | Pending |
 | Administration | Module supervision | Isolated restarts | 2 | Done |
 | Administration | CLI and documented API | The web interface uses only the public API, whose [reference](API.md) is written from the code | 3 | API done; no command for it yet |
 

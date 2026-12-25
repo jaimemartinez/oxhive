@@ -26,12 +26,6 @@ pub enum Endpoint {
     Unix(String),
 }
 
-const CLOSED: &str = "QEMU closed the connection";
-
-fn gone(e: std::io::Error) -> anyhow::Error {
-    if crate::nodes::is_cut(&e) { anyhow::anyhow!(CLOSED) } else { e.into() }
-}
-
 trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
@@ -58,7 +52,7 @@ impl Client {
     }
 
     async fn read(&mut self) -> Result<Value> {
-        let line = self.lines.next_line().await.map_err(gone)?.context(CLOSED)?;
+        let line = self.lines.next_line().await?.context("QEMU closed the connection")?;
         let msg: Value = serde_json::from_str(&line)?;
         self.off |= msg["event"] == "SHUTDOWN" && msg["data"]["reason"] != "guest-panic" && msg["data"]["reason"] != "host-error";
         Ok(msg)
@@ -75,7 +69,7 @@ impl Client {
         if let Some(a) = args {
             req["arguments"] = a;
         }
-        self.tx.write_all(format!("{req}\n").as_bytes()).await.map_err(gone)?;
+        self.tx.write_all(format!("{req}\n").as_bytes()).await?;
         self.reply().await
     }
 
@@ -154,7 +148,7 @@ impl Connection {
             c.drain().await;
         }
         self.1 |= client.as_ref().is_some_and(|c| c.off);
-        let reply = reply.map_err(|_| anyhow::anyhow!("QEMU did not answer {cmd} in time"))??;
+        let reply = reply.with_context(|| format!("QEMU did not answer {cmd} in time"))??;
         self.0 = client;
         reply.map_err(|e| anyhow::anyhow!("{cmd}: {e}"))
     }

@@ -190,6 +190,29 @@ async fn another_person_with_the_same_name_inherits_nothing() {
     assert_eq!((s.sees(&ana).await, s.status(&ana, "GET", "/users", None).await), (vec![], 403));
 }
 
+/// How the copies are kept is part of what is asked for, not of the name that was given.
+#[tokio::test]
+async fn a_location_kept_in_several_nodes_is_the_same_with_any_number_of_copies() {
+    let s = Server::new().await;
+    s.role("project", json!(["vm-configure"])).await;
+    let ana = s.user("ana", "viewer", json!([])).await;
+    s.grants("ana", json!([over("project", json!([100])), { "role": "user", "on": { "kind": "location", "location": "safe" } }])).await;
+    let to = async |l: &str| s.status(&ana, "POST", "/vms/100/disks/0/move", Some(json!({ "location": l }))).await;
+    assert_ne!((to("safe").await, to("safe:3/1").await), (403, 403));
+    assert_ne!(to("safe:3/1").await, 403);
+    assert_eq!((to("other:3/1").await, to("safest").await), (403, 403));
+
+    // Whoever takes care of the locations does not make, change nor forget those of several nodes.
+    s.role("keeper", json!(["storage-manage", "node-view"])).await;
+    let bob = s.user("bob", "viewer", json!([])).await;
+    s.grants("bob", json!([{ "role": "keeper", "on": { "kind": "all" } }])).await;
+    assert_eq!((s.status(&bob, "GET", "/storage/replicated", None).await, s.status(&bob, "GET", "/storage/pools", None).await), (200, 200));
+    for (method, path) in [("POST", "/storage/replicated"), ("DELETE", "/storage/replicated/safe"), ("DELETE", "/storage/replicated/safe/disks/one")] {
+        assert_eq!(s.status(&bob, method, path, Some(json!({}))).await, 403, "{method} {path}");
+        assert_ne!(s.status(&s.admin, method, path, Some(json!({}))).await, 403, "{method} {path}");
+    }
+}
+
 #[tokio::test]
 async fn networks_and_locations_that_were_not_given_cannot_be_used() {
     let s = Server::new().await;

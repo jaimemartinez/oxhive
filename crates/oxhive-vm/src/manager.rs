@@ -59,11 +59,11 @@ mod vault;
 pub use brake::stand_guard;
 pub use host::Limits;
 pub use import::{NewImport, check_image_name};
-pub use migrate::{Disks, Trip};
+pub use migrate::Trip;
 pub use files::{Download, this_is_the_program};
 pub use retain::{OwnRule, Policy};
 pub use storage::free_space;
-pub(crate) use storage::{aside as apart, is_volume, normal};
+pub(crate) use storage::{aside as apart, file_options, is_replicated, is_volume, normal};
 pub use template::NewClone;
 pub(crate) use template::backing;
 pub use trial::TrialPolicy;
@@ -298,8 +298,6 @@ pub struct Manager {
     on_release: std::sync::OnceLock<Release>,
     meter: measure::Meter,
     saving: measure::Saving,
-    pub(crate) care: crate::care::Care,
-    pub(crate) rollouts: crate::rollout::Rollouts,
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -453,8 +451,6 @@ impl Manager {
             on_release: Default::default(),
             meter: Default::default(),
             saving: Default::default(),
-            care: Default::default(),
-            rollouts: Default::default(),
         }))
     }
 
@@ -485,10 +481,6 @@ impl Manager {
 
     fn entries(&self) -> Vec<Arc<Entry>> {
         self.vms.read().unwrap().values().cloned().collect()
-    }
-
-    pub(crate) fn names(&self) -> Vec<(u32, String)> {
-        self.vms.read().unwrap().iter().map(|(id, e)| (*id, e.vm().settings.name)).collect()
     }
 
     fn save(&self, entry: &Entry, mut vm: Vm) -> Result<()> {
@@ -1015,6 +1007,7 @@ impl Manager {
             return Err(Error::conflict(format!("Another running machine has the same network address, {mac}")));
         }
 
+        self.open_replicated(&vm, self.ha.epoch_of(&vm)).await?;
         let drives = self.drives_from(&vm, self.ready_arrival(e).await?).await?;
         let dir = self.vm_dir(id);
         self.prepare_firmware(&vm.settings, &dir)?;

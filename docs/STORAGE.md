@@ -3,7 +3,8 @@
 A **location** is a folder of the node where disks can be: on another drive, or on a network drive
 (NFS, SMB) that the system has already mounted. The data folder is always there, under no name, and
 machines made before locations existed stay in it without any conversion. Locations are managed in
-"Storage", or in `/api/storage`.
+"Storage", or in `/api/storage`. A location can also be [on several nodes at once](REPLICATED.md),
+without any network drive: most of this page does not apply to it, because it has no folder.
 
 Each disk has its own location, chosen when it is created, imported, restored or copied. The rest of
 a machine (configuration, UEFI variables, TPM, initial configuration, sockets, and the space that a backup
@@ -98,7 +99,7 @@ lost, but the link has to be corrected by hand (`qemu-img rebase -u`).
 ## Together with the rest
 
 - **Another node**: the locations of a node mean nothing in another one. A machine that is
-  [migrated](MIGRATION.md) leaves its disks where they are if the other node sees the same locations. Otherwise it arrives whole in the data folder of its new node, linked disks included, or in the
+  [migrated](MIGRATION.md) arrives whole in the data folder of its new node, linked disks included, or in the
   location of that node that is written when migrating it. Its disks in the locations of the source are deleted when the
   machine is no longer there, or when their drive comes back. While a disk is being moved, the machine
   cannot be migrated, and the other way round.

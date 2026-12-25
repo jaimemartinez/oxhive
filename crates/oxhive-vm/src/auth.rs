@@ -132,8 +132,7 @@ fn digest(secret: &str) -> String {
     hex(&Sha256::digest(secret.as_bytes()))
 }
 
-/// What is kept of a password. The installer of a node takes it in a file, where a password would be read by anybody.
-pub fn hash_password(password: &str) -> Result<String> {
+fn hash_password(password: &str) -> Result<String> {
     if password.chars().count() < 10 {
         return Err(Error::bad("The password must have at least 10 characters"));
     }
@@ -192,15 +191,7 @@ fn grouped(codes: &[String]) -> Vec<String> {
 
 /// Sets a password from the command line, with the server stopped.
 pub fn set_password(data: &Path, name: &str, password: &str, drop_second_factor: bool) -> Result<()> {
-    set_hash(data, name, &hash_password(password)?, drop_second_factor)
-}
-
-/// The same with what `hash_password` gave.
-pub fn set_hash(data: &Path, name: &str, hash: &str, drop_second_factor: bool) -> Result<()> {
-    if !PasswordHash::new(hash).is_ok_and(|h| h.algorithm.as_str() == "argon2id" && h.salt.is_some() && h.hash.is_some()) {
-        return Err(Error::bad("That is not the hash of a password: make it with oxhive-vm hash-password"));
-    }
-    let hash = hash.to_string();
+    let hash = hash_password(password)?;
     let mut users = match users::load(data)? {
         Some(u) => u,
         None if name == users::FIRST => users::first(hash.clone()),

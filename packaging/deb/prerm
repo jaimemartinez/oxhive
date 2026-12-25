@@ -7,7 +7,7 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     if systemctl is-active --quiet oxhive-box.service; then
         /usr/lib/oxhive/oxhive-box stop-all || true
     fi
-    deb-systemd-invoke stop oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-update.service oxhive-volumes.service oxhive-box.service >/dev/null || true
+    deb-systemd-invoke stop oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-store.service oxhive-box.service >/dev/null || true
     if command -v pgrep >/dev/null; then
         running=$(pgrep -c -u oxhive qemu-system || true)
         if [ "${running:-0}" -gt 0 ]; then

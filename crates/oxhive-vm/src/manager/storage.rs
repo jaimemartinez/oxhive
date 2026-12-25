@@ -15,15 +15,18 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) mod replicated;
 mod volumes;
+pub(crate) use replicated::{file_options, is_replicated};
+pub(super) use replicated::{file_of, is_fixed};
 pub(crate) use volumes::is_volume;
-pub(super) use volumes::{driver_of, note_widest};
+pub(super) use volumes::note_widest;
 #[cfg(all(test, unix))]
 pub(super) use volumes::tests::labs;
 
 const FOLDER: &str = "oxhive-disks";
 const MARK: &str = "oxhive-location.json";
-pub(super) const PATIENCE: Duration = Duration::from_secs(15);
+const PATIENCE: Duration = Duration::from_secs(15);
 /// Templates of templates of templates…
 const MAX_CHAIN: usize = 32;
 
@@ -36,6 +39,9 @@ struct Spec {
     /// It is not a folder of files, but of links to volumes of this pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pool: Option<oxhive_volumes::proto::Pool>,
+    /// It is in several nodes, and this is what their stores call it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replicated: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +81,8 @@ struct Space {
     /// Only in pools: what is wrong with them, and every volume.
     notes: Vec<String>,
     volumes: Vec<oxhive_volumes::proto::Volume>,
+    /// Only in replicated ones: what the page tells of the location.
+    several: Option<Value>,
 }
 
 pub(super) struct Storage {
@@ -89,6 +97,7 @@ pub(super) struct Storage {
     seen: Mutex<Vec<Value>>,
     /// Where the volumes module is.
     socket: volumes::Socket,
+    sessions: replicated::Sessions,
 }
 
 /// While it exists its files are not cleaned. Afterwards only those of a machine stay.
@@ -154,8 +163,89 @@ pub(super) fn allocated(file: &Path) -> std::io::Result<u64> {
     Ok(m.len())
 }
 
+/// An image, wherever it is.
+pub(super) enum Image {
+    File(File),
+    #[cfg(unix)]
+    Replicated(oxhive_store::client::Device<std::os::unix::net::UnixStream>),
+}
+
+pub(super) fn read_image(path: &Path) -> std::io::Result<Image> {
+    #[cfg(unix)]
+    if is_replicated(path) {
+        return oxhive_store::client::open(path).map(Image::Replicated);
+    }
+    File::open(path).map(Image::File)
+}
+
+/// To fill it. A file must not exist, and the rest must.
+pub(super) fn write_image(path: &Path) -> std::io::Result<Image> {
+    if is_replicated(path) {
+        return read_image(path);
+    }
+    let mut o = File::options();
+    o.read(true).write(true);
+    if is_volume(path) { o.open(path) } else { o.create_new(true).open(path) }.map(Image::File)
+}
+
+impl Image {
+    /// Files have the length of what is in them.
+    pub(super) fn room(&self, len: u64) -> std::io::Result<()> {
+        match self {
+            Self::File(f) if f.metadata()?.is_file() => f.set_len(len),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn sync(&self) -> std::io::Result<()> {
+        if let Self::File(f) = self { f.sync_all() } else { Ok(()) }
+    }
+
+    /// So that it is read from the drive, and not from what is still in memory.
+    pub(super) fn forget(&self) {
+        #[cfg(target_os = "linux")]
+        if let Self::File(f) = self {
+            let _ = rustix::fs::fadvise(f, 0, None, rustix::fs::Advice::DontNeed);
+        }
+    }
+}
+
+macro_rules! either {
+    ($me:expr, $d:ident => $what:expr) => {
+        match $me {
+            Image::File($d) => $what,
+            #[cfg(unix)]
+            Image::Replicated($d) => $what,
+        }
+    };
+}
+
+impl std::io::Read for Image {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        either!(self, d => d.read(buf))
+    }
+}
+
+impl std::io::Write for Image {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        either!(self, d => d.write(buf))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        either!(self, d => d.flush())
+    }
+}
+
+impl std::io::Seek for Image {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        either!(self, d => d.seek(to))
+    }
+}
+
 /// Makes sure that a file just created or renamed is still there after a power cut.
 pub(super) fn sync_folder(file: &Path) -> std::io::Result<()> {
+    if is_replicated(file) {
+        return Ok(());
+    }
     #[cfg(unix)]
     File::open(file.parent().unwrap_or(Path::new("/")))?.sync_all()?;
     // Windows has no such thing; writing out the file also writes out the journal of the drive.
@@ -277,13 +367,13 @@ impl Site {
         self.spec.pool.is_some()
     }
 
-    pub(super) fn root(&self) -> &Path {
-        &self.spec.path
+    /// In several nodes, by `oxhive-store`.
+    pub(super) fn is_replicated(&self) -> bool {
+        self.spec.replicated.is_some()
     }
 
-    /// Where each server has its folder for disks.
-    pub(super) fn disks(&self) -> PathBuf {
-        self.spec.path.join(FOLDER)
+    pub(super) fn root(&self) -> &Path {
+        &self.spec.path
     }
 
     pub(super) fn words(&self) -> String {
@@ -323,6 +413,9 @@ impl Site {
         drop(self.stall.lock());
         if let Some(pool) = &self.spec.pool {
             return self.look_at_pool(pool, server, files);
+        }
+        if self.spec.replicated.is_some() {
+            return self.look_at_store(files);
         }
         let path = &self.spec.path;
         if self.name().is_some() {
@@ -387,7 +480,7 @@ impl Storage {
             write_atomic(&data.join("server-id.json"), &serde_json::to_vec(&server)?)?;
         }
         anyhow::ensure!(is_safe_name(&server, 64), "damaged file: server-id.json");
-        let mut specs = vec![Spec { name: String::new(), path: data.join("vms"), id: String::new(), pool: None }];
+        let mut specs = vec![Spec { name: String::new(), path: data.join("vms"), id: String::new(), pool: None, replicated: None }];
         specs.extend(read::<Vec<Spec>>(data.join("locations.json"))?);
         let leftovers = read::<Vec<Spot>>(data.join("leftovers.json"))?;
         let socket = volumes::Socket::default();
@@ -395,6 +488,7 @@ impl Storage {
             server,
             sites: RwLock::new(specs.into_iter().map(|s| Site::new(s, &socket)).collect()),
             socket,
+            sessions: Default::default(),
             leftovers: Mutex::new(leftovers.into_iter().map(|s| (s, 0)).collect()),
             cleaning: Default::default(),
             seen: Default::default(),
@@ -415,6 +509,8 @@ impl Storage {
     }
 
     pub(super) fn site(&self, name: Option<&str>) -> Result<Arc<Site>> {
+        // What follows is how the disks of a replicated one have to be.
+        let name = name.map(|n| replicated::split(n).0);
         let found = self.sites().into_iter().find(|s| s.name() == name);
         found.ok_or_else(|| Error::bad(format!("There is no storage location called {}", name.unwrap_or_default().escape_debug())))
     }
@@ -554,6 +650,11 @@ impl Manager {
 
     async fn drive_from(&self, index: usize, path: PathBuf, behind: Option<Value>) -> Result<Drive> {
         let (mut file, mut all_direct, mut bases) = (path.clone(), true, vec![]);
+        if is_replicated(&path) {
+            // It depends on no other, and looking inside is taking it from whoever has it.
+            self.free_in(&self.storage.site_of(&path)).await?;
+            return Ok(Drive { session: self.session_of(&path), path, direct: false, bases, behind });
+        }
         for depth in 0..MAX_CHAIN {
             let site = self.storage.site_of(&file);
             self.free_in(&site).await?;
@@ -577,9 +678,9 @@ impl Manager {
                     all_direct &= direct;
                     match base {
                         None if behind.is_some() => return Err(Error::conflict(format!("Disk {index} does not say that it is arriving from a backup"))),
-                        None => return Ok(Drive { path, direct: all_direct, bases, behind }),
+                        None => return Ok(Drive { path, direct: all_direct, session: None, bases, behind }),
                         Some(b) if b.ends_with(arrive::MARK) => return match behind {
-                            Some(_) => Ok(Drive { path, direct: all_direct, bases, behind }),
+                            Some(_) => Ok(Drive { path, direct: all_direct, session: None, bases, behind }),
                             None => Err(Error::conflict(format!("Disk {index} is still arriving from a backup: wait until it is here"))),
                         },
                         Some(b) => {
@@ -643,6 +744,10 @@ impl Manager {
     /// size only matters to volumes, which exist from this moment.
     pub(super) async fn allot(self: &Arc<Self>, dir: &Path, index: usize, name: &str, size_gib: u64, location: Option<&str>) -> Result<NewFile> {
         let site = self.ready(location).await?;
+        let wanted = location.and_then(|l| replicated::split(l).1);
+        if wanted.is_some() && site.spec.replicated.is_none() {
+            return Err(Error::bad("Only replicated locations have copies"));
+        }
         let Some(location) = site.name() else {
             let path = disk_path(dir, index);
             if path.exists() {
@@ -657,6 +762,9 @@ impl Manager {
         };
         if site.spec.pool.is_some() {
             return self.allot_volume(&site, index, name, size_gib).await;
+        }
+        if site.spec.replicated.is_some() {
+            return self.allot_replicated(&site, index, name, size_gib, wanted).await;
         }
         let (server, tail) = (&self.storage.server, crate::auth::random_hex(6)?);
         let place = Place { location: location.into(), file: format!("{server}/{name}-{index}-{tail}.qcow2"), ..Default::default() };
@@ -674,6 +782,9 @@ impl Manager {
         args.push(path.into());
         args.extend(bytes.map(|b| b.to_string().into()));
         qemu::img(&self.tools, args).await?;
+        if is_replicated(path) {
+            return Ok(());
+        }
         let path = path.to_path_buf();
         aside(PATIENCE * 6, move || sync_folder(&path)).await.context("the storage location does not answer")??;
         Ok(())
@@ -760,7 +871,7 @@ impl Manager {
         if let Some(s) = sites.iter().find(|s| s.spec.id == id) {
             return part_of(&s.spec.name);
         }
-        self.keep_location(Spec { name: name.into(), path, id, pool: None }).await
+        self.keep_location(Spec { name: name.into(), path, id, pool: None, replicated: None }).await
     }
 
     async fn keep_location(&self, spec: Spec) -> Result<()> {
@@ -776,6 +887,14 @@ impl Manager {
 
     /// Forgets a location without disks. What is in the folder stays.
     pub async fn remove_location(&self, name: &str) -> Result<()> {
+        let site = self.storage.site(Some(name)).map_err(|e| Error::not_found(e.message))?;
+        if site.is_replicated() {
+            return Err(Error::conflict(format!("{name} is kept in several nodes: this node has to leave it, which takes an administrator of everything")));
+        }
+        self.forget_location(name).await
+    }
+
+    pub(super) async fn forget_location(&self, name: &str) -> Result<()> {
         let site = self.storage.site(Some(name)).map_err(|e| Error::not_found(e.message))?;
         self.clean_leftovers().await;
         let _one = self.create.lock().await;
@@ -824,13 +943,16 @@ impl Manager {
         let promised: u64 = disks.iter().map(|(v, i)| v.disks[*i].size_gib << 30).sum();
         let mut machines: Vec<u32> = disks.iter().map(|(v, _)| v.id).collect();
         machines.dedup();
-        let (kind, options) = mount_of(mounts, &site.spec.path).filter(|_| site.spec.pool.is_none()).unzip();
+        let (kind, options) = mount_of(mounts, &site.spec.path).filter(|_| site.spec.pool.is_none() && site.spec.replicated.is_none()).unzip();
         let mut out = json!({
             "name": site.name(), "path": site.spec.path, "kind": kind, "ready": seen.is_ok(), "disks": disks.len(), "machines": machines,
             "promised": promised, "problem": Value::Null, "warnings": [], "free": Value::Null, "total": Value::Null, "written": Value::Null, "missing_space": 0,
         });
         if let Some(pool) = &site.spec.pool {
             (out["pool"], out["path"], out["kind"]) = (json!(pool.name), json!(pool.of), json!(pool.kind));
+        }
+        if site.spec.replicated.is_some() {
+            (out["replicated"], out["path"], out["kind"]) = (json!(true), Value::Null, json!("replicated"));
         }
         let space = match seen {
             Ok(s) => s,
@@ -853,6 +975,9 @@ impl Manager {
             warnings.push("It is mounted without locks that other computers can see, so nothing stops two of them from using the same disk at once. Mount it without nolock".into());
         }
         (out["free"], out["total"], out["written"], out["missing_space"], out["warnings"]) = (json!(space.free), json!(space.total), json!(written), json!(short), json!(warnings));
+        if let Some(s) = space.several {
+            out["several"] = s;
+        }
         if site.spec.pool.is_some() {
             out["unused"] = json!(self.unused(site, &space.volumes));
         }
@@ -895,16 +1020,6 @@ fn check_name(name: &str) -> Result<()> {
         return Err(Error::bad("Invalid name: up to 32 letters, digits, '.', '-' or '_', starting with a letter or digit"));
     }
     Ok(())
-}
-
-/// Those that a server that ended left beside this one (`migrate/stay.rs`).
-pub(super) fn forget_old_proofs(beside: &Path) {
-    let old = |f: &std::fs::DirEntry| f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 3600));
-    for f in beside.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
-        if f.file_name().to_string_lossy().starts_with("move-") && old(&f) {
-            let _ = std::fs::remove_file(f.path());
-        }
-    }
 }
 
 fn save_leftovers(data: &Path, list: &[(Spot, usize)]) -> anyhow::Result<()> {

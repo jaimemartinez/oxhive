@@ -20,11 +20,8 @@ import { alertsPage, tell } from "./alerts.js";
 import { auditPage } from "./audit.js";
 import { backupsPage, copiesPage, editPolicy } from "./backups.js";
 import { clusterPage, modulesPage } from "./cluster.js";
-import { drivesPage, driveSigns, loadDrives } from "./drives.js";
 import { haPage, haSign, loadHa } from "./ha.js";
 import { isosPage } from "./images.js";
-import { loadUpdates, updateSigns, updatesPage } from "./updates.js";
-import { logsPage } from "./logs.js";
 import { filesPage } from "./files.js";
 import { looksPage } from "./looks.js";
 import { screenPage } from "./machine.js";
@@ -50,9 +47,8 @@ const here = (test) => (N) => !N.base && test();
 export const PAGES = [
   { path: "/", label: "Overview", icon: "list", group: 0, needs: here(anyone), fleet: true, make: () => overviewPage(), find: "home start machines problems" },
 
-  { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space",
+  { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space replicated copies nodes",
     acts: (N) => acts("storage-manage", { label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
-  { path: "/drives", label: "Drives", under: "/storage", needs: all, make: drivesPage, sign: driveSigns, load: loadDrives, every: 120, find: "smart nvme ssd hard disk health failing temperature" },
   { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, find: "firewall vlan bridge rules groups switch" },
   { path: "/isos", label: "Images", tab: "Installation discs", icon: "iso", group: 1, needs: anyone, make: isosPage, find: "iso upload cd dvd" },
   { path: "/containers/images", label: "Container images", under: "/isos", needs: (N) => all() && N.containers.state !== "absent", make: containerImagesPage, find: "docker oci registry volumes" },
@@ -74,9 +70,6 @@ export const PAGES = [
   { path: "/advice", label: "Capacity", under: "/nodes", needs: all, make: advicePage, sign: adviceSigns, load: loadAdvice, every: 60, find: "advice forecast waste what if costs" },
   { path: "/cluster", label: "Cluster", under: "/nodes", needs: all, make: clusterPage, find: "quorum maintenance leader" },
   { path: "/modules", label: "Services", under: "/nodes", needs: all, make: modulesPage, find: "modules supervisor processes" },
-  { path: "/updates", label: "Updates", under: "/nodes", needs: admin, make: updatesPage, load: loadUpdates, every: 60, sign: updateSigns, find: "version upgrade package return" },
-  { path: "/logs", label: "Logs", under: "/nodes", needs: may("logs-view"), make: (N) => logsPage(N), find: "messages errors journal report support" },
-  { path: "/logs/of", match: /^\/logs\/([a-z0-9_-]+)$/, label: "Logs", under: "/nodes", hidden: true, needs: may("logs-view"), make: logsPage },
   { path: "/certificate", label: "Certificate", under: "/nodes", needs: admin, make: certificatePage, find: "https tls ssl acme authority renew" },
   { path: "/users", label: "Users", icon: "user", group: 3, needs: here(admin), fleet: true, make: usersPage, find: "people roles access permissions" },
   { path: "/users/roles", label: "Roles and groups", under: "/users", needs: here(admin), fleet: true, make: rolesPage, find: "permissions tags why access teams" },

@@ -73,7 +73,6 @@ export function modulesPage(S) {
       { id: "since", label: "Since", hide: "narrow", value: (m) => m.since, cell: (m) => date(m.since) },
       { id: "pid", label: "Process", num: true, hide: "medium", value: (m) => m.pid ?? "–" },
       { id: "exit", label: "Last exit", hide: "medium", value: (m) => m.last_exit ?? "" },
-      { id: "log", label: "", value: () => 0, cell: (m) => everywhere("administrator", "logs-view") && h("a", { class: "btn plain", href: `${S.link}/logs/${m.name}`, "aria-label": `Log of ${m.name}` }, "Log") },
     ],
     empty: () => h("p", {}, "The supervisor has no services configured."),
   });

@@ -8,7 +8,7 @@ use oxhive_store::engine;
 use oxhive_store::engine::{Engine, Format};
 use oxhive_store::proto::NodeId;
 use oxhive_store::sim::{Chaos, Fault, NetConfig, Rng, SimDisk, SimEndpoint, SimNet, Stats};
-use oxhive_store::writer::{Config, Error, Health, Step, Writer};
+use oxhive_store::writer::{Config, EPOCH_STEP, Error, Health, Step, Throttle, Writer};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,6 +93,8 @@ struct Totals {
 fn run(seed: u64) -> Result<(Totals, Stats), String> {
     let mut rng = Rng(seed);
     let nodes: Vec<NodeId> = (1..=if rng.chance(20) { 5 } else { 3 }).collect();
+    // Two with data and one that only votes.
+    let witness = (nodes.len() == 3 && rng.chance(40)).then_some(3);
     let writers = 2 + rng.below(3) as usize;
     let blocks = 3 + rng.below(4);
     let span = 100 + rng.below(500);
@@ -107,18 +109,29 @@ fn run(seed: u64) -> Result<(Totals, Stats), String> {
     let net = SimNet::new(rng.draw(), net_cfg, disks, engine::Config { segment: 30_000, capacity: 1 << 30 }, writers + 1);
 
     // With N replicas, silent damage is tolerated on a minority: here, always the same one.
-    let victim = nodes[rng.below(nodes.len() as u64) as usize];
+    // With a witness there are only two copies, so it is the witness.
+    let victim = witness.unwrap_or(nodes[rng.below(nodes.len() as u64) as usize]);
     for _ in 0..rng.below(9) {
         let at = ms(rng.below(span));
         let node = nodes[rng.below(nodes.len() as u64) as usize];
-        let what = match rng.below(13) {
+        let what = match rng.below(15) {
             0..=2 => Chaos::PowerCut(node),
             3 => Chaos::PowerCutAll,
             4 | 5 => Chaos::DiskFault(node, rng.below(20), [Fault::Cut, Fault::Error, Fault::Full][rng.below(3) as usize]),
             6 => Chaos::Replace(victim),
             7..=8 => {
                 net.schedule(at + ms(1), Chaos::PowerCut(victim));
-                Chaos::Flip(victim)
+                if seed.is_multiple_of(4) {
+                    net.schedule(at, Chaos::FlipEnd(victim));
+                    Chaos::FlipEnd(victim)
+                } else {
+                    Chaos::Flip(victim)
+                }
+            }
+            9 | 10 => {
+                // Its service, with the writer that lives in it or without any.
+                net.schedule(at + ms(rng.below(300)), Chaos::Wake(node));
+                Chaos::Hang(node, rng.chance(60).then(|| rng.below(writers as u64) as usize))
             }
             _ => {
                 for a in 0..writers {
@@ -149,12 +162,16 @@ fn run(seed: u64) -> Result<(Totals, Stats), String> {
                 let cfg = Config {
                     vol: 1,
                     blocks,
-                    epoch,
+                    epoch: epoch * EPOCH_STEP,
                     nonce: rng.draw(),
                     nodes: nodes.iter().copied().collect(),
                     timeout: ms(40),
                     retry: ms(5),
-                    repair_rate: 50 << 20,
+                    guard: None,
+                    witness,
+                    near: None,
+                    beat: ms(20),
+                    repair: Throttle::new(50 << 20),
                     scrub: 20_000,
                 };
                 let mut c = Client { w: Writer::new(endpoint, cfg), epoch, writes: 0, log };
@@ -259,7 +276,7 @@ fn finish(c: &mut Client, blocks: u64) -> Result<(), String> {
 fn campaign(first: u64, max: u64, time: Duration) {
     let (start, next) = (Instant::now(), AtomicU64::new(first));
     println!("seeds from {first}");
-    let sum: [AtomicU64; 13] = Default::default();
+    let sum: [AtomicU64; 14] = Default::default();
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(12);
     let failure = Mutex::new(None);
     std::thread::scope(|s| {
@@ -273,7 +290,7 @@ fn campaign(first: u64, max: u64, time: Duration) {
                     match run(seed) {
                         Err(e) => *failure.lock().unwrap() = Some(format!("seed {seed}: {e}")),
                         Ok((t, s)) => {
-                            let all = [1, t.acked, t.unknown, t.reads, t.fenced, t.unreadable, s.power_cuts, s.disk_faults, s.flips, s.replaced, s.corrupt_opens, s.messages, s.dropped];
+                            let all = [1, t.acked, t.unknown, t.reads, t.fenced, t.unreadable, s.power_cuts, s.disk_faults, s.flips, s.replaced, s.corrupt_opens, s.messages, s.dropped, s.hangs];
                             sum.iter().zip(all).for_each(|(a, b)| _ = a.fetch_add(b, Ordering::Relaxed));
                         }
                     }
@@ -284,7 +301,7 @@ fn campaign(first: u64, max: u64, time: Duration) {
     if let Some(f) = failure.into_inner().unwrap() {
         panic!("{f}");
     }
-    let names = ["histories", "confirmed writes", "unconfirmed", "reads", "old writer rejections", "unreadable blocks", "power cuts", "disk faults", "flipped bits", "replaced disks", "opens with damage", "messages", "dropped"];
+    let names = ["histories", "confirmed writes", "unconfirmed", "reads", "old writer rejections", "unreadable blocks", "power cuts", "disk faults", "flipped bits", "replaced disks", "opens with damage", "messages", "dropped", "hangs"];
     let text: Vec<String> = names.iter().zip(&sum).map(|(n, v)| format!("{} {n}", v.load(Ordering::Relaxed))).collect();
     println!("{} in {:.0?}", text.join(", "), start.elapsed());
 }

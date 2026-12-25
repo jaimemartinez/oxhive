@@ -27,19 +27,6 @@ The first password of `admin` is in `/var/lib/oxhive/logs/vm.log`. To change it:
 sudo -u oxhive /usr/lib/oxhive/oxhive-vm --data /var/lib/oxhive passwd && sudo systemctl restart oxhive
 ```
 
-## Licences of the libraries
-
-The programs have hundreds of libraries compiled inside, and their licences ask that their notices go with
-them. `licenses.py` gathers them from the sources that cargo downloads into
-`/usr/share/doc/oxhive/third-party-licenses.txt.gz`, each text once. If one owes a text that is not found, no package is made.
-CI refuses a library whose licence is not in the short list of that script: a person reads the licence before adding it.
-
-## The image that installs a node
-
-`iso/` makes an image with Debian 13 and this package, for an empty server. [docs/ISO.md](../docs/ISO.md) says what it asks, what it
-does, and what whoever gives it out has to give with it. `oxhive-screen.service`, which shows the address of the page on the console, is only on in
-a node installed so.
-
 ## Machines outlive the service
 
 Every QEMU stays in the control group of `oxhive.service`. systemd normally ends the whole
@@ -124,24 +111,19 @@ with only NAT does not need it. To use its networks: `sudo apt install nftables`
 To change it, the same on every node, add `--nodes-port`. The kernel loads `wireguard` and `geneve` by
 itself; the unit needs nothing else.
 
-`oxhive-acme.socket` opens port 80 for the authority that gives the certificate of HTTPS, and is **not enabled** either.
-
 `oxhive-volumes` creates the disks that are [LVM or ZFS volumes](../docs/STORAGE.md#lvm-and-zfs-volumes).
 It is **not enabled**, and does not start without `/etc/oxhive/volumes.toml`. It runs as root without
 network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM and ZFS require.
 `oxhive.service` can use the devices of LVM and ZFS that belong to its user, which are only those that
 `oxhive-volumes` gives it.
 
-`oxhive-node` reads the [health of the drives](../docs/DRIVES.md) and the messages of the services with
-root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
-drives to read. `sudo systemctl disable --now oxhive-node` turns it off, and then the health of the drives is
-shown as not known. NVMe drives need nothing else; the rest, `smartmontools`, which is recommended.
-`sudo /usr/lib/oxhive/oxhive-node drives` shows the same in a terminal.
-
-`oxhive-update` changes the version when it is asked from the [page of updates](../docs/UPDATES.md). It installs
-packages, so it is root without limits, and it only takes what was signed by a key in
-`/etc/oxhive/update-keys` or in the package, which brings none yet. `sudo systemctl disable --now oxhive-update` turns it off.
-`trial/run.sh` tries it with real packages and power cuts, in a test machine that it makes.
+`oxhive-store` keeps the disks of [replicated locations](../docs/REPLICATED.md). It runs from the start,
+as the same user as Oxhive and without capabilities, but does nothing and listens to nobody until this
+node is in a location. Then the other nodes reach it at TCP port 14793, which has to be open between them;
+only paired nodes get in, always encrypted. It can write in any drive outside `/home` where a folder
+belongs to `oxhive`. Restarting it makes the machines with replicated disks wait for a moment.
+It tells systemd all the time that it works. If it hangs, systemd kills it after 5 seconds and starts it
+again, and it is never given up however many times it fails.
 
 `oxhive-box` runs [Linux containers](../docs/CONTAINERS.md). It is **not enabled** either: install
 `runc xz-utils dmsetup nftables` and run `sudo systemctl enable --now oxhive-box`. It runs as root, and the
@@ -169,7 +151,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-box.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-volumes.service oxhive-store.service oxhive-box.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

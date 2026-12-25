@@ -16,7 +16,7 @@ use crate::tasks::now;
 use oxhive_backup::{Backup, Selection};
 use std::collections::BTreeSet;
 
-pub(super) const FILE: &str = "replicas.json";
+const FILE: &str = "replicas.json";
 /// In the configuration kept with the backup.
 const POINT: &str = "replica_point";
 /// How many of each machine stay, here and there.

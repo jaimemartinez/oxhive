@@ -16,7 +16,7 @@ fn vm(status: &str) -> Vm {
 fn feed(vms: Vec<Vm>) -> Feed {
     let node = Node { hostname: Some("hive1".into()), version: "1".into(), uptime: 5, cores: 4, cpu_percent: 50.0, memory_total: 8 * GIB, memory_used: GIB };
     let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB, problem: None }];
-    Feed { node, stores, vms, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None }
+    Feed { node, stores, vms, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None }
 }
 
 struct Lab {
@@ -533,36 +533,5 @@ fn an_audit_log_that_cannot_be_written_is_an_alert() {
     assert_eq!(l.firing(), ["audit:log"]);
     l.feed().audit.as_mut().unwrap().failing = false;
     l.pass(120);
-    assert!(l.firing().is_empty());
-}
-
-#[test]
-fn a_drive_is_told_about_only_when_it_is_known() {
-    let mut l = Lab::new(vec![]);
-    let drive = |health: &str| Some(vec![Drive { id: "A1".into(), name: "sda".into(), model: Some("ACME".into()), health: health.into(), why: vec!["1 sector cannot be read".into()], locations: vec![None], ..Drive::default() }]);
-    for quiet in ["good", "unknown", "something new"] {
-        l.feed().drives = drive(quiet);
-        l.pass(7200);
-        assert!(l.firing().is_empty(), "{quiet}");
-    }
-    l.feed().drives = drive("worn");
-    l.pass(120);
-    assert_eq!(l.firing(), ["drive_worn:A1"]);
-    assert_eq!(l.mail(), [[ev("drive_worn:A1", "started")]]);
-    // Silent, or without anybody to read it, it has not got better.
-    for lost in [drive("unknown"), None] {
-        l.feed().drives = lost;
-        l.pass(7200);
-        assert_eq!(l.firing(), ["drive_worn:A1"]);
-        assert!(l.mail().is_empty());
-    }
-    l.feed().drives = drive("failing");
-    l.pass(60);
-    assert!(l.firing().contains(&"drive_failing:A1".into()), "worse is told again");
-    let a = l.engine.firing().find(|a| a.key == "drive_failing:A1").unwrap();
-    assert!(a.critical && a.detail.contains("the machines") && a.detail.contains("replace"), "{}", a.detail);
-    // Replaced by another one.
-    l.feed().drives = Some(vec![]);
-    l.pass(7200);
     assert!(l.firing().is_empty());
 }

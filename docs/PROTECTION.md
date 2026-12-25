@@ -249,6 +249,10 @@ be carried out in three ways:
 | **Move here** | The other site shuts each machine down, sends its last changes, and only then it starts here. Those of a step shut down at the same time, the last step first, and the page says which ones it waits for and since when. If one cannot be handed over (its guest has 3 minutes), all go on there | Nothing. They are off meanwhile |
 | **Take over** | For when the other site is gone. They start from their last copies | What they did after them |
 
+The disks go to the location that has the same name here, or else to the data folder. If that location
+is [replicated](REPLICATED.md), they go to the data folder as well, because a disk cannot arrive there while its machine
+runs. Once it has everything, it can be moved to that location without stopping.
+
 A rehearsal says that they start and how long it takes. It does not say that people can reach them.
 
 ### Never both at once
