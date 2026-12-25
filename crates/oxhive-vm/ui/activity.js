@@ -28,7 +28,8 @@ function again(t) {
 
 /** `seen` is the time of the last failure that was looked at, in this browser. */
 const seen = () => Number(saved("failures", 0)) || Date.now() / 1000 - 86400;
-const missed = (tasks) => tasks.filter((t) => t.state === "error" && t.ended > seen());
+/** What somebody cancelled did not fail. */
+const missed = (tasks) => tasks.filter((t) => t.state === "error" && !/\bcancelled$/i.test(t.message ?? "") && t.ended > seen());
 
 export function activity() {
   const label = h("span", { class: "text" }), mark = h("span", { class: "mark" }), told = h("span", { class: "sr", role: "status" });

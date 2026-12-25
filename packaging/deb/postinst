@@ -1,6 +1,16 @@
 #!/bin/sh
 set -e
 
+# Without waiting for what the unit waits for when the node starts, like a network that is whole: this node is already running,
+# and a network that never is would hold the installation for minutes, and with it Oxhive.
+begin() {
+    if [ -x /usr/sbin/policy-rc.d ]; then
+        deb-systemd-invoke start "$1"
+    else
+        systemctl --job-mode=ignore-dependencies start "$1"
+    fi
+}
+
 if [ "$1" = configure ]; then
     if ! getent passwd oxhive >/dev/null; then
         adduser --system --group --home /var/lib/oxhive --no-create-home --shell /usr/sbin/nologin --gecos "Oxhive" oxhive
@@ -27,7 +37,17 @@ if [ "$1" = configure ]; then
 fi
 
 if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigure ] || [ "$1" = abort-remove ]; then
-    for unit in oxhive.service oxhive-machines.service oxhive-node.service oxhive-update.service; do
+    # Those that the version before did not have. They are written down with that version first, so that prerm can take
+    # them away if it comes back, also after a power cut.
+    new=
+    for unit in oxhive-machines.service oxhive-node.service oxhive-shares.service oxhive-update.service; do
+        [ -n "$2" ] && ! deb-systemd-helper --quiet debian-installed "$unit" || continue
+        new="$new $unit"
+        [ -d /var/lib/oxhive-update ] || install -d -m 0700 /var/lib/oxhive-update
+        echo "$unit $2" >>/var/lib/oxhive-update/new-units
+    done
+    [ -z "$new" ] || sync /var/lib/oxhive-update/new-units /var/lib/oxhive-update
+    for unit in oxhive.service oxhive-machines.service oxhive-node.service oxhive-shares.service oxhive-update.service; do
         deb-systemd-helper unmask "$unit" >/dev/null || true
         # Respects the administrator who disabled it.
         if deb-systemd-helper --quiet was-enabled "$unit"; then
@@ -38,8 +58,16 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
     done
     if [ -d /run/systemd/system ]; then
         systemctl --system daemon-reload >/dev/null || true
-        # oxhive-update restarts them itself, one by one, and looks at how each one goes.
-        [ -z "$OXHIVE_GUIDED_UPDATE" ] || exit 0
+        # oxhive-update restarts them itself, one by one, and looks at how each one goes. But it only knows those that
+        # were running, so one that is new is started here. One that was stopped stays stopped.
+        if [ -n "$OXHIVE_GUIDED_UPDATE" ]; then
+            for unit in $new; do
+                if deb-systemd-helper --quiet was-enabled "$unit"; then
+                    begin "$unit" >/dev/null || true
+                fi
+            done
+            exit 0
+        fi
         # Never restarted: it only matters that it is active when the node shuts down.
         if deb-systemd-helper --quiet was-enabled oxhive-machines.service; then
             deb-systemd-invoke start oxhive-machines.service >/dev/null || true
@@ -47,6 +75,10 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
         # It only reads. New in an upgrade, it is started like the first time.
         if deb-systemd-helper --quiet was-enabled oxhive-node.service; then
             deb-systemd-invoke start oxhive-node.service >/dev/null || true
+        fi
+        # Before the machines that have their disks in those drives.
+        if deb-systemd-helper --quiet was-enabled oxhive-shares.service; then
+            begin oxhive-shares.service >/dev/null || true
         fi
         if deb-systemd-helper --quiet was-enabled oxhive-update.service; then
             deb-systemd-invoke start oxhive-update.service >/dev/null || true
@@ -57,7 +89,7 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
             echo "/var/lib/oxhive/logs/vm.log (readable by root)."
         else
             # An upgrade: the machines keep running meanwhile. What was stopped stays stopped.
-            for unit in oxhive-node.service oxhive-update.service oxhive-volumes.service oxhive-box.service oxhive.service oxhive-net.service; do
+            for unit in oxhive-node.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-box.service oxhive.service oxhive-net.service; do
                 if systemctl is-active --quiet "$unit"; then
                     deb-systemd-invoke restart "$unit" >/dev/null || true
                 fi

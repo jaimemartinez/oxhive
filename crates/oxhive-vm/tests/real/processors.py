@@ -116,7 +116,7 @@ def look(api, cores, title):
     # The first look may be before the next reading.
     say(set(nodes[1:]) == {cores}, "the node has", cores, sorted(set(map(str, nodes))))
     say(set(metrics[1:]) == {cores}, "the metrics say", cores, sorted(set(map(str, metrics))))
-    say(wrong is None and len(used) > 3 and max(used) > 5, "the use of the machine moves", wrong or sorted(used))
+    say(wrong is None and max(used) - min(used) > 30, "the use of the machine goes up and down", wrong or sorted(used))
 
 
 print("cores", os.cpu_count(), "pretend" if PRETEND else "real", os.uname().release, flush=True)
@@ -138,8 +138,9 @@ try:
     else:
         sys.exit("It did not start:\n" + (work / "log").read_text())
     api.task("POST", "/vms", {"id": 100, "settings": {"name": "busy", "cores": 1, "memory_mib": 64, "networks": []}, "disks": [{"size_gib": 1}]})
-    # A system that only works: `cli; jmp $`.
-    (work / "boot").write_bytes(b"\xfa\xeb\xfe".ljust(510, b"\0") + b"\x55\xaa")
+    # A system that works for 7 seconds and rests for another 7, by bit 7 of the ticks that its BIOS counts:
+    # `sti; xor ax,ax; mov ds,ax; again: test byte [0x46c],0x80; jnz again; hlt; jmp again`.
+    (work / "boot").write_bytes(bytes.fromhex("fb 31c0 8ed8 f6066c0480 75f9 f4 ebf6").ljust(510, b"\0") + b"\x55\xaa")
     disk = next((work / "data/vms/100").glob("disk*"))
     subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -s {work / 'boot'} 0 512", str(disk)], check=True, stdout=subprocess.DEVNULL)
     api.task("POST", "/vms/100/power/start")

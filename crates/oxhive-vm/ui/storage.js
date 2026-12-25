@@ -118,47 +118,131 @@ function unused(S, l) {
       v.ours && everywhere("administrator", "storage-manage") && btn("Delete…", (e) => { e.target.closest("dialog").close(); remove(v); }, "plain"))))], "Close", () => {}, { wide: true, only: true });
 }
 
+const KEEPS = [["yes", "Yes, it says sync"], ["no", "No, it says async"], ["unknown", "I do not know"]];
+const EXPORT = "/export/machines 192.0.2.0/24(rw,sync,no_subtree_check)";
+const keepsHelp = () => [
+  h("p", { class: "muted" }, "On a Linux server, its line of /etc/exports has to say sync and not async, as here. exportfs -v shows it."), h("pre", {}, EXPORT),
+  h("p", { class: "muted" }, "With async, a power cut of the server loses what the machines had already saved, and can damage their disks. This node cannot see which one it is.")];
+const isBlocks = (kind) => ["iscsi", "nvme"].includes(kind);
+/** What was found in a drive of blocks, and what somebody has to agree to. */
+function holds(a) {
+  const yes = (name, text) => h("label", { class: "check" }, h("input", { type: "checkbox", name, required: true }), h("span", {}, text));
+  const of = `The drive has ${bytes(a.bytes)}`;
+  if (a.holds.state === "ours") return [h("p", {}, `${of} and was prepared by Oxhive. What is in it stays.`), a.holds.node && h("p", { class: "error" }, `${a.holds.node} has it connected, or did not leave it well. If both write to it, everything in it is lost.`),
+    a.holds.node && h("p", { class: "muted" }, `Before using it, the kernel makes sure that nobody else writes there. It takes up to ${Math.ceil(a.holds.wait / 60)} min: ${a.holds.node} left that time in the drive, longer if its network was slow. It can be cancelled on the page meanwhile.`),
+    a.holds.node && yes("take", `I made sure that ${a.holds.node} is off or no longer uses it`)];
+  if (a.holds.state === "nothing") return [h("p", {}, `${of} and looks empty: there are only zeros in the places that were read. It is prepared with a file system.`), yes("erase", "Prepare it. If there was something in it, it is lost")];
+  return [h("p", { class: "error" }, `${of} and is not empty. It has ${a.holds.what}.`), yes("erase", "Erase everything in it. This cannot be undone")];
+}
+/** What a network drive needs. The password is only sent, never shown again. */
+function networkFields(user) {
+  const text = (label, name, props) => field(label, name, { maxlength: 1000, autocomplete: "off", spellcheck: "false", ...props });
+  const server = text("Server", "server", { placeholder: "nas.example.com" }), folder = text("Folder", "folder");
+  const keeps = select("Does the server keep what it confirms?", "safe_writes", [["", "Choose"], ...KEEPS], "");
+  keeps.querySelector("select").required = true;
+  const nfs = h("div", { class: "fields inner" }, keeps, keepsHelp(), user !== undefined && h("p", { class: "muted" }, `On the server, the folder has to belong to user number ${user}, or let that user write.`));
+  const smb = h("div", { class: "fields inner" }, text("User", "user"), text("Domain", "domain", { required: false, placeholder: "Only if there is one" }), text("Password", "password", { type: "password", autocomplete: "new-password" }),
+    h("p", { class: "muted" }, "The password is kept in this node, where only root can read it, to connect again after a restart. Use a user that is only for this."));
+  const user2 = text("User", "user", { required: false, placeholder: "Only if it asks for one (CHAP)" }), pass2 = text("Password", "password", { required: false, type: "password", autocomplete: "new-password" });
+  const number = text("Number of the drive", "number", { type: "number", min: 0, max: 16383, value: 0 });
+  const blocks = h("div", { class: "fields inner" }, number, user2, pass2,
+    h("p", { class: "muted" }, "One node at a time can use it. First it is only looked at: nothing is erased before you have seen what is in it and said yes."));
+  const el = h("div", { class: "fields inner" }, server, folder, nfs, smb, blocks);
+  return {
+    el,
+    show(kind) {
+      for (const [part, on] of [[el, kind], [nfs, kind === "nfs"], [smb, kind === "smb"], [blocks, isBlocks(kind)], [user2, kind === "iscsi"], [pass2, kind === "iscsi"]]) part.hidden = !on;
+      number.querySelector("input").value = kind === "nvme" ? 1 : 0;
+      for (const i of el.querySelectorAll("input, select")) i.disabled = !!i.closest("[hidden]");
+      folder.querySelector("input").placeholder = { smb: "machines", iscsi: "iqn.2024-01.com.example:machines", nvme: "nqn.2024-01.com.example:machines" }[kind] ?? "/export/machines";
+      folder.querySelector("span").textContent = kind === "smb" ? "Shared folder" : isBlocks(kind) ? "Target" : "Folder in the server";
+    },
+    read: (f) => Object.assign(f.has("number") ? { number: Number(f.get("number")) } : {}, Object.fromEntries(["server", "folder", "user", "domain", "password", "safe_writes"].filter((k) => f.get(k)).map((k) => [k, k === "password" ? f.get(k) : f.get(k).trim()]))),
+  };
+}
+const askKeeps = (S, l) => openDialog(`Does the server of ${l.name} keep what it confirms?`, [select("Answer", "answer", KEEPS, l.safe_writes), keepsHelp()], "Save",
+  async (f) => { await api(`${S.base}/storage/${encodeURIComponent(l.name)}/safe-writes`, { method: "PUT", body: { answer: f.get("answer") } }); await loadStorage(S); });
+const changePassword = (S, l) => openDialog(`User and password of ${l.name}`, [
+  h("p", { class: "muted" }, "Stop the machines with disks there first. If the new ones do not work, those from before stay."),
+  field("User", "user", { value: l.share.user, maxlength: 104, autocomplete: "off" }), field("Password", "password", { type: "password", maxlength: 256, autocomplete: "new-password" })], "Change",
+  (f) => run(`${S.base}/shares`, { method: "POST", body: { name: l.name, kind: "smb", server: l.share.server, folder: l.share.share, domain: l.share.domain ?? "", user: f.get("user").trim(), password: f.get("password") } }));
+const disconnect = (S, l) => openDialog(`Disconnect ${l.name}`, [h("p", {}, "Oxhive stops using this drive, also after a restart. What is in it stays as it is."),
+  l.problem && h("label", { class: "check" }, h("input", { type: "checkbox", name: "force" }), "Its server is gone for good. What had not reached it may be lost. Do not use the drive from another node while this one still tries to send it"),
+  l.problem && l.share.kind === "nvme" && h("p", {}, "With NVMe, this node may have to be restarted before it can use the drive again. If its server can come back, it is better to wait for it.")], "Disconnect",
+  (f) => run(`${S.base}/shares/${encodeURIComponent(l.name)}${f.get("force") ? "?force=true" : ""}`, { method: "DELETE" }));
+
 export async function addLocation(S) {
+  // Neither has this a node of before.
+  const shares = await api(`${S.base}/shares`).catch((e) => { if (S.base && [403, 404].includes(e.status)) return {}; throw e; });
   // A node of before this has no pools.
   const all = await api(`${S.base}/storage/pools`).catch((e) => { if (S.base && [403, 404].includes(e.status)) return []; throw e; });
   const free = (Array.isArray(all) ? all : []).filter((p) => !p.location && KIND[p.kind]);
   const folder = field("Folder", "path", { maxlength: 1000, placeholder: "/mnt/disks", autocomplete: "off", spellcheck: "false" });
   const about = h("p", { class: "muted" });
-  const choice = select("Kind", "pool", [["", "Folder"], ...free.map((p) => [p.name, `${KIND[p.kind]} ${p.of}`])], "");
-  choice.hidden = !free.length;
+  const net = networkFields(shares.user);
+  const choice = select("Kind", "pool", [["", "Folder"], ...(shares.state === "ok" ? [["net:nfs", "Network drive (NFS)"], ["net:smb", "Network drive (SMB)"], ["net:iscsi", "Drive of a server (iSCSI)"], ["net:nvme", "Drive of a server (NVMe over TCP)"]] : []), ...free.map((p) => [`pool:${p.name}`, `${KIND[p.kind]} ${p.of}`])], "");
   const show = () => {
-    const pool = choice.querySelector("select").value;
-    folder.hidden = folder.querySelector("input").disabled = !!pool;
+    const kind = choice.querySelector("select").value, far = kind.startsWith("net:"), pool = kind.startsWith("pool:");
+    folder.hidden = folder.querySelector("input").disabled = !!kind;
+    net.show(far ? kind.slice(4) : null);
+    about.hidden = far;
     about.textContent = pool ? "Each disk becomes a volume of its own, visible with the tools of the system. Oxhive touches only the volumes that it creates."
-      : "A folder of this node on any drive, including network drives that the system has mounted. Mount it first: Oxhive leaves a mark in it, and never writes there if the mark is missing.";
+      : "A folder of this node on any drive that the system has mounted. Oxhive leaves a mark in it, and never writes there if the mark is missing." + (shares.message ? ` Network drives cannot be connected from here now: ${shares.message}.` : "");
   };
   choice.addEventListener("change", show);
   show();
-  openDialog("Add location", [
+  let seen = null;
+  const found = h("div", { class: "fields inner", role: "status" });
+  const { ok, form } = openDialog("Add location", [
     field("Name", "name", { maxlength: 32, pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore", autocomplete: "off" }),
-    choice, folder, about,
-  ], "Add", (f) => run(`${S.base}/storage`, { method: "POST", body: { name: f.get("name"), ...(f.get("pool") ? { pool: f.get("pool") } : { path: f.get("path").trim() }) } }));
+    choice, folder, net.el, found, about,
+  ], "Add", async (f) => {
+    const kind = f.get("pool"), name = f.get("name");
+    if (isBlocks(kind.slice(4)) && !seen) {
+      found.replaceChildren(h("p", { class: "muted" }, "Looking at what is in it…"));
+      try { seen = await api(`${S.base}/shares/examine`, { method: "POST", body: { kind: kind.slice(4), ...net.read(f) } }); } catch (e) { found.replaceChildren(); throw e; }
+      found.replaceChildren(...holds(seen).filter(Boolean));
+      const erases = seen.holds.state === "other";
+      ok.textContent = erases ? "Erase and add" : "Add";
+      ok.className = `btn ${erases ? "destructive" : "primary"}`;
+      throw new Error("");
+    }
+    if (seen) {
+      const doing = run(`${S.base}/shares`, { method: "POST", body: { name, kind: kind.slice(4), ...net.read(f), ...(f.get("erase") ? { erase: seen.seal } : {}), take: !!f.get("take") } });
+      // It may take minutes. The page says how it goes.
+      return f.get("take") ? void attempt(doing.catch((e) => { if (e.message !== "It was cancelled") throw e; })) : doing;
+    }
+    if (kind.startsWith("net:")) return run(`${S.base}/shares`, { method: "POST", body: { name, kind: kind.slice(4), ...net.read(f) } });
+    return run(`${S.base}/storage`, { method: "POST", body: { name, ...(kind ? { pool: kind.slice(5) } : { path: f.get("path").trim() }) } });
+  });
+  // What was seen is only of that drive.
+  const again = (e) => { if (["name", "erase", "take"].includes(e.target.name)) return; seen = null; found.replaceChildren(); ok.className = "btn primary"; ok.textContent = isBlocks(choice.querySelector("select").value.slice(4)) ? "Look" : "Add"; };
+  form.addEventListener("input", again);
+  form.addEventListener("change", again);
 }
 
 export function storagePage(S) {
   const notes = h("ul", { class: "notes" });
+  const admin = () => everywhere("administrator", "storage-manage");
   const menu = (l) => [{ label: "Free space…", icon: "disk", run: () => freeSpace(S, l.name) }, { label: "Copy the path", icon: "copy", run: () => copyText(l.path) },
     (l.unused ?? []).length > 0 && { label: "Volumes without a machine…", icon: "log", run: () => unused(S, l) },
-    { label: "Remove…", icon: "trash", danger: true, why: l.name === null ? "The data folder is always there" : l.disks ? `${plural(l.disks, "disk")} of machines are there. Move them first` : !everywhere("administrator", "storage-manage") && "It needs an administrator",
-    run: () => ask(`Remove ${l.name}`, "Oxhive stops using this location. What is in it stays as it is.", "Remove", () => run(`${S.base}/storage/${encodeURIComponent(l.name)}`, { method: "DELETE" })) }].filter(Boolean);
+    l.safe_writes && { label: "Confirmed writes…", icon: "disk", why: !admin() && "It needs an administrator", run: () => askKeeps(S, l) },
+    l.share?.kind === "smb" && { label: "User and password…", icon: "user", why: !admin() && "It needs an administrator", run: () => changePassword(S, l) },
+    { label: l.share ? "Disconnect…" : "Remove…", icon: "trash", danger: true, why: l.name === null ? "The data folder is always there" : l.disks ? `${plural(l.disks, "disk")} of machines are there. Move them first` : !everywhere("administrator", "storage-manage") && "It needs an administrator",
+    run: () => l.share ? disconnect(S, l) : ask(`Remove ${l.name}`, "Oxhive stops using this location. What is in it stays as it is.", "Remove", () => run(`${S.base}/storage/${encodeURIComponent(l.name)}`, { method: "DELETE" })) }].filter(Boolean);
   const used = (l) => (l.total ? ((l.total - l.free) / l.total) * 100 : 0);
   const list = table({
     label: "Locations", id: (l) => l.name ?? "",
     columns: [
       { id: "name", label: "Name", value: (l) => title(l.name) },
       { id: "state", label: "State", value: (l) => (l.problem ? "Not available" : l.warnings.length ? "Needs attention" : "Ready"), cell: (l) => (l.problem ? state("failed", "Not available") : l.warnings.length ? state("warn", "Needs attention") : state("running", "Ready")) },
-      { id: "path", label: "Place", hide: "medium", value: (l) => l.path, sig: (l) => `${l.path} ${l.kind} ${onlyByHost(S, l)}`, cell: (l) => [h("span", { class: "place" }, middle(l.path), l.kind && h("span", { class: "muted" }, KIND[l.kind] ?? l.kind)), onlyByHost(S, l) && h("small", { class: "muted", title: "Fine while no other node that uses the same server has the same host name. With the same one, their locks are not respected" }, `Its server knows this node as ${S.node.hostname}`)] },
+      { id: "path", label: "Place", hide: "medium", value: (l) => l.path, sig: (l) => `${l.path} ${l.kind} ${onlyByHost(S, l)}`, cell: (l) => [h("span", { class: "place" }, middle(l.share ? `${l.share.server}: ${l.share.path ?? l.share.share ?? l.share.target ?? l.share.nqn}` : l.path), l.kind && h("span", { class: "muted" }, KIND[l.kind] ?? l.kind)), onlyByHost(S, l) && h("small", { class: "muted", title: "Fine while no other node that uses the same server has the same host name. With the same one, their locks are not respected. A drive connected from here as a network drive does not depend on it" }, `Its server knows this node as ${S.node.hostname}`)] },
       { id: "disks", label: "Disks", num: true, hide: "narrow", value: (l) => l.disks },
       { id: "written", label: "Stored", num: true, hide: "medium", value: (l) => l.written ?? -1, cell: (l) => (l.written === null ? "" : bytes(l.written)) },
       { id: "promised", label: "If disks fill up", num: true, hide: "medium", value: (l) => l.promised, sig: (l) => `${l.promised} ${l.missing_space >> 20}`,
         cell: (l) => [bytes(l.promised), l.missing_space > 0 && h("span", { class: "error" }, `, ${bytes(l.missing_space)} too much`)] },
       { id: "free", label: "Free", value: (l) => l.free ?? -1, cell: (l) => (l.free === null ? "" : h("span", { class: "use" }, h("span", {}, bytes(l.free), h("span", { class: "narrow" }, ` of ${bytes(l.total)}`)), meter(used(l)))) },
-      { id: "more", label: "", value: () => 0, sig: (l) => JSON.stringify([l.disks, (l.unused ?? [])]), cell: (l) => menuButton(() => menu(S.storage.find((x) => x.name === l.name) ?? l), `Actions for ${title(l.name)}`) },
+      { id: "more", label: "", value: () => 0, sig: (l) => JSON.stringify([l.disks, l.unused ?? [], l.share ?? null, l.safe_writes ?? null, !!l.problem]), cell: (l) => menuButton(() => menu(S.storage.find((x) => x.name === l.name) ?? l), `Actions for ${title(l.name)}`) },
     ],
     empty: () => h("p", {}, "Asking the drives"),
   });
@@ -169,9 +253,17 @@ export function storagePage(S) {
       // Those of other servers are not a problem of this one.
       const left = (l) => { const n = (l.unused ?? []).filter((v) => v.ours).length; return n ? [`In ${title(l.name)} there ${n === 1 ? "is" : "are"} ${plural(n, "volume")} without a machine. Oxhive does not delete them by itself`] : []; };
       const same = twins(S), nfs = S.storage.filter((l) => l.kind === "nfs4").map((l) => title(l.name)).join(", ");
-      const alike = same.length ? [[`${same.join(", ")} and this node have the same host name, and NFS servers cannot tell them apart. If they use the same drive (here: ${nfs}), both can open the disk of a running machine, and its data can be damaged. A machine with its disk there may already have stopped writing, even if it seems to run: look at each one. Shut them down, give each node a host name of its own, restart the nodes, and start the machines again`]] : [];
-      const warnings = alike.concat(S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...l.warnings.map((w) => `${title(l.name)}: ${w}`), ...left(l)])));
-      if (notes.dataset.key !== warnings.join()) { notes.dataset.key = warnings.join(); notes.replaceChildren(...warnings.map((w) => h("li", { class: Array.isArray(w) && "bad" }, w))); }
+      const alike = same.length ? [[`${same.join(", ")} and this node have the same host name, and NFS servers cannot tell them apart. If they use the same drive (here: ${nfs}), both can open the disk of a running machine, and its data can be damaged. A machine with its disk there may already have stopped writing, even if it seems to run: look at each one. Shut them down, give each node a host name of its own, restart the nodes, and start the machines again. If no disk is there, there is another way: remove the location, unmount the drive in both nodes, and add it from here as a network drive, which gives each node a name of its own`]] : [];
+      // Its location is no longer in the list, and its server may take its time.
+      const going = S.tasks.filter((t) => t.state === "running" && t.action.startsWith("disconnect network drive ")).map((t) => `${t.action.slice(25)} is being disconnected. If its server does not answer, it takes up to half a minute. Nothing else waits for it`);
+      const coming = S.tasks.some((t) => t.state === "running" && t.action.startsWith("connect network drive ")) ? ((await api(`${S.base}/shares`).catch(() => ({}))).shares ?? []).filter((s) => s.state === "changing" && s.problem && !S.storage.some((l) => l.name === s.name)) : [];
+      const waits = coming.map((s) => ({ text: `${s.name} is being connected: ${s.problem}`, name: s.name }));
+      const warnings = alike.concat(going, waits, S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...l.warnings.map((w) => `${title(l.name)}: ${w}`), ...left(l)])));
+      const key = warnings.map((w) => w.text ?? w).join();
+      if (notes.dataset.key !== key) {
+        notes.dataset.key = key;
+        notes.replaceChildren(...warnings.map((w) => h("li", { class: Array.isArray(w) && "bad" }, w.text ?? w, w.name && everywhere("administrator", "storage-manage") && [" ", btn("Cancel", () => attempt(run(`${S.base}/shares/${encodeURIComponent(w.name)}`, { method: "DELETE" })), "plain")])));
+      }
       list.set(S.storage);
     },
   };

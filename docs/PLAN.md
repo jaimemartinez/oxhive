@@ -21,6 +21,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-ha` | Decides where protected machines run, never in two places, and empties a node for maintenance. Linux only ([design](HA.md)) | `oxhive-cluster` |
 | `oxhive-net` | Virtual switches, cross-node networks, VLANs and intent-based firewall (Linux) | — |
 | `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
+| `oxhive-shares` | Connects network drives (NFS, SMB, iSCSI, NVMe over TCP) for `oxhive-vm`, which has no privileges, and keeps them connected (Linux) | — |
 | `oxhive-node` | Reads what only root can for `oxhive-vm`: the health of the drives and the messages of the services (Linux). It changes nothing | — |
 | `oxhive-update` | Changes the version of the node module by module, and goes back by itself (Linux). It runs as root and only installs what a trusted key signed | — |
 | `oxhive-box` | Runs Linux containers for `oxhive-vm`, with images from registries, volumes, terminals and limits (Linux) | — |
@@ -70,7 +71,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Storage | Disks and snapshots | qcow2; running or stopped, all disks at the same instant | 1 | Done |
 | Storage | Snapshots on a schedule | The rule of the backups, with a preview; before the drive fills up no more are made and it says what could go ([SNAPSHOTS.md](SNAPSHOTS.md)) | 4 | Done for machines |
 | Storage | Snapshots with memory | To return to a running machine | 4 | Pending |
-| Storage | Several locations: folders and mounted network drives | [An identity checked before each use](STORAGE.md), and never waited for; tested on Windows, and on Linux with ext4, XFS, tmpfs and NFS 4.2, also cut off. SMB and two real computers are untested | 5 | Done |
+| Storage | Several locations: folders and mounted network drives | [An identity checked before each use](STORAGE.md), and never waited for; tested on Windows, and on Linux with ext4, XFS, tmpfs and NFS 4.2, also cut off. Two real computers are untested | 5 | Done |
+| Storage | Network drives connected from the page | [NFS 4, SMB 3, iSCSI and NVMe over TCP](STORAGE.md#network-drives-from-the-page), connected again after a restart, never erased without showing what is there. All four tried with real servers and cuts on Linux, on one computer; not with separate servers | 3 | In progress |
 | Storage | Move a disk, running or stopped | The original is deleted only once the new one is in use; interrupted at each step in the tests, on Windows and on Linux with KVM | 5 | Done |
 | Storage | Pause instead of failing when a drive fills up | It says why and goes on where it was; tested with a file system that was really full, on Linux | 5 | Done |
 | Storage | LVM and ZFS volumes | Thin pools and datasets, through a [small helper with root](STORAGE.md#lvm-and-zfs-volumes) that only touches what it created. Tested on Linux with real pools over files: full, suspended, and interrupted | 5 | Done |

@@ -563,6 +563,7 @@ tr.within .origin { display: none; }
 .versions h2 { margin: 18px 0 2px; }
 .versions .line { margin: 8px 0; }
 .zone > .scroll:not([hidden]) + .scroll { margin-top: 16px; }
+.fields.inner:empty { display: none; }
 .alert-text.tight { min-width: 90px; }
 
 /* Containers */

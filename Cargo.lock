@@ -1991,6 +1991,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxhive-shares"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "oxhive-store"
 version = "0.1.0"
 dependencies = [
@@ -2060,6 +2071,7 @@ dependencies = [
  "oxhive-files",
  "oxhive-net",
  "oxhive-node",
+ "oxhive-shares",
  "oxhive-store",
  "oxhive-update",
  "oxhive-volumes",

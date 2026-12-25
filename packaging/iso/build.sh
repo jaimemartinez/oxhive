@@ -253,7 +253,7 @@ look packed
 find "$root" -xdev -type f -printf '%i %s\n' | sort -u | awk '{ n += int(($2 + 4095) / 4096) * 4096 } END { printf "%d\n", n }' >"$iso/$id/size"
 
 # ---- Starting ----
-hidden="systemd.mask=oxhive.service systemd.mask=oxhive-machines.service systemd.mask=oxhive-node.service systemd.mask=oxhive-update.service"
+hidden="systemd.mask=oxhive.service systemd.mask=oxhive-machines.service systemd.mask=oxhive-node.service systemd.mask=oxhive-shares.service systemd.mask=oxhive-update.service"
 # Nobody has a password here: a question for one by the serial port could not be answered.
 hidden+=" systemd.mask=serial-getty@ttyS0.service"
 line="boot=live live-media-path=/$id oxhive.install noeject raid=noautodetect $hidden console=ttyS0,115200 console=tty0"

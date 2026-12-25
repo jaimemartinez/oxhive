@@ -230,6 +230,11 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /storage` | Add the storage location `name` | Administrator of all | [NewLocation](#newlocation) | `202`, a task |
 | `GET /storage/pools` | The LVM and ZFS pools that the administrator of the node allows, for a new location | Administrator of all |  | `200` |
 | `DELETE /storage/{name}` | Remove the storage location `name` | Administrator of all |  | `202`, a task |
+| `PUT /storage/{name}/safe-writes` | What a person knows of a network drive: whether its server confirms a write only when it is on its drive (`yes`, `no`, `unknown`) | Administrator of all | [SafeWritesAnswer](#safewritesanswer) | `204` |
+| `GET /shares` | The network drives that the node keeps connected, without asking their servers. `user` is the number of the user that writes there | Administrator of all |  | `200` |
+| `POST /shares` | Connect a network drive, NFS 4, SMB 3, iSCSI or NVMe over TCP, and make it a storage location with that name. For one that is there, it changes its user and password. The password is never answered | Administrator of all | [NewShare](#newshare) | `202`, a task |
+| `POST /shares/examine` | What is in an iSCSI or NVMe drive, without changing it: `nothing`, `ours` (with the `node` that did not leave it well) or `other`. To erase it, its `seal` has to be given back | Administrator of all | [NewShare](#newshare) | `200` |
+| `DELETE /shares/{name}` | Forget the location, if no machine has disks there, and disconnect its drive. What is in it stays. `force` leaves behind a server that is gone | Administrator of all | `?` [Leaving](#leaving) | `202`, a task |
 | `DELETE /storage/{name}/unused/{volume}` | Delete volume `volume`, which no machine has, from location `name` | Administrator of all |  | `202`, a task |
 
 ## The node
@@ -773,6 +778,12 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | `monthly` | number | Required. |
 | `yearly` | number | Required. |
 
+### Leaving
+
+| Field | Type | |
+|---|---|---|
+| `force` | yes or no | Although its server does not answer: what had not reached it is lost. |
+
 ### LogFrom
 
 | Field | Type | |
@@ -998,6 +1009,23 @@ To create an encrypted repository where there is none. The recovery key is given
 | `version` | text | Required. |
 | `nodes` | list of text | Required. The fingerprints of the others, in order. This node is always the last one. |
 | `maintenance` | yes or no | Required. Empty each one first, where there is high availability. |
+
+### NewShare
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | The one of the storage location that it will be. To examine a drive it is not needed. |
+| `kind` | [ShareKind](#sharekind) | Required. |
+| `server` | text | Required. |
+| `folder` | text | Required. In NFS, the complete path of the folder in the server. In SMB, the name of the shared folder. In iSCSI and NVMe, the name of the target. |
+| `port` | number or null | Of iSCSI and NVMe, if it is not the usual one. |
+| `number` | number or null | Which of the drives of the target: 0 is the first one in iSCSI, and 1 in NVMe. |
+| `user` | text or null |  |
+| `domain` | text or null |  |
+| `password` | text or null |  |
+| `safe_writes` | [SafeWrites](#safewrites) or null | Whether its server confirms a write only when it is on its drive. |
+| `erase` | text or null | Everything in this drive of blocks is lost: the `seal` of what was seen when it was examined. |
+| `take` | yes or no | Another node had this drive and did not leave it well, and somebody made sure that it is off. |
 
 ### NewShared
 
@@ -1398,6 +1426,20 @@ Nothing is changed by asking.
 | `locations` | list of text or null |  |
 | `isolated` | yes or no | Without network, until somebody connects it. |
 
+### SafeWrites
+
+Whether the server of a network drive says that something is written only once it would survive its own power cut. It cannot be seen from here, so it is what a person answered.
+
+- `yes`
+- `no`
+- `unknown`
+
+### SafeWritesAnswer
+
+| Field | Type | |
+|---|---|---|
+| `answer` | [SafeWrites](#safewrites) | Required. |
+
 ### SaveAs
 
 | Field | Type | |
@@ -1468,6 +1510,13 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `tags` | list of text | Words to find it and to group it with others. One that gives access to people only counts once an administrator of everything accepts it for this machine. |
 | `note` | text | What whoever looks after it should know. |
 | `resources` | [Resources](#resources) or null | What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own. |
+
+### ShareKind
+
+- `nfs`
+- `smb`
+- `iscsi`
+- `nvme`
 
 ### SharedChange
 

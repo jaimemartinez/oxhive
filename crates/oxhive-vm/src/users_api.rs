@@ -227,6 +227,11 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/storage", Node(Administrator)),
     ("GET", "/storage/pools", Node(Administrator)),
     ("DELETE", "/storage/{name}", Node(Administrator)),
+    ("PUT", "/storage/{name}/safe-writes", Node(Administrator)),
+    ("GET", "/shares", Node(Administrator)),
+    ("POST", "/shares", Node(Administrator)),
+    ("POST", "/shares/examine", Node(Administrator)),
+    ("DELETE", "/shares/{name}", Node(Administrator)),
     ("DELETE", "/storage/{name}/unused/{volume}", Node(Administrator)),
     ("GET", "/vms/{id}/snapshots", Vm(Viewer)),
     ("GET", "/snapshot-rule", Need::Some(Viewer)),
@@ -887,6 +892,7 @@ mod tests {
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("vpn_api.rs"), "pub fn bridge()", "\n}"));

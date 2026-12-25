@@ -84,6 +84,10 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/directory/check", Normal, "directory.check", "try the settings of the directory", "tried the settings of the directory", &["person"]),
     a("POST", "/storage", Strict, "storage.add", "add the storage location {name}", "added the storage location {name}", &["name", "path", "pool"]),
     a("DELETE", "/storage/{name}", Strict, "storage.remove", "remove the storage location {name}", "removed the storage location {name}", &[]),
+    a("PUT", "/storage/{name}/safe-writes", Strict, "storage.safe_writes", "say whether the server of {name} confirms only what is on its drive", "said whether the server of {name} confirms only what is on its drive", &["answer"]),
+    a("POST", "/shares", Strict, "share.connect", "connect the network drive {name}", "connected the network drive {name}", &["name", "kind", "server", "folder", "user?", "port", "number", "domain", "password?", "safe_writes", "erase?", "take"]),
+    a("POST", "/shares/examine", Normal, "share.examine", "look at what is in a drive of {server}", "looked at what is in a drive of {server}", &["kind", "server", "folder", "port", "number"]),
+    a("DELETE", "/shares/{name}", Strict, "share.disconnect", "disconnect the network drive {name}", "disconnected the network drive {name}", &[]),
     a("DELETE", "/storage/{name}/unused/{volume}", Strict, "storage.volume_delete", "delete volume {volume}, which no machine has, from location {name}", "deleted volume {volume}, which no machine had, from location {name}", &[]),
     a("DELETE", "/users/{name}/totp", Strict, "user.factor_off", "turn off the second factor of {name}", "turned off the second factor of {name}", &[]),
     a("PUT", "/cluster/nodes/{id}/maintenance", Normal, "node.maintenance", "change the maintenance of node {id}", "changed the maintenance of node {id}", &["active"]),
@@ -257,7 +261,7 @@ pub const ACTIONS: &[Action] = &[
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
     "/me", "/account/passkeys", "/account/devices", "/vpn", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
-    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
+    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/shares", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
 

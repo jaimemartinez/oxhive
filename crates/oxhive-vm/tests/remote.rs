@@ -193,7 +193,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyy",
         (_, "/vms/{id}/looks") => "nyy",
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",
-        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/updates" | "/downloads") => "nny",
+        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/updates" | "/downloads" | "/shares") => "nny",
         ("GET", _) | (_, "/networks/explain" | "/advice/what-if") => "yyy",
         (_, "/alerts/destinations/{name}/test") => "nny",
         (_, "/advice/settings") => "nny",

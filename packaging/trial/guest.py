@@ -69,8 +69,11 @@ def put(api, version, change=lambda b: b):
     return api.call("PUT", "/updates/package?" + q, raw=change(data))
 
 
-def ended(limit=600):
+def ended(limit=600, before=None):
     start = time.time()
+    # What is there first can still be the one before.
+    while before and status()["job"] == before and time.time() - start < 30:
+        time.sleep(0.2)
     while time.time() - start < limit:
         j = status()["job"]
         if j["phase"] in ("done", "returned", "stuck", "idle"):
@@ -79,7 +82,34 @@ def ended(limit=600):
     raise SystemExit(f"it does not end: {j}")
 
 
-def whole():
+def units():
+    return {os.path.basename(p) for p in glob.glob("/usr/lib/systemd/system/oxhive*.service")}
+
+
+def astray(stopped=(), limit=120):
+    # The service of the updates changes itself a moment after the end.
+    start = time.time()
+    while (bad := astray_now(stopped)) and time.time() - start < limit:
+        time.sleep(1)
+    return bad
+
+
+def astray_now(stopped):
+    """The units that do not run and should, and those that run or are remembered without being in this version."""
+    here, bad = units(), []
+    for l in sh("systemctl", "list-units", "--all", "--plain", "--no-legend", "oxhive*.service").stdout.splitlines():
+        if l.split()[0] not in here and l.split()[2] != "inactive":
+            bad.append(l)
+    for p in glob.glob("/var/lib/systemd/deb-systemd-helper-enabled/oxhive*.service.dsh-also") + glob.glob("/etc/systemd/system/*.wants/oxhive*.service"):
+        if os.path.basename(p).removesuffix(".dsh-also") not in here:
+            bad.append(p)
+    for u in sorted(here):
+        if sh("systemctl", "is-enabled", u).stdout.strip() == "enabled" and (sh("systemctl", "is-active", u).stdout.strip() == "active") == (u in stopped):
+            bad.append(u + (" was started" if u in stopped else " does not run"))
+    return bad
+
+
+def whole(stopped=()):
     """The files are of one version and everything runs with them."""
     bad = [l for l in sh("dpkg", "--verify", "oxhive").stdout.splitlines() if " c " not in l]
     bad += sh("dpkg", "--audit").stdout.splitlines()
@@ -94,7 +124,7 @@ def whole():
     m = json.loads(sh("/usr/lib/oxhive/oxhive", "status", "--json").stdout or '{"modules": []}')["modules"]
     if len(m) < 2 or any(x["state"] != "running" or x["healthy"] is False for x in m):
         bad.append(str(m))
-    return bad
+    return bad + astray(stopped)
 
 
 def check(name, good, *more):
@@ -169,25 +199,29 @@ def first():
     s, v = put(api, "0.0.9")
     check("an older one is refused", s == 409 and "older" in str(v), s, v)
 
-    def go(version, phase, installed, **more):
+    def go(version, phase, installed, stopped=(), **more):
         s, v = put(api, version)
         check(f"{version} is taken", s == 200, s, v)
-        start = time.time()
+        start, last = time.time(), status()["job"]
         s, v = api.call("POST", "/updates/start", {"version": version, **more})
         check(f"{version} begins", s == 204, s, v)
-        time.sleep(1)
-        j = ended()
+        j = ended(before=last)
         say("time", version, round(time.time() - start, 1), "s")
         now = status()["installed"]
-        check(f"{version} ends {phase}", j["phase"] == phase and now["version"] == installed and not whole() and machine.poll() is None and not j["notes"], json.dumps(j), now, whole())
+        check(f"{version} ends {phase}", j["phase"] == phase and now["version"] == installed and not whole(stopped) and machine.poll() is None and not j["notes"], json.dumps(j), now, whole(stopped))
         api.login()
 
-    go(NEW, "done", NEW)
+    before = units()
+    # One that somebody stopped is not started by an update.
+    sh("systemctl", "stop", "oxhive-node.service")
+    go(NEW, "done", NEW, ["oxhive-node.service"])
+    sh("systemctl", "start", "oxhive-node.service")
+    say("new units:", *sorted(units() - before))
     s, v = api.call("GET", "/updates")
     check("the version before is offered", v["data"]["previous"]["version"] == "0.1.0", v)
+    last = status()["job"]
     s, v = api.call("POST", "/updates/back", {"version": "0.1.0"})
-    time.sleep(1)
-    j = ended()
+    j = ended(before=last)
     check("goes back by hand", s == 204 and j["phase"] == "done" and status()["installed"]["version"] == "0.1.0" and not whole(), j, whole())
     api.login()
     go(BAD, "returned", "0.1.0")
@@ -223,9 +257,9 @@ def first():
 def cut_begin(st):
     api = Api().login()
     if status()["installed"]["version"] != "0.1.0":
+        last = status()["job"]
         s, v = api.call("POST", "/updates/back", {"version": "0.1.0"})
-        time.sleep(1)
-        ended()
+        ended(before=last)
         api.login()
     s, v = put(api, NEW)
     if s != 200:

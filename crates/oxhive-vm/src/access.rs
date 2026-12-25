@@ -154,7 +154,8 @@ pub const CATALOGUE: &[About] = &[
         ("GET", "/containers/systems"), ("POST", "/containers/images"), ("POST", "/containers/images/cancel"), ("DELETE", "/containers/images/{image}"),
     ] },
     About { permission: StorageManage, of: Of::Node, least: Administrator, text: "Add and remove storage locations, and volumes of containers", routes: &[
-        ("POST", "/storage"), ("GET", "/storage/pools"), ("DELETE", "/storage/{name}"), ("DELETE", "/storage/{name}/unused/{volume}"),
+        ("POST", "/storage"), ("GET", "/storage/pools"), ("DELETE", "/storage/{name}"), ("DELETE", "/storage/{name}/unused/{volume}"), ("PUT", "/storage/{name}/safe-writes"),
+        ("GET", "/shares"), ("POST", "/shares"), ("POST", "/shares/examine"), ("DELETE", "/shares/{name}"),
         ("POST", "/containers/volumes"), ("DELETE", "/containers/volumes/{name}"),
     ] },
     About { permission: NetworksManage, of: Of::Node, least: Administrator, text: "Change networks and the firewall", routes: &[

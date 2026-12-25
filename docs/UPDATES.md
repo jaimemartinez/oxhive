@@ -27,6 +27,10 @@ root, in `crates/oxhive-update`.
    go first, the one that has the machines goes after the other modules, and the supervisor goes last.
 5. **All of them are watched for 20 seconds.** If none restarts, it is done.
 
+A service that the version before did not have is started by the package itself, unless its unit comes disabled. One that somebody
+stopped or disabled stays so. If the version before comes back, that service is stopped before its file goes, and it counts as new the
+next time. The package writes down in `/var/lib/oxhive-update/new-units` which version did not have each one.
+
 With the first thing that fails, the files of the version before are put back and the modules that had changed
 change back in the same way. If that does not work either, it stops there, says both reasons, and
 asks for a person: the machines go on running.

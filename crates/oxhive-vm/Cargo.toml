@@ -25,6 +25,7 @@ oxhive-files = { path = "../oxhive-files" }
 oxhive-node = { path = "../oxhive-node" }
 oxhive-store = { path = "../oxhive-store" }
 oxhive-update = { path = "../oxhive-update" }
+oxhive-shares = { path = "../oxhive-shares" }
 oxhive-volumes = { path = "../oxhive-volumes" }
 getrandom = "0.3"
 hmac = "0.13"

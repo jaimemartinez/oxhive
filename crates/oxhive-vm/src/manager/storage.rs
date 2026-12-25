@@ -36,6 +36,34 @@ struct Spec {
     /// It is not a folder of files, but of links to volumes of this pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pool: Option<oxhive_volumes::proto::Pool>,
+    #[serde(default, skip_serializing_if = "SafeWrites::is_unknown")]
+    safe_writes: SafeWrites,
+}
+
+/// Whether the server of a network drive says that something is written only once it would survive its own power cut.
+/// It cannot be seen from here, so it is what a person answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SafeWrites {
+    Yes,
+    No,
+    #[default]
+    Unknown,
+}
+
+impl SafeWrites {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+
+    /// For NFS, where it was measured: with `async`, a power cut of the server took everything that was already confirmed.
+    fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Yes => None,
+            Self::No => Some("Its server confirms writes before they are on its drive (async). If it loses its power, machines lose what they had already saved, and their disks can be damaged. Change its export to sync"),
+            Self::Unknown => Some("Nobody has said whether its server confirms writes only when they are on its drive (sync). If it does not, a power cut there loses what machines had already saved"),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +74,8 @@ struct Mark {
 /// A location, or the data folder, which has no name.
 pub(super) struct Site {
     spec: Spec,
+    /// The one of `spec` is only that of the beginning.
+    safe_writes: Mutex<SafeWrites>,
     /// Held by whoever is asking it something, even if nobody waits for the answer any more.
     turn: Arc<tokio::sync::Mutex<()>>,
     stuck: AtomicBool,
@@ -122,7 +152,7 @@ pub(crate) async fn aside<T: Send + 'static>(limit: Duration, f: impl FnOnce() -
 }
 
 /// Free and total bytes for us in the file system of `path`.
-fn space(path: &Path) -> anyhow::Result<(u64, u64)> {
+pub(super) fn space(path: &Path) -> anyhow::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         let s = rustix::fs::statvfs(path)?;
@@ -253,6 +283,7 @@ pub(super) fn fault(vm: &Vm, blocks: &Value) -> Option<String> {
 impl Site {
     fn new(spec: Spec, socket: &volumes::Socket) -> Arc<Self> {
         Arc::new(Self {
+            safe_writes: spec.safe_writes.into(),
             spec,
             volumes: volumes::Access::new(socket),
             turn: Default::default(),
@@ -387,7 +418,7 @@ impl Storage {
             write_atomic(&data.join("server-id.json"), &serde_json::to_vec(&server)?)?;
         }
         anyhow::ensure!(is_safe_name(&server, 64), "damaged file: server-id.json");
-        let mut specs = vec![Spec { name: String::new(), path: data.join("vms"), id: String::new(), pool: None }];
+        let mut specs = vec![Spec { name: String::new(), path: data.join("vms"), id: String::new(), pool: None, safe_writes: Default::default() }];
         specs.extend(read::<Vec<Spec>>(data.join("locations.json"))?);
         // It only says what could be deleted: without it, some disk that nobody uses stays.
         let leftovers = read::<Vec<Spot>>(data.join("leftovers.json")).unwrap_or_else(|e| {
@@ -450,7 +481,7 @@ impl Storage {
 
 impl Manager {
     fn save_locations(&self, sites: &[Arc<Site>]) -> anyhow::Result<()> {
-        let specs: Vec<&Spec> = sites.iter().skip(1).map(|s| &s.spec).collect();
+        let specs: Vec<Spec> = sites.iter().skip(1).map(|s| Spec { safe_writes: *s.safe_writes.lock().unwrap(), ..s.spec.clone() }).collect();
         write_atomic(&self.data.join("locations.json"), &serde_json::to_vec_pretty(&specs)?)
     }
 
@@ -792,7 +823,7 @@ impl Manager {
         if let Some(s) = sites.iter().find(|s| s.spec.id == id) {
             return part_of(&s.spec.name);
         }
-        self.keep_location(Spec { name: name.into(), path, id, pool: None }).await
+        self.keep_location(Spec { name: name.into(), path, id, pool: None, safe_writes: Default::default() }).await
     }
 
     async fn keep_location(&self, spec: Spec) -> Result<()> {
@@ -839,8 +870,42 @@ impl Manager {
         Ok(())
     }
 
+    // Nobody may change the list while it is written down.
+    #[allow(clippy::readonly_write_lock)]
+    pub fn set_safe_writes(&self, name: &str, answer: SafeWrites) -> Result<()> {
+        let site = self.storage.site(Some(name)).map_err(|e| Error::not_found(e.message))?;
+        let sites = self.storage.sites.write().unwrap();
+        let before = std::mem::replace(&mut *site.safe_writes.lock().unwrap(), answer);
+        if let Err(e) = self.save_locations(&sites) {
+            *site.safe_writes.lock().unwrap() = before;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Back in the list as it was, although its drive does not answer.
+    pub(super) fn return_location(&self, site: Arc<Site>) -> Result<()> {
+        let mut sites = self.storage.sites.write().unwrap();
+        let mut new = sites.clone();
+        new.push(site);
+        self.save_locations(&new)?;
+        *sites = new;
+        Ok(())
+    }
+
+    /// Lets go of the folder for a moment. The next look takes it again.
+    pub(super) async fn unhand(&self, site: Arc<Site>) {
+        site.unlock().await;
+    }
+
     /// Every location with its space, its disks and what is wrong with it.
     pub async fn storage(&self) -> Vec<Value> {
+        let mut all = self.storage_as_found().await;
+        self.name_shares(&mut all).await;
+        all
+    }
+
+    async fn storage_as_found(&self) -> Vec<Value> {
         let vms: Vec<Vm> = self.entries().iter().map(|e| e.vm()).collect();
         let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         join_all(self.storage.sites().iter().map(|site| self.describe_site(site, &vms, &mounts))).await
@@ -862,8 +927,12 @@ impl Manager {
         let (kind, options) = mount_of(mounts, &site.spec.path).filter(|_| site.spec.pool.is_none()).unzip();
         let mut out = json!({
             "name": site.name(), "path": site.spec.path, "kind": kind, "ready": seen.is_ok(), "disks": disks.len(), "machines": machines,
-            "promised": promised, "problem": Value::Null, "warnings": [], "free": Value::Null, "total": Value::Null, "written": Value::Null, "missing_space": 0,
+            "promised": promised, "safe_writes": Value::Null, "share": Value::Null, "problem": Value::Null, "warnings": [], "free": Value::Null, "total": Value::Null, "written": Value::Null, "missing_space": 0,
         });
+        let nfs = site.name().is_some() && kind.as_ref().is_some_and(|k| k.starts_with("nfs"));
+        if nfs || site.name().is_some() && kind.as_ref().is_some_and(|k| ["cifs", "smb3"].contains(&k.as_str())) {
+            out["safe_writes"] = json!(*site.safe_writes.lock().unwrap());
+        }
         if let Some(pool) = &site.spec.pool {
             (out["pool"], out["path"], out["kind"]) = (json!(pool.name), json!(pool.of), json!(pool.kind));
         }
@@ -887,6 +956,9 @@ impl Manager {
         }
         if site.loose.load(Ordering::Relaxed) || kind.zip(options).is_some_and(|(k, o)| private_locks(&k, &o)) {
             warnings.push("It is mounted without locks that other computers can see, so nothing stops two of them from using the same disk at once. Mount it without nolock".into());
+        }
+        if nfs {
+            warnings.extend(site.safe_writes.lock().unwrap().warning().map(String::from));
         }
         (out["free"], out["total"], out["written"], out["missing_space"], out["warnings"]) = (json!(space.free), json!(space.total), json!(written), json!(short), json!(warnings));
         if site.spec.pool.is_some() {
@@ -926,7 +998,7 @@ impl Manager {
     }
 }
 
-fn check_name(name: &str) -> Result<()> {
+pub(super) fn check_name(name: &str) -> Result<()> {
     if !is_safe_name(name, 32) {
         return Err(Error::bad("Invalid name: up to 32 letters, digits, '.', '-' or '_', starting with a letter or digit"));
     }

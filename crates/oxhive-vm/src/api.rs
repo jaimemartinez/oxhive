@@ -9,7 +9,7 @@ use crate::auth::{Auth, Login, SESSION_SECS, Second};
 use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
-use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
+use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
@@ -123,6 +123,7 @@ pub fn router(app: App) -> Router {
         .route("/storage", get(users_api::storage).post(add_location))
         .route("/storage/pools", get(async |State(a): State<App>| a.manager.pools().await.map(Json)))
         .route("/storage/{name}", delete(remove_location))
+        .route("/storage/{name}/safe-writes", put(set_safe_writes))
         .route("/storage/{name}/unused/{volume}", delete(delete_unused))
         .route("/vms/{id}/snapshots", get(list_snapshots).post(create_snapshot))
         .route("/vms/{id}/snapshots/{name}", delete(delete_snapshot))
@@ -228,6 +229,7 @@ pub fn router(app: App) -> Router {
         .merge(ha_api::bridge())
         .merge(crate::care::bridge())
         .merge(crate::downloads::bridge())
+        .merge(crate::manager::shares::bridge())
         .merge(crate::logs::bridge())
         .merge(crate::updates::bridge())
         .merge(crate::vpn_api::bridge())
@@ -1090,6 +1092,16 @@ async fn add_location(State(app): State<App>, Json(b): Json<NewLocation>) -> Acc
 async fn remove_location(State(app): State<App>, Path(name): Path<String>) -> Accepted {
     let action = format!("remove storage location {}", name.escape_debug());
     app.run(&action, None, |m| async move { m.remove_location(&name).await })
+}
+
+#[derive(Deserialize)]
+struct SafeWritesAnswer {
+    answer: SafeWrites,
+}
+
+async fn set_safe_writes(State(app): State<App>, Path(name): Path<String>, Json(b): Json<SafeWritesAnswer>) -> Result<StatusCode> {
+    app.manager.set_safe_writes(&name, b.answer)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete_unused(State(app): State<App>, Path((name, volume)): Path<(String, String)>) -> Accepted {

@@ -3,7 +3,9 @@
 # never in the system where it runs. Needs KVM, genisoimage, a cloud image with systemd (Debian or Ubuntu), and
 # the programs already built with the example `sign` of oxhive-update.
 #
-#   packaging/trial/run.sh --image FILE --bin-dir DIR --work DIR [--cuts "0.3 0.8 1.5 ..."]
+#   packaging/trial/run.sh --image FILE --bin-dir DIR --work DIR [--cuts "0.3 0.8 1.5 ..."] [--before DEB]
+#
+# With --before, the version that is updated is that package: what is new since then has to start, and to leave if it goes back.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # In seconds since it was asked for; with r, since it was written down that it began.
@@ -14,6 +16,7 @@ while [ $# -gt 0 ]; do
         --bin-dir) bin=$(realpath "$2") ;;
         --work) work=$(realpath -m "$2") ;;
         --cuts) cuts=$2 ;;
+        --before) before=$(realpath "$2") ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift 2
@@ -26,6 +29,12 @@ export PATH="$PATH:/usr/sbin:/sbin"
 # They are thrown away: fast is better than small.
 export DPKG_DEB_COMPRESSOR_TYPE=gzip DPKG_DEB_COMPRESSOR_LEVEL=1
 for v in 0.0.9 0.1.0 0.1.1; do build "$bin" "$v"; done
+if [ -n "${before:-}" ]; then
+    dpkg-deb -R "$before" other
+    sed -i 's/^Version:.*/Version: 0.1.0/' other/DEBIAN/control
+    dpkg-deb --root-owner-group --build other iso/oxhive_0.1.0_amd64.deb >/dev/null
+    rm -rf other
+fi
 # One whose alerts do not start, and one with another format of the data.
 cp -a "$bin"/oxhive* bad/ 2>/dev/null || true
 cp /bin/false bad/oxhive-watch

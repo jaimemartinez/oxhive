@@ -53,6 +53,7 @@ mod replicas;
 mod second_copy;
 mod sites;
 mod security;
+pub(crate) mod shares;
 mod shared_copy;
 pub mod shared;
 mod snap_rule;
@@ -71,7 +72,7 @@ pub use migrate::{Disks, Trip};
 pub use files::{Download, this_is_the_program};
 pub use retain::{OwnRule, Policy};
 pub use snap_rule::SnapshotRule;
-pub use storage::free_space;
+pub use storage::{SafeWrites, free_space};
 pub(crate) use storage::{aside as apart, is_volume, normal, sync_folder};
 pub use template::NewClone;
 pub(crate) use template::backing;
@@ -326,6 +327,7 @@ pub struct Manager {
     usage: Mutex<Usage>,
     autostart: Mutex<autostart::Queue>,
     storage: storage::Storage,
+    drives: shares::Socket,
     pub nodes: Nodes,
     moves: Mutex<BTreeMap<String, Arc<migrate::Move>>>,
     ports: ports::Ports,
@@ -504,6 +506,7 @@ impl Manager {
             shares: Default::default(),
             care: Default::default(),
             downloads,
+            drives: Default::default(),
             rollouts: Default::default(),
         });
         if let Err(e) = m.finish_handing() {
