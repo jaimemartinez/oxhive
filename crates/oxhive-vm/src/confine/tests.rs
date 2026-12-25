@@ -295,25 +295,6 @@ async fn network_interfaces_are_handed_over() {
     child.kill().await.unwrap();
 }
 
-/// A signal, a file that is not whole, a system that refuses it: it cannot say why, but we can.
-#[tokio::test]
-async fn a_launcher_that_ends_before_it_answers_leaves_how() {
-    for (script, how) in [
-        ("sleep 0.3; echo broken >&2; kill -BUS $$", vec!["before it answered", "signal: 7", "broken"]),
-        ("cat; kill -BUS $$", vec!["before it answered", "signal: 7"]),
-        ("exit 3", vec!["before it answered", "exit status: 3"]),
-    ] {
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        let child = {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", script]).stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
-            cmd.spawn().unwrap()
-        };
-        let e = format!("{:#}", launched(child, ours, b"an order").await.err().unwrap());
-        assert!(how.iter().all(|h| e.contains(h)) && !e.contains("os error"), "{e}");
-    }
-}
-
 #[tokio::test]
 #[ignore = "only measures"]
 async fn what_it_costs() {

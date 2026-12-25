@@ -188,35 +188,11 @@ repository as in a folder, always encrypted here before it leaves, and the passp
 | The stolen server deletes its copies too | A place in another Oxhive server can be given with a key that only adds: it neither deletes nor replaces a backup. What the key can really do is tried when it is set, and the page shows what was seen |
 | A cut in the middle leaves half a copy that looks whole | The record goes last. What had arrived is used when it goes on |
 | Two servers clean and write at once, without locks in the storage | Each one leaves a mark that says what it does and renews it. One that cannot renew it stops long before the others take it for dead |
-| The copies take the whole connection | A limit in MiB per second, for each direction. The headers of the requests count, and small pieces go many at once so that a slow answer does not become the limit |
-| The program ends in the middle, on either side | What had arrived whole is used, also what arrived without its answer coming back. At most the 8 MiB on their way go again. What was arriving is deleted when the other server starts again |
-| Something changes on the way, without HTTPS | The other side refuses it and it is sent again. What is read is read twice before saying that it is damaged |
+| The copies take the whole connection | A limit in KiB per second, for both directions |
 
 To use another Oxhive server, its administrator chooses **Keep the copies of another server** and
 gives the code that appears to the first one, which pastes it. The server that keeps them cannot
 read them.
-
-Encrypting costs between 3 and 4 seconds of one processor for each GiB that is stored, and about 1
-when it is read back. That is from four runs of 1 GiB on a computer busy with other things. With all
-of it in memory, limits of 8, 40 and 100 MiB per second were reached in both directions, and none was
-exceeded by more than 1 %. On the drive of that computer the way there stayed below those of 40 and
-100, at 20 to 37 and 23 to 57: there the drive that writes the copy is the limit.
-
-On a slow line, or one that is cut:
-
-- A backup goes in pieces of up to 1 MiB, with up to 8 MiB on their way at once. Each piece has five
-  minutes, with all its tries. The pieces share the line, so it has to carry about 30 KiB per second;
-  the limit cannot be set under 128 KiB per second, which leaves a margin.
-- A piece that fails is sent again by itself, however long it had been going well until then. Only
-  when it has failed at least three times and for about 45 seconds is the copy given up.
-- What had arrived stays there. The next try is an hour later at most, or after the next backup, and
-  goes on from there.
-- If the storage refuses something, its reason is given, also when it answers and hangs up without
-  waiting for the whole piece. A storage that cannot say for a moment who may come in, such as
-  another Oxhive server whose list of keys cannot be read, is asked again and not taken for a refusal.
-
-This was tried with cuts on purpose on one machine and with 100 ms of delay each way, not on a real
-slow line. The 30 KiB per second are a calculation, not a measure.
 
 What it does not solve:
 
@@ -224,39 +200,6 @@ What it does not solve:
 - A lock of the whole bucket (object lock) stops what is written from being deleted. Data that a
   later backup uses again is not protected for longer, so its date must have room to spare.
 - There is one second place, not several.
-
-### What a storage has to know how to do
-
-| | Needed | Without it |
-|---|---|---|
-| Signature version 4, the bucket in the path of the address, one-piece `PUT`, `GET`, `HEAD`, `ListObjectsV2` | Yes | It does not work |
-| A list that shows at once what was just written and deleted | Yes. It is tried when the place is set | It is refused |
-| `DELETE` | No. It is tried, and the page says whether the key can | Old copies pile up. If it cannot delete, neither can whoever steals the key |
-| Write only what is not there (`If-None-Match: *`) | No | Before writing a name it is looked for, and a new repository is read back. The names of the backups are random, so two servers do not choose the same one. Pieces have the name of their contents: replacing one leaves the same data |
-| Versions of each object | No | With versions, what is deleted still takes space until the storage forgets the old ones: give the bucket a rule for that, or the figure of what was freed is not true there |
-| A lock of the bucket (object lock) with a default time | No | It is one more protection. Each object goes with its SHA-256, which those buckets ask for |
-
-A piece that does not arrive is sent again, for some minutes. The task of the copy says at the end how many
-needed it: with many, the storage or the network to it is what makes the copies slow.
-
-SeaweedFS, Garage and MinIO (built from its latest source) were tried on throwaway servers: a
-backup is sent, read back, deleted and cleaned. **No provider on the internet was tried**, Amazon
-included, nor these three with a real network in between. The table also says what their makers and
-their users tell, which we have not checked point by point:
-
-| | Conditional writes | Deleting | Versions and lock |
-|---|---|---|---|
-| Amazon S3 | Yes, and a 409 that means "again" | By key and by policy | Both |
-| MinIO | Yes. Some versions answer 404 when there is nothing: it is taken for a storage that has none | By key and by policy | Both |
-| SeaweedFS | Yes in recent versions | By key | Both, with corrections still arriving |
-| Garage | **No: it ignores the condition and replaces without a word** | With the right to write, for everything: there is no key that only adds | Neither |
-| Another Oxhive server | Yes | A key may only add | No versions. A key that only adds replaces no backup |
-
-200 MiB, with no network in between: SeaweedFS took them in 0.66 s and gave them back in 0.19, MinIO
-in 0.73 and 0.25, and Garage in 1.55 and 0.94. After deleting the backup, the three freed all of it.
-
-A stolen key can delete everything in Garage. Use another place against that, or another Oxhive
-server with a key that only adds.
 
 ## Only what changed
 
@@ -348,6 +291,4 @@ delete the machine there and **give it back**: the first one can start it with w
 - Restoring over a machine, and starting from a backup, with a Windows or a Linux that somebody
   uses. The tests check the disks byte by byte, not that a system goes on well.
 - The clean room with real ransomware. Its limits come from reasoning and from made-up disks.
-- The second copy on a real network drive, and at a storage provider on the internet.
-- Two sites with a real line between them. The tests cut and delay the connection between two servers
-  of the same machine.
+- The second copy on a real network drive.

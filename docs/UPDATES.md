@@ -27,10 +27,6 @@ root, in `crates/oxhive-update`.
    go first, the one that has the machines goes after the other modules, and the supervisor goes last.
 5. **All of them are watched for 20 seconds.** If none restarts, it is done.
 
-A service that the version before did not have is started by the package itself, unless its unit comes disabled. One that somebody
-stopped or disabled stays so. If the version before comes back, that service is stopped before its file goes, and it counts as new the
-next time. The package writes down in `/var/lib/oxhive-update/new-units` which version did not have each one.
-
 With the first thing that fails, the files of the version before are put back and the modules that had changed
 change back in the same way. If that does not work either, it stops there, says both reasons, and
 asks for a person: the machines go on running.
@@ -76,54 +72,6 @@ read what the new one writes.
 | A lower one | It is refused: it would not understand the data |
 
 This is a promise of whoever makes the package. Nothing checks it when it is installed.
-
-### The replicated disks
-
-Only some nodes have them, so their format does not count in `Oxhive-Data`. The format is 1. A later version that
-changes it has to write the new number in `/var/lib/oxhive/store/data-format` before it changes anything; without that
-file it is 1. The package says in `Oxhive-Store-Data` the newest one that it reads (1 if it says nothing). A version that
-does not read the one of the node is not installed: not by itself after a failure, not after a power cut, not from the
-page. It is looked at when it is going to be done, because it can change at any time. If the file cannot be read, there
-is no return either.
-
-During an update it is the version before that decides, so one from before this field does not look at it. An older
-package installed by hand with `dpkg` is not stopped by this either.
-
-### A machine that a version cannot read
-
-The configuration of a machine may have a setting that an earlier version does not know: it is not in every
-machine, so it does not change the number. The package says in `Oxhive-Machines` which settings and values its version
-understands (the program writes that list itself, from the code that reads them), and the page tells, before
-going back, which machines the earlier version would not read. Versions without that field cannot be known about, and
-the page says so. **They do not open their page at all if they meet such a machine**, though the machines go on running;
-it is cured by installing the newer version again.
-
-From the first version with that field on, only that machine waits, and it is shown with its reason and what can be
-done. Meanwhile:
-
-- Its number is not used again, and nothing in its folder is changed, deleted or cleaned.
-- If it runs, it goes on running. It can be shut down or switched off, but not started again.
-- Its automatic start and its backups fail with the reason, so that they are not missed in silence.
-- High availability neither starts it here or elsewhere nor takes it for one that is gone. Its guard goes on being extended.
-- Its disks count as in use. If it cannot be known which ones they are, no volume of a storage location is
-  deleted, no location removed and no template deleted until it is.
-
-Its files are looked at again every few seconds, and once they can be read it comes back by itself.
-
-### What the server reads when it starts
-
-| File | If it cannot be read |
-|---|---|
-| `vms/ID/config.json`, `swap.json`, `before/`, `runtime.json`; `protected/ID.json` | That machine waits, as above |
-| `moves/*.json` | The machine of that migration waits, and the other node gets no answer about it. After repairing it, the server has to be started again. If not even the number of the machine can be known, the server does not start: it could be running on the other node |
-| `leftovers.json` | It is put aside, and disks that were left over have to be deleted by hand |
-| `tasks.jsonl`, `tasks.next`, `tasks.open` | The lines that can be read stay. Numbers go on from the clock, so that none is given twice |
-| `users.json`, `admin.hash`, passkeys | The server does not start: it would not know who may come in |
-| `server-id.json`, `locations.json`, `shared.json`, `nodes.json`, `node.pem` | The server does not start: it would not know which disks are its own, nor which nodes it trusts |
-
-In the last two rows the message names the file. They are written whole or not at all. Fields that are not
-known do not matter there, except in `users.json`: what is not understood could be a limit of what somebody may do. So a
-version that writes a new field in that file has to raise `Oxhive-Data`.
 
 ## Who can do it
 

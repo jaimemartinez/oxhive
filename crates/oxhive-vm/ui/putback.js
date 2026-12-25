@@ -1,14 +1,13 @@
 // A backup restored over its own machine, and the decision that comes after it.
 
 import { api, ask, attempt, btn, date, h, openDialog, pct, plural, run } from "./lib.js";
-import { diskNumber } from "./change.js";
 import { can } from "./users.js";
 import { meter } from "./widgets.js";
 
 export function putBack(b, vm) {
   const off = vm.status === "stopped";
   const all = h("input", { type: "radio", name: "what", value: "all", checked: true }), some = h("input", { type: "radio", name: "what", value: "some" });
-  const disks = vm.disks.map((d, i) => h("label", { class: "check" }, h("input", { type: "checkbox", name: "disk", value: diskNumber(vm, i), onchange: () => { some.checked = true; } }), h("span", {}, `Disk ${diskNumber(vm, i)}, ${d.size_gib} GiB`)));
+  const disks = vm.disks.map((d, i) => h("label", { class: "check" }, h("input", { type: "checkbox", name: "disk", value: i, onchange: () => { some.checked = true; } }), h("span", {}, `Disk ${i}, ${d.size_gib} GiB`)));
   openDialog(`Restore over ${vm.settings.name}`, [
     h("p", {}, `The machine goes back to ${date(b.created)}. It keeps its number, name, network, processors and memory.`),
     !off && h("p", { class: "error" }, "The machine is running. Shut it down first."),

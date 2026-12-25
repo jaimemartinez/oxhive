@@ -76,7 +76,7 @@ enum Cmd {
         #[arg(long, env = "OXHIVE_BACKUP_DIR")]
         backup_dir: Option<PathBuf>,
         /// Address where paired nodes can move machines to this one, or manage it if allowed, for example 0.0.0.0:8445
-        /// (default: what was chosen in the page, and until then machines can leave but not arrive)
+        /// (default: machines can leave but not arrive)
         #[arg(long, env = "OXHIVE_NODE_LISTEN")]
         node_listen: Option<SocketAddr>,
         /// File with the passphrase of the backups, outside their folder. The repository is then
@@ -101,12 +101,6 @@ enum Cmd {
         /// Where oxhive-volumes serves the VM manager, for disks on LVM or ZFS volumes
         #[arg(long, env = "OXHIVE_VOLUMES", default_value = "/run/oxhive-volumes/vm.sock")]
         volumes: PathBuf,
-        /// Where oxhive-shares serves the VM manager: connecting network drives
-        #[arg(long, env = "OXHIVE_SHARES", default_value = "/run/oxhive-shares/vm.sock")]
-        shares: PathBuf,
-        /// Where oxhive-folders serves the VM manager, for folders of the node inside the machines
-        #[arg(long, env = "OXHIVE_FOLDERS", default_value = "/run/oxhive-folders/vm.sock")]
-        folders: PathBuf,
         /// Where oxhive-node serves the VM manager: the health of the drives and the messages of the services
         #[arg(long, env = "OXHIVE_NODE_SERVICE", default_value = "/run/oxhive-node/vm.sock")]
         node_service: PathBuf,
@@ -161,9 +155,6 @@ enum Cmd {
     /// Takes the limits off the disks of a machine when standard input closes
     #[command(hide = true)]
     ReleaseDisks { qmp: String },
-    /// Write what this version understands in the configuration of a machine, for its package
-    #[command(hide = true)]
-    Understands,
     /// Look at the audit log, also while the server runs
     Audit {
         #[command(subcommand)]
@@ -284,11 +275,7 @@ async fn serve(cli: Cli) -> Result<()> {
     if let Cmd::ReleaseDisks { qmp } = &cli.command {
         return manager::stand_guard(qmp).await;
     }
-    // They need no data folder.
-    if let Cmd::Understands = cli.command {
-        println!("{}", manager::unread::understood().into_iter().collect::<Vec<_>>().join(" "));
-        return Ok(());
-    }
+    // It needs no data folder.
     if let Cmd::HashPassword = cli.command {
         eprintln!("Password (it will be visible as you type):");
         let mut p = String::new();
@@ -309,7 +296,7 @@ async fn serve(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Cmd::ReadFiles { .. } | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } | Cmd::HashPassword | Cmd::Understands => unreachable!("done before"),
+        Cmd::ReadFiles { .. } | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } | Cmd::HashPassword => unreachable!("done before"),
         Cmd::LeaveWithNode { each, all, now } => {
             if !now && !node_is_leaving().await {
                 return Ok(());
@@ -343,7 +330,7 @@ async fn serve(cli: Cli) -> Result<()> {
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, shares, folders, node_service, update_service, boxes, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, node_service, update_service, boxes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             let authority = https_acme.map(|a| tls::acme::Authority::new(&a, https_acme_agree, https_acme_mail, https_acme_ca.as_deref(), https_acme_http, &https_name)).transpose()?;
@@ -364,8 +351,6 @@ async fn serve(cli: Cli) -> Result<()> {
                 Err(_) => Net::Socket(net.into()),
             });
             manager.use_volumes(volumes);
-            manager.use_shares(shares);
-            manager.use_folders(folders);
             manager.use_node_service(node_service);
             manager.use_update_service(update_service);
             manager.use_boxes(boxes);
@@ -383,14 +368,10 @@ async fn serve(cli: Cli) -> Result<()> {
             tokio::spawn(manager.clone().follow_guests());
             tokio::spawn(manager.clone().follow_shared());
             tokio::spawn(manager.clone().follow_usage());
-            manager.share_node();
-            tokio::spawn(manager.clone().follow_shares());
             tokio::spawn(manager.clone().follow_boxes(tasks.clone()));
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
-            tokio::spawn(manager.clone().schedule_snapshots(tasks.clone()));
             tokio::spawn(manager.clone().follow_arrivals());
             let watch = tokio::spawn(manager.clone().watch_storage());
-            manager.follow_downloads(&tasks);
             tokio::spawn(manager.clone().follow_drives());
             tokio::spawn(manager.clone().keep_copies(tasks.clone()));
             tokio::spawn(manager.clone().keep_replicas());
@@ -409,7 +390,6 @@ async fn serve(cli: Cli) -> Result<()> {
             let auth = Arc::new(auth);
             tokio::spawn(auth.clone().follow_directory(audit.clone()));
             let parts = api::App { manager: manager.clone(), tasks: tasks.clone(), auth, modules: Arc::new(modules) };
-            tokio::spawn(oxhive_vm::vpn_api::keep(parts.clone()));
             let app = api::router(parts.clone());
             let secure = https.map(|addr| {
                 let mut names = https_name;
@@ -428,8 +408,6 @@ async fn serve(cli: Cli) -> Result<()> {
             if let Some(address) = node_listen {
                 let l = tokio::net::TcpListener::bind(address).await.with_context(|| format!("could not listen at {address} for other nodes"))?;
                 tokio::spawn(manager.clone().serve_nodes(l, tasks.clone()));
-            } else {
-                manager.reopen_to_nodes(tasks.clone()).await;
             }
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let secure = secure.map(|(addr, certs)| tokio::spawn(tls::serve(addr, certs, app.clone(), stopped.clone())));

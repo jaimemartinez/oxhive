@@ -198,51 +198,6 @@ fn desired() -> Desired {
     .unwrap()
 }
 
-/// Everything that is read of each interface, beside what `ip` says of the same ones.
-#[test]
-#[ignore = "needs Linux, root, iproute2 and nftables"]
-fn interfaces_are_read_as_they_are() {
-    let lab = Lab::new();
-    lab.cable(("a", "card0"), ("b", "card0"));
-    lab.cable(("a", "card1"), ("a", "card2"));
-    for c in [
-        "link set card0 mtu 1400 alias mine", "link add sw0 type bridge", "link add v5 link card1 type vlan id 5",
-        "link add x0 type vxlan id 100 local 192.0.2.1 dstport 14789 nolearning", "link add g0 type geneve id 77 remote 2001:db8::7 dstport 14791",
-        "link set x0 master sw0", "link set g0 master sw0", "link set g0 type bridge_slave isolated on", "link set x0 up",
-        "link add bo0 type bond mode active-backup", "link set card2 down", "link set card2 master bo0", "link set bo0 type bond primary card2",
-        "link add bo1 type bond mode 802.3ad", "link add bo2 type bond mode balance-rr",
-    ] {
-        lab.ip("a", c);
-    }
-    let there = std::fs::File::open(format!("/run/netns/{}", lab.ns("a"))).unwrap();
-    let ours = std::thread::spawn(move || {
-        rustix::thread::move_into_link_name_space(std::os::fd::AsFd::as_fd(&there), Some(rustix::thread::LinkNameSpaceType::Network)).unwrap();
-        oxhive_net::links::read().unwrap()
-    });
-    let ours = ours.join().unwrap();
-    let theirs: serde_json::Value = serde_json::from_str(&lab.ip("a", "-j link show")).unwrap();
-    assert_eq!(ours.as_array().unwrap().len(), theirs.as_array().unwrap().len(), "{ours}");
-    for (o, t) in ours.as_array().unwrap().iter().zip(theirs.as_array().unwrap()) {
-        for k in ["ifindex", "ifname", "mtu", "link", "master"] {
-            assert_eq!(o[k], t[k], "{k} of {o}, and ip says {t}");
-        }
-        assert_eq!(o["link_type"] == "ether", t["link_type"] == "ether", "{o}, and ip says {t}");
-        for f in ["UP", "LOWER_UP"] {
-            let has = |l: &serde_json::Value| l["flags"].as_array().unwrap().iter().any(|x| x == f);
-            assert_eq!(has(o), has(t), "{f} of {o}, and ip says {t}");
-        }
-    }
-    let of = |name: &str| ours.as_array().unwrap().iter().find(|l| l["ifname"] == name).unwrap().clone();
-    let info = |name: &str| of(name)["linkinfo"].clone();
-    assert_eq!(of("card0")["ifalias"], "mine");
-    assert_eq!(info("v5"), serde_json::json!({ "info_kind": "vlan", "info_data": { "id": 5 } }));
-    assert_eq!(info("x0"), serde_json::json!({ "info_kind": "vxlan", "info_data": { "id": 100, "local": "192.0.2.1", "port": 14789 }, "info_slave_data": { "isolated": false } }));
-    assert_eq!(info("g0"), serde_json::json!({ "info_kind": "geneve", "info_data": { "id": 77, "remote6": "2001:db8::7", "port": 14791 }, "info_slave_data": { "isolated": true } }));
-    assert_eq!(info("bo0")["info_data"], serde_json::json!({ "mode": "active-backup", "primary": "card2" }));
-    assert_eq!(info("bo1")["info_data"]["mode"], "802.3ad");
-    assert_eq!(info("bo2")["info_data"]["mode"], "other");
-}
-
 #[test]
 #[ignore = "needs Linux, root, iproute2 and nftables"]
 fn real_connectivity_and_blocking() {

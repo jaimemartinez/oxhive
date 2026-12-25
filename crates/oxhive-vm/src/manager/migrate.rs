@@ -16,7 +16,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context as Cx, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinSet;
 
 mod pact;
@@ -173,8 +173,6 @@ struct Arrival {
     helper: tokio::sync::Mutex<Option<Helper>>,
     disks: nbd::Address,
     memory: nbd::Address,
-    /// The state of its TPM that is on disk for certain.
-    tpm: Mutex<Option<Vec<u8>>>,
 }
 
 /// What the source says about the machine so that the target can judge.
@@ -221,22 +219,9 @@ struct Processor {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "ask", rename_all = "lowercase")]
 enum Ask {
-    /// Answered with what it understands of the machines of others. A node from before this closes
-    /// the connection.
-    Knows,
     Check { offer: Offer },
-    /// Whether it knows how to receive the state of a TPM.
-    Tpm,
-    /// Who it is for an NFS server.
-    Nfs,
-    /// Followed by `vars` bytes with the UEFI variables and `tpm` with the state of the TPM.
-    Prepare {
-        id: String,
-        offer: Offer,
-        vars: u64,
-        #[serde(default, skip_serializing_if = "is_zero")]
-        tpm: u64,
-    },
+    /// Followed by `vars` bytes with the UEFI variables.
+    Prepare { id: String, offer: Offer, vars: u64 },
     Ping,
     /// Puts on disk what has been copied so far. The last one closes the disks to the source.
     Flush { last: bool },
@@ -252,10 +237,6 @@ enum Ask {
     Back { id: String },
     Abort { id: String },
     Forget { id: String },
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -304,8 +285,6 @@ struct Terrain {
     reasons: Vec<String>,
     /// Why its disks have to be copied, if they could have stayed.
     why: Option<String>,
-    /// What could not be checked, and does not prevent it.
-    note: Option<String>,
     _proof: Option<stay::Proof>,
 }
 
@@ -455,13 +434,6 @@ fn plain(e: Error) -> anyhow::Error {
     anyhow::anyhow!(e.message)
 }
 
-/// The places of the devices are recorded, so that they are the same everywhere.
-const PORTS: &str = "ports";
-
-fn needs_ports(vm: &Vm) -> bool {
-    vm.shape.is_some() || vm.disks.iter().any(|d| d.seat.is_some()) || (0..vm.disks.len()).any(|i| vm.number(i) != i) || vm.settings.networks.iter().any(|c| c.seat.is_some())
-}
-
 fn without_places(vm: &mut Vm) {
     vm.disks.iter_mut().for_each(|d| d.place = None);
 }
@@ -566,7 +538,7 @@ fn is_known(name: &str) -> bool {
     let numbered = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)).is_some_and(|n| n.parse::<usize>().is_ok())
     };
-    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "seed.iso", "efi-vars.old.fd", "moving.json", "aside", "metrics.bin", "metrics.part", "tpm", "tpm.pid", "tpm.log", MARK, super::LARGEST].contains(&name)
+    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "seed.iso", "efi-vars.old.fd", "moving.json", "aside", "metrics.bin", "metrics.part", MARK, super::LARGEST].contains(&name)
         || name.ends_with(".sock")
         || name.ends_with(".tmp")
         || numbered("disk-", ".qcow2")
@@ -916,36 +888,18 @@ fn is_doubtful(dir: &Path, record: &Path, r: &Record) -> bool {
     !r.marked && !dir.join(MARK).exists() && !dir.join("runtime.json").exists() && when(&dir.join("config.json")).is_some_and(|t| when(record).is_none_or(|r| t <= r))
 }
 
-type Moves = BTreeMap<String, Arc<Move>>;
-
 /// Reads the records and finishes what does not need anybody else. Called before the machines are read.
-/// One that cannot be read only leaves its machine waiting.
-pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<(Moves, Vec<unread::Lost>)> {
+pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<BTreeMap<String, Arc<Move>>> {
     let folder = data.join("moves");
     std::fs::create_dir_all(&folder)?;
-    let (mut all, mut lost) = (BTreeMap::new(), vec![]);
+    let mut all = BTreeMap::new();
     for f in std::fs::read_dir(&folder)? {
         let path = f?.path();
         if path.extension().is_none_or(|x| x != "json") {
             continue;
         }
         let damaged = || format!("damaged record of a migration: {}", path.display());
-        let bytes = std::fs::read(&path).with_context(damaged)?;
-        let mut r: Record = match serde_json::from_slice(&bytes) {
-            Ok(r) => r,
-            Err(e) => {
-                // Without its number nobody knows which machine may be running on another node.
-                let v: Value = serde_json::from_slice(&bytes).with_context(damaged)?;
-                let vm: u32 = v["vm"]["id"].as_u64().and_then(|n| n.try_into().ok()).with_context(damaged)?;
-                let dir = data.join("vms").join(vm.to_string());
-                eprintln!("Warning: {e}: {}", damaged());
-                lost.push(unread::Lost {
-                    id: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), node: v["node"].as_str().map(String::from),
-                    vm: unread::guess(vm, &dir, Some(&v["vm"])).0, unread: unread::of_json(&path, &e, true).after("restart the service of Oxhive, which reads the migrations only when it starts"),
-                });
-                continue;
-            }
-        };
+        let mut r: Record = serde_json::from_slice(&std::fs::read(&path)?).with_context(damaged)?;
         let dir = data.join("vms").join(r.vm.id.to_string());
         // The number may be of another machine by now, or of this one after coming again.
         let clear = |r: &Record| {
@@ -1014,11 +968,11 @@ pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<(M
             // The disks are closed already, so nobody will connect to these addresses.
             let none = nbd::Address::Tcp(0);
             let entry = Entry::new(r.vm.clone(), r.runtime.clone());
-            *m.arrival.lock().unwrap() = Some(Arc::new(Arrival { entry, helper: Default::default(), disks: none.clone(), memory: none, tpm: Mutex::new(None) }));
+            *m.arrival.lock().unwrap() = Some(Arc::new(Arrival { entry, helper: Default::default(), disks: none.clone(), memory: none }));
         }
         all.insert(r.id, m);
     }
-    Ok((all, lost))
+    Ok(all)
 }
 
 /// Ties each unsettled move to its machine, so that nobody touches it until it is settled.
@@ -1145,9 +1099,6 @@ impl Manager {
         if let Some(m) = with.iter().find(|m| m.fences() && m.stage() != Gone || matches!(m.stage(), Arriving | Armed | Received | Owned) || self.unconfirmed(m)) {
             return Err(Error::conflict(format!("The migration of machine {} with that node is not settled", m.record().vm.id)));
         }
-        if let Some(l) = self.lost.iter().find(|l| l.node.as_deref().is_none_or(|n| n == fingerprint)) {
-            return Err(Error::conflict(format!("The record of the migration of machine {} with that node cannot be read, so it is not known whether it is settled", l.vm.id)));
-        }
         self.nodes.unpair(fingerprint)?;
         // On this side they are settled: only the other one was left to be told.
         Ok(with.iter().try_for_each(|m| self.drop_move(m))?)
@@ -1159,7 +1110,7 @@ impl Manager {
         let run = async |args: &[&str]| {
             let mut cmd = Program::qemu(&self.tools.of(arch), Default::default());
             cmd.args(args).kill_on_drop(true);
-            let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.map_err(|_| anyhow::anyhow!("QEMU does not answer"))??;
+            let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.context("QEMU does not answer")??;
             anyhow::Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         };
         let version = run(&["--version"]).await?;
@@ -1171,14 +1122,12 @@ impl Manager {
     }
 
     /// Describes the machine, with everything on this side that prevents moving it. Changes nothing.
-    async fn offer(&self, peer: &Peer, e: &Entry, stay: bool) -> Result<(Offer, Vec<String>)> {
+    async fn offer(&self, e: &Entry, stay: bool) -> Result<(Offer, Vec<String>)> {
         let (mut vm, dir) = (e.vm(), self.vm_dir(e.vm().id));
         let mut no = vec![];
         if self.has_disk_move(vm.id) {
             no.push("A disk of it is being moved to another storage location".into());
         }
-        no.extend(e.why_not_leave());
-        no.extend(self.require_none_given(vm.id).err().map(|e| e.message));
         if let Err(e) = e.require_arrived() {
             no.push(e.message);
         }
@@ -1189,19 +1138,12 @@ impl Manager {
         if let Err(linked) = self.require_unlinked(vm.id) {
             no.push(format!("{}, so they would stop working", linked.message));
         }
-        // Also if it is turned off now: its state is kept for when it is turned on again.
-        if vm.settings.tpm || tpm::state_path(&dir).exists() {
-            let mut link = self.nodes.connect(peer).await?;
-            if link.try_ask(&Ask::Tpm, Duration::from_secs(20)).await.is_err() {
-                no.push("It has a TPM, and the Oxhive of the other node is older and would lose its keys: update it".into());
-            }
-            if e.runtime().is_some() && vm.settings.tpm && !tpm::alive(&dir) {
-                no.push("The process of its TPM has stopped, and its keys cannot be taken from it: restart the machine first".into());
-            }
+        if vm.settings.tpm {
+            no.push("It has a TPM, and what the guest encrypts with it would be lost: a migration does not move it yet".into());
         }
         for f in std::fs::read_dir(&dir)? {
             let name = f?.file_name().to_string_lossy().into_owned();
-            if !is_known(&name) && !["before", "tpm-snapshots"].contains(&name.as_str()) {
+            if !is_known(&name) && name != "before" && !(vm.settings.tpm && name.starts_with("tpm")) {
                 no.push(format!("The folder of the machine contains {name}, which a migration does not know how to move"));
             }
         }
@@ -1209,14 +1151,14 @@ impl Manager {
         if e.runtime().is_some() {
             let all = e.qmp("query-block", None).await?;
             for i in 0..vm.disks.len() {
-                let b = all.as_array().and_then(|l| l.iter().find(|b| b["device"] == qemu::disk_name(&vm, i)));
+                let b = all.as_array().and_then(|l| l.iter().find(|b| b["device"] == format!("disk{i}")));
                 images.push(b.map(|b| b["inserted"]["image"].clone()).unwrap_or_default());
             }
         } else {
             for d in self.drives(&vm).await? {
                 // Nobody could cancel this yet, and it has the turn of the machine.
                 let look = qemu::img(&self.tools, ["info".as_ref(), "--output=json".as_ref(), d.path.as_os_str()]);
-                let out = tokio::time::timeout(LOOK, look).await.map_err(|_| anyhow::anyhow!("{} does not answer", d.path.display()))??;
+                let out = tokio::time::timeout(LOOK, look).await.with_context(|| format!("{} does not answer", d.path.display()))??;
                 images.push(serde_json::from_str(&out)?);
             }
         }
@@ -1241,8 +1183,6 @@ impl Manager {
         if !names.is_empty() && offer.stays.is_none() {
             let names = names.into_iter().collect::<Vec<_>>().join(", ");
             no.push(format!("It has snapshots, which would be lost: {names}. Delete them first"));
-        } else if !names.is_empty() && dir.join("tpm-snapshots").exists() {
-            no.push("Its snapshots keep the state that its TPM had, which does not move with them: delete them first".into());
         }
         if let Some(iso) = &offer.vm.settings.iso {
             offer.iso = std::fs::metadata(self.iso_dir().join(iso)).ok().map(|m| m.len());
@@ -1422,14 +1362,14 @@ impl Manager {
         let Ok(_op) = e.op.try_lock() else {
             return Ok(json!({ "live": e.runtime().is_some(), "reasons": ["Another operation on this machine is under way"] }));
         };
-        let Terrain { offer, mut reasons, why, note, .. } = self.survey(&e, &peer, location, disks).await?;
+        let Terrain { offer, mut reasons, why, .. } = self.survey(&e, &peer, location, disks).await?;
         if let Err(busy) = e.require_idle() {
             reasons.insert(0, busy.message);
         }
         let live = offer.live.as_ref().is_some_and(|l| l.running);
         let stay = offer.stays.as_ref().map(|s| s.keys().collect::<Vec<_>>());
         let used = if stay.is_some() { 0 } else { offer.used };
-        Ok(json!({ "live": live, "used": used, "stay": stay, "why_copied": why, "note": note, "pause_ms": SHORT, "reasons": reasons }))
+        Ok(json!({ "live": live, "used": used, "stay": stay, "why_copied": why, "pause_ms": SHORT, "reasons": reasons }))
     }
 
     /// Asks both sides, first without copying the disks if nobody chose. It only copies them by itself if
@@ -1439,19 +1379,12 @@ impl Manager {
             return Err(Error::bad("The disks either stay where they are or go to a location of the other node"));
         }
         let both = async |stay: bool| {
-            let (mut offer, mut reasons) = self.offer(peer, e, stay).await?;
+            let (mut offer, mut reasons) = self.offer(e, stay).await?;
             offer.location = location.clone();
             let proof = match self.prove(&mut offer).await {
                 Ok(p) => p,
                 Err(e) => { reasons.push(e.message); None }
             };
-            let mut note = None;
-            if offer.stays.is_some() {
-                match self.apart_on_nfs(peer, &offer.vm).await {
-                    Ok(n) => note = n,
-                    Err(e) => reasons.push(e.message),
-                }
-            }
             // Only what was asked for without its disks is told as such.
             if !stay || offer.stays.is_some() {
                 match self.objections_of(peer, offer.clone()).await {
@@ -1459,7 +1392,7 @@ impl Manager {
                     Err(e) => reasons.push(format!("{e:#}")),
                 }
             }
-            Ok::<_, Error>(Terrain { offer, reasons, why: None, note, _proof: proof })
+            Ok::<_, Error>(Terrain { offer, reasons, why: None, _proof: proof })
         };
         if disks == Some(Disks::Copy) || location.is_some() {
             return both(false).await;
@@ -1483,19 +1416,10 @@ impl Manager {
         if !cut.is_empty() {
             return Ok(cut);
         }
-        if needs_ports(&offer.vm) {
-            let mut link = self.nodes.connect(peer).await?;
-            let known = link.try_ask(&Ask::Knows, Duration::from_secs(20)).await;
-            if !known.is_ok_and(|k| k.is_ok_and(|k| k.as_array().is_some_and(|l| l.iter().any(|x| x == PORTS)))) {
-                // A connection that failed for another reason says so by itself.
-                self.nodes.connect(peer).await?;
-                return Ok(vec!["It has an older version of Oxhive, which would build the machine in another way: update it first".into()]);
-            }
-        }
         let mut link = self.nodes.connect(peer).await?;
         let r = link.try_ask(&Ask::Check { offer: offer.clone() }, Duration::from_secs(60)).await;
-        if r.is_err() && let Some(what) = self.unknown_there(peer, offer).await {
-            return Ok(vec![format!("Its Oxhive is older and does not know {what}: update it, or take that from the settings of the machine")]);
+        if r.is_err() && self.is_older(peer, offer).await {
+            return Ok(vec!["Its Oxhive is older and does not know machines for Windows: update it, or take that from the settings of the machine".into()]);
         }
         let r = r.with_context(|| format!("{} did not accept the connection: is this node paired there too?", peer.name))?;
         Ok(serde_json::from_value(r.map_err(|e| anyhow::anyhow!(e))?)?)
@@ -1503,23 +1427,16 @@ impl Manager {
 
     /// One that does not understand a question closes without a word. It is asked again without
     /// what is new in it.
-    async fn unknown_there(&self, peer: &Peer, mut offer: Offer) -> Option<String> {
+    async fn is_older(&self, peer: &Peer, mut offer: Offer) -> bool {
         let whole = offer.clone();
-        let (mut windows, mut limits, mut folders) = (false, false, false);
-        for s in std::iter::once(&mut offer.vm.settings).chain(offer.vm.next.as_mut()) {
-            windows |= !std::mem::take(&mut s.system).is_other();
-            limits |= s.resources.take().is_some();
-            folders |= s.folders.take().is_some();
+        let every = std::iter::once(&mut offer.vm.settings).chain(offer.vm.next.as_mut());
+        if every.map(|s| std::mem::take(&mut s.system)).filter(|s| !s.is_other()).count() == 0 {
+            return false;
         }
-        let new: Vec<_> = [(windows, "machines for Windows"), (limits, "priorities nor limits"), (folders, "folders of the node")].into_iter().filter(|n| n.0).map(|n| n.1).collect();
-        if new.is_empty() {
-            return None;
-        }
-        let mut link = self.nodes.connect(peer).await.ok()?;
+        let Ok(mut link) = self.nodes.connect(peer).await else { return false };
         let limit = Duration::from_secs(60);
         // The whole question once more: it may have been the network.
-        let older = link.try_ask(&Ask::Check { offer }, limit).await.is_ok() && link.try_ask(&Ask::Check { offer: whole }, limit).await.is_err();
-        older.then(|| new.join(", nor "))
+        link.try_ask(&Ask::Check { offer }, limit).await.is_ok() && link.try_ask(&Ask::Check { offer: whole }, limit).await.is_err()
     }
 
     // ---- Source ----
@@ -1620,18 +1537,11 @@ impl Manager {
         m.phase("preparing", 0, 0);
         let mut link = self.nodes.connect(peer).await?;
         let vars = if offer.uefi.is_some_and(|(_, vars)| vars.is_some()) { std::fs::read(qemu::vars_path(&dir))? } else { vec![] };
-        if !r.live {
-            tpm::settle(&dir).await;
-        }
-        // Of a running one, what it has now; its QEMU sends the rest at the end.
-        let keys = tpm::read(&dir)?.unwrap_or_default();
-        ensure!(keys.len() as u64 <= tpm::LARGEST, "The state of its TPM is too large to be one");
         let sent = async {
-            link.send(&Ask::Prepare { id: r.id.clone(), offer, vars: vars.len() as u64, tpm: keys.len() as u64 }).await?;
-            link.write(&vars).await?;
-            link.write(&keys).await
+            link.send(&Ask::Prepare { id: r.id.clone(), offer, vars: vars.len() as u64 }).await?;
+            anyhow::Ok(link.0.write_all(&vars).await?)
         };
-        tokio::time::timeout(LOOK, sent).await.map_err(|_| anyhow::anyhow!("the other node did not answer in time"))??;
+        tokio::time::timeout(LOOK, sent).await.context("the other node did not answer in time")??;
         m.ask(&mut link, Ask::Ping, Duration::from_secs(120)).await?;
         drop(proof);
 
@@ -1655,7 +1565,7 @@ impl Manager {
                 engine.exec("blockdev-add", json!({ "driver": "nbd", "node-name": format!("moved{i}"), "server": server, "export": format!("disk{i}") })).await?;
                 // None copies until all are there: see `is_fragile`.
                 engine.exec("blockdev-mirror", json!({
-                    "job-id": mirror(i), "device": if r.live { qemu::disk_name(&r.vm, i) } else { format!("image{i}") }, "target": format!("moved{i}"),
+                    "job-id": mirror(i), "device": if r.live { format!("disk{i}") } else { format!("image{i}") }, "target": format!("moved{i}"),
                     "sync": "full", "auto-dismiss": false, "speed": 1, "on-source-error": on_error, "on-target-error": on_error,
                 })).await?;
                 engine.exec("block-job-pause", json!({ "device": mirror(i) })).await?;
@@ -1828,7 +1738,7 @@ impl Manager {
                 } => bail!(LOST),
             }
         };
-        tokio::time::timeout(limit, switch).await.map_err(|_| anyhow::anyhow!("Handing over took too long"))??;
+        tokio::time::timeout(limit, switch).await.context("Handing over took too long")??;
         if let Engine::Helper(h) = engine {
             h.into_inner().close().await?;
         }
@@ -2009,7 +1919,7 @@ impl Manager {
             }
             let since = Instant::now();
             // QEMU puts on disk what the machine had written, here and at the target.
-            tokio::time::timeout(PAUSE, engine.exec("stop", Value::Null)).await.map_err(|_| anyhow::anyhow!("Stopping the machine took too long"))??;
+            tokio::time::timeout(PAUSE, engine.exec("stop", Value::Null)).await.context("Stopping the machine took too long")??;
             return Ok((op, since));
         }
     }
@@ -2397,26 +2307,15 @@ impl Manager {
             }
             let known = |id: &str| self.find_move(id).filter(|m| m.record().node == peer.fingerprint);
             let answer = match q {
-                // As if it did not answer: "unknown" would mean that it is settled.
-                Ask::Stream { ref id, .. } | Ask::Go { ref id } | Ask::Run { ref id } | Ask::Back { ref id } | Ask::Abort { ref id } | Ask::Forget { ref id } if self.is_lost(id) => {
-                    Err(anyhow::anyhow!("The record of that migration cannot be read on the other node: a person has to look at it there"))
-                }
-                Ask::Knows => Ok(json!([PORTS])),
                 Ask::Check { offer } => Ok(json!(self.objections(&offer).await)),
-                Ask::Tpm => Ok(Value::Null),
-                Ask::Nfs => Ok(json!(self.name_on_nfs())),
-                Ask::Prepare { id, offer, vars, tpm } => {
-                    let (mut bytes, mut keys) = (vec![0; vars.min(MAX_VARS) as usize], vec![0; tpm.min(tpm::LARGEST) as usize]);
-                    let read = async {
-                        link.0.read_exact(&mut bytes).await?;
-                        link.0.read_exact(&mut keys).await
-                    };
-                    if !matches!(tokio::time::timeout(SILENCE, read).await, Ok(Ok(_))) || mine.is_some() {
+                Ask::Prepare { id, offer, vars } => {
+                    let mut bytes = vec![0; vars.min(MAX_VARS) as usize];
+                    if !matches!(tokio::time::timeout(SILENCE, link.0.read_exact(&mut bytes)).await, Ok(Ok(_))) || mine.is_some() {
                         break;
                     }
                     // The answer goes with the first ping. The move is known from its first
                     // moment, so if this fails halfway it is discarded below all the same.
-                    match self.arrive(&peer, id, offer, bytes, keys, &mut mine).await {
+                    match self.arrive(&peer, id, offer, bytes, &mut mine).await {
                         Ok(()) => continue,
                         Err(e) => {
                             let _ = link.receive::<Ask>().await;
@@ -2524,7 +2423,7 @@ impl Manager {
         tasks.spawn("receive machine", Some(r.vm.id), "oxhive", async move { Ok(text) });
     }
 
-    async fn arrive(self: &Arc<Self>, peer: &Peer, id: String, offer: Offer, vars: Vec<u8>, keys: Vec<u8>, mine: &mut Option<Arc<Move>>) -> anyhow::Result<()> {
+    async fn arrive(self: &Arc<Self>, peer: &Peer, id: String, offer: Offer, vars: Vec<u8>, mine: &mut Option<Arc<Move>>) -> anyhow::Result<()> {
         // It becomes the name of a file.
         ensure!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && self.find_move(&id).is_none(), "invalid migration");
         let guard = self.create.lock().await;
@@ -2556,7 +2455,7 @@ impl Manager {
         }
         for (i, size) in offer.disks.iter().enumerate().filter(|_| offer.stays.is_none()) {
             // Wherever they were. It waits if a file with that name is being cleaned.
-            let new = self.allot(&dir, vm.number(i), &vm.settings.name, size.div_ceil(1 << 30), offer.location.as_deref()).await.map_err(plain)?;
+            let new = self.allot(&dir, i, &vm.settings.name, size.div_ceil(1 << 30), offer.location.as_deref()).await.map_err(plain)?;
             vm.disks[i].place = new.place.clone();
             self.mark(&m, |r| r.vm.disks[i].place = new.place.clone())?;
             self.create_image(&new.path, Some(*size), None).await.map_err(plain)?;
@@ -2568,15 +2467,6 @@ impl Manager {
         // The same disc as at the source: it only depends on the machine.
         if let Some(g) = &vm.guest {
             write_atomic(&qemu::seed_path(&dir), &g.disc(&vm))?;
-        }
-        if !keys.is_empty() {
-            tpm::write(&dir, &keys)?;
-            if vm.settings.tpm {
-                // Before anything is copied, and not when the source has nothing any more.
-                let swtpm = self.tools.swtpm.as_ref().context(tpm::MISSING)?;
-                tpm::check(swtpm, &dir, self.tools.confine).await?;
-            }
-            self.sync_tpm(&dir)?;
         }
         let memory = local_address(&dir, "incoming.sock")?;
         let (entry, helper, disks) = if let Some(live) = &live {
@@ -2601,7 +2491,7 @@ impl Manager {
             let (helper, address) = self.helper(&dir, &images, true).await?;
             (Entry::new(vm, None), Some(helper), address)
         };
-        *m.arrival.lock().unwrap() = Some(Arc::new(Arrival { entry, helper: tokio::sync::Mutex::new(helper), disks, memory, tpm: Mutex::new(Some(keys).filter(|k| !k.is_empty())) }));
+        *m.arrival.lock().unwrap() = Some(Arc::new(Arrival { entry, helper: tokio::sync::Mutex::new(helper), disks, memory }));
         Ok(())
     }
 
@@ -2634,17 +2524,11 @@ impl Manager {
         args.extend(["-S", "-incoming", "defer"].map(String::from));
         let log = std::fs::File::create(dir.join("qemu.log"))?;
         let reach = reach::machine(&plugged, dir, &drives, &self.iso_dir(), code, std::slice::from_ref(&live.accel))?;
-        let nat = reach.nat.clone();
-        // Its state arrives with the memory.
-        let tpm = match &self.tools.swtpm {
-            Some(swtpm) if vm.settings.tpm => Some(tpm::start(swtpm, dir, self.tools.confine).await?),
-            _ => None,
-        };
         let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach);
-        cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm));
+        cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log);
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
         let pid = child.id().context("QEMU exited on startup")?;
-        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat, folders: vec![] };
+        let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement) };
         if let Err(e) = self.mark(m, |r| r.runtime = Some(rt.clone())) {
             let _ = child.kill().await;
             return Err(e);
@@ -2660,9 +2544,6 @@ impl Manager {
                 bail!("QEMU did not start: {}", qemu_log(dir));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        if let Some(t) = tpm {
-            t.keep();
         }
         // Collects the process when it ends; that it did is noticed by looking for it.
         tokio::spawn(async move { let _ = child.wait().await; });
@@ -2684,9 +2565,7 @@ impl Manager {
         let check = |mut vm: Vm| {
             let mut ours = r.vm.clone();
             without_places(&mut ours);
-            // They are only written when they are not their positions.
-            [&mut vm, &mut ours].into_iter().for_each(Vm::fix_numbers);
-            ensure!(vm.id == ours.id && vm.disks == ours.disks && vm.shape == ours.shape, "The machine changed during the migration");
+            ensure!(vm.id == ours.id && vm.disks == ours.disks, "The machine changed during the migration");
             vm.disks = r.vm.disks.clone();
             vm.settings.validate().map_err(plain)?;
             Ok(vm)
@@ -2729,14 +2608,6 @@ impl Manager {
                 // It may have failed just before it was stopped. Nothing says yet that it is ours.
                 ensure!(!r.live || !broken(&a.entry).await?, BROKEN);
                 ensure!(a.helper.lock().await.is_none(), "The disks are still open");
-                if r.live && vm.settings.tpm {
-                    // Almost always the same that is on disk since the beginning.
-                    let now = tpm::read(&dir)?;
-                    let known = std::mem::replace(&mut *a.tpm.lock().unwrap(), now.clone());
-                    if now != known {
-                        self.sync_tpm(&dir)?;
-                    }
-                }
                 // Its disks were flushed as they were closed, and the rest was recorded when it was armed.
                 let ready = r.stage == Armed && json!(vm) == json!(r.vm);
                 if !ready {
@@ -2758,15 +2629,6 @@ impl Manager {
         Ok(())
     }
 
-    fn sync_tpm(&self, dir: &Path) -> anyhow::Result<()> {
-        let state = tpm::state_path(dir);
-        if state.exists() {
-            sync_file(&state)?;
-            sync_dir(state.parent().context("no folder")?)?;
-        }
-        Ok(())
-    }
-
     /// Puts on disk the files that arrived, and that they are there.
     fn sync_files(&self, vm: &Vm, disks: bool) -> anyhow::Result<()> {
         let dir = self.vm_dir(vm.id);
@@ -2776,7 +2638,6 @@ impl Manager {
         if qemu::vars_path(&dir).exists() {
             sync_file(&qemu::vars_path(&dir))?;
         }
-        self.sync_tpm(&dir)?;
         sync_dir(&dir)?;
         sync_dir(&self.data.join("vms"))
     }
@@ -2786,7 +2647,7 @@ impl Manager {
     async fn is_complete(&self, m: &Move) -> anyhow::Result<bool> {
         let a = m.arrival().context("nothing arrived")?;
         Ok(match a.entry.runtime() {
-            Some(rt) if is_alive(&rt, false) => arrived(&a.entry).await.unwrap_or(false) && !broken(&a.entry).await.unwrap_or(true) && self.sync_tpm(&self.vm_dir(m.record().vm.id)).is_ok(),
+            Some(rt) if is_alive(&rt, false) => arrived(&a.entry).await.unwrap_or(false) && !broken(&a.entry).await.unwrap_or(true),
             _ => false,
         })
     }
@@ -2982,9 +2843,6 @@ impl Manager {
             }
             Ok(())
         }).await?;
-        if ours {
-            tpm::settle(&self.vm_dir(r.vm.id)).await;
-        }
         // Its disks before its folder, which is what says that they are to be deleted.
         let done = match if ours { self.part_with(&r, &r.vm) } else { Ok(()) } {
             Ok(()) => blocking(move || insist(|| remove_arrival(&dir, &id))).await,

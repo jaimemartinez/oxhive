@@ -65,8 +65,10 @@ EOF
 
 . "$here/checks.sh"
 work=$(mktemp -d)
-root=$work/root iso=$work/iso id=live-$(cat "$deb" "$installer" /tmp/day.list "$here"/*.py "$here"/build.sh "$here"/checks.sh | sha256sum | cut -c1-12)
+root=$work/root iso=$work/iso id=live-$(cat "$deb" "$installer" /tmp/day.list "$here"/*.py "$here"/build.sh "$here"/checks.sh "$here"/left-out.cfg | sha256sum | cut -c1-12)
 mkdir -p "$iso/$id/pool" "$iso/boot/grub" "$out"
+# In MB. Whoever makes it larger has to say why, and change it here and in docs/ISO.md.
+most=320
 
 # Only of "main". Whoever adds one here has to look at its licence, and at whether its source can be had.
 packages=(
@@ -78,10 +80,14 @@ packages=(
     kbd console-setup keyboard-configuration whiptail python3 less nano pciutils apparmor
     adduser init-system-helpers debconf debian-archive-keyring ucf gettext-base
     qemu-system-x86 qemu-utils ovmf swtpm smartmontools
+    # systemd loads them to use the TPM of the node. Without them it does not open its encrypted disks by itself.
+    libtss2-esys-3.0.2-0t64 libtss2-mu-4.0.1-0t64 libtss2-rc0t64 libtss2-tcti-device0t64
     "${firmware[@]}"
 )
+# From the first package on, dpkg leaves out what the node does without. The list stays in the node.
 mmdebstrap --mode=root --variant=apt --include="$(IFS=,; echo "${packages[*]}")" \
     --aptopt='APT::Install-Recommends "false"' --aptopt='Acquire::Retries "8"' --aptopt='Acquire::Check-Valid-Until "false"' \
+    --dpkgopt="$here/left-out.cfg" \
     trixie "$root" /tmp/day.list
 
 # What was mounted to install is not of the image.
@@ -90,7 +96,8 @@ gone() {
 }
 gone
 # Those options were for building. On a node they would hide that the lists of packages are old.
-rm -f "$root/etc/apt/apt.conf.d/99mmdebstrap"
+rm -f "$root/etc/apt/apt.conf.d/99mmdebstrap" "$root/etc/dpkg/dpkg.cfg.d/99mmdebstrap"
+install -D -m 0644 "$here/left-out.cfg" "$root/etc/dpkg/dpkg.cfg.d/oxhive"
 cp /tmp/firmware.pref "$root/etc/apt/preferences.d/oxhive-firmware"
 
 # systemd-resolved leaves a link to what only exists when it runs.
@@ -121,7 +128,7 @@ rmdir "$root/root/pool"
 
 # ---- What makes it an installer ----
 install -D -m 0755 "$here/install.py" "$root/usr/lib/oxhive-install/install.py"
-install -m 0644 "$here/talk.py" "$here/spanish.py" "$root/usr/lib/oxhive-install/"
+install -m 0644 "$here/talk.py" "$here/spanish.py" "$here/zones.py" "$root/usr/lib/oxhive-install/"
 install -m 0755 "$installer" "$root/usr/lib/oxhive-install/oxhive-installer"
 dpkg-deb -x "$work/letters.deb" "$work/letters"
 for f in regular=Regular strong=SemiBold; do
@@ -186,6 +193,7 @@ cat >"$root/etc/motd" <<'EOF'
 Oxhive. The page of this node is the one to manage it; its address is on the console.
 Based on Debian 13. Debian is a registered trademark of Software in the Public Interest, Inc.
 Oxhive is not affiliated with or endorsed by Debian.
+Without manuals: /etc/dpkg/dpkg.cfg.d/oxhive says what is left out, why, and how to have it.
 EOF
 # Its own name, also after an update of the package that brings the other one.
 chroot "$root" dpkg-divert --quiet --local --rename --divert /etc/os-release.debian --add /etc/os-release
@@ -205,6 +213,11 @@ ln -sfn oxhive "$root/etc/dpkg/origins/default"
 echo installer >"$root/etc/hostname"
 printf '127.0.0.1 localhost installer\n' >"$root/etc/hosts"
 
+# What came before dpkg had the list.
+python3 -B "$here/thin.py" apply "$root"
+kernel=$(cd "$root/boot" && ls -v vmlinuz-* | tail -1)
+version=${kernel#vmlinuz-}
+chroot "$root" depmod "$version"
 chroot "$root" update-initramfs -u -k all
 umount "$root/proc"
 gone
@@ -235,16 +248,18 @@ cp "$out/packages.tsv" "$iso/packages.tsv"
 mkdir -p "$root/usr/share/doc/oxhive-image"
 {
     printf 'Oxhive, an image that installs a node. Based on Debian 13.\nDebian is a registered trademark of Software in the Public Interest, Inc.\nOxhive is not affiliated with or endorsed by Debian.\n\n'
-    printf 'Not all of it is free software. These packages are firmware, programs that run inside some network and storage\ncards, given by their makers without their source. They are here, unchanged, because without them those cards do\nnot work and the server could not be installed:\n\n'
+    printf 'Not all of it is free software. These packages are firmware, programs that run inside some network and storage\ncards, given by their makers without their source. They are here because without them those cards do not work\nand the server could not be installed. Each file is as its maker gave it; those for sound, wireless and Bluetooth are\nleft out:\n\n'
     chroot "$root" dpkg-query -W -f '  ${Package} ${Version}\n' "${firmware[@]}"
     printf '\nThe licence of every package is in /usr/share/doc/NAME/copyright. packages.tsv has all of them with their source.\n'
 } >"$iso/README.txt"
 cp "$iso/README.txt" "$iso/packages.tsv" "$root/usr/share/doc/oxhive-image/"
 look
 
-kernel=$(cd "$root/boot" && ls -v vmlinuz-* | tail -1)
-cp "$root/boot/$kernel" "$iso/$id/vmlinuz"
-cp "$root/boot/initrd.img-${kernel#vmlinuz-}" "$iso/$id/initrd"
+# Only once: the installer copies them from here to the node.
+mkdir "$iso/$id/boot"
+mv "$root/boot/$kernel" "$root/boot/initrd.img-$version" "$iso/$id/boot/"
+more=$(find "$root/boot" -name 'vmlinuz*' -o -name 'initrd*')
+[ -z "$more" ] || fail "more than one kernel: $more"
 find "$root" -xdev -newermt "@$SOURCE_DATE_EPOCH" -print0 | xargs -0r touch -hd "@$SOURCE_DATE_EPOCH"
 mksquashfs "$root" "$iso/$id/filesystem.squashfs" -noappend -quiet -no-progress -comp zstd -Xcompression-level 19 -b 1M
 look packed
@@ -253,7 +268,7 @@ look packed
 find "$root" -xdev -type f -printf '%i %s\n' | sort -u | awk '{ n += int(($2 + 4095) / 4096) * 4096 } END { printf "%d\n", n }' >"$iso/$id/size"
 
 # ---- Starting ----
-hidden="systemd.mask=oxhive.service systemd.mask=oxhive-machines.service systemd.mask=oxhive-node.service systemd.mask=oxhive-shares.service systemd.mask=oxhive-update.service"
+hidden="systemd.mask=oxhive.service systemd.mask=oxhive-machines.service systemd.mask=oxhive-node.service systemd.mask=oxhive-update.service"
 # Nobody has a password here: a question for one by the serial port could not be answered.
 hidden+=" systemd.mask=serial-getty@ttyS0.service"
 line="boot=live live-media-path=/$id oxhive.install noeject raid=noautodetect $hidden console=ttyS0,115200 console=tty0"
@@ -265,24 +280,24 @@ fi
 set timeout=5
 set default=0
 menuentry "Install Oxhive" {
-    linux /$id/vmlinuz $line
-    initrd /$id/initrd
+    linux /$id/boot/$kernel $line
+    initrd /$id/boot/initrd.img-$version
 }
 menuentry "Install Oxhive (in text)" {
-    linux /$id/vmlinuz $line oxhive.text
-    initrd /$id/initrd
+    linux /$id/boot/$kernel $line oxhive.text
+    initrd /$id/boot/initrd.img-$version
 }
 menuentry "Install Oxhive (in text, by the serial port)" {
-    linux /$id/vmlinuz $line oxhive.serial
-    initrd /$id/initrd
+    linux /$id/boot/$kernel $line oxhive.serial
+    initrd /$id/boot/initrd.img-$version
 }
 menuentry "Install Oxhive (simple graphics, if the screen stays black)" {
-    linux /$id/vmlinuz $line nomodeset
-    initrd /$id/initrd
+    linux /$id/boot/$kernel $line nomodeset
+    initrd /$id/boot/initrd.img-$version
 }
 EOF
 # The loader starts knowing nothing of where it is: it looks for the folder that only this image has.
-printf 'search --no-floppy --set=root --file /%s/vmlinuz\nset prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n' "$id" >"$work/early.cfg"
+printf 'search --no-floppy --set=root --file /%s/filesystem.squashfs\nset prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n' "$id" >"$work/early.cfg"
 # When it reads the menu it does not know yet the list of commands that it can load: those of the menu go inside.
 grub-mkimage -O i386-pc-eltorito -p /boot/grub -c "$work/early.cfg" -o "$iso/boot/grub/bios.img" \
     biosdisk iso9660 part_gpt part_msdos fat normal configfile linux search search_fs_file test echo ls serial terminal terminfo
@@ -308,7 +323,7 @@ touch -d "@$SOURCE_DATE_EPOCH" "$work/efi.img"
 find "$iso" -print0 | xargs -0 touch -hd "@$SOURCE_DATE_EPOCH"
 # To find what changes, if two computers do not make the same image. The initrd also by its files.
 mkdir "$work/early" "$work/package"
-cp "$iso/$id/initrd" "$root/tmp/initrd"
+cp "$iso/$id/boot/initrd.img-$version" "$root/tmp/initrd"
 chroot "$root" sh -c 'unmkinitramfs /tmp/initrd /tmp/early' && mv "$root/tmp/early" "$work/early/files"
 rm "$root/tmp/initrd"
 touch -d "@$SOURCE_DATE_EPOCH" "$root/tmp"
@@ -322,6 +337,9 @@ xorriso -as mkisofs -quiet -r -V OXHIVE_INSTALL -J -joliet-long -iso-level 3 -o 
     -append_partition 2 0xef "$work/efi.img" -appended_part_as_gpt \
     -c /boot/boot.cat -b /boot/grub/bios.img -no-emul-boot -boot-load-size 4 -boot-info-table --grub2-boot-info \
     -eltorito-alt-boot -e '--interval:appended_partition_2:all::' -no-emul-boot "$iso"
+look light
+# For weights.tsv, when the limit changes.
+(cd "$iso/$id" && stat -c "part %s %n" filesystem.squashfs boot/initrd.img-* boot/vmlinuz-*)
 if ! verdict; then
     rm "$out/$name"
     exit 1

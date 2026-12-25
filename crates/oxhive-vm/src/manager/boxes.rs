@@ -151,7 +151,6 @@ impl Manager {
     }
 
     pub async fn ask_box<T: DeserializeOwned + Send + 'static>(&self, ask: Ask, secs: u64) -> Result<T> {
-        door::container(&ask, |id| self.known_box(id).map(|v| v.settings))?;
         let socket = self.boxes.socket.get().cloned().ok_or_else(|| told(Fault::new(Why::Absent, client::NOT_RUNNING)))?;
         let got = tokio::task::spawn_blocking(move || client::ask(&socket, &ask, Duration::from_secs(secs))).await.context("internal failure")?.map_err(told)?;
         // It answers, so the list does not go on saying that it is not there.
@@ -238,10 +237,6 @@ impl Manager {
 
     fn boxes_with_cards(&self) -> Vec<View> {
         self.boxes.known.lock().unwrap().all.values().filter(|v| cards(v).next().is_some()).cloned().collect()
-    }
-
-    pub(crate) fn box_names(&self) -> Vec<(u32, String)> {
-        self.boxes.known.lock().unwrap().all.values().map(|v| (v.id, v.settings.name.clone())).collect()
     }
 
     pub(crate) fn box_ids(&self) -> Vec<u32> {

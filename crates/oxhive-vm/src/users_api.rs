@@ -9,7 +9,6 @@ use crate::error::{Error, Result};
 use crate::model::{Network, NewDisk, Settings};
 use crate::passkeys::{Assertion, At, Origin};
 use crate::remote::{self, Caller};
-use crate::resources::Resources;
 use crate::screen::Visit;
 use crate::tasks::Task;
 use crate::tls::Secured;
@@ -66,9 +65,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/account/passkeys", Session),
     ("PUT", "/account/passkeys", Session),
     ("DELETE", "/account/passkeys/{passkey}", Session),
-    ("GET", "/account/devices", Session),
-    ("POST", "/account/devices", Session),
-    ("DELETE", "/account/devices/{device}", Session),
     ("GET", "/account/tokens", Session),
     ("POST", "/account/tokens", Session),
     ("DELETE", "/account/tokens/{token}", Session),
@@ -85,10 +81,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("DELETE", "/users/{name}", Need::Users),
     ("DELETE", "/users/{name}/totp", Need::Users),
     ("DELETE", "/users/{name}/company", Need::Users),
-    // From where each person comes in.
-    ("GET", "/vpn", Need::Users),
-    ("PUT", "/vpn/settings", Need::Users),
-    ("DELETE", "/vpn/{user}/{device}", Need::Users),
     // Who may do what, and why.
     ("GET", "/access", Need::Users),
     ("PUT", "/access/roles/{name}", Need::Users),
@@ -186,9 +178,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/trim", Vm(Operator)),
     ("POST", "/vms/{id}/clone", FromVm(Administrator)),
     ("POST", "/vms/{id}/clone/cancel", Vm(Administrator)),
-    // They are of the node, whoever has the machine.
-    ("GET", "/vms/{id}/folders", FromVm(Administrator)),
-    ("PUT", "/vms/{id}/folders", FromVm(Administrator)),
     // It creates a machine on another node and deletes this one.
     ("POST", "/vms/{id}/migrate", FromVm(Administrator)),
     ("POST", "/vms/{id}/migrate/check", FromVm(Administrator)),
@@ -197,8 +186,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/nodes", Node(Viewer)),
     // A paired node can create machines here: as delicate as creating a user.
     ("POST", "/nodes", Need::Users),
-    ("PUT", "/nodes/listen", Need::Users),
-    ("DELETE", "/nodes/listen", Need::Users),
     ("DELETE", "/nodes/{fingerprint}", Need::Users),
     ("PUT", "/nodes/{fingerprint}/manage", Need::Users),
     // The role here is only the ceiling: each node checks what it is asked against its own table.
@@ -220,29 +207,13 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
-    ("POST", "/vms/{id}/disks/{index}/detach", Vm(Administrator)),
-    ("POST", "/vms/{id}/detached/{index}/attach", Vm(Administrator)),
-    ("DELETE", "/vms/{id}/detached/{index}", Vm(Administrator)),
-    ("POST", "/vms/{id}/changes/check", Vm(Administrator)),
-    ("PUT", "/vms/{id}/disc", Vm(Administrator)),
     ("POST", "/vms/{id}/move/cancel", Vm(Administrator)),
     ("GET", "/storage", Need::Some(Viewer)),
     ("POST", "/storage", Node(Administrator)),
     ("GET", "/storage/pools", Node(Administrator)),
     ("DELETE", "/storage/{name}", Node(Administrator)),
-    ("PUT", "/storage/{name}/safe-writes", Node(Administrator)),
-    ("GET", "/shares", Node(Administrator)),
-    ("POST", "/shares", Node(Administrator)),
-    ("POST", "/shares/examine", Node(Administrator)),
-    ("DELETE", "/shares/{name}", Node(Administrator)),
     ("DELETE", "/storage/{name}/unused/{volume}", Node(Administrator)),
     ("GET", "/vms/{id}/snapshots", Vm(Viewer)),
-    ("GET", "/snapshot-rule", Need::Some(Viewer)),
-    ("PUT", "/snapshot-rule", Node(Administrator)),
-    ("POST", "/snapshot-rule/preview", Node(Administrator)),
-    ("GET", "/vms/{id}/snapshot-rule", Vm(Viewer)),
-    ("PUT", "/vms/{id}/snapshot-rule", Vm(Administrator)),
-    ("POST", "/vms/{id}/snapshot-rule/preview", Vm(Administrator)),
     ("POST", "/vms/{id}/snapshots", Vm(Operator)),
     ("DELETE", "/vms/{id}/snapshots/{name}", Vm(Operator)),
     ("POST", "/vms/{id}/snapshots/{name}/rollback", Vm(Operator)),
@@ -348,14 +319,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/isos", Need::Some(Viewer)),
     ("PUT", "/isos/{name}", Node(Administrator)),
     ("DELETE", "/isos/{name}", Node(Administrator)),
-    // Its addresses may have a key in them.
-    ("GET", "/downloads", Node(Administrator)),
-    ("POST", "/downloads", Node(Administrator)),
-    ("POST", "/downloads/look", Node(Administrator)),
-    // It lets this node ask things of the inner network: not even with a role of one's own.
-    ("PUT", "/downloads/inside", Need::Users),
-    ("DELETE", "/downloads/{name}", Node(Administrator)),
-    ("POST", "/downloads/{name}/resume", Node(Administrator)),
     ("GET", "/tasks", Need::Some(Viewer)),
     ("GET", "/tasks/{id}", Need::Some(Viewer)),
 ];
@@ -367,23 +330,6 @@ tokio::task_local! {
 /// Who makes the current request. Only inside the routes behind `authorize`.
 pub fn me() -> Arc<Identity> {
     ME.with(Arc::clone)
-}
-
-/// The same, or nobody: what the node does by itself.
-pub(crate) fn asking() -> Option<Arc<Identity>> {
-    ME.try_with(Arc::clone).ok()
-}
-
-/// Whoever asks now goes on being who asks inside `work`, wherever it runs.
-pub(crate) fn still_asking<F: Future>(work: F) -> impl Future<Output = F::Output> {
-    as_whoever(asking(), work)
-}
-
-pub(crate) async fn as_whoever<F: Future>(who: Option<Arc<Identity>>, work: F) -> F::Output {
-    match who {
-        Some(who) => ME.scope(who, work).await,
-        None => work.await,
-    }
 }
 
 /// Only the cookie of its kind counts: one set without encryption could come from anybody on the
@@ -522,17 +468,6 @@ pub(crate) fn check_networks(before: &[&Settings], after: &Settings) -> Result<(
         Some(n) => Err(Error { status: StatusCode::FORBIDDEN, message: format!("You may not use {}", n.describe()) }),
         None => Ok(()),
     }
-}
-
-/// What one gets the others do not, so it is decided by whoever has them all.
-pub(crate) fn check_resources(before: Option<Resources>, after: &mut Settings) -> Result<()> {
-    let same = after.resources.is_none_or(|r| r == before.unwrap_or_default());
-    if me().access.may(VmPriority, What::Node) {
-        return Ok(());
-    }
-    // Whatever they are when its turn comes: somebody may be changing them now.
-    after.resources = None;
-    if same { Ok(()) } else { Err(lacking(Some(VmPriority))) }
 }
 
 pub(crate) fn check_location(location: Option<&str>) -> Result<()> {
@@ -724,7 +659,7 @@ pub async fn change_password(State(app): State<App>, ConnectInfo(addr): Address,
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proof {
     #[serde(default)]
@@ -910,14 +845,9 @@ mod tests {
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("folders_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("vpn_api.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("snapshots_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("containers.rs"), "pub fn router()", "\n}"));
         let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
         routes.sort();

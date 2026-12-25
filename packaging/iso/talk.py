@@ -9,9 +9,11 @@ where the text is for the person, in the chosen language. While it installs, eve
     {"event": "stopped", "why": TEXT}
 
     shown     page                            the questions of that page are drawn. Without the first in a minute, they are asked in text
-    begin                                     languages, keyboards and steps, as [id, name], and the minimum of a password
+    begin                                     languages, keyboards and steps, as [id, name], the time zones, and the minimum of a password
     language  language                        changes the texts from here on, and the keyboard to the usual one if none was chosen
     keyboard  keyboard                        changes the keyboard of the console
+    zones     text                            the time zones that a text may mean, a city or a country; without it, the likely ones
+    zone      zone                            chooses one
     drives                                    looks again
     cards                                     looks again, with the address that the network gives now
     accept    drive words                     whether that is what has to be written to lose what the drive has
@@ -26,6 +28,7 @@ If the program ends before `install`, the questions are asked in text. If it end
 import contextlib, fcntl, json, os, secrets, socket, subprocess, termios, tty
 
 import install as i
+import zones
 
 HERE = "/usr/lib/oxhive-install"
 PROGRAM = f"{HERE}/oxhive-installer"
@@ -35,7 +38,7 @@ PATIENCE = 60
 TEXT, LIST = str, list
 PAGES = "Language", "Drive", "NotEmpty", "Network", "Access", "Review"
 ASKS = {
-    "shown": {"page": TEXT}, "begin": {}, "language": {"language": TEXT}, "keyboard": {"keyboard": TEXT}, "drives": {}, "cards": {}, "accept": {"drive": TEXT, "words": TEXT}, "name": {"name": TEXT},
+    "shown": {"page": TEXT}, "begin": {}, "language": {"language": TEXT}, "keyboard": {"keyboard": TEXT}, "zones": {"text": TEXT}, "zone": {"zone": TEXT}, "drives": {}, "cards": {}, "accept": {"drive": TEXT, "words": TEXT}, "name": {"name": TEXT},
     "network": {"address": TEXT, "gateway": TEXT, "dns": LIST}, "password": {"password": TEXT, "again": TEXT},
     "plan": {"name": TEXT, "drive": TEXT, "words": TEXT, "mac": TEXT, "address": TEXT, "gateway": TEXT, "dns": LIST, "password": TEXT, "again": TEXT},
     "install": {"plan": TEXT}, "leave": {"how": TEXT},
@@ -55,6 +58,7 @@ class Talk:
     def __init__(self, drawn=lambda page: None):
         self.drawn = drawn
         self.keyboard, self.drives, self.cards = "us", [], []
+        self.zone, self.text, self.by_hand = "", "", False
         self.plan = self.number = self.how = None
         self.begun = self.ended = self.touched = False
 
@@ -82,7 +86,7 @@ class Talk:
         self.drawn(page)
 
     def on_begin(self):
-        return {"language": i.LANG, "languages": list(i.LANGUAGES.items()), "keyboard": self.keyboard, "keyboards": [(k, i.t(v)) for k, v in i.KEYBOARDS.items()], "steps": [(k, i.t(v)) for k, v in i.STEPS.items()], "password_least": i.LEAST}
+        return {"language": i.LANG, "languages": list(i.LANGUAGES.items()), "keyboard": self.keyboard, "keyboards": [(k, i.t(v)) for k, v in i.KEYBOARDS.items()], "steps": [(k, i.t(v)) for k, v in i.STEPS.items()], "zones": self.places(), "password_least": i.LEAST}
 
     def on_language(self, language):
         i.good_language(language)
@@ -94,6 +98,29 @@ class Talk:
     def on_keyboard(self, keyboard):
         i.use_keyboard(keyboard)
         self.keyboard, self.touched = keyboard, True
+        return self.places()
+
+    def places(self):
+        """What is proposed is only what nobody can doubt, and never over what a person chose or is writing."""
+        if not self.by_hand:
+            self.zone = zones.ONLY.get(self.keyboard, "") if self.touched and not self.text.strip() else ""
+        found = zones.find(self.text, i.LANG) if self.text.strip() else zones.likely(self.keyboard, i.LANG)
+        more = max(len(found) - zones.MOST, 0)
+        found = found[:zones.MOST]
+        if self.zone and self.zone not in [z for z, _ in found]:
+            # UTC is the last of the likely ones, and stays.
+            found = [(self.zone, zones.name(self.zone, i.LANG)), *found[:zones.MOST - 2], *found[-1:]] if len(found) == zones.MOST else [(self.zone, zones.name(self.zone, i.LANG)), *found]
+        rows = [{"id": z, "name": shown, "now": now, "far": far} for z, shown in found for now, far in [zones.hour(z)]]
+        return {"zone": self.zone, "proposed": bool(self.zone) and not self.by_hand, "rows": rows, "more": more, "nothing": "" if rows else i.t(i.NOT_FOUND)}
+
+    def on_zones(self, text):
+        # Whoever writes looks for another one, so the one before does not go on by itself.
+        self.text, self.by_hand = text, False
+        return self.places()
+
+    def on_zone(self, zone):
+        self.zone, self.by_hand = i.good_zone(zone), True
+        return self.places()
 
     def on_drives(self):
         self.drives, self.plan = i.drives(), None
@@ -136,9 +163,11 @@ class Talk:
         c = next((c for c in self.cards if c.mac == mac), None)
         if not c:
             raise i.Stop("There is no network card {mac}. There are: {known}", mac=mac, known=", ".join(c.mac for c in self.cards) or i.Said("none"))
-        self.plan, self.number = i.Plan(name, self.keyboard, d, mac, address, gateway, dns, password=password), secrets.token_hex(8)
+        if not self.zone:
+            raise i.Stop("Choose a time zone to go on. UTC is one of them.")
+        self.plan, self.number = i.Plan(name, self.keyboard, self.zone, d, mac, address, gateway, dns, password=password), secrets.token_hex(8)
         show = globals()["drive"]
-        return {"plan": self.number, "name": name, "keyboard": i.t(i.KEYBOARDS[self.keyboard]), "network": i.t(self.plan.net()), "card": card(c), "drive": show(d), "others": [show(o) for o in self.drives if o is not d]}
+        return {"plan": self.number, "name": name, "keyboard": i.t(i.KEYBOARDS[self.keyboard]), "zone": self.plan.place(), "network": i.t(self.plan.net()), "card": card(c), "drive": show(d), "others": [show(o) for o in self.drives if o is not d]}
 
     def on_install(self, plan):
         if not self.plan or plan != self.number:

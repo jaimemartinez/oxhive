@@ -1,0 +1,49 @@
+# KB of every package of 3 MB or more when the limit was set, and of the parts of the image. Only to say what has grown.
+136191	oxhive
+109194	linux-image
+64358	qemu-system-x86
+19187	firmware-realtek
+18494	qemu-system-data
+18457	coreutils
+17640	grub-common
+16443	ovmf
+13225	libc6
+12510	qemu-utils
+10236	udev
+9944	systemd
+9500	grub-efi-amd64-signed
+9495	grub-efi-amd64-unsigned
+9148	libcapstone5
+8898	libpython3.13-stdlib
+8132	libssl3t64
+7815	perl-base
+7283	console-setup-linux
+7196	bash
+6911	xkb-data
+6825	libsystemd-shared
+6768	python3.13-minimal
+6587	dpkg
+5452	libpython3.13-minimal
+5011	openssh-client
+4986	util-linux
+4756	passwd
+4719	firmware-qlogic
+4481	apt
+4479	libnss3
+4449	libglib2.0-0t64
+4170	qemu-system-common
+4020	lvm2
+3856	libapt-pkg7.0
+3774	iproute2
+3504	libgnutls30t64
+3469	thin-provisioning-tools
+3429	openssh-server
+3306	grub-efi-amd64-bin
+3171	grub-pc-bin
+3085	tar
+3068	apparmor
+3030	liblvm2cmd2.03
+3019	libstdc++6
+225000	image: filesystem.squashfs
+47000	image: initrd
+12000	image: vmlinuz

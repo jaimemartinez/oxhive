@@ -29,13 +29,6 @@ impl Core {
                 return Err(format!("{} says that it also runs there", self.name(*n)));
             }
         }
-        // Only the deadline would keep two copies apart. Of a node that does not say who it is, it is not known.
-        for (n, (r, _)) in self.reports.iter().filter(|(n, _)| **n != self.me()) {
-            if l.drives.iter().any(|d| self.drives.get(d).is_some_and(|who| r.drives.get(d) == Some(who))) {
-                let (here, there) = (self.name(self.me()), self.name(*n));
-                return Err(format!("{here} and {there} have the same host name for the NFS server with its disks, so it takes them for one computer and its locks do not keep them apart. Give each node a host name of its own, restart them, and protect it then"));
-            }
-        }
         let max = oxhive_placement::model::MAX_AMOUNT;
         if l.cpu > max || l.memory_mib > max {
             return Err("its size is out of range".into());
@@ -197,8 +190,8 @@ impl Core {
             id: n.id,
             name: n.name.clone(),
             alive: self.answers(n.id, now),
-            maintenance: self.shut(n.id),
-            text: match (self.shut(n.id), self.stable(n.id, now)) {
+            maintenance: n.maintenance,
+            text: match (n.maintenance, self.stable(n.id, now)) {
                 (true, _) => self.maintenance.get(&n.id).map_or("in maintenance, set from outside this module: it receives nothing until somebody ends it".into(), |(m, _)| m.note.clone()),
                 (_, Ok(())) => "it can receive machines".into(),
                 (_, Err(e)) => format!("it receives no machines: {e}"),
@@ -208,7 +201,7 @@ impl Core {
             let (mut could_start_on, mut cannot) = (vec![], BTreeMap::new());
             let undecided = self.unsaved().or_else(|| m.target.and_then(|t| self.no_majority_without(t, now)));
             for n in self.snap.nodes.iter().filter(|n| m.target != Some(n.id)) {
-                let yes = if self.shut(n.id) { Err("it is in maintenance".into()) } else if let Some(e) = &undecided { Err(e.clone()) } else { self.says_yes(*id, n.id) };
+                let yes = if let Some(e) = &undecided { Err(e.clone()) } else if n.maintenance { Err("it is in maintenance".into()) } else { self.says_yes(*id, n.id) };
                 match yes {
                     Ok(()) => could_start_on.push(n.name.clone()),
                     Err(e) => drop(cannot.insert(n.name.clone(), e)),

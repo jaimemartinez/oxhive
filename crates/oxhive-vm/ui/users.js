@@ -8,7 +8,6 @@ import { menuButton, table } from "./widgets.js";
 import { myProjects } from "./projects.js";
 import { signIns } from "./audit.js";
 import { passkeysPanel } from "./passkeys.js";
-import { devicesPanel } from "./vpn.js";
 
 export const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
 const RANK = Object.keys(ROLES);
@@ -104,7 +103,7 @@ export function usersPage(S) {
   const access = (u) => openDialog(`Access of ${u.name}`, accessFields(guests(S), u.access, current.access), "Save",
     (f) => { const access = readAccess(f); return review({ person: { name: u.name, access } }, guests(S), () => send(url(u), "PUT", { access, disabled: u.disabled })); }, { wide: true });
   const password = (u) => openDialog(`New password for ${u.name}`, [
-    fresh("New password", "new"), h("p", { class: "muted" }, "Their sessions end, their API tokens are revoked and their devices lose the remote access."),
+    fresh("New password", "new"), h("p", { class: "muted" }, "Their sessions end and their API tokens are revoked."),
   ], "Change", (f) => send(url(u), "PUT", { access: u.access, disabled: u.disabled, password: f.get("new") }));
   const enable = (u, disabled) => send(url(u), "PUT", { access: u.access, disabled });
   const menu = (u) => {
@@ -118,7 +117,7 @@ export function usersPage(S) {
       { label: u.passkeys ? "Remove second factor and passkeys…" : "Turn off second factor…", icon: "stop", enabled: !mine && (u.second_factor || u.passkeys > 0), run: () => ask(`Turn off the second factor of ${u.name}`, `Do it only if you are sure who is asking. The password alone will be enough until it is set up again.${u.passkeys ? ` Their passkeys (${u.passkeys}) are removed too.` : ""}`, "Turn off", () => send(`${url(u)}/totp`, "DELETE")) },
       null,
       u.disabled ? { label: "Enable", icon: "play", run: () => attempt(enable(u, false)) }
-        : { label: "Disable…", icon: "pause", enabled: !mine, run: () => ask(`Disable ${u.name}`, "They cannot get in, not even with an account of the company. Their sessions end, their API tokens are revoked and their devices are cut and removed. You can enable the user again.", "Disable", () => enable(u, true)) },
+        : { label: "Disable…", icon: "pause", enabled: !mine, run: () => ask(`Disable ${u.name}`, "They cannot get in, not even with an account of the company. Their sessions end and their API tokens are revoked. You can enable the user again.", "Disable", () => enable(u, true)) },
       { label: "Delete…", icon: "trash", danger: true, enabled: !mine, run: () => ask(`Delete ${u.name}`, `The user, their sessions and their API tokens are deleted. Machines are not affected.${u.managed ? " If a rule still gives them access, they are created again when they sign in: to keep them out, disable them instead." : ""}`, "Delete", () => send(url(u), "DELETE")) },
     ];
   };
@@ -150,12 +149,12 @@ export function accountPage(S) {
   const change = btn("Change password", () => password()), create = btn("New token", () => newToken()), company = companyPanel(() => reload());
   const detail = h("p", { class: "muted" }), factor = h("section", { class: "panel" }), notes = h("ul", { class: "notes" });
   let tokens = [];
-  const logins = signIns(), mine = myProjects(), keys = passkeysPanel(me, () => reload()), devices = devicesPanel(me, keys);
-  const reload = async () => { await loadMe(); tokens = await api("/account/tokens"); await keys.update(); draw(); await Promise.all([company.update(), mine.update(), devices.update()]); };
+  const logins = signIns(), mine = myProjects(), keys = passkeysPanel(me, () => reload());
+  const reload = async () => { await loadMe(); tokens = await api("/account/tokens"); await keys.update(); draw(); await Promise.all([company.update(), mine.update()]); };
 
   const password = () => openDialog("Change password", [
     secret("Current password", "password"), fresh("New password", "new"), fresh("Repeat it", "again"),
-    h("p", { class: "muted" }, devices.count() ? "Your other sessions end, your API tokens are revoked and your devices lose the remote access: add them again afterwards." : "Your other sessions end and your API tokens are revoked."),
+    h("p", { class: "muted" }, "Your other sessions end and your API tokens are revoked."),
     keys.all().length > 0 && h("div", {}, h("span", { class: "muted" }, "Passkeys that stay. Leave out any that you do not know:"),
       h("div", { class: "choices" }, keys.all().map((k) => h("label", {}, h("input", { type: "checkbox", name: "keep", value: k.id, checked: true }), `${k.name}, added ${date(k.created)}`)))),
   ], "Change", async (f) => {
@@ -230,7 +229,7 @@ export function accountPage(S) {
   }
   let first = true;
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, current.user), detail), h("div", { class: "tools" }, change)), notes, mine.el, company.el, factor, keys.el, devices.el,
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, current.user), detail), h("div", { class: "tools" }, change)), notes, mine.el, company.el, factor, keys.el,
       h("div", { class: "bar" }, h("h2", {}, "API tokens"), h("span", { class: "grow" }), create), list.el,
       h("div", { class: "bar" }, h("h2", {}, "Recent logins")), logins.el],
     async update() { if (first) { first = false; await reload(); await logins.load(); } },

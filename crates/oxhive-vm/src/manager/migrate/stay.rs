@@ -7,14 +7,12 @@
 //! touch them until `cont` (`late-block-activate`), and that is said only after the source has given
 //! the machine up for good. The source lets go of them, with everything written, before it sends the
 //! end of the memory: a target that has all of the memory knows that the disks are complete too.
-//! If something of this failed, the locks of QEMU would still refuse the second one, unless both
-//! nodes are the same one for an NFS server: see `apart_on_nfs`.
+//! If something of this failed, the locks of QEMU would still refuse the second one.
 //!
 //! There is a single copy of the disks, so whoever ends without the machine forgets them and
 //! never deletes them: that is what `Record::stays` is for.
 
 use super::*;
-use crate::nfs::{self, Identity};
 
 /// The files that show the target that it sees the same. They go when the move has begun, or if it does not.
 pub(super) struct Proof(Vec<PathBuf>);
@@ -93,34 +91,6 @@ impl Manager {
             }
         }
         Ok(vm.disks)
-    }
-
-    pub(super) fn name_on_nfs(&self) -> Option<Identity> {
-        #[cfg(test)]
-        if let Some(name) = tests::nfs_name(&self.data) {
-            return name;
-        }
-        nfs::identity()
-    }
-
-    /// Whether an NFS server can tell this node from the other one. If it cannot, the disks have
-    /// no locks and the first node may already be unable to write. Or what could not be known.
-    pub(super) async fn apart_on_nfs(&self, peer: &Peer, vm: &Vm) -> Result<Option<String>> {
-        let on_nfs = self.disk_files(vm)?.iter().any(|f| nfs::is_on_nfs(f));
-        #[cfg(test)]
-        let on_nfs = on_nfs || tests::nfs_name(&self.data).is_some();
-        if !on_nfs {
-            return Ok(None);
-        }
-        let theirs = async {
-            let answer = self.nodes.connect(peer).await.ok()?.try_ask(&Ask::Nfs, Duration::from_secs(20)).await.ok()?.ok()?;
-            serde_json::from_value::<Option<Identity>>(answer).ok()?
-        };
-        match (self.name_on_nfs(), theirs.await) {
-            (Some(a), Some(b)) if a == b => Err(Error::conflict(format!("This node and {} are the same one for the NFS server of its disks, because both are called {}. Each takes away the locks of the other, so the machine may already be unable to write: disconnect the drive on one of them and give that node another host name", peer.name, a.host))),
-            (Some(_), Some(_)) => Ok(None),
-            _ => Ok(Some(format!("It is not known whether the NFS server of its disks can tell this node from {}. If both have the same host name, do not move it: see Storage", peer.name))),
-        }
     }
 
     /// QEMU does not touch the disks when the memory arrives, but when it is told to run.

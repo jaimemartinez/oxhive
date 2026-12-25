@@ -427,7 +427,7 @@ fn a_card_in_use_is_not_put_in_a_group() {
     reject(&|v| v.ifaces.get_mut("eno3").unwrap().master = Some("bond0".into()), "already belongs to bond0");
     reject(&|v| drop(v.ifaces.remove("eno3")), "no interface eno3");
     let mut both = grouped("backup", None);
-    both.networks.push(Network { name: "other".into(), kind: Kind::Vlan { vlan: Some(9), interfaces: [("node-a".to_string(), "eno3".to_string())].into() }, cidrs: vec!["10.99.0.0/24".parse().unwrap()], mtu: None, gateway: None, ipv6: None, dhcp: None, door: None });
+    both.networks.push(Network { name: "other".into(), kind: Kind::Vlan { vlan: Some(9), interfaces: [("node-a".to_string(), "eno3".to_string())].into() }, cidrs: vec!["10.99.0.0/24".parse().unwrap()], mtu: None, gateway: None, ipv6: None, dhcp: None });
     assert!(both.validate().unwrap_err().to_string().contains("eno3 is used by network other"));
     let mut gone = grouped("backup", None);
     gone.bonds.clear();

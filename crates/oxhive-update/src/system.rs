@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROGRAMS: &str = "/usr/lib/oxhive/";
 /// Of their own, with root. They come first: the modules use them.
-const UNITS: [&str; 6] = ["oxhive-node", "oxhive-shares", "oxhive-volumes", "oxhive-folders", "oxhive-box", "oxhive-net"];
+const UNITS: [&str; 4] = ["oxhive-node", "oxhive-volumes", "oxhive-box", "oxhive-net"];
 const SUPERVISOR: &str = "oxhive";
 /// Told to the scripts of the package: whoever restarts here is us.
 pub const GUIDED: (&str, &str) = ("OXHIVE_GUIDED_UPDATE", "1");
@@ -193,7 +193,6 @@ impl Host for System {
         let file = self.kept.get(r).ok_or_else(|| format!("the package of version {} is not there or is damaged", r.version))?;
         let _lock = lock()?;
         let env = [GUIDED, ("DPKG_FRONTEND_LOCKED", "1")];
-        crate::package::reads_store(r)?;
         println!("Installing {}", r.version);
         let force = "--force-confold,confdef,downgrade";
         tool_with("dpkg", &[force, "-i", file.to_str().ok_or("a strange name")?], &env)?;
@@ -203,10 +202,6 @@ impl Host for System {
             Some(i) if i == *r => tool("dpkg", &["--verify", NAME]).map(drop),
             i => Err(format!("dpkg ended well, but what is installed is {}", i.map_or("nothing".into(), |i| i.version))),
         }
-    }
-
-    fn fits(&mut self, r: &Release) -> Done {
-        crate::package::reads_store(r)
     }
 
     fn services(&mut self) -> Result<Vec<String>, String> {
@@ -237,11 +232,6 @@ impl Host for System {
     fn change(&mut self, name: &str, any: bool) -> Done {
         println!("Changing {name}");
         if name == SUPERVISOR || UNITS.contains(&name) {
-            if name != SUPERVISOR && tool("systemctl", &["show", "-p", "LoadState", "--value", &format!("{name}.service")])?.trim() == "not-found" {
-                // An older version came back that does not have it. Its package should have stopped it already.
-                let _ = tool("systemctl", &["stop", &format!("{name}.service")]);
-                return if unit(name).0 { Err("it is not in this version, and it goes on running".into()) } else { Ok(()) };
-            }
             if !unit(name).1.is_some_and(is_current) {
                 tool("systemctl", &["restart", &format!("{name}.service")])?;
             }

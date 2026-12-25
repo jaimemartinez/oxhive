@@ -62,8 +62,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/trim` | Release the unused space of machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/clone` | Copy machine `id` to `name` | Administrator of all | [NewClone](#newclone) | `202`, a task |
 | `POST /vms/{id}/clone/cancel` | Cancel the copy of machine `id` | Administrator of the machine |  | `204` |
-| `GET /vms/{id}/folders` | The folders that this node shares, those that the machine wants, and what is missing | Administrator of all |  | `200` |
-| `PUT /vms/{id}/folders` | Give the machine these folders of the node, and no other. If it is running, from its next start | Administrator of all | [NewFolders](#newfolders) | `202`, a task |
 | `POST /vms/{id}/migrate` | Move machine `id` to `to` | Administrator of all | [Trip](#trip) | `202`, a task |
 | `POST /vms/{id}/migrate/check` | Whether the machine could move to another node, and what is against it | Administrator of all | [Target](#target) | `200` |
 | `POST /vms/{id}/migrate/cancel` | Cancel the migration of machine `id` | Administrator of all |  | `204` |
@@ -74,19 +72,8 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /vms/{id}/disks` | Add a disk to machine `id` | Administrator of the machine | [NewDisk](#newdisk) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/resize` | Grow disk `index` of machine `id` | Administrator of the machine | [Resize](#resize) | `202`, a task |
 | `POST /vms/{id}/disks/{index}/move` | Move disk `index` of machine `id` to another location | Administrator of the machine | [Move](#move) | `202`, a task |
-| `POST /vms/{id}/disks/{index}/detach` | Detach disk `index` of machine `id` | Administrator of the machine | [Detach](#detach) | `202`, a task |
-| `POST /vms/{id}/detached/{index}/attach` | Attach the detached disk `index` of machine `id` | Administrator of the machine | [Attach](#attach) | `202`, a task |
-| `DELETE /vms/{id}/detached/{index}` | Delete the detached disk `index` of machine `id` | Administrator of the machine |  | `202`, a task |
-| `POST /vms/{id}/changes/check` | What would change now with those settings, and what would wait for the next start and why | Administrator of the machine | [Settings](#settings) | `200` |
-| `PUT /vms/{id}/disc` | Change the disc of machine `id` | Administrator of the machine | [Disc](#disc) | `202`, a task |
 | `POST /vms/{id}/move/cancel` | Cancel moving a disk of machine `id` | Administrator of the machine |  | `204` |
-| `GET /vms/{id}/snapshots` | The snapshots of a machine. `automatic` are those made by a rule, which deletes them | Viewer of the machine |  | `200` |
-| `GET /snapshot-rule` | When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted | Viewer, with what they see |  | `200` |
-| `PUT /snapshot-rule` | Change the rule of every machine without one of its own | Administrator of all | [SnapshotRule](#snapshotrule) | `202`, a task |
-| `POST /snapshot-rule/preview` | Which snapshots a rule would delete, what that would free and what there would be in time, without changing anything | Administrator of all | [SnapshotRule](#snapshotrule) | `200` |
-| `GET /vms/{id}/snapshot-rule` | The same for one machine, and when its last one was made and its next one will be | Viewer of the machine |  | `200` |
-| `PUT /vms/{id}/snapshot-rule` | Give the machine a rule of its own, or none to follow the general one | Administrator of the machine | [OwnSnapshotRule](#ownsnapshotrule) | `202`, a task |
-| `POST /vms/{id}/snapshot-rule/preview` | The same for one machine | Administrator of the machine | [SnapshotRule](#snapshotrule) | `200` |
+| `GET /vms/{id}/snapshots` | The snapshots of a machine | Viewer of the machine |  | `200` |
 | `POST /vms/{id}/snapshots` | Create snapshot `name` of machine `id` | Operator of the machine | [NewSnapshot](#newsnapshot) | `202`, a task |
 | `DELETE /vms/{id}/snapshots/{name}` | Delete snapshot `name` of machine `id` | Operator of the machine |  | `202`, a task |
 | `POST /vms/{id}/snapshots/{name}/rollback` | Return machine `id` to snapshot `name` | Operator of the machine |  | `202`, a task |
@@ -204,12 +191,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /isos` | The ISO images | Viewer, with what they see |  | `200` |
 | `PUT /isos/{name}` | Upload the ISO `name` | Administrator of all | `?` [Published](#published), the file | `201` |
 | `DELETE /isos/{name}` | Delete the ISO `name` | Administrator of all |  | `204` |
-| `GET /downloads` | The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem` | Administrator of all |  | `200` |
-| `POST /downloads` | Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true | Administrator of all | [NewDownload](#newdownload) | `202`, a task |
-| `POST /downloads/look` | What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself | Administrator of all | [LookAt](#lookat) | `200` |
-| `PUT /downloads/inside` | The places of the inner network, as `host:port`, from which images may be downloaded | Administrator, only from the browser | [Inside](#inside) | `204` |
-| `DELETE /downloads/{name}` | Cancel a download, or forget it. A file that is whole stays | Administrator of all |  | `204` |
-| `POST /downloads/{name}/resume` | Go on with a download that stopped | Administrator of all |  | `202`, a task |
 
 ## Storage and networks
 
@@ -232,18 +213,13 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /storage` | Add the storage location `name` | Administrator of all | [NewLocation](#newlocation) | `202`, a task |
 | `GET /storage/pools` | The LVM and ZFS pools that the administrator of the node allows, for a new location | Administrator of all |  | `200` |
 | `DELETE /storage/{name}` | Remove the storage location `name` | Administrator of all |  | `202`, a task |
-| `PUT /storage/{name}/safe-writes` | What a person knows of a network drive: whether its server confirms a write only when it is on its drive (`yes`, `no`, `unknown`) | Administrator of all | [SafeWritesAnswer](#safewritesanswer) | `204` |
-| `GET /shares` | The network drives that the node keeps connected, without asking their servers. `user` is the number of the user that writes there | Administrator of all |  | `200` |
-| `POST /shares` | Connect a network drive, NFS 4, SMB 3, iSCSI or NVMe over TCP, and make it a storage location with that name. For one that is there, it changes its user and password. The password is never answered | Administrator of all | [NewShare](#newshare) | `202`, a task |
-| `POST /shares/examine` | What is in an iSCSI or NVMe drive, without changing it: `nothing`, `ours` (with the `node` that did not leave it well) or `other`. To erase it, its `seal` has to be given back | Administrator of all | [NewShare](#newshare) | `200` |
-| `DELETE /shares/{name}` | Forget the location, if no machine has disks there, and disconnect its drive. What is in it stays. `force` leaves behind a server that is gone | Administrator of all | `?` [Leaving](#leaving) | `202`, a task |
 | `DELETE /storage/{name}/unused/{volume}` | Delete volume `volume`, which no machine has, from location `name` | Administrator of all |  | `202`, a task |
 
 ## The node
 
 | Route | | Needs | Sends | Answers |
 |---|---|---|---|---|
-| `GET /node` | The node: system, load, memory and what it supports. `nfs` is who it is for NFS servers: its host name and, in `own`, another name if it has one. It is null if it has not used NFS | Viewer, with what they see |  | `200` |
+| `GET /node` | The node: system, load, memory and what it supports | Viewer, with what they see |  | `200` |
 | `GET /history` | Processor and memory of the node and of each machine in the last 10 minutes, in percent | Viewer, with what they see |  | `200` |
 | `GET /metrics` | What is known now of the node and the machines, in the text format of Prometheus | Viewer, with what they see |  | `200`, text |
 | `GET /node/metrics` | The use of the node over a time: average and highest of each point, null if it was not measured | Viewer of all | `?` [Range](#range) | `200` |
@@ -303,8 +279,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /moves/{id}/decide` | Settle the migration `id` by hand | Administrator of all | [Decision](#decision) | `202`, a task |
 | `GET /nodes` | The paired nodes and the migrations | Viewer of all |  | `200` |
 | `POST /nodes` | Pair this node with `name` | Administrator, only from the browser | [Peer](#peer) | `202`, a task |
-| `PUT /nodes/listen` | Let paired nodes reach this one at port `port` | Administrator, only from the browser | [Opening](#opening) | `204` |
-| `DELETE /nodes/listen` | Stop letting other nodes reach this one | Administrator, only from the browser |  | `204` |
 | `DELETE /nodes/{fingerprint}` | Unpair node `name` | Administrator, only from the browser |  | `202`, a task |
 | `PUT /nodes/{fingerprint}/manage` | Change what node `name` may do here | Administrator, only from the browser | [Grant](#grant) | `202`, a task |
 | `GET /fleet` | What is known now of the paired nodes, without waiting for them | Viewer of all. Not from another node |  | `200` |
@@ -337,9 +311,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /account/passkeys` | Start adding a passkey | Only from the browser | [Proof](#proof) | `200` |
 | `PUT /account/passkeys` | Add the passkey `name` | Only from the browser | [NewPasskey](#newpasskey) | `204` |
 | `DELETE /account/passkeys/{passkey}` | Remove the passkey `name` | Only from the browser | [Proof](#proof) | `204` |
-| `GET /account/devices` | Your devices for remote access, and the machines that they reach. Without their private keys, which this server never has | Only from the browser |  | `200` |
-| `POST /account/devices` | Add the device `name` for remote access | Only from the browser | [NewDevice](#newdevice) | `200` |
-| `DELETE /account/devices/{device}` | Remove the device `name` from remote access | Only from the browser |  | `200` |
 | `GET /account/tokens` | The API tokens of whoever asks, without their secrets | Only from the browser |  | `200` |
 | `POST /account/tokens` | Create the API token `name` | Only from the browser | [NewToken](#newtoken) | `200` |
 | `DELETE /account/tokens/{token}` | Revoke the API token `name` | Only from the browser |  | `204` |
@@ -352,9 +323,6 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /users/{name}` | Delete user `name` | Administrator, only from the browser |  | `204` |
 | `DELETE /users/{name}/totp` | Turn off the second factor of `name` | Administrator, only from the browser |  | `204` |
 | `DELETE /users/{name}/company` | Unlink user `name` from the company account | Administrator, only from the browser |  | `204` |
-| `GET /vpn` | The devices of everybody, the settings of remote access, and what is open to it | Administrator, only from the browser |  | `200` |
-| `PUT /vpn/settings` | Change the settings of remote access | Administrator, only from the browser | [RemoteAccess](#remoteaccess) | `200` |
-| `DELETE /vpn/{user}/{device}` | Cut the device `name` of `user` | Administrator, only from the browser |  | `200` |
 | `GET /access` | The roles, the groups, what is given to each person and the machines that each tag gives access to | Administrator, only from the browser |  | `200` |
 | `PUT /access/roles/{name}` | Change the role `name` | Administrator, only from the browser | [NewRole](#newrole) | `204` |
 | `DELETE /access/roles/{name}` | Delete the role `name` | Administrator, only from the browser |  | `204` |
@@ -424,12 +392,6 @@ What the browser gives when a passkey is used. Everything in base64url.
 | `authenticator_data` | text | Required. |
 | `signature` | text | Required. |
 | `user_handle` | text or null | What the device calls the user, if it says it. |
-
-### Attach
-
-| Field | Type | |
-|---|---|---|
-| `to` | number or null | Another machine of this node. Without it, the one it was in. |
 
 ### Autostart
 
@@ -592,12 +554,6 @@ Where to copy the backups, as somebody writes it.
 | `opens` | text or null | Passphrase or recovery key of the repository that is already there. |
 | `keep` | [Keep](#keep) or null | How many copies stay of what is deleted here; null keeps all of them. |
 
-### Detach
-
-| Field | Type | |
-|---|---|---|
-| `sure` | yes or no | Even if the system of the machine says that it is using it. |
-
 ### DirectoryKind
 
 - `active`: Active Directory, or Samba in its place.
@@ -630,13 +586,6 @@ What to try, before saving it.
 |---|---|---|
 | `settings` | [DirectorySettings](#directorysettings) | Required. |
 | `person` | text | Somebody to look for, without their password. |
-
-### Disc
-
-| Field | Type | |
-|---|---|---|
-| `iso` | text or null | Required. Null to leave the drive empty. |
-| `force` | yes or no | Take out the one there is even if the system of the machine is using it. |
 
 ### Disks
 
@@ -731,14 +680,6 @@ People who are given the same.
 | `members` | list of text | Required. |
 | `grants` | list of [Given](#given) | Required. |
 
-### Importance
-
-What a machine is for.
-
-- `critical`: Goes before the others, and is the last to be stopped if the node runs out of memory.
-- `normal`
-- `background`: Takes what the others leave, and is the first to be stopped if the node runs out of memory.
-
 ### Input
 
 With `"type": "key"`
@@ -762,12 +703,6 @@ With `"type": "button"`
 | `button` | [Button](#button) | Required. |
 | `down` | yes or no | Required. |
 
-### Inside
-
-| Field | Type | |
-|---|---|---|
-| `places` | list of text | Required. `host:port` each one, as in the address. |
-
 ### Keep
 
 How many good backups stay: the newest ones, and the newest of each of the last days, weeks, months and years that have one. A backup stays if any of them wants it.
@@ -780,23 +715,11 @@ How many good backups stay: the newest ones, and the newest of each of the last 
 | `monthly` | number | Required. |
 | `yearly` | number | Required. |
 
-### Leaving
-
-| Field | Type | |
-|---|---|---|
-| `force` | yes or no | Although its server does not answer: what had not reached it is lost. |
-
 ### LogFrom
 
 | Field | Type | |
 |---|---|---|
 | `after` | number or null | The `next` of the last answer; without it, the last part. |
-
-### LookAt
-
-| Field | Type | |
-|---|---|---|
-| `url` | text | Required. |
 
 ### Maintain
 
@@ -874,14 +797,6 @@ With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may
 | `settings` | [BoxSettings](#boxsettings) | Required. |
 | `image` | text | Required. Name or checksum of an image that is already on the node. |
 
-### NewDevice
-
-| Field | Type | |
-|---|---|---|
-| `name` | text | Required. |
-| `key` | text | Required. Its public key, in base64. The private one stays on the device. |
-| `proof` | [Proof](#proof) | Not asked of whoever signs in with a company account: they must have signed in within the last 15 minutes. |
-
 ### NewDisk
 
 What is asked for. Files are always chosen here, never by whoever asks.
@@ -891,24 +806,6 @@ What is asked for. Files are always chosen here, never by whoever asks.
 | `size_gib` | number | Required. |
 | `bus` | [Bus](#bus) |  |
 | `location` | text or null | None for the data folder. |
-
-### NewDownload
-
-| Field | Type | |
-|---|---|---|
-| `url` | text | Required. |
-| `name` | text | Required. |
-| `sum` | text or null | The SHA-256 or SHA-512 that its author published. |
-| `sums` | text or null | Or the address of the list that has it. |
-| `unchecked` | yes or no | Without any of them, it has to be said. |
-
-### NewFolders
-
-All that it will have: whichever is not here is taken away.
-
-| Field | Type | |
-|---|---|---|
-| `folders` | list of [SharedFolder](#sharedfolder) | Required. |
 
 ### NewGrants
 
@@ -1020,23 +917,6 @@ To create an encrypted repository where there is none. The recovery key is given
 | `nodes` | list of text | Required. The fingerprints of the others, in order. This node is always the last one. |
 | `maintenance` | yes or no | Required. Empty each one first, where there is high availability. |
 
-### NewShare
-
-| Field | Type | |
-|---|---|---|
-| `name` | text | The one of the storage location that it will be. To examine a drive it is not needed. |
-| `kind` | [ShareKind](#sharekind) | Required. |
-| `server` | text | Required. |
-| `folder` | text | Required. In NFS, the complete path of the folder in the server. In SMB, the name of the shared folder. In iSCSI and NVMe, the name of the target. |
-| `port` | number or null | Of iSCSI and NVMe, if it is not the usual one. |
-| `number` | number or null | Which of the drives of the target: 0 is the first one in iSCSI, and 1 in NVMe. |
-| `user` | text or null |  |
-| `domain` | text or null |  |
-| `password` | text or null |  |
-| `safe_writes` | [SafeWrites](#safewrites) or null | Whether its server confirms a write only when it is on its drive. |
-| `erase` | text or null | Everything in this drive of blocks is lost: the `seal` of what was seen when it was examined. |
-| `take` | yes or no | Another node had this drive and did not leave it well, and somebody made sure that it is off. |
-
 ### NewShared
 
 | Field | Type | |
@@ -1098,12 +978,6 @@ Its own rule, or none to follow the general one.
 |---|---|---|
 | `rule` | [OwnRule](#ownrule) or null |  |
 
-### Opening
-
-| Field | Type | |
-|---|---|---|
-| `port` | number | Required. |
-
 ### Over
 
 What a role is given over.
@@ -1143,14 +1017,6 @@ What one machine does differently.
 | `keep` | [Keep](#keep) | Required. |
 | `protect_days` | number or null |  |
 
-### OwnSnapshotRule
-
-Its own rule, or null to follow the general one.
-
-| Field | Type | |
-|---|---|---|
-| `rule` | [SnapshotRule](#snapshotrule) or null |  |
-
 ### Package
 
 | Field | Type | |
@@ -1178,7 +1044,6 @@ One thing that a role may include.
 
 - `vm-view`
 - `vm-console`
-- `vm-reach`
 - `vm-terminal`
 - `vm-power`
 - `vm-snapshot`
@@ -1192,8 +1057,6 @@ One thing that a role may include.
 - `vm-start-anyway`
 - `vm-clone`
 - `vm-migrate`
-- `vm-priority`
-- `folder-share`
 - `vm-create`
 - `vm-restore`
 - `network-use`
@@ -1340,15 +1203,6 @@ Over the machine that it was made from.
 |---|---|---|
 | `range` | text | Required. `hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now. |
 
-### RemoteAccess
-
-| Field | Type | |
-|---|---|---|
-| `on` | yes or no | Required. |
-| `address` | text | Required. Where the devices find this node from outside: a name or an address. |
-| `port` | number | Required. UDP. The same number has to arrive here through the router, if there is one. |
-| `range` | text | Required. Addresses of the devices, which only they use. |
-
 ### ReplicaRule
 
 | Field | Type | |
@@ -1367,16 +1221,6 @@ Over the machine that it was made from.
 | Field | Type | |
 |---|---|---|
 | `size_gib` | number | Required. |
-
-### Resources
-
-What a machine gets of its node when others want the same. It changes at any time, also while it runs.
-
-| Field | Type | |
-|---|---|---|
-| `importance` | [Importance](#importance) | Required. |
-| `cpu_share` | number or null | Its share of the processor for each core, in percent of what a normal machine gets. Null for the one of its importance. |
-| `cpu_limit` | number or null | The most processor that it may use even if there is more free: 100 is one core of the node. Null without limit. |
 
 ### Restart
 
@@ -1437,20 +1281,6 @@ Nothing is changed by asking.
 | `locations` | list of text or null |  |
 | `isolated` | yes or no | Without network, until somebody connects it. |
 
-### SafeWrites
-
-Whether the server of a network drive says that something is written only once it would survive its own power cut. It cannot be seen from here, so it is what a person answered.
-
-- `yes`
-- `no`
-- `unknown`
-
-### SafeWritesAnswer
-
-| Field | Type | |
-|---|---|---|
-| `answer` | [SafeWrites](#safewrites) | Required. |
-
 ### SaveAs
 
 | Field | Type | |
@@ -1501,7 +1331,7 @@ Another server that will send its backups here.
 
 ### Settings
 
-The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`, `note` and `resources`, at any time).
+The part that can be edited while the VM is stopped (`name`, `autostart`, `tags` and `note`, at any time).
 
 | Field | Type | |
 |---|---|---|
@@ -1520,15 +1350,6 @@ The part that can be edited while the VM is stopped (`name`, `autostart`, `tags`
 | `system` | [System](#system) | What it carries: Windows waits and keeps the time with less work if it knows where it is. |
 | `tags` | list of text | Words to find it and to group it with others. One that gives access to people only counts once an administrator of everything accepts it for this machine. |
 | `note` | text | What whoever looks after it should know. |
-| `resources` | [Resources](#resources) or null | What it gets of the node when others want the same. If it does not come, it stays as it was; `{}` is a normal machine without limits. It takes a permission of its own. |
-| `folders` | list of [SharedFolder](#sharedfolder) or null | Folders of the node that it sees. If they do not come, they stay as they were. They are changed in a place of their own, with their own permission. An older node refuses the machine instead of starting it without them. |
-
-### ShareKind
-
-- `nfs`
-- `smb`
-- `iscsi`
-- `nvme`
 
 ### SharedChange
 
@@ -1551,15 +1372,6 @@ What a person may change.
 | `groups` | list of [Group](#group) |  |
 | `rules` | list of [NetworkRule](#networkrule) |  |
 
-### SharedFolder
-
-By the name that the administrator of the node gave it, which is also what the guest mounts.
-
-| Field | Type | |
-|---|---|---|
-| `name` | text | Required. |
-| `write` | yes or no | Without it, the machine can only read it. |
-
 ### Sheet
 
 | Field | Type | |
@@ -1579,13 +1391,6 @@ By the name that the administrator of the node gave it, which is also what the g
 | Field | Type | |
 |---|---|---|
 | `secret` | text | Required. The recovery key or the passphrase of its copies. |
-
-### SnapshotRule
-
-| Field | Type | |
-|---|---|---|
-| `every_hours` | number or null | Hours between automatic snapshots; null for none. |
-| `keep` | [Keep](#keep) | Required. How many stay: the newest, and one for each of the last days, weeks, months and years. |
 
 ### Source
 
@@ -1660,13 +1465,12 @@ What system it carries, as far as its virtual processor has to know.
 ### UpdateAt
 
 - `next-start`
-- `now`
 
 ### UpdateWhen
 
 | Field | Type | |
 |---|---|---|
-| `at` | [UpdateAt](#updateat) or null | `next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. `now` changes at once what can be, and only what is left waits: `POST /vms/{id}/changes/check` says which is which. |
+| `at` | [UpdateAt](#updateat) or null | `next-start` keeps for the next start what cannot change while the machine runs. It has to be shut down and started from here: restarting from inside is not enough. The same settings it has now forget what was waiting. |
 
 ### UsageRange
 

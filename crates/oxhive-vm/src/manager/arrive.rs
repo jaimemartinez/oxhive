@@ -235,8 +235,6 @@ impl Manager {
             if isolated {
                 Self::isolate(vm);
             }
-            // It is another machine, and it has to start now: nobody has accepted them for it.
-            vm.settings.folders = None;
             Ok(())
         }).await?;
         if start {
@@ -475,14 +473,10 @@ impl Manager {
     }
 
     /// One look at a machine that is arriving: starts what is missing, takes note of what ended.
-    pub(super) async fn tend(self: &Arc<Self>, e: &Arc<Entry>) -> anyhow::Result<()> {
+    async fn tend(self: &Arc<Self>, e: &Arc<Entry>) -> anyhow::Result<()> {
         // Whoever holds it is starting or changing the machine: the next time.
         let Ok(_op) = e.op.try_lock() else { return Ok(()) };
         if e.require_unused().is_err() {
-            return Ok(());
-        }
-        // A cut just before the end: there is nothing to read any more, so it does not need the backup.
-        if self.settle_arrival(e).await.map_err(|e| anyhow::anyhow!(e.message))? {
             return Ok(());
         }
         let Some(a) = e.arriving() else { return Ok(()) };
@@ -524,7 +518,7 @@ impl Manager {
         let mut note = a.note.clone();
         let mut done = 0;
         for i in a.note.left.clone() {
-            let device = if running { qemu::disk_name(&vm, i) } else { format!("image{i}") };
+            let device = if running { format!("disk{i}") } else { format!("image{i}") };
             match progress(&jobs, i) {
                 Some(p) => {
                     done += p.done;
@@ -721,37 +715,10 @@ mod tests {
         let line = format!("qemu-io disk{disk} \"read -P {value} {at}M 1M\"");
         let log = m.vm_dir(id).join("qemu.log");
         let before = std::fs::read_to_string(&log).unwrap().len();
-        let e = m.entry(id).unwrap();
-        let said = e.qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
+        m.entry(id).unwrap().qmp("human-monitor-command", Some(json!({ "command-line": line }))).await.unwrap();
         let text = std::fs::read_to_string(&log).unwrap()[before..].to_string();
         assert!(!text.contains("verification failed"), "wrong data: {text}");
-        let good = text.contains("read 1048576");
-        if !good {
-            let feed = Manager::feed_state(&m.vm_dir(id)).map(|s| (s.trouble, s.failures));
-            let runs = feed_pid(m, id).map(is_running);
-            let (now, disks) = (status(m, id).await, e.arriving().map(|a| (a.note.left, a.note.whole)));
-            println!("{line} did not read: it said {said} and wrote {text:?}; the machine is {now}, disks left and whole {disks:?}; who reads the backup runs {runs:?}, trouble and failures {feed:?}");
-        }
-        good
-    }
-
-    /// Somebody asks for something long and leaves. What QEMU answers to that is for nobody.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_answer_to_somebody_who_left_is_not_for_the_next_one() {
-        let (lab, _) = made(1).await;
-        let m = lab.0.clone();
-        m.start(100).await.unwrap();
-        let e = m.entry(100).unwrap();
-        // This order never ends if it finds the firmware reading the disk (QEMU 8.2.2).
-        e.qmp("stop", None).await.unwrap();
-        for _ in 0..3 {
-            let long = e.qmp("human-monitor-command", Some(json!({ "command-line": "qemu-io disk0 \"sleep 700\"" })));
-            assert!(tokio::time::timeout(Duration::from_millis(200), long).await.is_err(), "it was still at it");
-            assert_eq!(status(&m, 100).await, "paused");
-            assert!(e.qmp("query-name", None).await.unwrap().get("status").is_none());
-            assert!(reads(&m, 100, 0, 2, 0).await);
-        }
-        lab.end().await;
+        text.contains("read 1048576")
     }
 
     fn feed_pid(m: &Manager, id: u32) -> Option<u32> {
@@ -764,12 +731,6 @@ mod tests {
         let p = sys.process(Pid::from_u32(pid)).expect("it is running");
         p.kill();
         p.wait();
-    }
-
-    fn is_running(pid: u32) -> bool {
-        let mut sys = System::new();
-        sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
-        sys.process(Pid::from_u32(pid)).is_some_and(crate::process::runs)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -807,28 +768,6 @@ mod tests {
         assert!([JOURNAL, STATE, SOCKET, PID].iter().all(|f| !dir.join(f).exists()));
         m.delete_backup(Place::First, b).await.unwrap();
         m.start(id).await.unwrap();
-        lab.end().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_cut_at_the_very_end_does_not_need_the_backup_again() {
-        let (lab, b) = made(8).await;
-        let m = lab.0.clone();
-        let id = m.run_backup(b, None, false, vec![], true, false).await.unwrap();
-        let (e, dir) = (m.entry(id).unwrap(), m.vm_dir(id));
-        let mut note = e.arriving().unwrap().note;
-        arrived(&m, id).await;
-        // As it is between the last disk and forgetting it: the process has ended, its files are there.
-        note.left.clear();
-        std::fs::write(dir.join(JOURNAL), serde_json::to_vec(&note).unwrap()).unwrap();
-        std::fs::write(dir.join(PID), "4194304").unwrap();
-        *e.arriving.write().unwrap() = read(&dir);
-        assert!(e.arriving().is_some());
-        std::fs::rename(lab.1.join("backups"), lab.1.join("away")).unwrap();
-        tend(&m, id).await;
-        assert!(e.arriving().is_none() && [JOURNAL, STATE, SOCKET, PID].iter().all(|f| !dir.join(f).exists()));
-        assert_eq!(status(&m, id).await, "running");
-        std::fs::rename(lab.1.join("away"), lab.1.join("backups")).unwrap();
         lab.end().await;
     }
 
@@ -940,7 +879,7 @@ mod tests {
         assert!(start.elapsed() > Duration::from_secs(15), "it waits before it gives up");
         let e = m.entry(id).unwrap();
         m.refresh(&e).await;
-        let said = e.problem.lock().unwrap().as_ref().unwrap().text.clone();
+        let said = e.problem.lock().unwrap().clone().unwrap();
         println!("{said}");
         assert!(said.contains("still running from its backup, which cannot be read now") && said.contains("goes on by itself"), "{said}");
 
@@ -966,15 +905,7 @@ mod tests {
         // The next server, and once more.
         m = again(&mut lab).await;
         if let Some(pid) = feed_pid(&m, id) {
-            if is_running(pid) {
-                kill(pid);
-            } else {
-                // Only the server ends it, when nothing is left: the one before was stopped just then.
-                let left = m.entry(id).unwrap().arriving().map(|a| a.note.left).unwrap_or_default();
-                let log = std::fs::read_to_string(m.vm_dir(id).join("arrive.log")).unwrap_or_default();
-                assert!(left.is_empty(), "it ended alone with {left:?} left: {log}");
-                println!("it had just been ended");
-            }
+            kill(pid);
         }
         arrived(&m, id).await;
         assert_eq!((m.entry(id).unwrap().runtime().unwrap().pid, status(&m, id).await.as_str()), (rt.pid, "running"));

@@ -4,8 +4,9 @@
 Nothing is written to a drive before everything is known, checked and accepted. When in doubt it stops.
 
 It asks in text by itself, or through a program that only asks and shows (talk.py). What is decided is here."""
-import dataclasses, errno, ipaddress, json, os, re, secrets, shutil, stat, subprocess, sys, tomllib
+import dataclasses, errno, hashlib, ipaddress, json, os, re, secrets, shutil, stat, subprocess, sys, tomllib, unicodedata
 
+import zones
 from spanish import ES
 
 MEDIUM, ANSWERS, TARGET = "/run/live/medium", "OXHIVE", "/target"
@@ -209,7 +210,7 @@ def tree(node):
         yield from tree(c)
 
 
-def judge(node, started_from, blank):
+def judge(node, started_from, blank, uefi=True):
     """`started_from`: the drives that the installer needs. None if that is not known."""
     names = {n["path"] for n in tree(node)}
     mounted = [m for n in tree(node) for m in n.get("mountpoints") or [] if m]
@@ -224,8 +225,14 @@ def judge(node, started_from, blank):
         why = Said("it is in use")
     elif node["size"] < SMALLEST:
         why = Said("it is too small: {size} are needed", size=Size(SMALLEST))
+    elif not uefi and node.get("log-sec", 512) != 512:
+        why = Said("its sectors are of {size} bytes, and a computer that starts with BIOS cannot start from it. If yours has UEFI, turn it on", size=node["log-sec"])
     clean = lambda k: re.sub(r"[^\x20-\x7e]", "", str(node.get(k) or "")).strip()
     return Drive(node["path"], node["size"], clean("model"), clean("serial"), clean("tran"), holds(node, blank), why, parts(node))
+
+
+def has_uefi():
+    return os.path.isdir("/sys/firmware/efi")
 
 
 def sources():
@@ -242,11 +249,11 @@ def sources():
 
 def drives():
     run("udevadm", "settle")
-    all_ = json.loads(run("lsblk", "-Jbo", "PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,RO,FSTYPE,LABEL,PTTYPE,MOUNTPOINTS", quiet=True))["blockdevices"]
+    all_ = json.loads(run("lsblk", "-Jbo", "PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,RO,FSTYPE,LABEL,PTTYPE,MOUNTPOINTS,LOG-SEC", quiet=True))["blockdevices"]
     started = sources()
     # Linux gives the names as they answer, each time in another order.
     all_.sort(key=lambda d: tuple(d[k] or "" for k in ("tran", "model", "serial", "path")))
-    return [judge(d, started, is_blank(d["path"], d["size"])) for d in all_ if d["type"] == "disk" and d["size"] and not re.match(r"/dev/(zram|nbd|ram|fd)", d["path"])]
+    return [judge(d, started, is_blank(d["path"], d["size"]), has_uefi()) for d in all_ if d["type"] == "disk" and d["size"] and not re.match(r"/dev/(zram|nbd|ram|fd)", d["path"])]
 
 
 def cards():
@@ -290,6 +297,7 @@ BY_MAC = "\n[DHCPv4]\nClientIdentifier=mac\n"
 class Plan:
     name: str
     keyboard: str
+    zone: str
     drive: Drive
     mac: str
     address: str  # "dhcp" or with its prefix
@@ -305,16 +313,37 @@ class Plan:
             return Said("the address that the network gives (DHCP)")
         return Said("{address}, gateway {gateway}, DNS {dns}", address=self.address, gateway=self.gateway or Said("none"), dns=", ".join(self.dns) or Said("none"))
 
+    def place(self):
+        name, (_, far) = zones.name(self.zone, LANG), zones.hour(self.zone)
+        return "UTC" if self.zone == zones.UTC else f"{name} ({self.zone}, {far})"
+
     def text(self):
         on = Several([Said("    - {what}", what=h) for h in self.drive.holds] or [Said("    nothing")], "\n")
-        return Said("Name: {name}\nKeyboard: {keyboard}\nNetwork: card {mac}, {net}\n\nThis drive will be ERASED:\n  {drive}\n  On it now:\n{on}\n\nThe other drives are not touched.",
-            name=self.name, keyboard=KEYBOARDS[self.keyboard], mac=self.mac, net=self.net(), drive=self.drive.text(), on=on)
+        return Said("Name: {name}\nKeyboard: {keyboard}\nTime zone: {zone}\nNetwork: card {mac}, {net}\n\nThis drive will be ERASED:\n  {drive}\n  On it now:\n{on}\n\nThe other drives are not touched.",
+            name=self.name, keyboard=KEYBOARDS[self.keyboard], zone=plain(self.place()), mac=self.mac, net=self.net(), drive=self.drive.text(), on=on)
 
 
 def good_name(v):
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", v):
         raise Stop("{name!r} cannot be the name of a node: lowercase letters, digits and hyphens, up to 63", name=v)
     return v
+
+
+def good_zone(v):
+    if not zones.known(v):
+        raise Stop("The time zone {zone!r} is not known: write it like Europe/Madrid, or UTC", zone=v)
+    return v
+
+
+def plain(text):
+    """With the signs that the font of a plain console has."""
+    def one(c):
+        try:
+            c.encode("cp437")
+            return c
+        except UnicodeEncodeError:
+            return "".join(x for x in unicodedata.normalize("NFD", c) if x.isascii()) or "?"
+    return "".join(map(one, text))
 
 
 def good_password(v):
@@ -374,7 +403,7 @@ def from_file(text, drives, cards):
 
     net = take(a, "network", dict)
     name, keyboard = good_name(take(a, "name", str)), take(a, "keyboard", str, "us")
-    language = take(a, "language", str, "en")
+    language, zone = take(a, "language", str, "en"), take(a, "timezone", str)
     hash_, wanted, erase = take(a, "password_hash", str), take(a, "drives", list), take(a, "erase", bool, False)
     after, root = take(a, "after", str, "reboot"), take(a, "root_password_hash", str, "")
     mac, address = take(net, "mac", str, "").lower(), take(net, "address", str)
@@ -388,6 +417,7 @@ def from_file(text, drives, cards):
         raise Stop("root_password_hash is not the hash of a password: make it with `mkpasswd`")
     if keyboard not in KEYBOARDS:
         raise Stop("The keyboard {keyboard!r} is not known: {known}", keyboard=keyboard, known=", ".join(KEYBOARDS))
+    good_zone(zone)
     if after not in ("reboot", "poweroff"):
         raise Stop("'after' is reboot or poweroff")
     if not all(isinstance(d, str) for d in dns):
@@ -402,7 +432,7 @@ def from_file(text, drives, cards):
         raise Stop("There is no network card {mac}. There are: {known}", mac=mac, known=", ".join(c.mac for c in cards) or Said("none"))
     if len(wanted) != 1 or not isinstance(wanted[0], str) or not wanted[0]:
         raise Stop("'drives' has to have the serial number of one drive. A mirror of two is not possible yet")
-    return Plan(name, keyboard, chosen(drives, wanted[0], erase), mac, address, gateway, dns, password_hash=hash_, root_hash=root, reboot=after == "reboot")
+    return Plan(name, keyboard, zone, chosen(drives, wanted[0], erase), mac, address, gateway, dns, password_hash=hash_, root_hash=root, reboot=after == "reboot")
 
 
 def good_language(v):
@@ -492,6 +522,24 @@ def use_keyboard(keyboard):
     subprocess.run(["loadkeys", {"gb": "uk", "latam": "la-latin1", "br": "br-abnt2", "pt": "pt-latin1", "de": "de-nodeadkeys"}.get(keyboard, keyboard)], stderr=subprocess.DEVNULL)
 
 
+def ask_zone(keyboard):
+    """The likely places, and any other by its name. The menu begins at one only if there is no doubt."""
+    rows = lambda found: [[z, " ".join((plain(shown), *zones.hour(z)[:1 if z == zones.UTC else 2]))] for z, shown in found]
+    found, sure = zones.likely(keyboard, LANG), zones.ONLY.get(keyboard)
+    while True:
+        v = menu(Said("Time zone. The hours of the backups, the alerts and the audit are those of this place."), [["other", Said("Another place: write a city or a country")], *rows(found)], sure or "other")
+        if v != "other":
+            return good_zone(v)
+        found = zones.find(line(Said("City or country")), LANG)
+        sure = found[0][0] if len(found) == 1 else None
+        if not found:
+            ask("--msgbox", NOT_FOUND, height=8)
+            found = zones.likely(keyboard, LANG)
+
+
+NOT_FOUND = Said("Not found. Try a larger city nearby, or the country")
+
+
 def network_cards():
     found = sorted(cards(), key=lambda c: not c.cable)
     if not found:
@@ -503,6 +551,7 @@ def from_person():
     good_language(menu("Language / Idioma", list(map(list, LANGUAGES.items()))))
     keyboard = menu(Said("Keyboard"), list(map(list, KEYBOARDS.items())), USUAL[LANG])
     use_keyboard(keyboard)
+    zone = ask_zone(keyboard)
     while True:
         drive = ask_drive()
         found = network_cards()
@@ -523,7 +572,7 @@ def from_person():
             if line(Said("The same password again"), secret=True) == password:
                 break
             ask("--msgbox", Said("They are not the same."), height=8)
-        plan = Plan(name, keyboard, drive, mac, address, gateway, dns, password=password)
+        plan = Plan(name, keyboard, zone, drive, mac, address, gateway, dns, password=password)
         if ask("--yesno", plan.text(), title=Said("Nothing has been written yet"), first=["--defaultno"], yes=Said("Erase and install"), no=Said("Start again"), height=24)[0]:
             return plan
 
@@ -656,18 +705,107 @@ def compare(source, target, step, forget=forget):
                     step("check", done, total)
 
 
+def keeps(path, size, forget=forget):
+    """Some drives say that they are larger than they are, and lose what is written beyond, or put it over what was before.
+    A mark of its own in many places, and all of them read when the last one is written."""
+    block, own = 4096, secrets.token_bytes(16)
+    mark = lambda at: hashlib.sha512(own + at.to_bytes(8, "big")).digest() * (block // 64)
+    # What they really have is usually a power of two.
+    places = sorted({at // block * block for at in [k * (size // 64) for k in range(64)] + [1 << k for k in range(26, 63)] + [size - block] if at <= size - block})
+    at = 0
+    try:
+        with open(path, "r+b", buffering=0) as f:
+            for at in places:
+                f.seek(at)
+                f.write(mark(at))
+            os.fsync(f.fileno())
+        forget()
+        with open(path, "rb", buffering=0) as f:
+            for at in places:
+                f.seek(at)
+                if f.read(block) != mark(at):
+                    raise Stop("The drive says that it has {size}, but it did not keep what was written {at} from its beginning. It is failing, or it is smaller than it says", size=Size(size), at=Size(at))
+    except OSError as e:
+        raise Stop("The drive cannot be written or read {at} from its beginning: {why}", at=Size(at), why=e.strerror) from None
+
+
+# What is made in the drive after comparing what was copied.
+MADE = ("boot", "etc", "var/lib/dpkg", "var/lib/oxhive")
+
+
+def digests(root, folders=MADE):
+    """What each file is, by its path."""
+    out = {}
+
+    def raising(e):
+        raise e
+
+    for folder in folders:
+        for at, _, files in os.walk(f"{root}/{folder}", onerror=raising):
+            for n in files:
+                p = os.path.join(at, n)
+                if os.path.islink(p):
+                    out[p[len(root):]] = os.readlink(p)
+                elif os.path.isfile(p):
+                    with open(p, "rb") as f:
+                        out[p[len(root):]] = hashlib.file_digest(f, "sha256").hexdigest()
+    return out
+
+
+def same_as(before, now):
+    """`now()` reads it again from the drive."""
+    try:
+        after = now()
+    except OSError as e:
+        raise Stop("The drive did not keep what was written to it: {path}: {why}", path=e.filename or "?", why=e.strerror or str(e)) from None
+    for p in sorted(before.keys() | after.keys()):
+        if before.get(p) != after.get(p):
+            raise Stop("The drive did not keep what was written to it: {path} is not the same. It may be failing", path=p)
+
+
+def beginning(d):
+    """Where BIOS begins: the first sector and the partition of the loader."""
+    with open(d, "rb") as f:
+        return {"the beginning of the drive": hashlib.sha256(f.read(2 << 20)).hexdigest()}
+
+
+def kernel(source, target, forget=forget):
+    """It is in the image only once, outside of the system, with what it starts with."""
+    try:
+        names = sorted(os.listdir(source))
+        if [n.split("-")[0] for n in names] != ["initrd.img", "vmlinuz"]:
+            raise OSError(errno.ENOENT, os.strerror(errno.ENOENT))
+        for n in names:
+            with open(f"{source}/{n}", "rb") as f:
+                what, mode = f.read(), stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+            its = f"{target}/{n}"
+            try:
+                with open(its, "wb") as f:
+                    f.write(what)
+                # As it is in the image, only to compare it.
+                os.chmod(its, mode)
+            except OSError as e:
+                raise Stop("The drive did not keep what was written to it: {path}: {why}", path=its, why=str(e)) from None
+    except OSError as e:
+        raise Stop("What this installer started from cannot be read: {path}: {why}. It may be damaged, so this drive was left without a system", path=source, why=str(e)) from None
+    compare(source, target, lambda *_: None, forget)
+    for n in names:
+        os.chmod(f"{target}/{n}", 0o644)
+
+
 def install(plan, step):
     """`step(name, done, of)` hears how it goes, in bytes when they are known."""
     # It is looked at again: between the question and now, somebody can have changed a cable.
     if plan.drive not in drives():
         raise Stop("The drive that was chosen is not the same as before, or what is on it has changed. Nothing was erased")
     d, image = plan.drive.path, f"{MEDIUM}/{medium()}"
-    uefi = os.path.isdir("/sys/firmware/efi")
+    uefi = has_uefi()
     log(plan.text())
     step("prepare")
     for p in sorted((x["path"] for x in tree(json.loads(run("lsblk", "-Jo", "PATH", d, quiet=True))["blockdevices"][0]) if x["path"].startswith(d)), reverse=True):
         run("wipefs", "-af", p)
     run("sgdisk", "--zap-all", d)
+    keeps(d, plan.drive.size)
     # Both ways of starting, so that the drive can go to another computer.
     run("sgdisk", "-n1:0:+1M", "-t1:ef02", "-n2:0:+512M", "-t2:ef00", "-n3:0:0", "-t3:8e00", d)
     run("partprobe", d)
@@ -699,6 +837,7 @@ def install(plan, step):
     run("mount", "-t", "squashfs", "-o", "ro,loop", f"{image}/filesystem.squashfs", source)
     compare(source, TARGET, step)
     run("umount", source)
+    kernel(f"{image}/boot", f"{TARGET}/boot")
     data = f"{TARGET}/var/lib/oxhive"
     os.makedirs(data, exist_ok=True)
     run("mount", f"/dev/{group}/data", data)
@@ -717,6 +856,12 @@ def install(plan, step):
     write("/etc/hosts", f"127.0.0.1 localhost\n127.0.1.1 {plan.name}\n::1 localhost ip6-localhost ip6-loopback\n")
     write("/etc/systemd/network/10-oxhive.network", network(plan))
     write("/etc/default/keyboard", f'XKBMODEL="pc105"\nXKBLAYOUT="{plan.keyboard}"\nXKBVARIANT=""\nXKBOPTIONS=""\nBACKSPACE="guess"\n')
+    # As systemd leaves it. The hours of the page and of the backups are read from this link.
+    at = f"{TARGET}/etc/localtime"
+    if os.path.lexists(at):
+        os.remove(at)
+    os.symlink("/usr/share/zoneinfo/" + ("Etc/UTC" if plan.zone == zones.UTC else plan.zone), at)
+    write("/etc/timezone", ("Etc/UTC" if plan.zone == zones.UTC else plan.zone) + "\n")
     write("/etc/systemd/system/oxhive.service.d/https.conf", "# The page, on the network, only with HTTPS.\n[Service]\nEnvironment=OXHIVE_HTTPS=[::]:8443\n")
     # Only of the installer: it did not want to touch the other drives.
     for f in ("/etc/lvm/lvmlocal.conf", "/etc/mdadm/mdadm.conf", "/etc/systemd/system/oxhive-install.service", "/etc/systemd/system/multi-user.target.wants/oxhive-install.service"):
@@ -771,13 +916,28 @@ def install(plan, step):
         inside("grub-install", "--target=i386-pc", d)
     shutil.copy(LOG, f"{TARGET}/var/log/oxhive-install.log")
     os.sync()
+    made = digests(TARGET)
     for m in ("boot/efi", "var/lib/oxhive"):
         run("umount", f"{TARGET}/{m}")
     for m in ("dev", "proc", "sys", "run"):
         run("umount", "-Rl", f"{TARGET}/{m}")
     run("umount", TARGET)
     os.sync()
-    run("e2fsck", "-fn", f"/dev/{group}/system")
+    for v in ("system", "data"):
+        run("e2fsck", "-fn", f"/dev/{group}/{v}")
+    # And what was made after comparing, from the drive too.
+    made |= beginning(d)
+    forget()
+    run("blockdev", "--flushbufs", d)
+    places = ((f"/dev/{group}/system", TARGET), (f"/dev/{group}/data", data), (esp, f"{TARGET}/boot/efi"))
+    try:
+        for dev, at in places:
+            run("mount", "-o", "ro", dev, at)
+    except Stop as e:
+        raise Stop("The drive did not keep what was written to it: {path}: {why}", path=d, why=e.said) from None
+    same_as(made, lambda: digests(TARGET) | beginning(d))
+    for _, at in reversed(places):
+        run("umount", at)
 
 
 def by_id(d):

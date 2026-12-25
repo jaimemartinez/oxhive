@@ -5,8 +5,6 @@ import { fitTo, isArm } from "./arm.js";
 import { fleet } from "./nodes.js";
 import { namedFields, networkNames, readNamed } from "./networks.js";
 import { locationField, readLocation } from "./storage.js";
-import { readResources, resourceGroup } from "./resources.js";
-import { changePlan } from "./change.js";
 import { readSeen, seenFields } from "./guest-tools.js";
 import { followFirmware, needMemory, readSecurity, securityFields, securityMark } from "./security.js";
 
@@ -127,7 +125,7 @@ export function readSettings(f, old) {
   return {
     name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Math.round(Number(f.get("memory")) * 1024),
     iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"), tags: readTags(f), ...(f.get("note")?.trim() && { note: f.get("note").replaceAll("\r\n", "\n").trim() }),
-    networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old), screen: readSeen(f), ...readResources(f),
+    networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old), screen: readSeen(f),
     // A new machine says which Windows, to propose what it needs.
     system: f.has("system") ? (/^(win|server)/.test(f.get("system")) ? "windows" : "other") : old?.system ?? "other",
   };
@@ -143,8 +141,6 @@ const saveVm = (vm, settings, wait) => run(`${vm.url}${wait ? "?at=next-start" :
 export const dropNext = (vm) => saveVm(vm, vm.settings, vm.status !== "stopped");
 /** What will be different at the next start, in words. */
 export function changes(vm) {
-  // The node says it with the same words as before saving.
-  if (vm.changes) return vm.changes;
   const { settings: a, next: b } = vm;
   if (!b) return [];
   const same = (x, y) => JSON.stringify(x) === JSON.stringify(y), firmware = (s) => (s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"), disc = (s) => s.iso ?? "no disc";
@@ -153,26 +149,23 @@ export function changes(vm) {
     !same(a.networks, b.networks) && "other network cards", !same(a.screen, b.screen) && "another screen or pointer",
     (a.system ?? "other") !== (b.system ?? "other") && (b.system === "windows" ? "prepared for Windows" : "no longer prepared for Windows")].filter(Boolean);
 }
-/** Also while it runs: what cannot change then waits for its next start, and it says which before saving. */
+/** Also while it runs: what cannot change then waits for its next start. */
 export const editVm = (vm) => attempt((async () => {
   const N = vm.home, [isos, node, names] = await Promise.all([api(`${N.base}/isos`), api(`${N.base}/node`), networkNames(N)]);
   const live = vm.status !== "stopped", now = vm.settings, s = live ? vm.next ?? now : now;
   const note = h("textarea", { name: "note", rows: 3, maxlength: 2000, class: "prose", placeholder: "Who to ask, what it is for" });
   note.value = now.note ?? "";
-  const plan = live && changePlan(vm, (f) => readSettings(f, s));
   const { form } = openDialog(`Settings of ${now.name}`, [
     group("Machine", field("Name", "name", { maxlength: 63, ...NAME, value: now.name, autocomplete: "off" }), tagsField(now.tags ?? []), h("label", { class: "tall" }, h("span", {}, "Note"), note)),
     autostartGroup(now.autostart),
+    live && h("p", { class: "next" }, h("b", {}, "From its next start."), ` It is running with ${plural(now.cores, "core")} and ${mib(now.memory_mib)}. What you change below is kept, and used when it is shut down and started from here. Restarting from inside its system is not enough.`),
     group("Size", sizeFields(s, node)),
-    resourceGroup(vm),
     !s.arch && group("System", select("System inside", "system", [["other", "Linux, BSD or another"], ["windows", "Windows"]], s.system ?? "other"),
       h("p", { class: "muted" }, "Windows is told that it runs in a virtual machine, and so it costs the node less. Other systems need nothing here.")),
     group("Startup", startupFields(live ? vm : { ...vm, next: null }, node, isos)),
     group("Screen", seenFields(s)),
     networkGroup(s.networks, vm.macs, node.bridge_supported, names),
-    plan && plan.el,
-  ], "Save", (f) => (plan ? plan.save(readSettings(f, s)) : saveVm(vm, readSettings(f, s))), { wide: true });
+  ], "Save", (f) => saveVm(vm, readSettings(f, s), live), { wide: true });
   if (isArm(now)) fitTo(form, true);
   needMemory(form, s);
-  plan?.follow(form);
 })());

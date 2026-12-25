@@ -14,30 +14,7 @@ It can be withdrawn there at any time. It applies to the next request, and the o
 answered are cut. What was already started, such as a backup, goes on: it is a task of the node, and
 can be cancelled there. Lowering the role does the same. Unpairing withdraws it too.
 
-The managed node has to let the others in, and the other one needs its address.
-
-## Letting other nodes in
-
-A node reaches others from the first moment, and nobody reaches it until an administrator says so at the browser: *Nodes*,
-*Let other nodes reach this one*. It opens one TCP port, 8445 if no other is chosen, in all the addresses of
-the node. The code is in `src/listen.rs`.
-
-- **It is closed at first**, also on a node made by the [installer](ISO.md): what listens on the network is chosen by a person.
-- **Nothing stops.** The port is opened and closed inside the server that is running. The machines and the page do not notice.
-- **What was chosen is in `node-listen.json`**, in the data folder, so it is the same after a restart or an update. A version that
-  does not know that file does not listen. If the port cannot be opened at the start, the page says why and it is tried
-  again every 10 seconds.
-- **Only paired nodes get past the handshake.** The others are cut off by their certificate.
-- **It cannot be turned off, nor changed to another port, while a node is paired or this one is in a cluster**: they know that port, and through it
-  machines are moved, brought back from a node in maintenance and managed. The page says which ones. The machines
-  [copied to another site](PROTECTION.md#machines-copied-to-another-site) do not use it: they go through the place of the backups.
-- **Firewalls.** Oxhive never changes the one of the node. The page says if ufw, firewalld, nftables or saved rules of iptables are set to run, but
-  only root can read the rules, so it cannot tell whether they let that port in. It says so until a paired node comes in. It knows nothing
-  of what is between the nodes.
-- **With `--node-listen ADDRESS:PORT`** (or `OXHIVE_NODE_LISTEN`) whoever starts the server decides, for example to listen at only one
-  address. The page shows it and does not change it.
-
-It is written in the [audit log](AUDIT.md) by whom and at which port.
+The managed node needs `--node-listen`, and the other one its address.
 
 ## One API and one table of permissions
 

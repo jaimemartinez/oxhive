@@ -36,34 +36,6 @@ struct Spec {
     /// It is not a folder of files, but of links to volumes of this pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pool: Option<oxhive_volumes::proto::Pool>,
-    #[serde(default, skip_serializing_if = "SafeWrites::is_unknown")]
-    safe_writes: SafeWrites,
-}
-
-/// Whether the server of a network drive says that something is written only once it would survive its own power cut.
-/// It cannot be seen from here, so it is what a person answered.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SafeWrites {
-    Yes,
-    No,
-    #[default]
-    Unknown,
-}
-
-impl SafeWrites {
-    fn is_unknown(&self) -> bool {
-        *self == Self::Unknown
-    }
-
-    /// For NFS, where it was measured: with `async`, a power cut of the server took everything that was already confirmed.
-    fn warning(self) -> Option<&'static str> {
-        match self {
-            Self::Yes => None,
-            Self::No => Some("Its server confirms writes before they are on its drive (async). If it loses its power, machines lose what they had already saved, and their disks can be damaged. Change its export to sync"),
-            Self::Unknown => Some("Nobody has said whether its server confirms writes only when they are on its drive (sync). If it does not, a power cut there loses what machines had already saved"),
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,8 +46,6 @@ struct Mark {
 /// A location, or the data folder, which has no name.
 pub(super) struct Site {
     spec: Spec,
-    /// The one of `spec` is only that of the beginning.
-    safe_writes: Mutex<SafeWrites>,
     /// Held by whoever is asking it something, even if nobody waits for the answer any more.
     turn: Arc<tokio::sync::Mutex<()>>,
     stuck: AtomicBool,
@@ -152,7 +122,7 @@ pub(crate) async fn aside<T: Send + 'static>(limit: Duration, f: impl FnOnce() -
 }
 
 /// Free and total bytes for us in the file system of `path`.
-pub(super) fn space(path: &Path) -> anyhow::Result<(u64, u64)> {
+fn space(path: &Path) -> anyhow::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         let s = rustix::fs::statvfs(path)?;
@@ -185,7 +155,7 @@ pub(super) fn allocated(file: &Path) -> std::io::Result<u64> {
 }
 
 /// Makes sure that a file just created or renamed is still there after a power cut.
-pub(crate) fn sync_folder(file: &Path) -> std::io::Result<()> {
+pub(super) fn sync_folder(file: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     File::open(file.parent().unwrap_or(Path::new("/")))?.sync_all()?;
     // Windows has no such thing; writing out the file also writes out the journal of the drive.
@@ -229,7 +199,7 @@ pub(super) async fn made_from(file: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Type and options of the file system that `path` is in, from the contents of `mountinfo`.
-pub(crate) fn mount_of(mounts: &str, path: &Path) -> Option<(String, String)> {
+fn mount_of(mounts: &str, path: &Path) -> Option<(String, String)> {
     let mut best: Option<(usize, String, String)> = None;
     for line in mounts.lines() {
         let Some((left, right)) = line.split_once(" - ") else { continue };
@@ -267,37 +237,22 @@ fn in_words(location: Option<&str>) -> String {
 }
 
 /// Why QEMU paused a machine by itself, from its answer to `query-block`.
-pub(super) struct Fault {
-    pub(super) text: String,
-    /// The drive gave an error. If not, there is no space in it.
-    pub(super) failed: bool,
-    /// It did the same right after resuming: QEMU has to open the disk again, and that is a new start.
-    pub(super) again: bool,
-}
-
-/// `again`: it was resumed a moment ago after an error like this one.
-pub(super) fn fault(vm: &Vm, blocks: &Value, again: bool) -> Option<Fault> {
-    let status = |i: usize| blocks.as_array()?.iter().find(|b| b["device"] == qemu::disk_name(vm, i))?["io-status"].as_str();
-    let found = |wanted: &str| vm.disks.iter().enumerate().find(|(i, _)| status(*i) == Some(wanted)).map(|(i, d)| (vm.number(i), d));
+pub(super) fn fault(vm: &Vm, blocks: &Value) -> Option<String> {
+    let status = |i: usize| blocks.as_array()?.iter().find(|b| b["device"] == format!("disk{i}"))?["io-status"].as_str();
+    let found = |wanted: &str| vm.disks.iter().enumerate().find(|(i, _)| status(*i) == Some(wanted));
     let place = |d: &Disk| in_words(d.place.as_ref().map(|p| p.location.as_str()));
-    if let Some((i, d)) = found("nospace") {
-        let text = format!("Paused: there is no space left in {} for disk {i}. Nothing was lost. Free some space there, or move the disk to another location, and then resume the machine", place(d));
-        return Some(Fault { text, failed: false, again: false });
-    }
-    let which = found("failed").map_or("one of its drives".into(), |(i, d)| format!("the drive of disk {i}, in {},", place(d)));
-    // An NFS server that forgot the locks of an open file gives an error for ever, also when it is back.
-    let text = if again {
-        format!("Paused: {which} returned an error again after resuming. Check that drive and its connection. If it works, this machine can no longer use its disk as it had it open: it has to be stopped by force and started. What its system had not written yet is lost with that, and what is already on the drive stays")
+    Some(if let Some((i, d)) = found("nospace") {
+        format!("Paused: there is no space left in {} for disk {i}. Nothing was lost. Free some space there, or move the disk to another location, and then resume the machine", place(d))
+    } else if let Some((i, d)) = found("failed") {
+        format!("Paused: the drive of disk {i}, in {}, returned an error. Nothing was lost. Check that drive and its connection, and then resume the machine: it tries again", place(d))
     } else {
-        format!("Paused: {which} returned an error. Nothing is lost while it is paused. Check that drive and its connection, and then resume the machine: it tries again. If the drive forgot this machine meanwhile, that does not work, and it has to be stopped and started")
-    };
-    Some(Fault { text, failed: true, again })
+        "Paused: one of its drives returned an error. Check them and then resume the machine: it tries again".into()
+    })
 }
 
 impl Site {
     fn new(spec: Spec, socket: &volumes::Socket) -> Arc<Self> {
         Arc::new(Self {
-            safe_writes: spec.safe_writes.into(),
             spec,
             volumes: volumes::Access::new(socket),
             turn: Default::default(),
@@ -432,14 +387,9 @@ impl Storage {
             write_atomic(&data.join("server-id.json"), &serde_json::to_vec(&server)?)?;
         }
         anyhow::ensure!(is_safe_name(&server, 64), "damaged file: server-id.json");
-        let mut specs = vec![Spec { name: String::new(), path: data.join("vms"), id: String::new(), pool: None, safe_writes: Default::default() }];
+        let mut specs = vec![Spec { name: String::new(), path: data.join("vms"), id: String::new(), pool: None }];
         specs.extend(read::<Vec<Spec>>(data.join("locations.json"))?);
-        // It only says what could be deleted: without it, some disk that nobody uses stays.
-        let leftovers = read::<Vec<Spot>>(data.join("leftovers.json")).unwrap_or_else(|e| {
-            eprintln!("Warning: {e:#}. It is put aside, and disks that were left over stay until they are deleted by hand");
-            let _ = std::fs::rename(data.join("leftovers.json"), data.join("leftovers.json.damaged"));
-            vec![]
-        });
+        let leftovers = read::<Vec<Spot>>(data.join("leftovers.json"))?;
         let socket = volumes::Socket::default();
         Ok(Self {
             server,
@@ -495,7 +445,7 @@ impl Storage {
 
 impl Manager {
     fn save_locations(&self, sites: &[Arc<Site>]) -> anyhow::Result<()> {
-        let specs: Vec<Spec> = sites.iter().skip(1).map(|s| Spec { safe_writes: *s.safe_writes.lock().unwrap(), ..s.spec.clone() }).collect();
+        let specs: Vec<&Spec> = sites.iter().skip(1).map(|s| &s.spec).collect();
         write_atomic(&self.data.join("locations.json"), &serde_json::to_vec_pretty(&specs)?)
     }
 
@@ -508,15 +458,10 @@ impl Manager {
 
     pub(super) fn disk_file(&self, vm: &Vm, index: usize) -> Result<PathBuf> {
         let disk = vm.disks.get(index).ok_or_else(|| Error::not_found("That disk does not exist"))?;
-        self.file_of(vm.id, vm.number(index), disk)
-    }
-
-    /// The same for one that may be detached.
-    pub(super) fn file_of(&self, id: u32, number: usize, disk: &Disk) -> Result<PathBuf> {
         match &disk.place {
-            None => Ok(disk_path(&self.vm_dir(id), number)),
+            None => Ok(disk_path(&self.vm_dir(vm.id), index)),
             Some(p) => {
-                let site = self.storage.site(Some(&p.location)).map_err(|_| Error::conflict(format!("Disk {number} is in location {}, which is not among those of this server", p.location)))?;
+                let site = self.storage.site(Some(&p.location)).map_err(|_| Error::conflict(format!("Disk {index} is in location {}, which is not among those of this server", p.location)))?;
                 Ok(site.file(&p.file))
             }
         }
@@ -529,8 +474,8 @@ impl Manager {
         }
     }
 
-    pub(super) fn spots_of(vm: &Vm) -> impl Iterator<Item = Spot> {
-        vm.every_disk().map(|(n, d)| Self::spot(vm.id, n, &d.place))
+    fn spots_of(vm: &Vm) -> impl Iterator<Item = Spot> {
+        vm.disks.iter().enumerate().map(|(i, d)| Self::spot(vm.id, i, &d.place))
     }
 
     /// The machine that a disk file belongs to.
@@ -539,7 +484,7 @@ impl Manager {
         if let Ok(rest) = file.strip_prefix(self.data.join("vms")) {
             return rest.components().next()?.as_os_str().to_str()?.parse().ok();
         }
-        let has = |v: &Vm| v.every_disk().any(|(n, d)| self.file_of(v.id, n, d).is_ok_and(|f| f == file));
+        let has = |v: &Vm| (0..v.disks.len()).any(|i| self.disk_file(v, i).is_ok_and(|f| f == file));
         self.entries().iter().map(|e| e.vm()).find(has).map(|v| v.id)
     }
 
@@ -589,22 +534,6 @@ impl Manager {
         }
     }
 
-    /// The first location of its disks that is filling up, what is free there and what is missing for it not to be.
-    pub(super) async fn tight(&self, vm: &Vm) -> Result<Option<(String, u64, u64)>> {
-        for file in self.disk_files(vm)? {
-            let site = self.storage.site_of(&file);
-            let s = site.probe(&self.storage.server, vec![]).await.map_err(|e| Error::conflict(capital(&format!("{e:#}"))))?;
-            if is_low(&s) {
-                return Ok(Some((site.words(), s.free, enough(&s) - s.free)));
-            }
-        }
-        Ok(None)
-    }
-
-    pub(super) fn words_of(&self, file: &Path) -> String {
-        self.storage.site_of(file).words()
-    }
-
     /// The disks of a machine, after checking that they are there with everything they are made from.
     pub(super) async fn drives(&self, vm: &Vm) -> Result<Vec<Drive>> {
         self.drives_from(vm, vec![None; vm.disks.len()]).await
@@ -614,7 +543,7 @@ impl Manager {
     pub(super) async fn drives_from(&self, vm: &Vm, behind: Vec<Option<Value>>) -> Result<Vec<Drive>> {
         let mut out = vec![];
         for (i, (path, behind)) in self.disk_files(vm)?.into_iter().zip(behind).enumerate() {
-            out.push(self.drive_from(vm.number(i), path, behind).await?);
+            out.push(self.drive_from(i, path, behind).await?);
         }
         Ok(out)
     }
@@ -656,8 +585,7 @@ impl Manager {
                         Some(b) => {
                             file = normal(&b);
                             // Any other is out of reach: whoever controls a QEMU can write any name in its disk.
-                            // Nor what is behind it: without it in between, that would be other data.
-                            bases.extend(Some(file.clone()).filter(|f| bases.len() == depth && self.is_of_template(f)));
+                            bases.extend(Some(file.clone()).filter(|f| self.is_of_template(f)));
                         }
                     }
                 }
@@ -756,15 +684,10 @@ impl Manager {
     pub(super) async fn clean_leftovers(&self) {
         let _one = self.storage.cleaning.lock().await;
         let free: Vec<Spot> = self.storage.leftovers.lock().unwrap().iter().filter(|(_, uses)| *uses == 0).map(|(s, _)| s.clone()).collect();
-        let (mut done, unsure) = (vec![], self.unsure_of_disks().is_some());
+        let mut done = vec![];
         for spot in free {
-            // Nor what may be of a machine that nobody can read now.
-            let folder = |e: &Arc<Entry>| spot.location.is_none() && spot.file.starts_with(&format!("vms/{}/", e.vm().id));
-            if spot.location.is_some() && unsure || self.entries().iter().any(|e| e.unread().is_some() && folder(e)) {
-                continue;
-            }
             // QEMU may still have open either of the two files of a move that is not settled.
-            if self.entries().iter().any(|e| self.in_disk_move(e.vm().id, &spot)) || self.being_given().contains(&spot) || self.is_awaited(&spot) {
+            if self.entries().iter().any(|e| self.in_disk_move(e.vm().id, &spot)) || self.is_awaited(&spot) {
                 continue;
             }
             let has = |v: Vm| Self::spots_of(&v).any(|s| s == spot);
@@ -837,7 +760,7 @@ impl Manager {
         if let Some(s) = sites.iter().find(|s| s.spec.id == id) {
             return part_of(&s.spec.name);
         }
-        self.keep_location(Spec { name: name.into(), path, id, pool: None, safe_writes: Default::default() }).await
+        self.keep_location(Spec { name: name.into(), path, id, pool: None }).await
     }
 
     async fn keep_location(&self, spec: Spec) -> Result<()> {
@@ -856,9 +779,6 @@ impl Manager {
         let site = self.storage.site(Some(name)).map_err(|e| Error::not_found(e.message))?;
         self.clean_leftovers().await;
         let _one = self.create.lock().await;
-        if let Some(why) = self.unsure_of_disks() {
-            return Err(Error::conflict(format!("{why}: there may be one in {name}")));
-        }
         let here = |s: &Spot| s.location.as_deref() == Some(name);
         {
             let mut left = self.storage.leftovers.lock().unwrap();
@@ -884,42 +804,8 @@ impl Manager {
         Ok(())
     }
 
-    // Nobody may change the list while it is written down.
-    #[allow(clippy::readonly_write_lock)]
-    pub fn set_safe_writes(&self, name: &str, answer: SafeWrites) -> Result<()> {
-        let site = self.storage.site(Some(name)).map_err(|e| Error::not_found(e.message))?;
-        let sites = self.storage.sites.write().unwrap();
-        let before = std::mem::replace(&mut *site.safe_writes.lock().unwrap(), answer);
-        if let Err(e) = self.save_locations(&sites) {
-            *site.safe_writes.lock().unwrap() = before;
-            return Err(e.into());
-        }
-        Ok(())
-    }
-
-    /// Back in the list as it was, although its drive does not answer.
-    pub(super) fn return_location(&self, site: Arc<Site>) -> Result<()> {
-        let mut sites = self.storage.sites.write().unwrap();
-        let mut new = sites.clone();
-        new.push(site);
-        self.save_locations(&new)?;
-        *sites = new;
-        Ok(())
-    }
-
-    /// Lets go of the folder for a moment. The next look takes it again.
-    pub(super) async fn unhand(&self, site: Arc<Site>) {
-        site.unlock().await;
-    }
-
     /// Every location with its space, its disks and what is wrong with it.
     pub async fn storage(&self) -> Vec<Value> {
-        let mut all = self.storage_as_found().await;
-        self.name_shares(&mut all).await;
-        all
-    }
-
-    async fn storage_as_found(&self) -> Vec<Value> {
         let vms: Vec<Vm> = self.entries().iter().map(|e| e.vm()).collect();
         let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         join_all(self.storage.sites().iter().map(|site| self.describe_site(site, &vms, &mounts))).await
@@ -932,21 +818,17 @@ impl Manager {
 
     async fn describe_site(&self, site: &Arc<Site>, vms: &[Vm], mounts: &str) -> Value {
         let mine = |d: &Disk| d.place.as_ref().map(|p| p.location.as_str()) == site.name();
-        let disks: Vec<(&Vm, usize, &Disk)> = vms.iter().flat_map(|v| v.every_disk().filter(|(_, d)| mine(d)).map(move |(n, d)| (v, n, d))).collect();
-        let files = disks.iter().filter_map(|(v, n, d)| self.file_of(v.id, *n, d).ok()).collect();
+        let disks: Vec<(&Vm, usize)> = vms.iter().flat_map(|v| v.disks.iter().enumerate().filter(|(_, d)| mine(d)).map(move |(i, _)| (v, i))).collect();
+        let files = disks.iter().filter_map(|(v, i)| self.disk_file(v, *i).ok()).collect();
         let seen = site.probe(&self.storage.server, files).await;
-        let promised: u64 = disks.iter().map(|(_, _, d)| d.size_gib << 30).sum();
-        let mut machines: Vec<u32> = disks.iter().map(|(v, ..)| v.id).collect();
+        let promised: u64 = disks.iter().map(|(v, i)| v.disks[*i].size_gib << 30).sum();
+        let mut machines: Vec<u32> = disks.iter().map(|(v, _)| v.id).collect();
         machines.dedup();
         let (kind, options) = mount_of(mounts, &site.spec.path).filter(|_| site.spec.pool.is_none()).unzip();
         let mut out = json!({
             "name": site.name(), "path": site.spec.path, "kind": kind, "ready": seen.is_ok(), "disks": disks.len(), "machines": machines,
-            "promised": promised, "safe_writes": Value::Null, "share": Value::Null, "problem": Value::Null, "warnings": [], "free": Value::Null, "total": Value::Null, "written": Value::Null, "missing_space": 0,
+            "promised": promised, "problem": Value::Null, "warnings": [], "free": Value::Null, "total": Value::Null, "written": Value::Null, "missing_space": 0,
         });
-        let nfs = site.name().is_some() && kind.as_ref().is_some_and(|k| k.starts_with("nfs"));
-        if nfs || site.name().is_some() && kind.as_ref().is_some_and(|k| ["cifs", "smb3"].contains(&k.as_str())) {
-            out["safe_writes"] = json!(*site.safe_writes.lock().unwrap());
-        }
         if let Some(pool) = &site.spec.pool {
             (out["pool"], out["path"], out["kind"]) = (json!(pool.name), json!(pool.of), json!(pool.kind));
         }
@@ -963,16 +845,12 @@ impl Manager {
         let mut warnings = space.notes.clone();
         if is_low(&space) {
             warnings.push(format!("Only {} GiB are free. When it fills up, the machines that write there are paused until there is space", space.free >> 30));
-            warnings.extend(self.no_room_in(&site.words()));
         }
-        for ((v, i, d), _) in disks.iter().zip(&space.files).filter(|(_, f)| f.is_none()) {
-            warnings.push(format!("Disk {i} of {} is missing: it was expected at {}", v.settings.name, self.file_of(v.id, *i, d).unwrap_or_default().display()));
+        for ((v, i), _) in disks.iter().zip(&space.files).filter(|(_, f)| f.is_none()) {
+            warnings.push(format!("Disk {i} of {} is missing: it was expected at {}", v.settings.name, self.disk_file(v, *i).unwrap_or_default().display()));
         }
         if site.loose.load(Ordering::Relaxed) || kind.zip(options).is_some_and(|(k, o)| private_locks(&k, &o)) {
             warnings.push("It is mounted without locks that other computers can see, so nothing stops two of them from using the same disk at once. Mount it without nolock".into());
-        }
-        if nfs {
-            warnings.extend(site.safe_writes.lock().unwrap().warning().map(String::from));
         }
         (out["free"], out["total"], out["written"], out["missing_space"], out["warnings"]) = (json!(space.free), json!(space.total), json!(written), json!(short), json!(warnings));
         if site.spec.pool.is_some() {
@@ -1012,7 +890,7 @@ impl Manager {
     }
 }
 
-pub(super) fn check_name(name: &str) -> Result<()> {
+fn check_name(name: &str) -> Result<()> {
     if !is_safe_name(name, 32) {
         return Err(Error::bad("Invalid name: up to 32 letters, digits, '.', '-' or '_', starting with a letter or digit"));
     }
@@ -1035,11 +913,7 @@ fn save_leftovers(data: &Path, list: &[(Spot, usize)]) -> anyhow::Result<()> {
 }
 
 fn is_low(s: &Space) -> bool {
-    s.free < enough(s)
-}
-
-fn enough(s: &Space) -> u64 {
-    (s.total / 10).clamp(2 << 30, 50 << 30)
+    s.free < (s.total / 10).clamp(2 << 30, 50 << 30)
 }
 
 pub(super) fn capital(text: &str) -> String {
@@ -1194,15 +1068,10 @@ pub(super) mod tests {
         let vm: Vm = serde_json::from_value(json!({ "id": 100, "settings": { "name": "a", "cores": 1, "memory_mib": 64 },
             "disks": [{ "size_gib": 1 }, { "size_gib": 1, "place": { "location": "nas", "file": "x/y.qcow2" } }] })).unwrap();
         let blocks = |a: &str, b: &str| json!([{ "device": "cd" }, { "device": "disk1", "io-status": b }, { "device": "disk0", "io-status": a }]);
-        let fault = |blocks: &Value, again| fault(&vm, blocks, again).map(|f| (f.text, f.failed, f.again)).unwrap();
-        let (full, failed, again) = fault(&blocks("ok", "nospace"), true);
-        assert!(!failed && !again, "more space cures it, however many times it was resumed");
+        let full = fault(&vm, &blocks("ok", "nospace")).unwrap();
         assert!(full.contains("no space left in location nas for disk 1") && full.contains("resume"), "{full}");
-        let (first, failed, again) = fault(&blocks("failed", "ok"), false);
-        assert!(failed && !again && first.contains("disk 0, in the data folder") && first.contains("it tries again"), "{first}");
-        let (second, failed, again) = fault(&blocks("failed", "ok"), true);
-        assert!(failed && again && second.contains("stopped by force and started") && second.contains("not written yet is lost") && !second.contains("tries again"), "{second}");
-        assert!(fault(&Value::Null, false).0.contains("one of its drives"));
+        assert!(fault(&vm, &blocks("failed", "ok")).unwrap().contains("disk 0, in the data folder"));
+        assert!(fault(&vm, &Value::Null).unwrap().contains("one of its drives"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

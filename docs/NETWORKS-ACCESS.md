@@ -1,84 +1,29 @@
-# Remote access and load balancer
+# Load balancer and remote access
 
-Remote access is written. **The load balancer is a design**: none of it is written yet. Both let traffic into
-networks that are closed otherwise, so what they must not do is decided before what they do.
+A design: **none of this is written yet.** Both let traffic into networks that are closed today, so what they
+must not do is decided before what they do.
 
-## Remote access
+## The piece that both need
 
-A person reaches their machines from a laptop or a phone, with the WireGuard program of its system.
+Today the node takes no part in the networks of the machines: it has no address there, and the filter drops whatever
+comes from a machine to it. That does not change.
 
-1. An administrator turns it on in *Users*, *Remote access*, with the name by which the node is found from outside, and
-   opens to it the networks that they want, in *Networks*. If there is a router in front, its UDP port 14794 has to come here.
-2. Each person adds a device in *My account*. The browser makes its keys and shows the configuration once, as a QR code
-   and as a file. **The node only gets the public key**: whoever steals the data of the node cannot pass for the device.
-3. The device reaches the machines over which its owner has the permission *Connect to machines from their own phone or
-   laptop*, which viewers have, and nothing else.
+| Question | Answer | Why |
+|---|---|---|
+| Where it runs | A network namespace for each network (`oxhive-door-…`), with one card on its bridge | It has its own addresses, routes and ports. A mistake there does not open the node |
+| Who makes it | `oxhive-net`, as one more step of its plan | It is undone like the rest if the change is not confirmed |
+| Who works inside | A process of its own, without privileges, that is given its sockets already open | It speaks with whoever comes from outside, so it must have nothing worth taking |
+| What the filter lets through | From its card, only to the machines and ports of a declared service or a declared device | The rules are still in one place, and `explain` has to know them |
 
-| Decision | Why |
-|---|---|
-| A device is worth what its owner is worth at each moment | An account that is closed and a tunnel that goes on is how former employees come back |
-| Every packet is checked, not only the first of each connection | What is taken away is also cut if it was open |
-| It waits after 30 days without entering the page, until its owner does | WireGuard has no second factor. The page does |
-| Adding one takes the password and the second factor | A session left open must not leave a way in behind |
-| Only the ranges of the networks go through the tunnel | The rest of what the person does is none of our business |
-| Devices do not see each other | One that is infected must not reach the others |
-| It never reaches the page nor the SSH of the node | It must not be the only way in: a failure of a network would lock everybody out |
-| A UDP port of its own, not that of the nodes | It can be open to everyone without opening the other |
-| Who gets in is not part of a change of the networks | A cut cannot wait for a change to be confirmed, nor be undone with it |
-
-### When somebody stops having access
-
-| What happens | What the devices do |
-|---|---|
-| The user is disabled or deleted, or the second factor is taken away by an administrator | They are cut at once and removed |
-| The password changes | The same: whoever knew the old one may have added one of theirs |
-| A role, a group or a tag no longer gives a machine | That machine is cut, in 5 seconds at most |
-| The directory says that the person is no longer there, or in no group that gives access | Cut at the next look, every 5 minutes. They are asked about also without a session |
-| The directory does not answer | They wait after an hour |
-| The account is of an OpenID provider | **It cannot be asked.** They wait 7 days after the last sign-in, instead of 30. To cut one before, disable the user here |
-
-If the network service does not answer, the page says that the cut is written down but not done, and it is tried again
-by itself. It never shows as cut what is still in.
-
-### How it is done
-
-`oxhive-vm` decides and `oxhive-net` obeys. The first one keeps the devices in `vpn.json` and says each time everything
-that is let in: public key, address and numbers of machines. The second one turns the numbers into addresses,
-which it knows because its filter ties each one to a card.
-
-An open network has one more address (`door`), near the end of its range, on a cable between its switch and the node
-(`oxr-NET` and `oxs-NET`). The devices arrive by an interface of their own, `oxw-door`. Machines see that address and not the
-one of the device, so they need no route.
-
-The first design had a network namespace for each network. It was not done that way: making them needs far more
-permissions than the service has, which are only those over the network. It is closed in these ways instead:
-
-- **The node does not become a router.** Forwarding is on only in those interfaces, and what comes from them looks only at a
-  table of routes of its own (14793), which has the open networks and nothing else. What the node says from its address in those networks also looks there:
-  otherwise it does not answer the machines that ask who has it, and a connection stops when the machine forgets it.
-- **A table of the filter of its own**, `inet oxhive_door`, drops what comes from a device or a cable to the node, and lets
-  through only the pairs of device and machine. It is replaced in one go: there is no moment without it.
-- **The switch** only takes from the cable its own address and card, and never sends its traffic to the physical network. No
-  machine can use that address.
-
-### Limits
-
-- **Large UDP packets.** What does not fit in the tunnel (1420) is lost the first time, and the machine is told the size that
-  does, as on any other network. A node without a default route cannot tell it. TCP agrees a size that fits from the start.
-- **All the ports of the machine.** The rules between machines are not applied to the devices: the permission is over the
-  machine, not over one of its services.
-- Only networks of one node, over IPv4. A machine that may use any address, or whose address is not known, is not reached,
-  and the page says why.
-- A device only looks for the networks that were open when it was added. The page says when there is a new one: it has to be added again.
-- If the place from where somebody connects uses the same range as a network, its machines are not reached from there.
-- Another firewall of the node that drops everything that is forwarded, as Docker leaves it, also drops this.
-- A device whose machine moves to another node loses it, unless it has remote access on that one too.
-- The name of the node and its port are written in the devices. If they change, the devices have to be added again.
+On a network between nodes, each node has its own door. All of them answer on the same address and card, like
+whoever gives the addresses, so a machine uses that of its node and there is no node whose failure stops the rest.
+To call machines of *other* nodes, each door needs an address that only it has: the answers would otherwise go to the
+door of the wrong node. It takes one from the part of the range of its node.
 
 ## Load balancer
 
 A **service** has a name, a port and a group of machines. The rest is derived: its address, the rule that lets the
-balancer reach the group, the test of each machine, and its name in `NET.internal` if the network has names.
+door reach the group, the test of each machine, and its name in `NET.internal` if the network has names.
 
 1. **First stage: TCP, inside a network.** Each new connection goes to the machine with the fewest open ones.
    A machine that does not accept a connection three times in a row gets no new ones until it accepts one again.
@@ -93,15 +38,47 @@ What must not happen:
   go to all of them, and the page says so in red.
 - **A machine is taken out while people use it.** Its open connections go on until they end, or until a time that is
   shown.
-- **The machine does not know who called.** It sees the address of the balancer. It is said beside the field, and PROXY
+- **The machine does not know who called.** It sees the address of the door. It is said beside the field, and PROXY
   protocol can be turned on for programs that understand it.
-- **The balancer is restarted.** Its connections are cut: they are ended in it. That is the price of not giving the kernel
+- **The door is restarted.** Its connections are cut: they are ended in it. That is the price of not giving the kernel
   of the node the traffic of the machines. An update says how many there are before it does it.
 
-## What the balancer has to prove first
+## Remote access
 
-- That a process without privileges can take its connections with nothing worth stealing in it.
-- How much it carries, and what it costs in processor, against the same traffic without it.
-- That a liar on the network cannot answer for its address, as with whoever gives the addresses.
+A person reaches some machines from a laptop or a phone, with the WireGuard program of its system.
 
-It does not look inside HTTP (paths, headers): a machine with a program made for it does that better.
+1. The person asks for a device in their own account page. An administrator has said before which groups of machines
+   each user may reach.
+2. The browser makes the key and shows the configuration as a file and as a QR code, once. **The node only gets the
+   public key**: whoever steals the data of the node cannot pass for the device.
+3. The device gets an address of the network. The door answers for it, so machines need no route, and the filter knows
+   it like any other card.
+
+| Decision | Why |
+|---|---|
+| A device is of a user. Disabling the user, or taking the group away, cuts it at once, also what is open | An account that is closed and a tunnel that goes on is how former employees come back |
+| It ends after 30 days without entering the page | WireGuard has no second factor. The page does |
+| Only the ranges of the networks go through the tunnel | The rest of what the person does is none of our business |
+| Devices do not see each other | One that is infected must not reach the others |
+| It never reaches the page nor the SSH of the node | It must not be the only way in: a failure of a network would lock everybody out |
+| A UDP port of its own, not that of the nodes | It can be open to everyone without opening the other |
+
+What must not happen: that a change of a network silently leaves people outside. The preview of a change says which
+devices and services it touches, by name.
+
+## What has to be proved first
+
+- That a process without privileges can work with sockets that were opened in another namespace, on the kernels of the
+  distributions that are supported, and that it cannot open others.
+- How much one door carries, and what it costs in processor, against the same traffic without it.
+- That a machine that moves to another node keeps a connection that came through the door of the first one.
+- That a liar on the network cannot answer for the address of the door, as with whoever gives the addresses.
+
+Nothing has to be downloaded for this: the kernel, `iproute2` and `nftables` are the ones used already.
+
+## To decide
+
+- **Which one first.** Proposed: remote access. Without it, people publish machines on the Internet to reach them,
+  which is worse than having no balancer.
+- **30 days** without entering the page (proposed), or a time that each administrator chooses, up to a limit.
+- **HTTP** in the balancer (paths, headers): proposed not to have it, and to use a machine with a program made for it.

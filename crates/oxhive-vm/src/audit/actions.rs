@@ -26,8 +26,7 @@ pub struct Action {
     /// "ana ..."
     pub done: &'static str,
     /// What is kept of the body, and nothing else of it: `a.b`, `*` for each one in a list, and
-    /// a final `?` to say only whether it was there, or `#` to keep it only if it is a number or a
-    /// yes or no: what is wrong in its place may be any text. Never free text or anything secret.
+    /// a final `?` to say only whether it was there. Never free text or anything secret.
     pub body: &'static [&'static str],
 }
 
@@ -38,7 +37,7 @@ const fn quiet(method: &'static str, path: &'static str) -> Action {
     a(method, path, Quiet, "", "", "", &[])
 }
 
-const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "arch", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?", "screen.card", "screen.pointer", "screen.tools", "screen.sound", "system", "resources.importance", "resources.cpu_share", "resources.cpu_limit"];
+const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "arch", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?", "screen.card", "screen.pointer", "screen.tools", "screen.sound", "system"];
 
 /// Each route that changes something needs its line, or it is refused. `{vm}` is the machine;
 /// the rest, parameters of the route and fields. A value in the place of `{action}` goes first.
@@ -53,10 +52,6 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/account/passkeys", Normal, "passkey.begin", "start adding a passkey", "started adding a passkey", &[]),
     a("PUT", "/account/passkeys", Strict, "passkey.add", "add the passkey {name}", "added the passkey {name}", &["name"]),
     a("DELETE", "/account/passkeys/{passkey}", Strict, "passkey.remove", "remove the passkey {name}", "removed the passkey {name}", &[]),
-    a("POST", "/account/devices", Strict, "vpn.add", "add the device {name} for remote access", "added the device {name} for remote access", &["name"]),
-    a("DELETE", "/account/devices/{device}", Strict, "vpn.remove", "remove the device {name} from remote access", "removed the device {name} from remote access", &[]),
-    a("PUT", "/vpn/settings", Strict, "vpn.settings", "change the settings of remote access", "changed the settings of remote access", &["on", "address", "port", "range"]),
-    a("DELETE", "/vpn/{user}/{device}", Strict, "vpn.cut", "cut the device {name} of {user}", "cut the device {name} of {user}", &[]),
     a("POST", "/account/tokens", Strict, "token.create", "create the API token {name}", "created the API token {name}", &["name", "days", "access.role", "access.vms"]),
     a("DELETE", "/account/tokens/{token}", Strict, "token.revoke", "revoke the API token {name}", "revoked the API token {name}", &[]),
     a("POST", "/users", Strict, "user.create", "create user {name}", "created user {name} as {access.role}", &["name", "access.role", "access.vms"]),
@@ -84,20 +79,16 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/directory/check", Normal, "directory.check", "try the settings of the directory", "tried the settings of the directory", &["person"]),
     a("POST", "/storage", Strict, "storage.add", "add the storage location {name}", "added the storage location {name}", &["name", "path", "pool"]),
     a("DELETE", "/storage/{name}", Strict, "storage.remove", "remove the storage location {name}", "removed the storage location {name}", &[]),
-    a("PUT", "/storage/{name}/safe-writes", Strict, "storage.safe_writes", "say whether the server of {name} confirms only what is on its drive", "said whether the server of {name} confirms only what is on its drive", &["answer"]),
-    a("POST", "/shares", Strict, "share.connect", "connect the network drive {name}", "connected the network drive {name}", &["name", "kind", "server", "folder", "user?", "port", "number", "domain", "password?", "safe_writes", "erase?", "take"]),
-    a("POST", "/shares/examine", Normal, "share.examine", "look at what is in a drive of {server}", "looked at what is in a drive of {server}", &["kind", "server", "folder", "port", "number"]),
-    a("DELETE", "/shares/{name}", Strict, "share.disconnect", "disconnect the network drive {name}", "disconnected the network drive {name}", &[]),
     a("DELETE", "/storage/{name}/unused/{volume}", Strict, "storage.volume_delete", "delete volume {volume}, which no machine has, from location {name}", "deleted volume {volume}, which no machine had, from location {name}", &[]),
     a("DELETE", "/users/{name}/totp", Strict, "user.factor_off", "turn off the second factor of {name}", "turned off the second factor of {name}", &[]),
     a("PUT", "/cluster/nodes/{id}/maintenance", Normal, "node.maintenance", "change the maintenance of node {id}", "changed the maintenance of node {id}", &["active"]),
-    a("PUT", "/ha/machines/{id}", Normal, "ha.protect", "protect machine {id} with high availability", "protected machine {id} with high availability", &["order#"]),
+    a("PUT", "/ha/machines/{id}", Normal, "ha.protect", "protect machine {id} with high availability", "protected machine {id} with high availability", &["order"]),
     a("DELETE", "/ha/machines/{id}", Strict, "ha.unprotect", "remove the high availability of machine {id}", "removed the high availability of machine {id}", &[]),
     quiet("POST", "/ha/plan"),
-    a("POST", "/ha/maintenance", Strict, "ha.maintenance", "empty this node for maintenance", "began to empty this node for maintenance", &["accept_risk#"]),
+    a("POST", "/ha/maintenance", Strict, "ha.maintenance", "empty this node for maintenance", "began to empty this node for maintenance", &["accept_risk"]),
     a("DELETE", "/ha/maintenance/{node}", Strict, "ha.maintenance_end", "end the maintenance of node {node}", "ended the maintenance of node {node}", &[]),
-    a("POST", "/ha/maintenance/{node}/restart", Strict, "ha.maintenance_restart", "let machine {machine} be shut down to empty node {node}", "let machine {machine} be shut down to empty node {node}", &["machine#"]),
-    a("PUT", "/networks", Strict, "network.change", "change the networks", "changed the networks", &["accept_risk#"]),
+    a("POST", "/ha/maintenance/{node}/restart", Strict, "ha.maintenance_restart", "let machine {machine} be shut down to empty node {node}", "let machine {machine} be shut down to empty node {node}", &["machine"]),
+    a("PUT", "/networks", Strict, "network.change", "change the networks", "changed the networks", &["accept_risk"]),
     quiet("POST", "/networks/preview"),
     a("POST", "/networks/confirm", Normal, "network.confirm", "keep the network change", "kept the network change", &[]),
     // Never refused: it is the way back.
@@ -129,7 +120,6 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/power/resume", Normal, "vm.resume", "resume machine {vm}", "resumed machine {vm}", &[]),
     a("POST", "/vms/{id}/power/{action}", Normal, "vm.power", "send “{action}” to machine {vm}", "sent “{action}” to machine {vm}", &[]),
     a("POST", "/vms/{id}/clone", Normal, "vm.clone", "copy machine {vm} to {name}", "copied machine {vm} to {new} {name}", &["id", "name", "linked", "locations"]),
-    a("PUT", "/vms/{id}/folders", Strict, "vm.folders", "change the folders of the node that machine {vm} sees", "changed the folders of the node that machine {vm} sees", &["folders.*.name", "folders.*.write"]),
     a("POST", "/vms/{id}/clone/cancel", Normal, "vm.clone_cancel", "cancel the copy of machine {vm}", "cancelled the copy of machine {vm}", &[]),
     a("POST", "/vms/{id}/migrate", Strict, "vm.migrate", "move machine {vm} to {to}", "moved machine {vm} to {to}", &["node", "location", "limit_mib"]),
     quiet("POST", "/vms/{id}/migrate/check"),
@@ -137,8 +127,6 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/moves/{id}/decide", Strict, "vm.migrate_decide", "settle the migration {id} by hand", "settled the migration {id} by hand", &["here"]),
     a("POST", "/https/renew", Normal, "https.renew", "ask for an HTTPS certificate", "asked for an HTTPS certificate", &[]),
     a("POST", "/nodes", Strict, "node.pair", "pair this node with {name}", "paired this node with {name}", &["name", "fingerprint", "address"]),
-    a("PUT", "/nodes/listen", Strict, "node.listen", "let paired nodes reach this one at port {port}", "let paired nodes reach this one at port {port}", &["port"]),
-    a("DELETE", "/nodes/listen", Strict, "node.unlisten", "stop letting other nodes reach this one", "stopped letting other nodes reach this one", &[]),
     a("DELETE", "/nodes/{fingerprint}", Strict, "node.unpair", "unpair node {name}", "unpaired node {name}", &[]),
     a("PUT", "/nodes/{fingerprint}/manage", Strict, "node.manage", "change what node {name} may do here", "changed what node {name} may do here to {role}", &["role"]),
     a("PUT", "/vms/{id}/template", Normal, "vm.template", "change whether machine {vm} is a template", "changed whether machine {vm} is a template", &["active"]),
@@ -152,18 +140,9 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/disks", Normal, "disk.add", "add a disk to machine {vm}", "added a disk of {size_gib} GiB to machine {vm}", &["size_gib", "bus", "location"]),
     a("POST", "/vms/{id}/disks/{index}/resize", Normal, "disk.resize", "grow disk {index} of machine {vm}", "grew disk {index} of machine {vm} to {size_gib} GiB", &["size_gib"]),
     a("POST", "/vms/{id}/disks/{index}/move", Normal, "disk.move", "move disk {index} of machine {vm} to another location", "moved disk {index} of machine {vm} to another location", &["location"]),
-    a("POST", "/vms/{id}/disks/{index}/detach", Normal, "disk.detach", "detach disk {index} of machine {vm}", "detached disk {index} of machine {vm}", &["sure"]),
-    a("POST", "/vms/{id}/detached/{index}/attach", Normal, "disk.attach", "attach the detached disk {index} of machine {vm}", "attached the detached disk {index} of machine {vm}", &[]),
-    a("DELETE", "/vms/{id}/detached/{index}", Strict, "disk.delete", "delete the detached disk {index} of machine {vm}", "deleted the detached disk {index} of machine {vm}", &[]),
-    quiet("POST", "/vms/{id}/changes/check"),
-    a("PUT", "/vms/{id}/disc", Normal, "vm.disc", "change the disc of machine {vm}", "changed the disc of machine {vm}", &["iso", "force"]),
     a("POST", "/vms/{id}/move/cancel", Normal, "disk.move_cancel", "cancel moving a disk of machine {vm}", "cancelled moving a disk of machine {vm}", &[]),
     a("POST", "/vms/{id}/snapshots", Normal, "snapshot.create", "create snapshot {name} of machine {vm}", "created snapshot {name} of machine {vm}", &["name"]),
     a("DELETE", "/vms/{id}/snapshots/{name}", Strict, "snapshot.delete", "delete snapshot {name} of machine {vm}", "deleted snapshot {name} of machine {vm}", &[]),
-    a("PUT", "/snapshot-rule", Strict, "snapshot.rule", "change the automatic snapshots", "changed the automatic snapshots", &["every_hours", "keep"]),
-    quiet("POST", "/snapshot-rule/preview"),
-    a("PUT", "/vms/{id}/snapshot-rule", Strict, "snapshot.own_rule", "change the automatic snapshots of machine {vm}", "changed the automatic snapshots of machine {vm}", &["rule"]),
-    quiet("POST", "/vms/{id}/snapshot-rule/preview"),
     a("POST", "/vms/{id}/snapshots/{name}/rollback", Strict, "snapshot.restore", "return machine {vm} to snapshot {name}", "returned machine {vm} to snapshot {name}", &[]),
     a("POST", "/vms/{id}/backups", Normal, "backup.create", "back up machine {vm}", "backed up machine {vm}", &[]),
     a("POST", "/vms/{id}/backups/cancel", Normal, "backup.cancel", "cancel the backup of machine {vm}", "cancelled the backup of machine {vm}", &[]),
@@ -205,7 +184,7 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/backups/previous", Normal, "backup.leave_previous", "leave the previous repository", "left the previous repository", &[]),
     a("POST", "/backups/copy", Normal, "copy.create", "copy the backups to the second repository", "copied the backups to the second repository", &[]),
     a("POST", "/backups/copy/cancel", Normal, "copy.cancel", "cancel the copies", "cancelled the copies", &[]),
-    a("PUT", "/backups/copy/place", Strict, "copy.place", "choose where the backups are copied", "chose where the backups are copied", &["url", "bucket", "folder", "limit#", "keep"]),
+    a("PUT", "/backups/copy/place", Strict, "copy.place", "choose where the backups are copied", "chose where the backups are copied", &["url", "bucket", "folder", "limit", "keep"]),
     a("DELETE", "/backups/copy/place", Strict, "copy.leave", "stop copying the backups far away", "stopped copying the backups far away", &[]),
     a("POST", "/backups/received", Strict, "received.add", "accept the backups of another server", "accepted the backups of another server", &["name", "deletes", "most_gib", "address", "port"]),
     a("DELETE", "/backups/received/{name}", Strict, "received.remove", "stop accepting the backups of key {name}", "stopped accepting the backups of key {name}", &[]),
@@ -220,7 +199,7 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/input", Watched, "console.input", "", "used the keyboard or mouse of machine {vm}", &[]),
     a("POST", "/containers", Normal, "container.create", "create container {settings.name}", "created container {new} {settings.name}", &["settings.name", "settings.cpu", "settings.memory_mib", "settings.disk_gib", "image"]),
     // Never the variables: some are secret.
-    a("PUT", "/containers/{id}", Normal, "container.update", "configure container {vm}", "configured container {vm}", &["name", "cpu", "memory_mib", "disk_gib", "tasks", "networks.*.mode", "networks.*.network", "mounts.*.volume", "autostart?", "restart#"]),
+    a("PUT", "/containers/{id}", Normal, "container.update", "configure container {vm}", "configured container {vm}", &["name", "cpu", "memory_mib", "disk_gib", "tasks", "networks.*.mode", "networks.*.network", "mounts.*.volume", "autostart?", "restart"]),
     a("DELETE", "/containers/{id}", Strict, "container.delete", "delete container {vm}", "deleted container {vm}", &[]),
     a("POST", "/containers/{id}/power/{action}", Normal, "container.power", "send “{action}” to container {vm}", "sent “{action}” to container {vm}", &[]),
     a("GET", "/containers/{id}/logs", Watched, "container.logs", "", "looked at the output of container {vm}", &[]),
@@ -241,12 +220,6 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/containers/images/{image}", Strict, "container.image_delete", "delete the container image {image}", "deleted the container image {image}", &[]),
     a("POST", "/containers/volumes", Normal, "container.volume_create", "create the volume {name}", "created the volume {name}", &["name", "size_gib"]),
     a("DELETE", "/containers/volumes/{name}", Strict, "container.volume_delete", "delete the volume {name}", "deleted the volume {name}", &[]),
-    // The address may have a key in it: only the server is noted, once it is accepted.
-    a("POST", "/downloads", Normal, "image.download", "download the image {name}", "downloaded the image {name}", &["name", "unchecked"]),
-    quiet("POST", "/downloads/look"),
-    a("PUT", "/downloads/inside", Strict, "image.inside", "change the places inside from which images may be downloaded", "changed the places inside from which images may be downloaded", &["places"]),
-    a("POST", "/downloads/{name}/resume", Normal, "image.resume", "go on with the download of {name}", "went on with the download of {name}", &[]),
-    a("DELETE", "/downloads/{name}", Strict, "image.forget", "remove {name} from the downloads", "removed {name} from the downloads", &[]),
     a("PUT", "/isos/{name}", Normal, "iso.upload", "upload the ISO {name}", "uploaded the ISO {name}", &[]),
     a("DELETE", "/isos/{name}", Strict, "iso.delete", "delete the ISO {name}", "deleted the ISO {name}", &[]),
     a("PUT", "/updates/package", Normal, "update.upload", "upload a version of Oxhive", "uploaded version {version} of Oxhive", &[]),
@@ -261,8 +234,8 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/passkeys", "/account/devices", "/vpn", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/vms/{id}/folders", "/nodes",
-    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/shares", "/storage/pools", "/fleet", ELSEWHERE,
+    "/me", "/account/passkeys", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/nodes",
+    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
 
@@ -442,9 +415,6 @@ mod tests {
 
     #[test]
     fn nothing_secret_is_asked_of_a_body() {
-        for f in ACTIONS.iter().filter(|a| a.id.starts_with("ha.")).flat_map(|a| a.body) {
-            assert!(f.ends_with('#'), "{f} would keep any text");
-        }
         for f in ACTIONS.iter().flat_map(|a| a.body).filter(|f| !f.ends_with('?')) {
             for word in ["password", "code", "recovery", "guest", "key", "secret", "reason", "user", "intent"] {
                 assert!(!f.split('.').any(|p| p.contains(word)), "{f}");

@@ -87,10 +87,8 @@ page of a service that is not running: why it matters, what still works, how to 
 
 ### Settings of a machine
 
-Name, tags, note and automatic start change at once. For a running machine the dialog says, before
-saving, what else changes now and what waits for its next start, with the reason; its page says what is
-waiting, with "Restart now" and "Forget the change" ([how](RUNNING.md)). Detaching a disk keeps it, in
-"Detached disks"; only "Delete" loses it. Tags give no
+Name, tags, note and automatic start change at once. The rest of a running machine is kept and used at
+its next start, and its page says what is waiting, with "Restart now" and "Forget the change". Tags give no
 permission; they are to find, sort and group.
 
 ### Keyboard

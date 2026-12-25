@@ -19,9 +19,6 @@ export const powers = (p) => (p.deletes || p.replaces
   ? "This key can delete what is there. Whoever took over this server could delete the copies too, unless the storage locks its objects"
   : "This key can only add. Whoever took over this server could not delete or change the copies that are already there");
 
-/** The least that the server accepts, in MiB/s: 128 KiB/s. */
-const LEAST = 0.125;
-
 /** Chooses or changes the place. `done` gets whether there is a repository there already. */
 export function choosePlace(S, now, done) {
   const far = now?.far;
@@ -45,10 +42,8 @@ export function choosePlace(S, now, done) {
   const rule = h("div", { class: "fields inner", hidden: !far?.keep }, keepFields(far?.keep ?? { last: 7, weekly: 8, monthly: 12 }),
     h("p", { class: "muted" }, "Only of the machines of this node, only automatic ones, and only with a key that can delete. Nothing goes while a machine looks attacked."));
   forever.addEventListener("change", (e) => { rule.hidden = !e.target.value; });
-  const low = h("p", { class: "muted", role: "status", hidden: true }, `The least is ${LEAST} MiB/s, which is 128 KiB/s. A copy needs about 30 KiB/s to go on (a calculation, not a measure), and the rest is margin.`);
-  const slow = (e) => { low.hidden = !e.target.value || Number(e.target.value) >= LEAST; };
   openDialog("Copy the backups far away", [kind, code, s3,
-    field("Use at most", "limit", { type: "number", oninput: slow, min: LEAST, max: 100000, step: "any", required: false, placeholder: "No limit", value: far?.limit ? far.limit / 1024 : "" }, "MiB/s"), low,
+    field("Use at most", "limit", { type: "number", min: 1, max: 100000, step: "any", required: false, placeholder: "No limit", value: far?.limit ? far.limit / 1024 : "" }, "MiB/s"),
     forever, rule,
     h("details", {}, h("summary", {}, "There are already copies of this server there"),
       field("Their passphrase or recovery key", "opens", { required: false, type: "password", autocomplete: "off" })),

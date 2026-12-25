@@ -4,7 +4,27 @@ use fontdue::{Font, FontSettings};
 fn begin(lang: &str) -> Value {
     let k = [("us", "English (US)"), ("gb", "English (UK)"), ("es", "Spanish"), ("latam", "Spanish (Latin America)"), ("de", "German"), ("fr", "French"), ("it", "Italian"), ("pt", "Portuguese"), ("br", "Portuguese (Brazil)")];
     let steps = [("prepare", "Erasing and preparing the drive"), ("copy", "Copying the system"), ("check", "Checking what was written"), ("setup", "Setting it up"), ("start", "Making it able to start")];
-    json!({"ok": {"language": lang, "languages": [("en", "English"), ("es", "Español")], "keyboard": if lang == "es" { "es" } else { "us" }, "keyboards": k, "steps": steps, "password_least": 10}})
+    json!({"ok": {"language": lang, "languages": [("en", "English"), ("es", "Español")], "keyboard": if lang == "es" { "es" } else { "us" }, "keyboards": k, "steps": steps, "zones": zones(if lang == "es" { &["Madrid", "Islas Canarias"] } else { &["New York", "Chicago", "Los Angeles"] }, ""), "password_least": 10}})
+}
+
+/// With UTC, as when nothing was written.
+fn zones(places: &[&str], zone: &str) -> Value {
+    let mut rows: Vec<_> = places.iter().map(|p| json!({"id": format!("Example/{p}"), "name": p, "now": "13:42", "far": "UTC-5"})).collect();
+    rows.push(json!({"id": "UTC", "name": "UTC", "now": "18:42", "far": "UTC"}));
+    json!({"zone": zone, "proposed": false, "rows": rows, "more": 0, "nothing": ""})
+}
+
+fn found(places: &[&str], more: usize) -> Value {
+    let mut z = zones(places, "");
+    z["rows"].as_array_mut().unwrap().pop();
+    (z["more"], z["nothing"]) = (json!(more), json!(if places.is_empty() { "Not found. Try a larger city nearby, or the country" } else { "" }));
+    json!({"ok": z})
+}
+
+fn with_zone(lang: &str) -> Value {
+    let mut b = begin(lang);
+    b["ok"]["zones"]["zone"] = json!("UTC");
+    b
 }
 
 fn drive(n: usize, name: &str, bus: &str, tb: u64, refused: &str, holds: &[&str], parts: &[(u64, &str)]) -> Value {
@@ -29,7 +49,7 @@ fn cards() -> Value {
 
 fn plan() -> Value {
     let d = drives()["ok"].clone();
-    json!({"ok": {"plan": "0123", "name": "node1", "keyboard": "English (US)", "network": "192.0.2.10/24, gateway 192.0.2.1, DNS 192.0.2.53", "card": cards()["ok"][0], "drive": d[2], "others": [d[0], d[1], d[3]]}})
+    json!({"ok": {"plan": "0123", "name": "node1", "keyboard": "English (US)", "zone": "Madrid (Europe/Madrid, UTC+1)", "network": "192.0.2.10/24, gateway 192.0.2.1, DNS 192.0.2.53", "card": cards()["ok"][0], "drive": d[2], "others": [d[0], d[1], d[3]]}})
 }
 
 /// What was asked, as install.py would hear it.
@@ -48,7 +68,7 @@ fn press(ui: &mut Ui, keys: &[Key]) {
 /// In the screen of the drives, with them in sight.
 fn at_drives() -> Ui {
     let mut ui = Ui::new();
-    ui.heard(begin("en")).unwrap();
+    ui.heard(with_zone("en")).unwrap();
     ui.focus = Stop::Next;
     ui.key(Key::Enter);
     ui.heard(drives()).unwrap();
@@ -78,7 +98,20 @@ fn from_the_first_question_to_the_end_with_only_the_keyboard() {
     press(&mut ui, &[Key::Tab, Key::Up, Key::Up]);
     // One at a time: the second waits for the answer of the first.
     assert_eq!(asked(&mut ui), [json!({"ask": "keyboard", "keyboard": "gb"})]);
-    ui.heard(json!({"ok": null})).unwrap();
+    ui.heard(json!({"ok": zones(&["Madrid"], "")})).unwrap();
+    press(&mut ui, &[Key::Tab]);
+    assert_eq!((ui.focus, ui.may_go_on()), (Stop::Field(PLACE), false), "no time zone is taken for known");
+    // Whoever writes fast does not wait for the answers.
+    write(&mut ui, "me");
+    assert_eq!(asked(&mut ui), [json!({"ask": "zones", "text": "m"}), json!({"ask": "zones", "text": "me"})]);
+    ui.heard(found(&["Madrid", "Melilla"], 9)).unwrap();
+    ui.key(Key::Enter);
+    assert_eq!((ui.focus, asked(&mut ui)), (Stop::List(2), vec![]), "those are of the letter before");
+    ui.heard(found(&["Bogotá (Medellín)"], 0)).unwrap();
+    press(&mut ui, &[Key::BackTab, Key::Enter]);
+    assert_eq!(asked(&mut ui), [json!({"ask": "zone", "zone": "Example/Bogotá (Medellín)"})]);
+    ui.heard(json!({"ok": zones(&["Bogotá (Medellín)"], "Example/Bogotá (Medellín)")})).unwrap();
+    assert!(ui.may_go_on());
     press(&mut ui, &[Key::Tab]);
     write(&mut ui, "@#");
     assert_eq!(ui.fields[PROBE], "@#");
@@ -125,6 +158,24 @@ fn from_the_first_question_to_the_end_with_only_the_keyboard() {
     assert_eq!(asked(&mut ui), [json!({"ask": "leave", "how": "reboot"})]);
     ui.heard(json!({"ok": null})).unwrap();
     assert!(ui.over);
+}
+
+#[test]
+fn a_place_that_is_not_there_is_said() {
+    let mut ui = Ui::new();
+    ui.heard(with_zone("en")).unwrap();
+    ui.focus = Stop::Field(PLACE);
+    write(&mut ui, "x");
+    assert!(!ui.may_go_on(), "until it is known");
+    ui.heard(found(&[], 0)).unwrap();
+    assert!(!ui.may_go_on() && !ui.stops().contains(&Stop::List(2)));
+    ui.out.clear();
+    ui.key(Key::Erase);
+    ui.key(Key::Erase);
+    assert_eq!(asked(&mut ui), [json!({"ask": "zones", "text": ""})], "the second did not change it");
+    ui.heard(json!({"ok": zones(&[], "")})).unwrap();
+    press(&mut ui, &[Key::Tab, Key::Down]);
+    assert_eq!(asked(&mut ui), [json!({"ask": "zone", "zone": "UTC"})]);
 }
 
 #[test]
@@ -196,6 +247,18 @@ fn all(lang: &str) -> Vec<(&'static str, Ui)> {
     };
     let mut language = Ui::new();
     language.heard(begin(lang)).unwrap();
+    let place = |text: &str, z: Value| {
+        let mut ui = Ui::new();
+        ui.heard(begin(lang)).unwrap();
+        ui.focus = Stop::Field(PLACE);
+        ui.fields[PLACE] = text.into();
+        ui.begin.zones = serde_json::from_value(z).unwrap();
+        ui
+    };
+    let mut proposed = zones(&["Berlin"], "Example/Berlin");
+    proposed["proposed"] = json!(true);
+    let long = "Guadalajara (Guadalajara de Buga, a city with a very long name)";
+    let more = found(&[long, "Madrid (Guadalajara)", "Ciudad de México", "Puerto Rico"], 12)["ok"].clone();
     let mut chosen = at_drives();
     press(&mut chosen, &[Key::Down, Key::Down]);
     let mut not_empty = at_drives();
@@ -227,6 +290,10 @@ fn all(lang: &str) -> Vec<(&'static str, Ui)> {
     wrong.why = "'Node' cannot be the name of a node: lowercase letters, digits and hyphens, up to 63".into();
     vec![
         ("1-language", say(language)),
+        ("1-zone-proposed", say(place("", proposed))),
+        ("1-zone-found", say(place("medell", zones(&["Bogotá (Medellín)"], "Example/Bogotá (Medellín)")))),
+        ("1-zone-more", say(place("g", more))),
+        ("1-zone-nothing", say(place("atlantis", found(&[], 0)["ok"].clone()))),
         ("2-drive", say(at_drives())),
         ("2-drive-chosen", say(chosen)),
         ("2-drive-many", say(many)),

@@ -19,8 +19,6 @@ pub const MISSING: &str = if cfg!(target_os = "linux") {
 };
 
 const START: Duration = Duration::from_secs(10);
-/// Much more than any state takes up.
-pub const LARGEST: u64 = 1 << 20;
 const STEP: Duration = Duration::from_millis(50);
 
 pub fn find() -> Option<PathBuf> {
@@ -81,11 +79,7 @@ pub fn alive(vm_dir: &Path) -> bool {
 /// Returns once it no longer runs. It normally ends with QEMU; one that nobody ever connected
 /// to, or that hangs, has to be told.
 pub async fn settle(vm_dir: &Path) {
-    end(vm_dir, &[None, Some(Signal::Term), Some(Signal::Kill)]).await
-}
-
-async fn end(vm_dir: &Path, signals: &[Option<Signal>]) {
-    for signal in signals.iter().copied() {
+    for signal in [None, Some(Signal::Term), Some(Signal::Kill)] {
         for i in 0..40 {
             let Some((sys, pid)) = process(vm_dir) else { return };
             if let (0, Some(s), Some(p)) = (i, signal, sys.process(pid)) {
@@ -112,38 +106,6 @@ impl Drop for Started {
             tokio::spawn(async move { settle(&dir).await });
         }
     }
-}
-
-/// Whether the swtpm of this node opens the state in the folder, which came from another one: an
-/// older version may not. The state stays as it was.
-pub async fn check(swtpm: &Path, vm_dir: &Path, confine: Mode) -> Result<()> {
-    let state = read(vm_dir)?.context("there is no state of the TPM")?;
-    start(swtpm, vm_dir, confine).await?.keep();
-    let opened = tokio::time::timeout(START, init(&socket_path(vm_dir))).await;
-    end(vm_dir, &[Some(Signal::Term), Some(Signal::Kill)]).await;
-    if alive(vm_dir) {
-        bail!("the process of the TPM does not exit");
-    }
-    write(vm_dir, &state)?;
-    opened.unwrap_or_else(|_| bail!("swtpm does not answer"))
-}
-
-/// Switches it on, as QEMU does, without a guest.
-#[cfg(unix)]
-async fn init(socket: &Path) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    const INIT: u32 = 2;
-    let mut s = tokio::net::UnixStream::connect(socket).await?;
-    s.write_all(&[INIT.to_be_bytes(), [0; 4]].concat()).await?;
-    match s.read_u32().await? {
-        0 => Ok(()),
-        n => bail!("the swtpm of this node cannot open its state (error {n:#x}): it may be of an older version than that of the other node"),
-    }
-}
-
-#[cfg(not(unix))]
-async fn init(_: &Path) -> Result<()> {
-    bail!(MISSING)
 }
 
 pub async fn start(swtpm: &Path, vm_dir: &Path, confine: Mode) -> Result<Started> {

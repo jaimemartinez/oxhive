@@ -22,7 +22,6 @@ struct Lab {
     manager: Arc<Manager>,
     module: tokio::task::JoinHandle<()>,
     watch: tokio::task::JoinHandle<()>,
-    keep: tokio::task::JoinHandle<()>,
     data: PathBuf,
     admin: String,
 }
@@ -30,7 +29,6 @@ struct Lab {
 impl Drop for Lab {
     fn drop(&mut self) {
         self.watch.abort();
-        self.keep.abort();
         self.module.abort();
         let _ = std::fs::remove_dir_all(&self.data);
     }
@@ -56,11 +54,9 @@ impl Lab {
         let watch = tokio::spawn(manager.clone().watch_ports());
         let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
         let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
-        let parts = api::App { manager: manager.clone(), tasks, auth: Arc::new(auth), modules: Arc::new(modules) };
-        let keep = tokio::spawn(oxhive_vm::vpn_api::keep(parts.clone()));
-        let app = api::router(parts)
+        let app = api::router(api::App { manager: manager.clone(), tasks, auth: Arc::new(auth), modules: Arc::new(modules) })
             .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
-        let mut lab = Self { app, manager, module, watch, keep, data, admin: String::new() };
+        let mut lab = Self { app, manager, module, watch, data, admin: String::new() };
         lab.admin = lab.login("admin", &password.unwrap()).await;
         lab
     }
@@ -218,121 +214,4 @@ async fn limited_users_choose_a_network_but_do_not_see_who_uses_it() {
         lab.task("PUT", "/vms/100", with(json!({ "mode": "user" }))).await.unwrap();
     }
     assert_eq!(lab.call(&ana, "PUT", "/vms/100", with(json!({ "mode": "named", "network": "lan" }))).await.0, StatusCode::ACCEPTED);
-}
-
-/// What the network module was told to let in: each address of a device with its machines.
-fn let_in(lab: &Lab) -> Vec<(String, Vec<u64>)> {
-    let Ok(b) = std::fs::read(lab.data.join("net/door.json")) else { return vec![] };
-    let v: Value = serde_json::from_slice(&b).unwrap();
-    v["devices"].as_array().unwrap().iter().map(|d| (d["address"].as_str().unwrap().into(), d["machines"].as_array().unwrap().iter().map(|m| m.as_u64().unwrap()).collect())).collect()
-}
-
-async fn soon(what: &str, test: impl Fn() -> bool) {
-    for _ in 0..300 {
-        if test() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("did not happen: {what}");
-}
-
-/// Any 32 bytes are the key of somebody.
-fn device_key(n: u8) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode([n; 32])
-}
-
-#[tokio::test]
-async fn people_reach_their_machines_from_their_devices_until_they_may_not() {
-    const PASSWORD: &str = "only for these tests";
-    let lab = Lab::new().await;
-    let user = async |name: &str, vms: Value| {
-        let body = json!({ "name": name, "password": PASSWORD, "access": { "role": "viewer", "vms": vms } });
-        assert_eq!(lab.call(&lab.admin, "POST", "/users", body).await.0, StatusCode::NO_CONTENT);
-        lab.login(name, PASSWORD).await
-    };
-    // Nobody is given a machine that does not exist.
-    for id in [100, 101] {
-        lab.create(id, json!([])).await;
-    }
-    let (ana, eva) = (user("ana", json!([100])).await, user("eva", json!([101])).await);
-    let new = |name: &str, n: u8, password: &str| json!({ "name": name, "key": device_key(n), "proof": { "password": password } });
-    let add = async |who: &str, name: &str, n: u8| lab.call(who, "POST", "/account/devices", new(name, n, PASSWORD)).await;
-    assert_eq!(add(&ana, "phone", 1).await.0, StatusCode::CONFLICT, "it is off");
-    assert!(!lab.data.join("net/door.json").exists(), "nothing is asked of the network until somebody turns it on");
-
-    let settings = |on: bool, address: &str| json!({ "on": on, "address": address, "port": 14794, "range": "10.213.0.0/20" });
-    assert_eq!(lab.call(&lab.admin, "PUT", "/vpn/settings", settings(true, "")).await.0, StatusCode::BAD_REQUEST);
-    let (status, v) = lab.call(&lab.admin, "PUT", "/vpn/settings", settings(true, "vpn.example.com")).await;
-    assert_eq!((status, &v["waiting"]), (StatusCode::OK, &Value::Null), "{v}");
-    let (status, v) = add(&ana, "phone", 1).await;
-    assert!(status == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("open its network"), "{v}");
-
-    let now = lab.networks().await;
-    let mut intent = now["intent"].clone();
-    intent["networks"] = json!([{ "name": "lan", "kind": { "local": { "node": "a" } }, "cidrs": ["10.1.0.0/24"], "door": "10.1.0.250" }]);
-    lab.task("PUT", "/networks", json!({ "revision": now["revision"], "intent": intent })).await.unwrap();
-    if !lab.networks().await["pending"].is_null() {
-        lab.keep().await;
-    }
-    for (id, ip) in [(100, "10.1.0.5"), (101, "10.1.0.6")] {
-        let card = json!([{ "mode": "named", "network": "lan", "addresses": [ip] }]);
-        lab.task("PUT", &format!("/vms/{id}"), json!({ "name": format!("m{id}"), "cores": 1, "memory_mib": 64, "networks": card })).await.unwrap();
-    }
-    lab.until("both cards are known", |v| v["ports"].as_array().is_some_and(|p| p.len() == 2)).await;
-
-    assert_eq!(lab.call(&ana, "POST", "/account/devices", new("phone", 1, "wrong")).await.0, StatusCode::FORBIDDEN, "a session left open is not enough");
-    let (status, d) = add(&ana, "phone", 1).await;
-    assert_eq!(status, StatusCode::OK, "{d}");
-    assert_eq!((&d["endpoint"], &d["networks"], &d["waiting"], &d["address"]), (&json!("vpn.example.com:14794"), &json!({ "lan": ["10.1.0.0/24"] }), &Value::Null, &json!("10.213.0.2")));
-    assert_eq!(let_in(&lab), [("10.213.0.2".into(), vec![100])]);
-    assert_eq!(add(&eva, "phone", 1).await.0, StatusCode::CONFLICT, "one key is of one person");
-    let other = add(&eva, "laptop", 2).await.1;
-    assert_eq!(let_in(&lab), [("10.213.0.2".into(), vec![100]), ("10.213.0.3".into(), vec![101])]);
-
-    // Each one sees only what is theirs.
-    let mine = lab.call(&ana, "GET", "/account/devices", Value::Null).await.1;
-    assert_eq!((&mine["devices"][0]["name"], &mine["devices"][0]["in"], mine["devices"].as_array().unwrap().len(), mine["machines"].as_array().unwrap().len()), (&json!("phone"), &json!(true), 1, 1), "{mine}");
-    assert_eq!((&mine["machines"][0]["name"], &mine["machines"][0]["ips"], &mine["days"]), (&json!("m100"), &json!(["10.1.0.5"]), &json!(30)));
-    assert_eq!(lab.call(&ana, "GET", "/vpn", Value::Null).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(lab.call(&ana, "DELETE", &format!("/account/devices/{}", other["id"].as_str().unwrap()), Value::Null).await.0, StatusCode::NOT_FOUND);
-    let all = lab.call(&lab.admin, "GET", "/vpn", Value::Null).await.1;
-    assert_eq!((all["devices"].as_array().unwrap().len(), &all["places"][0]["network"]), (2, &json!("lan")), "{all}");
-    assert_eq!(lab.call(&lab.admin, "PUT", "/vpn/settings", json!({ "on": true, "address": "vpn.example.com", "port": 14794, "range": "10.99.0.0/20" })).await.0, StatusCode::CONFLICT, "they have their addresses written");
-
-    // Another access, and it is another list, without anybody asking.
-    let give = |vms: Value, disabled: bool| json!({ "access": { "role": "viewer", "vms": vms }, "disabled": disabled });
-    assert_eq!(lab.call(&lab.admin, "PUT", "/users/ana", give(json!([101]), false)).await.0, StatusCode::NO_CONTENT);
-    soon("the other machine", || let_in(&lab)[0].1 == [101]).await;
-    lab.task("DELETE", "/vms/101", Value::Null).await.unwrap();
-    soon("no machine", || let_in(&lab).iter().all(|d| d.1.is_empty())).await;
-
-    assert_eq!(lab.call(&lab.admin, "PUT", "/users/ana", give(json!([100]), true)).await.0, StatusCode::NO_CONTENT);
-    soon("without the disabled one", || let_in(&lab).len() == 1).await;
-    let url = format!("/vpn/eva/{}", other["id"].as_str().unwrap());
-    let (status, v) = lab.call(&lab.admin, "DELETE", &url, Value::Null).await;
-    assert_eq!((status, &v["waiting"]), (StatusCode::OK, &Value::Null), "{v}");
-    assert!(let_in(&lab).is_empty(), "it is out when the answer comes");
-    assert_eq!(lab.call(&lab.admin, "DELETE", &url, Value::Null).await.0, StatusCode::NOT_FOUND);
-
-    // Enabled again, what they had does not come back. A new password ends the new one too.
-    assert_eq!(lab.call(&lab.admin, "PUT", "/users/ana", give(json!([100]), false)).await.0, StatusCode::NO_CONTENT);
-    let ana = lab.login("ana", PASSWORD).await;
-    assert_eq!(lab.call(&ana, "GET", "/account/devices", Value::Null).await.1["devices"], json!([]));
-    assert_eq!(add(&ana, "phone", 1).await.1["address"], "10.213.0.4", "not an address that somebody had a moment ago");
-    assert_eq!(lab.call(&ana, "PUT", "/account/password", json!({ "current": PASSWORD, "new": "another one for the tests" })).await.0, StatusCode::NO_CONTENT);
-    soon("nobody", || let_in(&lab).is_empty()).await;
-
-    // Without the module, what could not be done is not said to be done.
-    let body = json!({ "name": "phone", "key": device_key(3), "proof": { "password": "another one for the tests" } });
-    let d = lab.call(&ana, "POST", "/account/devices", body).await.1;
-    lab.module.abort();
-    while !lab.module.is_finished() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let (status, v) = lab.call(&ana, "DELETE", &format!("/account/devices/{}", d["id"].as_str().unwrap()), Value::Null).await;
-    assert!(status == StatusCode::OK && v["waiting"].as_str().is_some_and(|w| w.contains("not running")), "{v}");
-    let all = lab.call(&lab.admin, "GET", "/vpn", Value::Null).await.1;
-    assert!(all["waiting"].is_string() && all["problem"].is_string(), "{all}");
 }

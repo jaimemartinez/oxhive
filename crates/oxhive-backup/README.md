@@ -138,8 +138,8 @@ no known authority signed it. The file has a secret in it: keep it readable only
 
 - The files are the same as in a folder, so either can be copied into the other with any tool.
 - It has to be encrypted. An unencrypted one is refused.
-- What the storage has to know how to do is in
-  [PROTECTION.md](../../docs/PROTECTION.md#what-a-storage-has-to-know-how-to-do).
+- The storage must understand "write it only if there is none" (`If-None-Match: *`). That is tried
+  before it is used.
 - There are no locks, so whoever uses it leaves an object in `locks/` and renews it every 5 minutes.
   One that has not been renewed for 30, by the clock of the storage, counts for nothing; whoever
   cannot renew its own stops writing after 20.
