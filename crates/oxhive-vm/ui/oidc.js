@@ -2,7 +2,7 @@
 // account and the settings of the provider with its rules.
 
 import { api, ask, attempt, btn, date, fail, field, h, icon, openDialog, select, state } from "./lib.js";
-import { ROLES, accessFields, me, readAccess, scope } from "./users.js";
+import { ROLES, accessFields, guests, me, readAccess, scope } from "./users.js";
 import { menuButton, table } from "./widgets.js";
 import { passkeySecond, possible } from "./passkeys.js";
 
@@ -110,7 +110,7 @@ const EMPTY = { enabled: true, name: "", issuer: "", client_id: "", secret_set: 
 export function rulesPanel(S, { get, save, group, from, empty }) {
   const rule = (r, known = "") => openDialog(r ? `Rule for ${r.group}` : "New rule", [
     field("Group", "group", { value: r?.group ?? known, maxlength: 1000, autocomplete: "off", title: group }),
-    ...accessFields(S.vms, r?.access ?? { role: "viewer", vms: [] }, me().access),
+    ...accessFields(guests(S), r?.access ?? { role: "viewer", vms: [] }, me().access),
   ], r ? "Save" : "Create", (f) => {
     const next = { group: f.get("group").trim(), access: readAccess(f) };
     return save(r ? get().map((x) => (x.group === r.group ? next : x)) : [...get(), next]);

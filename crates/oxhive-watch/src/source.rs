@@ -64,6 +64,40 @@ pub struct Vm {
     pub stop_asked: bool,
 }
 
+/// How a container ended the last time.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Ended {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub out_of_memory: bool,
+    pub asked: bool,
+    /// Why it did not even start.
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Container {
+    pub id: u32,
+    pub name: String,
+    /// `running`, `paused` or `stopped`.
+    pub state: String,
+    /// Something is being done with it.
+    pub busy: bool,
+    pub ended: Option<Ended>,
+    /// It is started again if it ends by itself.
+    pub restart: bool,
+    /// How many times in a row, without lasting ten minutes.
+    pub tries: u32,
+    /// Why its automatic start failed, if that was the last thing done with it.
+    pub start_failed: Option<String>,
+    /// Used and size of its disk, if it is known now.
+    pub disk: Option<(u64, u64)>,
+    /// The same of each volume that it has.
+    pub volumes: BTreeMap<String, Option<(u64, u64)>>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct VmBackups {
     pub good: u32,
@@ -122,6 +156,9 @@ pub struct Drive {
     pub mounts: Vec<String>,
     /// Storage locations; `null` is the data folder.
     pub locations: Vec<Option<String>>,
+    /// The containers are kept there. An older server does not tell it.
+    #[serde(default)]
+    pub containers: bool,
 }
 
 /// What `oxhive-vm` tells: see `src/watch.rs` there.
@@ -130,6 +167,12 @@ pub struct Feed {
     pub node: Node,
     pub stores: Vec<Store>,
     pub vms: Vec<Vm>,
+    /// `null` if they are not known now. An older server does not tell it.
+    #[serde(default)]
+    pub boxes: Option<Vec<Container>>,
+    /// Why they are not known.
+    #[serde(default)]
+    pub boxes_error: Option<String>,
     pub backups: Option<Backups>,
     pub backups_error: Option<String>,
     pub tasks: Vec<Task>,

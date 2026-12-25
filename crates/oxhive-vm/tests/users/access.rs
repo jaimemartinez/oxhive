@@ -633,3 +633,56 @@ async fn what_a_machine_gets_of_the_node_is_not_up_to_whoever_has_only_that_one(
     s.settled().await;
     assert!(now().await.get("resources").is_none());
 }
+
+/// Each way there is to get a card, for somebody who has everything over a project and nothing else.
+#[tokio::test]
+async fn a_project_does_not_give_cards_without_protection() {
+    let s = Server::new().await;
+    let ana = s.user("ana", "viewer", json!([])).await;
+    let mut all = whole_project("lab");
+    all.as_array_mut().unwrap().push(json!({ "role": "user", "on": { "kind": "network", "network": "lan" } }));
+    s.grants("ana", all).await;
+    assert_eq!(s.limits("lab", json!(9), json!(null), json!(null), json!(null)).await, 204);
+    let named = |more: Value| { let mut c = json!({ "mode": "named", "network": "lan" }); c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); json!([c]) };
+    let made = |cards: Value| { let mut m = machine("a", 1, 1, json!(["lab"])).unwrap(); m["settings"]["networks"] = cards; m };
+    s.done(&ana, "POST", "/vms", Some(made(named(json!({}))))).await;
+    let id = s.sees(&ana).await[0];
+    let now = s.get(&ana, &format!("/vms/{id}")).await["settings"].clone();
+    let wrong = [named(json!({ "addresses": ["192.0.2.9"] })), named(json!({ "any_address": true })), named(json!({ "dhcp_server": true })), named(json!({ "network": "other" })), json!([{ "mode": "user" }]), json!([{ "mode": "bridge", "bridge": "br0" }])];
+    for cards in &wrong {
+        assert_eq!(s.status(&ana, "POST", "/vms", Some(made(cards.clone()))).await, 403, "new, {cards}");
+        let mut then = now.clone();
+        then["networks"] = cards.clone();
+        for path in ["", "?at=now", "?at=next-start"] {
+            assert_eq!(s.status(&ana, "PUT", &format!("/vms/{id}{path}"), Some(then.clone())).await, 403, "{path}, {cards}");
+        }
+        assert_eq!(s.status(&ana, "POST", &format!("/vms/{id}/changes/check"), Some(then)).await, 403, "{cards}");
+    }
+    // What a change refuses, a new one too.
+    for (what, value, why) in [("resources", json!({ "cpu_share": 900 }), 403), ("folders", json!([{ "name": "x" }]), 400)] {
+        let mut m = made(named(json!({})));
+        m["settings"][what] = value;
+        assert_eq!(s.status(&ana, "POST", "/vms", Some(m)).await, why, "{what}");
+    }
+    // What makes one from something else takes the whole node.
+    s.done(&ana, "POST", &format!("/vms/{id}/backups"), None).await;
+    let b = s.get(&ana, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
+    let boxed = json!({ "image": "x", "settings": { "name": "c", "cpu": 100, "memory_mib": 64, "disk_gib": 1, "networks": named(json!({ "address": "192.0.2.9" })) } });
+    for (path, body) in [
+        (format!("/vms/{id}/clone"), json!({ "name": "x" })), (format!("/vms/{id}/clone"), json!({ "name": "x", "linked": true })), ("/imports/x.ova".into(), json!({})),
+        (format!("/backups/{b}/restore"), json!({})), (format!("/backups/{b}/run"), json!({ "isolated": true })), (format!("/backups/copy/{b}/restore"), json!({})), (format!("/backups/{b}/trial"), json!({})),
+        (format!("/vms/{id}/migrate"), json!({})), ("/containers".into(), boxed),
+    ] {
+        assert_eq!(s.status(&ana, "POST", &path, Some(body)).await, 403, "{path}");
+    }
+    // Over their own machine only the disks come back.
+    s.done(&ana, "POST", &format!("/backups/{b}/put-back"), Some(json!({}))).await;
+    assert_eq!(s.get(&ana, &format!("/vms/{id}")).await["settings"]["networks"], now["networks"]);
+    assert_eq!(s.sees(&ana).await.len(), 1);
+    // Whoever has the node does all of them, and what they turned off may be kept.
+    let mut then = now.clone();
+    then["networks"] = wrong[1].clone();
+    s.done(&s.admin, "PUT", &format!("/vms/{id}"), Some(then.clone())).await;
+    then["cores"] = json!(2);
+    s.done(&ana, "PUT", &format!("/vms/{id}"), Some(then)).await;
+}

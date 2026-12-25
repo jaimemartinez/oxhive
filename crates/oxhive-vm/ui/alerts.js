@@ -5,11 +5,14 @@ import { ask, attempt, btn, date, field, h, openDialog, plural, run, select, sta
 import { everywhere } from "./users.js";
 import { menuButton, table } from "./widgets.js";
 import { actions } from "./machines.js";
+import { containerActions, containerRows } from "./containers.js";
 import { freeSpace } from "./storage.js";
 import { driveAct } from "./drives.js";
 import { RESTART, guide, off, onLinux } from "./steps.js";
 
 const SOURCE = { vm: "the machines", supervisor: "the services", cluster: "the cluster" };
+/** Alerts about one machine or container. */
+const OF_ONE = ["vm_stopped", "backup", "container_stopped", "container_space"];
 
 /** What keeps us from trusting an empty list. */
 function blind(a) {
@@ -27,11 +30,13 @@ export function placeOf(key) {
   if (rule.startsWith("drive_")) return `drive:${id}`;
   return rule !== "disk_space" || id === "backups" ? null : id.startsWith("location-") ? id.slice(9) : "";
 }
+const named = (list) => ({ backup: list.find((a) => a.label === "Back up now"), start: list.find((a) => a.label === "Start") });
 /** What can be done about an alert: what cures it, if there is something, and where to look. */
 function answer(N, x, act) {
-  const [rule, id] = [x.key.split(":")[0], x.key.split(":").at(-1)], vm = ["vm_stopped", "backup"].includes(rule) && N.vms.find((v) => String(v.id) === id), place = placeOf(x.key);
-  const a = vm && actions(vm), cure = a && (rule === "backup" ? a.backup : vm.status === "stopped" && a.start), look = vm ? { label: "Open", href: vm.href } : act;
+  const [rule, id] = [x.key.split(":")[0], x.key.split(":").at(-1)], of = (v) => String(v.id) === x.key.split(":")[1], vm = OF_ONE.includes(rule) && (N.vms.find(of) ?? containerRows(N).find(of)), place = placeOf(x.key);
+  const a = vm && (vm.container ? named(containerActions(vm)) : actions(vm)), cure = a && (rule === "backup" ? a.backup : rule !== "container_space" && vm.status === "stopped" && a.start), look = vm ? { label: "Open", href: vm.href } : act;
   if (cure && !cure.why) return { act: { label: cure.label, run: cure.run }, also: look };
+  if (x.key === "disk_space:containers") return { act: { label: "Open images and volumes", href: `${N.link}/containers/images` }, also: act };
   if (place?.startsWith("drive:")) return driveAct(N, id, act);
   if (place !== null && !/not available$/.test(x.title)) return { act: { label: "Free space…", run: () => freeSpace(N, place || null) }, also: act };
   return { act: look };
@@ -40,7 +45,7 @@ function answer(N, x, act) {
 /** What is wrong and, if nobody is watching, that. A service that is off is no alarm: it is something to know. */
 export function alertSigns(N) {
   const a = N.alerts, act = { label: "Open alerts", href: `${N.link}/alerts` }, one = (level, title, detail, more) => ({ key: `alerts:${title}`, level, path: "/alerts", title, detail, act, ...more });
-  if (!a || (a.state === "absent" && !N.vms.length)) return [];
+  if (!a || (a.state === "absent" && !N.vms.length && !containerRows(N).length)) return [];
   if (a.state === "absent") return [one("note", "Nobody would tell you if something failed", "The alerts service is not running on this node.", { act: { ...act, label: "How to turn it on" } })];
   if (a.state !== "ok") return [one("warn", "The alerts service does not answer", `${a.message ?? ""}. Something may be wrong without showing here.`.replace(/^\. /, ""))];
   const why = a.data.checked && blind(a);
@@ -130,9 +135,9 @@ export function alertsPage(S) {
       if (a.state !== shown) {
         shown = a.state;
         out.replaceChildren(...(a.state === "ok" ? [bar("Now"), alerts.el, bar("Who is told", admin && btn("Add…", () => tell(S), "plain")), destinations.el, quiet, past]
-          : a.state === "absent" ? [off("Nobody is watching this node", "A machine that stops, a drive that fills up or a backup that fails would only be noticed by whoever looks.", "What this page cannot know now, the first page still checks each time it is open.",
+          : a.state === "absent" ? [off("Nobody is watching this node", "A machine or a container that stops, a drive that fills up or a backup that fails would only be noticed by whoever looks.", "What this page cannot know now, the first page still checks each time it is open.",
             onLinux(S) ? [["With the package installed, the alerts start with the service of the system.", "sudo systemctl enable --now oxhive"], ["Without the package, leave it running next to this server.", "oxhive-watch serve"]] : [["Leave it running next to this server, or start everything together with: oxhive run", "oxhive-watch serve"]])]
-            : [off("The alerts service is not answering", a.message, "Something may be wrong without showing here. The machines are not affected.")]));
+            : [off("The alerts service is not answering", a.message, "Something may be wrong without showing here. What runs is not affected.")]));
       }
       const loud = d?.alerts.filter((x) => !x.silenced_until).length ?? 0;
       title.textContent = a.state !== "ok" ? "" : why && !d.alerts.length ? "Unknown: see below"
@@ -140,7 +145,7 @@ export function alertsPage(S) {
       const warnings = a.state !== "ok" ? [] : [
         ...(why ? [`${why}, so something may be wrong without showing here.`] : []), ...d.notes,
         ...d.sources.filter((s) => s.message).map((s) => `About ${SOURCE[s.name] ?? s.name}: ${s.message}.`),
-        ...(d.backups_scheduled === false ? ["Automatic backups are off, so a machine without backups is not reported."] : []),
+        ...(d.backups_scheduled === false ? ["Automatic backups are off, so a machine or a container without backups is not reported."] : []),
         ...(d.rules.some((r) => r.disabled) ? [`Turned off in the configuration: ${d.rules.filter((r) => r.disabled).map((r) => r.label).join(", ")}.`] : [])];
       if (notes.dataset.key !== warnings.join("\n")) { notes.dataset.key = warnings.join("\n"); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
       if (a.state !== "ok") return;

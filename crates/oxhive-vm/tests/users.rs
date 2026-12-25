@@ -177,7 +177,8 @@ async fn each_role_reaches_only_its_routes() {
         ("GET", "/containers/status" | "/containers/images" | "/containers/volumes") => "yynn+",
         ("GET", "/containers/systems") => "nnny",
         // The one of a machine does not see that there are containers: it gets a 404, which here is a `y`.
-        (_, "/containers/{id}/copy") => "nnyy",
+        (_, "/containers/{id}/copy" | "/containers/{id}/tags") => "nnyy",
+        (_, "/containers/{id}/groups/forget") => "nnny",
         ("GET", "/containers/{id}/logs") => "nyyy",
         ("PUT" | "DELETE", "/containers/{id}") => "nnyy",
         (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyyy",

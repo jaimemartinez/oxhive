@@ -277,7 +277,8 @@ impl Manager {
     }
 
     /// Turns what was built into a machine, in a single step.
-    pub(super) async fn adopt_new(self: &Arc<Self>, dir: Building, vm: Vm, id: Option<u32>) -> Result<u32> {
+    pub(super) async fn adopt_new(self: &Arc<Self>, dir: Building, mut vm: Vm, id: Option<u32>) -> Result<u32> {
+        door::whole_machine(&mut vm)?;
         let _guard = self.create.lock().await;
         let id = self.pick_new_id(id)?;
         let vm = Vm { id, identity: None, address_of: None, template: false, next: None, detached: vec![], ..vm };
@@ -303,6 +304,8 @@ impl Manager {
             self.pick_new_id(new.id)?;
         }
         let settings = settings_for_copy(&old.settings, new.name);
+        // Said before copying anything.
+        door::whole_machine(&mut Vm { settings: settings.clone(), ..old.clone() })?;
         settings.validate()?;
         storage::check_choice(&new.locations, old.disks.len())?;
         let guest = match (new.guest, old.guest.clone()) {

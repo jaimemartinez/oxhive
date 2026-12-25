@@ -9,6 +9,7 @@ use crate::auth::{Auth, Login, SESSION_SECS, Second};
 use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
+use crate::manager::{door, ports::written};
 use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
@@ -72,7 +73,8 @@ impl App {
 pub fn router(app: App) -> Router {
     let (auth, audit) = (app.auth.clone(), app.tasks.audit.clone());
     audit_api::know_names(&audit, &app.manager);
-    if let Err(e) = auth.settle_tags(&app.manager.list().iter().map(|v| (v.id(), v.settings().tags.clone())).collect()) {
+    let machines = app.manager.list().into_iter().map(|v| (v.id(), v.settings().tags.clone()));
+    if let Err(e) = auth.settle_tags(&machines.chain(app.manager.tagged_boxes()).collect(), &app.manager.tagged_volumes().into_iter().collect()) {
         eprintln!("Warning: the access given by tags could not be brought up to date: {}", e.message);
     }
     app.manager.on_release(Arc::new(move |id| audit_api::forget_vm(&audit, &auth, id)));
@@ -214,6 +216,7 @@ pub fn router(app: App) -> Router {
         .route("/access/groups/{name}", put(access_api::set_group).delete(access_api::delete_group))
         .route("/access/people/{name}", put(access_api::set_person))
         .route("/access/tags", post(access_api::accept))
+        .route("/access/tags/forget", post(access_api::forget))
         .route("/projects", get(projects::list))
         .route("/projects/{tag}", put(projects::set).delete(projects::remove))
         .route("/access/preview", post(access_api::preview))
@@ -268,6 +271,7 @@ pub fn router(app: App) -> Router {
         .route("/downloads.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/downloads.js"))))
         .route("/images.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/images.js"))))
         .route("/cluster.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cluster.js"))))
+        .route("/discs.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/discs.js"))))
         .route("/create.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/create.js"))))
         .route("/upload.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/upload.js"))))
         .route("/steps.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/steps.js"))))
@@ -457,7 +461,7 @@ struct Restore {
 }
 
 async fn restore_backup(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
-    app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address, r.locations).await.map(|id| note("new", id)) })
+    app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address, r.locations).await.map(|id| m.restored_note(id)) })
 }
 
 #[derive(Deserialize)]
@@ -474,7 +478,7 @@ struct RunBackup {
 }
 
 async fn run_backup(State(app): State<App>, Path(backup): Path<String>, Json(p): Json<RunBackup>) -> Accepted {
-    app.run(&format!("start a machine from backup {backup}"), None, |m| async move { m.run_backup(backup, p.id, p.new_address, p.locations, true, p.isolated).await.map(|id| note("new", id)) })
+    app.run(&format!("start a machine from backup {backup}"), None, |m| async move { m.run_backup(backup, p.id, p.new_address, p.locations, true, p.isolated).await.map(door::made) })
 }
 
 /// Over the machine that it was made from.
@@ -516,13 +520,7 @@ async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): J
 
 /// It gets back the cards that it had, so whoever asks has to be able to use those networks.
 async fn connect(State(app): State<App>, Path(id): Path<u32>) -> Result<StatusCode> {
-    let now = app.manager.view(id)?;
-    if let Some(cards) = now.isolated() {
-        let mut then = now.settings().clone();
-        then.networks = cards.clone();
-        networks::check_protection(now.settings(), &then)?;
-        users_api::check_networks(&[now.settings()], &then)?;
-    }
+    app.manager.view(id)?;
     app.manager.connect_isolated(id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -640,7 +638,7 @@ async fn delete_copy(State(app): State<App>, Path(backup): Path<String>) -> Acce
 }
 
 async fn restore_copy(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
-    app.run(&format!("restore second copy {backup}"), None, |m| async move { m.restore_from(Place::Copy, backup, r.id, r.new_address, r.locations).await.map(|id| note("new", id)) })
+    app.run(&format!("restore second copy {backup}"), None, |m| async move { m.restore_from(Place::Copy, backup, r.id, r.new_address, r.locations).await.map(|id| m.restored_note(id)) })
 }
 
 /// To create an encrypted repository where there is none. The recovery key is given only in the
@@ -808,12 +806,9 @@ struct NewVm {
 
 async fn create_vm(State(app): State<App>, Json(mut b): Json<NewVm>) -> Result<Accepted> {
     b.settings.validate()?;
-    users_api::check_networks(&[], &b.settings)?;
-    users_api::check_resources(None, &mut b.settings)?;
-    if b.settings.folders.is_some() {
-        return Err(Error::bad("Create the machine first, and then give it folders of the node"));
-    }
+    door::settings(None, &mut b.settings)?;
     users_api::check_disks(&b.disks)?;
+    app.manager.check_addresses(None, &[], &written(&b.settings))?;
     let (bound, step) = (Bound::new_machine(&app, b.id, &b.settings)?, Step::Create(Size::new(&b.settings, &b.disks)));
     bound.check(step)?;
     let tags = if users_api::gives_access() { b.settings.tags.clone() } else { bound.joins() };
@@ -839,7 +834,7 @@ async fn clone_vm(State(app): State<App>, Path(id): Path<u32>, Json(b): Json<New
     app.manager.view(id)?;
     b.guest.iter().try_for_each(NewGuest::validate)?;
     let action = format!("{} {}", if b.linked { "create linked machine" } else { "copy to" }, b.name.escape_debug());
-    Ok(app.run(&action, Some(id), |m| async move { m.clone_vm(id, b).await.map(|id| note("new", id)) }))
+    Ok(app.run(&action, Some(id), |m| async move { m.clone_vm(id, b).await.map(door::made) }))
 }
 
 #[derive(Deserialize)]
@@ -890,13 +885,17 @@ enum UpdateAt {
     Now,
 }
 
+/// Those it has, and those that wait for its next start.
+fn had_addresses(now: &crate::manager::VmView) -> Vec<(String, std::net::Ipv4Addr)> {
+    written(now.settings()).into_iter().chain(now.next().into_iter().flat_map(written)).collect()
+}
+
 async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<UpdateWhen>, Json(mut s): Json<Settings>) -> Result<Accepted> {
     let now = app.manager.view(id)?;
-    networks::check_protection(now.settings(), &s)?;
+    door::settings(Some(now.settings()), &mut s)?;
     s.validate()?;
     app.manager.check_same_folders(id, &s)?;
-    users_api::check_networks(&[now.settings()], &s)?;
-    users_api::check_resources(now.settings().resources, &mut s)?;
+    app.manager.check_addresses(Some(id), &had_addresses(&now), &written(&s))?;
     let (bound, step) = (Bound::on(&app, id), Step::settings(&s));
     bound.check_tags(&s.tags)?;
     bound.check(step)?;
@@ -926,10 +925,10 @@ async fn update_vm(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
     }))
 }
 
-async fn check_changes(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<Settings>) -> Result<Json<Value>> {
+async fn check_changes(State(app): State<App>, Path(id): Path<u32>, Json(mut s): Json<Settings>) -> Result<Json<Value>> {
     let now = app.manager.view(id)?;
-    networks::check_protection(now.settings(), &s)?;
-    users_api::check_networks(&[now.settings()], &s)?;
+    door::settings(Some(now.settings()), &mut s)?;
+    app.manager.check_addresses(Some(id), &had_addresses(&now), &written(&s))?;
     app.manager.preview(id, s).await.map(Json)
 }
 
@@ -989,8 +988,8 @@ async fn add_disk(State(app): State<App>, Path(id): Path<u32>, Json(d): Json<New
 }
 
 #[derive(Deserialize)]
-struct Resize {
-    size_gib: u64,
+pub struct Resize {
+    pub size_gib: u64,
 }
 
 async fn resize_disk(
@@ -1163,7 +1162,7 @@ async fn upload_image(State(app): State<App>, Path(name): Path<String>, body: Bo
 async fn import_image(State(app): State<App>, Path(name): Path<String>, Json(b): Json<NewImport>) -> Result<Accepted> {
     check_image_name(&name)?;
     b.guest.iter().try_for_each(NewGuest::validate)?;
-    Ok(app.run(&format!("import {name}"), b.id, |m| async move { m.import_image(name, b).await.map(|id| note("new", id)) }))
+    Ok(app.run(&format!("import {name}"), b.id, |m| async move { m.import_image(name, b).await.map(door::made) }))
 }
 
 async fn delete_image(State(app): State<App>, Path(name): Path<String>) -> Result<StatusCode> {

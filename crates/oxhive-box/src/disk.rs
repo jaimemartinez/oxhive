@@ -7,8 +7,8 @@
 
 use crate::config::{Config, RANGE};
 use crate::proto::{GIB, Result, busy, failed};
-use crate::run::{LONG, SHORT, output, tool};
-use rustix::fs::CWD;
+use crate::run::{LONG, SHORT, output, tool, tool_with};
+use rustix::fs::{CWD, FlockOperation, flock};
 use rustix::mount::{MoveMountFlags, OpenTreeFlags};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -159,13 +159,19 @@ pub fn mounts() -> Vec<PathBuf> {
     all.lines().filter_map(|l| l.split(' ').nth(4)).map(|p| PathBuf::from(p.replace("\\040", " "))).collect()
 }
 
-/// Two mounts: `raw`, which only root reaches, and `at`, where users are those of the container.
-pub fn mount(c: &Config, name: &str, raw: &Path, at: &Path, owner: u32) -> Result<()> {
-    let there = mounts();
-    if !there.iter().any(|m| m == raw) {
+/// Where only root reaches.
+pub fn mount_raw(c: &Config, name: &str, raw: &Path) -> Result<()> {
+    if !mounts().iter().any(|m| m == raw) {
         make_dir(raw, 0o700)?;
         tool(c, "mount", &["-t", "ext4", "-o", "nodev,nosuid,noatime,errors=remount-ro", text(&device(name))?, text(raw)?], SHORT)?;
     }
+    Ok(())
+}
+
+/// Two mounts: `raw`, which only root reaches, and `at`, where users are those of the container.
+pub fn mount(c: &Config, name: &str, raw: &Path, at: &Path, owner: u32) -> Result<()> {
+    mount_raw(c, name, raw)?;
+    let there = mounts();
     if there.iter().any(|m| m == at) {
         return Ok(());
     }
@@ -242,6 +248,94 @@ pub fn map(pid: u32, owner: u32) -> std::io::Result<()> {
         OpenOptions::new().write(true).open(format!("/proc/{pid}/{what}"))?.write_all(format!("0 {owner} {RANGE}\n").as_bytes())?;
     }
     Ok(())
+}
+
+// ---- Larger while it is used ----
+
+/// Nobody else changes the size of that disk while this lives, nor does what a death of ours left running.
+fn alone(c: &Config, image: &Path, name: &str) -> Result<File> {
+    let f = OpenOptions::new().read(true).write(true).open(image)?;
+    let since = Instant::now();
+    while flock(&f, FlockOperation::NonBlockingLockExclusive).is_err() {
+        if since.elapsed() > LONG {
+            return Err(busy("The size of the volume is still being changed"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // It may have been left waiting.
+    let _ = tool_with(c, &f, "dmsetup", &["clear", name], SHORT);
+    tool_with(c, &f, "dmsetup", &["resume", name], SHORT)?;
+    Ok(f)
+}
+
+/// The file and its device, with no more than an instant in which nobody can write. The device is
+/// never longer than the file.
+fn stretch(c: &Config, image: &File, name: &str, size: u64) -> Result<()> {
+    let now = table(c, name)?;
+    let parts: Vec<&str> = now.split(' ').collect();
+    let (had, under) = match parts[..] {
+        [_, had, "linear", under, _] => (had, under),
+        _ => return Err(failed("the device of the disk is not as expected")),
+    };
+    // By its number: it has the name of a device that is given to another file once it is free.
+    let dev = std::fs::canonicalize(format!("/sys/dev/block/{under}"))?;
+    let dev = Path::new("/dev").join(dev.file_name().unwrap_or_default());
+    let fit = || tool_with(c, image, "losetup", &["-c", text(&dev)?], SHORT);
+    if image.metadata()?.len() < size {
+        image.set_len(size)?;
+        image.sync_all()?;
+    }
+    fit()?;
+    let sectors = (size / 512).to_string();
+    if had != sectors {
+        tool_with(c, image, "dmsetup", &["load", name, "--table", &format!("0 {sectors} linear {under} 0")], SHORT)?;
+        let held = tool_with(c, image, "dmsetup", &["suspend", name], SHORT);
+        tool_with(c, image, "dmsetup", &["resume", name], SHORT)?;
+        held?;
+    }
+    if image.metadata()?.len() > size {
+        image.set_len(size)?;
+        image.sync_all()?;
+        fit()?;
+    }
+    Ok(())
+}
+
+/// Makes larger one that is mounted. The kernel does it, and each of its steps is in the journal of the
+/// file system. `level` has to come afterwards, whatever this says.
+pub fn grow(c: &Config, image: &Path, name: &str, gib: u64) -> Result<()> {
+    let f = alone(c, image, name)?;
+    stretch(c, &f, name, gib * GIB)?;
+    tool_with(c, &f, "resize2fs", &[text(&device(name))?], LONG).map(drop)
+}
+
+/// After growing one that is mounted, or a cut while it grew: says how large it is in the end. If its
+/// file system had not begun, it goes back to `gib`. If it had, it cannot go back, and it is finished.
+pub fn level(c: &Config, image: &Path, name: &str, gib: u64) -> Result<u64> {
+    let f = alone(c, image, name)?;
+    let whole = f.metadata()?.len();
+    if whole <= gib * GIB {
+        return Ok(gib);
+    }
+    let mut top = [0; 1024];
+    File::open(device(name))?.read_exact_at(&mut top, 1024)?;
+    if extent(&top)? <= gib * GIB {
+        stretch(c, &f, name, gib * GIB)?;
+        return Ok(gib);
+    }
+    stretch(c, &f, name, whole)?;
+    tool_with(c, &f, "resize2fs", &[text(&device(name))?], LONG)?;
+    Ok(whole.div_ceil(GIB))
+}
+
+/// How many bytes an ext4 takes, as its first block says.
+fn extent(top: &[u8; 1024]) -> Result<u64> {
+    let n = |at: usize| u64::from(u32::from_le_bytes(top[at..at + 4].try_into().expect("four")));
+    if top[56..58] != [0x53, 0xef] || n(24) > 6 {
+        return Err(failed("the disk does not have the file system that was expected"));
+    }
+    let high = if n(96) & 0x80 != 0 { n(336) } else { 0 };
+    Ok(((high << 32) | n(4)) << (10 + n(24)))
 }
 
 // ---- The contents of an instant ----
@@ -381,4 +475,27 @@ pub fn copy(from: &File, to: &File, size: u64, step: &mut dyn FnMut(u64) -> Resu
     }
     to.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_size_of_a_file_system_is_read_from_its_first_block() {
+        let mut b = [0; 1024];
+        assert!(extent(&b).is_err());
+        b[56..58].copy_from_slice(&[0x53, 0xef]);
+        // 262144 blocks of 4 KiB.
+        b[4..8].copy_from_slice(&262_144u32.to_le_bytes());
+        b[24] = 2;
+        assert_eq!(extent(&b).unwrap(), GIB);
+        // The high part counts only if the file system says that it has one.
+        b[336] = 1;
+        assert_eq!(extent(&b).unwrap(), GIB);
+        b[96] = 0x80;
+        assert_eq!(extent(&b).unwrap(), GIB + (1 << 44));
+        b[24] = 60;
+        assert!(extent(&b).is_err());
+    }
 }

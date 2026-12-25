@@ -3,6 +3,7 @@
 
 import { PROCESSORS, armNotice, discFor, fitTo, guessed, processorOf, readArch } from "./arm.js";
 import { api, attempt, btn, bytes, fail, field, h, openDialog, plural, select } from "./lib.js";
+import { guess, known } from "./discs.js";
 import { seenFields } from "./guest-tools.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { networkNames } from "./networks.js";
@@ -30,18 +31,10 @@ const SYSTEMS = {
   // They do not know USB, nor a video card newer than themselves.
   ancient: { label: "From before 2000", cores: 1, memory: 0.125, size: 2, bus: "sata", firmware: "bios", card: "cirrus", pointer: "mouse" },
 };
-const windows = (s) => !["linux", "old", "ancient"].includes(s);
-/** What a disc carries, by its name: a guess that can be corrected. */
-function guess(disc) {
-  const n = disc.toLowerCase();
-  if (/win.*server|server.*20(16|19|22|25)|20(16|19|22|25).*server/.test(n) && !/ubuntu|debian|suse/.test(n)) return "server";
-  if (/^win.{0,8}11|windows.{0,4}11/.test(n)) return "win11";
-  return /^win|windows/.test(n) ? "win10" : "linux";
-}
-const KNOWN = /ubuntu|debian|fedora|rocky|almalinux|centos|opensuse|archlinux|alpine|nixos|freebsd|openbsd|opnsense|pfsense|truenas|kali|mint/;
+const windows = (s) => ["win11", "server", "win10"].includes(s);
 /** A name nobody has, from the disc. */
 function suggest(disc, system, taken) {
-  const base = windows(system) ? { win11: "windows-11", server: "windows-server", win10: "windows-10" }[system] : KNOWN.exec(disc.toLowerCase())?.[0].replace("almalinux", "alma").replace("archlinux", "arch");
+  const base = windows(system) ? { win11: "windows-11", server: "windows-server", win10: "windows-10" }[system] : known(disc)?.replace("almalinux", "alma").replace("archlinux", "arch");
   if (!base) return "";
   for (let i = 1; ; i++) { const name = i === 1 ? base : `${base}-${i}`; if (!taken.has(name)) return name; }
 }
@@ -120,6 +113,7 @@ export const newVm = (at) => attempt((async () => {
     const progress = h("span", { class: "grow", role: "status" }, "An ISO file. It can also be dropped here"), pick = btn("Choose…", () => file.click());
     const upload = h("div", { class: "row", hidden: true }, h("span", {}, "File"), h("div", { class: "line" }, pick, progress, file));
     const system = select("System", "system", Object.entries(SYSTEMS).map(([k, s]) => [k, s.label]), "linux");
+    system.querySelector("select").required = true;
     const processor = select("Made for", "arch", Object.entries(PROCESSORS), "x86_64");
     const warn = h("div", { class: "hints", role: "status" }), whole = h("p", { class: "muted", hidden: true }), summary = h("span", { class: "muted" });
     const more = h("details", { class: "more" }, h("summary", {}, "More settings ", summary), h("div", { class: "fields inner" },
@@ -158,7 +152,15 @@ export const newVm = (at) => attempt((async () => {
     }
     recheck = (disc) => { const look = runOn(processorOf(disc, node), get("arch").value, disc); sync(); return look; };
     const rename = (disc) => { if (!typed) get("name").value = suggest(disc, get("system").value, taken); };
-    function insert(disc) { get("system").value = guess(disc); propose(get("system").value); rename(disc); }
+    /** What everything depends on is not supposed: a disc for Windows on a machine for Linux finds no disk to install on. */
+    const unknown = opt("", "Choose it");
+    function insert(disc) {
+      const key = guess(disc), list = get("system");
+      if (key) unknown.remove(); else list.prepend(unknown);
+      list.value = key;
+      if (key) propose(key);
+      rename(disc);
+    }
     async function take(f) {
       if (!f.name.toLowerCase().endsWith(".iso")) { progress.replaceChildren(h("span", { class: "error" }, `${f.name} is not an ISO file`)); return; }
       sending?.cancel();
@@ -194,6 +196,7 @@ export const newVm = (at) => attempt((async () => {
         inside && !N.storage.length && "You have no place for its disk yet: ask an administrator for a storage location, or for the data folder.",
         full && "This does not fit in what is left of the project: make it smaller, or ask an administrator for more.",
         asked !== null && !empty && (asked ? `This disc is for ${asked}: choose the processor of the machine.` : "This disc does not say which processor it is for: choose it."),
+        !v("system") && `${empty ? "" : "The name of this disc does not say which system it has. "}Choose it in System: the disk, the firmware and the screen of the machine depend on it.`,
         arm && armNotice(node),
         arm && windows(v("system")) && "Windows for ARM cannot be installed yet: its installer has no drivers for the disks and the screen of this machine.",
         lacks.length && `The Windows 11 installer will refuse this machine: this node cannot provide ${lacks.join(" or ")}. More settings says why.`,
@@ -211,12 +214,14 @@ export const newVm = (at) => attempt((async () => {
     function chosen() {
       const disc = source.value.startsWith("iso:") && isos.find((i) => i.name === source.value.slice(4));
       if (disc) insert(disc.name);
+      // It is asked when there is a file with a name.
+      else if (source.value === "upload" && !get("system").value) { unknown.remove(); get("system").value = "linux"; propose("linux"); }
       runOn(disc ? processorOf(disc, node) : source.value === "none" && node.arm ? null : "x86_64", disc ? guessed(disc.name) : undefined, disc || undefined);
       sync();
     }
     source.addEventListener("change", chosen);
     processor.querySelector("select").addEventListener("change", () => { propose(get("system").value); sync(); });
-    system.querySelector("select").addEventListener("change", (e) => { propose(e.target.value); if (source.value.startsWith("iso:")) rename(source.value.slice(4)); sync(); });
+    system.querySelector("select").addEventListener("change", (e) => { if (!e.target.value) return sync(); unknown.remove(); propose(e.target.value); if (source.value.startsWith("iso:")) rename(source.value.slice(4)); sync(); });
     body.oninput = body.onchange = body.onclick = () => sync();
     // A field that is wrong inside a closed part would stop everything without saying where.
     more.addEventListener("invalid", () => { more.open = true; }, true);

@@ -38,6 +38,9 @@ export const projects = () => (ceiling === null ? [...new Set((current.rights ??
 /** On every machine and on the node itself. */
 export const everywhere = (role = "viewer", what = role === "viewer" ? "node-view" : undefined) => has(role, what, (on) => on.kind === "all");
 
+/** Some machine, or the node with all of them. Without this the server refuses their lists, and each refusal is recorded. */
+export const sees = () => has("viewer", "vm-view", () => true);
+
 export const beyond = (role) => `Your role does not include this: it needs ${ROLES[role]}`;
 const OPERATOR = ["start", "menu", "shutdown", "reboot", "trim", "pause", "reset", "stop", "backup"];
 const PERMISSION = { backup: "vm-backup", migrate: "vm-migrate", linked: "vm-clone", clone: "vm-clone", remove: "vm-delete", edit: "vm-configure", guest: "vm-configure", security: "vm-configure", template: "vm-configure" };
@@ -52,7 +55,14 @@ export function allow(actions, id) {
 
 // ---- Shared by users and tokens ----
 
-export const scope = (a) => (a.vms === null ? "Everything" : plural(a.vms.length, "machine"));
+/** Containers have their numbers above those of the machines. */
+export const isBox = (id) => id > 1_000_000;
+/** "2 machines and 1 container", of their numbers. */
+export const counted = (ids) => {
+  const boxes = ids.filter(isBox).length, machines = ids.length - boxes;
+  return [(machines || !boxes) && plural(machines, "machine"), boxes && plural(boxes, "container")].filter(Boolean).join(" and ");
+};
+export const scope = (a) => (a.vms === null ? "Everything" : counted(a.vms));
 
 /** What access may be given to: containers are in the same list as machines. */
 export const guests = (S) => [...S.vms, ...(S.containers.data ?? [])];

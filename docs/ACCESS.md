@@ -12,7 +12,7 @@ somebody adds up. Nothing takes away: there are no rules that forbid, so there i
 |---|---|
 | Everything | The node itself and every machine |
 | Some machines | Chosen one by one |
-| A tag | The machines with that tag that were [accepted](#tags) |
+| A tag | The machines and containers with that tag that were [accepted](#tags) |
 | A network | Connecting machines to it |
 | A storage location | Putting disks there |
 
@@ -79,7 +79,7 @@ everything, at the browser.
 ## Containers
 
 [Containers](CONTAINERS.md) have the same permissions as machines and are chosen in the same list, with numbers of their own.
-They have no tags, so they are not in projects: creating or copying one takes the whole node.
+They have [tags](#tags) and count in [projects](#projects) like machines, but creating or copying one takes the whole node.
 
 - **The terminal is a permission apart from the console.** A machine asks who it is; the terminal of a container gives its
   administrator at once, without a password. The console of a container only shows what it writes.
@@ -124,9 +124,17 @@ be deciding who gets in. So a tag gives access to a machine only once it is **ac
 Taking the tag off, by anybody who may change the machine, takes the access away at once. Putting it back does
 not return it.
 
+Containers have tags too, and so do their volumes. The tag of a volume gives nothing to anybody: it says that the volume
+counts in a project. What is accepted for containers and volumes is written beside, in `access-later.json`. An earlier version
+does not read it, and if it changes the groups or roles meanwhile, on coming back the containers and volumes have to be accepted
+again. If the tags of the containers cannot be read, the log of the server says so and nothing is given.
+
+If the node loses a container or a volume that counted, by a drive that is missing for example, what the project has is not
+known: nothing of it grows until it comes back, or until somebody says in *Roles and groups* that it is to be forgotten.
+
 ## Projects
 
-A **project** is a tag with limits: how many machines, cores, memory and disk the machines accepted for that tag
+A **project** is a tag with limits: how many machines, cores, memory and disk the machines and containers accepted for that tag
 have together. Whoever has a role that creates machines over that tag can create them there without having the
 node. A tag without limits does not let anybody create, so nothing is open by an oversight.
 
@@ -141,8 +149,15 @@ node. A tag without limits does not let anybody create, so nothing is open by an
   do the same to every machine is not limited, and nobody else takes the tag off.
 - **Networks and storage locations are given apart**, as always. A project does not include uploading images, importing,
   copying nor restoring: those take the whole node.
+- **A new machine gets only what a change could give it.** Both, and also copies, backups and containers, go through the same check
+  (`manager/door.rs`), and it is made again when the turn of the task comes. A copy, or one from a backup,
+  comes protected and without fixed addresses for whoever may not configure the whole node.
 - The number of the machine is not chosen by whoever creates it there, because a number that is taken would tell
   of a machine they do not see. The numbers of a project are told only to those who have something over its tag.
+- **Containers count** as one machine each, with their part of a core, their memory and their disk. Each of their volumes counts as
+  disk with its own tag, on or off, whoever has it. While a change waits for the next start, the largest of both counts.
+- **The snapshots of a container are not counted**, and each one is a whole copy. So each project says how many each container may
+  keep: 8, unless an administrator writes another number. The page shows apart what they take. Those of machines are not counted either.
 - Limits are of this node. The same tag on another node has nothing to do with them.
 
 `largest-disks.json`, beside the configuration of a machine that went back to a snapshot, has the largest size of each disk. It is

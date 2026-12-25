@@ -6580,6 +6580,50 @@
         ]
       }
     },
+    "/containers/volumes/{name}/resize": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Resize"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Grow the volume `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
     "/containers/{id}": {
       "delete": {
         "description": "Needs: Administrator of the machine",
@@ -6786,6 +6830,33 @@
           }
         },
         "summary": "Copy container `id` to `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/groups/forget": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Forget the groups where container `id` was",
         "tags": [
           "Containers"
         ]

@@ -4,6 +4,7 @@
 
 use crate::api::App;
 use crate::error::{Error, Result};
+use crate::manager::boxes::Watched;
 use crate::modules::{call, outcome};
 use crate::tasks::{State as TaskState, Task, now};
 use anyhow::Context;
@@ -30,6 +31,9 @@ fn read(app: &App, file: &str) -> anyhow::Result<String> {
 
 // ---- What it reads ----
 
+/// Where the module of containers keeps them, unless it is told otherwise.
+pub(crate) const BOXES: &str = "/var/lib/oxhive-box";
+
 /// Asking a drive that is gone may never return, so there is a single question at a time.
 type Pending = Arc<Mutex<Option<JoinHandle<Result<(Value, Option<Value>)>>>>>;
 
@@ -47,7 +51,15 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
     let tasks = app.tasks.list();
     let vms = serde_json::to_value(app.manager.list())?;
     let vms: Vec<Value> = vms.as_array().into_iter().flatten().map(|v| machine(v, &tasks)).collect();
+    let (boxes, boxes_error) = match app.manager.watched_boxes() {
+        Ok(l) => (Some(l.iter().map(|w| container(w, &tasks)).collect::<Vec<_>>()), None),
+        Err(e) => (None, e),
+    };
     let mut stores: Vec<Value> = space("machines", app.manager.data.clone()).into_iter().collect();
+    let boxes_dir = std::path::Path::new(BOXES);
+    if !same_drive(boxes_dir, &app.manager.data) {
+        stores.extend(space("containers", boxes_dir.into()));
+    }
     stores.extend(app.manager.storage_seen().iter().filter_map(location));
     let (backups, error) = match backups(&app, &pending).await {
         Ok((b, drive)) => {
@@ -60,7 +72,7 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
         .iter()
         .map(|t| json!({ "id": t.id, "started": t.started, "ok": match t.state { TaskState::Running => None, s => Some(s == TaskState::Ok) } }))
         .collect();
-    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "backups": backups, "backups_error": error, "tasks": tasks, "audit": crate::audit_api::feed(&app.tasks.audit), "drives": crate::care::feed(&app) })))
+    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "boxes": boxes, "boxes_error": boxes_error, "backups": backups, "backups_error": error, "tasks": tasks, "audit": crate::audit_api::feed(&app.tasks.audit), "drives": crate::care::feed(&app) })))
 }
 
 /// One that is not there has no space, but it has a reason.
@@ -78,6 +90,17 @@ fn machine(v: &Value, tasks: &[Task]) -> Value {
         "cores": v["settings"]["cores"], "cpu_percent": v["cpu_percent"], "memory": v["settings"]["memory_mib"].as_u64().unwrap_or(0) << 20,
         "memory_used": v["memory_used"], "started": v["started"], "disks": v["disks"].as_array().map_or(0, Vec::len),
         "stop_asked": stop_asked(id, tasks, now()),
+    })
+}
+
+fn container(w: &Watched, tasks: &[Task]) -> Value {
+    let v = &w.view;
+    // `tasks` go from new to old.
+    let power = |t: &&Task| t.vm == Some(v.id) && ["start", "restart", "shut down", "force stop", "automatic start"].contains(&t.action.as_str());
+    let failed = tasks.iter().find(power).filter(|t| t.action == "automatic start" && t.state == TaskState::Error);
+    json!({
+        "id": v.id, "name": v.settings.name, "state": v.state, "busy": w.waiting || v.busy.is_some(), "ended": v.ended, "restart": v.settings.restart, "tries": w.tries,
+        "start_failed": failed.map(|t| t.message.as_deref().unwrap_or("The reason is not known")), "disk": w.disk, "volumes": w.volumes,
     })
 }
 
@@ -239,6 +262,25 @@ mod tests {
         assert!(asked(&[task(1, "shut down", Some(1900), TaskState::Error)]));
         assert!(!asked(&[task(1, "shut down", Some(1000), TaskState::Error)]));
         assert!(!stop_asked(101, &[ok("shut down")], 2000));
+    }
+
+    #[test]
+    fn tells_what_the_alerts_need_of_a_container() {
+        let view = serde_json::from_value(json!({
+            "id": 100, "identity": "x", "created": 1, "state": "stopped", "started": null, "busy": null, "address": null, "used": 0, "missing": ["KEY"], "pending": false, "snapshots": [],
+            "ended": { "at": 5, "code": 3, "signal": null, "out_of_memory": false, "asked": false }, "image": { "name": "a", "digest": "b", "kind": "app", "run": oxhive_box::proto::Recipe::default() },
+            "settings": { "name": "web", "cpu": 100, "memory_mib": 64, "disk_gib": 1, "restart": true } })).unwrap();
+        let failed = Task { message: Some("KEY has no value".into()), ..task(3, "automatic start", Some(9), TaskState::Error) };
+        let mut w = Watched { view, tries: 4, waiting: false, disk: Some((1, 2)), volumes: [("data".to_string(), None), ("logs".to_string(), Some((3, 4)))].into() };
+        let told = |tasks: &[Task]| container(&w, tasks);
+        let c = told(&[task(4, "back up", Some(10), TaskState::Ok), failed.clone()]);
+        assert_eq!((&c["id"], &c["name"], &c["state"], &c["busy"], &c["restart"], &c["tries"], &c["disk"]), (&json!(100), &json!("web"), &json!("stopped"), &json!(false), &json!(true), &json!(4), &json!([1, 2])));
+        assert_eq!(c["volumes"], json!({ "data": null, "logs": [3, 4] }));
+        assert_eq!((&c["start_failed"], &c["ended"]["code"]), (&json!("KEY has no value"), &json!(3)));
+        assert!(told(&[task(5, "force stop", Some(11), TaskState::Ok), failed])["start_failed"].is_null());
+        // Its turn has not come.
+        w.waiting = true;
+        assert_eq!(container(&w, &[])["busy"], true);
     }
 
     #[test]

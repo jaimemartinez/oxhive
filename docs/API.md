@@ -124,6 +124,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `GET /containers/volumes` | The volumes, with the container that has each | Viewer of all |  | `200` |
 | `POST /containers/volumes` | Create the volume `name` | Administrator of all | [NewVolume](#newvolume) | `202`, a task |
 | `DELETE /containers/volumes/{name}` | Delete the volume `name` | Administrator of all |  | `202`, a task |
+| `POST /containers/volumes/{name}/resize` | Grow the volume `name` | Administrator of all | [Resize](#resize) | `202`, a task |
 | `GET /containers/{id}` | A container: settings, state and use. The values of its secrets are never given | Viewer of the machine |  | `200` |
 | `PUT /containers/{id}` | Configure container `id` | Administrator of the machine | [BoxSettings](#boxsettings) | `202`, a task |
 | `DELETE /containers/{id}` | Delete container `id` | Administrator of the machine |  | `202`, a task |
@@ -139,6 +140,7 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /containers/{id}/snapshots/{name}` | Delete snapshot `name` of container `id` | Operator of the machine |  | `202`, a task |
 | `POST /containers/{id}/snapshots/{name}/rollback` | Return container `id` to snapshot `name` | Operator of the machine |  | `202`, a task |
 | `POST /containers/{id}/copy` | Copy container `id` to `name` | Administrator of all | [BoxName](#boxname) | `202`, a task |
+| `POST /containers/{id}/groups/forget` | Forget the groups where container `id` was | Administrator of all |  | `204` |
 | `POST /containers/{id}/backups` | Back up container `id` | Operator of the machine |  | `202`, a task |
 | `POST /containers/{id}/backups/cancel` | Cancel the backup of container `id` | Operator of the machine |  | `204` |
 

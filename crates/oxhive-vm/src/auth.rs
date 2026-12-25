@@ -25,7 +25,7 @@ mod vpn;
 mod grants;
 mod later;
 mod passkeys;
-pub use grants::{Change, GroupChange, PersonChange, ProjectChange, RoleChange};
+pub use grants::{Change, GroupChange, Lost, PersonChange, Project, ProjectChange, RoleChange};
 pub use company::{By, Entered, Proven, Witness};
 pub use passkeys::Second;
 

@@ -5,18 +5,23 @@ import { editOwnRule, editPolicy, keepText, protect, protectText } from "./retai
 export { editPolicy };
 import { replicasText } from "./replicas.js";
 import { chooseKind, choosePlace, leavePlace, placeText, received } from "./far.js";
-import { heldNotes, isolate } from "./looks.js";
+import { comesProtected, heldNotes, isolate } from "./looks.js";
 import { putBack } from "./putback.js";
 import { generalSnapshots } from "./snapshots.js";
 import { restoreNote } from "./security.js";
 import { copiedField, readCopied, readyStorage } from "./storage.js";
-import { beyond, can, everywhere, me } from "./users.js";
+import { beyond, can, counted, everywhere, me } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 import { actions, nameOf, placeOf } from "./machines.js";
 import { guide, onLinux, withOptions } from "./steps.js";
 
 const post = (path, body) => run(path, { method: "POST", body });
 export const backUp = (vm) => attempt(post(`${vm.url}/backups`));
+const boxes = (N) => (N.containers?.state === "ok" ? N.containers.data : []);
+/** What can be backed up now, machines and containers, each with how to do it. */
+const ready = (N) => [
+  ...N.vms.filter((v) => !v.template && !v.backup && !actions(v).backup.why).map((v) => ({ id: v.id, run: () => backUp(v) })),
+  ...boxes(N).filter((c) => !c.backup && !c.busy && can("operator", "vm-backup", c.id)).map((c) => ({ id: c.id, run: () => backUp({ url: `${N.base}/containers/${c.id}` }) }))];
 export const progress = (b) => (b.total ? Math.min(99, (b.done / b.total) * 100) : 0);
 /** A copy of a running machine whose guest could not be put at rest. */
 const CUT = "Consistent as after a power cut";
@@ -107,16 +112,17 @@ export function backupSigns(N) {
   if (b.late) return [];
   if (b.error) return [one("backups", b.repositories?.first.state === "new" ? "warn" : "bad", b.repositories?.first.state === "new" ? "The backup repository has not been created yet" : "Backups are not available", b.error)];
   const bad = b.items.filter((x) => x.verified?.damaged), dead = b.items.filter((x) => x.trial?.outcome === "failed"), late = b.items.filter((x) => x.copy?.state === "failed");
-  /** Another copy of the machines of these, if they are still here. */
-  const again = (list) => { const vms = N.vms.filter((v) => list.some((x) => x.vm === v.id && whose(x) === "own") && !actions(v).backup.why && !v.backup); return vms.length ? { act: { label: "Back up now", run: () => vms.forEach(backUp) }, also: act } : {}; };
+  /** Another copy of what these are of, if it is still here. */
+  const again = (list) => { const all = ready(N).filter((v) => list.some((x) => x.vm === v.id && whose(x) === "own")); return all.length ? { act: { label: "Back up now", run: () => all.forEach((v) => v.run()) }, also: act } : {}; };
+  const machines = N.vms.some((v) => v.disks.length && !v.template), contained = boxes(N).length > 0, both = [machines && "machines", contained && "containers"].filter(Boolean).join(" and ");
   const of = (list) => [...new Set(list.map((x) => x.name))].join(", ");
   return [
-    ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore a machine. Make another one, and check the drive.", again(bad))] : []),
+    ...(bad.length ? [one("backups:damaged", "bad", `${plural(bad.length, "backup")} damaged, of ${of(bad)}`, "It cannot be trusted to restore anything. Make another one, and check the drive.", again(bad))] : []),
     ...Object.entries(b.held ?? {}).map(([id, x]) => one(`backups:held:${id}`, "bad", Number(id) ? x.backup ? `The last backup of ${nameOf(Number(id), N) ?? `machine ${id}`} looks like an attack` : `Some backups of ${nameOf(Number(id), N) ?? `machine ${id}`} may lack something` : "It is not known whether some backup looks like an attack", `${x.reasons.join(". ")}. No old backup is deleted by its rule until somebody decides.`, Number(id) && Number(id) <= 1_000_000 ? { act: { label: "See the signs", href: `${N.link}/backups/signs/${id}` }, also: act } : {})),
     ...(b.unreadable.length ? [one("backups:unreadable", "warn", `The record of ${plural(b.unreadable.length, "backup")} cannot be read`, "Nothing old is cleaned up until it is deleted.")] : []),
     ...(dead.length ? [one("backups:trial", "bad", `A restored copy of ${of(dead)} did not start`, "It was tried without network. The original machine is not affected.")] : []),
     ...(copy && ["absent", "error"].includes(copy.state) ? [one("backups:copy", "warn", "The second copy of the backups is not available", copy.message)] : copy?.error || late.length ? [one("backups:copy", "warn", "The second copy of the backups is not complete", copy?.error ?? `Of ${of(late)}`)] : []),
-    ...(b.location && b.policy.every_hours === null && N.vms.some((v) => v.disks.length && !v.template) ? [one("backups:off", "note", "Machines are not backed up by themselves", b.beside_machines ? "Automatic backups are off, and the ones made by hand are on the same drive as the machines." : "Automatic backups are off.",
+    ...(b.location && b.policy.every_hours === null && both ? [one("backups:off", "note", `${both[0].toUpperCase()}${both.slice(1)} are not backed up by themselves`, b.beside_machines ? "Automatic backups are off, and the ones made by hand are on the same drive as the disks." : "Automatic backups are off.",
       everywhere("administrator", "backups-manage") ? { act: { label: "Turn on…", run: () => editPolicy(N) } } : {})] : [])];
 }
 
@@ -124,7 +130,8 @@ const every = (n) => (n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} d
 
 const restoreBox = (b, url) => openDialog(`Restore ${b.name}`, [
   h("p", {}, `A new container is created as it was on ${date(b.created)}, with its volumes. No existing one is changed.`),
-  h("p", { class: "muted" }, "Backups do not have the values of its secrets: write them again before starting it. If a volume with the same name is still here, nothing is restored and this says so."),
+  h("p", { class: "muted" }, "Backups do not have the values of its secrets: write them again before starting it. If one of its volumes, or a container with its name, is still here, the restored one gets another name, and its published ports only if they are free."),
+  comesProtected(),
 ], "Restore", () => post(`${url}/restore`, {}));
 
 const restore = (b, url, N) => b.container ? restoreBox(b, url) : attempt(readyStorage(N).then(() => openDialog(`Restore ${b.name}`, [
@@ -133,6 +140,7 @@ const restore = (b, url, N) => b.container ? restoreBox(b, url) : attempt(readyS
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
   h("p", { class: "muted" }, "Many systems lose their network with a new address. With the same one, the copy and the original cannot run at once on a bridge."),
   copiedField(N, "Where they were"),
+  comesProtected(),
   restoreNote(b),
   b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
 ], "Restore", (f) => post(`${url}/restore`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }))));
@@ -143,6 +151,7 @@ const runIt = (b, N) => attempt(readyStorage(N).then(() => openDialog(`Start ${b
   select("Network address", "address", [["", "The one it had"], ["new", "A new one"]], ""),
   h("p", { class: "muted" }, "With the same address, the copy and the original cannot run at once on a bridge."),
   copiedField(N, "Where they were"),
+  comesProtected(),
   h("p", { class: "muted" }, "Until its disks have arrived it is slower, it cannot be backed up nor moved, and this backup cannot be deleted. If the backups cannot be reached, the machine pauses and goes on when they return."),
   b.at_rest === false && h("p", { class: "muted" }, "It was copied while running, without the help of a guest agent: the system will start as after a power cut."),
 ], "Start", (f) => post(`${b.url}/run`, { id: f.get("id") ? Number(f.get("id")) : null, new_address: f.get("address") === "new", locations: readCopied(f) }))));
@@ -261,10 +270,9 @@ export function backupsPage(S, nameOf) {
       { id: "added", label: "Space added", num: true, hide: "wide", value: (b) => b.added, cell: (b) => (b.added === null ? "" : bytes(b.added)) },
       { id: "more", label: "", value: () => 0, cell: (b) => menuButton(() => backupMenu(S.backups.items.find((x) => x.id === b.id) ?? b, S), `Actions for ${b.id}`) },
     ]),
-    empty: () => h("p", {}, ["There are no backups yet.", everyone().length > 0 && [" ", btn(`Back up ${plural(everyone().length, "machine")} now`, () => everyone().forEach(backUp), "plain")]]),
+    empty: () => h("p", {}, ["There are no backups yet.", ready(S).length > 0 && [" ", btn(`Back up ${counted(ready(S).map((v) => v.id))} now`, () => ready(S).forEach((v) => v.run()), "plain")]]),
   });
 
-  const everyone = () => S.vms.filter((v) => !v.template && !v.backup && !actions(v).backup.why);
   const row = (title, text, ...tools) => {
     const all = tools.flat(3).filter(Boolean);
     return h("div", {}, h("h2", {}, title), h("span", { class: "grow" }, text), all.length > 0 && h("span", { class: "line" }, all));

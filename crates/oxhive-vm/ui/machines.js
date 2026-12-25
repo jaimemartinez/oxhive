@@ -3,7 +3,7 @@
 
 import { api, ask, attempt, date, duration, field, h, openDialog, plural, run, state, vmState } from "./lib.js";
 import { why } from "./access.js";
-import { allow, can, everywhere, limitTo, me } from "./users.js";
+import { allow, can, everywhere, isBox, limitTo, me } from "./users.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { migrateAction, moveLabel } from "./migrate.js";
 import { menuWaits } from "./guest-tools.js";
@@ -17,7 +17,7 @@ import { editVm, post } from "./settings.js";
 export const go = (hash) => { location.hash = hash; };
 /** Also of a container, whose numbers are above those of the machines. */
 export const nameOf = (id, N) => (N.vms.find((v) => v.id === id) ?? N.containers.data?.find((c) => c.id === id))?.settings.name;
-export const placeOf = (id, N) => `${N.link}/${id > 1_000_000 ? "containers" : "vm"}/${id}`;
+export const placeOf = (id, N) => `${N.link}/${isBox(id) ? "containers" : "vm"}/${id}`;
 /** Its name and, if there are several nodes, where it is. */
 export const fullName = (v) => `${v.settings.name}${fleet.several() ? ` on ${v.home.name}` : ""}`;
 export const memoryShare = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;

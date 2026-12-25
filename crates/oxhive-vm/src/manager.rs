@@ -18,17 +18,18 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 mod autostart;
 mod away;
 mod backup;
-mod boxes;
+pub(crate) mod boxes;
 mod brake;
 mod busy;
 mod changes;
+pub(crate) mod door;
 mod folders;
 mod guest;
 mod ha;
@@ -42,7 +43,7 @@ mod migrate;
 mod move_disk;
 mod clean_room;
 mod files;
-mod ports;
+pub(crate) mod ports;
 mod arrive;
 pub mod feed;
 mod put_back;
@@ -359,14 +360,39 @@ pub struct Manager {
     folders: folders::Folders,
 }
 
+/// The temporary files being written now. No other process writes ours: see `lock` in main.rs.
+static WRITING: (Mutex<BTreeSet<PathBuf>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+/// The turn to write one of them. Those of other files do not wait for it.
+struct Writing(PathBuf);
+
+impl Writing {
+    fn new(tmp: PathBuf, most: Duration) -> anyhow::Result<Self> {
+        let (mut all, waited) = WRITING.1.wait_timeout_while(WRITING.0.lock().unwrap(), most, |all| all.contains(&tmp)).unwrap();
+        anyhow::ensure!(!waited.timed_out(), "could not write {}: its drive does not finish an earlier write", tmp.display());
+        all.insert(tmp.clone());
+        Ok(Self(tmp))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.0.lock().unwrap().remove(&self.0);
+        WRITING.1.notify_all();
+    }
+}
+
+/// Two at once on the same file go one after the other: with the same temporary file, one would put
+/// in place what the other has half written. Whoever changes what it read needs a lock of its own.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
+    let writing = Writing::new(path.with_extension("tmp"), Duration::from_secs(30))?;
+    let tmp = &writing.0;
+    let mut f = std::fs::File::create(tmp).with_context(|| format!("could not write {}", tmp.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)?;
+    std::fs::rename(tmp, path).with_context(|| format!("could not write {}", path.display()))?;
     // Files on other drives are deleted counting on what this one says.
     Ok(storage::sync_folder(path)?)
 }
@@ -881,6 +907,7 @@ impl Manager {
     }
 
     pub async fn create(self: &Arc<Self>, id: Option<u32>, mut settings: Settings, disks: Vec<NewDisk>) -> Result<u32> {
+        door::settings(None, &mut settings)?;
         settings.validate()?;
         self.check_iso(&settings)?;
         self.check_security(&settings)?;
@@ -956,6 +983,8 @@ impl Manager {
 
     /// The same, with the folders that come.
     async fn update_with(&self, e: &Entry, mut settings: Settings, wait: bool) -> Result<()> {
+        // Against what it has now that nobody else is changing it, and not when it was asked for.
+        door::settings(Some(&e.vm().settings), &mut settings)?;
         settings.validate()?;
         let id = e.vm().id;
         e.require_not_handed()?;

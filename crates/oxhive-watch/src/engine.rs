@@ -350,15 +350,16 @@ impl Engine {
         self.state.silences.len() < before
     }
 
-    /// Ends the alert of a machine that is meant to be stopped.
+    /// Ends the alert of a machine or a container that is meant to be stopped.
     pub fn accept(&mut self, key: &str, now: u64) -> Result<(), String> {
-        let id = key.strip_prefix("vm_stopped:").and_then(|id| id.parse().ok());
-        let (Some(id), Some(a)) = (id, self.state.alerts.get(key)) else { return Err("There is no such alert, or it cannot be accepted".into()) };
+        let of = |rule: &str| key.strip_prefix(rule)?.strip_prefix(':')?.parse::<u32>().ok();
+        let (machine, container) = (of("vm_stopped"), of("container_stopped"));
+        let (Some(id), Some(a)) = (machine.or(container), self.state.alerts.get(key)) else { return Err("There is no such alert, or it cannot be accepted".into()) };
         if !a.acceptable {
-            return Err("The machine is halted, not stopped: it needs attention".into());
+            return Err(if machine.is_some() { "The machine is halted, not stopped: it needs attention" } else { "The container is not simply stopped: it needs attention. Stop it if it is not meant to run" }.into());
         }
-        self.state.memory.accept_stop(id);
-        self.state.end(key, now, Some("Accepted: the machine is meant to be stopped.".into()));
+        if machine.is_some() { self.state.memory.accept_stop(id) } else { self.state.memory.accept_box(id) }
+        self.state.end(key, now, Some(format!("Accepted: the {} is meant to be stopped.", if machine.is_some() { "machine" } else { "container" })));
         Ok(())
     }
 

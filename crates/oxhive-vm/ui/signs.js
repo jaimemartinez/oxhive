@@ -56,7 +56,8 @@ export function signsOf(N) {
       ...PAGES.flatMap((p) => (p.sign && p.needs(N) ? from(() => [p.sign(N)].flat().filter(Boolean).map((s) => ({ key: p.path, path: p.path, act: { label: "Open", href: `${N.link}${p.path}` }, ...s }))) : []))];
     // The alerts tell again what is already here, with less to do about it.
     const SAME = { audit: "audit", module: "services", backup_store: "backups" };
-    const twin = (s) => s.alert && own.find((x) => !x.alert && (x.place !== undefined ? x.place === placeOf(s.alert) : x.key === SAME[s.alert.split(":")[0]]));
+    const same = (key) => (key === "no_data:containers" ? "containers" : key.startsWith("container_stopped:") ? `container:${N.name}/c${key.split(":")[1]}` : SAME[key.split(":")[0]]);
+    const twin = (s) => s.alert && own.find((x) => !x.alert && (x.place !== undefined ? x.place === placeOf(s.alert) : x.key === same(s.alert)));
     // What stays counts for both pages, and is as bad as either says.
     for (const s of own) { const t = twin(s); if (t) { t.told = true; if (s.level === "bad") t.level = "bad"; } }
     return own.filter((s) => !twin(s)).map((s) => Object.assign(s, { home: N, id: `${N.base}${s.key}` })).sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level));

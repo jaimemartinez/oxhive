@@ -2,6 +2,7 @@
 
 import { api, btn, bytes, h, head, icon, openDialog, plural } from "./lib.js";
 import { copyText } from "./steps.js";
+import { nameOf } from "./machines.js";
 
 const NAMES = { activity: "Activity", advice: "Capacity", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-machines": "Machine shutdown", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-update": "Updates", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
 const day = (ms) => new Date(ms).toLocaleDateString("en", { weekday: "short", year: "numeric", month: "short", day: "numeric" });
@@ -9,12 +10,20 @@ const time = (ms) => new Date(ms).toLocaleTimeString("en", { hour12: false });
 
 export function logsPage(N, first = "") {
   const notes = h("ul", { class: "notes" }), out = h("div", { class: "log", role: "log", "aria-label": "Messages", tabindex: 0 }), more = btn("Show older", () => load("older")), older = h("div", { class: "bar" }, more);
-  const machine = (id) => N.vms.find((v) => v.id === id)?.settings.name ?? `Machine ${id}`;
+  const machine = (id) => nameOf(id, N) ?? `Machine ${id}`;
   const called = (s) => (s.startsWith("machine-") ? machine(Number(s.slice(8))) : NAMES[s] ?? s);
   const choice = (name, label, options, value) => { const s = h("select", { name, "aria-label": label }, options.map(([v, t]) => h("option", { value: v }, t))); s.value = value; return s; };
   const about = /^machine-(\d+)$/.exec(first)?.[1] ?? "";
   const source = choice("source", "From", [["", "Everything"], ...(first && !about ? [[first, called(first)]] : [])], about ? "" : first);
   const vm = choice("vm", "Machine", [["", "Any machine"], ...N.vms.map((v) => [String(v.id), v.settings.name])], about);
+  /** The containers come later than the machines. */
+  function join() {
+    const boxes = N.containers?.state === "ok" ? N.containers.data.filter((c) => ![...vm.options].some((o) => o.value === String(c.id))) : [];
+    if (!boxes.length) return;
+    vm.append(...boxes.map((c) => h("option", { value: c.id }, c.settings.name)));
+    vm.options[0].textContent = "Any machine or container";
+    vm.setAttribute("aria-label", "Machine or container");
+  }
   const problems = h("input", { type: "checkbox", name: "problems" });
   const form = h("form", { class: "sieve", role: "search", "aria-label": "Search the logs", onsubmit: (e) => { e.preventDefault(); load(); }, onchange: () => load() },
     h("input", { type: "search", name: "q", placeholder: "Search", "aria-label": "Search", autocomplete: "off" }), source, vm, h("label", { class: "check" }, problems, h("span", {}, "Only problems")), h("button", { class: "sr", tabindex: -1 }, "Search"));
@@ -94,6 +103,7 @@ export function logsPage(N, first = "") {
   return {
     el: [head("Logs", h("p", { class: "muted" }, "What the services, the machines and whoever used them left written on this node"), btn([icon("save"), "Report…"], report)), form, notes, out, older],
     async update() {
+      join();
       if (!at) { out.replaceChildren(h("p", { class: "muted" }, "Reading")); older.hidden = true; }
       if (!at || Date.now() - at > 10000) load(at ? "again" : "").catch(console.error);
     },

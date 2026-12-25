@@ -852,6 +852,11 @@ pub fn note(key: &str, v: impl Into<Value>) {
     let _ = NOW.try_with(|c| v.map(|v| c.notes.lock().unwrap().insert(key.into(), v)));
 }
 
+/// Whether something was noted in what is being done now.
+pub(crate) fn noted(key: &str) -> bool {
+    NOW.try_with(|c| c.notes.lock().unwrap().contains_key(key)).unwrap_or(false)
+}
+
 impl Doing {
     pub fn new(actor: Actor, from: Option<String>, entry: Option<Open>) -> Arc<Self> {
         Arc::new(Self { actor, from, entry: Mutex::new(entry), told: false, notes: Default::default() })

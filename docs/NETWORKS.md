@@ -97,6 +97,11 @@ until all the nodes have been heard, none has it, and a minute has gone by.
 
 An address chosen by hand has to be of the part of its node, or the one of the router.
 
+Two machines or containers may have the same address written, to take turns: only one of them runs. The
+second one does not start, and while one runs its address cannot be written in another one of the same
+node. An address that the network gave by itself, or that is on another node, is only looked at when the
+machine starts.
+
 With **names**, a machine called `web` on the network `red` is `web.red.internal` on every node. The node of
 each machine answers, with what the others say of theirs, so names also go on working when the nodes are
 separated. The rules are [those of the networks of a node](../crates/oxhive-net/README.md#addresses-and-names):

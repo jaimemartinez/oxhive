@@ -114,14 +114,14 @@ fn net(app: &App) -> Result<Net> {
 }
 
 /// Fixing addresses and turning protections off affects the other machines of the network, so
-/// having only some machines is not enough: what there was may only be kept.
-pub fn check_protection(before: &Settings, after: &Settings) -> Result<()> {
+/// having only some machines is not enough: what there was may only be kept, and a new one had nothing.
+pub fn check_protection(before: Option<&Settings>, after: &Settings) -> Result<()> {
     if me().access.may(VmConfigure, What::Node) {
         return Ok(());
     }
     let special = |n: &Network| matches!(n, Network::Named { addresses, any_address, dhcp_server, .. } if !addresses.is_empty() || *any_address || *dhcp_server);
     let new = after.networks.iter().map(|c| &c.network).filter(|n| special(n));
-    if new.into_iter().all(|n| before.networks.iter().any(|c| c.network == *n)) {
+    if new.into_iter().all(|n| before.is_some_and(|b| b.networks.iter().any(|c| c.network == *n))) {
         return Ok(());
     }
     let message = "Only an administrator of the whole node can fix addresses or turn off the protection of a card".into();

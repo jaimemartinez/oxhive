@@ -47,6 +47,7 @@ struct Fake {
     /// Up to which number they were given before, as it was told.
     last: u32,
     dir: PathBuf,
+    volumes: Vec<Volume>,
     /// Of which node it is, for the identities.
     who: String,
 }
@@ -56,7 +57,7 @@ fn settings(name: &str) -> Settings {
 }
 
 fn view(id: u32, settings: Settings, who: &str) -> View {
-    View { id, identity: format!("{who}-{id}"), settings, image: Origin { name: "docker.io/library/nginx:latest".into(), digest: "sha256:00".into(), ..Origin::default() }, created: 1, state: State::Stopped, started: None, ended: None, busy: None, address: None, held: vec![], used: 0, snapshots: vec![], missing: vec![], pending: false }
+    View { id, identity: format!("{who}-{id}"), has: None, settings, image: Origin { name: "docker.io/library/nginx:latest".into(), digest: "sha256:00".into(), ..Origin::default() }, created: 1, state: State::Stopped, started: None, ended: None, busy: None, address: None, held: vec![], used: 0, snapshots: vec![], missing: vec![], pending: false }
 }
 
 impl Fake {
@@ -130,7 +131,29 @@ impl Fake {
             }
             Ask::Logs { .. } => json!(Piece { data: "aGk=".into(), next: 2, ..Piece::default() }),
             Ask::TermOpen { .. } => json!("t1"),
-            Ask::Images {} | Ask::Volumes {} | Ask::Systems {} => json!([]),
+            Ask::Volumes {} => json!(self.volumes),
+            Ask::VolumeCreate { name, size_gib } => {
+                self.volumes.push(Volume { name, size_gib, used: 0, created: now(), of: None });
+                Value::Null
+            }
+            Ask::VolumeGrow { name, size_gib } => {
+                self.volumes.iter_mut().find(|v| v.name == name).ok_or_else(|| missing("it does not exist"))?.size_gib = size_gib;
+                Value::Null
+            }
+            Ask::VolumeDelete { name } => {
+                self.volumes.retain(|v| v.name != name);
+                Value::Null
+            }
+            Ask::Snapshot { id, name } => {
+                self.all.get_mut(&id).ok_or_else(|| missing("it does not exist"))?.snapshots.push(Snap { name, created: now(), used: 1000 });
+                Value::Null
+            }
+            Ask::Copy { id, name } => {
+                let new = self.all.keys().max().unwrap() + 1;
+                self.all.insert(new, view(new, Settings { name, ..self.all[&id].settings.clone() }, &self.who));
+                json!(new)
+            }
+            Ask::Images {} | Ask::Systems {} => json!([]),
             Ask::Use {} => json!({}),
             _ => Value::Null,
         };
@@ -381,9 +404,44 @@ async fn a_role_of_ones_own_does_only_what_it_says() {
     let new = |s: Value| Some(json!({ "settings": s, "image": "sha256:00" }));
     assert_eq!(s.call(&makes, "POST", "/containers", new(with("mounts", json!([{ "volume": "of-another", "path": "/x" }])).unwrap())).await.0, 403);
     assert_eq!(s.call(&makes, "POST", "/containers", new(with("name", json!("three")).unwrap())).await.0, 202);
-    for (method, path) in [("POST", "/containers/volumes"), ("POST", "/containers/images"), ("DELETE", "/containers/volumes/x"), ("GET", "/containers/systems")] {
+    for (method, path) in [("POST", "/containers/volumes"), ("POST", "/containers/images"), ("DELETE", "/containers/volumes/x"), ("POST", "/containers/volumes/x/resize"), ("GET", "/containers/systems")] {
         assert_eq!(s.call(&makes, method, path, (method == "POST").then(|| json!({ "name": "x", "size_gib": 1, "reference": "x" }))).await.0, 403, "{method} {path}");
     }
+}
+
+/// It would be refused when it starts, and it is better to know it before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_of_one_that_runs_is_refused_when_it_is_written() {
+    let s = Server::new().await;
+    s.two().await;
+    let at = |id: u32| format!("/containers/{id}");
+    let with = |name: &str, ip: &str| {
+        let mut x = json!(settings(name));
+        x["networks"] = json!([{ "mode": "named", "network": "lan", "address": ip }]);
+        x
+    };
+    let machine = |ip: &str| Some(json!({ "id": 100, "settings": { "name": "m100", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "named", "network": "lan", "addresses": [ip] }] } }));
+    assert_eq!(s.task("PUT", &at(A), Some(with("one", "10.1.0.5"))).await, None);
+    s.fake.lock().unwrap().all.get_mut(&A).unwrap().state = State::Running;
+    assert_eq!(s.call(&s.admin, "GET", &at(A), None).await.1["state"], "running");
+    let refused = |(status, body, _): (u16, Value, String)| {
+        let e = body["error"].as_str().unwrap_or_default();
+        assert!(status == 409 && e.contains(&format!("the address of one ({A}), which is running")), "{status} {body}");
+    };
+    refused(s.call(&s.admin, "PUT", &at(B), Some(with("two", "10.1.0.5"))).await);
+    refused(s.call(&s.admin, "POST", "/containers", Some(json!({ "settings": with("three", "10.1.0.5"), "image": "sha256:00" }))).await);
+    refused(s.call(&s.admin, "POST", "/vms", machine("10.1.0.5")).await);
+    // Its own, and one that nobody has.
+    assert_eq!(s.task("PUT", &at(A), Some(with("one", "10.1.0.5"))).await, None);
+    assert_eq!(s.task("PUT", &at(B), Some(with("two", "10.1.0.6"))).await, None);
+    assert_eq!(s.task("POST", "/vms", machine("10.1.0.7")).await, None);
+    let change = machine("10.1.0.5").unwrap()["settings"].take();
+    refused(s.call(&s.admin, "PUT", "/vms/100", Some(change.clone())).await);
+    // Two may take turns: with the other one off it can be written.
+    s.fake.lock().unwrap().all.get_mut(&A).unwrap().state = State::Stopped;
+    assert_eq!(s.call(&s.admin, "GET", &at(A), None).await.1["state"], "stopped");
+    assert_eq!(s.task("PUT", "/vms/100", Some(change)).await, None);
+    assert_eq!(s.task("PUT", &at(B), Some(with("two", "10.1.0.5"))).await, None);
 }
 
 /// Whoever could use one that is gone gets nothing with the next one, even if the module counts again from the beginning.
@@ -462,6 +520,7 @@ async fn a_backup_comes_back_as_another() {
     s.two().await;
     let content: Vec<u8> = (0..3_000_000u32).flat_map(|i| (i / 7).to_le_bytes()).collect();
     std::fs::write(s.data.join(format!("{A}.disk")), &content).unwrap();
+    s.ok("PUT", &format!("/containers/{A}/tags"), json!({ "tags": ["shop"] })).await;
     // One that is not of one instant does not stay.
     s.fake.lock().unwrap().broken = true;
     let e = s.task("POST", &format!("/containers/{A}/backups"), None).await.unwrap();
@@ -475,6 +534,7 @@ async fn a_backup_comes_back_as_another() {
     assert_eq!((b.len(), &b[0]["vm"], b[0]["container"].is_null()), (1, &json!(A), false), "{b:?}");
     assert_eq!(s.task("POST", &format!("/backups/{}/restore", b[0]["id"].as_str().unwrap()), Some(json!({}))).await, None);
     assert_eq!(std::fs::read(s.data.join(format!("{}.disk", B + 1))).unwrap(), content);
+    assert_eq!(s.list(&s.admin).await["data"][2]["tags"], json!(["shop"]));
     let f = s.fake.lock().unwrap();
     assert_eq!((f.given.clone(), f.all.len(), f.all[&A].settings.name.as_str()), (vec![true], 3, "one"));
 }
@@ -675,4 +735,142 @@ impl Drop for Server {
             let _ = std::fs::remove_dir_all(&self.data);
         }
     }
+}
+
+impl Server {
+    async fn ok(&self, method: &str, path: &str, body: Value) {
+        let (status, body, _) = self.call(&self.admin, method, path, Some(body)).await;
+        assert_eq!(status, 204, "{method} {path}: {body}");
+    }
+
+    /// Somebody who operates what the tag has, and what the tag has as disk of a project.
+    async fn project(&self, name: &str, limits: Value) -> String {
+        let who = self.user(name, "viewer", json!([])).await;
+        self.ok("PUT", &format!("/access/people/{name}"), json!({ "grants": [{ "role": "administrator", "on": { "kind": "tag", "tag": "shop" } }] })).await;
+        self.ok("PUT", "/projects/shop", json!({ "limits": limits })).await;
+        who
+    }
+
+    async fn shop(&self) -> Value {
+        self.call(&self.admin, "GET", "/projects", None).await.1[0].clone()
+    }
+
+    async fn access(&self) -> Value {
+        self.call(&self.admin, "GET", "/access", None).await.1["tags"][0].clone()
+    }
+}
+
+fn no_limits() -> Value {
+    json!({ "machines": null, "cores": null, "memory_mib": null, "disk_gib": null })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tag_gives_a_container_only_when_it_is_accepted() {
+    let s = Server::new().await;
+    s.two().await;
+    let ana = s.project("ana", no_limits()).await;
+    let tags = |id: u32| format!("/containers/{id}/tags");
+    let sees = async |id: u32| s.call(&ana, "GET", &format!("/containers/{id}"), None).await.0 == 200;
+    // Somebody who gives access puts it, and then it does.
+    s.ok("PUT", &tags(A), json!({ "tags": ["shop", "blue"] })).await;
+    assert!(sees(A).await && !sees(B).await);
+    assert_eq!(s.list(&ana).await["data"][0]["tags"], json!(["shop", "blue"]));
+    // Somebody who only has that container puts it, and it waits for a person.
+    let own = s.user("own", "administrator", json!([B])).await;
+    assert_eq!(s.call(&own, "PUT", &tags(B), Some(json!({ "tags": ["shop"] }))).await.0, 204);
+    assert!(!sees(B).await);
+    assert_eq!((&s.access().await["machines"], &s.access().await["waiting"]), (&json!([A]), &json!([B])));
+    s.ok("POST", "/access/tags", json!({ "tag": "shop", "machines": [B] })).await;
+    assert!(sees(B).await);
+    // Without the tag, nothing, and putting it back by that same person waits again.
+    assert_eq!(s.call(&own, "PUT", &tags(B), Some(json!({ "tags": [] }))).await.0, 403, "it is in a project");
+    s.ok("PUT", &tags(B), json!({ "tags": [] })).await;
+    assert!(!sees(B).await);
+    assert_eq!(s.call(&own, "PUT", &tags(B), Some(json!({ "tags": ["shop"] }))).await.0, 204);
+    assert!(!sees(B).await);
+    // Whoever is in the project does not take it out of what is counted.
+    assert_eq!(s.call(&ana, "PUT", &tags(A), Some(json!({ "tags": ["blue"] }))).await.0, 403);
+    for bad in [json!(["a/b"]), json!(["x", "X"])] {
+        assert_eq!(s.call(&s.admin, "PUT", &tags(A), Some(json!({ "tags": bad }))).await.0, 400);
+    }
+    // Its settings do not take them away, and a copy has them without giving anything.
+    assert_eq!(s.task("PUT", &format!("/containers/{A}"), Some(json!(settings("one")))).await, None);
+    assert_eq!(s.task("POST", &format!("/containers/{A}/copy"), Some(json!({ "name": "three" }))).await, None);
+    assert!(sees(A).await && !sees(B + 1).await);
+    assert_eq!(s.access().await["waiting"], json!([B, B + 1]));
+    // All of it is there after starting again.
+    let s = Server::open(s.data.clone(), s.fake.clone()).await;
+    let ana = s.login("ana", PASSWORD).await;
+    assert_eq!(s.call(&ana, "GET", &format!("/containers/{A}"), None).await.0, 200);
+    assert_eq!(s.call(&ana, "GET", &format!("/containers/{B}"), None).await.0, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn containers_and_volumes_count_in_their_project() {
+    let s = Server::new().await;
+    let ana = s.project("ana", json!({ "machines": 3, "cores": 2, "memory_mib": 256, "disk_gib": 10 })).await;
+    let mut one = settings("one");
+    one.cpu = 150;
+    assert_eq!(s.task("POST", "/containers", Some(json!({ "settings": one, "image": "sha256:00", "tags": ["shop"] }))).await, None);
+    assert_eq!(s.task("POST", "/containers/volumes", Some(json!({ "name": "facts", "size_gib": 4, "tags": ["shop"] }))).await, None);
+    assert_eq!(s.shop().await["used"], json!({ "machines": 1, "cores": 1.5, "memory_mib": 64, "disk_gib": 5 }));
+    let put = async |change: &dyn Fn(&mut Settings)| {
+        let mut n = one.clone();
+        change(&mut n);
+        let (status, body, _) = s.call(&ana, "PUT", &format!("/containers/{A}"), Some(json!(n))).await;
+        (status, body["error"].as_str().unwrap_or_default().to_string())
+    };
+    let (status, why) = put(&|n| n.cpu = 250).await;
+    assert!(status == 409 && why.contains("2.5 cores, and its limit is 2"), "{status} {why}");
+    let (status, why) = put(&|n| n.disk_gib = 7).await;
+    assert!(status == 409 && why.contains("11 GiB of disk, and its limit is 10"), "{status} {why}");
+    assert_eq!(put(&|n| n.cpu = 200).await.0, 202);
+    // While it runs with more than what was written for the next time, it counts as the most.
+    s.fake.lock().unwrap().all.get_mut(&A).unwrap().has = Some((300, 128));
+    assert_eq!(s.list(&s.admin).await["state"], "ok");
+    s.manager.look_at_boxes().await.unwrap();
+    assert_eq!(s.shop().await["used"]["memory_mib"], 128);
+    s.fake.lock().unwrap().all.get_mut(&A).unwrap().has = None;
+    // Another volume with its name is another one.
+    assert_eq!(s.task("DELETE", "/containers/volumes/facts", None).await, None);
+    assert_eq!(s.shop().await["used"]["disk_gib"], 1);
+    // One that is lost is not nothing: nobody grows until a person says so.
+    assert_eq!(s.task("POST", "/containers/volumes", Some(json!({ "name": "gone", "size_gib": 2, "tags": ["shop"] }))).await, None);
+    s.fake.lock().unwrap().volumes.clear();
+    assert_eq!(s.call(&s.admin, "GET", "/containers/volumes", None).await.1, json!([]));
+    assert_eq!(s.shop().await["used"], Value::Null);
+    let (status, why) = put(&|n| n.memory_mib = 128).await;
+    assert!(status == 409 && why.contains("cannot be counted now"), "{status} {why}");
+    assert_eq!(put(&|n| n.cpu = 50).await.0, 202, "what gets smaller fits");
+    assert_eq!(s.access().await["missing"], json!({ "containers": [], "volumes": ["gone"] }));
+    s.ok("POST", "/access/tags/forget", json!({ "tag": "shop" })).await;
+    assert_eq!(s.call(&s.admin, "POST", "/access/tags/forget", Some(json!({ "tag": "shop" }))).await.0, 409);
+    assert_eq!(s.shop().await["used"]["machines"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_snapshots_of_a_project_have_an_end() {
+    let s = Server::new().await;
+    s.two().await;
+    let ana = s.project("ana", no_limits()).await;
+    s.ok("PUT", &format!("/containers/{A}/tags"), json!({ "tags": ["shop"] })).await;
+    let take = |who: &str, id: u32, n: u32| { let (s, who) = (&s, who.to_string()); async move { s.call(&who, "POST", &format!("/containers/{id}/snapshots"), Some(json!({ "name": format!("s{n}") }))).await } };
+    let full = || s.fake.lock().unwrap().all[&A].snapshots.len();
+    for n in 0..8 {
+        assert_eq!(take(&ana, A, n).await.0, 202);
+        until("it is taken", || full() == n as usize + 1).await;
+    }
+    s.manager.look_at_boxes().await.unwrap();
+    let (status, body, _) = take(&ana, A, 8).await;
+    assert!(status == 409 && body["error"].as_str().unwrap().contains("lets each container have 8"), "{body}");
+    assert_eq!((&s.shop().await["snapshots"], &s.shop().await["snapshot_bytes"]), (&json!(8), &json!(8000)));
+    // An administrator changes it, and is not held by it. Changing the limits alone leaves it as it was.
+    s.ok("PUT", "/projects/shop", json!({ "limits": no_limits(), "snapshots": 9 })).await;
+    s.ok("PUT", "/projects/shop", json!({ "limits": no_limits() })).await;
+    assert_eq!(take(&ana, A, 9).await.0, 202);
+    until("there are nine", || full() == 9).await;
+    s.manager.look_at_boxes().await.unwrap();
+    assert_eq!(take(&ana, A, 10).await.0, 409);
+    assert_eq!(s.task("POST", &format!("/containers/{A}/snapshots"), Some(json!({ "name": "mine" }))).await, None);
+    assert_eq!(s.call(&s.admin, "PUT", "/projects/shop", Some(json!({ "limits": no_limits(), "snapshots": 1001 }))).await.0, 400);
 }

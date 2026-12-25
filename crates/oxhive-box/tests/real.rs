@@ -319,6 +319,17 @@ impl Lab {
         assert!(!out.contains("END=0"), "this should not work: {line}\n{out}");
     }
 
+    /// Writes in that folder until nothing more fits, and makes sure that this is why it ended.
+    fn fill(&self, id: u32, folder: &str) {
+        let out = self.sh(id, &format!("dd if=/dev/zero of={folder}/big bs=1M"));
+        assert!(out.contains("No space left") && !out.contains("END=0"), "it did not end because it was full: {out}");
+        // What was kept for a moment while it was written, to the last piece.
+        self.works(id, &format!("until sync; [ $(stat -f -c %a {folder}) = 0 ]; do dd if=/dev/zero bs=4k >> {folder}/rest 2>/dev/null; done; true"));
+        self.fails(id, &format!("echo more > {folder}/more && sync && test -s {folder}/more"));
+        assert_eq!(self.usage(id).short, Some(0), "none of its programs is ended for writing");
+        self.works(id, &format!("rm -f {folder}/more"));
+    }
+
     fn works(&self, id: u32, line: &str) -> String {
         let out = self.sh(id, line);
         assert!(out.contains("END=0"), "this should work: {line}\n{out}");
@@ -416,6 +427,7 @@ fn a_container_lives_and_tells_what_it_does() {
     assert_eq!(lab.works(id, "hostname"), "one");
     let u = lab.usage(id);
     assert!(u.memory > 0 && u.tasks >= 1 && u.disk.1 > 500 << 20, "{u:?}");
+    assert!(u.volumes.is_some_and(|v| v.is_empty()), "it has none");
     let since = Instant::now();
     lab.ask::<()>(&Ask::Stop { id, seconds: 2 }).unwrap();
     println!("stop: {:?}", since.elapsed());
@@ -542,9 +554,14 @@ fn limits_hold() {
     assert!(lab.usage(id).memory <= 128 << 20);
 
     // Disk.
-    lab.fails(id, "dd if=/dev/zero of=/data/full bs=1M count=2000");
+    lab.fill(id, "/data");
     assert_eq!(lab.works(calm, "echo x > /data/y && cat /data/y"), "x");
-    lab.works(id, "rm /data/full");
+    lab.works(id, "rm -f /data/big /data/rest");
+
+    // One of its programs is ended, and it goes on: that is told too.
+    lab.sh(id, "tail /dev/zero");
+    let (u, v) = (lab.usage(id), lab.look(id));
+    assert!(u.short >= Some(1) && v.state == State::Running, "{u:?} {v:?}");
 
     // Processor: 50 % for two that want it all.
     s.cpu = 50;
@@ -952,7 +969,16 @@ fn volumes_snapshots_copies_and_backups() {
     s.env = serde_json::from_value(json!([{ "name": "KEY", "value": "hush", "secret": true }])).unwrap();
     let id = lab.create(s.clone());
     lab.start(id).unwrap();
+    // A database does not begin in a folder that has something.
+    assert_eq!(lab.works(id, "ls -A /data"), "");
     lab.works(id, "echo keep > /data/a; echo one > /root/x; sync");
+    // What it takes inside is told of each one.
+    let room = |lab: &Lab| lab.usage(id).volumes.unwrap()["facts"];
+    let before = room(&lab);
+    lab.works(id, "head -c 50000000 /dev/zero > /data/big; sync");
+    let after = room(&lab);
+    assert!(before.1 > 500 << 20 && after.1 == before.1 && (40 << 20..60 << 20).contains(&(after.0 - before.0)), "{before:?} {after:?}");
+    lab.works(id, "rm /data/big; sync");
     // One has it, and only one.
     let mut o = lab.settings("thief");
     o.mounts = s.mounts.clone();
@@ -1035,6 +1061,109 @@ fn volumes_snapshots_copies_and_backups() {
     assert!(lab.ask::<()>(&Ask::Given { last: 100 }).is_err());
     assert_eq!(lab.create(lab.settings("later")), 1_000_501);
     println!("not a disk: {}", lab.ask::<u32>(&Ask::RestoreEnd { id: bad, good: true }).unwrap_err());
+}
+
+/// Without copying anything and without its container noticing, and wherever it is cut.
+#[test]
+fn a_volume_grows_while_it_is_written() {
+    if !wanted() { return }
+    let mut lab = Lab::new();
+    lab.ask::<()>(&Ask::VolumeCreate { name: "facts".into(), size_gib: 1 }).unwrap();
+    let mut s = lab.settings("db");
+    s.mounts = vec![Mount { volume: "facts".into(), path: "/data".into(), read_only: false }];
+    let id = lab.create(s);
+    lab.start(id).unwrap();
+    let pid = pid_of(&lab.run, id, "made.json");
+    let to = |size_gib| Ask::VolumeGrow { name: "facts".into(), size_gib };
+    let file = lab.dir.join("data/volumes/facts/disk.img");
+    let said = |lab: &Lab| lab.ask::<Vec<Volume>>(&Ask::Volumes {}).unwrap().iter().find(|v| v.name == "facts").unwrap().size_gib;
+    // The size that it says, the one of its file and the one that the container sees are the same.
+    let agreed = |lab: &Lab| {
+        let gib = said(lab);
+        let sees = lab.usage(id).volumes.unwrap()["facts"].1;
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), gib << 30);
+        assert!((gib << 30) / 20 * 19 < sees && sees <= gib << 30, "it says {gib} GiB and the container sees {} MiB", sees >> 20);
+        gib
+    };
+
+    // Until it is full, and something goes on trying to write.
+    lab.works(id, "echo keep > /data/a; sync");
+    lab.fill(id, "/data");
+    lab.sh(id, "(while :; do echo x >> /data/n; sleep 0.05; done) 2>/dev/null & sleep 1");
+    let since = Instant::now();
+    lab.ask::<()>(&to(2)).unwrap();
+    println!("grown while it was full in {:?}", since.elapsed());
+    assert_eq!(agreed(&lab), 2);
+    lab.works(id, "dd if=/dev/zero of=/data/more bs=1M count=300 && sync && echo more > /data/b && test -s /data/b");
+    until("what could not write goes on", || lab.sh(id, "test -s /data/n").contains("END=0"));
+    assert_eq!((lab.works(id, "cat /data/a"), pid_of(&lab.run, id, "made.json")), ("keep".into(), pid));
+    lab.works(id, "rm -f /data/big /data/rest /data/more; sync");
+
+    // Never smaller, nor in the middle of a backup, which has the new size.
+    for size in [1, 2] {
+        println!("not smaller: {}", lab.ask::<()>(&to(size)).unwrap_err());
+    }
+    assert!(lab.ask::<()>(&to(16385)).is_err());
+    let a: Aside = lab.ask(&Ask::BackupBegin { id }).unwrap();
+    assert_eq!(a.sizes[1], 2 << 30);
+    println!("not now: {}", lab.ask::<()>(&to(3)).unwrap_err());
+    assert!(lab.ask::<bool>(&Ask::BackupEnd { id }).unwrap());
+
+    // Killed at many points, with the container running and then stopped.
+    let since = Instant::now();
+    lab.ask::<()>(&to(3)).unwrap();
+    let whole = since.elapsed().as_millis() as u64;
+    let (mut grown, mut same) = (0, 0);
+    let mut cut = |lab: &mut Lab, ms: u64| {
+        let (had, socket) = (said(lab), lab.run.join("vm.sock"));
+        let ask = to(had + 1);
+        let t = std::thread::spawn(move || client::ask::<()>(&socket, &ask, Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(ms));
+        lab.die();
+        let done = t.join().unwrap().is_ok();
+        lab.again(200);
+        let now = said(lab);
+        assert!(now == had + 1 || now == had && !done, "from {had} to {now} GiB, and it said {done}");
+        assert_eq!(std::fs::metadata(lab.dir.join("data/volumes/facts/disk.img")).unwrap().len(), now << 30);
+        if now == had { same += 1 } else { grown += 1 }
+    };
+    for n in 0..=10 {
+        cut(&mut lab, 1 + whole * n / 10);
+        agreed(&lab);
+        assert_eq!(lab.works(id, "echo ok > /data/ok && sync && cat /data/ok /data/a"), "ok\nkeep");
+        assert_eq!((lab.look(id).state, pid_of(&lab.run, id, "made.json")), (State::Running, pid));
+    }
+    lab.stop(id).unwrap();
+    for n in 0..=4 {
+        cut(&mut lab, 1 + whole * n / 2);
+    }
+    println!("killed 16 times while it grew, which takes {whole} ms: {grown} had grown, {same} had not");
+    // As a power cut leaves it: only the file is longer, and then only what is said of it is old.
+    let had = said(&lab);
+    lab.die();
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len((had + 1) << 30).unwrap();
+    lab.again(200);
+    assert_eq!((said(&lab), std::fs::metadata(&file).unwrap().len()), (had, had << 30));
+    lab.ask::<()>(&to(had + 1)).unwrap();
+    lab.die();
+    let about = lab.dir.join("data/volumes/facts/volume.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&about).unwrap()).unwrap();
+    v["size_gib"] = json!(had);
+    std::fs::write(&about, v.to_string()).unwrap();
+    lab.again(200);
+    assert_eq!(said(&lab), had + 1);
+    // Nothing of it is damaged, and it is not open.
+    assert!(!out("dmsetup", &["ls"]).contains("facts"));
+    let check = Command::new("e2fsck").arg("-fn").arg(&file).output().unwrap();
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stdout));
+    lab.start(id).unwrap();
+    assert_eq!((agreed(&lab), lab.works(id, "cat /data/a")), (had + 1, "keep".into()));
+
+    // One that nobody has.
+    lab.ask::<()>(&Ask::VolumeCreate { name: "idle".into(), size_gib: 1 }).unwrap();
+    lab.ask::<()>(&Ask::VolumeGrow { name: "idle".into(), size_gib: 2 }).unwrap();
+    lab.ask::<()>(&Ask::VolumeDelete { name: "idle".into() }).unwrap();
+    assert!(lab.ask::<()>(&Ask::VolumeGrow { name: "idle".into(), size_gib: 3 }).is_err());
 }
 
 #[test]

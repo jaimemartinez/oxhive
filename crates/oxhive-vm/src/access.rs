@@ -121,7 +121,7 @@ pub const CATALOGUE: &[About] = &[
         ("PUT", "/vms/{id}"), ("PUT", "/vms/{id}/template"), ("PUT", "/vms/{id}/guest"), ("PUT", "/vms/{id}/security"), ("POST", "/vms/{id}/disks"), ("PUT", "/vms/{id}/snapshot-rule"), ("POST", "/vms/{id}/snapshot-rule/preview"),
         ("POST", "/vms/{id}/disks/{index}/resize"), ("POST", "/vms/{id}/disks/{index}/move"), ("POST", "/vms/{id}/disks/{index}/detach"),
         ("POST", "/vms/{id}/detached/{index}/attach"), ("DELETE", "/vms/{id}/detached/{index}"), ("POST", "/vms/{id}/changes/check"), ("PUT", "/vms/{id}/disc"),
-        ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/connect"), ("PUT", "/containers/{id}"),
+        ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/connect"), ("PUT", "/containers/{id}"), ("PUT", "/containers/{id}/tags"),
     ] },
     About { permission: VmDelete, of: Of::Machine, least: Administrator, text: "Delete machines and containers", routes: &[("DELETE", "/vms/{id}"), ("DELETE", "/containers/{id}")] },
     About { permission: VmDeleteBackups, of: Of::Machine, least: Administrator, text: "Delete backups, protect them and decide how long they stay", routes: &[
@@ -167,11 +167,12 @@ pub const CATALOGUE: &[About] = &[
     About { permission: StorageManage, of: Of::Node, least: Administrator, text: "Add and remove storage locations, and volumes of containers", routes: &[
         ("POST", "/storage"), ("GET", "/storage/pools"), ("DELETE", "/storage/{name}"), ("DELETE", "/storage/{name}/unused/{volume}"), ("PUT", "/storage/{name}/safe-writes"),
         ("GET", "/shares"), ("POST", "/shares"), ("POST", "/shares/examine"), ("DELETE", "/shares/{name}"),
-        ("POST", "/containers/volumes"), ("DELETE", "/containers/volumes/{name}"),
+        ("POST", "/containers/volumes"), ("DELETE", "/containers/volumes/{name}"), ("POST", "/containers/volumes/{name}/resize"), ("PUT", "/containers/volumes/{name}/tags"),
     ] },
     About { permission: NetworksManage, of: Of::Node, least: Administrator, text: "Change networks and the firewall", routes: &[
         ("PUT", "/networks"), ("POST", "/networks/preview"), ("POST", "/networks/confirm"), ("POST", "/networks/revert"), ("POST", "/networks/shared"), ("PUT", "/networks/shared/{id}"),
         ("DELETE", "/networks/shared/{id}"), ("POST", "/networks/shared/{id}/accept"), ("POST", "/networks/shared/{id}/resolve"),
+        ("POST", "/containers/{id}/groups/forget"),
     ] },
     About { permission: AvailabilityManage, of: Of::Node, least: Administrator, text: "High availability and maintenance", routes: &[
         ("PUT", "/cluster/nodes/{id}/maintenance"), ("PUT", "/ha/machines/{id}"), ("DELETE", "/ha/machines/{id}"), ("POST", "/ha/plan"), ("POST", "/ha/maintenance"), ("DELETE", "/ha/maintenance/{node}"),
@@ -256,10 +257,25 @@ pub struct Table {
     /// The tags that are projects, with the most that their machines have together.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, ProjectLimits>,
+    /// The same as `tags`, for the volumes of containers. They give nothing by themselves: they count.
+    /// Containers are in `tags`, and both go to the file beside, which an older version does not read.
+    #[serde(skip)]
+    pub volumes: BTreeMap<String, BTreeSet<VolumeId>>,
+    /// The most snapshots that each container of a project keeps, where it is not `SNAPSHOTS`.
+    #[serde(skip)]
+    pub snapshots: BTreeMap<String, u32>,
     /// What the file beside says that is not in the roles.
     #[serde(skip)]
     pub apart: Apart,
 }
+
+/// Each snapshot of a container is a whole copy, and it is not counted as disk of its project: this is
+/// what keeps somebody from filling the node with them.
+pub const SNAPSHOTS: u32 = 8;
+const MOST_SNAPSHOTS: u32 = 1000;
+
+/// Its name and when it was made: another one with its name is another one.
+pub type VolumeId = (String, u64);
 
 /// Permissions of roles that nobody has now, as words: this version may not know them.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -281,8 +297,18 @@ impl Apart {
     }
 }
 
-/// The machines that have each tag now.
-pub type Tagged = BTreeMap<String, BTreeSet<u32>>;
+/// The machines, containers and volumes that have each tag now.
+#[derive(Clone, Debug, Default)]
+pub struct Tagged {
+    pub vms: BTreeMap<String, BTreeSet<u32>>,
+    pub volumes: BTreeMap<String, BTreeSet<VolumeId>>,
+}
+
+impl<const N: usize> From<[(String, BTreeSet<u32>); N]> for Tagged {
+    fn from(vms: [(String, BTreeSet<u32>); N]) -> Self {
+        Self { vms: vms.into(), ..Self::default() }
+    }
+}
 
 fn name_is_good(what: &str, name: &str) -> Result<()> {
     if is_safe_name(name, 40) && !name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -392,6 +418,15 @@ impl Table {
         Ok(())
     }
 
+    /// Those of each container of a project.
+    pub fn set_snapshots(&mut self, tag: &str, most: u32) -> Result<()> {
+        if most > MOST_SNAPSHOTS {
+            return Err(Error::bad(format!("At most {MOST_SNAPSHOTS} snapshots for each container")));
+        }
+        let _ = if most == SNAPSHOTS { self.snapshots.remove(tag) } else { self.snapshots.insert(tag.into(), most) };
+        Ok(())
+    }
+
     /// `None` takes the limits away, and with them creating machines there.
     pub fn set_project(&mut self, tag: &str, to: Option<ProjectLimits>) -> Result<()> {
         let Some(limits) = to else {
@@ -414,9 +449,34 @@ impl Table {
     pub fn settle_tags(&mut self, tagged: &Tagged) {
         let used: BTreeSet<String> = self.grants().filter_map(|(_, g)| match &g.on { Over::Tag { tag } => Some(tag.clone()), _ => None }).chain(self.projects.keys().cloned()).collect();
         self.tags.retain(|t, _| used.contains(t));
+        self.volumes.retain(|t, _| used.contains(t));
+        self.snapshots.retain(|t, _| self.projects.contains_key(t));
         for t in used {
-            self.tags.entry(t.clone()).or_insert_with(|| tagged.get(&t).cloned().unwrap_or_default());
+            if self.tags.contains_key(&t) {
+                continue;
+            }
+            self.tags.insert(t.clone(), tagged.vms.get(&t).cloned().unwrap_or_default());
+            if let Some(l) = tagged.volumes.get(&t).filter(|l| !l.is_empty()) {
+                self.volumes.insert(t, l.clone());
+            }
         }
+    }
+
+    /// Accepts a volume for the tags of these that give access or are projects.
+    pub fn accept_volume(&mut self, id: &VolumeId, tags: &[String]) {
+        for t in tags.iter().filter(|t| self.tags.contains_key(*t)) {
+            self.volumes.entry(t.clone()).or_default().insert(id.clone());
+        }
+    }
+
+    /// The same as `untag`, for a volume.
+    pub fn untag_volume(&mut self, id: &VolumeId, left: &[String]) {
+        self.volumes.retain(|t, l| {
+            if !left.contains(t) {
+                l.remove(id);
+            }
+            !l.is_empty()
+        });
     }
 
     /// What a machine that no longer has its other tags stops giving. True if there was something.

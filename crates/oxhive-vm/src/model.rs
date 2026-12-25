@@ -678,6 +678,22 @@ pub fn is_safe_name(s: &str, max: usize) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
+pub fn check_tags(tags: &[String]) -> Result<()> {
+    if tags.len() > MAX_TAGS {
+        return Err(Error::bad(format!("At most {MAX_TAGS} tags")));
+    }
+    let mut seen = HashSet::new();
+    for t in tags {
+        if !is_tag(t) {
+            return Err(Error::bad("Invalid tag: up to 32 letters, digits, spaces, '.', ':', '-' or '_'"));
+        }
+        if !seen.insert(t.to_lowercase()) {
+            return Err(Error::bad(format!("The tag {t} is repeated")));
+        }
+    }
+    Ok(())
+}
+
 pub fn is_tag(t: &str) -> bool {
     !t.is_empty() && t.chars().count() <= 32 && t.trim() == t && t.chars().all(|c| c.is_alphanumeric() || " ._:-".contains(c))
 }
@@ -787,18 +803,7 @@ impl Settings {
         if self.autostart.is_some_and(|a| a.delay_secs > MAX_DELAY_SECS) {
             return Err(Error::bad(format!("The wait before the next machine is at most {MAX_DELAY_SECS} seconds")));
         }
-        if self.tags.len() > MAX_TAGS {
-            return Err(Error::bad(format!("At most {MAX_TAGS} tags")));
-        }
-        let mut seen = HashSet::new();
-        for t in &self.tags {
-            if !is_tag(t) {
-                return Err(Error::bad("Invalid tag: up to 32 letters, digits, spaces, '.', ':', '-' or '_'"));
-            }
-            if !seen.insert(t.to_lowercase()) {
-                return Err(Error::bad(format!("The tag {t} is repeated")));
-            }
-        }
+        check_tags(&self.tags)?;
         if self.note.chars().count() > MAX_NOTE || self.note.chars().any(|c| c.is_control() && !"\n\t".contains(c)) {
             return Err(Error::bad(format!("The note must be plain text of up to {MAX_NOTE} characters")));
         }

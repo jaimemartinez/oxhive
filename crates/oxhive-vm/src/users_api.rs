@@ -97,6 +97,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("DELETE", "/access/groups/{name}", Need::Users),
     ("PUT", "/access/people/{name}", Need::Users),
     ("POST", "/access/tags", Need::Users),
+    ("POST", "/access/tags/forget", Need::Users),
     ("GET", "/projects", Need::Some(Viewer)),
     ("PUT", "/projects/{tag}", Need::Users),
     ("DELETE", "/projects/{tag}", Need::Users),
@@ -327,9 +328,12 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/containers/volumes", Node(Viewer)),
     ("POST", "/containers/volumes", Node(Administrator)),
     ("DELETE", "/containers/volumes/{name}", Node(Administrator)),
+    ("POST", "/containers/volumes/{name}/resize", Node(Administrator)),
+    ("PUT", "/containers/volumes/{name}/tags", Node(Administrator)),
     ("GET", "/containers/{id}", Vm(Viewer)),
     ("PUT", "/containers/{id}", Vm(Administrator)),
     ("DELETE", "/containers/{id}", Vm(Administrator)),
+    ("PUT", "/containers/{id}/tags", Vm(Administrator)),
     ("POST", "/containers/{id}/power/{action}", Vm(Operator)),
     // A program may write anything there, like on a screen.
     ("GET", "/containers/{id}/logs", Vm(Operator)),
@@ -345,6 +349,8 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/containers/{id}/copy", FromVm(Administrator)),
     ("POST", "/containers/{id}/backups", Vm(Operator)),
     ("POST", "/containers/{id}/backups/cancel", Vm(Operator)),
+    // The groups are of the firewall of the node.
+    ("POST", "/containers/{id}/groups/forget", Node(Administrator)),
     ("GET", "/isos", Need::Some(Viewer)),
     ("PUT", "/isos/{name}", Node(Administrator)),
     ("DELETE", "/isos/{name}", Node(Administrator)),
@@ -367,6 +373,23 @@ tokio::task_local! {
 /// Who makes the current request. Only inside the routes behind `authorize`.
 pub fn me() -> Arc<Identity> {
     ME.with(Arc::clone)
+}
+
+/// The same, or nobody: what the node does by itself.
+pub(crate) fn asking() -> Option<Arc<Identity>> {
+    ME.try_with(Arc::clone).ok()
+}
+
+/// Whoever asks now goes on being who asks inside `work`, wherever it runs.
+pub(crate) fn still_asking<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    as_whoever(asking(), work)
+}
+
+pub(crate) async fn as_whoever<F: Future>(who: Option<Arc<Identity>>, work: F) -> F::Output {
+    match who {
+        Some(who) => ME.scope(who, work).await,
+        None => work.await,
+    }
 }
 
 /// Only the cookie of its kind counts: one set without encryption could come from anybody on the

@@ -873,7 +873,8 @@ impl Manager {
         Ok(vm)
     }
 
-    pub(super) async fn adopt_restored(self: &Arc<Self>, dir: &Path, vm: Vm, id: Option<u32>) -> Result<u32> {
+    pub(super) async fn adopt_restored(self: &Arc<Self>, dir: &Path, mut vm: Vm, id: Option<u32>) -> Result<u32> {
+        door::whole_machine(&mut vm)?;
         let _guard = self.create.lock().await;
         let original = vm.id;
         let id = match id {

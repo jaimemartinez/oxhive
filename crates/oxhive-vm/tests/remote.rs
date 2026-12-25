@@ -188,7 +188,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
         ("POST", "/nodes") | (_, "/nodes/listen" | "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
         (_, "/updates/nodes") => "nnn",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial" | "/backups/{backup}/trial/screen") => "nyy",
-        ("GET", "/containers/systems") | (_, "/containers/{id}/copy") => "nny",
+        ("GET", "/containers/systems") | (_, "/containers/{id}/copy" | "/containers/{id}/tags" | "/containers/{id}/groups/forget") => "nny",
         (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyy",
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyy",
         (_, "/vms/{id}/looks") => "nyy",
