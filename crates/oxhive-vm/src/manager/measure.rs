@@ -225,7 +225,7 @@ impl Manager {
     }
 
     pub async fn follow_usage(self: Arc<Self>) {
-        let (mut sys, mut busy) = (System::new(), super::busy::Busy::default());
+        let (mut sys, mut busy) = (crate::process::node(), super::busy::Busy::default());
         // The processor is measured between two looks, and one may come late.
         let mut looked: BTreeMap<u32, Instant> = BTreeMap::new();
         let (mut last, mut counted) = (None::<Instant>, 0);

@@ -39,7 +39,7 @@ pub(super) struct Busy {
 impl Busy {
     /// Looks again, also for the processors of `sys`, which its processes are measured against.
     pub(super) fn look(&mut self, sys: &mut System) {
-        sys.refresh_cpu_usage();
+        crate::process::look_at_processors(sys);
         let now = if cfg!(target_os = "linux") { std::fs::read_to_string("/proc/stat").ok().and_then(|t| Ticks::read(&t)) } else { None };
         match now {
             Some(now) => {

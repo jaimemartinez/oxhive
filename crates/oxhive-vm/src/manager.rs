@@ -487,7 +487,7 @@ impl Manager {
             accel,
             vms: RwLock::new(vms),
             create: Default::default(),
-            sys: Mutex::new(System::new()),
+            sys: Mutex::new(crate::process::node()),
             busy: Mutex::default(),
             giving: Default::default(),
             usage: Default::default(),

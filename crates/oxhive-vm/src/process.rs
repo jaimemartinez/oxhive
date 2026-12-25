@@ -1,7 +1,7 @@
 //! Processes that are perhaps not our children: those that an earlier server left running.
 
 use std::time::Duration;
-use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+use sysinfo::{CpuRefreshKind, Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
 /// Whether it still does something. One that ended goes on being listed until its parent collects
 /// it, and the parent of what a dead server left is the first process of the node or of the
@@ -25,6 +25,37 @@ pub fn wait(pid: Pid) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The node, with its processors and its memory already read: until then there are none.
+pub fn node() -> System {
+    let mut sys = System::new();
+    list_processors(&mut sys);
+    sys.refresh_memory();
+    sys
+}
+
+fn list_processors(sys: &mut System) {
+    sys.refresh_cpu_list(CpuRefreshKind::nothing().with_cpu_usage());
+}
+
+/// Before each look at what the processes use, which is measured against the processors in use.
+///
+/// On Linux `sysinfo` keeps the list of the first time, and refreshing it with one more than those is a panic. So
+/// here it is never refreshed: it is made again when there is another number, and the total time, which is all
+/// that the processes need besides, is read with them.
+pub fn look_at_processors(sys: &mut System) {
+    if !cfg!(target_os = "linux") {
+        sys.refresh_cpu_usage();
+    } else if in_use().is_some_and(|n| n != sys.cpus().len()) {
+        list_processors(sys);
+    }
+}
+
+fn in_use() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let one = |l: &&str| l.strip_prefix("cpu").is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()));
+    Some(text.lines().filter(one).count()).filter(|n| *n > 0)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -86,5 +117,27 @@ mod tests {
         assert_eq!(look(pid), (ProcessStatus::Zombie, false));
         // SAFETY: the same.
         unsafe { libc::waitpid(id, std::ptr::null_mut(), 0) };
+    }
+
+    #[test]
+    fn processes_are_measured_without_refreshing_the_list_of_processors() {
+        let mut sys = node();
+        let all = sys.cpus().len();
+        assert!(sys.total_memory() > 0);
+        assert_eq!(in_use(), Some(all));
+        let mut child = std::process::Command::new("sh").args(["-c", "while :; do :; done"]).spawn().unwrap();
+        let pid = Pid::from_u32(child.id());
+        let mut used = 0.0;
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(500));
+            look_at_processors(&mut sys);
+            sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing().with_cpu());
+            used = sys.process(pid).unwrap().cpu_usage();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        // Of one core. On a computer with other work it gets less.
+        assert!(used > 1.0 && used < 130.0, "{used}");
+        assert_eq!(sys.cpus().len(), all);
     }
 }

@@ -6,6 +6,14 @@ use futures_util::FutureExt;
 /// Everything that changes a machine waits for its turn, and meanwhile the machine is deleted and
 /// its number given to another one: what was asked was not for that one.
 #[tokio::test(flavor = "multi_thread")]
+async fn the_node_is_known_from_the_first_moment() {
+    let lab = Lab::new().await;
+    // Nobody has looked at how much it works yet.
+    let n = lab.0.node();
+    assert!(n["cores"].as_u64() > Some(0) && n["memory_total"].as_u64() > Some(0), "{n}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_waited_for_an_old_entry_does_not_touch_the_machine_that_has_its_number() {
     let lab = Lab::new().await;
     let m = &lab.0;
