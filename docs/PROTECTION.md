@@ -196,17 +196,17 @@ To use another Oxhive server, its administrator chooses **Keep the copies of ano
 gives the code that appears to the first one, which pastes it. The server that keeps them cannot
 read them.
 
-Encrypting costs about 4 seconds of one processor for each GiB that is stored, and about 1 when it is
-read back. That is from two runs of 1 GiB on a computer busy with other things, where the drive was
-the slow part. No limit was exceeded by more than 1 %. On the way back, limits of 8, 40 and 100 MiB
-per second were all reached; on the way there only that of 8: with 40 it went at 27 and 37, and with
-100 at 23 and 57.
+Encrypting costs between 3 and 4 seconds of one processor for each GiB that is stored, and about 1
+when it is read back. That is from four runs of 1 GiB on a computer busy with other things. With all
+of it in memory, limits of 8, 40 and 100 MiB per second were reached in both directions, and none was
+exceeded by more than 1 %. On the drive of that computer the way there stayed below those of 40 and
+100, at 20 to 37 and 23 to 57: there the drive that writes the copy is the limit.
 
 On a slow line, or one that is cut:
 
 - A backup goes in pieces of up to 1 MiB, with up to 8 MiB on their way at once. Each piece has five
   minutes, with all its tries. The pieces share the line, so it has to carry about 30 KiB per second;
-  a limit lower than that has the same effect.
+  the limit cannot be set under 128 KiB per second, which leaves a margin.
 - A piece that fails is sent again by itself, however long it had been going well until then. Only
   when it has failed at least three times and for about 45 seconds is the copy given up.
 - What had arrived stays there. The next try is an hour later at most, or after the next backup, and

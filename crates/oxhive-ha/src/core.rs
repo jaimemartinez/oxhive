@@ -506,6 +506,11 @@ impl Core {
         self.own.iter().filter(|(_, o)| now < o.until).map(|(l, o)| (l.clone(), o.epoch)).collect()
     }
 
+    #[cfg(test)]
+    pub fn known(&self, id: u32) -> Option<&Machine> {
+        self.machines.get(&id).map(|(m, _)| m)
+    }
+
     /// When a machine under this lease has to begin to end.
     fn run_until(&self, o: Own) -> Ms {
         o.until.saturating_sub(self.s.kill_budget)
@@ -794,13 +799,17 @@ impl Core {
     fn part_with(&mut self, id: u32, m: &Machine, loc: Option<Local>, now: Ms) {
         match loc.as_ref().map(|l| (&l.state, l.epoch)) {
             Some((State::Moved { .. }, epoch)) => drop(self.order(Ask::Free { id, identity: self.whose(id), epoch: epoch + 1 })),
-            Some((State::Running { until: Some(_) }, epoch)) => self.shut_down(id, epoch, now),
+            Some((State::Running { until: Some(_) }, epoch)) => {
+                if !self.keep_what_was_left(id, m, now) {
+                    self.shut_down(id, epoch, now);
+                }
+            }
             // It was moved just when it was being protected. Nobody can start it until its deadline
             // is in place, and only the node that has it can do that.
             Some((State::Running { until: None }, _)) if !m.armed && m.moving.is_none() && !m.leaving => {
                 let me = self.me();
                 let note = format!("it was found running on {}", self.name(me));
-                self.change(id, now, |m| (m.target, m.note) = (Some(me), note));
+                self.change(id, now, |m| (m.target, m.left, m.note) = (Some(me), None, note));
             }
             // It may have arrived before the record says so.
             Some((State::Running { until: None } | State::Moving, _)) => {}
@@ -811,6 +820,28 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// The others took this node for gone, or the one that it was sent to cannot start it, and it still runs here
+    /// with its lease: to start it anywhere else would switch it off for nothing.
+    fn keep_what_was_left(&mut self, id: u32, m: &Machine, now: Ms) -> bool {
+        let me = self.me();
+        // What a person accepted goes on while it can be done.
+        let still = |l: Left| l.to.is_some() && l.to == m.target && !m.gave_up && !m.leaving;
+        let left = m.left.is_some_and(|l| l.node == me && !still(l));
+        // RULE: whoever starts it needs the lease that is held here, and its claim would be seen in the record.
+        let mine = m.claim.is_none() && m.running.is_none() && self.holds(&machine_key(id), now).is_some_and(|o| o.epoch > m.floor);
+        let wanted = m.armed && m.moving.is_none() && m.wanted == Wanted::Running;
+        if !left || !mine || !wanted || self.shutting.contains_key(&id) || !self.alive(me, now) {
+            return false;
+        }
+        let here = self.name(me);
+        let sent = m.left.is_some_and(|l| l.to.is_some());
+        let note = if sent { format!("it goes on running on {here}: {}", m.note) } else { format!("it went on running on {here}, which answers again") };
+        self.change(id, now, |m| {
+            (m.target, m.left, m.gave_up, m.note) = (Some(me), None, false, note);
+        });
+        true
     }
 
     /// First politely, then not. The lease is kept meanwhile.
@@ -897,7 +928,7 @@ impl Core {
         self.failed_move.retain(|(m, _), _| *m != id);
         let (here, there) = (self.name(self.me()), self.name(to));
         self.change(id, now, |m| {
-            (m.target, m.moving, m.claim, m.running) = (Some(to), None, None, None);
+            (m.target, m.moving, m.claim, m.running, m.left) = (Some(to), None, None, None, None);
             // Only one that runs well gets there.
             (m.attempts, m.proven) = (0, false);
             m.note = format!("it was moved from {here} to {there} without stopping it");
@@ -1016,7 +1047,7 @@ impl Core {
                 let proven = m.attempts > 0 && (m.proven || up(self.s.node_stable));
                 if m.running.is_none() || proven != m.proven || settled && (m.attempts > 0 || !m.avoid.is_empty()) {
                     self.change(id, now, |m| {
-                        (m.running, m.proven) = (Some(last), proven && !settled);
+                        (m.running, m.proven, m.left) = (Some(last), proven && !settled, None);
                         if settled {
                             m.attempts = 0;
                             m.avoid.clear();
@@ -1162,7 +1193,7 @@ impl Core {
         // RULE: this write fails if the record that names this node was old, and it comes after
         // the lease was granted. It also counts a machine that takes its node down with it.
         let claimed = self.change(id, now, |m| {
-            m.claim = Some(o.epoch);
+            (m.claim, m.left) = (Some(o.epoch), None);
             m.attempts += 1;
             m.proven = false;
         });
@@ -1283,6 +1314,7 @@ impl Core {
                     let assign = |m: &mut Machine| (m.target, m.claim, m.running) = (Some(n), None, None);
                     let sent = self.change(id, now, |m| {
                         m.excuse();
+                        m.left = m.left.or(m.target.map(|node| Left { node, to: None }));
                         assign(m);
                         m.note = note;
                     });

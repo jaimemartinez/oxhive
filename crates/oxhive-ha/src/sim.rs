@@ -6,7 +6,7 @@
 use crate::clock::Ms;
 use crate::core::{Action, Core, Done, Reply, Weak};
 use crate::driver::{Ask, Failure, Got, Local, Off, State};
-use crate::model::{Answer, COORDINATOR, Machine, Settings, Wanted, machine_key, node_key};
+use crate::model::{Answer, COORDINATOR, Left, Machine, Settings, Wanted, machine_key, node_key};
 use crate::shared::{Capacity, Consensus, Heard, LeaseView, NodeView, Record, Say, Snapshot};
 use crate::simulated::{Host, hand_over, machine};
 use oxhive_cluster::model::{Command, Data, NodeSpec, Outcome, PublicKey};
@@ -929,9 +929,27 @@ impl World {
         gone.then(|| format!("n{} takes itself for gone and gives away {key}: {had:?}, {value}", n + 1))
     }
 
+    /// Of one that was taken or sent from this node, with what the node knew when it decided it: whether nothing
+    /// kept it from going on here. Nothing if it is not one of those, or what a person accepted can still be done.
+    fn for_nothing(&self, n: usize, id: u32) -> Option<bool> {
+        let (me, core) = (n as u64 + 1, self.nodes[n].ha.as_ref()?);
+        let m = core.known(id).filter(|m| m.target != Some(me) && m.wanted == Wanted::Running && m.armed)?;
+        let to = m.left.filter(|l| l.node == me)?.to;
+        if to.is_some() && to == m.target && !m.gave_up && !m.leaving {
+            return None;
+        }
+        let held = core.holding(self.clock(n));
+        let has = |lease: String, over: u64| held.iter().any(|(l, epoch)| *l == lease && *epoch > over);
+        let begun = m.claim.is_some() || m.running.is_some();
+        Some(!begun && has(node_key(me), 0) && has(machine_key(id), m.floor))
+    }
+
     /// A healthy machine is about to be shut down to empty its node, and nobody accepted it.
     fn uncalled(&self, n: usize, id: u32) -> Option<String> {
         let (me, records) = (n as u64 + 1, &self.nodes[n].data.records);
+        if let Some(r) = self.for_nothing(n, id) {
+            return r.then(|| format!("machine {id} is shut down on n{me} without asking, and nobody else starts it: {:?}", self.nodes[n].ha.as_ref().unwrap().known(id)));
+        }
         let m: Machine = serde_json::from_str(&records.get(&machine_key(id))?.value).unwrap();
         let x: crate::model::Maintenance = serde_json::from_str(&records.get(&format!("ha-maint-{me}"))?.value).unwrap();
         // Its node was gone, or the order to start it was given up and came late.
@@ -1201,7 +1219,7 @@ impl World {
             if self.left_off(id, &m) {
                 continue;
             }
-            if m.leaving || !m.armed || m.wanted == Wanted::Running && on.len() != 1 {
+            if m.leaving || !m.armed || m.left.is_some() && m.running.is_some() || m.wanted == Wanted::Running && on.len() != 1 {
                 return Err(format!("machine {id} did not settle: on {on:?}, {m:?}"));
             }
         }
@@ -1456,6 +1474,60 @@ fn one_that_fails_holds_up_nobody() {
         assert!(now < since.unwrap_or(now) + 35_000 && now < 200_000, "{:?}", (1..=MACHINES).map(|m| w.record(m)).collect::<Vec<_>>());
     }
     assert!(since.is_some() && w.copies(MACHINES).is_empty());
+}
+
+/// Its node was taken for gone, or the one that it was sent to cannot start it: nobody switches it off.
+#[test]
+fn one_that_nobody_else_starts_goes_on_where_it_runs() {
+    for (target, to) in [(Some(2), None), (None, None), (None, Some(2)), (Some(3), Some(2))] {
+        let mut w = quiet();
+        let (m, version) = (w.record(1), w.nodes[1].data.records[&machine_key(1)].version);
+        let ran = m.running;
+        w.hosts.get_mut(&2).unwrap().cannot.insert(1, "its disk is not reachable".into());
+        let given = Machine { target, claim: None, running: None, left: Some(Left { node: 1, to }), note: "it cannot start on n2: no".into(), ..m };
+        w.ask(1, Action::Shared(Say::Put { key: machine_key(1), value: Some(serde_json::to_string(&given).unwrap()), expect: version }));
+        let since = w.t;
+        while w.t < since + 60_000 {
+            w.until(w.t + 100);
+            assert!(w.wrong.is_none() && w.copies(1) == [1], "{:?} {:?} {:?}", w.wrong, w.copies(1), w.record(1));
+            assert!(w.hosts[&1].machines[&1].state != State::Off { why: Off::Ended });
+        }
+        let m = w.record(1);
+        assert!(m.target == Some(1) && m.running == ran && m.left.is_none() && m.armed && m.attempts == 0, "{m:?}");
+        assert!(m.note.contains(if to.is_some() { "goes on running on n1: it cannot start on n2" } else { "went on running on n1" }), "{m:?}");
+    }
+}
+
+/// The same, and a person takes its protection away, or switches it off, before its node has taken it back.
+#[test]
+fn what_a_person_asks_of_one_that_was_left_is_done() {
+    for (target, wanted) in [(None, Wanted::Running), (Some(2), Wanted::Running), (None, Wanted::Stopped)] {
+        let mut w = quiet();
+        let (m, version) = (w.record(1), w.nodes[1].data.records[&machine_key(1)].version);
+        w.hosts.get_mut(&2).unwrap().cannot.insert(1, "its disk is not reachable".into());
+        let off = wanted == Wanted::Stopped;
+        let given = Machine { target, wanted, leaving: !off, claim: None, running: None, left: Some(Left { node: 1, to: Some(2) }), ..m };
+        w.ask(1, Action::Shared(Say::Put { key: machine_key(1), value: Some(serde_json::to_string(&given).unwrap()), expect: version }));
+        w.until(w.t + 60_000);
+        assert!(w.wrong.is_none(), "{:?}", w.wrong);
+        if off {
+            assert!(w.copies(1).is_empty() && w.record(1).wanted == Wanted::Stopped, "{:?}", w.record(1));
+            let say = w.nodes[1].ha.as_ref().unwrap().want(1, Wanted::Running).unwrap();
+            w.ask(1, Action::Shared(say));
+            w.until(w.t + 60_000);
+            let m = w.record(1);
+            assert!(w.copies(1).len() == 1 && w.copies(1) != [2] && m.running.is_some() && m.left.is_none(), "{m:?}");
+        } else {
+            assert!(w.copies(1) == [1] && !w.nodes[1].data.records.contains_key(&machine_key(1)), "{:?}", w.copies(1));
+            assert_eq!(w.hosts[&1].machines[&1].state, State::Running { until: None });
+            // Protected again, nothing is left of before.
+            let say = w.nodes[0].ha.as_ref().unwrap().protect(1, 3, w.clock(0)).unwrap();
+            w.ask(0, Action::Shared(say));
+            w.until(w.t + 30_000);
+            let m = w.record(1);
+            assert!(w.copies(1) == [1] && m.armed && m.running.is_some() && m.left.is_none(), "{m:?}");
+        }
+    }
 }
 
 /// Its node fails, and on the one that is to start it somebody has just made another with its number.

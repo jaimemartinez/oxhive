@@ -26,7 +26,8 @@ pub struct Action {
     /// "ana ..."
     pub done: &'static str,
     /// What is kept of the body, and nothing else of it: `a.b`, `*` for each one in a list, and
-    /// a final `?` to say only whether it was there. Never free text or anything secret.
+    /// a final `?` to say only whether it was there, or `#` to keep it only if it is a number or a
+    /// yes or no: what is wrong in its place may be any text. Never free text or anything secret.
     pub body: &'static [&'static str],
 }
 
@@ -86,13 +87,13 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/storage/{name}/unused/{volume}", Strict, "storage.volume_delete", "delete volume {volume}, which no machine has, from location {name}", "deleted volume {volume}, which no machine had, from location {name}", &[]),
     a("DELETE", "/users/{name}/totp", Strict, "user.factor_off", "turn off the second factor of {name}", "turned off the second factor of {name}", &[]),
     a("PUT", "/cluster/nodes/{id}/maintenance", Normal, "node.maintenance", "change the maintenance of node {id}", "changed the maintenance of node {id}", &["active"]),
-    a("PUT", "/ha/machines/{id}", Normal, "ha.protect", "protect machine {id} with high availability", "protected machine {id} with high availability", &["order"]),
+    a("PUT", "/ha/machines/{id}", Normal, "ha.protect", "protect machine {id} with high availability", "protected machine {id} with high availability", &["order#"]),
     a("DELETE", "/ha/machines/{id}", Strict, "ha.unprotect", "remove the high availability of machine {id}", "removed the high availability of machine {id}", &[]),
     quiet("POST", "/ha/plan"),
-    a("POST", "/ha/maintenance", Strict, "ha.maintenance", "empty this node for maintenance", "began to empty this node for maintenance", &["accept_risk"]),
+    a("POST", "/ha/maintenance", Strict, "ha.maintenance", "empty this node for maintenance", "began to empty this node for maintenance", &["accept_risk#"]),
     a("DELETE", "/ha/maintenance/{node}", Strict, "ha.maintenance_end", "end the maintenance of node {node}", "ended the maintenance of node {node}", &[]),
-    a("POST", "/ha/maintenance/{node}/restart", Strict, "ha.maintenance_restart", "let machine {machine} be shut down to empty node {node}", "let machine {machine} be shut down to empty node {node}", &["machine"]),
-    a("PUT", "/networks", Strict, "network.change", "change the networks", "changed the networks", &["accept_risk"]),
+    a("POST", "/ha/maintenance/{node}/restart", Strict, "ha.maintenance_restart", "let machine {machine} be shut down to empty node {node}", "let machine {machine} be shut down to empty node {node}", &["machine#"]),
+    a("PUT", "/networks", Strict, "network.change", "change the networks", "changed the networks", &["accept_risk#"]),
     quiet("POST", "/networks/preview"),
     a("POST", "/networks/confirm", Normal, "network.confirm", "keep the network change", "kept the network change", &[]),
     // Never refused: it is the way back.
@@ -199,7 +200,7 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/backups/previous", Normal, "backup.leave_previous", "leave the previous repository", "left the previous repository", &[]),
     a("POST", "/backups/copy", Normal, "copy.create", "copy the backups to the second repository", "copied the backups to the second repository", &[]),
     a("POST", "/backups/copy/cancel", Normal, "copy.cancel", "cancel the copies", "cancelled the copies", &[]),
-    a("PUT", "/backups/copy/place", Strict, "copy.place", "choose where the backups are copied", "chose where the backups are copied", &["url", "bucket", "folder", "limit", "keep"]),
+    a("PUT", "/backups/copy/place", Strict, "copy.place", "choose where the backups are copied", "chose where the backups are copied", &["url", "bucket", "folder", "limit#", "keep"]),
     a("DELETE", "/backups/copy/place", Strict, "copy.leave", "stop copying the backups far away", "stopped copying the backups far away", &[]),
     a("POST", "/backups/received", Strict, "received.add", "accept the backups of another server", "accepted the backups of another server", &["name", "deletes", "most_gib", "address", "port"]),
     a("DELETE", "/backups/received/{name}", Strict, "received.remove", "stop accepting the backups of key {name}", "stopped accepting the backups of key {name}", &[]),
@@ -214,7 +215,7 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/input", Watched, "console.input", "", "used the keyboard or mouse of machine {vm}", &[]),
     a("POST", "/containers", Normal, "container.create", "create container {settings.name}", "created container {new} {settings.name}", &["settings.name", "settings.cpu", "settings.memory_mib", "settings.disk_gib", "image"]),
     // Never the variables: some are secret.
-    a("PUT", "/containers/{id}", Normal, "container.update", "configure container {vm}", "configured container {vm}", &["name", "cpu", "memory_mib", "disk_gib", "tasks", "networks.*.mode", "networks.*.network", "mounts.*.volume", "autostart?", "restart"]),
+    a("PUT", "/containers/{id}", Normal, "container.update", "configure container {vm}", "configured container {vm}", &["name", "cpu", "memory_mib", "disk_gib", "tasks", "networks.*.mode", "networks.*.network", "mounts.*.volume", "autostart?", "restart#"]),
     a("DELETE", "/containers/{id}", Strict, "container.delete", "delete container {vm}", "deleted container {vm}", &[]),
     a("POST", "/containers/{id}/power/{action}", Normal, "container.power", "send “{action}” to container {vm}", "sent “{action}” to container {vm}", &[]),
     a("GET", "/containers/{id}/logs", Watched, "container.logs", "", "looked at the output of container {vm}", &[]),
@@ -436,6 +437,9 @@ mod tests {
 
     #[test]
     fn nothing_secret_is_asked_of_a_body() {
+        for f in ACTIONS.iter().filter(|a| a.id.starts_with("ha.")).flat_map(|a| a.body) {
+            assert!(f.ends_with('#'), "{f} would keep any text");
+        }
         for f in ACTIONS.iter().flat_map(|a| a.body).filter(|f| !f.ends_with('?')) {
             for word in ["password", "code", "recovery", "guest", "key", "secret", "reason", "user", "intent"] {
                 assert!(!f.split('.').any(|p| p.contains(word)), "{f}");

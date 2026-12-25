@@ -142,6 +142,8 @@ pending writes, and when it is resumed nobody knows whether another copy has alr
 | The host dies | | After 22 s, those of its machines that can start elsewhere do so |
 | The network is cut | Protected machines killed at 17 s; the others go on | The majority starts them after 22 s |
 | The network comes back | It sees that they belong to others. Nothing comes back by itself | It is given nothing until it has been present for 60 s, doubled each time it has disappeared in the last hour |
+| The leader takes the node for gone, but the lease of a machine never ended | If no other node has begun to start it, it goes on running and the node takes it back in the record. If one has, or the node still has no lease of its own, it is shut down there | The node it was given to cannot start it without that lease |
+| It is to be shut down to start on another node, and before that the other node says that it cannot | It goes on running where it is, and *Availability* gives the reason | It starts nothing |
 | `oxhive-ha` dies | They go on. If it is back in less than about 15 s, it continues with the same epochs | Otherwise, as if the node were gone |
 | `oxhive-cluster` dies on one node | As with `oxhive-ha` | The same |
 | The VM manager dies | The same: without it nobody can extend deadlines | The same |

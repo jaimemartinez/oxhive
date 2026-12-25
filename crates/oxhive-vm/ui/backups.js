@@ -355,7 +355,7 @@ export function copiesPage(S) {
     { label: "Restore…", icon: "reset", why: lessHere("operator", "vm-restore"), run: () => restore(b, url(b), S) },
     { label: "Verify", icon: "search", why: lessHere("operator", "backups-copy"), run: () => attempt(then(post(`${url(b)}/verify`))) },
     { label: "Delete…", icon: "trash", danger: true, why: lessHere("administrator", "backups-manage"), run: () => ask("Delete second copy",
-      `The copy of ${b.name} from ${date(b.created)} is deleted for good from ${place}. If the first repository still has that backup, it is copied again the next time. If other servers use this folder, make sure that it is not one of theirs.`,
+      `The copy of ${b.name} from ${date(b.created)} is deleted for good from ${place}. If the first repository still has that backup, it is copied again the next time.${S.backups.repositories?.copy?.far ? "" : " If other servers use this folder, make sure that it is not one of theirs."}`,
       "Delete", () => then(run(url(b), { method: "DELETE" }))) },
   ];
   let place = "";
@@ -391,7 +391,7 @@ export function copiesPage(S) {
     notes.replaceChildren(h("li", {}, h("div", { class: "line" }, text, copy.state === "new" && me().rules && !S.base && btn("Create it…", () => create("copy", copy, false), "plain"))));
   }
   let was = null;
-  const about = h("p", { class: "muted" }, `${S.backups.repositories?.copy?.far ? "What is deleted here stays there, unless the place has a rule of its own." : SPACE} A copy is only read back when you verify it.`);
+  const about = h("p", { class: "muted" });
   const inside = h("div", {}, about, points.el, list.el);
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Second copy of the backups"), detail), h("div", { class: "tools" }, h("a", { class: "btn", href: `${S.link}/backups` }, "Back"))),
@@ -399,6 +399,7 @@ export function copiesPage(S) {
     async update() {
       const copy = S.backups.repositories?.copy, now = `${copy?.state} ${copy?.message}`, ready = !copy || copy.state === "ready";
       inside.hidden = !ready;
+      about.textContent = `${copy?.far ? "What is deleted here stays there, unless the place has a rule of its own." : SPACE} A copy is only read back when you verify it.`;
       if (now === was) return;
       was = now;
       if (ready) await load(); else waits(copy);

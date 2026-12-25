@@ -246,7 +246,8 @@ impl Core {
             return;
         }
         let own = self.holds(&machine_key(id), now).map(|o| o.epoch);
-        let (here, there) = (self.name(self.me()), self.name(to));
+        let me = self.me();
+        let (here, there) = (self.name(me), self.name(to));
         let still_armed = weak!(self, MoveWhileArmed);
         match step.how {
             How::Live => {
@@ -278,7 +279,7 @@ impl Core {
             How::Restart => {
                 let sent = self.change(id, now, |m| {
                     m.excuse();
-                    (m.target, m.claim, m.running) = (Some(to), None, None);
+                    (m.target, m.claim, m.running, m.left) = (Some(to), None, None, Some(Left { node: me, to: Some(to) }));
                     m.note = format!("restarted on {there} because {here} enters maintenance");
                 });
                 if sent {

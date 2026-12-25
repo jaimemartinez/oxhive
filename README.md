@@ -179,8 +179,8 @@ machines on NAT or on a bridge work all the same.
   off, but not with SMB nor with two computers sharing a drive.
   See [storage locations](docs/STORAGE.md).
 - On Windows nothing stops another program or computer from opening a disk that is in use.
-- The second copy is made after each backup. Nothing is ever deleted there automatically, because
-  the folder may be shared with other servers: old copies are deleted by hand. A copy is only read
+- The second copy is made after each backup. In a folder nothing is ever deleted automatically,
+  because it may be shared with other servers: old copies are deleted by hand. A copy is only read
   back when you ask for it.
 - Automatic backups are only deleted by themselves when they are known to be of a machine of this
   server. Those of deleted machines stay until somebody deletes them, and those made before machines
