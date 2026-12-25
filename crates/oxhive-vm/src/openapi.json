@@ -1857,6 +1857,19 @@
         },
         "type": "object"
       },
+      "Opening": {
+        "properties": {
+          "port": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "port"
+        ],
+        "type": "object"
+      },
       "Over": {
         "description": "What a role is given over.",
         "oneOf": [
@@ -8162,6 +8175,48 @@
           }
         },
         "summary": "Pair this node with `name`",
+        "tags": [
+          "Other nodes"
+        ]
+      }
+    },
+    "/nodes/listen": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stop letting other nodes reach this one",
+        "tags": [
+          "Other nodes"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Opening"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Let paired nodes reach this one at port `port`",
         "tags": [
           "Other nodes"
         ]

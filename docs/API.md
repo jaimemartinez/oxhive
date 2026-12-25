@@ -279,6 +279,8 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /moves/{id}/decide` | Settle the migration `id` by hand | Administrator of all | [Decision](#decision) | `202`, a task |
 | `GET /nodes` | The paired nodes and the migrations | Viewer of all |  | `200` |
 | `POST /nodes` | Pair this node with `name` | Administrator, only from the browser | [Peer](#peer) | `202`, a task |
+| `PUT /nodes/listen` | Let paired nodes reach this one at port `port` | Administrator, only from the browser | [Opening](#opening) | `204` |
+| `DELETE /nodes/listen` | Stop letting other nodes reach this one | Administrator, only from the browser |  | `204` |
 | `DELETE /nodes/{fingerprint}` | Unpair node `name` | Administrator, only from the browser |  | `202`, a task |
 | `PUT /nodes/{fingerprint}/manage` | Change what node `name` may do here | Administrator, only from the browser | [Grant](#grant) | `202`, a task |
 | `GET /fleet` | What is known now of the paired nodes, without waiting for them | Viewer of all. Not from another node |  | `200` |
@@ -977,6 +979,12 @@ Its own rule, or none to follow the general one.
 | Field | Type | |
 |---|---|---|
 | `rule` | [OwnRule](#ownrule) or null |  |
+
+### Opening
+
+| Field | Type | |
+|---|---|---|
+| `port` | number | Required. |
 
 ### Over
 

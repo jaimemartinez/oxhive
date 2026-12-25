@@ -143,9 +143,7 @@ def update():
 
 # ---- between two versions of QEMU ----
 
-TAP, HERE, THERE, PORT = "trial0", "192.0.2.1", "192.0.2.10", 8447
-LISTENS = f"[Service]\\nEnvironment=OXHIVE_NODE_LISTEN=[::]:{PORT}\\n"
-OPENS = f"mkdir -p /etc/systemd/system/oxhive.service.d; printf '{LISTENS}' >/etc/systemd/system/oxhive.service.d/nodes.conf; systemctl daemon-reload; systemctl restart oxhive"
+TAP, HERE, THERE, PORT = "trial0", "192.0.2.1", "192.0.2.10", 8445
 KINDS = {
     101: ("with BIOS", {"memory_mib": 256}),
     102: ("with UEFI", {"memory_mib": 256, "firmware": "uefi"}),
@@ -180,7 +178,7 @@ class Side:
 def move():
     old = t.Page("127.0.0.1", 8080, None, https=False)
     here = lambda c: subprocess.run(["sh", "-c", c], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()
-    here(f"ip link del {TAP} 2>/dev/null; {OPENS}")
+    here(f"ip link del {TAP} 2>/dev/null")
     sh("ip", "tuntap", "add", TAP, "mode", "tap")
     sh("ip", "address", "add", f"{HERE}/24", "dev", TAP)
     sh("ip", "link", "set", TAP, "up")
@@ -195,9 +193,16 @@ def move():
     try:
         if not check(m.login(300) and m.root(), "move", "the page answers at its own address, and root comes in by the console"):
             return t.tail(m)
-        # Closed by default, and there is no button for it.
-        m.run(OPENS)
-        check(m.login(120) and old.login(60), "move", "both pages answer")
+        check(old.login(60), "move", "the page answers here too")
+        for x in (old, m):
+            s, v = x.api("GET", "/nodes")
+            check(s == 200 and v["listen"] is None, "move", "closed to other nodes until somebody opens it", "" if s == 200 else v)
+            s, v = x.api("PUT", "/nodes/listen", {"port": PORT})
+            check(s == 204 and x.api("GET", "/nodes")[1]["listening"]["port"] == PORT, "move", "and it opens from the page", "" if s == 204 else v)
+        m.cut()
+        m = t.Machine("move-node", disks, "uefi", tap=(TAP, THERE))
+        if not check(m.login(300) and m.root() and wait(lambda: m.api("GET", "/nodes")[1]["listen"], 30), "move", "after the plug is pulled it is still open"):
+            return t.tail(m)
         a, b = Side("here", old, here), Side("there", m, lambda c: m.run(c, 120)[1])
         print(f"     QEMU {a.qemu} here and {b.qemu} there", flush=True)
         if not check(tuple(map(int, a.qemu.split("."))) < tuple(map(int, b.qemu.split("."))), "move", "the versions are different"):

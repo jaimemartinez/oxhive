@@ -5,6 +5,7 @@
 //! that expires would cut the nodes off without anybody having changed anything.
 
 use crate::error::{Error, Result};
+use crate::listen::Door;
 use crate::manager::write_atomic;
 use crate::model::is_safe_name;
 use crate::remote::{Attend, PROTOCOL, Remote};
@@ -12,7 +13,6 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
@@ -49,7 +49,8 @@ pub struct Nodes {
     key: PrivateKeyDer<'static>,
     pub fingerprint: String,
     peers: Peers,
-    listen: OnceLock<SocketAddr>,
+    /// Where the others reach this one.
+    pub door: Arc<Door>,
     pub remote: Arc<Remote>,
     /// Who attends to the networks between nodes.
     pub networks: Arc<OnceLock<Attend>>,
@@ -231,12 +232,12 @@ impl Nodes {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { file, fingerprint: fingerprint(&cert), cert, key, peers: Arc::new(RwLock::new(peers)), listen: OnceLock::new(), remote: Arc::new(Remote::load(data)?), networks: Default::default() })
+        Ok(Self { file, fingerprint: fingerprint(&cert), cert, key, peers: Arc::new(RwLock::new(peers)), door: Arc::new(Door::new(data)), remote: Arc::new(Remote::load(data)?), networks: Default::default() })
     }
 
     pub fn view(&self) -> Value {
         let node = |p: Peer| json!({ "name": p.name, "fingerprint": p.fingerprint, "address": p.address, "manage": self.remote.granted(&p.fingerprint) });
-        json!({ "fingerprint": self.fingerprint, "listen": self.listen.get(), "nodes": self.peers().into_iter().map(node).collect::<Vec<_>>() })
+        json!({ "fingerprint": self.fingerprint, "listen": self.door.address(), "listening": self.door.view(), "nodes": self.peers().into_iter().map(node).collect::<Vec<_>>() })
     }
 
     pub fn peers(&self) -> Vec<Peer> {
@@ -343,7 +344,7 @@ impl Nodes {
         F: Fn(Peer, Link) -> W + Clone + Send + 'static,
         W: Future<Output = ()> + Send + 'static,
     {
-        let _ = self.listen.set(listener.local_addr()?);
+        self.door.opened(listener.local_addr()?);
         let acceptor = self.acceptor()?;
         let room = Arc::new(tokio::sync::Semaphore::new(256));
         loop {
@@ -353,13 +354,14 @@ impl Nodes {
                 continue;
             };
             let (acceptor, handle, peers) = (acceptor.clone(), handle.clone(), self.peers.clone());
-            let (remote, networks) = (self.remote.clone(), self.networks.clone());
+            let (remote, networks, door) = (self.remote.clone(), self.networks.clone(), self.door.clone());
             tokio::spawn(async move {
                 let _place = place;
                 let _ = tcp.set_nodelay(true);
                 let Ok(Ok(tls)) = tokio::time::timeout(CONNECT, acceptor.accept(tcp)).await else { return };
                 let seen = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| fingerprint(c));
                 let peer = peers.read().unwrap().iter().find(|p| Some(&p.fingerprint) == seen.as_ref()).cloned();
+                if peer.is_some() { door.arrived() }
                 let other = tls.get_ref().1.alpn_protocol().map(|p| if p == PROTOCOL { &remote.attend } else { &*networks }).map(|a| a.get().cloned());
                 if let (Some(peer), Some(attend)) = (peer.clone(), &other) {
                     if let Some(attend) = attend {

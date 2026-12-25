@@ -98,6 +98,8 @@ let onExpired = () => {};
 export const whenExpired = (fn) => { onExpired = fn; };
 let onChange = () => {};
 export const whenChanged = (fn) => { onChange = fn; };
+/** For what was done without a task. */
+export const changed = () => onChange();
 
 /** What a node answers ends up in addresses: a strange id must not lead to another place. */
 function checked(path) {

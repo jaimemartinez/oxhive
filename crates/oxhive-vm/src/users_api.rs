@@ -186,6 +186,8 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/nodes", Node(Viewer)),
     // A paired node can create machines here: as delicate as creating a user.
     ("POST", "/nodes", Need::Users),
+    ("PUT", "/nodes/listen", Need::Users),
+    ("DELETE", "/nodes/listen", Need::Users),
     ("DELETE", "/nodes/{fingerprint}", Need::Users),
     ("PUT", "/nodes/{fingerprint}/manage", Need::Users),
     // The role here is only the ceiling: each node checks what it is asked against its own table.

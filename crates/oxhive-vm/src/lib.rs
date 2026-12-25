@@ -20,6 +20,7 @@ pub mod guard;
 mod ha_api;
 pub mod https_api;
 mod light;
+mod listen;
 mod logs;
 pub mod manager;
 pub mod metrics;

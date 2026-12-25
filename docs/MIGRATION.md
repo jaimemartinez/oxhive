@@ -301,7 +301,7 @@ what was decided; if the machine was started on both, it says so and touches nei
 - Each node has its own key and certificate (`node.pem`). Pairing means entering the fingerprint of the
   other node, on both. There is no authority, and the dates of the certificates are ignored so that
   nothing expires.
-- Everything goes through one port (`--node-listen`), closed by default, with TLS 1.3 (rustls) and a
+- Everything goes through one port, closed until [somebody opens it in the page](NODES.md#letting-other-nodes-in), with TLS 1.3 (rustls) and a
   certificate on both sides. Whoever is not paired does not get past the handshake.
 - There is one connection for the conversation and another for each disk and for the memory, all
   authenticated in the same way. The NBD and migration ports of QEMU only exist on 127.0.0.1, or as

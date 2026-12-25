@@ -76,7 +76,7 @@ enum Cmd {
         #[arg(long, env = "OXHIVE_BACKUP_DIR")]
         backup_dir: Option<PathBuf>,
         /// Address where paired nodes can move machines to this one, or manage it if allowed, for example 0.0.0.0:8445
-        /// (default: machines can leave but not arrive)
+        /// (default: what was chosen in the page, and until then machines can leave but not arrive)
         #[arg(long, env = "OXHIVE_NODE_LISTEN")]
         node_listen: Option<SocketAddr>,
         /// File with the passphrase of the backups, outside their folder. The repository is then
@@ -408,6 +408,8 @@ async fn serve(cli: Cli) -> Result<()> {
             if let Some(address) = node_listen {
                 let l = tokio::net::TcpListener::bind(address).await.with_context(|| format!("could not listen at {address} for other nodes"))?;
                 tokio::spawn(manager.clone().serve_nodes(l, tasks.clone()));
+            } else {
+                manager.reopen_to_nodes(tasks.clone()).await;
             }
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let secure = secure.map(|(addr, certs)| tokio::spawn(tls::serve(addr, certs, app.clone(), stopped.clone())));

@@ -127,6 +127,8 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/moves/{id}/decide", Strict, "vm.migrate_decide", "settle the migration {id} by hand", "settled the migration {id} by hand", &["here"]),
     a("POST", "/https/renew", Normal, "https.renew", "ask for an HTTPS certificate", "asked for an HTTPS certificate", &[]),
     a("POST", "/nodes", Strict, "node.pair", "pair this node with {name}", "paired this node with {name}", &["name", "fingerprint", "address"]),
+    a("PUT", "/nodes/listen", Strict, "node.listen", "let paired nodes reach this one at port {port}", "let paired nodes reach this one at port {port}", &["port"]),
+    a("DELETE", "/nodes/listen", Strict, "node.unlisten", "stop letting other nodes reach this one", "stopped letting other nodes reach this one", &[]),
     a("DELETE", "/nodes/{fingerprint}", Strict, "node.unpair", "unpair node {name}", "unpaired node {name}", &[]),
     a("PUT", "/nodes/{fingerprint}/manage", Strict, "node.manage", "change what node {name} may do here", "changed what node {name} may do here to {role}", &["role"]),
     a("PUT", "/vms/{id}/template", Normal, "vm.template", "change whether machine {vm} is a template", "changed whether machine {vm} is a template", &["active"]),

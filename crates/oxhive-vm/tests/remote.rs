@@ -183,7 +183,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
     let expected = |method: &str, path: &str| match (method, path) {
         // Never, whatever is granted: users, tokens, the company sign-in, pairing, the keys of the backups, updating several nodes and third nodes.
         (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/projects/") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p == "/backups/copy/place" || p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") || p.starts_with("/at/") || p == "/fleet" => "nnn",
-        ("POST", "/nodes") | (_, "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
+        ("POST", "/nodes") | (_, "/nodes/listen" | "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
         (_, "/updates/nodes") => "nnn",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial" | "/backups/{backup}/trial/screen") => "nyy",
         ("GET", "/containers/systems") | (_, "/containers/{id}/copy") => "nny",

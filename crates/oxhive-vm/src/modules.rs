@@ -87,6 +87,11 @@ impl Modules {
         })())
     }
 
+    /// Also while its module is stopped.
+    pub fn in_cluster(&self) -> bool {
+        self.cluster_dir.join("api.addr").exists()
+    }
+
     pub async fn cluster(&self) -> Value {
         match self.cluster_access().await {
             None => json!({ "state": "absent" }),

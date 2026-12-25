@@ -141,7 +141,7 @@ Compare it with the one that the browser shows before accepting it.
 - The certificate is made on the first start, never in the image: two nodes with the same key would be one for whoever took it.
   The same goes for the keys of SSH, the identity of the system (`machine-id`) and that of the node.
 - SSH is installed but off. It is turned on by whoever needs it.
-- The rest (storage, networks, other nodes) is done in the browser.
+- The rest (storage, networks) is done in the browser. Other nodes cannot reach this one until an administrator [lets them in](NODES.md#letting-other-nodes-in) there.
 
 The package listens only on `127.0.0.1` today. The image leaves HTTPS on for the network in the configuration, and nothing without it.
 

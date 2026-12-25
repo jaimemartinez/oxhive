@@ -128,6 +128,7 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/migrate/check", post(check_migration))
         .route("/vms/{id}/migrate/cancel", post(async |State(a): State<App>, Path(id): Path<u32>| a.manager.cancel_migration(id).map(|_| StatusCode::NO_CONTENT)))
         .route("/nodes", get(async |State(a): State<App>| Json(a.manager.nodes_view())).post(pair))
+        .route("/nodes/listen", put(crate::listen::open).delete(crate::listen::close))
         .route("/nodes/{fingerprint}", delete(unpair))
         .route("/nodes/{fingerprint}/manage", put(remote::grant))
         .route("/fleet", get(remote::fleet))
