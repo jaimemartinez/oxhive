@@ -1,0 +1,28 @@
+diff --git a/crates/oxhive-backup/src/repo.rs b/crates/oxhive-backup/src/repo.rs
+index bf370b32..d350995b 100644
+--- a/crates/oxhive-backup/src/repo.rs
++++ b/crates/oxhive-backup/src/repo.rs
+@@ -974,8 +974,8 @@ impl Repo {
+ pub(crate) struct Writer<'a> {
+     pub repo: &'a Repo,
+     pub known: HashSet<Id>,
+-    /// For copies: `known` was compared with the files that exist, and the remains of a previous
+-    /// attempt are used if they read back well.
++    /// For copies: `known` was compared with the files that exist. What an attempt that failed left in a folder is written
++    /// again even if it reads back well: after an error the system can show what the drive never got, and say yes to the next sync.
+     pub listed: bool,
+     pub new: Vec<String>,
+     pub batch: u64,
+@@ -999,12 +999,6 @@ impl Writer<'_> {
+         if self.has(&id)? {
+             return Ok(id);
+         }
+-        // Far away they arrive whole or not at all.
+-        if self.listed && !self.repo.far() && self.repo.load(&id).is_ok() {
+-            self.new.push(name);
+-            self.known.insert(id);
+-            return Ok(id);
+-        }
+         let packed = lz4_flex::block::compress(data);
+         let (kind, body) = if packed.len() < data.len() { (LZ4, &packed[..]) } else { (RAW, data) };
+         let mut body = [&[kind], body].concat();

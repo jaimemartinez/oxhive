@@ -42,8 +42,9 @@ Chunks full of zeros are not stored. The list of chunks of each disk is stored a
   [PROTECTION.md](../../docs/PROTECTION.md#only-what-changed).
 - **A backup exists only when it is whole.** Its record is written after everything it needs
   has been fsynced. After a power cut there are leftovers, never a half backup.
-- **Leftovers are not trusted.** Only chunks used by finished backups are reused. A copy also
-  uses those of its previous attempt, after reading and checking each one.
+- **Leftovers are not trusted.** Only chunks used by finished backups are reused. The rest is written
+  again even if it reads back well: after an error of the drive the system can show what never got to
+  it. Far away, a copy also uses those of its previous attempt.
 - **Verifying means reading.** Every chunk is read, decompressed and checked. A damaged one is
   set aside, so the next backup with the same data stores it again and repairs the old ones.
 - **A protected backup is not deleted before its date**, by anyone who goes through this library
