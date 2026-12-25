@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::access::{self, Given, GroupOfPeople, Permission, Tagged, What};
+use crate::manager::write_atomic;
 use crate::projects::ProjectLimits;
 use serde::Deserialize;
 use std::io::ErrorKind;
@@ -63,10 +64,7 @@ pub struct PersonChange {
 /// themselves, and the last administrator, are in another one.
 pub(super) fn load(file: &Path, users: &Users) -> Option<Table> {
     let read = match std::fs::read(file) {
-        Ok(b) => serde_json::from_slice::<Table>(&b).map_err(|e| e.to_string()).map(|mut t| {
-            later::add(&mut t, file, &b);
-            t
-        }),
+        Ok(b) => serde_json::from_slice::<Table>(&b).map_err(|e| e.to_string()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Table::default()),
         Err(e) => Err(e.to_string()),
     };
@@ -99,7 +97,7 @@ impl State {
         let mut next = self.table.clone().ok_or_else(|| Error::conflict("access.json, with the groups and roles, is damaged: repair it or bring it back from a copy, and restart"))?;
         let out = f(&mut next, &self.users)?;
         if Some(&next) != self.table.as_ref() {
-            later::save(file, &next)?;
+            write_atomic(file, &serde_json::to_vec_pretty(&next)?)?;
             self.table = Some(next);
             self.devices.changed.notify_one();
         }
@@ -146,14 +144,9 @@ impl Auth {
         let Some(t) = &s.table else { return Ok(json!({ "damaged": true })) };
         let tags = t.tags.iter().map(|(tag, l)| json!({ "tag": tag, "machines": l, "waiting": tagged.get(tag).map(|now| now - l).unwrap_or_default() }));
         Ok(json!({
-            "damaged": false, "lost": later::in_words(&t.apart.lost), "lost_unread": t.apart.damaged, "roles": t.roles_view(), "groups": t.groups, "people": t.people, "projects": t.projects, "tags": tags.collect::<Vec<_>>(),
+            "damaged": false, "roles": t.roles_view(), "groups": t.groups, "people": t.people, "projects": t.projects, "tags": tags.collect::<Vec<_>>(),
             "permissions": access::CATALOGUE.iter().map(|a| json!({ "id": a.permission, "of": a.of, "text": a.text, "least": a.least })).collect::<Vec<_>>(),
         }))
-    }
-
-    /// The roles that would give less in a version that understands these words, and what.
-    pub fn unknown_to(&self, words: &[String]) -> Value {
-        self.state().table.as_ref().map(|t| later::in_words(&later::unknown_to(t, words))).unwrap_or_else(|| json!([]))
     }
 
     /// Who gains and who loses what. Nothing changes.

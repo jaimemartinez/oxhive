@@ -6,7 +6,7 @@ import { off, onLinux } from "./steps.js";
 
 const UNDER_WAY = ["installing", "restarting", "undoing", "returning"];
 const STEP = { waiting: ["stopped", "Waiting"], running: ["busy", "Under way"], ok: ["running", "Done"], failed: ["failed", "Failed"] };
-const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
+const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-store": "Replicated disks", "oxhive-volumes": "Volumes" };
 
 /** The reasons begin with the name of a module, which a person knows by another one. */
 const said = (w) => (w ?? "").replace(/^[a-z-]+(?= )/, (m) => NAMES[m] ?? m);
@@ -104,13 +104,7 @@ export function updatesPage(N) {
     return [h("p", {}, `Version ${version} would not read ${u.machines.length === 1 ? "this machine" : "these machines"}, because of settings that are newer than it. What runs goes on running, but it could not be changed, started or backed up there until a newer version is back:`),
       h("ul", {}, u.machines.map((m) => h("li", {}, `${m.name} (${m.id})`)))];
   }
-  /** What the roles would not give there. */
-  function less(version, u) {
-    if (!u?.roles?.length) return null;
-    return [h("p", {}, `Version ${version} does not know something that these roles give, so nobody would have it there. The rest of each role stays. It comes back with a newer version, if no group, role or tag that gives access is changed meanwhile:`),
-      h("ul", {}, u.roles.map((r) => h("li", {}, `${r.role}: ${r.permissions.join("; ")}`)))];
-  }
-  const back = (d) => openDialog(`Return to ${d.previous.version}`, [lost(d.previous.version, N.updates.unread_by_previous), less(d.previous.version, N.updates.unread_by_previous), h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`)].flat(), "Return", begin("back", { version: d.previous.version }));
+  const back = (d) => openDialog(`Return to ${d.previous.version}`, [lost(d.previous.version, N.updates.unread_by_previous), h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`)].flat(), "Return", begin("back", { version: d.previous.version }));
 
   function result(j) {
     const to = j.to?.version, from = j.from?.version;

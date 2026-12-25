@@ -6,7 +6,7 @@ import { can } from "./users.js";
 import { meter } from "./widgets.js";
 
 export function putBack(b, vm) {
-  const off = vm.status === "stopped";
+  const off = vm.status === "stopped", apart = vm.disks.some((d) => vm.home.storage.some((l) => l.several && l.name === d.place?.location));
   const all = h("input", { type: "radio", name: "what", value: "all", checked: true }), some = h("input", { type: "radio", name: "what", value: "some" });
   const disks = vm.disks.map((d, i) => h("label", { class: "check" }, h("input", { type: "checkbox", name: "disk", value: diskNumber(vm, i), onchange: () => { some.checked = true; } }), h("span", {}, `Disk ${diskNumber(vm, i)}, ${d.size_gib} GiB`)));
   openDialog(`Restore over ${vm.settings.name}`, [
@@ -15,7 +15,7 @@ export function putBack(b, vm) {
     h("fieldset", {}, h("legend", { class: "sr" }, "What to restore"),
       h("label", { class: "check" }, all, h("span", {}, "All its disks")),
       vm.disks.length > 1 && h("label", { class: "check" }, some, h("span", {}, "Only these disks")), vm.disks.length > 1 && disks),
-    h("label", { class: "check" }, h("input", { type: "checkbox", name: "start" }), h("span", {}, "Start it now, in seconds", h("small", {}, "It runs from the backup while its disks arrive."))),
+    h("label", { class: "check" }, h("input", { type: "checkbox", name: "start", disabled: apart }), h("span", {}, "Start it now, in seconds", h("small", {}, apart ? "Not with disks that are kept in several nodes: start it when the restore ends." : "It runs from the backup while its disks arrive."))),
     h("p", {}, "What it has now is not deleted: it is set aside until you say whether the restored machine is good or you go back. Until then both take up space."),
   ], "Restore", async (f) => {
     if (!off) throw new Error("Shut the machine down first");

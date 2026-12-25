@@ -186,9 +186,6 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/trim", Vm(Operator)),
     ("POST", "/vms/{id}/clone", FromVm(Administrator)),
     ("POST", "/vms/{id}/clone/cancel", Vm(Administrator)),
-    // They are of the node, whoever has the machine.
-    ("GET", "/vms/{id}/folders", FromVm(Administrator)),
-    ("PUT", "/vms/{id}/folders", FromVm(Administrator)),
     // It creates a machine on another node and deletes this one.
     ("POST", "/vms/{id}/migrate", FromVm(Administrator)),
     ("POST", "/vms/{id}/migrate/check", FromVm(Administrator)),
@@ -229,12 +226,12 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/storage", Need::Some(Viewer)),
     ("POST", "/storage", Node(Administrator)),
     ("GET", "/storage/pools", Node(Administrator)),
+    ("GET", "/storage/replicated", Node(Viewer)),
+    ("POST", "/storage/replicated", Node(Administrator)),
+    ("DELETE", "/storage/replicated/{name}", Node(Administrator)),
+    ("DELETE", "/storage/replicated/{name}/disks/{volume}", Node(Administrator)),
+    ("POST", "/storage/replicated/{name}/disks/{volume}/go-on", Node(Administrator)),
     ("DELETE", "/storage/{name}", Node(Administrator)),
-    ("PUT", "/storage/{name}/safe-writes", Node(Administrator)),
-    ("GET", "/shares", Node(Administrator)),
-    ("POST", "/shares", Node(Administrator)),
-    ("POST", "/shares/examine", Node(Administrator)),
-    ("DELETE", "/shares/{name}", Node(Administrator)),
     ("DELETE", "/storage/{name}/unused/{volume}", Node(Administrator)),
     ("GET", "/vms/{id}/snapshots", Vm(Viewer)),
     ("GET", "/snapshot-rule", Need::Some(Viewer)),
@@ -367,23 +364,6 @@ tokio::task_local! {
 /// Who makes the current request. Only inside the routes behind `authorize`.
 pub fn me() -> Arc<Identity> {
     ME.with(Arc::clone)
-}
-
-/// The same, or nobody: what the node does by itself.
-pub(crate) fn asking() -> Option<Arc<Identity>> {
-    ME.try_with(Arc::clone).ok()
-}
-
-/// Whoever asks now goes on being who asks inside `work`, wherever it runs.
-pub(crate) fn still_asking<F: Future>(work: F) -> impl Future<Output = F::Output> {
-    as_whoever(asking(), work)
-}
-
-pub(crate) async fn as_whoever<F: Future>(who: Option<Arc<Identity>>, work: F) -> F::Output {
-    match who {
-        Some(who) => ME.scope(who, work).await,
-        None => work.await,
-    }
 }
 
 /// Only the cookie of its kind counts: one set without encryption could come from anybody on the
@@ -536,6 +516,8 @@ pub(crate) fn check_resources(before: Option<Resources>, after: &mut Settings) -
 }
 
 pub(crate) fn check_location(location: Option<&str>) -> Result<()> {
+    // How many copies there are is of the disk, not of the location.
+    let location = location.map(|l| l.split_once(':').map_or(l, |(name, _)| name));
     if me().access.may(StorageUse, What::Location(location)) {
         return Ok(());
     }
@@ -650,7 +632,14 @@ pub async fn storage(State(app): State<App>) -> Json<Vec<Value>> {
         return Json(all);
     }
     let mine = |s: &Value| me().access.told(StorageUse, What::Location(s["name"].as_str()));
-    Json(all.into_iter().filter(mine).map(|s| json!({ "name": s["name"], "ready": s["ready"] })).collect())
+    Json(all.into_iter().filter(mine).map(|s| {
+        let mut v = json!({ "name": s["name"], "ready": s["ready"] });
+        // Of one kept in several nodes, how safe it is and how a disk can be kept there, but not in which nodes.
+        if s["several"].is_object() {
+            v["several"] = json!({ "health": s["several"]["health"], "choices": s["several"]["choices"] });
+        }
+        v
+    }).collect())
 }
 
 pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
@@ -910,10 +899,8 @@ mod tests {
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("folders_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
-        routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("vpn_api.rs"), "pub fn bridge()", "\n}"));

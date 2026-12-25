@@ -15,7 +15,7 @@ fn vm(status: &str) -> Vm {
 
 fn feed(vms: Vec<Vm>) -> Feed {
     let node = Node { hostname: Some("hive1".into()), version: "1".into(), uptime: 5, cores: 4, cpu_percent: 50.0, memory_total: 8 * GIB, memory_used: GIB };
-    let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB, problem: None }];
+    let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB, problem: None, copies: None }];
     Feed { node, stores, vms, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None }
 }
 
@@ -333,7 +333,7 @@ fn disk_space() {
 #[test]
 fn storage_locations() {
     let mut l = Lab::new(vec![]);
-    l.feed().stores.push(Store { name: "location-nas".into(), total: 0, free: 0, problem: Some("Location nas does not answer".into()) });
+    l.feed().stores.push(Store { name: "location-nas".into(), total: 0, free: 0, problem: Some("Location nas does not answer".into()), copies: None });
     l.pass(600);
     assert_eq!(l.firing(), ["disk_space:location-nas"], "without its figures there is still an alert");
     let s = l.feed().stores.last_mut().unwrap();
@@ -343,6 +343,33 @@ fn storage_locations() {
     l.feed().stores.last_mut().unwrap().free = 5 * GIB;
     l.pass(600);
     assert_eq!(l.firing(), ["disk_space:location-nas"]);
+}
+
+#[test]
+fn disks_kept_in_several_nodes() {
+    let mut l = Lab::new(vec![]);
+    let store = |copies: &str| Store { name: "location-safe".into(), total: 100 * GIB, free: 50 * GIB, problem: None, copies: Some(copies.into()) };
+    l.feed().stores.push(store("complete"));
+    l.pass(600);
+    let set = |l: &mut Lab, copies: &str| *l.feed().stores.last_mut().unwrap() = store(copies);
+    for quiet in ["rebuilding", "unknown"] {
+        set(&mut l, quiet);
+        l.pass(600);
+        assert!(l.firing().is_empty(), "{quiet}");
+    }
+    // Before the repair begins, which may be two minutes later.
+    set(&mut l, "at_risk");
+    l.pass(90);
+    assert_eq!(l.firing(), ["copies_at_risk:location-safe"]);
+    set(&mut l, "rebuilding");
+    l.pass(600);
+    assert_eq!(l.firing(), ["copies_at_risk:location-safe"], "it does not have all of them yet");
+    set(&mut l, "stopped");
+    l.pass(60);
+    assert!(l.firing().contains(&"copies_stopped:location-safe".into()), "worse is told again");
+    set(&mut l, "complete");
+    l.pass(120);
+    assert!(l.firing().is_empty());
 }
 
 #[test]

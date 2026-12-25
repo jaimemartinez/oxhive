@@ -187,6 +187,8 @@ pub struct Drive {
     pub path: PathBuf,
     /// Past the cache of the host, if everything it consists of allows it.
     pub direct: bool,
+    /// Name under which it has to ask for a replicated one.
+    pub session: Option<String>,
     /// The disks of templates that it was made from.
     pub bases: Vec<PathBuf>,
     /// Where to read what it does not have yet, as an option of `-blockdev`.
@@ -404,7 +406,8 @@ pub fn disk_drive(vm: &Vm, position: usize, drive: &Drive) -> String {
     // On any error the machine is paused with the request pending, instead of telling a guest
     // that would go on with a damaged file system. The reasons are in docs/STORAGE.md.
     let behind = drive.behind.as_ref().map(|b| format!(",backing={}", b["node-name"].as_str().unwrap_or_default())).unwrap_or_default();
-    format!("{},file={}{behind}", drive_options(vm, position, drive.direct), esc(&drive.path))
+    let file = if oxhive_store::api::is_disk(&drive.path) { crate::manager::file_options(&drive.path, drive.session.as_deref()) } else { format!("file={}", esc(&drive.path)) };
+    format!("{},{file}{behind}", drive_options(vm, position, drive.direct))
 }
 
 fn drive_options(vm: &Vm, position: usize, direct: bool) -> String {
@@ -543,11 +546,49 @@ pub fn keep_stdio_private() {
     }
 }
 
+/// How `qemu-img create` calls a replicated disk.
+const NBD: &str = "nbd+unix:///?socket=";
+
+/// A qcow2 image as options.
+pub fn image_options(path: &Path) -> String {
+    format!("driver=qcow2,{}", crate::manager::file_options(path, None))
+}
+
+/// The arguments of `qemu-img` when some path may be of a replicated disk, which is not a file.
+pub fn image_args(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Vec<std::ffi::OsString> {
+    let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let replicated = |a: &std::ffi::OsString| oxhive_store::api::is_disk(Path::new(a));
+    if !args.iter().any(replicated) {
+        return args;
+    }
+    if args[0] == "create" {
+        let name = |p: std::ffi::OsString| -> String { p.to_string_lossy().bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect() };
+        return args.into_iter().map(|a| if replicated(&a) { format!("{NBD}{}", name(a)).into() } else { a }).collect();
+    }
+    let mut out = vec![args[0].clone(), "--image-opts".into()];
+    // What convert creates is a file with a name, whatever the others are.
+    let creates = args[0] == "convert" && !args.iter().any(|a| a == "-n");
+    let mut rest = args.into_iter().skip(1);
+    while let Some(a) = rest.next() {
+        if a == "-f" {
+            rest.next();
+        } else if Path::new(&a).is_absolute() && !(creates && rest.len() == 0) {
+            out.push(image_options(Path::new(&a)).into());
+        } else {
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// The paths of images may be given as they are.
 pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = S>) -> Result<String> {
-    let args: Vec<S> = args.into_iter().collect();
+    let args = image_args(args);
+    // Creating a replicated disk needs a connection that nobody can open for it, and reads nothing.
+    let confine = if args.iter().any(|a| a.to_string_lossy().starts_with(NBD)) { crate::confine::Mode::Off } else { tools.confine };
     // The launcher creates it, because qemu-img cannot; if it fails, nothing must be left of it.
     let (reach, new) = reach::image_tool(&tools.templates, &args).await?;
-    let mut cmd = Program::new(&tools.img, tools.confine, reach);
+    let mut cmd = Program::new(&tools.img, confine, reach);
     cmd.args(args).kill_on_drop(true);
     let out = cmd.output().await.context("could not run qemu-img");
     if !out.as_ref().is_ok_and(|o| o.status.success()) {
@@ -564,6 +605,19 @@ pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = 
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn replicated_disks_have_their_own_names() {
+        let disk = "/a b/store/disks/p1/00000000004d.nbd";
+        let args = |a: &[&str]| image_args(a).into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>().join(" ");
+        let opts = "driver=qcow2,file.driver=nbd,file.reconnect-delay=300,file.server.path=/a b/store/disks/p1/00000000004d.nbd,file.server.type=unix";
+        assert_eq!(args(&["create", "-f", "qcow2", disk, "9"]), "create -f qcow2 nbd+unix:///?socket=/a%20b/store/disks/p1/00000000004d.nbd 9");
+        assert_eq!(args(&["resize", "-q", "-f", "qcow2", disk, "9G"]), format!("resize --image-opts -q {opts} 9G"));
+        assert_eq!(args(&["convert", "-O", "raw", disk, "/x.raw"]), format!("convert --image-opts -O raw {opts} /x.raw"));
+        assert_eq!(args(&["compare", "/x.qcow2", disk]), format!("compare --image-opts driver=qcow2,file.driver=file,file.filename=/x.qcow2 {opts}"));
+        assert_eq!(args(&["info", "-f", "qcow2", "/x.qcow2"]), "info -f qcow2 /x.qcow2");
+    }
+
     fn vm(json: &str) -> Vm {
         serde_json::from_str(json).unwrap()
     }
@@ -573,7 +627,7 @@ mod tests {
         let vm = vm(r#"{"id":258,"disks":[{"size_gib":4},{"size_gib":1,"bus":"sata"}],"settings":{
             "name":"a","cores":3,"memory_mib":512,"iso":"x.iso","boot":"cdrom",
             "network":{"mode":"user","forwards":[{"host":2222,"guest":22}]}}}"#);
-        let drives = ["a,b/0", "c/1"].map(|p| Drive { path: p.into(), direct: p == "c/1", bases: vec![], behind: None });
+        let drives = ["a,b/0", "c/1"].map(|p| Drive { path: p.into(), direct: p == "c/1", session: None, bases: vec![], behind: None });
         let args = build_args(&vm, Path::new("x"), &drives, Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None);
         let s = args.join(" ");
         assert!(s.contains("-smp 3 -m 512M"));
@@ -767,7 +821,7 @@ mod tests {
         let mut vm = vm(r#"{"id":100,"disks":[{"size_gib":1},{"size_gib":1,"number":4}],"seats":{"disks":{"0":{"fixed":3},"4":{"port":2}},"cards":{"0":{"port":0}}},"settings":{"name":"a","cores":1,"memory_mib":64,
             "networks":[{"slot":0,"mode":"user"},{"slot":1,"mode":"user"}]}}"#);
         let args = |vm: &Vm| {
-            let drives = ["a", "b"].map(|p| Drive { path: p.into(), direct: false, bases: vec![], behind: None });
+            let drives = ["a", "b"].map(|p| Drive { path: p.into(), direct: false, session: None, bases: vec![], behind: None });
             build_args(vm, Path::new("d"), &drives, Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ")
         };
         assert!(!args(&vm).contains("pcie-root-port") && !args(&vm).contains("ide-cd"), "one started before stays the same");

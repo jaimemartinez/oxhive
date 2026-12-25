@@ -131,7 +131,15 @@ async fn its_answers_reach_the_browser() {
     let addr = serve(advice::router(service.clone(), &own)).await;
     std::fs::write(dir.join("api.addr"), addr.to_string()).unwrap();
     assert_eq!(n.ask("GET", "/advice", Value::Null).await.1["data"]["at"], Value::Null, "nothing was read yet");
-    // The size of the node is known before it is measured for the first time, so it already has an answer.
+    service.round().await;
+    let v = n.ask("GET", "/advice", Value::Null).await.1;
+    assert!(v["data"]["problems"][0].as_str().unwrap().contains("not measured itself yet") && v["data"]["at"].is_null(), "{v}");
+    let monitor = tokio::spawn(n.manager.clone().monitor());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while n.ask("GET", "/node", Value::Null).await.1["memory_total"] == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
     service.round().await;
     let v = n.ask("GET", "/advice", Value::Null).await.1;
     assert_eq!((&v["state"], &v["data"]["problems"], &v["data"]["advice"]), (&json!("ok"), &json!([]), &json!([])), "{v}");
@@ -161,6 +169,7 @@ async fn its_answers_reach_the_browser() {
     std::fs::write(dir.join("api.addr"), "127.0.0.1:1").unwrap();
     assert_eq!(n.ask("GET", "/advice", Value::Null).await.1["state"], "absent");
     assert_eq!(n.ask("GET", "/vms", Value::Null).await.0, 200);
+    monitor.abort();
     n.manager.disconnect().await;
     std::fs::remove_dir_all(&n.data).unwrap();
 }

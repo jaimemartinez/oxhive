@@ -51,7 +51,7 @@ const here = (test) => (N) => !N.base && test();
 export const PAGES = [
   { path: "/", label: "Overview", icon: "list", group: 0, needs: here(anyone), fleet: true, make: () => overviewPage(), find: "home start machines problems" },
 
-  { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space",
+  { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space replicated copies nodes",
     acts: (N) => acts("storage-manage", { label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
   { path: "/drives", label: "Drives", under: "/storage", needs: all, make: drivesPage, sign: driveSigns, load: loadDrives, every: 120, find: "smart nvme ssd hard disk health failing temperature" },
   { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, find: "firewall vlan bridge rules groups switch" },

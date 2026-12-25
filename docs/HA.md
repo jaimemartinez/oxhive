@@ -12,7 +12,7 @@ page *Availability* before anything else, with its reason:
 
 | Situation | What happens |
 |---|---|
-| All its disks are in a location that another node sees now | It starts there |
+| All its disks are in a location that another node sees now, or [kept on several nodes](REPLICATED.md) with enough of them left | It starts there |
 | Any of its disks is in the data folder of its node, on a volume of LVM or ZFS, or depends on a template | It is not started anywhere else. It says so from the first day, not on the day of the failure |
 | It has a TPM | The same: if its node dies, nobody else has its keys. It can only be started again where it is. It can be [moved](MIGRATION.md#machines-with-a-tpm) by hand, off or running |
 | The machine stops by itself and its node is fine | It starts again on the same node, wherever its disks are |
@@ -48,15 +48,7 @@ changed them since they were read.
 - **Lease of a node** (`ha-node-2`): renewed only while its VM manager answers. When it stops being
   renewed, the node is considered gone.
 - **Lease of the coordinator**: one node decides where machines go. It is only there to avoid useless
-  work: with two coordinators, the records would still allow only one decision. It decides nothing until
-  it has read all that was written before it got the lease: a node that has just come back would take the
-  others for gone. If it does not manage to, or later stops seeing its own renewals in what it reads, it
-  lets the lease lapse and another node takes it. What a node is given and does not begin with in 100 s,
-  although it renews its lease, goes to another: its disk may hang, and then it reads nothing new. A slow
-  start is not cut short, because the lease of the machine is held meanwhile. A node that reads nothing for
-  15 s goes on with the machines that run on it and lets the leases of the others lapse, so one that stops
-  there starts on another node some 40 s after its last renewal. It says so to the others with a lease of
-  its own (`ha-deaf-2`), and is given nothing while it lasts.
+  work: with two coordinators, the records would still allow only one decision.
 
 Each running protected machine has a **deadline** that its host enforces: if nobody extends it, the
 machine is killed, even if the VM manager and this module are dead. This is what makes it possible
@@ -150,8 +142,6 @@ pending writes, and when it is resumed nobody knows whether another copy has alr
 | The host dies | | After 22 s, those of its machines that can start elsewhere do so |
 | The network is cut | Protected machines killed at 17 s; the others go on | The majority starts them after 22 s |
 | The network comes back | It sees that they belong to others. Nothing comes back by itself | It is given nothing until it has been present for 60 s, doubled each time it has disappeared in the last hour |
-| The leader takes the node for gone, but the lease of a machine never ended | If no other node has begun to start it, it goes on running and the node takes it back in the record. If one has, or the node still has no lease of its own, it is shut down there | The node it was given to cannot start it without that lease |
-| It is to be shut down to start on another node, and before that the other node says that it cannot, or stops answering | It goes on running where it is, and *Availability* gives the reason | It starts nothing |
 | `oxhive-ha` dies | They go on. If it is back in less than about 15 s, it continues with the same epochs | Otherwise, as if the node were gone |
 | `oxhive-cluster` dies on one node | As with `oxhive-ha` | The same |
 | The VM manager dies | The same: without it nobody can extend deadlines | The same |
@@ -276,6 +266,9 @@ over what another one wrote: the highest counts, and a node that wakes up late w
 nobody reads any more. It is written before the machine is armed, and brought up to date when
 something changes: up to 5 seconds of changes of UEFI variables may be lost.
 
+If its disks are [kept on several nodes](REPLICATED.md) there is no folder. Then more than half of the nodes of the location keep
+that configuration, with its epoch, and a node reads it by asking more than half: the highest counts too.
+
 When a node that lost a machine sees there a higher epoch of another, it removes its own old
 description of it, without touching the disks. Until it can read it, it lets nobody start that machine
 or change anything of it.
@@ -308,6 +301,9 @@ that had to start it and once for the third. Now it has not happened in 60. A te
 nodes know at that moment fails 59 times of 60 without this, and never with it.
 
 ### Two nodes with the same disk
+
+For disks [kept on several nodes](REPLICATED.md#starting-on-another-node) the second barrier does not depend on any lock: the start writes
+its epoch in the copies, which refuse anyone with an older one. What follows is about network drives.
 
 What keeps two copies apart is the deadline. **The lock that QEMU puts on its images is only a second
 barrier**, and how much it is worth depends on where they are:

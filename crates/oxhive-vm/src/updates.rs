@@ -69,7 +69,7 @@ async fn status(State(app): State<App>) -> Json<Value> {
 
 /// `known` is false if that version does not say what it understands: then nothing can be said.
 fn not_read_by(app: &App, version: &Release) -> Value {
-    json!({ "known": !version.machines.is_empty(), "machines": if version.machines.is_empty() { vec![] } else { app.manager.too_new_for(&version.machines) }, "roles": app.auth.unknown_to(&version.machines) })
+    json!({ "known": !version.machines.is_empty(), "machines": if version.machines.is_empty() { vec![] } else { app.manager.too_new_for(&version.machines) } })
 }
 
 #[derive(Deserialize)]

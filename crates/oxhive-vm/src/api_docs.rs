@@ -38,6 +38,8 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /metrics", "What is known now of the node and the machines, in the text format of Prometheus"),
     ("GET /networks/shared", "The networks that span several nodes, and how this one is connected to the others"),
     ("GET /storage/pools", "The LVM and ZFS pools that the administrator of the node allows, for a new location"),
+    ("POST /storage/replicated/{name}/disks/{volume}/go-on", "Uses again a disk that stopped because one node holds newer data that the others have forgotten. What only that node has is given up"),
+    ("GET /storage/replicated", "The locations kept in several nodes: how each node and each disk is, in words, and what is left of a rebuild"),
     ("GET /node/metrics", "The use of the node over a time: average and highest of each point, null if it was not measured"),
     ("GET /vms/{id}/metrics", "The use of the machine over a time: average and highest of each point, null if it was not measured"),
     ("GET /openapi.json", "This API, described in OpenAPI 3.1"),
@@ -82,14 +84,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("POST /vms/{id}/migrate/check", "Whether the machine could move to another node, and what is against it"),
     ("GET /nodes", "The paired nodes and the migrations"),
     ("GET /fleet", "What is known now of the paired nodes, without waiting for them"),
-    ("GET /vms/{id}/folders", "The folders that this node shares, those that the machine wants, and what is missing"),
-    ("PUT /vms/{id}/folders", "Give the machine these folders of the node, and no other. If it is running, from its next start"),
     ("GET /imports", "The images that were uploaded to import, and those being converted"),
-    ("GET /shares", "The network drives that the node keeps connected, without asking their servers. `user` is the number of the user that writes there"),
-    ("POST /shares", "Connect a network drive, NFS 4, SMB 3, iSCSI or NVMe over TCP, and make it a storage location with that name. For one that is there, it changes its user and password. The password is never answered"),
-    ("POST /shares/examine", "What is in an iSCSI or NVMe drive, without changing it: `nothing`, `ours` (with the `node` that did not leave it well) or `other`. To erase it, its `seal` has to be given back"),
-    ("DELETE /shares/{name}", "Forget the location, if no machine has disks there, and disconnect its drive. What is in it stays. `force` leaves behind a server that is gone"),
-    ("PUT /storage/{name}/safe-writes", "What a person knows of a network drive: whether its server confirms a write only when it is on its drive (`yes`, `no`, `unknown`)"),
     ("GET /storage", "The storage locations, with their space. Only their names for whoever sees some machines"),
     ("GET /backups", "The backups and how they are made"),
     ("GET /backups/{backup}/files", "The file systems in the disks of a backup, and what is wrong with each one"),
@@ -145,7 +140,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Backups", &["/backups"]),
     ("Other sites", &["/sites", "/plans"]),
     ("Images", &["/isos", "/imports", "/downloads"]),
-    ("Storage and networks", &["/storage", "/shares", "/networks"]),
+    ("Storage and networks", &["/storage", "/networks"]),
     ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
     ("Capacity and costs", &["/advice"]),
@@ -373,8 +368,8 @@ impl Code {
     /// The routes behind `authorize`, with what their handlers take and answer.
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
-        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("folders_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"),
+            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {

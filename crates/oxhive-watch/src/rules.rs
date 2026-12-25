@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub enum Rule {
     VmStopped,
     DiskSpace,
+    CopiesAtRisk,
+    CopiesStopped,
     Backup,
     BackupStore,
     Attack,
@@ -38,12 +40,14 @@ pub struct Spec {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 13] = [Rule::VmStopped, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::Audit, Rule::DriveFailing, Rule::DriveWorn, Rule::NoData];
+    pub const ALL: [Rule; 15] = [Rule::VmStopped, Rule::DiskSpace, Rule::CopiesAtRisk, Rule::CopiesStopped, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::Audit, Rule::DriveFailing, Rule::DriveWorn, Rule::NoData];
 
     pub fn spec(self) -> Spec {
         let (name, label, critical, hold, clear) = match self {
             Rule::VmStopped => ("vm_stopped", "Machine stopped without being asked to", true, 30, 30),
             Rule::DiskSpace => ("disk_space", "Disk space running out", true, 300, 600),
+            Rule::CopiesAtRisk => ("copies_at_risk", "Disks without all their copies", true, 60, 60),
+            Rule::CopiesStopped => ("copies_stopped", "Disks stopped for lack of nodes", true, 30, 60),
             Rule::Backup => ("backup", "Backup missing or damaged", false, 60, 60),
             Rule::BackupStore => ("backup_store", "Backups cannot be read", false, 600, 60),
             Rule::Attack => ("attack", "Backups look like an attack", true, 0, 60),
@@ -188,6 +192,7 @@ pub fn evaluate(cfg: &Rules, m: &mut Memory, supervised: bool, obs: &Observation
         }
         machines(&mut f, m, obs.at, feed);
         space(&mut f, cfg, m, obs.at, feed, active);
+        copies(&mut f, feed);
         backups(&mut f, m, obs.at, feed);
         drives(&mut f, feed);
         if let Some(a) = &feed.audit {
@@ -298,6 +303,26 @@ fn space(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed, a
             detail += " A machine that cannot write is paused.";
             f.problems.push(Problem { rule: Rule::DiskSpace, subject: s.name.clone(), title: format!("The drive of {of} is running out of space"), detail, acceptable: false });
         }
+    }
+}
+
+/// The locations kept in several nodes. Two rules, for the same reason as the drives.
+fn copies(f: &mut Findings, feed: &Feed) {
+    f.known.extend([Rule::CopiesAtRisk, Rule::CopiesStopped]);
+    for s in &feed.stores {
+        let Some(health) = &s.copies else { continue };
+        let of = s.name.strip_prefix("location-").unwrap_or(&s.name);
+        let (rule, title, detail) = match health.as_str() {
+            "at_risk" => (Rule::CopiesAtRisk, format!("Disks in {of} do not have all their copies"), "They work, but if another node fails now they stop or are lost. They are completed by themselves when the node that is missing comes back or is replaced."),
+            "stopped" => (Rule::CopiesStopped, format!("Disks in {of} are stopped"), "Their machines wait. The page of storage says what each disk needs."),
+            "complete" if s.problem.is_none() => continue,
+            // Getting better is not being well.
+            _ => {
+                f.unknown.extend([key(Rule::CopiesAtRisk, &s.name), key(Rule::CopiesStopped, &s.name)]);
+                continue;
+            }
+        };
+        f.problems.push(Problem { rule, subject: s.name.clone(), title, detail: detail.into(), acceptable: false });
     }
 }
 
