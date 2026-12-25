@@ -1,0 +1,395 @@
+diff --git a/crates/oxhive-cluster/src/api.rs b/crates/oxhive-cluster/src/api.rs
+index 3a2104ee..d8d6506b 100644
+--- a/crates/oxhive-cluster/src/api.rs
++++ b/crates/oxhive-cluster/src/api.rs
+@@ -46,6 +46,12 @@ pub fn routes(node: Arc<Node>, token: String) -> Router {
+     Router::new().route("/healthz", get(async || "ok")).merge(protected).with_state(node)
+ }
+ 
++/// While the node opens its database, which on a busy drive takes long: alive, and nothing more.
++pub fn starting() -> Router {
++    let body = || Json(json!({ "error": "starting", "message": "the node is starting" }));
++    Router::new().route("/healthz", get(async || "ok")).fallback(async move || (StatusCode::SERVICE_UNAVAILABLE, body()))
++}
++
+ async fn require_token(State(token): State<Arc<str>>, r: Request, next: Next) -> Response {
+     let given = r.headers().get(header::AUTHORIZATION).and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
+     if token.is_empty() || !given.is_some_and(|d| bool::from(d.ct_eq(token.as_bytes()))) {
+diff --git a/crates/oxhive-cluster/src/lib.rs b/crates/oxhive-cluster/src/lib.rs
+index 2dbcb39e..8cc58f20 100644
+--- a/crates/oxhive-cluster/src/lib.rs
++++ b/crates/oxhive-cluster/src/lib.rs
+@@ -9,3 +9,4 @@ pub mod noise;
+ pub mod pace;
+ pub mod transport;
+ pub mod clock;
++mod truth;
+diff --git a/crates/oxhive-cluster/src/main.rs b/crates/oxhive-cluster/src/main.rs
+index 2a132ac0..7398b600 100644
+--- a/crates/oxhive-cluster/src/main.rs
++++ b/crates/oxhive-cluster/src/main.rs
+@@ -156,7 +156,13 @@ async fn serve(dir: &Path, api_addr: SocketAddr, listen: Option<String>, supervi
+     let peers = tokio::net::TcpListener::bind(&bind_addr).await.with_context(|| format!("cannot listen on {bind_addr}"))?;
+     let http = tokio::net::TcpListener::bind(api_addr).await.with_context(|| format!("cannot listen on {api_addr}"))?;
+     let transport = Arc::new(NoiseTransport(me.clone()));
++    // The supervisor would take a slow drive for a node that hangs.
++    let http = http.into_std()?;
++    let starting = tokio::spawn(axum::serve(tokio::net::TcpListener::from_std(http.try_clone()?)?, api::starting()).into_future());
+     let node = Node::open(me.clone(), &identity::log_path(dir), transport, Settings::default()).await?;
++    starting.abort();
++    let _ = starting.await;
++    let http = tokio::net::TcpListener::from_std(http)?;
+     let serve_peers = tokio::spawn(noise::serve(peers, node.clone()));
+ 
+     // For `invite`, which runs as a separate process.
+diff --git a/crates/oxhive-cluster/src/node.rs b/crates/oxhive-cluster/src/node.rs
+index 612c45c8..ce761b45 100644
+--- a/crates/oxhive-cluster/src/node.rs
++++ b/crates/oxhive-cluster/src/node.rs
+@@ -173,7 +173,9 @@ pub struct Node {
+ 
+ impl Node {
+     pub async fn open(identity: Arc<Identity>, log: &Path, transport: Arc<dyn Transport>, a: Settings) -> Result<Arc<Self>> {
+-        let (log, machine) = storage::open(log).context("cannot open the cluster log")?;
++        let log = log.to_path_buf();
++        // It may take long on a busy drive.
++        let (log, machine) = tokio::task::spawn_blocking(move || storage::open(&log)).await?.context("cannot open the cluster log")?;
+         let ms = |d: Duration| d.as_millis() as u64;
+         let config = Config {
+             cluster_name: "oxhive".into(),
+diff --git a/crates/oxhive-cluster/src/storage.rs b/crates/oxhive-cluster/src/storage.rs
+index a9325b9b..d3313b88 100644
+--- a/crates/oxhive-cluster/src/storage.rs
++++ b/crates/oxhive-cluster/src/storage.rs
+@@ -4,6 +4,7 @@
+ use crate::model::{Data, Outcome, Types};
+ use crate::clock::{Moment, now};
+ use crate::pace::Pace;
++use crate::truth::{self, Watch};
+ use futures_util::{Stream, StreamExt};
+ use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
+ use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
+@@ -40,9 +41,23 @@ fn write_meta<T: Serialize>(tx: &WriteTransaction, key: &str, value: &T) -> io::
+     Ok(())
+ }
+ 
++/// In this order: what is written when the database is closed is also heard.
++struct Watched {
++    db: Database,
++    watch: Watch,
++}
++
++impl std::ops::Deref for Watched {
++    type Target = Database;
++
++    fn deref(&self) -> &Database {
++        &self.db
++    }
++}
++
+ #[derive(Clone)]
+ struct Disk {
+-    db: Arc<Database>,
++    db: Arc<Watched>,
+     pace: Arc<Pace>,
+ }
+ 
+@@ -59,12 +74,24 @@ where
+             tx.commit().map_err(err)
+         });
+         pace.write_ends(id);
++        if let Err(e) = &r && of_the_drive(e) {
++            db.watch.failed(e);
++        }
+         r
+     })
+     .await
+     .map_err(io::Error::other)?
+ }
+ 
++fn of_the_drive(e: &io::Error) -> bool {
++    matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(redb::Error::Io(_) | redb::Error::PreviousIo))
++}
++
++const DAMAGED: &str = "the cluster database of this node is damaged, and going back further would forget what this node has \
++promised to the others. The running machines go on. If the cluster has other nodes, keep this folder somewhere else and join again with \
++an invite, with another name and another address: the old one stays in the list and counts as a vote that is missing. If this node is alone, \
++only a copy of this folder brings back what the cluster knew. Do not put an old copy back if there are other nodes: it could split the cluster";
++
+ /// Creates the empty database; fails if it already exists.
+ pub fn create(path: &Path) -> io::Result<()> {
+     if path.exists() {
+@@ -79,8 +106,20 @@ pub fn create(path: &Path) -> io::Result<()> {
+ 
+ /// Opens an existing database. Never creates it: a voter that forgets its vote can split the cluster.
+ pub fn open(path: &Path) -> io::Result<(LogStore, StateMachine)> {
+-    let disk = Disk { db: Arc::new(Database::open(path).map_err(err)?), pace: Default::default() };
+-    let machine: OnDisk = read_meta(&disk.db.begin_read().map_err(err)?, MACHINE)?.unwrap_or_default();
++    let watch = truth::check(path)?;
++    // A damaged one may also make redb panic.
++    let read = std::panic::catch_unwind(|| {
++        let db = Database::open(path).map_err(err)?;
++        let machine: OnDisk = read_meta(&db.begin_read().map_err(err)?, MACHINE)?.unwrap_or_default();
++        Ok((db, machine))
++    });
++    let (db, machine) = match read {
++        Ok(Ok(all)) => all,
++        Ok(Err(e)) if of_the_drive(&e) || matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(redb::Error::DatabaseAlreadyOpen)) => return Err(e),
++        Ok(Err(e)) => return Err(io::Error::other(format!("{DAMAGED} ({e})"))),
++        Err(_) => return Err(io::Error::other(DAMAGED)),
++    };
++    let disk = Disk { db: Arc::new(Watched { db, watch }), pace: Default::default() };
+     let mut inner = Inner { disk: machine, seen: HashMap::new() };
+     inner.note_seen();
+     let view = View(Arc::new(Mutex::new(inner)));
+@@ -388,6 +427,46 @@ mod tests {
+         NodeInfo { id: 1, data, key: PublicKey([1; 32]), maintenance: false }
+     }
+ 
++    /// Puts back the pieces of the first copy in the second, except the first one, where it says which commits there are.
++    fn undo(before: &[u8], after: &[u8]) -> Vec<u8> {
++        let mut v = after.to_vec();
++        for at in (4096..v.len()).step_by(4096) {
++            match before.get(at..at + 4096) {
++                Some(old) => v[at..at + 4096].copy_from_slice(old),
++                None => v[at..].fill(0),
++            }
++        }
++        v
++    }
++
++    #[test]
++    fn it_goes_back_to_the_last_one_said_and_no_further() {
++        let d = TempDir::new().unwrap();
++        let (path, copy) = (d.path().join("r"), d.path().join("copy"));
++        create(&path).unwrap();
++        let (log, machine) = open(&path).unwrap();
++        // As a power cut would leave it, with the database open.
++        let mut cuts = vec![];
++        for i in 0..6u64 {
++            let tx = log.disk.db.begin_write().unwrap();
++            write_meta(&tx, VOTE, &i).unwrap();
++            tx.commit().unwrap();
++            cuts.push(std::fs::read(&path).unwrap());
++        }
++        drop((log, machine));
++        let vote = |bytes: &[u8]| {
++            std::fs::write(&copy, bytes).unwrap();
++            let (log, _) = open(&copy)?;
++            read_meta::<u64>(&log.disk.db.begin_read().map_err(err)?, VOTE)
++        };
++        assert_eq!(vote(&cuts[5]).unwrap(), Some(5));
++        // The last one did not reach the drive whole: it was never said.
++        assert_eq!(vote(&undo(&cuts[4], &cuts[5])).unwrap(), Some(4));
++        let e = vote(&undo(&cuts[3], &cuts[5])).unwrap_err().to_string();
++        assert!(e.contains("is damaged") && e.contains("machines go on"), "{e}");
++        assert!(vote(&cuts[5][..4096]).is_err());
++    }
++
+     fn lease(renewed: u64) -> Lease {
+         Lease { vm: "v".into(), node: 1, epoch: 2, renewed, duration_ms: 1000 }
+     }
+diff --git a/crates/oxhive-cluster/src/truth.rs b/crates/oxhive-cluster/src/truth.rs
+new file mode 100644
+index 00000000..a33c5b73
+--- /dev/null
++++ b/crates/oxhive-cluster/src/truth.rs
+@@ -0,0 +1,198 @@
++//! What the drive has, and not what the memory of the system says that it has.
++//!
++//! After an error Linux forgets what it could not write out, goes on showing it to whoever reads, and
++//! says yes to the next one that waits for the drive. A process that opens the database then would answer
++//! for votes and entries that a power cut takes away. So before it is opened, that memory is dropped and
++//! what is read afterwards is compared with a reading that does not go through it.
++//!
++//! Where there is no such reading, what is left is the mark of the last process that heard an error. It is
++//! kept in memory, and so it lasts as long as what it warns of: until the node is started again.
++
++use std::fs::File;
++use std::io;
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++const AGAIN: &str = "Restarting this node cures it. Until then its machines go on running: move them or shut them down first";
++
++/// Stays with the database while it is open, and hears the errors that nobody else tells.
++pub struct Watch {
++    file: File,
++    mark: Option<PathBuf>,
++}
++
++impl Watch {
++    fn new(file: File, folder: Option<PathBuf>) -> io::Result<Self> {
++        let mark = folder.map(|f| Ok::<_, io::Error>(f.join(format!("cluster-drive-error-{}", number(&file)?)))).transpose()?;
++        Ok(Self { file, mark })
++    }
++
++    /// The drive did not keep something that was written.
++    pub fn failed(&self, why: &dyn std::fmt::Display) {
++        eprintln!("The drive of the cluster database gave an error: {why}");
++        if let Some(Err(e)) = self.mark.as_ref().map(std::fs::File::create) {
++            eprintln!("WARNING: it could not be noted for the next start: {e}");
++        }
++    }
++}
++
++impl Drop for Watch {
++    fn drop(&mut self) {
++        // What the database wrote when it was closed, which does not say whether it could.
++        if let Err(e) = self.file.sync_all() {
++            self.failed(&e);
++        }
++    }
++}
++
++/// Of the file, and not of its name: a copy put in its place is another one.
++#[cfg(unix)]
++fn number(file: &File) -> io::Result<String> {
++    use std::os::unix::fs::MetadataExt;
++    let m = file.metadata()?;
++    Ok(format!("{}-{}", m.dev(), m.ino()))
++}
++
++#[cfg(not(unix))]
++fn number(_: &File) -> io::Result<String> {
++    Ok("0".into())
++}
++
++/// Folder that the restart of the node empties, and nothing before that.
++fn folder() -> Option<PathBuf> {
++    ["RUNTIME_DIRECTORY", "XDG_RUNTIME_DIR"].iter().find_map(std::env::var_os).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
++}
++
++/// Leaves in the memory of the system what the drive has, or fails.
++pub fn check(path: &Path) -> io::Result<Watch> {
++    check_with(path, folder(), direct, Duration::from_secs(5))
++}
++
++/// Without a direct reading, None.
++type Direct = fn(&Path) -> io::Result<Option<Vec<u8>>>;
++
++fn check_with(path: &Path, folder: Option<PathBuf>, direct: Direct, patience: Duration) -> io::Result<Watch> {
++    let began = std::time::Instant::now();
++    let watch = Watch::new(File::open(path)?, folder)?;
++    let mut differs = None;
++    loop {
++        // Nobody is told this error twice. What it means is seen below.
++        if let Err(e) = watch.file.sync_all() {
++            watch.failed(&e);
++        }
++        drop_memory(&watch.file)?;
++        let Some(there) = direct(path)? else {
++            if watch.mark.as_ref().is_some_and(|m| m.exists()) {
++                return Err(io::Error::other(format!("the drive of the cluster database gave an error, and here it cannot be read without going through the memory of the system, which may say what the drive does not have. {AGAIN}")));
++            }
++            eprintln!("WARNING: the cluster database cannot be read here without going through the memory of the system, so it was not compared with what the drive has.");
++            return Ok(watch);
++        };
++        if there == std::fs::read(path)? {
++            // The memory no longer says anything else.
++            if let Some(m) = watch.mark.as_ref().filter(|m| m.exists()) {
++                std::fs::remove_file(m)?;
++            }
++            println!("The cluster database, {} KiB, is what the drive has: checked in {:.2} s.", there.len() / 1024, began.elapsed().as_secs_f64());
++            return Ok(watch);
++        }
++        // Whoever is reading it now keeps it there: a backup, for example. A slow drive uses up no patience.
++        if differs.get_or_insert_with(std::time::Instant::now).elapsed() >= patience {
++            return Err(io::Error::other(format!("the memory of the system says that the cluster database has something that its drive does not have, and does not let go of it. {AGAIN}")));
++        }
++        std::thread::sleep(Duration::from_millis(200));
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn drop_memory(file: &File) -> io::Result<()> {
++    Ok(rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)?)
++}
++
++#[cfg(not(target_os = "linux"))]
++fn drop_memory(_: &File) -> io::Result<()> {
++    Ok(())
++}
++
++#[cfg(target_os = "linux")]
++fn direct(path: &Path) -> io::Result<Option<Vec<u8>>> {
++    use rustix::fs::{Mode, OFlags};
++    use rustix::io::Errno;
++    // The memory where it is read has to be aligned as the drive asks, which is never more than this.
++    const ALIGN: usize = 4096;
++    const PIECE: usize = 1 << 20;
++    let none = |e: Errno| matches!(e, Errno::INVAL | Errno::OPNOTSUPP);
++    let file = match rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECT | OFlags::CLOEXEC, Mode::empty()) {
++        Err(e) if none(e) => return Ok(None),
++        r => r?,
++    };
++    let len = rustix::fs::fstat(&file)?.st_size as usize;
++    let mut memory = vec![0; PIECE + ALIGN];
++    let start = memory.as_ptr().align_offset(ALIGN);
++    let piece = &mut memory[start..start + PIECE];
++    let mut all = Vec::with_capacity(len);
++    while all.len() < len {
++        match rustix::io::pread(&file, &mut *piece, all.len() as u64) {
++            Ok(0) => break,
++            Ok(n) => all.extend_from_slice(&piece[..n]),
++            Err(Errno::INTR) => {}
++            Err(e) if none(e) && all.is_empty() => return Ok(None),
++            Err(e) => return Err(io::Error::other(format!("the drive does not let the cluster database be read: {e}"))),
++        }
++    }
++    Ok(Some(all))
++}
++
++#[cfg(not(target_os = "linux"))]
++fn direct(_: &Path) -> io::Result<Option<Vec<u8>>> {
++    Ok(None)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn made() -> (tempfile::TempDir, PathBuf) {
++        let d = tempfile::tempdir().unwrap();
++        let path = d.path().join("r");
++        std::fs::write(&path, vec![7; (3 << 20) + 4096]).unwrap();
++        (d, path)
++    }
++
++    const NOW: Duration = Duration::from_millis(500);
++
++    #[test]
++    fn what_the_drive_lacks_is_not_opened() {
++        let (d, path) = made();
++        let at = || Some(d.path().to_path_buf());
++        let said = |r: io::Result<Watch>| r.map(drop).unwrap_err().to_string();
++        assert!(said(check_with(&path, at(), |p| std::fs::read(p).map(|mut v| { v[4096] = 0; Some(v) }), NOW)).contains("Restarting this node"));
++        assert!(said(check_with(&path, at(), |_| Err(io::Error::other("unreadable")), NOW)).contains("unreadable"));
++        // Whoever held it lets go of it.
++        check_with(&path, at(), |p| std::fs::read(p).map(|mut v| {
++            static LEFT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
++            v[0] = LEFT.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).map_or(v[0], |_| 0);
++            Some(v)
++        }), Duration::from_secs(30)).unwrap();
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn the_mark_counts_where_nothing_better_can_be_known() {
++        let (d, path) = made();
++        let at = || Some(d.path().to_path_buf());
++        let w = check_with(&path, at(), |_| Ok(None), NOW).unwrap();
++        w.failed(&"test");
++        drop(w);
++        assert!(check_with(&path, at(), |_| Ok(None), NOW).is_err());
++        assert!(check_with(&path, at(), |_| Ok(None), NOW).is_err(), "it stays");
++        // Another file with that name was never in that memory. The old one is kept, for its number not to be given again.
++        std::fs::rename(&path, d.path().join("old")).unwrap();
++        std::fs::copy(d.path().join("old"), &path).unwrap();
++        check_with(&path, at(), |_| Ok(None), NOW).unwrap();
++        std::fs::rename(d.path().join("old"), &path).unwrap();
++        // With a reading of the drive it is known, and the mark is no longer needed.
++        check_with(&path, at(), |p| std::fs::read(p).map(Some), NOW).unwrap();
++        check_with(&path, at(), |_| Ok(None), NOW).unwrap();
++    }
++}

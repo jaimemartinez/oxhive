@@ -173,7 +173,9 @@ pub struct Node {
 
 impl Node {
     pub async fn open(identity: Arc<Identity>, log: &Path, transport: Arc<dyn Transport>, a: Settings) -> Result<Arc<Self>> {
-        let (log, machine) = storage::open(log).context("cannot open the cluster log")?;
+        let log = log.to_path_buf();
+        // It may take long on a busy drive.
+        let (log, machine) = tokio::task::spawn_blocking(move || storage::open(&log)).await?.context("cannot open the cluster log")?;
         let ms = |d: Duration| d.as_millis() as u64;
         let config = Config {
             cluster_name: "oxhive".into(),

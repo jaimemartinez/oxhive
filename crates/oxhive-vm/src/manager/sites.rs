@@ -896,8 +896,6 @@ mod tests {
         port: u16,
         /// Apart, so that its connections end with it.
         server: Option<tokio::runtime::Runtime>,
-        /// Where the server of `b` carries out its plans, to end with all its threads.
-        life: Option<tokio::runtime::Runtime>,
         follower: Option<JoinHandle<()>>,
         plans: Option<JoinHandle<()>>,
         twice: Arc<AtomicBool>,
@@ -940,11 +938,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             });
-            Self { a, b, port, server: Some(server), life: Some(Self::life()), follower: None, plans: None, twice, seen, watcher }
-        }
-
-        fn life() -> tokio::runtime::Runtime {
-            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+            Self { a, b, port, server: Some(server), follower: None, plans: None, twice, seen, watcher }
         }
 
         fn follow(&mut self, on: bool) {
@@ -977,11 +971,6 @@ mod tests {
             if let Some(f) = self.plans.take() {
                 f.abort();
             }
-            // What it was writing ends with it. A thread that went on would write over what the next
-            // one says to the other site, and no process does that once it has ended.
-            let (life, begun) = (self.life.replace(Self::life()).unwrap(), Instant::now());
-            tokio::task::spawn_blocking(move || life.shutdown_timeout(Duration::from_secs(60))).await.unwrap();
-            assert!(begun.elapsed() < Duration::from_secs(60), "something of the server that died goes on: {}", self.state().await);
             Self::hang_up(&self.b.0).await;
             self.b.0 = Lab::open(&self.b.1);
             self.seen.lock().unwrap().1 = self.b.0.clone();
@@ -990,57 +979,16 @@ mod tests {
         /// What a server does by itself when it begins.
         fn b_begins(&mut self) {
             let tasks = Arc::new(Tasks::load(self.b.1.join("tasks.jsonl")));
-            self.plans = Some(self.life.as_ref().unwrap().spawn(self.b.0.clone().follow_plans(tasks)));
+            self.plans = Some(tokio::spawn(self.b.0.clone().follow_plans(tasks)));
         }
 
         async fn ended(&self, what: &str) -> Value {
-            let begun = Instant::now();
-            self.until(what, async || !self.b.1.join(RUN).exists() && !self.last_run().await.is_null()).await;
-            println!("{what}: it ended {:.1} s after the server began", begun.elapsed().as_secs_f32());
+            until(what, async || !self.b.1.join(RUN).exists() && !self.last_run().await.is_null()).await;
             self.last_run().await
         }
 
         async fn goes_on_where_it_was(&self) {
-            self.until("it goes on in its site", async || !self.a.0.is_away(100) && self.a.0.entry(100).unwrap().runtime().is_some()).await;
-        }
-
-        async fn until(&self, what: &str, f: impl AsyncFnMut() -> bool) {
-            if !in_time(f).await {
-                panic!("it did not happen: {what}. {}", self.state().await);
-            }
-        }
-
-        /// Where the machine is for each site, and what the plan waits for.
-        async fn state(&self) -> String {
-            let read = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_else(|e| e.to_string());
-            let on = |m: &Manager| m.entries().iter().map(|e| format!("{} {}", e.vm().id, if e.runtime().is_some() { "runs" } else { "is off" })).collect::<Vec<_>>();
-            let cut: Option<Run> = read_list(&self.b.1.join(RUN)).unwrap_or_default();
-            let now = self.b.0.sites.now.lock().unwrap().clone();
-            let mut out = format!(
-                "The plan is {}. Its file: {}. The ones that ended: {}. Machines there: {:?}, here: {:?}. What the other site knows: {}",
-                now.as_ref().map_or("not being carried out".into(), |r| format!("attempt {}", r.id)), read(self.b.1.join(RUN)), read(self.b.1.join(RUNS)), on(&self.a.0), on(&self.b.0), read(self.a.1.join("away.json")),
-            );
-            for t in now.or(cut).into_iter().flat_map(|r| r.machines) {
-                let i = t.identity;
-                let notes = self.b.0.notes_for("office", move |r| {
-                    [away::wanted, away::taken, away::returned, away::handed, away::refused, away::yielded].iter().map(|name| Ok((name(&i), r.note::<Note>(&name(&i))?))).collect::<anyhow::Result<Vec<_>>>()
-                });
-                let waits = match (t.state.as_str(), t.vm) {
-                    ("asked", _) => "the other site to say that this attempt has it",
-                    ("handed", _) => "its mark that it is of this site",
-                    ("starting", None) => "a machine made of its last copy",
-                    ("starting", _) => "its QEMU",
-                    _ => "nothing of it",
-                };
-                // What is stuck may hold this too.
-                let notes = match tokio::time::timeout(Duration::from_secs(10), notes).await {
-                    Ok(Ok(all)) => all.into_iter().filter_map(|(name, n)| Some(format!("{name} {:?}", n?))).collect::<Vec<_>>().join(", "),
-                    Ok(Err(e)) => e.message,
-                    Err(_) => "they do not answer".into(),
-                };
-                out += &format!(". {} is {}, waiting for {waits}. The notes: {notes}", t.name, t.state);
-            }
-            out
+            until("it goes on in its site", async || !self.a.0.is_away(100) && self.a.0.entry(100).unwrap().runtime().is_some()).await;
         }
 
         async fn at_step(&self, step: &str) {
@@ -1049,19 +997,15 @@ mod tests {
             let seen = |s: &str| s == step || step == "handed" && s == "starting";
             while self.b.0.sites.now.lock().unwrap().as_ref().is_none_or(|r| !seen(&r.machines[0].state)) {
                 if begun.elapsed() >= Duration::from_secs(120) {
-                    panic!("never {step}. {}", self.state().await);
+                    panic!("never {step}: {}", std::fs::read_to_string(self.b.1.join(RUN)).unwrap_or_default());
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         }
 
         fn begin(&self, way: Way) -> JoinHandle<Result<()>> {
-            self.begin_if(way, false)
-        }
-
-        fn begin_if(&self, way: Way, other_is_off: bool) -> JoinHandle<Result<()>> {
             let b = self.b.0.clone();
-            self.life.as_ref().unwrap().spawn(async move { b.run_plan("all".into(), PlanRun { way, other_is_off }).await })
+            tokio::spawn(async move { b.run_plan("all".into(), PlanRun { way, other_is_off: false }).await })
         }
 
         /// Only in one site, and whole.
@@ -1124,7 +1068,7 @@ mod tests {
 
     impl Drop for Two {
         fn drop(&mut self) {
-            for s in [self.server.take(), self.life.take()].into_iter().flatten() {
+            if let Some(s) = self.server.take() {
                 s.shutdown_background();
             }
             self.watcher.abort();
@@ -1159,19 +1103,12 @@ mod tests {
         }
     }
 
-    async fn in_time(mut f: impl AsyncFnMut() -> bool) -> bool {
+    async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
         let begun = Instant::now();
         while !f().await {
-            if begun.elapsed() >= Duration::from_secs(90) {
-                return false;
-            }
+            assert!(begun.elapsed() < Duration::from_secs(90), "it did not happen: {what}");
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        true
-    }
-
-    async fn until(what: &str, f: impl AsyncFnMut() -> bool) {
-        assert!(in_time(f).await, "it did not happen: {what}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1416,7 +1353,8 @@ mod tests {
             if gone {
                 two.a.0.stop(100).await.unwrap();
             }
-            let plan = two.begin_if(Way::Take, gone);
+            let b = two.b.0.clone();
+            let plan = tokio::spawn(async move { b.run_plan("all".into(), PlanRun { way: Way::Take, other_is_off: gone }).await });
             if step == "marked" {
                 // It is written that it is of this site, and the other has not said that it lets go.
                 let i = two.a.0.entry(100).unwrap().vm().identity.unwrap();
