@@ -132,7 +132,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 2 | Snapshots with memory, and suspending to disk | One action, with the disks at the same instant |
 | 2 | Snapshots on a schedule | With the same policy as backups, and never forgotten until the drive is full |
 | 3 | Automatic balancing, machines together or apart, nodes switched off when they are not needed | It explains each move, does not go back and forth, and never lowers the protection of a machine |
-| 3 | Bond of the card through which the node is managed, [load balancer and remote access by VPN](NETWORKS-ACCESS.md) (designed) | A change that cuts the way to the node undoes itself |
+| 3 | Bond of the card through which the node is managed, [remote access by VPN](NETWORKS-ACCESS.md) (written) and load balancer (designed) | A change that cuts the way to the node undoes itself |
 | 3 | Network drives, iSCSI and NVMe over TCP connected from the page; encryption of disks; images and templates shared by all nodes; an ISO image from its address | An image is checked against its published sum. The key never lies beside the disk |
 | 3 | LDAP and Active Directory, passkeys, roles of one's own, groups and tags, quotas and self-service, scheduled actions, certificates from ACME | Permissions can be asked "why can this person do this?" |
 | 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place | Node by node, stopping by itself at the first problem |

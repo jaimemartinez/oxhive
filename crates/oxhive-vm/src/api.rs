@@ -230,6 +230,7 @@ pub fn router(app: App) -> Router {
         .merge(crate::downloads::bridge())
         .merge(crate::logs::bridge())
         .merge(crate::updates::bridge())
+        .merge(crate::vpn_api::bridge())
         .merge(crate::snapshots_api::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), same_machine))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
@@ -276,6 +277,9 @@ pub fn router(app: App) -> Router {
         .route("/cards.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cards.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
         .route("/passkeys.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/passkeys.js"))))
+        .route("/vpn.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/vpn.js"))))
+        .route("/wireguard.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/wireguard.js"))))
+        .route("/qr.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/qr.js"))))
         .route("/oidc.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/oidc.js"))))
         .route("/certificate.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/certificate.js"))))
         .route("/directory.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/directory.js"))))

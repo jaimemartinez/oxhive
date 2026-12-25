@@ -128,7 +128,8 @@ which has no privileges:
 - [Networks between paired nodes](../../docs/NETWORKS.md) do go encrypted, through WireGuard on UDP
   port 14790 (`--nodes-port`). The private key is `nodes.key` in the data folder; it never leaves it.
 - Only these are touched: `oxb-`, `oxv-`, `oxx-` and `oxn-` (groups of cards) interfaces marked `oxhive-net`, `oxw-nodes`,
-  `oxp…` and `oxd-…` for the networks between nodes, the
+  `oxp…` and `oxd-…` for the networks between nodes, `oxr-`, `oxs-`, `oxw-door`, the `oxhive_door` table and the routes of table 14793 for
+  [remote access](../../docs/NETWORKS-ACCESS.md) (UDP port 14794, private key `door.key`), the
   `oxhive_net` tables, and the physical interfaces that you declare in a `vlan` network or a group,
   [unless another program keeps them](../../docs/NETWORKS.md#cards-of-the-node).
 - The node is read again after applying. If anything fails, the previous state is restored.
@@ -160,6 +161,8 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 | `PUT /v1/vm/ports` | `{vms, cards}`, all of them |
 | `GET /v1/vm/shared` | —. Networks between nodes: public key, problems and who is heard |
 | `PUT /v1/vm/shared` | `{networks}`, all of them, with the cards of the other nodes |
+| `GET /v1/vm/door` | —. Remote access: public key, open networks, which cards are reached and when each device was last there |
+| `PUT /v1/vm/door` | `{on, port, range, devices}`, all of them. Whoever is missing is out when it answers |
 | `POST /v1/vm/preview` | `{change}`, without the wrapper |
 | `POST /v1/vm/change` | `{change, accept_risk?, confirm_secs?}` |
 | `POST /v1/vm/explain`, `/confirm`, `/revert` | As above |
@@ -183,9 +186,9 @@ with real traffic need Linux and `sudo`:
 ```sh
 sudo apt-get install -y iproute2 nftables
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -n" \
-  cargo test -p oxhive-net --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns -- --ignored --test-threads=1
+  cargo test -p oxhive-net --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns -- --ignored --test-threads=1
 ```
 
-They work inside `oxhtest-…`, `oxtest-…`, `oxhcard-…`, `oxhsix-…` and `oxhname-…` network namespaces and delete them when done. With
+They work inside `oxhtest-…`, `oxtest-…`, `oxhcard-…`, `oxhsix-…`, `oxhname-…` and `oxhdoor-…` network namespaces and delete them when done. With
 `qemu-system-x86_64` installed, QEMU also opens a tap as an unprivileged user. If the kernel
 lacks `vxlan`, `geneve`, `wireguard` or `nf_conntrack_bridge`, install `linux-modules-extra-$(uname -r)`.

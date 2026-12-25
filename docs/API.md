@@ -330,6 +330,9 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `POST /account/passkeys` | Start adding a passkey | Only from the browser | [Proof](#proof) | `200` |
 | `PUT /account/passkeys` | Add the passkey `name` | Only from the browser | [NewPasskey](#newpasskey) | `204` |
 | `DELETE /account/passkeys/{passkey}` | Remove the passkey `name` | Only from the browser | [Proof](#proof) | `204` |
+| `GET /account/devices` | Your devices for remote access, and the machines that they reach. Without their private keys, which this server never has | Only from the browser |  | `200` |
+| `POST /account/devices` | Add the device `name` for remote access | Only from the browser | [NewDevice](#newdevice) | `200` |
+| `DELETE /account/devices/{device}` | Remove the device `name` from remote access | Only from the browser |  | `200` |
 | `GET /account/tokens` | The API tokens of whoever asks, without their secrets | Only from the browser |  | `200` |
 | `POST /account/tokens` | Create the API token `name` | Only from the browser | [NewToken](#newtoken) | `200` |
 | `DELETE /account/tokens/{token}` | Revoke the API token `name` | Only from the browser |  | `204` |
@@ -342,6 +345,9 @@ What a read answers is described in words: it is built by hand, and has no type 
 | `DELETE /users/{name}` | Delete user `name` | Administrator, only from the browser |  | `204` |
 | `DELETE /users/{name}/totp` | Turn off the second factor of `name` | Administrator, only from the browser |  | `204` |
 | `DELETE /users/{name}/company` | Unlink user `name` from the company account | Administrator, only from the browser |  | `204` |
+| `GET /vpn` | The devices of everybody, the settings of remote access, and what is open to it | Administrator, only from the browser |  | `200` |
+| `PUT /vpn/settings` | Change the settings of remote access | Administrator, only from the browser | [RemoteAccess](#remoteaccess) | `200` |
+| `DELETE /vpn/{user}/{device}` | Cut the device `name` of `user` | Administrator, only from the browser |  | `200` |
 | `GET /access` | The roles, the groups, what is given to each person and the machines that each tag gives access to | Administrator, only from the browser |  | `200` |
 | `PUT /access/roles/{name}` | Change the role `name` | Administrator, only from the browser | [NewRole](#newrole) | `204` |
 | `DELETE /access/roles/{name}` | Delete the role `name` | Administrator, only from the browser |  | `204` |
@@ -855,6 +861,14 @@ With `"mode": "named"`: Network of `oxhive-net`, which filters what the card may
 | `settings` | [BoxSettings](#boxsettings) | Required. |
 | `image` | text | Required. Name or checksum of an image that is already on the node. |
 
+### NewDevice
+
+| Field | Type | |
+|---|---|---|
+| `name` | text | Required. |
+| `key` | text | Required. Its public key, in base64. The private one stays on the device. |
+| `proof` | [Proof](#proof) | Not asked of whoever signs in with a company account: they must have signed in within the last 15 minutes. |
+
 ### NewDisk
 
 What is asked for. Files are always chosen here, never by whoever asks.
@@ -1126,6 +1140,7 @@ One thing that a role may include.
 
 - `vm-view`
 - `vm-console`
+- `vm-reach`
 - `vm-terminal`
 - `vm-power`
 - `vm-snapshot`
@@ -1285,6 +1300,15 @@ Over the machine that it was made from.
 | Field | Type | |
 |---|---|---|
 | `range` | text | Required. `hour`, `day`, `week`, `month`, `year` or `detail` (the year by two hours), up to now. |
+
+### RemoteAccess
+
+| Field | Type | |
+|---|---|---|
+| `on` | yes or no | Required. |
+| `address` | text | Required. Where the devices find this node from outside: a name or an address. |
+| `port` | number | Required. UDP. The same number has to arrive here through the router, if there is one. |
+| `range` | text | Required. Addresses of the devices, which only they use. |
 
 ### ReplicaRule
 

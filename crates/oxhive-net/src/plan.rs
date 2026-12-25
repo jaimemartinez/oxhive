@@ -1,7 +1,7 @@
 //! Differences between two states of a node, in an order that never leaves a VM
 //! switch unfiltered.
 
-use crate::model::{BondMode, Key, MESH};
+use crate::model::{BondMode, DOOR, DOOR_FAR, Key, MESH};
 use crate::rules::{RESET, Ruleset};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,8 @@ pub enum LinkKind {
     Tunnel { vni: u32, remote: Ipv6Addr, port: u16 },
     /// Port of this program in a switch.
     Giver,
+    /// Cable between a switch and the node, only for the devices of people. The rest is in `door`.
+    Door,
     /// Several cards as one; which ones is in `NodeState::joined`.
     Bond { mode: BondMode },
 }
@@ -190,6 +192,7 @@ impl Step {
                     LinkKind::Tunnel { vni, remote, port } => format!("link add name {name} type geneve id {vni} remote {remote} dstport {port}"),
                     LinkKind::Tap { owner } => format!("tuntap add dev {name} mode tap user {owner}"),
                     LinkKind::Cable => format!("link add dev {name} type veth peer name {}", crate::model::far_end(name)),
+                    LinkKind::Door => format!("link add dev {name} type veth peer name {}", name.replacen(DOOR, DOOR_FAR, 1)),
                 };
                 ip(format!("{add}\nlink set dev {name} alias {ALIAS}"))
             }
@@ -240,6 +243,7 @@ impl Step {
                 LinkKind::Bond { mode: BondMode::Backup } => format!("Create {name}, a group of cards where one works and the others wait"),
                 LinkKind::Bond { mode: BondMode::Lacp } => format!("Create {name}, a group of cards that work at once (LACP)"),
                 LinkKind::Tap { .. } | LinkKind::Cable => format!("Create the machine port {name}"),
+                LinkKind::Door => format!("Create {name}, where remote access comes in"),
                 LinkKind::Giver => format!("Create {name}, where addresses are given"),
                 LinkKind::Mesh => format!("Create {name}, the encrypted interface between nodes"),
                 LinkKind::Tunnel { .. } => format!("Create {name}: encrypted tunnel to another node"),

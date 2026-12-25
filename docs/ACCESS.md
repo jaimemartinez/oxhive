@@ -69,6 +69,13 @@ cards back only from somebody who may use those networks.
 **Copy a machine to the other site all the time** is a permission of its own, over each machine. Everything
 about [other sites](PROTECTION.md#machines-copied-to-another-site), the other place itself and who may leave copies here takes an administrator of everything, at the browser.
 
+## Remote access
+
+*Connect to machines from their own phone or laptop, over the VPN* is a permission of its own, over each machine, that viewers
+have too. It only counts with [remote access](NETWORKS-ACCESS.md#remote-access) turned on and in the networks that were opened, and
+then it reaches every port of the machine. Turning it on, seeing the devices of others and cutting them takes an administrator of
+everything, at the browser.
+
 ## Containers
 
 [Containers](CONTAINERS.md) have the same permissions as machines and are chosen in the same list, with numbers of their own.

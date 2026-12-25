@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Ports that belong to the VM manager; those declared by hand are left alone.
-const OURS: &str = "vm-";
+pub(crate) const OURS: &str = "vm-";
 /// How long the answers of connections that came with a machine are let in without having seen them
 /// begin. Whoever sends one again waits longer each time, but not this long after a short stop.
 const SETTLING: u64 = 120;
@@ -407,7 +407,7 @@ impl<H: Host> Engine<H> {
             let Some(n) = gives(&next, c) else { continue };
             let known = old.iter().find(|p| p.mac == c.mac && p.network == c.network).and_then(|p| p.ips.first()).copied();
             // One that somebody chose for another machine is left to it, but never while in use.
-            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && n.gateway != Some(*ip) && n.giver().is_none_or(|g| g.1 != *ip);
+            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && n.gateway != Some(*ip) && n.door != Some(*ip) && n.giver().is_none_or(|g| g.1 != *ip);
             if let Some(ip) = known.filter(good).filter(|ip| c.running || !fixed.contains(ip)) {
                 held.entry(ip).or_insert(c.mac);
             }
@@ -550,6 +550,7 @@ impl<H: Host> Engine<H> {
                 gateway: a.gateway,
                 ipv6: a.ipv6.map(|cidr| Six { cidr, router: None }),
                 dhcp: None,
+                door: None,
             };
             next.networks.push(n);
             let problems = match next.validate() {
@@ -741,6 +742,7 @@ impl<H: Host> Engine<H> {
             names.insert(n.bridge(), &n.name);
             names.extend(n.uplink(&self.node).map(|u| (u, n.name.as_str())));
             names.extend(n.giver().map(|_| (n.giver_tap(), n.name.as_str())));
+            names.extend(n.door().map(|_| (n.door_link(), n.name.as_str())));
             names.extend(n.shared().into_iter().flat_map(|s| &s.peers).map(|p| (p.tunnel(&n.name), n.name.as_str())));
         }
         names.extend(d.ports.iter().map(|p| (p.tap(), p.network.as_str())));

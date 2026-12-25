@@ -99,6 +99,7 @@ impl State {
         if Some(&next) != self.table.as_ref() {
             write_atomic(file, &serde_json::to_vec_pretty(&next)?)?;
             self.table = Some(next);
+            self.devices.changed.notify_one();
         }
         Ok(out)
     }

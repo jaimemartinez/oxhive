@@ -1398,6 +1398,26 @@
         ],
         "type": "object"
       },
+      "NewDevice": {
+        "properties": {
+          "key": {
+            "description": "Its public key, in base64. The private one stays on the device.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/Proof",
+            "description": "Not asked of whoever signs in with a company account: they must have signed in within the last 15 minutes."
+          }
+        },
+        "required": [
+          "name",
+          "key"
+        ],
+        "type": "object"
+      },
       "NewDisk": {
         "description": "What is asked for. Files are always chosen here, never by whoever asks.",
         "properties": {
@@ -2157,6 +2177,7 @@
         "enum": [
           "vm-view",
           "vm-console",
+          "vm-reach",
           "vm-terminal",
           "vm-power",
           "vm-snapshot",
@@ -2525,6 +2546,34 @@
           }
         },
         "required": [
+          "range"
+        ],
+        "type": "object"
+      },
+      "RemoteAccess": {
+        "properties": {
+          "address": {
+            "description": "Where the devices find this node from outside: a name or an address.",
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          },
+          "port": {
+            "description": "UDP. The same number has to arrive here through the router, if there is one.",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "range": {
+            "description": "Addresses of the devices, which only they use.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "on",
+          "address",
+          "port",
           "range"
         ],
         "type": "object"
@@ -3766,6 +3815,90 @@
           }
         },
         "summary": "Start linking your user to the company account",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/account/devices": {
+      "get": {
+        "description": "Needs: Only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Your devices for remote access, and the machines that they reach. Without their private keys, which this server never has",
+        "tags": [
+          "Users and accounts"
+        ]
+      },
+      "post": {
+        "description": "Needs: Only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Add the device `name` for remote access",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/account/devices/{device}": {
+      "delete": {
+        "description": "Needs: Only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove the device `name` from remote access",
         "tags": [
           "Users and accounts"
         ]
@@ -11691,6 +11824,100 @@
         "summary": "Release the unused space of machine `id`",
         "tags": [
           "Machines"
+        ]
+      }
+    },
+    "/vpn": {
+      "get": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The devices of everybody, the settings of remote access, and what is open to it",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/vpn/settings": {
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoteAccess"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the settings of remote access",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/vpn/{user}/{device}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "device",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cut the device `name` of `user`",
+        "tags": [
+          "Users and accounts"
         ]
       }
     }

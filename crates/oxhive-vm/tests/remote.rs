@@ -181,6 +181,8 @@ fn url(path: &str) -> String {
 async fn a_node_reaches_only_what_its_role_allows() {
     let b = Node::open("web").await;
     let expected = |method: &str, path: &str| match (method, path) {
+        // Who gets in from outside, and cutting them, is of the people of this node, like its users.
+        (_, p) if p.starts_with("/vpn") => "nnn",
         // Never, whatever is granted: users, tokens, the company sign-in, pairing, the keys of the backups, updating several nodes and third nodes.
         (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/projects/") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p == "/backups/copy/place" || p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/plans/") || p.starts_with("/at/") || p == "/fleet" || p == "/downloads/inside" => "nnn",
         ("POST", "/nodes") | (_, "/nodes/listen" | "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
@@ -287,7 +289,7 @@ async fn the_lesser_of_both_roles_and_with_the_name_of_who_asks() {
     assert_eq!(a.get("/vms").await[0]["settings"]["name"], "web");
     // What is wrong is told as the other says it, and what never travels is told apart.
     assert_eq!(a.call(&a.admin, "GET", &format!("{at}/vms/100"), None).await, (404, json!({ "error": "Machine 100 does not exist" })));
-    for (method, path) in [("GET", "/users"), ("GET", "/oidc"), ("PUT", "/oidc"), ("GET", "/directory"), ("PUT", "/directory"), ("POST", "/login/company"), ("POST", "/account/company"), ("POST", "/nodes"), ("POST", "/backups/key/first"), ("GET", "/account/tokens"), ("GET", "/nothing")] {
+    for (method, path) in [("GET", "/users"), ("GET", "/vpn"), ("GET", "/account/devices"), ("GET", "/oidc"), ("PUT", "/oidc"), ("GET", "/directory"), ("PUT", "/directory"), ("POST", "/login/company"), ("POST", "/account/company"), ("POST", "/nodes"), ("POST", "/backups/key/first"), ("GET", "/account/tokens"), ("GET", "/nothing")] {
         let (status, body) = a.call(&a.admin, method, &format!("{at}{path}"), Some(json!({}))).await;
         assert!(status == 403 && body["error"].as_str().unwrap().contains("web interface of b"), "{path}: {body}");
     }

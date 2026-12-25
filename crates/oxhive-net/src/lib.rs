@@ -4,6 +4,7 @@
 pub mod api;
 pub mod cards;
 pub mod compile;
+pub mod door;
 pub mod engine;
 pub mod error;
 pub mod explain;
@@ -11,6 +12,10 @@ pub mod giver;
 pub mod giver6;
 pub mod names;
 pub mod host;
+#[cfg(target_os = "linux")]
+pub mod links;
+#[cfg(target_os = "linux")]
+mod netlink;
 pub mod manage;
 pub mod model;
 pub mod plan;

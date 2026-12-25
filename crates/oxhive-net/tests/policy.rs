@@ -52,7 +52,7 @@ fn desired() -> impl Strategy<Value = Desired> {
         }
         for (i, k) in kinds.iter().enumerate() {
             let cidrs = vec![format!("10.0.{i}.0/24").parse().unwrap()];
-            d.networks.push(Network { name: format!("net{i}"), kind: kind(i, *k), cidrs, mtu: None, gateway: None, ipv6: None, dhcp: None });
+            d.networks.push(Network { name: format!("net{i}"), kind: kind(i, *k), cidrs, mtu: None, gateway: None, ipv6: None, dhcp: None, door: None });
         }
         for (j, vm) in VMS.iter().enumerate() {
             for i in 0..kinds.len() {
