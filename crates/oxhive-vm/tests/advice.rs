@@ -144,6 +144,17 @@ async fn its_answers_reach_the_browser() {
     let (status, a) = n.ask("POST", "/advice/what-if", json!({ "what": "add", "count": 0, "cores": 1, "memory_mib": 64, "disk_gib": 0 })).await;
     assert!(status == 400 && a["error"].as_str().unwrap().starts_with("From 1 to 200"), "{a}");
 
+    // A machine made now is counted now, also when only the page is opened.
+    let settings = serde_json::from_value(json!({ "name": "db", "cores": 1, "memory_mib": 64, "networks": [] })).unwrap();
+    n.manager.create(Some(101), settings, vec![]).await.unwrap();
+    let node = v["data"]["node"].clone();
+    let (status, a) = n.ask("POST", "/advice/what-if", json!({ "what": "move", "vm": 101, "node": node, "to": node })).await;
+    assert_eq!((status, &a["error"]), (400, &json!("It is already there")));
+    n.manager.create(Some(102), serde_json::from_value(json!({ "name": "log", "cores": 1, "memory_mib": 64, "networks": [] })).unwrap(), vec![]).await.unwrap();
+    let v = n.ask("GET", "/advice?fresh=true", Value::Null).await.1;
+    assert!(v["state"] == "ok" && v["data"]["old"].is_null(), "{v}");
+    assert!(n.ask("GET", "/advice/report?what=machines", Value::Null).await.1.as_str().unwrap().contains("\r\n102,log,"));
+
     let t = n.done("PUT", "/advice/settings", json!({ "prices": { "currency": "EUR", "hardware": 6000, "years": 5 } })).await;
     assert_eq!(t["state"], "ok");
     let c = n.ask("GET", "/advice/costs", Value::Null).await.1;

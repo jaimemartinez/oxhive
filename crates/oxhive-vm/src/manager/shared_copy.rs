@@ -8,18 +8,21 @@
 //! configuration is old, and gives it up without touching the disks.
 
 use super::ha::Record;
+use super::luggage::{Brought, Luggage};
 use super::storage::{Site, aside, made_from, sync_folder};
 use super::*;
 use sha2::{Digest, Sha256};
 
 const FOLDER: &str = "oxhive-machines";
 /// For a whole look at a location, which may be on a network drive.
-const LIMIT: Duration = Duration::from_secs(10);
+pub(super) const LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Copy {
     epoch: u64,
+    /// The cluster that gave the epoch. Empty in those of before.
+    log: String,
     /// Server id of the only node that writes it.
     owner: String,
     owner_name: String,
@@ -36,6 +39,10 @@ pub(super) struct Copy {
     uefi: Option<(u64, u64)>,
     /// Who the owner is for the server of each drive of NFS, by the identity of its location.
     drives: BTreeMap<String, String>,
+    /// Whoever wrote it also tells the cluster what gives access to it, which is never read from here (`known.rs`).
+    tells: bool,
+    /// What it has of its own for backups and snapshots (`luggage.rs`). A node of an earlier version does not say it.
+    rules: Option<Value>,
 }
 
 /// How this node could start a machine.
@@ -49,7 +56,19 @@ pub(super) struct Reachable {
     vm: Vm,
     vars: Option<Vec<u8>>,
     copy: Copy,
+    /// Digest of the file it was read from.
+    file: String,
     site: Arc<Site>,
+}
+
+impl Reachable {
+    pub(super) fn mark(&self) -> &str {
+        self.site.mark()
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.copy.epoch
+    }
 }
 
 /// Whether the server of any of their drives takes both nodes for one. Of one that does not say it, it is not known.
@@ -57,24 +76,34 @@ fn is_same_client(ours: &BTreeMap<String, String>, theirs: &BTreeMap<String, Str
     theirs.iter().any(|(mark, who)| ours.get(mark) == Some(who))
 }
 
-fn folder(site: &Site, id: u32, identity: &str) -> PathBuf {
+pub(super) fn folder(site: &Site, id: u32, identity: &str) -> PathBuf {
     site.root().join(FOLDER).join(format!("{id}-{identity}"))
 }
 
-fn name_of(vars: &[u8]) -> String {
-    let sum: String = Sha256::digest(vars).iter().map(|b| format!("{b:02x}")).collect();
-    format!("{sum}.vars")
+fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The epochs there are, without trusting what this computer remembers of the folder: on a
-/// network drive only a change of our own makes it be read again.
-fn epochs(dir: &Path, server: &str) -> anyhow::Result<Vec<u64>> {
+fn name_of(vars: &[u8]) -> String {
+    format!("{}.vars", digest(vars))
+}
+
+/// Not to trust what this computer remembers of the folder: on a network drive only a change of our own makes
+/// it be read again. False if it is not there.
+pub(super) fn refresh(dir: &Path, server: &str) -> anyhow::Result<bool> {
     let probe = dir.join(format!(".look-{server}"));
     match std::fs::write(&probe, b"") {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         r => r.context("nothing can be written in the shared location")?,
     }
     let _ = std::fs::remove_file(&probe);
+    Ok(true)
+}
+
+fn epochs(dir: &Path, server: &str) -> anyhow::Result<Vec<u64>> {
+    if !refresh(dir, server)? {
+        return Ok(vec![]);
+    }
     let mut all = vec![];
     for f in std::fs::read_dir(dir)? {
         let name = f?.file_name();
@@ -83,16 +112,18 @@ fn epochs(dir: &Path, server: &str) -> anyhow::Result<Vec<u64>> {
     Ok(all)
 }
 
-fn read_newest(dir: &Path, server: &str) -> anyhow::Result<Option<Copy>> {
+/// With the digest of the file.
+fn read_newest(dir: &Path, server: &str) -> anyhow::Result<Option<(Copy, String)>> {
     let Some(epoch) = epochs(dir, server)?.into_iter().max() else { return Ok(None) };
     // Never the one before: it would be an old configuration.
     let file = dir.join(format!("{epoch}.json"));
-    let copy: Copy = serde_json::from_slice(&std::fs::read(&file)?).with_context(|| format!("damaged file: {}", file.display()))?;
+    let bytes = std::fs::read(&file)?;
+    let copy: Copy = serde_json::from_slice(&bytes).with_context(|| format!("damaged file: {}", file.display()))?;
     anyhow::ensure!(copy.epoch == epoch, "damaged file: {}", file.display());
-    Ok(Some(copy))
+    Ok(Some((copy, digest(&bytes))))
 }
 
-fn private_folder(dir: &Path) -> anyhow::Result<()> {
+pub(super) fn private_folder(dir: &Path) -> anyhow::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     // It may hold the initial configuration of the guest.
     #[cfg(unix)]
@@ -101,14 +132,15 @@ fn private_folder(dir: &Path) -> anyhow::Result<()> {
     Ok(sync_folder(dir)?)
 }
 
-fn write_copy(dir: &Path, copy: &Copy, vars: Option<&[u8]>, server: &str) -> anyhow::Result<()> {
+fn write_copy(dir: &Path, copy: &Copy, vars: Option<&[u8]>, server: &str) -> anyhow::Result<String> {
     private_folder(dir)?;
     if let (Some(name), Some(vars)) = (&copy.vars, vars)
         && !dir.join(name).exists()
     {
         write_atomic(&dir.join(name), vars)?;
     }
-    write_atomic(&dir.join(format!("{}.json", copy.epoch)), &serde_json::to_vec_pretty(copy)?)?;
+    let bytes = serde_json::to_vec_pretty(copy)?;
+    write_atomic(&dir.join(format!("{}.json", copy.epoch)), &bytes)?;
     // What nobody will read any more.
     let all = epochs(dir, server)?;
     if all.iter().max() == Some(&copy.epoch) {
@@ -122,7 +154,7 @@ fn write_copy(dir: &Path, copy: &Copy, vars: Option<&[u8]>, server: &str) -> any
             }
         }
     }
-    Ok(())
+    Ok(digest(&bytes))
 }
 
 /// QEMU may be writing them.
@@ -173,6 +205,9 @@ impl Manager {
             if self.storage.site(Some(&p.location)).is_ok_and(|s| s.is_pool()) {
                 return Some(format!("Disk {i} is a volume of an LVM or ZFS pool, which only this node has: move it to a folder that other nodes also have"));
             }
+            if let Ok(s) = self.storage.site(Some(&p.location)) && storage::on_nfs3(s.root()).await {
+                return Some(format!("Disk {i} is in location {}, which {}", p.location, storage::NFS3));
+            }
             if p.base.is_some() {
                 return Some(format!("Disk {i} depends on the one of a template: make a full copy of the machine"));
             }
@@ -189,8 +224,8 @@ impl Manager {
         None
     }
 
-    async fn look_for(&self, id: u32, identity: &str) -> (Option<(Arc<Site>, Copy)>, Option<String>) {
-        let (mut best, mut trouble): (Option<(Arc<Site>, Copy)>, _) = (None, None);
+    async fn look_for(&self, id: u32, identity: &str) -> (Option<(Arc<Site>, Copy, String)>, Option<String>) {
+        let (mut best, mut trouble): (Option<(Arc<Site>, Copy, String)>, _) = (None, None);
         // It becomes the name of a folder.
         if !is_safe_name(identity, 64) {
             return (None, None);
@@ -202,8 +237,13 @@ impl Manager {
                 aside(LIMIT, move || read_newest(&dir, &server)).await.ok_or(format!("{} does not answer", site.words()))?.map_err(|e| format!("{}: {e:#}", site.words()))
             };
             match seen.await {
-                Ok(Some(c)) if best.as_ref().is_none_or(|b| b.1.epoch < c.epoch) => best = Some((site, c)),
-                Ok(_) => {}
+                Ok(Some((c, file))) => {
+                    self.ha.others.note(&c.log, c.epoch);
+                    if best.as_ref().is_none_or(|b| b.1.epoch < c.epoch) {
+                        best = Some((site, c, file));
+                    }
+                }
+                Ok(None) => {}
                 Err(e) => trouble = Some(e),
             }
         }
@@ -225,8 +265,12 @@ impl Manager {
         }
         let r = self.ha.of(id, Some(identity));
         let (copy, trouble) = self.look_for(id, identity).await;
-        let theirs = copy.filter(|(_, c)| c.owner != self.storage.server() && (mine.is_none() || r.shared.is_some()));
-        let Some((site, copy)) = theirs else {
+        let above = |log: &str, epoch| self.ha.others.is_above(log, epoch);
+        if let Some(why) = above(&r.log, r.epoch).or_else(|| copy.as_ref().and_then(|(_, c, _)| above(&c.log, c.epoch))) {
+            return no(why);
+        }
+        let theirs = copy.filter(|(_, c, _)| c.owner != self.storage.server() && (mine.is_none() || r.shared.is_some()));
+        let Some((site, copy, file)) = theirs else {
             return match mine {
                 Some(_) if r.shared.is_some() && trouble.is_some() => no(storage::capital(&trouble.unwrap_or_default())),
                 Some(e) => {
@@ -264,7 +308,7 @@ impl Manager {
             }
             Some(_) => return no("Its shared configuration is damaged".into()),
         };
-        Ok(Found::Shared(Box::new(Reachable { vm, vars, copy, site })))
+        Ok(Found::Shared(Box::new(Reachable { vm, vars, copy, file, site })))
     }
 
     /// Finds the disks of a machine of another node, which has their locations by other names, and
@@ -283,7 +327,11 @@ impl Manager {
         }
         // Its mark, now: a drive that is not mounted leaves an empty folder.
         for l in vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| p.location.clone()).collect::<std::collections::BTreeSet<_>>() {
-            self.free_in(&self.storage.site(Some(&l))?).await?;
+            let site = self.storage.site(Some(&l))?;
+            if storage::on_nfs3(site.root()).await {
+                return no(format!("Location {l} of this node {}", storage::NFS3));
+            }
+            self.free_in(&site).await?;
         }
         for (i, f) in self.disk_files(vm)?.into_iter().enumerate() {
             // It changes nothing, and tells whether this user could write in it.
@@ -311,7 +359,7 @@ impl Manager {
             }
         }
         for c in &s.networks {
-            if let Network::Bridge { bridge } = &c.network
+            if let Network::Bridge { bridge, .. } = &c.network
                 && !Path::new("/sys/class/net").join(bridge).join("bridge").exists()
             {
                 return Err(Error::conflict(format!("Bridge {bridge} does not exist on this node")));
@@ -332,14 +380,22 @@ impl Manager {
     /// Makes the machine of another node this one's. The order that it is to start here is already
     /// on disk, and its epoch is above any other. With `create` held, `op` too if the machine was here,
     /// and its number looked at since then.
-    pub(super) async fn claim(self: &Arc<Self>, r: Box<Reachable>, epoch: u64) -> Result<Arc<Entry>> {
-        let Reachable { mut vm, vars, copy, site } = *r;
+    pub(super) async fn claim(self: &Arc<Self>, r: Box<Reachable>, epoch: u64) -> Result<(Arc<Entry>, Brought)> {
+        let Reachable { mut vm, vars, copy, file, site } = *r;
         // It starts wherever it is told, not with this node.
         vm.settings.autostart = None;
         let (id, identity) = (vm.id, vm.identity.clone().unwrap_or_default());
-        let record = Record { shared: Some(site.mark().into()), ..self.ha.of(id, Some(&identity)) };
+        // What gives access is never read from there: whoever writes in that location could give it.
+        let due = Some(known::Due { epoch: copy.epoch, file, tells: copy.tells, from: copy.owner_name.clone(), groups: copy.rules.as_ref().and_then(Luggage::read).and_then(|l| l.groups) });
+        let record = Record { shared: Some(site.mark().into()), due, odd: false, lost: None, ..self.ha.of(id, Some(&identity)) };
         self.ha.save(id, record.clone())?;
-        self.write_ours(&site, &vm, Copy { epoch, vars: copy.vars, uefi: copy.uefi, ..Default::default() }, vars.clone()).await?;
+        // They never keep it off. If they are not known, what this node had of it stays.
+        let lost = copy.rules.as_ref().and_then(Luggage::read).and_then(|l| self.unpack(&vm, &l.own).err()).map(|e| e.message);
+        self.close_tags(id);
+        // In none until then, whatever it or another one with its number was in.
+        self.take_groups(&vm, &copy.owner_name, Some(&json!([])), net_groups::Trust::Kin);
+        let brought = Brought { from: copy.owner_name, rules: copy.rules, lost };
+        let file = self.write_ours(&site, &vm, Copy { epoch, vars: copy.vars, uefi: copy.uefi, rules: self.packed(&vm), ..Default::default() }, vars.clone()).await?;
         let dir = self.vm_dir(id);
         let put = |e: &Arc<Entry>| -> Result<()> {
             if let Some(v) = &vars {
@@ -348,12 +404,14 @@ impl Manager {
             self.save(e, vm.clone())
         };
         if let Ok(e) = self.entry(id) {
+            *e.ha.told.file.lock().unwrap() = Some((epoch, file));
             put(&e)?;
-            return Ok(e);
+            return Ok((e, brought));
         }
         std::fs::create_dir(&dir)?;
         let e = Entry::new(vm.clone(), None);
         // Before anybody can see it.
+        *e.ha.told.file.lock().unwrap() = Some((epoch, file));
         e.ha.follow(&record);
         if let Err(err) = put(&e) {
             // We have just created this folder ourselves, and it would keep the number.
@@ -361,12 +419,20 @@ impl Manager {
             return Err(err);
         }
         self.vms.write().unwrap().insert(id, e.clone());
-        Ok(e)
+        Ok((e, brought))
     }
 
-    async fn write_ours(&self, site: &Arc<Site>, vm: &Vm, mut copy: Copy, vars: Option<Vec<u8>>) -> Result<()> {
+    fn packed(&self, vm: &Vm) -> Option<Value> {
+        let mut l = self.luggage(vm).ok()?;
+        l.tags = None;
+        Some(json!(l))
+    }
+
+    async fn write_ours(&self, site: &Arc<Site>, vm: &Vm, mut copy: Copy, vars: Option<Vec<u8>>) -> Result<String> {
         self.free_in(site).await?;
+        copy.tells = true;
         copy.owner = self.storage.server().into();
+        copy.log = self.ha.others.log();
         copy.owner_name = System::host_name().unwrap_or_else(|| "another node".into());
         for d in vm.disks.iter().filter_map(|d| d.place.as_ref()) {
             copy.locations.insert(d.location.clone(), self.storage.site(Some(&d.location))?.mark().into());
@@ -404,15 +470,22 @@ impl Manager {
         if r.shared.as_deref() != Some(site.mark()) {
             self.ha.save(vm.id, Record { shared: Some(site.mark().into()), ..r })?;
         }
-        self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, ..Default::default() }, vars).await?;
-        *last = Some(self.stamp(&vm, epoch));
+        // Before another cluster can see what to start.
+        if let Some(identity) = vm.identity.as_deref().filter(|_| e.runtime().is_some() && !self.ha.others.log().is_empty()) {
+            self.write_sign(vm.id, identity, site.mark(), epoch).await?;
+        }
+        // From before writing: what changes meanwhile is told the next time.
+        let (stamp, rules) = (self.stamp(&vm, epoch), self.packed(&vm));
+        let file = self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, rules, ..Default::default() }, vars).await?;
+        *e.ha.told.file.lock().unwrap() = Some((epoch, file));
+        *last = Some(stamp);
         Ok(())
     }
 
     /// Changes when the shared copy is old.
     fn stamp(&self, vm: &Vm, epoch: u64) -> String {
         let vars = std::fs::metadata(qemu::vars_path(&self.vm_dir(vm.id))).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-        format!("{epoch} {vars:?} {}", serde_json::to_string(vm).unwrap_or_default())
+        format!("{epoch} {vars:?} {} {}", serde_json::to_string(vm).unwrap_or_default(), json!(self.packed(vm)))
     }
 
     /// Brings the shared copy up to date without anybody waiting. Only while its deadline holds.
@@ -429,6 +502,7 @@ impl Manager {
             {
                 eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
             }
+            this.tell_cluster(&e).await;
         });
     }
 
@@ -446,12 +520,12 @@ impl Manager {
         };
         let newest = self.look_for(vm.id, &r.identity).await;
         match newest {
-            (Some((_, c)), _) if c.owner != self.storage.server() && c.epoch >= epoch => return Err(Error::conflict(format!("It belongs to {} now", c.owner_name))),
-            (Some((_, c)), _) if c.withdrawn.is_some() && c.epoch == epoch => {}
+            (Some((_, c, _)), _) if c.owner != self.storage.server() && c.epoch >= epoch => return Err(Error::conflict(format!("It belongs to {} now", c.owner_name))),
+            (Some((_, c, _)), _) if c.withdrawn.is_some() && c.epoch == epoch => {}
             (_, Some(trouble)) => return Err(Error::conflict(storage::capital(&trouble))),
             _ => {
                 let why = "it is not protected there now, or its disks are not shared".to_string();
-                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), ..Default::default() }, None).await?;
+                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), rules: self.packed(&vm), ..Default::default() }, None).await?;
             }
         }
         let r = self.record_of(e);
@@ -470,7 +544,7 @@ impl Manager {
         }
         let vm = e.vm();
         match self.look_for(vm.id, &r.identity).await {
-            (Some((_, c)), _) if c.owner != self.storage.server() && c.epoch > r.epoch => {
+            (Some((_, c, _)), _) if c.owner != self.storage.server() && c.epoch > r.epoch => {
                 if e.runtime().is_none()
                     && let Err(err) = self.give_up(e, &c).await
                 {
@@ -499,13 +573,17 @@ impl Manager {
         // Its disks are not ours to delete any more, not even if creating them was left halfway.
         self.disown(&vm)?;
         self.cancel_autostart(vm.id);
+        self.keep_taken_off(&vm);
         self.release_id(vm.id).await?;
+        if c.rules.is_some() {
+            self.leave_rules(&vm);
+        }
         self.tell(crate::audit::actions::TAKEN, vm.id, Some(&c.owner_name));
         let trash = self.data.join("vms").join(format!("{}{}", template::HIDDEN, crate::auth::random_hex(6)?));
         std::fs::rename(self.vm_dir(vm.id), &trash)?;
         self.vms.write().unwrap().remove(&vm.id);
         let r = self.record_of(e);
-        self.ha.save(vm.id, Record { marked: false, shared: None, ..r })?;
+        self.ha.save(vm.id, Record { marked: false, shared: None, due: None, known: 0, known_groups: 0, odd: false, lost: None, ..r })?;
         println!("Machine {} ({}) runs on {} now: its old description here was removed", vm.id, vm.settings.name, c.owner_name);
         let _ = std::fs::remove_dir_all(&trash);
         self.check_ports();
@@ -515,6 +593,8 @@ impl Manager {
     pub async fn follow_shared(self: Arc<Self>) {
         self.adopt().await;
         self.ha.ready.store(true, Ordering::SeqCst);
+        // The drives it waits for are not those of the cluster.
+        tokio::spawn(self.clone().follow_cluster());
         loop {
             for e in self.entries() {
                 // One of ours that nobody else can start needs no more looks.

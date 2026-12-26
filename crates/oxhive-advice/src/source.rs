@@ -7,7 +7,12 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// `oxhive-vm` asks the other nodes when it is asked, and answers with what it had. Each one has 5 s.
+const OTHERS: Duration = Duration::from_secs(6);
+/// The space of the others is asked for only once they answer. One that does not say it is not waited for longer.
+const SPACE: Duration = Duration::from_secs(2);
 
 /// A year by two hours of a machine is less than 1 MiB.
 const MOST: usize = 32 << 20;
@@ -23,9 +28,18 @@ pub struct Node {
     pub hostname: Option<String>,
     pub cores: u32,
     pub memory_total: u64,
+    /// Nodes of before do not say it.
+    #[serde(default)]
+    pub for_machines: Option<oxhive_placement::promise::Memory>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+impl Node {
+    pub fn memory_for_machines(&self) -> oxhive_placement::promise::Memory {
+        self.for_machines.clone().unwrap_or_else(|| oxhive_placement::promise::Room::of(self.cores.into(), self.memory_total >> 20, 0, None).memory())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Vm {
     pub id: u32,
     #[serde(default)]
@@ -41,7 +55,7 @@ pub struct Vm {
     pub disks: Vec<Disk>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Settings {
     pub name: String,
     pub cores: u32,
@@ -54,9 +68,16 @@ pub struct Settings {
     pub autostart: Option<Value>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Disk {
     pub size_gib: u64,
+    #[serde(default)]
+    place: Option<serde_json::Value>,
+}
+
+/// In MiB, as each node counts it.
+pub fn maps(disks: &[Disk]) -> u64 {
+    disks.iter().map(|d| oxhive_placement::promise::map(d.size_gib) * if d.place.as_ref().is_some_and(|p| !p["base"].is_null()) { 2 } else { 1 }).sum()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -117,9 +138,23 @@ pub struct Other {
     pub name: String,
     pub managed: bool,
     pub state: String,
+    /// Seconds since its machines were asked for.
+    #[serde(default)]
+    pub age: Option<u64>,
     pub node: Option<Node>,
     pub vms: Option<Vec<Vm>>,
     pub storage: Option<Vec<Location>>,
+}
+
+impl Other {
+    /// Nothing better will come by waiting: what there is of it is recent, or it does not answer.
+    fn settled(&self, waited: Duration) -> bool {
+        match self.state.as_str() {
+            "waiting" => false,
+            "ok" => self.age.is_none_or(|a| a <= 2) && self.node.is_some() && (self.storage.is_some() || waited >= SPACE),
+            _ => true,
+        }
+    }
 }
 
 /// All that can be asked at once. What fails is missing, and it is said.
@@ -132,6 +167,14 @@ pub struct Look {
     pub backups: Option<Backups>,
     pub fleet: Option<Fleet>,
     pub problems: Vec<String>,
+}
+
+impl Look {
+    /// No node nor machine was made, removed, moved, resized, switched on or off since.
+    fn same(&self, node: &Node, vms: &[Vm], fleet: Option<&Fleet>) -> bool {
+        let others = |f: Option<&Fleet>| f.map(|f| f.nodes.iter().map(|o| (o.name.clone(), o.managed, o.state.clone(), o.vms.clone())).collect::<Vec<_>>());
+        (self.node.cores, self.node.memory_total) == (node.cores, node.memory_total) && self.vms == vms && others(self.fleet.as_ref()) == others(fleet)
+    }
 }
 
 impl Source {
@@ -169,19 +212,38 @@ impl Source {
         Err(anyhow!(why.unwrap_or_else(|| format!("the alerts module answered with code {status}"))))
     }
 
-    pub async fn look(&self) -> Result<Look> {
+    async fn fleet(&self) -> Result<Fleet> {
+        let begun = Instant::now();
+        loop {
+            let f: Fleet = self.get("/fleet").await?;
+            let waited = begun.elapsed();
+            if waited >= OTHERS || f.nodes.iter().filter(|o| o.managed).all(|o| o.settled(waited)) {
+                return Ok(f);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// What was seen a moment ago of the drives and the backups is good, if nothing else changed since. Also whether
+    /// it asked for everything.
+    pub async fn look(&self, recent: Option<&Look>) -> Result<(Look, bool)> {
         let (node, vms): (Node, Vec<Vm>) = (self.get("/node").await?, self.get("/vms").await?);
         // Without a size, everything would look full.
         ensure!(node.memory_total > 0 && node.cores > 0, "the node has just started and has not measured itself yet");
-        let (storage, isos, backups, fleet) = tokio::join!(self.get("/storage"), self.get("/isos"), self.get("/backups"), self.get("/fleet"));
+        let fleet = self.fleet().await;
+        if let Some(r) = recent.filter(|r| r.problems.is_empty() && r.same(&node, &vms, fleet.as_ref().ok())) {
+            return Ok((Look { node, vms, fleet: fleet.ok(), ..r.clone() }, false));
+        }
+        let (storage, isos, backups) = tokio::join!(self.get("/storage"), self.get("/isos"), self.get("/backups"));
         let mut problems = vec![];
         fn keep<T>(what: &str, r: Result<T>, problems: &mut Vec<String>) -> Option<T> {
             r.map_err(|e| problems.push(format!("There is no news of {what}: {e:#}"))).ok()
         }
-        Ok(Look {
+        let look = Look {
             node, vms, storage: keep("the storage", storage, &mut problems), isos: keep("the ISO images", isos, &mut problems),
             backups: keep("the backups", backups, &mut problems), fleet: keep("the other nodes", fleet, &mut problems), problems,
-        })
+        };
+        Ok((look, true))
     }
 
     /// The year by two hours, and the last month by half an hour.

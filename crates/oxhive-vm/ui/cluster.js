@@ -2,8 +2,25 @@
 
 import { ask, attempt, btn, date, h, head, mib, plural, run, state } from "./lib.js";
 import { EDIT, RESTART, guide, off, onLinux } from "./steps.js";
-import { table } from "./widgets.js";
+import { menuButton, table } from "./widgets.js";
 import { everywhere } from "./users.js";
+import { out as takenOut, removeNode } from "./leave.js";
+
+/** What it can stand now and, if some are missing, with all of them. */
+const standing = (d) => {
+  const all = d.failures_tolerated_with_all ?? d.failures_tolerated;
+  return !d.quorum || all === d.failures_tolerated ? `tolerates ${plural(all, "failure")}${d.quorum ? "" : " when all its nodes answer"}`
+    : `${d.failures_tolerated ? `now tolerates ${plural(d.failures_tolerated, "failure")}` : "now tolerates no failure"}, and ${all} when all its nodes answer`;
+};
+
+const command = (S) => (onLinux(S) ? "sudo -u oxhive /usr/lib/oxhive/oxhive-cluster --data /var/lib/oxhive/cluster" : "oxhive-cluster");
+
+/** A node that joined with the memory that it had then, as the page of before wrote it, and has more now. */
+function grown(S, d) {
+  const mine = d?.nodes.find((n) => n.id === d.id)?.capacity.memory_mib, has = Math.floor(S.node.memory_total / 2 ** 20);
+  if (d?.memory !== "before" || !(mine > 0) || mine >= has - has / 32) return null;
+  return h("li", {}, `This node is in the cluster with ${mib(mine)} of memory and it has ${mib(has)}, so the rest is not given to its machines. If nobody chose that, let it follow what the node has:`, h("pre", {}, `${command(S)} memory automatic`));
+}
 
 export function clusterPage(S) {
   const title = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("div");
@@ -17,13 +34,15 @@ export function clusterPage(S) {
     label: "Nodes", id: (n) => n.id, sort: "name",
     columns: [
       { id: "name", label: "Node", value: (n) => n.name },
-      { id: "role", label: "Role", value: (n) => (n.id === S.cluster.data.leader ? "Leader" : n.voter ? "Voter" : "Does not vote yet") },
+      { id: "role", label: "Role", value: (n) => (n.id === S.cluster.data.leader ? "Leader" : n.voter ? "Voter" : "Does not vote yet") + (S.cluster.data.missing?.includes(n.name) ? ", does not answer" : "") },
       { id: "state", label: "Maintenance", value: (n) => (n.maintenance ? "Yes" : "No"), cell: (n) => (n.maintenance ? state("paused", "In maintenance") : "No") },
       { id: "address", label: "Address", hide: "narrow", value: (n) => n.address },
       { id: "domain", label: "Failure domain", hide: "medium", value: (n) => n.domain },
       { id: "cpus", label: "Cores", num: true, hide: "medium", value: (n) => n.capacity.cpus },
       { id: "memory", label: "Memory", num: true, hide: "narrow", value: (n) => n.capacity.memory_mib, cell: (n) => mib(n.capacity.memory_mib) },
-      { id: "act", label: "", value: () => 0, sig: (n) => n.maintenance, cell: (n) => everywhere("administrator", "availability-manage") && btn(n.maintenance ? "End maintenance" : "Maintenance…", () => maintain(n), "plain") },
+      { id: "act", label: "", value: () => 0, sig: (n) => n.maintenance, cell: (n) => everywhere("administrator", "availability-manage") && menuButton(() => [
+        { label: n.maintenance ? "End maintenance" : "Maintenance…", icon: n.maintenance ? "play" : "pause", run: () => maintain(n) },
+        { label: "Remove from the cluster…", icon: "exit", danger: true, run: () => attempt(removeNode(S, n)) }], `Actions for ${n.name}`) },
     ],
     empty: () => h("p", {}, "No nodes"),
   });
@@ -32,10 +51,16 @@ export function clusterPage(S) {
     columns: [{ id: "vm", label: "Machine", value: (l) => l.vm }, { id: "node", label: "Held by", value: (l) => nameOfNode(l.node) }, { id: "epoch", label: "Epoch", num: true, value: (l) => l.epoch }],
     empty: () => h("p", {}, "No machine is protected by the cluster yet."),
   });
+  const left = table({
+    label: "Removed nodes", id: (g) => g.id, sort: "at",
+    columns: [{ id: "name", label: "Node", value: (g) => g.name }, { id: "at", label: "Removed", value: (g) => g.at, cell: (g) => date(g.at) }, { id: "by", label: "By", value: (g) => g.by }],
+    empty: () => h("p", {}, "None"),
+  });
+  const gone = h("section", { hidden: true }, h("div", { class: "bar" }, h("h2", {}, "Removed nodes")), left.el);
   const form = () => guide("Make a cluster", ["On the first node it is created; the others join it with an invitation that is used once."],
     [["This is", "first", "yes", [["yes", "The first node"], ["", "One that joins"]]], ["Name", "name", S.node.hostname ?? "node"], ["Address", "address", "192.0.2.10:8700", { placeholder: "HOST:8700" }]],
     ({ first, name, address }) => {
-      const linux = onLinux(S), prefix = linux ? "sudo -u oxhive /usr/lib/oxhive/oxhive-cluster --data /var/lib/oxhive/cluster" : "oxhive-cluster", self = `--name ${name} --address ${address} --memory-mib ${Math.floor(S.node.memory_total / 2 ** 20)}`;
+      const linux = onLinux(S), prefix = command(S), self = `--name ${name} --address ${address}`;
       return [!first && ["On a node that is already in the cluster, ask for an invitation. It is valid for ten minutes.", `${prefix} invite`],
         [first ? "Create it on this node. The address has to be the one where the others reach it, and cannot be changed later." : "Join with it. It is asked for, so that it does not stay in the history of the terminal.", first ? `${prefix} init ${self}` : `${prefix} join - ${self}`],
         ...(linux ? [["Open the configuration and add the service.", EDIT, `[[modules]]\nname = "cluster"\ncommand = "oxhive-cluster"\nargs = ["--data", "/var/lib/oxhive/cluster", "serve"]\nhealth_url = "http://127.0.0.1:8701/healthz"`], RESTART] : [["Leave it running.", "oxhive-cluster serve"]])];
@@ -44,23 +69,27 @@ export function clusterPage(S) {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Cluster"), title)), notes, out],
     update() {
       const c = S.cluster, d = c.data;
-      const kind = c.state;
+      const kind = c.state === "ok" && d.removed ? `removed ${d.removed.at}` : c.state;
       if (kind !== shown) {
         shown = kind;
-        out.replaceChildren(...(kind === "ok" ? [h("div", { class: "bar" }, h("h2", {}, "Nodes")), nodes.el, h("div", { class: "bar" }, h("h2", {}, "Leases")), leases.el]
+        out.replaceChildren(...(kind === "ok" ? [h("div", { class: "bar" }, h("h2", {}, "Nodes")), nodes.el, h("div", { class: "bar" }, h("h2", {}, "Leases")), leases.el, gone]
+          : d?.removed ? [takenOut(d.removed, onLinux(S))]
           : kind === "absent" ? [off("This node is not in a cluster", "A cluster keeps an agreement between three or more nodes about who is there and which one holds each machine. It is what starting machines elsewhere after a failure will need.",
             "It is not needed to manage several nodes from one place, nor to move machines between them: pairing them is enough.", null, h("a", { class: "btn", href: "#/nodes" }, "Pair nodes"), everywhere("administrator") && btn("How to make a cluster…", form, "plain"))]
             : [off("The cluster service is not answering", c.message, "The machines on this node are not affected.")]));
       }
-      title.textContent = kind === "ok" ? `${d.quorum ? "Has quorum" : "No quorum"}, ${plural(d.nodes.length, "node")}, tolerates ${plural(d.failures_tolerated, "failure")}` : "";
-      const warnings = d?.warnings ?? [];
-      if (notes.dataset.key !== warnings.join()) { notes.dataset.key = warnings.join(); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
-      if (kind === "ok") { nodes.set(d.nodes); leases.set(d.leases); }
+      title.textContent = kind === "ok" ? `${d.quorum ? "Has quorum" : "No quorum"}, ${plural(d.nodes.length, "node")}, ${standing(d)}` : "";
+      const warnings = d?.removed ? [] : d?.warnings ?? [], more = d?.removed ? null : grown(S, d), key = [...warnings, more?.textContent].join();
+      if (notes.dataset.key !== key) { notes.dataset.key = key; notes.replaceChildren(...warnings.map((w) => h("li", {}, w)), ...(more ? [more] : [])); }
+      if (kind === "ok") { nodes.set(d.nodes); leases.set(d.leases); left.set(d.gone ?? []); gone.hidden = !d.gone?.length; }
     },
   };
 }
 
 const MODULE = { running: ["running", "Running"], starting: ["busy", "Starting"], backoff: ["busy", "Restarting"], failed: ["failed", "Failed"], stopping: ["busy", "Stopping"], stopped: ["stopped", "Stopped"] };
+/** For how long it has not answered, although it is seen to work. */
+const silent = (m) => (m.silent_since ? Math.max(0, Math.round((Date.now() / 1000 - m.silent_since) / 5) * 5) : null);
+
 export function modulesPage(S) {
   const out = h("div");
   let shown = "";
@@ -68,7 +97,7 @@ export function modulesPage(S) {
     label: "Services", id: (m) => m.name, sort: "name",
     columns: [
       { id: "name", label: "Service", value: (m) => m.name },
-      { id: "state", label: "State", value: (m) => (MODULE[m.state] ?? ["", m.state])[1], sig: (m) => `${m.state} ${m.healthy}`, cell: (m) => (m.state === "running" && m.healthy === false ? state("warn", "Not answering") : state(...(MODULE[m.state] ?? ["busy", m.state]))) },
+      { id: "state", label: "State", value: (m) => (MODULE[m.state] ?? ["", m.state])[1], sig: (m) => `${m.state} ${m.healthy} ${silent(m)} ${m.waits_for_drive}`, cell: (m) => (silent(m) !== null ? state("warn", m.waits_for_drive ? `Waiting for a drive for ${silent(m)} s: it is not restarted, because it could not end. Look at the drives of this node` : `Slow: it has not answered for ${silent(m)} s`) : m.state === "running" && m.healthy === false ? state("warn", "Not answering") : state(...(MODULE[m.state] ?? ["busy", m.state]))) },
       { id: "restarts", label: "Restarts", num: true, value: (m) => m.restarts },
       { id: "since", label: "Since", hide: "narrow", value: (m) => m.since, cell: (m) => date(m.since) },
       { id: "pid", label: "Process", num: true, hide: "medium", value: (m) => m.pid ?? "–" },

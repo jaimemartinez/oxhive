@@ -33,9 +33,9 @@ With the token, and only for `oxhive-vm`, which decides who may ask what.
 | Route | |
 |---|---|
 | `GET /healthz` | Without a token. 503 if it stops looking |
-| `GET /v1/advice` | Advice, what can run out, what is not known yet, what was put away |
+| `GET /v1/advice` | Advice, what can run out, what is not known yet, what was put away. With `?fresh=true` it looks again first |
 | `GET /v1/costs` | Prices, groups and the cost of a month |
-| `POST /v1/what-if` | `{"what":"fail","node"}`, `{"what":"add","count","cores","memory_mib","disk_gib"}`, `{"what":"replace","node","cores","memory_mib"}` or `{"what":"move","vm","node","to"}` |
+| `POST /v1/what-if` | `{"what":"fail","node"}`, `{"what":"add","count","cores","memory_mib","disk_gib"}`, `{"what":"replace","node","cores","memory_mib"}` or `{"what":"move","vm","node","to"}`. It looks again first. `at` is when it looked, and `old` why that may no longer be true, or `null` |
 | `POST`, `DELETE /v1/advice/{key}/dismiss` | Put away, bring back |
 | `PUT /v1/settings` | `{"prices":{"currency","hardware","years","energy_kwh","idle_watts","busy_watts","space_tib"},"groups":[{"name","machines":["web-*"]}],"weekly":false}`. Everything is optional, and what is left out is taken away |
 | `POST /v1/refresh` | `{"vm":100}` or `{}`: look again now |

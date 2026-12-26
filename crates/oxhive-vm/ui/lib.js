@@ -16,6 +16,17 @@ export function h(tag, props = {}, ...children) {
   return el;
 }
 
+/**
+ * Puts `next` in `el`, and leaves in its place what says the same: a button that is replaced while somebody presses it loses the
+ * click. `same`: whether what its buttons use has not changed either.
+ */
+export function redraw(el, next, same) {
+  const old = [...el.childNodes];
+  // One that is kept by its owner may have moved: then they all go in again.
+  if (old.length !== next.length || next.some((n, i) => old.includes(n) && old[i] !== n)) return el.replaceChildren(...next);
+  old.forEach((o, i) => { if (o !== next[i] && !(same && o.isEqualNode(next[i]))) o.replaceWith(next[i]); });
+}
+
 export function svg(tag, attrs, ...children) {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
@@ -150,13 +161,17 @@ export async function run(path, options) {
   try {
     const { task: id } = await api(path, options);
     onChange();
-    for (;;) {
-      const t = await api(`${at}/tasks/${id}`);
-      if (t.state === "ok") return;
-      if (t.state === "error") throw new Error(t.message);
-      await sleep(300);
-    }
+    await ended(at, id);
   } finally { onChange(); }
+}
+/** Waits for the end of a task of that node. Throws if it failed. */
+export async function ended(at, id) {
+  for (;;) {
+    const t = await api(`${at}/tasks/${id}`);
+    if (t.state === "ok") return;
+    if (t.state === "error") throw new Error(t.message);
+    await sleep(300);
+  }
 }
 
 // ---- Messages ----

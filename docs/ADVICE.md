@@ -136,7 +136,8 @@ How much a snapshot holds is not measured: it says how much the disks grew since
 
 A node fails, some machines more, a node changed for another, or a machine taken elsewhere. It is
 answered by `oxhive-placement`, with the rules of high availability: what counts is the memory that
-each machine has assigned, and four virtual cores go on each real one. It says where each one would go,
+each machine has assigned, and four virtual cores go on each real one. Of the memory of each node only what is for its machines
+counts, as in *Guarantees* of RESOURCES.md: not what it keeps for itself, nor the least that the cache of ZFS keeps. A new node is counted without ZFS. It says where each one would go,
 which ones do not fit and what they lack, and what the answer does not count: that the disks of a
 node that fails are lost with it, or that a node does not answer now.
 
@@ -176,7 +177,9 @@ With 1000 machines and a year of history of each, on a desktop computer, with 3 
 
 On a slower server with other work, reading took four times as long. What `oxhive-vm` spends in giving those histories is not in the table: here they came from a stand-in.
 
-It goes round every ten minutes. The history of each machine is read once a day, one at a time, and
+It goes round every ten minutes, and also when somebody opens Capacity or asks What if: then it looks again at the
+nodes and the machines, and at the drives and the backups if anything changed or a minute has gone by. It does not
+take more than 10 s. If it cannot, it answers with what it had and says that it is old. The history of each machine is read once a day, one at a time, and
 it rests three times as long as each one took. After a restart, the first answers come at once and
 the histories bit by bit; the page says how many are left.
 

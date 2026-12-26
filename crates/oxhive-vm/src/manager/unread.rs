@@ -1,10 +1,11 @@
 //! A machine whose files cannot be read: written by a later version, damaged, or of another machine.
 //!
 //! It stays on the list with its reason, and only it waits. What can be known of it still counts: its
-//! number, its disks, its cards and who it is. Nothing of it is written, deleted, started nor copied, what
+//! number, its disks, its devices, its cards and who it is. Nothing of it is written, deleted, started nor copied, what
 //! runs goes on running and can be switched off, and it comes back by itself once its files can be read.
 
 use super::*;
+use crate::devices::Held;
 use crate::model::{Card, Forward, Place};
 use crate::resources::Resources;
 use serde::de::DeserializeOwned;
@@ -16,7 +17,7 @@ pub struct Unread {
     why: String,
     /// What can be done.
     cure: String,
-    /// It may have disks in other places that nobody can name now.
+    /// It may have disks in other places, or devices of the node, that nobody can name now.
     #[serde(skip)]
     pub(super) unsure: bool,
 }
@@ -71,6 +72,11 @@ pub(super) fn of_json(file: &Path, e: &serde_json::Error, unsure: bool) -> Unrea
     unread(file, why, cure, unsure)
 }
 
+/// Of what had to be written when starting.
+pub(super) fn unwritten(file: &Path, e: &anyhow::Error) -> Unread {
+    unread(file, format!("what was decided about its migration cannot be written: {e:#}"), "Free space in the drive with the data of Oxhive".into(), true)
+}
+
 fn of_io(file: &Path, e: &std::io::Error, unsure: bool) -> Unread {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     unread(file, format!("{name} cannot be read: {e}"), "Look at the health of the drive with the data of Oxhive, and at who may read the file".into(), unsure)
@@ -110,7 +116,16 @@ fn settings(id: u32, v: &Value) -> Settings {
     s
 }
 
-/// What can be known of it, and whether that is all of its disks.
+/// With the device it is enough to know that nobody else may have it.
+fn device(v: &Value) -> Option<Held> {
+    known(v).or_else(|| {
+        let device = serde_json::from_value(v["device"].clone()).ok()?;
+        let text = |k: &str| v[k].as_str().unwrap_or("Unknown").to_string();
+        Some(Held { slot: v["slot"].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(0), device, name: text("name"), what: text("what"), optional: false })
+    })
+}
+
+/// What can be known of it, and whether that is all of its disks and devices.
 pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
     let v = v.unwrap_or(&Value::Null);
     let mut sure = v["disks"].is_array();
@@ -123,6 +138,9 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
     };
     let disks: Vec<Disk> = v["disks"].as_array().into_iter().flatten().map(&mut one).collect();
     let detached: Vec<Detached> = v["detached"].as_array().into_iter().flatten().map(|d| Detached { disk: one(&d["disk"]), since: d["since"].as_u64().unwrap_or(0) }).collect();
+    let held = v["devices"].as_array();
+    let devices: Vec<Held> = held.into_iter().flatten().filter_map(device).collect();
+    let all = held.map_or(v["devices"].is_null(), |l| l.len() == devices.len());
     let mut vm = Vm {
         id,
         identity: v["identity"].as_str().filter(|i| !i.is_empty()).map(String::from),
@@ -135,8 +153,8 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
         template: v["template"] == true,
         guest: None,
         isolated: v["isolated"].as_array().map(|l| l.iter().filter_map(known::<Card>).collect()),
-        // Nobody else gets them.
-        devices: v["devices"].as_array().into_iter().flatten().filter_map(known).collect(),
+        devices,
+        clock: known(&v["clock"]),
     };
     if !sure {
         // Those that are in its folder, at least.
@@ -145,7 +163,7 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
         files.sort_unstable();
         vm.disks.extend(files.into_iter().map(|n| Disk { number: Some(n), ..Default::default() }));
     }
-    (vm, sure)
+    (vm, sure && all)
 }
 
 fn config(id: u32, dir: &Path) -> (Vm, Option<Unread>) {
@@ -230,10 +248,18 @@ impl Entry {
 }
 
 impl Manager {
+    fn unsure(&self) -> Option<Vm> {
+        self.entries().iter().find(|e| e.unread().is_some_and(|u| u.unsure)).map(|e| e.vm())
+    }
+
+    /// Why any device of the node may be of a machine without anybody being able to tell.
+    pub(super) fn unsure_of_devices(&self) -> Option<String> {
+        self.unsure().map(|vm| format!("It is not known which devices machine {} ({}) has, because its files cannot be read", vm.id, vm.settings.name))
+    }
+
     /// Why there may be disks in use that nobody can name.
     pub(super) fn unsure_of_disks(&self) -> Option<String> {
-        let one = self.entries().iter().find(|e| e.unread().is_some_and(|u| u.unsure)).map(|e| e.vm());
-        let one = one.or_else(|| self.lost.iter().find(|l| self.entry(l.vm.id).is_err()).map(|l| l.vm.clone()))?;
+        let one = self.unsure().or_else(|| self.lost.iter().find(|l| self.entry(l.vm.id).is_err()).map(|l| l.vm.clone()))?;
         Some(format!("It is not known which disks machine {} ({}) has, because its files cannot be read", one.id, one.settings.name))
     }
 
@@ -326,6 +352,30 @@ impl Manager {
         mine.filter(|vm| unread.iter().all(|u| u["id"] != vm.id)).map(|vm| json!({ "id": vm.id, "name": vm.settings.name })).collect()
     }
 
+    /// The copies that still need the original, or pass for it.
+    pub fn copies_lost_by(&self, words: &[String]) -> Vec<Value> {
+        if words.iter().any(|w| w == COPIED) {
+            return vec![];
+        }
+        let unread = if words.is_empty() { vec![] } else { self.too_new_for(words) };
+        let mine = self.entries().into_iter().filter(|e| e.shared_with().is_some() || e.is_apart()).map(|e| e.vm());
+        mine.filter(|vm| unread.iter().all(|u| u["id"] != vm.id)).map(|vm| json!({ "id": vm.id, "name": vm.settings.name })).collect()
+    }
+
+    /// The rules for what leaves the machines that a version would not apply, by the network between
+    /// nodes that has them or none if it is this node. Nothing if it cannot be known.
+    pub async fn exits_lost_by(&self, words: &[String]) -> Option<Vec<String>> {
+        if words.iter().any(|w| w == EXITS) {
+            return Some(vec![]);
+        }
+        let mut all = self.shared_exits();
+        if let Some(net) = self.net() {
+            let v = net.call("GET", "/v1/vm/state", &Value::Null, 15).await.ok()?;
+            all.extend(v["intent"]["exits"].as_array().into_iter().flatten().filter_map(|r| r["name"].as_str().map(String::from)));
+        }
+        Some(all)
+    }
+
     /// The machines with something that a version which only understands `words` could not read.
     pub fn too_new_for(&self, words: &[String]) -> Vec<Value> {
         let knows: BTreeSet<&str> = words.iter().map(String::as_str).collect();
@@ -341,6 +391,26 @@ impl Manager {
             (!new.is_empty()).then_some(one)
         }).collect()
     }
+
+    /// The machines with limits or guarantees that a version which only understands `words` would leave out.
+    pub fn plainer_for(&self, words: &[String]) -> Vec<Value> {
+        self.entries().iter().filter(|e| e.unread().is_none()).filter_map(|e| {
+            let vm = e.vm();
+            // Written whole, not as in the file.
+            let said = said_by(&json!({ "settings": vm.settings, "next": vm.next }));
+            let lost = said.iter().any(|w| w.starts_with("resources.") && !w.contains('=') && !words.contains(w)) && !vm.later().is_empty();
+            lost.then(|| json!({ "id": vm.id, "name": vm.settings.name }))
+        }).collect()
+    }
+
+    /// The machines whose QEMU has a device that such a version does not make, so it could not move them while they run.
+    pub fn held_by(&self, words: &[String]) -> Vec<Value> {
+        let knows = words.iter().any(|w| w == "give_back");
+        self.entries().iter().filter(|e| !knows && e.runtime().is_some()).filter_map(|e| {
+            let vm = e.vm();
+            vm.shape.is_some_and(|s| s.gives).then(|| json!({ "id": vm.id, "name": vm.settings.name }))
+        }).collect()
+    }
 }
 
 pub(super) fn runtime(dir: &Path) -> Option<Runtime> {
@@ -352,8 +422,13 @@ pub(super) fn runtime(dir: &Path) -> Option<Runtime> {
 /// Where a value is one of a few words, and a later version may have another.
 const CHOICES: [&str; 9] = ["arch", "firmware", "boot", "system", "screen.card", "screen.pointer", "resources.importance", "networks.mode", "disks.bus"];
 
+/// That there may be rules for what leaves the machines.
+const EXITS: &str = "network-exits";
+
 /// That a machine may have its memory in its folder, to go on with it.
 const SUSPENDED: &str = "suspended";
+/// That a machine may be on the disks of another, or without its networks because it still passes for it.
+const COPIED: &str = "copied";
 
 /// The fields of the configuration of a machine that a version refuses if it does not know them, as
 /// `networks.mode` or `networks.mode=user`.
@@ -385,6 +460,9 @@ fn said_by(vm: &Value) -> BTreeSet<String> {
     out
 }
 
+/// It gives the services of several machines. Not a setting of a machine, hence the sign.
+pub const SERVICES: &str = "node:services";
+
 /// All that this version understands, asked of the code that reads it. It goes in the package, so that a
 /// later version can say what is lost by going back to this one.
 pub fn understood() -> BTreeSet<String> {
@@ -393,7 +471,7 @@ pub fn understood() -> BTreeSet<String> {
         e.split_once("expected").map(|(_, l)| l.split('`').skip(1).step_by(2).map(String::from).collect()).unwrap_or_default()
     }
     let strange = || json!({ "?": 0 });
-    let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().chain([SUSPENDED.into()]).collect();
+    let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().chain([SUSPENDED, EXITS, SERVICES, COPIED].map(String::from)).collect();
     all.extend(crate::access::CATALOGUE.iter().map(|a| format!("permission={}", a.permission.word())));
     let mut add = |path: &str, sign: char, words: Vec<String>| all.extend(words.into_iter().map(|w| format!("{path}{sign}{w}")));
     add("autostart", '.', expected::<crate::model::Autostart>(strange()));

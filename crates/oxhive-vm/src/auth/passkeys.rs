@@ -227,6 +227,27 @@ impl Auth {
         Ok(hash)
     }
 
+    /// For what is not trusted to a password alone, whoever it is.
+    pub fn prove_with_second(&self, ip: IpAddr, who: &Identity, password: &str, given: &Second) -> Result<()> {
+        let managed = self.state().users.get(&who.user).is_some_and(User::managed);
+        if managed {
+            return Err(forbidden("This node cannot know whether your company account has a second factor: an administrator with a password and a second factor here has to do it"));
+        }
+        if !self.state().needs_second(&who.user) {
+            return Err(forbidden("This needs a second factor: turn it on in your account first"));
+        }
+        self.prove(ip, who, password, given).map(drop)
+    }
+
+    /// For what can shut people out of the node: a session left open is not enough for whoever has a second factor.
+    pub fn prove_second(&self, who: &Identity, given: &Second) -> Result<()> {
+        let mut s = self.state();
+        if s.needs_second(&who.user) && !(given.given() && self.second(&mut s, &who.user, given, &Aim::Prove(who))?) {
+            return Err(forbidden(WRONG_CODE));
+        }
+        Ok(())
+    }
+
     /// To prove it with a passkey. Null if there is none that works here.
     pub fn begin_proof(&self, who: &Identity, at: Option<&Origin>) -> Result<Value> {
         Ok(json!(self.ask(&self.state(), &who.user, at, &Aim::Prove(who))?))

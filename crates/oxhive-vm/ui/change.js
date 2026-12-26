@@ -23,10 +23,10 @@ export function changePlan(vm, read) {
     const mine = ++turn;
     if (old || !form.checkValidity()) return;
     try {
-      const { changes } = await api(`${vm.url}/changes/check`, { method: "POST", body: read(new FormData(form)) });
+      const { changes, cut_off } = await api(`${vm.url}/changes/check`, { method: "POST", body: read(new FormData(form)) });
       if (mine !== turn) return;
       const wait = changes.filter((c) => !c.now);
-      el.replaceChildren(...[list("Now", changes.filter((c) => c.now)), list("From its next start", wait), wait.length > 0 && h("p", { class: "muted" }, "It has to be shut down and started from here. Restarting from inside its system is not enough.")].filter(Boolean));
+      el.replaceChildren(...[cut_off && h("ul", { class: "notes" }, h("li", { class: "bad" }, `This node cannot tell the cluster now: ${cut_off}. The tags that you take off stop giving access here at once. If this node fails before the cluster knows, they give it on the node that starts the machine, until this one is back.`)), list("Now", changes.filter((c) => c.now)), list("From its next start", wait), wait.length > 0 && h("p", { class: "muted" }, "It has to be shut down and started from here. Restarting from inside its system is not enough.")].filter(Boolean));
     } catch (e) {
       if (mine !== turn) return;
       // A node with an older version changes nothing while the machine runs.

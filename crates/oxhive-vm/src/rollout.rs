@@ -4,6 +4,7 @@
 //! What is being done is on the disk before it is done, because this node restarts too, the last one.
 
 use crate::api::{App, CSRF_HEADER};
+use crate::audit_api::BROKEN;
 use crate::auth::Identity;
 use crate::error::{Error, Result};
 use crate::manager::write_atomic;
@@ -97,6 +98,8 @@ const LOOK: Duration = Duration::from_secs(3);
 const SILENT: u32 = 200;
 const TO_UPDATE: u32 = 1200;
 const TO_EMPTY: u32 = 2400;
+/// How many plans are asked for while something is not known. Each one already waits 20 s for it.
+const TO_DECIDE: u32 = 15;
 
 type Step<T = ()> = std::result::Result<T, String>;
 
@@ -130,6 +133,16 @@ async fn maintenance(n: &impl Net, node: &Option<String>) -> Step<Option<(u64, O
     }
 }
 
+/// Why a node did not take the package. The first versions failed with any that another node sent them, and only knew how to say
+/// that something had failed.
+fn taken(e: No) -> String {
+    if e.status == Some(500) && e.message == BROKEN {
+        "it failed while the package was arriving. Its version is probably one of the first, which do not take it from another node: update it once on its own page, and after that it can be done from here".into()
+    } else {
+        e.message
+    }
+}
+
 /// Written down before the step is made.
 fn to(n: &impl Net, r: &mut Rollout, i: usize, stage: Stage) -> Step {
     r.nodes[i].stage = stage;
@@ -147,7 +160,7 @@ async fn one(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
         if v["installed"]["version"] != version.as_str() {
             if v["ready"]["version"] != version.as_str() {
                 to(n, r, i, Stage::Sending)?;
-                n.send(&node).await?;
+                n.send(&node).await.map_err(taken)?;
             }
             let v = state(n, &node).await?;
             if v["ready"]["data"] != v["installed"]["data"] {
@@ -187,10 +200,23 @@ async fn empty(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
     let node = r.nodes[i].node.clone();
     let Some((_, phase)) = maintenance(n, &node).await? else { return Ok(()) };
     if phase.is_none() {
-        let plan = n.ask(&node, Method::POST, "/ha/plan", None).await?;
-        let texts = |k: &str| plan[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
-        let no = [texts("blockers"), texts("risks")].concat();
-        if !no.is_empty() { return Err(format!("it cannot be emptied: {}", no.join(". "))) }
+        let mut left = TO_DECIDE;
+        let plan = loop {
+            let plan = n.ask(&node, Method::POST, "/ha/plan", None).await?;
+            let texts = |k: &str| plan[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+            let no = [texts("blockers"), texts("risks")].concat();
+            if !no.is_empty() { return Err(format!("it cannot be emptied: {}", no.join(". "))) }
+            let unknown: Vec<&str> = plan["undecided"].as_array().into_iter().flatten().filter_map(|d| d["text"].as_str()).collect();
+            if unknown.is_empty() { break plan }
+            left -= 1;
+            if left == 0 { return Err(format!("it cannot be emptied, because it is not known {}", unknown.join(", nor "))) }
+            n.wait(LOOK).await;
+        };
+        // RULE: nobody is asked here whether a machine may stop. The steps say it in every version, also those without `stops`.
+        let stops: Vec<&str> = plan["steps"].as_array().into_iter().flatten().filter(|s| s["how"] == "restart").filter_map(|s| s["text"].as_str()).collect();
+        if !stops.is_empty() {
+            return Err(format!("machines would have to be shut down to empty it, and an update of all the nodes does not do that: {}. Empty it on its own page, where that is accepted, and begin again", stops.join(". ")));
+        }
         // Before, so that it is known after a cut. Ending one that did not begin does no harm.
         r.nodes[i].ours = true;
         to(n, r, i, Stage::Emptying)?;
@@ -454,7 +480,13 @@ mod tests {
         breaks: bool,
         maintenance: Option<&'static str>,
         blockers: Vec<&'static str>,
+        /// It would shut a machine down.
+        stops: bool,
+        /// Plans in which something is not known yet.
+        late: u32,
         lost: bool,
+        /// What it says when the package arrives, if it does not take it.
+        refuses: Option<(u16, &'static str)>,
     }
 
     #[derive(Default)]
@@ -493,7 +525,12 @@ mod tests {
                     if seen == Some("draining") { o.maintenance = Some("ready") }
                     json!({ "ha": { "state": "ok", "data": { "node": 1, "maintenance": seen.map_or(json!({}), |p| json!({ "1": { "phase": p } })) } } })
                 }
-                "/ha/plan" => json!({ "id": "p", "blockers": o.blockers, "risks": [] }),
+                "/ha/plan" => {
+                    let late = o.late > 0;
+                    o.late = o.late.saturating_sub(1);
+                    let steps = if o.stops { json!([{ "id": 1, "how": "restart", "text": "shut down db (1) and start it on b" }]) } else { json!([]) };
+                    json!({ "id": "p", "blockers": o.blockers, "risks": [], "steps": steps, "undecided": if late { json!([{ "id": 1, "text": "whether db (1) can be moved" }]) } else { json!([]) } })
+                }
                 "/ha/maintenance" => { o.maintenance = Some("draining"); Value::Null }
                 "/ha/maintenance/1" => { o.maintenance = None; Value::Null }
                 "/updates/start" => {
@@ -506,7 +543,10 @@ mod tests {
             })
         }
         async fn send(&self, node: &Option<String>) -> std::result::Result<Value, No> {
-            self.0.lock().unwrap().nodes.get_mut(node.as_deref().unwrap_or("me")).unwrap().ready = true;
+            let mut w = self.0.lock().unwrap();
+            let o = w.nodes.get_mut(node.as_deref().unwrap_or("me")).unwrap();
+            if let Some((status, m)) = o.refuses { return Err(no(status, m)) }
+            o.ready = true;
             Ok(Value::Null)
         }
         fn allowed(&self) -> bool {
@@ -558,6 +598,29 @@ mod tests {
         let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().blockers = vec!["db cannot move"]);
         let r = run(&f, r).await.unwrap();
         assert!(r.nodes[0].why.as_ref().unwrap().contains("db cannot move") && f.0.into_inner().unwrap().nodes["a"].maintenance.is_none(), "{r:?}");
+
+        // Nobody accepted here that a machine stops, nor is what is not known taken for that.
+        let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().stops = true);
+        let r = run(&f, r).await.unwrap();
+        assert!(r.nodes[0].why.as_ref().unwrap().contains("shut down db (1)") && !f.0.into_inner().unwrap().log.iter().any(|l| l.ends_with("/ha/maintenance")), "{r:?}");
+        let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().late = u32::MAX);
+        let r = run(&f, r).await.unwrap();
+        assert!(r.nodes[0].why.as_ref().unwrap().contains("not known whether db (1) can be moved") && !f.0.into_inner().unwrap().log.iter().any(|l| l.ends_with("/ha/maintenance")), "{r:?}");
+        let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().late = 3);
+        assert_eq!(run(&f, r).await.unwrap().state, How::Done);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_does_not_take_the_package_says_what_to_do() {
+        // As the first versions answer. Any other reason is told as it came.
+        for (refuses, told) in [((500, "Internal failure"), "update it once on its own page"), ((500, "there is no room"), "there is no room"), ((409, "it was signed with a key that this node does not trust"), "does not trust")] {
+            let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().refuses = Some(refuses));
+            let r = run(&f, r).await.unwrap();
+            let why = r.nodes[0].why.as_deref().unwrap();
+            assert!(r.state == How::Stopped && why.contains(told) && !why.contains("Internal failure"), "{r:?}");
+            // It was not emptied for nothing, and the others were not touched.
+            assert!(f.0.into_inner().unwrap().log.is_empty());
+        }
     }
 
     #[tokio::test]

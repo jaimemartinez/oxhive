@@ -108,6 +108,49 @@ impl Process {
     }
 }
 
+/// What the cluster knows of each protected machine is asked for apart: the state is read every second and a half.
+#[test]
+fn the_records_of_the_machines_do_not_weigh_on_the_state() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut a, r) = Process::create(root.path(), "a", None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    a.start();
+    wait_until("a has quorum", || a.ready(1) && a.status()["nodes"][0]["id"] == 1);
+    let put = |key: &str, value: &str| {
+        wait_until("it is written", || match a.api("PUT", &format!("/v1/records/{key}"), Some(json!({"value": value, "expect": 0}))) {
+            (200, _) => true,
+            (504, _) => false,
+            other => panic!("{other:?}"),
+        });
+    };
+    let took = |path: &str| {
+        let t = Instant::now();
+        for _ in 0..20 {
+            assert_eq!(a.api("GET", path, None).0, 200);
+        }
+        t.elapsed() / 20
+    };
+    put("ha-vm-1", "{}");
+    // Those that the cluster writes by itself when it begins.
+    wait_until("it has its own records", || ["cluster-log", "memory-1"].iter().all(|k| !a.api("GET", "/v1/state", None).1["records"][k].is_null()));
+    let (state, before) = (a.api("GET", "/v1/state", None).1.to_string().len(), took("/v1/state"));
+    let one = "x".repeat(4096);
+    (0..200).for_each(|i| put(&format!("copy-{}", 100 + i), &one));
+    let (after, all) = (took("/v1/state"), took("/v1/records?prefix=copy-&names=true"));
+    println!("state: {before:?} without records, {after:?} with 200; their names: {all:?}; one: {:?}", took("/v1/records?prefix=copy-150"));
+
+    let s = a.api("GET", "/v1/state", None).1;
+    assert!(s["records"].as_object().unwrap().keys().eq(["cluster-log", "ha-vm-1", "memory-1"]) && s.to_string().len() < state + 200, "{s}");
+    let v = a.api("GET", "/v1/records?prefix=copy-15&names=false", None).1;
+    assert_eq!((&v["count"], &v["bytes"], &v["older"], &v["alone"], &v["id"]), (&json!(200), &json!(200 * 4096), &json!(true), &json!(0), &json!(1)));
+    assert!(v["records"].as_object().unwrap().len() == 10 && v["records"]["copy-150"]["value"] == json!(one), "{}", v["records"]["copy-150"]);
+    let names = a.api("GET", "/v1/records?prefix=copy-&names=true", None).1;
+    assert!(names["records"].as_object().unwrap().len() == 200 && names["records"]["copy-150"]["value"] == "" && names["records"]["copy-150"]["version"] == v["records"]["copy-150"]["version"]);
+    put("copy-knows-1", "1");
+    assert_eq!(a.api("GET", "/v1/records?prefix=ha-", None).1["older"], false);
+    assert_eq!(a.http("GET", "/v1/records?prefix=copy-", None, false).unwrap().0, 401);
+}
+
 #[test]
 fn three_processes() {
     let root = tempfile::tempdir().unwrap();
@@ -164,6 +207,20 @@ fn three_processes() {
     let (code, v) = b.api("POST", "/v1/leases/web", Some(json!({"duration_ms": 60000})));
     assert_eq!(code, 200, "{v}");
     assert!(v["epoch"].as_u64().unwrap() > epoch);
+
+    // Its memory: what was given when it was made, until somebody changes it, and the others see it.
+    let memory = |p: &Process, n: usize| p.status()["nodes"][n]["capacity"]["memory_mib"].as_u64().unwrap();
+    assert_eq!((memory(&b, 0), a.status()["memory"].clone()), (1024, json!("chosen")));
+    let change = |to: &str| binary().arg("--data").arg(&a.dir).args(["memory", to]).output().unwrap();
+    assert!(change("automatic").status.success() && !change("0").status.success() && !change("much").status.success());
+    assert_eq!(a.status()["memory"], "automatic");
+    // It is looked at once a minute.
+    a.kill();
+    a.start();
+    wait_until("the others see what it has", || memory(&b, 0) == oxhive_cluster::memory::total_mib() && a.ready(3));
+    // One that a version of before put there.
+    std::fs::remove_file(a.dir.join("memory.json")).unwrap();
+    assert_eq!((a.status()["memory"].clone(), a.api("GET", "/v1/state", None).1["memory"].clone()), (json!("before"), json!("before")));
 
     // Shared records: seen elsewhere with the leases, and never overwritten blindly.
     let (code, v) = a.api("PUT", "/v1/records/note", Some(json!({"value": "{\"a\":1}", "expect": 0})));

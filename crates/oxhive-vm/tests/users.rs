@@ -16,8 +16,19 @@ use tower::ServiceExt;
 
 #[path = "users/access.rs"]
 mod access;
+#[path = "users/destinations.rs"]
+mod destinations;
 #[path = "users/passkeys.rs"]
 mod passkeys;
+#[path = "users/reactions.rs"]
+mod reactions;
+#[path = "users/requests.rs"]
+mod requests;
+#[path = "users/schedule.rs"]
+mod schedule;
+#[cfg(unix)]
+#[path = "users/setup.rs"]
+mod setup;
 
 const PASSWORD: &str = "only for these tests";
 
@@ -168,30 +179,37 @@ async fn each_role_reaches_only_its_routes() {
     // viewer, operator, administrator of one machine, administrator
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
-        (_, p) if p.starts_with("/users") || p.starts_with("/vpn") || p.starts_with("/shares") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p == "/updates" || p == "/downloads" => "nnny",
-        ("GET", "/cluster" | "/ha" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
+        (_, p) if p.starts_with("/users") || p.starts_with("/vpn") || p.starts_with("/shares") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p.starts_with("/setup") || p == "/updates" || p == "/downloads" => "nnny",
+        ("GET", "/cluster" | "/ha" | "/balance" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/networks/services" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/networks/follow" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
         (_, p) if p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/origins") || p.starts_with("/plans/") => "nnny",
+        (_, "/alerts/destinations" | "/alerts/destinations/{name}" | "/alerts/destinations/{name}/everyone") => "nnny",
         (_, "/alerts/destinations/{name}/test") => "nnny",
-        (_, "/advice/settings") => "nnny",
+        (_, "/advice/settings" | "/cluster/nodes/{id}/removal") => "nnny",
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nynn+",
         ("GET", "/containers/status" | "/containers/images" | "/containers/volumes") => "yynn+",
         ("GET", "/containers/systems") => "nnny",
         // The one of a machine does not see that there are containers: it gets a 404, which here is a `y`.
-        (_, "/containers/{id}/copy") => "nnyy",
+        (_, "/containers/{id}/copy" | "/containers/{id}/tags") => "nnyy",
+        (_, "/containers/{id}/groups/forget") => "nnny",
         ("GET", "/containers/{id}/logs") => "nyyy",
         ("PUT" | "DELETE", "/containers/{id}") => "nnyy",
         (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyyy",
+        (_, "/backups/{backup}/earlier") => "nnny",
         ("GET", "/backups/{backup}/trial/screen") => "nyhy",
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyhy",
         ("POST", "/backups/{backup}/put-back") => "nnhy",
         (_, "/vms/{id}/backups/claim") => "nnny",
         (_, "/vms/{id}/looks") => "nyyy",
-        (_, "/vms/{id}/looks/accept" | "/vms/{id}/connect" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nnyy",
-        ("GET", "/imports" | "/storage/pools" | "/devices") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
+        (_, "/vms/{id}/looks/accept" | "/vms/{id}/had" | "/vms/{id}/connect" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nnyy",
+        (_, p) if p.starts_with("/networks/captures") || p.starts_with("/networks/seen") || p.starts_with("/networks/drafts") || p == "/networks/past" => "nnny",
+        ("GET", "/imports" | "/storage/pools" | "/devices") | ("POST", "/vms/{id}/clone" | "/vms/{id}/copies" | "/vms/{id}/copies/separate" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
         (_, "/vms/{id}/folders") => "nnny",
         (_, p) if p.starts_with("/vms/{id}/export") => "nnyy",
-        (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
+        (_, "/vms/{id}/clone/cancel" | "/vms/{id}/separate" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial") | ("POST", "/vms/{id}/trim") => "nyyy",
+        (m, p) if m != "GET" && p.starts_with("/catalogue") => "nnny",
+        (_, "/requests/{request}/approve" | "/requests/{request}/refuse") => "nnyy",
+        (m, p) if m != "GET" && (p.starts_with("/actions") || p.starts_with("/requests")) => "nyyy",
         ("GET", _) => "yyyy",
         ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/devices" | "/vms/{id}/devices/{slot}" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/bus" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nnyy",
         (_, p) if p.starts_with("/vms/{id}/snapshot-rule") || p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nnyy",
@@ -209,7 +227,7 @@ async fn each_role_reaches_only_its_routes() {
             want = format!("{}y", &want[..3]);
         }
         // An unknown power action and an unreadable body keep the machine as it is.
-        let url = path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none").replace("{volume}", "none");
+        let url = path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{action}", "none").replace("{rule}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none").replace("{volume}", "none");
         if *method == "DELETE" && (*path == "/vms/{id}") {
             continue;
         }
@@ -356,10 +374,36 @@ async fn the_next_machine_with_the_same_id_is_not_inherited() {
     let s = Server::new().await;
     let ana = s.user("ana", "administrator", json!([100])).await;
     s.done(&ana, "DELETE", "/vms/100", None).await;
+    let before = s.get(&s.admin, "/tasks").await;
+    let old: Vec<u64> = before.as_array().unwrap().iter().filter(|t| t["vm"] == 100).map(|t| t["id"].as_u64().unwrap()).collect();
+    assert!(!old.is_empty(), "{before}");
     let settings = json!({ "name": "another", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } });
     s.done(&s.admin, "POST", "/vms", Some(json!({ "id": 100, "settings": settings }))).await;
     assert_eq!(s.status(&ana, "GET", "/vms/100", None).await, 404);
     assert_eq!(s.get(&ana, "/vms").await, json!([]));
+
+    // Whoever is let in now sees what is done to this one, and nothing of what was done to the other.
+    let eva = s.user("eva", "administrator", json!([100])).await;
+    let seen = s.get(&eva, "/tasks").await;
+    assert!(seen.as_array().unwrap().iter().map(|t| &t["action"]).eq(["create"].iter()), "how this one was made: {seen}");
+    s.done(&s.admin, "POST", "/vms/100/disks", Some(json!({ "size_gib": 1 }))).await;
+    // The same after starting Oxhive again.
+    let again = open(&s.data);
+    for app in [&s.app, &again.0] {
+        let enter = async |user: &str, password: &str| send(app, 2, "", "POST", "/login", Some(json!({ "user": user, "password": password, "code": "" }))).await.2;
+        let (eva, admin) = (enter("eva", PASSWORD).await, enter("admin", &s.admin_password).await);
+        let ask = async |who: &str, path: String| send(app, 1, who, "GET", &path, None).await;
+        for id in &old {
+            assert_eq!(ask(&eva, format!("/tasks/{id}")).await.0, 404, "{id}");
+            assert_eq!(ask(&admin, format!("/tasks/{id}")).await.0, 200, "{id}");
+        }
+        let seen = ask(&eva, "/tasks".into()).await.1;
+        let mut seen: Vec<&str> = seen.as_array().unwrap().iter().map(|t| t["action"].as_str().unwrap()).collect();
+        seen.sort();
+        assert_eq!(seen, ["add disk", "create"]);
+        let all = ask(&admin, "/tasks".into()).await.1;
+        assert!(old.iter().all(|id| all.as_array().unwrap().iter().any(|t| t["id"] == *id && t.get("machine").is_none())), "{all}");
+    }
     // Nor can one that does not exist yet be granted by mistake.
     assert_eq!(s.status(&s.admin, "PUT", "/users/ana", change("viewer", json!([500]), false)).await, 400);
 }

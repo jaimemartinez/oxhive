@@ -14,6 +14,8 @@ use oxhive_backup::{Listed, Repo, Secret};
 use std::collections::BTreeSet;
 
 const PLANS: &str = "plans.json";
+/// Beside: an earlier version refuses a plan with a field that it does not know.
+const NAMES: &str = "plan-names.json";
 const RUN: &str = "plan-run.json";
 const RUNS: &str = "plan-runs.json";
 const CAME: &str = "came.json";
@@ -64,6 +66,35 @@ pub struct Plan {
     pub networks: BTreeMap<String, String>,
 }
 
+/// How a machine is called here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameHere {
+    /// Null for the one that it has there or, if somebody has it here, another one.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Null for the one that it has there or, if somebody has it here, the first free one.
+    #[serde(default)]
+    pub number: Option<u32>,
+}
+
+/// By its identity.
+type NamesHere = BTreeMap<String, NameHere>;
+
+/// A plan as somebody asks for it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewPlan {
+    pub site: String,
+    pub steps: Vec<PlanStep>,
+    /// Networks of there, and which ones they are here. Empty is no network.
+    #[serde(default)]
+    pub networks: BTreeMap<String, String>,
+    /// Names and numbers here of its machines, by their identity. Null leaves them as they are.
+    #[serde(default)]
+    pub here: Option<BTreeMap<String, NameHere>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Way {
@@ -100,6 +131,9 @@ struct Turn {
     /// Whether its guest answered. Null if nobody asked it.
     guest: Option<bool>,
     why: Option<String>,
+    /// What is not as the plan said, although it started.
+    #[serde(default)]
+    note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,7 +170,7 @@ pub(super) struct Sites {
 fn network_key(n: &Network) -> Option<String> {
     match n {
         Network::User { .. } => None,
-        Network::Bridge { bridge } => Some(format!("bridge:{bridge}")),
+        Network::Bridge { bridge, .. } => Some(format!("bridge:{bridge}")),
         Network::Named { network, .. } => Some(format!("network:{network}")),
     }
 }
@@ -152,7 +186,7 @@ fn translate(cards: Vec<crate::model::Card>, networks: &BTreeMap<String, String>
         let to = networks.get(&key).ok_or_else(|| Error::conflict(format!("The plan does not say which network is {key} here")))?;
         c.network = match (to.split_once(':'), c.network) {
             (None, _) if to.is_empty() => continue,
-            (Some(("bridge", b)), _) => Network::Bridge { bridge: b.into() },
+            (Some(("bridge", b)), _) => Network::Bridge { bridge: b.into(), tap: None },
             (Some(("network", n)), Network::Named { addresses, any_address, dhcp_server, .. }) => Network::Named { network: n.into(), addresses, any_address, dhcp_server, tap: None },
             (Some(("network", n)), _) => Network::Named { network: n.into(), addresses: vec![], any_address: false, dhcp_server: false, tap: None },
             _ => return Err(Error::bad(format!("{to} is not a network: write bridge:NAME or network:NAME"))),
@@ -168,6 +202,19 @@ fn read_list<T: serde::de::DeserializeOwned + Default>(file: &Path) -> anyhow::R
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e).with_context(|| format!("cannot read {}", file.display())),
     }
+}
+
+/// The name of before it was given another here or there, because somebody had it.
+fn old_name(name: &str) -> &str {
+    match name.rsplit_once("-restored") {
+        Some((old, n)) if !old.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => old_name(old),
+        _ => name,
+    }
+}
+
+/// The identity that it had in the other site, unless it only came to be rehearsed.
+pub(super) fn was(dir: &Path) -> Option<String> {
+    came(dir).filter(|c| !c.rehearsal).map(|c| c.identity)
 }
 
 fn came(dir: &Path) -> Option<Came> {
@@ -194,6 +241,24 @@ fn points(all: Vec<Listed>) -> BTreeMap<String, Vec<Listed>> {
         {
             out.entry(i).or_default().push(l);
         }
+    }
+    out
+}
+
+/// Of each machine whose number was given later to another, the last one that got it. Two that were
+/// copied at the same time are two machines, and neither is the old one.
+fn replaced(all: &BTreeMap<String, Vec<Listed>>) -> BTreeMap<&str, &str> {
+    let times = |p: &[Listed]| Some((p.last()?.backup.created, p.first()?.backup.created));
+    let mut by_number: BTreeMap<u64, Vec<(&str, u64, u64)>> = BTreeMap::new();
+    for (i, points) in all {
+        if let (Some(n), Some((first, last))) = (points.first().and_then(|p| p.backup.meta.config["id"].as_u64()), times(points)) {
+            by_number.entry(n).or_default().push((i, first, last));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for same in by_number.values() {
+        let Some(newest) = same.iter().max_by_key(|m| m.2) else { continue };
+        out.extend(same.iter().filter(|m| m.0 != newest.0 && m.2 < newest.1).map(|m| (m.0, newest.0)));
     }
     out
 }
@@ -280,6 +345,8 @@ impl Manager {
                 match self.site_points(&k.bucket).await {
                     Err(e) => s["error"] = json!(e.message),
                     Ok((all, notes)) => {
+                        let replaced = replaced(&all);
+                        let (own, names) = (self.entries(), |n: &str| self.named(n));
                         s["machines"] = all.iter().map(|(identity, points)| {
                             let (last, config) = (&points[0], &points[0].backup.meta.config);
                             let cards: Vec<crate::model::Card> = serde_json::from_value(config["settings"]["networks"].clone()).unwrap_or_default();
@@ -289,6 +356,9 @@ impl Manager {
                                 "lacks": serde_json::from_value::<Settings>(config["settings"].clone()).map_or_else(|_| Some("It is of a version of Oxhive that this node does not understand".into()), |s| self.lacking(&s)),
                                 "points": points.len(), "last": last.backup.created, "behind": now().saturating_sub(last.backup.created),
                                 "taken": notes.contains(&away::taken(identity)), "here": self.here(&k.bucket, identity),
+                                "replaced_by": replaced.get(identity.as_str()),
+                                "old_name": old_name(&last.backup.meta.label), "old_name_of": names(old_name(&last.backup.meta.label)),
+                                "number_free": config["id"].as_u64().is_some_and(|n| own.iter().all(|e| u64::from(e.vm().id) != n)),
                             })
                         }).collect();
                     }
@@ -309,13 +379,66 @@ impl Manager {
                 cut = json!({ "plan": r.plan, "site": r.site, "way": r.way, "why": r.error, "off": off });
             }
         }
-        Ok(json!({ "sites": sites, "plans": self.plans()?, "running": running, "cut": cut, "runs": runs }))
+        Ok(json!({ "sites": sites, "plans": self.plans()?, "names": self.plan_names()?, "running": running, "cut": cut, "runs": runs }))
     }
 
     // ---- Plans ----
 
     fn plans(&self) -> anyhow::Result<BTreeMap<String, Plan>> {
         read_list(&self.data.join(PLANS))
+    }
+
+    fn plan_names(&self) -> anyhow::Result<BTreeMap<String, NamesHere>> {
+        read_list(&self.data.join(NAMES))
+    }
+
+    /// The machine of this node with that name.
+    fn named(&self, name: &str) -> Option<u32> {
+        self.entries().iter().map(|e| e.vm()).find(|v| v.settings.name == name).map(|v| v.id)
+    }
+
+    /// The plan, and how its machines are called here. Nothing changes if any of it is wrong.
+    pub fn set_plan_and_names(&self, name: &str, p: NewPlan) -> Result<()> {
+        let (plan, here) = (Plan { site: p.site, steps: p.steps, networks: p.networks }, p.here);
+        let of_plan: BTreeSet<&String> = plan.steps.iter().flat_map(|s| &s.machines).collect();
+        for (i, h) in here.iter().flatten() {
+            if !of_plan.contains(i) {
+                return Err(Error::bad("There is a name for a machine that is not in the plan"));
+            }
+            if h.name.as_ref().is_some_and(|n| !is_safe_name(n, 63)) {
+                return Err(Error::bad("Name the machines with letters, digits, dots, hyphens and underscores"));
+            }
+            if h.number.is_some_and(|n| !(MIN_ID..=MAX_ID).contains(&n)) {
+                return Err(Error::bad(format!("The number of a machine must be between {MIN_ID} and {MAX_ID}")));
+            }
+        }
+        let twice = |all: Vec<String>| all.iter().collect::<BTreeSet<_>>().len() != all.len();
+        let chosen = || here.iter().flatten().map(|(_, h)| h);
+        if twice(chosen().filter_map(|h| h.name.clone()).collect()) || twice(chosen().filter_map(|h| h.number).map(|n| n.to_string()).collect()) {
+            return Err(Error::bad("Two machines of a plan cannot have the same name or number here"));
+        }
+        let kept = |h: &NameHere| *h != NameHere::default();
+        let of_plan: BTreeSet<String> = of_plan.into_iter().cloned().collect();
+        self.set_plan(name, Some(plan))?;
+        let _one = self.sites.file.lock().unwrap();
+        let mut all = self.plan_names()?;
+        let mut mine = here.unwrap_or_else(|| all.remove(name).unwrap_or_default());
+        mine.retain(|i, h| of_plan.contains(i) && kept(h));
+        if mine.is_empty() { _ = all.remove(name) } else { _ = all.insert(name.into(), mine) }
+        Ok(write_atomic(&self.data.join(NAMES), &serde_json::to_vec_pretty(&all)?)?)
+    }
+
+    /// Why a machine cannot be called here as the plan says. `others`: how the rest of it is called.
+    fn name_taken(&self, h: &NameHere, others: &[&str]) -> Option<String> {
+        if let Some(n) = &h.name {
+            if let Some(id) = self.named(n) {
+                return Some(format!("the plan calls it {n} here, and machine {id} has that name"));
+            }
+            if others.contains(&n.as_str()) {
+                return Some(format!("the plan calls it {n} here, and another machine of the plan has that name"));
+            }
+        }
+        h.number.and_then(|n| self.pick_id(Some(n)).err()).map(|_| format!("the plan gives it the number {} here, and it is taken", h.number.unwrap_or_default()))
     }
 
     pub fn set_plan(&self, name: &str, plan: Option<Plan>) -> Result<()> {
@@ -342,7 +465,13 @@ impl Manager {
         let mut all = self.plans()?;
         match plan {
             Some(p) => _ = all.insert(name.into(), p),
-            None => _ = all.remove(name).ok_or_else(|| Error::not_found(format!("There is no plan called {name}")))?,
+            None => {
+                all.remove(name).ok_or_else(|| Error::not_found(format!("There is no plan called {name}")))?;
+                let mut names = self.plan_names()?;
+                if names.remove(name).is_some() {
+                    write_atomic(&self.data.join(NAMES), &serde_json::to_vec_pretty(&names)?)?;
+                }
+            }
         }
         Ok(write_atomic(&self.data.join(PLANS), &serde_json::to_vec_pretty(&all)?)?)
     }
@@ -390,9 +519,11 @@ impl Manager {
     async fn run_again(self: &Arc<Self>, name: String, how: PlanRun, again: u32) -> Result<()> {
         let _turn = self.one_plan().await?;
         let plan = self.plans()?.remove(&name).ok_or_else(|| Error::not_found(format!("There is no plan called {name}")))?;
-        let (mut all, _) = self.site_points(&plan.site).await?;
+        let names = self.plan_names()?.remove(&name).unwrap_or_default();
+        let (mut all, notes) = self.site_points(&plan.site).await?;
         let started = now();
         let order: Vec<String> = plan.steps.iter().flat_map(|s| s.machines.clone()).collect();
+        let labels: BTreeMap<String, String> = order.iter().filter_map(|i| Some((i.clone(), all.get(i)?.first()?.backup.meta.label.clone()))).collect();
         let mut machines = vec![];
         for i in &order {
             let last = all.get_mut(i).map(|p| p.remove(0));
@@ -405,15 +536,24 @@ impl Manager {
             if how.way != Way::Rehearse {
                 translate(vm.settings.networks, &plan.networks).map_err(|e| Error { message: format!("{}: {}", last.backup.meta.label, e.message), ..e })?;
             }
+            // One that is off in both sites starts, even if it has to be called something else.
+            if how.way != Way::Take && again == 0 && self.here(&plan.site, i).is_none() && !notes.contains(&away::taken(i))
+                && let Some(h) = names.get(i)
+            {
+                let others: Vec<&str> = order.iter().filter(|o| *o != i && names.get(*o).is_none_or(|h| h.name.is_none())).filter_map(|o| labels.get(o)).map(String::as_str).collect();
+                if let Some(why) = self.name_taken(h, &others) {
+                    return Err(Error::conflict(format!("{}: {why}. Nothing was touched: change the plan", last.backup.meta.label)));
+                }
+            }
             let at = last.backup.created;
-            machines.push(Turn { identity: i.clone(), name: last.backup.meta.label, state: "waiting".into(), asked: None, point: Some(at), behind: Some(started.saturating_sub(at)), vm: None, running: None, ready: None, guest: None, why: None });
+            machines.push(Turn { identity: i.clone(), name: last.backup.meta.label, state: "waiting".into(), asked: None, point: Some(at), behind: Some(started.saturating_sub(at)), vm: None, running: None, ready: None, guest: None, why: None, note: None });
         }
         self.sites.stop.store(false, Ordering::SeqCst);
         let clock = Instant::now();
         let run = Run { id: crate::auth::random_hex(8)?, plan: name, site: plan.site.clone(), way: how.way, started, ended: None, ok: false, seconds: 0, machines, error: None, other_is_off: how.other_is_off, cancelled: false, again };
         *self.sites.now.lock().unwrap() = Some(run.clone());
         self.told(|_| ())?;
-        let mut done = self.carry_out(&plan, &run, &order, how.other_is_off, clock).await;
+        let mut done = self.carry_out(&plan, &names, &run, &order, how.other_is_off, clock).await;
         // What it took is what it took to start, not to clean up.
         let seconds = clock.elapsed().as_secs();
         if how.way == Way::Rehearse
@@ -443,7 +583,7 @@ impl Manager {
         Ok(())
     }
 
-    async fn carry_out(self: &Arc<Self>, plan: &Plan, run: &Run, order: &[String], other_is_off: bool, clock: Instant) -> Result<()> {
+    async fn carry_out(self: &Arc<Self>, plan: &Plan, names: &NamesHere, run: &Run, order: &[String], other_is_off: bool, clock: Instant) -> Result<()> {
         // The ones that are here already are of an attempt before this one.
         let missing: Vec<String> = order.iter().filter(|i| self.here(&plan.site, i).is_none()).cloned().collect();
         let mut origins = BTreeMap::new();
@@ -460,7 +600,7 @@ impl Manager {
                 self.go_on()?;
                 self.told_of(i, |t| t.state = "starting".into())?;
                 // In a disaster the others are needed too.
-                match self.start_here(plan, run, i, origins.get(i)).await {
+                match self.start_here(plan, names, run, i, origins.get(i)).await {
                     Ok(id) => self.told_of(i, |t| (t.vm, t.running) = (Some(id), Some(clock.elapsed().as_secs())))?,
                     Err(e) => self.told_of(i, |t| (t.state, t.why) = ("failed".into(), Some(e.message)))?,
                 }
@@ -499,12 +639,12 @@ impl Manager {
         Ok(false)
     }
 
-    async fn start_here(self: &Arc<Self>, plan: &Plan, run: &Run, identity: &str, origin: Option<&String>) -> Result<u32> {
+    async fn start_here(self: &Arc<Self>, plan: &Plan, names: &NamesHere, run: &Run, identity: &str, origin: Option<&String>) -> Result<u32> {
         let rehearsal = run.way == Way::Rehearse;
         if !rehearsal && let Some(id) = self.here(&plan.site, identity) {
             let e = self.entry(id)?;
             if e.runtime().is_none()
-                && let Err(err) = self.start(id).await
+                && let Err(err) = self.start_unseen(id).await
                 // Somebody else was starting it.
                 && e.runtime().is_none()
             {
@@ -518,10 +658,22 @@ impl Manager {
             mine.retain(|l| l.origin == *o);
         }
         let point = mine.into_iter().next().ok_or_else(|| Error::conflict("Its last copy is not here"))?;
-        let (created, backup) = (point.backup.created, point.backup.id);
+        let (created, backup) = (point.backup.created, point.backup.id.clone());
         self.told_of(identity, |t| t.point = Some(created))?;
         let note = Came { site: plan.site.clone(), identity: identity.into(), run: run.id.clone(), rehearsal };
-        let id = self.arrive_from(Some(&plan.site), backup, None, false, vec![], |vm, dir| {
+        let want = names.get(identity).cloned().unwrap_or_default();
+        let free = |n: u32| self.pick_id(Some(n)).is_ok();
+        // The numbers that the plan gives to others are theirs, although they come later.
+        let kept: Vec<u32> = names.iter().filter(|(i, _)| *i != identity).filter_map(|(_, h)| h.number).collect();
+        let number = want.number.filter(|n| free(*n)).or_else(|| {
+            let own = point.backup.meta.config["id"].as_u64().and_then(|n| u32::try_from(n).ok());
+            let open = |n: &u32| !kept.contains(n) && free(*n);
+            if kept.is_empty() { None } else { own.filter(open).or_else(|| (MIN_ID..=MAX_ID).find(open)) }
+        });
+        let id = self.arrive_from(Some(&plan.site), backup, number, false, vec![], |vm, dir| {
+            if let Some(n) = &want.name {
+                vm.settings.name.clone_from(n);
+            }
             if rehearsal {
                 Self::isolate(vm);
             } else {
@@ -532,8 +684,11 @@ impl Manager {
             // Before the machine exists: it is never here without saying where it came from.
             Ok(write_atomic(&dir.join(CAME), &serde_json::to_vec(&note)?)?)
         }).await?;
-        self.told_of(identity, |t| t.vm = Some(id))?;
-        self.start(id).await?;
+        let name = self.entry(id)?.vm().settings.name.clone();
+        let other = [want.name.filter(|n| *n != name).map(|n| format!("the name {n} was taken here, so it is called {name}")), want.number.filter(|n| *n != id).map(|n| format!("the number {n} was taken here, so it has {id}"))];
+        let other = other.into_iter().flatten().collect::<Vec<_>>().join(", and ");
+        self.told_of(identity, |t| (t.vm, t.note) = (Some(id), (!other.is_empty()).then(|| storage::capital(&other))))?;
+        self.start_unseen(id).await?;
         Ok(id)
     }
 
@@ -1505,6 +1660,8 @@ mod tests {
     async fn it_comes_back_with_its_changes() {
         let mut two = Two::new().await;
         two.plan().await;
+        let first = two.a.0.entry(100).unwrap().vm().identity;
+        assert!(first.is_some());
         two.follow(true);
         two.run(Way::Move, false).await.unwrap();
         let id = two.b.0.entries()[0].vm().id;
@@ -1532,6 +1689,9 @@ mod tests {
         assert!(two.b.0.entry(id).unwrap().runtime().is_none() && two.b.0.start(id).await.is_err());
         let new = two.a.0.entries().iter().map(|e| e.vm().id).find(|i| *i != 100).unwrap();
         assert!(two.a.0.entry(new).unwrap().runtime().is_some() && two.a.0.entry(100).unwrap().runtime().is_none(), "beside the old one, which stays off");
+        let named = |m: &Arc<Manager>, id: u32| m.entry(id).unwrap().vm().identity;
+        assert_eq!(named(&two.a.0, 100), first, "the old one keeps its own");
+        assert!(named(&two.a.0, new).is_none_or(|i| Some(&i) != first.as_ref() && Some(i) != named(&two.b.0, id)), "and the one that came is another");
         assert!(two.a.0.start(100).await.is_err());
         let there = newest(two.a.0.vault_of(Some("second")).unwrap()).await;
         two.b.0.backup(id, false).await.unwrap();
@@ -1625,6 +1785,68 @@ mod tests {
         assert!(!two.a.0.is_away(100) && two.b.0.entries().is_empty());
     }
 
+    /// A number that had three machines: only the last one is of now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_is_told_from_those_that_had_its_number_before() {
+        let two = Two::new().await;
+        let old = two.a.0.entry(100).unwrap().vm().identity.unwrap();
+        two.a.0.stop(100).await.unwrap();
+        two.a.0.delete(100).await.unwrap();
+        // Copies are told apart by their second.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let make = async |id: u32, name: &str| {
+            let settings = serde_json::from_value(json!({ "name": name, "cores": 1, "memory_mib": 64, "networks": [] })).unwrap();
+            two.a.0.create(Some(id), settings, vec![NewDisk { size_gib: 1, ..Default::default() }]).await.unwrap();
+            two.a.0.set_replica(id, Some(serde_json::from_value(json!({ "max_lag_minutes": 10 })).unwrap())).await.unwrap();
+            two.a.0.replicate(id).await.unwrap();
+            two.a.0.entry(id).unwrap().vm().identity.unwrap()
+        };
+        let (new, other) = (make(100, "lab").await, make(101, "other").await);
+        let page = two.b.0.sites_page().await.unwrap();
+        let of = |i: &str| page["sites"][0]["machines"].as_array().unwrap().iter().find(|m| m["identity"] == i).unwrap()["replaced_by"].clone();
+        assert_eq!((of(&old), of(&new), of(&other)), (json!(new), Value::Null, Value::Null), "{page}");
+        // Of the same number and at the same time, as in two servers that share the place: both.
+        let all = two.b.0.site_points("office").await.unwrap().0;
+        let mut both: BTreeMap<String, Vec<Listed>> = all.into_iter().filter(|(i, _)| *i == old || *i == new).collect();
+        assert_eq!(replaced(&both).len(), 1);
+        let last = both[&new][0].backup.created;
+        both.get_mut(&old).unwrap()[0].backup.created = last;
+        assert!(replaced(&both).is_empty());
+        two.end();
+    }
+
+    /// Deleted there, not copied any more, or of a server that begins again: it is said at once, and
+    /// which one, instead of after what a guest may take to shut down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_that_the_other_site_does_not_have_is_said_at_once() {
+        for (what, says) in [("not copied", "not copied from there"), ("deleted", "It was deleted there"), ("unknown", "does not have it")] {
+            let mut two = Two::new().await;
+            two.plan().await;
+            if what == "not copied" {
+                two.a.0.set_replica(100, None).await.unwrap();
+            } else {
+                two.a.0.stop(100).await.unwrap();
+                two.a.0.delete(100).await.unwrap();
+            }
+            if what == "unknown" {
+                std::fs::remove_file(two.a.1.join("identities.json")).unwrap();
+            }
+            two.follow(true);
+            let begun = Instant::now();
+            let e = two.run(Way::Move, false).await.unwrap_err().message;
+            assert!(e.starts_with("lab: The other site did not hand it over") && e.contains(says), "{what}: {e}");
+            assert!(begun.elapsed() < Duration::from_secs(60), "{what}: {:?}", begun.elapsed());
+            assert!(two.b.0.entries().is_empty() && two.last_run().await["machines"][0]["state"] == "failed", "{what}");
+            if what == "not copied" {
+                assert!(two.a.0.entry(100).unwrap().runtime().is_some() && !two.a.0.is_away(100));
+            } else {
+                // What nobody has there can go on here.
+                two.run(Way::Take, true).await.unwrap();
+                assert!(two.b.0.entries()[0].runtime().is_some(), "{what}");
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn one_that_nobody_lets_go_stays() {
         let mut two = Two::new().await;
@@ -1638,13 +1860,64 @@ mod tests {
     }
 
     #[test]
+    fn the_old_name_is_the_one_of_before_it_was_taken() {
+        for (name, old) in [("web", "web"), ("web-restored101", "web"), ("web-restored101-restored7", "web"), ("web-restored", "web-restored"), ("-restored3", "-restored3"), ("web-restored1a", "web-restored1a")] {
+            assert_eq!(old_name(name), old);
+        }
+    }
+
+    /// The person chooses how it is called here. If somebody has that name, a move and a rehearsal do not
+    /// begin, and a takeover goes on with another one and says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_is_called_here_as_the_plan_says() {
+        let two = Two::new().await;
+        let (a, b) = (&two.a.0, &two.b.0);
+        let of_b = async |name: &str| b.create(None, serde_json::from_value(json!({ "name": name, "cores": 1, "memory_mib": 64, "networks": [] })).unwrap(), vec![]).await.unwrap();
+        let m = b.sites_page().await.unwrap()["sites"][0]["machines"][0].clone();
+        let i = m["identity"].as_str().unwrap().to_owned();
+        assert_eq!((&m["old_name"], &m["old_name_of"], &m["number_free"]), (&json!("lab"), &Value::Null, &json!(true)));
+        let plan = |here: Value| serde_json::from_value::<NewPlan>(json!({ "site": "office", "steps": [{ "machines": [i] }], "here": here })).unwrap();
+        let called = |name: &str, number: u32| json!({ (i.clone()): { "name": name, "number": number } });
+        for bad in [called("no spaces", 500), called("web", 1), json!({ "somebody": { "name": "web" } })] {
+            assert!(b.set_plan_and_names("all", plan(bad)).is_err());
+        }
+        assert!(b.plans().unwrap().is_empty(), "nothing was saved");
+        b.set_plan_and_names("all", plan(called("web", 500))).unwrap();
+        // What an earlier version reads has nothing new, and whoever does not say the names keeps them.
+        assert!(!std::fs::read_to_string(two.b.1.join(PLANS)).unwrap().contains("web"));
+        b.set_plan_and_names("all", plan(Value::Null)).unwrap();
+        assert_eq!(b.sites_page().await.unwrap()["names"]["all"], called("web", 500));
+
+        let web = of_b("web").await;
+        for way in [Way::Rehearse, Way::Move] {
+            let why = two.run(way, false).await.unwrap_err().message;
+            assert!(why.contains(&format!("machine {web} has that name")) && why.contains("Nothing was touched"), "{why}");
+        }
+        assert!(!a.is_away(100) && a.entry(100).unwrap().runtime().is_some() && b.entries().len() == 1);
+        b.delete(web).await.unwrap();
+        two.run(Way::Rehearse, false).await.unwrap();
+        let r = two.last_run().await;
+        assert_eq!((&r["machines"][0]["vm"], &r["machines"][0]["note"]), (&json!(500), &Value::Null));
+
+        // The other site is gone, and there is no time to change a plan.
+        of_b("web").await;
+        two.run(Way::Take, true).await.unwrap();
+        let r = two.last_run().await;
+        assert_eq!(r["machines"][0]["vm"], 500);
+        assert_eq!(b.entry(500).unwrap().vm().settings.name, "web-restored500");
+        assert_eq!(r["machines"][0]["note"], "The name web was taken here, so it is called web-restored500");
+        b.set_plan("all", None).unwrap();
+        assert!(b.plan_names().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_network_that_the_plan_does_not_name_stops_it() {
         let card = |network| Card { slot: Some(0), mac: None, seat: None, network };
-        let cards = vec![card(Network::Bridge { bridge: "br0".into() }), card(Network::User { forwards: vec![] })];
+        let cards = vec![card(Network::Bridge { bridge: "br0".into(), tap: None }), card(Network::User { forwards: vec![] })];
         assert!(translate(cards.clone(), &BTreeMap::new()).unwrap_err().message.contains("bridge:br0"));
         let to = |s: &str| BTreeMap::from([("bridge:br0".to_string(), s.to_string())]);
         assert_eq!(translate(cards.clone(), &to("")).unwrap().len(), 1, "without network, if somebody wants it so");
-        assert_eq!(translate(cards.clone(), &to("bridge:lan")).unwrap()[0].network, Network::Bridge { bridge: "lan".into() });
+        assert_eq!(translate(cards.clone(), &to("bridge:lan")).unwrap()[0].network, Network::Bridge { bridge: "lan".into(), tap: None });
         assert_eq!(network_key(&translate(cards.clone(), &to("network:dmz")).unwrap()[0].network).unwrap(), "network:dmz");
         assert!(translate(cards, &to("dmz")).is_err());
     }

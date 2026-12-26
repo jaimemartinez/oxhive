@@ -187,15 +187,18 @@ export function overviewPage() {
 
 /** One node: what it uses and what runs on it. */
 export function nodePage(N) {
-  const title = h("h1"), detail = h("p", { class: "muted" }), signs = signList();
+  const title = h("h1"), detail = h("p", { class: "muted" }), could = h("p", { class: "muted" }), signs = signList();
   const use = usagePanel(`${N.base}/node/metrics`, () => { const n = N.node; return { on: true, cpu: n.cpu_percent, coresText: `of ${plural(n.cores, "core")}`, memory: n.memory_used, total: n.memory_total, linux: n.bridge_supported }; });
   const list = machineList(() => N.vms, { all: false, empty: () => h("p", {}, "There are no machines on this node.") }), boxes = boxList(() => [N]), contain = h("span");
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, contain, makers().includes(N) && newButton(N))), signs.el, use.el, list.el, boxes.el],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail, could), h("div", { class: "tools" }, contain, makers().includes(N) && newButton(N))), signs.el, use.el, list.el, boxes.el],
     update() {
       const n = N.node;
       title.textContent = N.base ? N.name : n.hostname ?? "This node";
       detail.textContent = n.refused ? UNSEEN[1] : `${n.os ?? ""}, on for ${duration(n.uptime)}, Oxhive ${n.version}`;
+      // A node from before does not say it.
+      could.hidden = !reached(N) || !n.memory_could;
+      could.textContent = could.hidden ? "" : `All that runs here together could take ${bytes(n.memory_could)} of memory: ${bytes(n.memory_could - n.memory_besides)} that it was given and ${bytes(n.memory_besides)} for the programs that run the machines. There are ${bytes(n.memory_room)} for it.${n.memory_could > n.memory_room ? " It is not refused, but if all of it used what it has, the node would run out." : ""}`;
       signs.set(signsOf(N) ?? []);
       // Limited users do not get the load of the node.
       use.el.hidden = !everywhere() || !reached(N) || Boolean(n.refused);

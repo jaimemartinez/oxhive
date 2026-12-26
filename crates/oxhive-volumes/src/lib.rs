@@ -2,6 +2,11 @@
 //! root is small, does only what `proto` says and touches nothing that it did not create.
 //! The threat model is in docs/STORAGE.md.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 pub mod client;
 pub mod proto;
 
