@@ -45,7 +45,7 @@ impl Lab {
         let token = net_api::load_token(&token_file).unwrap();
         let host: net_api::DynHost = Box::<Simulated>::default();
         let engine = Arc::new(Engine { host, dir: data.join("net"), node: "a".into() });
-        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None, ..Limits::default() } });
+        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None, ..Limits::default() }, front: std::path::Path::new("/nowhere").into() });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let module = tokio::spawn(async move { axum::serve(l, module).await.unwrap() });
@@ -148,6 +148,15 @@ async fn the_module_knows_every_card_and_only_start_plugs_them() {
     lab.keep().await;
     lab.until("the card is known", |v| v["ports"][0]["vm"] == "vm-100" && v["ports"][0]["plugged"] == false).await;
 
+    // The limit of its cards gets there by itself, and is taken off in the same way.
+    let limit = |l: Value| json!({ "name": "m100", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "named", "network": "lan", "addresses": ["10.1.0.5"] }], "resources": { "network_limit": l } });
+    let there = || std::fs::read_dir(lab.data.join("net")).unwrap().any(|f| std::fs::read_to_string(f.unwrap().path()).is_ok_and(|t| t.contains("\"limits\"")));
+    for l in [json!(50), Value::Null] {
+        let (status, r) = lab.call(&lab.admin, "PUT", "/vms/100", limit(l.clone())).await;
+        assert!(status.is_success(), "{r}");
+        lab.until("the module knows the limit", |_| there() == !l.is_null()).await;
+    }
+
     // Here the interface does not exist, and nothing is left behind.
     let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();
     assert!(e.contains("QEMU exited") || e.contains("cannot open the network interface"), "{e}");
@@ -167,6 +176,70 @@ async fn the_module_knows_every_card_and_only_start_plugs_them() {
     lab.task("DELETE", "/vms/100", Value::Null).await.unwrap();
     lab.task("DELETE", "/vms/101", Value::Null).await.unwrap();
     lab.until("the cards are forgotten", |v| v["ports"] == json!([])).await;
+}
+
+/// Neither a rule that does nothing without saying why, nor one that waits for the next machine with that number.
+#[tokio::test]
+async fn a_group_only_has_machines_that_are_there() {
+    let lab = Lab::new().await;
+    let edit = async |vms: Value| {
+        let now = lab.networks().await;
+        let mut intent = now["intent"].clone();
+        intent["networks"] = json!([{ "name": "lan", "kind": { "local": { "node": "a" } }, "cidrs": ["10.1.0.0/24"] }]);
+        intent["groups"] = json!([{ "name": "db", "vms": vms }]);
+        json!({ "revision": now["revision"], "intent": intent })
+    };
+    for id in [100, 101] {
+        lab.create(id, json!([{ "mode": "user" }])).await;
+    }
+    for (vms, words) in [(json!(["vm-100", "vm-555"]), "Group db has machine 555, and there is none"), (json!(["m100"]), "Group db has \"m100\", which is not a machine")] {
+        for (method, path) in [("POST", "/networks/preview"), ("PUT", "/networks")] {
+            let (status, e) = lab.call(&lab.admin, method, path, edit(vms.clone()).await).await;
+            assert!(status == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains(words), "{method} {path}: {e}");
+        }
+    }
+    assert_eq!(lab.networks().await["intent"]["groups"], json!([]));
+
+    // Without a card in any network it is a machine all the same.
+    lab.task("PUT", "/networks", edit(json!(["vm-100", "vm-101"])).await).await.unwrap();
+    if !lab.networks().await["pending"].is_null() {
+        lab.keep().await;
+    }
+    lab.task("DELETE", "/vms/101", Value::Null).await.unwrap();
+    lab.until("the deleted one is out", |v| v["intent"]["groups"][0]["vms"] == json!(["vm-100"])).await;
+    let mut said = vec![];
+    for _ in 0..200 {
+        let v = lab.call(&lab.admin, "GET", "/audit?action=vm.left_groups", Value::Null).await.1;
+        said = v["items"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap().to_string()).collect();
+        if !said.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(said, ["Oxhive took machine 101 m101 out of these groups of the firewall, because it is not on this node any more: db"]);
+    // Nor does the next one with its number come back to it.
+    lab.create(101, json!([{ "mode": "user" }])).await;
+    assert_eq!(lab.networks().await["intent"]["groups"][0]["vms"], json!(["vm-100"]));
+}
+
+/// The bridge is of the node and not of a network: without it the start says which one is missing, and the rest
+/// of the networks have no part in it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_machine_does_not_start_without_the_bridge_that_it_asks_for() {
+    let lab = Lab::new().await;
+    lab.create(100, json!([{ "mode": "bridge", "bridge": "br7" }])).await;
+    let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();
+    assert_eq!(e, "This machine cannot use the bridge br7: there is no bridge with that name on this node");
+    lab.create(101, json!([{ "mode": "bridge", "bridge": "oxb-lan" }])).await;
+    let e = lab.task("POST", "/vms/101/power/start", Value::Null).await.unwrap_err();
+    assert!(e.contains("Choose the network instead"), "{e}");
+    lab.module.abort();
+    while !lab.module.is_finished() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();
+    assert!(e.starts_with("This machine uses the bridge br7. The network module"), "{e}");
 }
 
 /// The answer is of what there is when it is given: never with an address that was already taken away.
@@ -223,6 +296,7 @@ async fn without_the_module_only_the_machines_that_need_it_stay_off() {
     assert_eq!(lab.call(&lab.admin, "GET", "/networks", Value::Null).await.1["state"], "absent");
     assert_eq!(lab.call(&lab.admin, "POST", "/networks/explain", json!({ "from": "a", "to": "b", "service": "icmp" })).await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(lab.call(&lab.admin, "GET", "/networks/talks", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(lab.call(&lab.admin, "GET", "/networks/services", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
     lab.create(100, json!([{ "mode": "named", "network": "lan" }])).await;
     lab.create(101, json!([{ "mode": "user" }])).await;
     let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();

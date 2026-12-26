@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 mod options;
 #[cfg(target_os = "linux")]
 pub(crate) use options::Wanted;
@@ -86,6 +86,10 @@ pub struct Reach {
     pub kvm: bool,
     /// Connections of its own to the network, for NAT, and the ports it may publish.
     pub nat: Option<Vec<u16>>,
+    /// Devices of USB may be handed to it while it runs.
+    pub usb: bool,
+    /// The groups of the cards of the node that it has. Its memory cannot leave its place.
+    pub cards: Vec<u32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -304,6 +308,8 @@ fn ourselves() -> std::process::Command {
         exe.ancestors().skip(1).map(|d| d.join("oxhive-vm")).find(|p| p.is_file())
     };
     let path = if cfg!(debug_assertions) { tested() } else { None };
+    // The tests do not know how to be a launcher.
+    assert!(path.is_some() || !cfg!(all(test, debug_assertions)), "oxhive-vm is not built: cargo build -p oxhive-vm");
     let mut cmd = std::process::Command::new(path.unwrap_or("/proc/self/exe".into()));
     // Whatever is in the environment of the server concerns nobody else.
     cmd.env_clear().env("PATH", "/usr/bin:/bin");

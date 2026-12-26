@@ -29,6 +29,7 @@ pub fn router(service: Arc<Service>, token: &str) -> Router {
         .route("/v1/advice", get(async |State(s): App| Json(s.view())))
         .route("/v1/costs", get(async |State(s): App| Json(s.costs())))
         .route("/v1/what-if", post(what_if))
+        .route("/v1/price", post(async |State(s): App, Json(q): Json<Sizes>| Json(s.price(&q.machines))))
         .route("/v1/advice/{key}/dismiss", post(dismiss).delete(async |State(s): App, Path(key): Path<String>| done(s.restore(&key))))
         .route("/v1/settings", put(async |State(s): App, Json(new): Json<Settings>| done(s.set(new))))
         .route("/v1/refresh", post(async |State(s): App, Json(r): Json<Refresh>| {
@@ -53,6 +54,11 @@ fn done(r: Result<(), String>) -> Response {
 
 fn refuse(message: String) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "message": message }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct Sizes {
+    machines: Vec<crate::cost::Size>,
 }
 
 #[derive(Deserialize)]

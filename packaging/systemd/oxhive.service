@@ -20,10 +20,17 @@ KillMode=process
 TimeoutStopSec=45
 # By default, one machine killed for lack of memory would make systemd stop the whole unit.
 OOMPolicy=continue
+# For systemd-oomd, which ends whole groups before the kernel has to. This only counts with a systemd that does not
+# hand over the group (see `Delegate` below): then all of Oxhive and its machines are one group, and this one goes last.
+# With groups inside, systemd-oomd chooses among those, `manager` too, and looks at neither this nor at what they
+# ask for, because they belong to the user oxhive and not to root.
 ManagedOOMPreference=avoid
 # Every machine uses several threads and files, and all of them count here.
 TasksMax=infinity
 LimitNOFILE=65536
+# A machine with a card of the node keeps all its memory in its place. The others have their limit. And the program that
+# answers stays in memory when the server has none left: some tens of MB.
+LimitMEMLOCK=infinity
 # systemd hands over this control group, so that Oxhive makes one inside for each machine and shares
 # the processor and the memory out among them, without any privilege. Oxhive itself is in `manager`.
 # It takes systemd 254 or later; with an earlier one the machines run without limits, and it is said.
@@ -59,6 +66,9 @@ NoNewPrivileges=yes
 DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
 DeviceAllow=/dev/net/tun rw
+# Cards of the node. Only those whose group lets it open them.
+DeviceAllow=char-vfio rw
+DeviceAllow=/dev/vfio/vfio rw
 # For disks on volumes. This only lets through what the permissions of each device allow, and
 # those belong to root except the ones that oxhive-volumes gives to this user.
 DeviceAllow=block-device-mapper rw

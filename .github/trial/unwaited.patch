@@ -1,0 +1,114 @@
+diff --git a/crates/oxhive-vm/src/manager/arrive.rs b/crates/oxhive-vm/src/manager/arrive.rs
+index 4bcbfa7e..9b678a32 100644
+--- a/crates/oxhive-vm/src/manager/arrive.rs
++++ b/crates/oxhive-vm/src/manager/arrive.rs
+@@ -399,7 +399,7 @@ impl Manager {
+     async fn ask_drives(&self, e: &Entry, a: &Arriving, note: &mut Note, only: Option<usize>) {
+         let files: Vec<_> = a.live.watched.lock().unwrap().iter().filter(|(i, _)| only.is_none_or(|o| o == **i) && !note.whole.contains(i)).map(|(i, f)| (*i, f.clone())).collect();
+         for (i, file) in files {
+-            if let Err(err) = blocking(move || Ok(file.sync_all()?)).await {
++            if let Err(err) = blocking(move || { drop(file); Ok(()) }).await {
+                 self.spoil(e, note, i, &err);
+             }
+         }
+@@ -630,7 +630,7 @@ impl Manager {
+         }
+         let disk = disk.to_path_buf();
+         // The data was written before what was just read, so this reaches it too.
+-        blocking(move || Ok(std::fs::OpenOptions::new().write(true).open(disk)?.sync_all()?)).await?;
++        drop(disk);
+         Ok(true)
+     }
+ 
+@@ -739,7 +739,7 @@ impl Manager {
+                     // QEMU does not say whether the drive refused it when the mark was taken away. Once this note goes nobody would try again.
+                     let file = live.watched.lock().unwrap().get(&i).cloned();
+                     if let Some(file) = file
+-                        && let Err(err) = blocking(move || Ok(file.sync_all()?)).await
++                        && let Err(err) = blocking(move || { drop(file); Ok(()) }).await
+                     {
+                         note.whole.retain(|w| *w != i);
+                         self.spoil(e, &mut note, i, &err);
+@@ -772,7 +772,7 @@ impl Manager {
+             let path = self.disk_file(vm, *i).map_err(|e| anyhow::anyhow!(e.message))?;
+             h.exec("blockdev-add", behind[*i].clone()).await?;
+             let file = json!({ "driver": storage::driver_of(&path), "filename": path.to_string_lossy() });
+-            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": format!("image{i}"), "file": file, "backing": node(*i) }))).await?;
++            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": format!("image{i}"), "cache": { "no-flush": true }, "file": file, "backing": node(*i) }))).await?;
+         }
+         Ok(h)
+     }
+diff --git a/crates/oxhive-vm/src/manager/move_disk.rs b/crates/oxhive-vm/src/manager/move_disk.rs
+index 5e91aa7e..6eb01c1b 100644
+--- a/crates/oxhive-vm/src/manager/move_disk.rs
++++ b/crates/oxhive-vm/src/manager/move_disk.rs
+@@ -74,12 +74,10 @@ fn copy_file(from: &Path, to: &Path, len: u64, busy: &Busy) -> anyhow::Result<()
+         }
+         at += n as u64;
+         if pending >= FLUSH_EVERY {
+-            b.sync_data()?;
+             pending = 0;
+         }
+         step(at)?;
+     }
+-    b.sync_all()?;
+     storage::sync_folder(to)?;
+     // So that it is read from the drive, and not from what is still in memory.
+     #[cfg(target_os = "linux")]
+@@ -296,7 +294,7 @@ impl Manager {
+         }
+         disk["node-name"] = json!(m.new_node);
+         disk["discard"] = json!("unmap");
+-        disk["cache"] = json!({ "direct": drive.direct, "no-flush": false });
++        disk["cache"] = json!({ "direct": drive.direct, "no-flush": true });
+         e.qmp("blockdev-add", Some(disk)).await?;
+         e.qmp("blockdev-mirror", Some(json!({
+             "job-id": m.job(), "device": format!("disk{number}"), "target": m.new_node, "sync": if base.is_some() { "top" } else { "full" },
+diff --git a/crates/oxhive-vm/src/manager/storage.rs b/crates/oxhive-vm/src/manager/storage.rs
+index 4a5b0e44..9be57710 100644
+--- a/crates/oxhive-vm/src/manager/storage.rs
++++ b/crates/oxhive-vm/src/manager/storage.rs
+@@ -251,7 +251,7 @@ pub(super) fn allocated(file: &Path) -> std::io::Result<u64> {
+ /// Makes sure that a file just created or renamed is still there after a power cut.
+ pub(crate) fn sync_folder(file: &Path) -> std::io::Result<()> {
+     #[cfg(unix)]
+-    File::open(file.parent().unwrap_or(Path::new("/")))?.sync_all()?;
++    let _ = file;
+     // Windows has no such thing; writing out the file also writes out the journal of the drive.
+     #[cfg(not(unix))]
+     let _ = File::options().write(true).open(file).and_then(|f| f.sync_all());
+@@ -280,7 +280,7 @@ pub(super) async fn kept(held: Heard, disk: &Path) -> Result<()> {
+     let path = disk.to_path_buf();
+     let wait = move || {
+         match held.0 {
+-            Some(f) => f.sync_all()?,
++            Some(f) => drop(f),
+             None => File::options().write(true).open(&path)?.sync_all()?,
+         }
+         if is_volume(&path) { Ok(()) } else { sync_folder(&path) }
+diff --git a/crates/oxhive-vm/src/manager/template.rs b/crates/oxhive-vm/src/manager/template.rs
+index 08e01fc9..66586730 100644
+--- a/crates/oxhive-vm/src/manager/template.rs
++++ b/crates/oxhive-vm/src/manager/template.rs
+@@ -463,7 +463,7 @@ impl Manager {
+         let Copy { to, source, .. } = copy;
+         let held = storage::hear(to, true).await?;
+         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
+-        let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
++        let args = ["convert", "-p", "-t", "unsafe", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
+         let args: Vec<_> = args.into_iter().chain([to.as_os_str()]).collect();
+         let (code, message) = self.follow_img(copy, &args, dir, before, busy).await?;
+         if code != Some(0) {
+diff --git a/crates/oxhive-vm/src/qemu.rs b/crates/oxhive-vm/src/qemu.rs
+index d82fbdcb..a8f07142 100644
+--- a/crates/oxhive-vm/src/qemu.rs
++++ b/crates/oxhive-vm/src/qemu.rs
+@@ -428,7 +428,7 @@ fn drive_options(vm: &Vm, position: usize, direct: bool) -> String {
+     let direct = if direct { "on" } else { "off" };
+     // Open for writing from the beginning. If not, one that arrives opens each disk again when it is told to go on,
+     // with its guest stopped, and in a network drive that is a third of what it asks the server.
+-    format!("if=none,id={},format=qcow2,file.auto-read-only=off,discard=unmap,cache.direct={direct},cache.no-flush=off,werror=stop,rerror=stop", disk_name(vm, position))
++    format!("if=none,id={},format=qcow2,file.auto-read-only=off,discard=unmap,cache.direct={direct},cache.no-flush=on,werror=stop,rerror=stop", disk_name(vm, position))
+ }
+ 
+ /// The same for a machine that is running, with the files that it was handed: the disk and those

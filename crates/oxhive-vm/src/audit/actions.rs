@@ -38,7 +38,7 @@ const fn quiet(method: &'static str, path: &'static str) -> Action {
     a(method, path, Quiet, "", "", "", &[])
 }
 
-const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "arch", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?", "screen.card", "screen.pointer", "screen.tools", "screen.sound", "system", "resources.importance", "resources.cpu_share", "resources.cpu_limit"];
+const SETTINGS: &[&str] = &["name", "cores", "memory_mib", "arch", "iso", "firmware", "boot", "secure_boot", "tpm", "networks.*.mode", "networks.*.network", "networks.*.any_address", "networks.*.dhcp_server", "autostart?", "tags", "note?", "screen.card", "screen.pointer", "screen.tools", "screen.sound", "system", "resources.importance", "resources.cpu_share", "resources.cpu_limit", "resources.disk_limit", "resources.disk_operations", "resources.network_limit", "resources.cpu_guaranteed", "resources.memory_guaranteed"];
 
 /// Each route that changes something needs its line, or it is refused. `{vm}` is the machine;
 /// the rest, parameters of the route and fields. A value in the place of `{action}` goes first.
@@ -67,8 +67,9 @@ pub const ACTIONS: &[Action] = &[
     a("PUT", "/access/groups/{name}", Strict, "group.change", "change the group {name}", "changed the group {name}", &["members", "grants.*.role", "grants.*.on.kind", "grants.*.on.machines", "grants.*.on.tag", "grants.*.on.network", "grants.*.on.location"]),
     a("DELETE", "/access/groups/{name}", Strict, "group.delete", "delete the group {name}", "deleted the group {name}", &[]),
     a("PUT", "/access/people/{name}", Strict, "user.grants", "change the roles given to {name}", "changed the roles given to {name}", &["grants.*.role", "grants.*.on.kind", "grants.*.on.machines", "grants.*.on.tag", "grants.*.on.network", "grants.*.on.location"]),
-    a("POST", "/access/tags", Strict, "tag.accept", "let the tag {tag} give access to machines", "let the tag {tag} give access to machines", &["tag", "machines"]),
-    a("PUT", "/projects/{tag}", Strict, "project.change", "change the limits of the project {tag}", "changed the limits of the project {tag}", &["limits.machines", "limits.cores", "limits.memory_mib", "limits.disk_gib"]),
+    a("POST", "/access/tags", Strict, "tag.accept", "let the tag {tag} give access to machines", "let the tag {tag} give access to machines", &["tag", "machines", "volumes"]),
+    a("POST", "/access/tags/forget", Strict, "tag.forget", "forget what the tag {tag} had and is no longer there", "forgot what the tag {tag} had and is no longer there", &["tag"]),
+    a("PUT", "/projects/{tag}", Strict, "project.change", "change the limits of the project {tag}", "changed the limits of the project {tag}", &["limits.machines", "limits.cores", "limits.memory_mib", "limits.disk_gib", "snapshots"]),
     a("DELETE", "/projects/{tag}", Strict, "project.delete", "remove the limits of the project {tag}", "removed the limits of the project {tag}", &[]),
     quiet("POST", "/access/preview"),
     quiet("POST", "/access/explain"),
@@ -111,6 +112,8 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/alerts/silences", Normal, "alert.silence", "silence the alert {target}", "silenced the alert {target} for {minutes} minutes", &["target", "minutes"]),
     a("DELETE", "/alerts/silences/{id}", Normal, "alert.unsilence", "end silence {id}", "ended silence {id}", &[]),
     a("POST", "/alerts/{key}/accept", Normal, "alert.accept", "accept the alert {key}", "accepted the alert {key}", &[]),
+    a("POST", "/alerts/destinations", Strict, "alert.destination_add", "send the alerts to {destination.name}", "added {destination.name} to those who are told of the alerts", &["destination.name", "destination.kind", "destination.inside#"]),
+    a("DELETE", "/alerts/destinations/{name}", Strict, "alert.destination_remove", "stop sending the alerts to {name}", "removed {name} from those who are told of the alerts", &[]),
     a("POST", "/alerts/destinations/{name}/test", Normal, "alert.test", "send a test alert to {name}", "sent a test alert to {name}", &[]),
     quiet("POST", "/advice/what-if"),
     quiet("POST", "/advice/refresh"),
@@ -122,16 +125,25 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/vms/{id}", Strict, "vm.delete", "delete machine {vm}", "deleted machine {vm}", &[]),
     a("POST", "/vms/{id}/power/start", Normal, "vm.start", "start machine {vm}", "started machine {vm}", &[]),
     a("POST", "/vms/{id}/power/start-menu", Normal, "vm.start_menu", "start machine {vm} in its boot menu", "started machine {vm} in its boot menu", &[]),
+    a("POST", "/vms/{id}/power/start-without-devices", Normal, "vm.start_without_devices", "start machine {vm} without the devices that are missing", "started machine {vm} without the devices that were missing", &[]),
     a("POST", "/vms/{id}/power/stop", Normal, "vm.stop", "force machine {vm} to stop", "forced machine {vm} to stop", &[]),
     a("POST", "/vms/{id}/power/shutdown", Normal, "vm.shutdown", "shut down machine {vm}", "shut down machine {vm}", &[]),
     a("POST", "/vms/{id}/power/reset", Normal, "vm.reset", "reset machine {vm}", "reset machine {vm}", &[]),
     a("POST", "/vms/{id}/power/pause", Normal, "vm.pause", "pause machine {vm}", "paused machine {vm}", &[]),
+    a("POST", "/vms/{id}/power/suspend", Normal, "vm.suspend", "suspend machine {vm}", "suspended machine {vm}", &[]),
+    a("DELETE", "/vms/{id}/memory", Strict, "vm.forget_memory", "forget the memory of suspended machine {vm}", "forgot the memory of suspended machine {vm}", &[]),
     a("POST", "/vms/{id}/power/resume", Normal, "vm.resume", "resume machine {vm}", "resumed machine {vm}", &[]),
     a("POST", "/vms/{id}/power/{action}", Normal, "vm.power", "send “{action}” to machine {vm}", "sent “{action}” to machine {vm}", &[]),
     a("POST", "/vms/{id}/clone", Normal, "vm.clone", "copy machine {vm} to {name}", "copied machine {vm} to {new} {name}", &["id", "name", "linked", "locations"]),
     a("PUT", "/vms/{id}/folders", Strict, "vm.folders", "change the folders of the node that machine {vm} sees", "changed the folders of the node that machine {vm} sees", &["folders.*.name", "folders.*.write"]),
+    a("POST", "/vms/{id}/export", Normal, "vm.export", "export machine {vm}", "exported machine {vm} as {format}", &["format", "disk", "uncompressed"]),
+    a("POST", "/vms/{id}/export/cancel", Normal, "vm.export_cancel", "cancel the export of machine {vm}", "cancelled the export of machine {vm}", &[]),
+    a("GET", "/vms/{id}/export/file", Watched, "vm.export_file", "", "downloaded the disks of machine {vm}", &[]),
+    a("POST", "/vms/{id}/copies", Normal, "vm.copy_running", "copy machine {vm} as it is now to {name}", "copied machine {vm} as it was to {new} ({name})", &["name", "count", "start", "separate", "locations"]),
+    a("POST", "/vms/{id}/copies/separate", Normal, "vm.separate_copies", "separate the copies of machine {vm}", "began to separate the copies of machine {vm}", &[]),
+    a("POST", "/vms/{id}/separate", Normal, "vm.separate", "separate machine {vm} from the one that it was copied from", "began to separate machine {vm} from the one that it was copied from", &[]),
     a("POST", "/vms/{id}/clone/cancel", Normal, "vm.clone_cancel", "cancel the copy of machine {vm}", "cancelled the copy of machine {vm}", &[]),
-    a("POST", "/vms/{id}/migrate", Strict, "vm.migrate", "move machine {vm} to {to}", "moved machine {vm} to {to}", &["node", "location", "limit_mib"]),
+    a("POST", "/vms/{id}/migrate", Strict, "vm.migrate", "move machine {vm} to {to}", "moved machine {vm} to {to}", &["node", "location", "limit_mib", "lose"]),
     quiet("POST", "/vms/{id}/migrate/check"),
     a("POST", "/vms/{id}/migrate/cancel", Normal, "vm.migrate_cancel", "cancel the migration of machine {vm}", "cancelled the migration of machine {vm}", &[]),
     a("POST", "/moves/{id}/decide", Strict, "vm.migrate_decide", "settle the migration {id} by hand", "settled the migration {id} by hand", &["here"]),
@@ -146,9 +158,17 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/vms/{id}/trim", Normal, "vm.trim", "release the unused space of machine {vm}", "released the unused space of machine {vm}", &[]),
     a("PUT", "/vms/{id}/security", Strict, "vm.security", "change Secure Boot and TPM of machine {vm}", "changed Secure Boot and TPM of machine {vm}", &["secure_boot", "tpm"]),
     a("PUT", "/imports/{name}", Normal, "image.upload", "upload the image {name}", "uploaded the image {name}", &[]),
-    a("POST", "/imports/{name}", Normal, "image.import", "import the image {name}", "imported the image {name} as machine {new}", &["id", "cores", "memory_mib", "location"]),
+    a("POST", "/imports/{name}", Normal, "image.import", "import the image {name}", "imported the image {name} as machine {new}", &["id", "cores", "memory_mib", "location", "missing_as_zeros"]),
+    // The rest is noted once checked: the password may have been written in another place.
+    a("POST", "/origins", Strict, "origin.connect", "connect to another platform", "connected to another platform", &["kind"]),
+    a("DELETE", "/origins/{origin}", Strict, "origin.disconnect", "disconnect from another platform", "disconnected from another platform", &[]),
+    a("POST", "/origins/{origin}/machines/{machine}", Strict, "origin.bring", "bring the machine {machine} from another platform", "brought the machine {machine} from another platform as machine {new}", &["id", "name", "images", "locations"]),
+    a("POST", "/origins/{origin}/machines/{machine}/cancel", Normal, "origin.cancel", "stop bringing the machine {machine}", "stopped bringing the machine {machine}", &[]),
     a("DELETE", "/imports/{name}", Strict, "image.delete", "delete the image {name}", "deleted the image {name}", &[]),
     a("POST", "/imports/{name}/cancel", Normal, "image.cancel", "cancel the import of {name}", "cancelled the import of {name}", &[]),
+    a("POST", "/vms/{id}/devices", Normal, "device.give", "give {device} to machine {vm}", "gave {device} to machine {vm}", &["device", "optional"]),
+    a("PUT", "/vms/{id}/devices/{slot}", Normal, "device.change", "change whether machine {vm} starts without its device {slot}", "changed whether machine {vm} starts without its device {slot}", &["optional"]),
+    a("DELETE", "/vms/{id}/devices/{slot}", Strict, "device.take", "take device {slot} away from machine {vm}", "took device {slot} away from machine {vm}", &[]),
     a("POST", "/vms/{id}/disks", Normal, "disk.add", "add a disk to machine {vm}", "added a disk of {size_gib} GiB to machine {vm}", &["size_gib", "bus", "location"]),
     a("POST", "/vms/{id}/disks/{index}/resize", Normal, "disk.resize", "grow disk {index} of machine {vm}", "grew disk {index} of machine {vm} to {size_gib} GiB", &["size_gib"]),
     a("POST", "/vms/{id}/disks/{index}/move", Normal, "disk.move", "move disk {index} of machine {vm} to another location", "moved disk {index} of machine {vm} to another location", &["location"]),
@@ -159,6 +179,23 @@ pub const ACTIONS: &[Action] = &[
     quiet("POST", "/vms/{id}/changes/check"),
     a("PUT", "/vms/{id}/disc", Normal, "vm.disc", "change the disc of machine {vm}", "changed the disc of machine {vm}", &["iso", "force"]),
     a("POST", "/vms/{id}/move/cancel", Normal, "disk.move_cancel", "cancel moving a disk of machine {vm}", "cancelled moving a disk of machine {vm}", &[]),
+    a("POST", "/actions", Strict, "rule.create", "make the rule {name}", "made the rule {name}", &["name", "on.machines", "on.tag", "on.all", "when.kind", "when.act", "when.days", "when.from", "when.to", "when.at", "when.date", "when.event", "when.how", "zone", "cut_minutes", "then.what", "then.machine", "then.destination"]),
+    a("PUT", "/actions/{rule}", Strict, "rule.change", "change the rule {name}", "changed the rule {name}", &["name", "on.machines", "on.tag", "on.all", "when.kind", "when.act", "when.days", "when.from", "when.to", "when.at", "when.date", "when.event", "when.how", "zone", "cut_minutes", "then.what", "then.machine", "then.destination"]),
+    a("DELETE", "/actions/{rule}", Strict, "rule.delete", "delete the rule {rule}", "deleted the rule {rule}", &[]),
+    a("POST", "/actions/{rule}/pause", Strict, "rule.pause", "pause the rule {rule} or go on with it", "paused the rule {rule} or went on with it", &["paused"]),
+    a("POST", "/actions/{rule}/skip", Normal, "rule.skip", "leave out the next time of the rule {rule}", "changed whether the next time of the rule {rule} is left out", &["at#"]),
+    a("POST", "/actions/{rule}/try", Normal, "rule.try", "send the test of the rule {rule}", "sent the test of the rule {rule}", &[]),
+    a("PUT", "/alerts/destinations/{name}/everyone", Strict, "alert.destination_share", "say who may use {name} in their rules", "said who may use {name} in their rules", &["everyone"]),
+    a("POST", "/actions/{rule}/dismiss", Normal, "rule.dismiss", "dismiss the notice of the rule {rule}", "dismissed the notice of the rule {rule}", &[]),
+    quiet("POST", "/actions/preview"),
+    a("PUT", "/catalogue/{offer}", Strict, "catalogue.change", "change the card {offer} of the catalogue", "changed the card {offer} of the catalogue", &["name", "template", "sizes.*.name", "sizes.*.cores", "sizes.*.memory_mib", "days", "zone"]),
+    a("DELETE", "/catalogue/{offer}", Strict, "catalogue.delete", "take the card {offer} away from the catalogue", "took the card {offer} away from the catalogue", &[]),
+    a("POST", "/requests", Strict, "request.create", "ask for the machine {name} in the project {project}", "asked for the machine {name} in the project {project}", &["offer", "project", "size", "name", "until", "why", "key?"]),
+    a("POST", "/requests/longer", Strict, "request.longer", "ask to keep machine {vm} until {until}", "asked to keep machine {vm} until {until}", &["vm", "until", "why"]),
+    quiet("POST", "/requests/price"),
+    a("DELETE", "/requests/{request}", Normal, "request.withdraw", "take back the request {request}", "took back the request {request}", &[]),
+    a("POST", "/requests/{request}/approve", Strict, "request.approve", "approve the request {request}", "approved the request {request} of {by} for {asked}", &["until"]),
+    a("POST", "/requests/{request}/refuse", Strict, "request.refuse", "refuse the request {request}", "refused the request {request} of {by} for {asked}", &["why"]),
     a("POST", "/vms/{id}/snapshots", Normal, "snapshot.create", "create snapshot {name} of machine {vm}", "created snapshot {name} of machine {vm}", &["name"]),
     a("DELETE", "/vms/{id}/snapshots/{name}", Strict, "snapshot.delete", "delete snapshot {name} of machine {vm}", "deleted snapshot {name} of machine {vm}", &[]),
     a("PUT", "/snapshot-rule", Strict, "snapshot.rule", "change the automatic snapshots", "changed the automatic snapshots", &["every_hours", "keep"]),
@@ -195,6 +232,7 @@ pub const ACTIONS: &[Action] = &[
     a("POST", "/backups/{backup}/put-back", Strict, "backup.put_back", "restore backup {backup} over its machine", "restored backup {backup} over its machine", &["disks", "start"]),
     a("POST", "/vms/{id}/restored/keep", Strict, "vm.restored_keep", "keep machine {vm} as it was restored, and delete what it had", "kept machine {vm} as it was restored, and deleted what it had", &[]),
     a("POST", "/vms/{id}/restored/back", Strict, "vm.restored_back", "take machine {vm} back to before it was restored", "took machine {vm} back to before it was restored", &[]),
+    a("DELETE", "/backups/{backup}/earlier", Strict, "backup.delete_earlier", "delete the backups of the deleted machine that backup {backup} is of", "deleted the backups of the deleted machine that backup {backup} was of", &[]),
     a("DELETE", "/backups/{backup}", Strict, "backup.delete", "delete backup {backup}", "deleted backup {backup}", &[]),
     a("POST", "/backups/{backup}/verify", Normal, "backup.verify", "verify backup {backup}", "verified backup {backup}", &[]),
     a("POST", "/backups/{backup}/restore", Normal, "backup.restore", "restore backup {backup}", "restored backup {backup} as machine {new}", &["id", "new_address", "locations"]),
@@ -219,9 +257,10 @@ pub const ACTIONS: &[Action] = &[
     a("GET", "/vms/{id}/console", Watched, "console.open", "", "opened the console of machine {vm}", &[]),
     a("GET", "/vms/{id}/serial", Watched, "console.text", "", "opened the text console of machine {vm}", &[]),
     a("POST", "/vms/{id}/input", Watched, "console.input", "", "used the keyboard or mouse of machine {vm}", &[]),
-    a("POST", "/containers", Normal, "container.create", "create container {settings.name}", "created container {new} {settings.name}", &["settings.name", "settings.cpu", "settings.memory_mib", "settings.disk_gib", "image"]),
+    a("POST", "/containers", Normal, "container.create", "create container {settings.name}", "created container {new} {settings.name}", &["settings.name", "settings.cpu", "settings.memory_mib", "settings.disk_gib", "image", "tags"]),
     // Never the variables: some are secret.
     a("PUT", "/containers/{id}", Normal, "container.update", "configure container {vm}", "configured container {vm}", &["name", "cpu", "memory_mib", "disk_gib", "tasks", "networks.*.mode", "networks.*.network", "mounts.*.volume", "autostart?", "restart#"]),
+    a("PUT", "/containers/{id}/tags", Normal, "container.tags", "change the tags of container {vm}", "changed the tags of container {vm}", &["tags"]),
     a("DELETE", "/containers/{id}", Strict, "container.delete", "delete container {vm}", "deleted container {vm}", &[]),
     a("POST", "/containers/{id}/power/{action}", Normal, "container.power", "send “{action}” to container {vm}", "sent “{action}” to container {vm}", &[]),
     a("GET", "/containers/{id}/logs", Watched, "container.logs", "", "looked at the output of container {vm}", &[]),
@@ -234,17 +273,21 @@ pub const ACTIONS: &[Action] = &[
     a("DELETE", "/containers/{id}/snapshots/{name}", Strict, "container.snapshot_delete", "delete snapshot {name} of container {vm}", "deleted snapshot {name} of container {vm}", &[]),
     a("POST", "/containers/{id}/snapshots/{name}/rollback", Strict, "container.snapshot_restore", "return container {vm} to snapshot {name}", "returned container {vm} to snapshot {name}", &[]),
     a("POST", "/containers/{id}/copy", Normal, "container.copy", "copy container {vm} to {name}", "copied container {vm} to {new} {name}", &["name"]),
+    a("POST", "/containers/{id}/groups/forget", Normal, "container.groups_forget", "forget the groups where container {vm} was", "forgot the groups where container {vm} was", &[]),
     a("POST", "/containers/{id}/backups", Normal, "container.backup", "back up container {vm}", "backed up container {vm}", &[]),
     a("POST", "/containers/{id}/backups/cancel", Normal, "container.backup_cancel", "cancel the backup of container {vm}", "cancelled the backup of container {vm}", &[]),
     // Not the name as it was typed, which could have a password. The task has the one that was understood.
     a("POST", "/containers/images", Normal, "container.image_download", "download a container image", "downloaded a container image", &["user?"]),
     a("POST", "/containers/images/cancel", Normal, "container.image_cancel", "cancel the download of a container image", "cancelled the download of a container image", &[]),
     a("DELETE", "/containers/images/{image}", Strict, "container.image_delete", "delete the container image {image}", "deleted the container image {image}", &[]),
-    a("POST", "/containers/volumes", Normal, "container.volume_create", "create the volume {name}", "created the volume {name}", &["name", "size_gib"]),
+    a("POST", "/containers/volumes", Normal, "container.volume_create", "create the volume {name}", "created the volume {name}", &["name", "size_gib", "tags"]),
     a("DELETE", "/containers/volumes/{name}", Strict, "container.volume_delete", "delete the volume {name}", "deleted the volume {name}", &[]),
+    a("POST", "/containers/volumes/{name}/resize", Normal, "container.volume_grow", "grow the volume {name}", "grew the volume {name} to {size_gib} GiB", &["size_gib"]),
+    a("PUT", "/containers/volumes/{name}/tags", Normal, "container.volume_tags", "change the tags of the volume {name}", "changed the tags of the volume {name}", &["tags"]),
     // The address may have a key in it: only the server is noted, once it is accepted.
     a("POST", "/downloads", Normal, "image.download", "download the image {name}", "downloaded the image {name}", &["name", "unchecked"]),
     quiet("POST", "/downloads/look"),
+    quiet("POST", "/imports/look"),
     a("PUT", "/downloads/inside", Strict, "image.inside", "change the places inside from which images may be downloaded", "changed the places inside from which images may be downloaded", &["places"]),
     a("POST", "/downloads/{name}/resume", Normal, "image.resume", "go on with the download of {name}", "went on with the download of {name}", &[]),
     a("DELETE", "/downloads/{name}", Strict, "image.forget", "remove {name} from the downloads", "removed {name} from the downloads", &[]),
@@ -262,8 +305,8 @@ pub const ACTIONS: &[Action] = &[
 
 /// Reads that show nothing worth a record. A new one goes here only after thinking about it.
 pub const READS: &[&str] = &[
-    "/me", "/account/passkeys", "/account/devices", "/vpn", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/modules", "/drives", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/vms/{id}/folders", "/nodes",
-    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/backups", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/shares", "/storage/pools", "/fleet", ELSEWHERE,
+    "/me", "/account/passkeys", "/account/devices", "/vpn", "/account/tokens", "/account/sign-ins", "/users", "/access", "/projects", "/actions", "/catalogue", "/requests", "/vms/{id}/actions", "/node", "/history", "/metrics", "/node/metrics", "/vms/{id}/metrics", "/openapi.json", "/cluster", "/ha", "/networks", "/networks/shared", "/networks/talks", "/networks/services", "/modules", "/drives", "/devices", "/logs", "/updates", "/https", "/alerts", "/advice", "/advice/costs", "/advice/report", "/vms", "/vms/{id}", "/vms/{id}/folders", "/vms/{id}/export", "/nodes",
+    "/vms/{id}/links", "/vms/{id}/looks", "/imports", "/origins/{origin}", "/origins/{origin}/machines/{machine}", "/vms/{id}/snapshots", "/snapshot-rule", "/vms/{id}/snapshot-rule", "/vms/{id}/memory", "/backups", "/backups/{backup}/earlier", "/backups/copy", "/backups/received", "/sites", "/isos", "/downloads", "/tasks", "/tasks/{id}", "/audit", "/audit/verify", "/oidc", "/directory", "/storage", "/shares", "/storage/pools", "/fleet", ELSEWHERE,
     "/containers", "/containers/status", "/containers/images", "/containers/systems", "/containers/volumes", "/containers/{id}", "/containers/{id}/metrics",
 ];
 
@@ -284,6 +327,8 @@ pub const COMPANY_LINK: &str = "account.company_link";
 pub const BY_RULE: &str = "user.create_by_rule";
 pub const ACCESS_BY_RULE: &str = "user.access_by_rule";
 pub const FORGET: &str = "vm.forget_access";
+pub const LEFT: &str = "vm.left_groups";
+pub const TIDIED: &str = "network.share_left_groups";
 
 /// What does not come from a route.
 const OTHERS: &[(&str, &str, &str)] = &[
@@ -297,9 +342,19 @@ const OTHERS: &[(&str, &str, &str)] = &[
     (BY_RULE, "create user {name} for a company account", "created user {name} as {access.role} for a company account"),
     (ACCESS_BY_RULE, "change the access of user {name} by the groups of the company account", "changed the access of user {name} by the groups of the company account"),
     (FORGET, "withdraw the access given to machine {vm}", "withdrew the access given to machine {vm}, because its number can be used again"),
+    (LEFT, "", "took machine {vm} out of these groups of the firewall, because it is not on this node any more: {groups}"),
+    (TIDIED, "", "took these cards out of the groups of the network between nodes {name}, because no machine has them any more: {cards}. The groups: {groups}"),
     (REFUSED, "ask for {route}", "asked for {route}"),
     (ASK, "ask node {at} for something", "asked node {at} for something"),
     (TASK, "do “{task}” {vm}", "did “{task}” {vm}"),
+    ("rule.start", "start machine {vm} by the rule {rule} of {owner}", "started machine {vm} by the rule {rule} of {owner}"),
+    ("rule.stop", "shut down machine {vm} by the rule {rule} of {owner}", "shut down machine {vm} by the rule {rule} of {owner}"),
+    ("rule.restart", "restart machine {vm} by the rule {rule} of {owner}", "restarted machine {vm} by the rule {rule} of {owner}"),
+    ("rule.snapshot", "take the snapshot {name} of machine {vm} by the rule {rule} of {owner}", "took the snapshot {name} of machine {vm} by the rule {rule} of {owner}"),
+    ("rule.tell", "tell {to} what the rule {rule} of {owner} says", "told {to} what the rule {rule} of {owner} says"),
+    ("rule.halt", "", "paused the rule {rule} of {owner}: {why}"),
+    ("rule.left", "do with machine {vm} what the rule {rule} of {owner} says: {why}", "left machine {vm} as it was: {why}"),
+    ("rule.missed", "do what the rule {rule} of {owner} says: {why}", "left the rule {rule} without doing: {why}"),
     (DEADLINE, "", "ended machine {vm}: this node could no longer be sure that no other one would start it"),
     (TAKEN, "", "removed the old description of machine {vm}, which runs on {by} now"),
     ("cli.passwd", "change the password of {name}", "changed the password of {name}"),
@@ -342,6 +397,7 @@ fn show(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
+        Value::Array(l) => l.iter().map(show).collect::<Vec<_>>().join(", "),
         v => v.to_string(),
     }
 }
@@ -430,13 +486,19 @@ mod tests {
         assert_eq!(ids.len(), count, "an id is repeated");
     }
 
+    #[test]
+    fn a_list_is_read_as_a_person_writes_it() {
+        assert_eq!(show(&serde_json::json!(["db", "web", 7])), "db, web, 7");
+        assert_eq!(show(&serde_json::json!([])), "");
+    }
+
     /// Only what cannot be undone or gives power to somebody stops when there is no record.
     #[test]
     fn what_destroys_or_gives_access_is_strict() {
         for a in ACTIONS.iter().filter(|a| a.method == "DELETE" || a.path.starts_with("/users") || a.path.starts_with("/access/") && a.class != Quiet || ["/oidc", "/directory"].contains(&a.path) || a.path.starts_with("/storage") || a.path.starts_with("/nodes")) {
             // Stopping an update halfway has to be possible with a full disk too.
-            // The last one closes a window: what runs in the container goes on.
-            let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss", "/updates/nodes", "/containers/{id}/terminal/{term}"].contains(&a.path);
+            // The one of the terminal closes a window, and what runs in the container goes on. The last one is of whoever asked, before anything is made.
+            let harmless = ["/alerts/silences/{id}", "/backups/previous", "/advice/{key}/dismiss", "/updates/nodes", "/containers/{id}/terminal/{term}", "/requests/{request}"].contains(&a.path);
             assert_eq!(a.class == Strict, !harmless, "{} {}", a.method, a.path);
         }
     }

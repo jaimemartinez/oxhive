@@ -2,6 +2,7 @@
 
 use crate::model::{Answer, Settings};
 use oxhive_placement as engine;
+use oxhive_placement::promise::{self, Promise, Room};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,11 +35,31 @@ pub struct Load {
     pub cpu: u64,
     pub memory_mib: u64,
     pub node: Option<u64>,
+    pub promise: Promise,
 }
 
 impl World {
-    /// Node for `key` among those `allowed` accepts, or why there is none.
+    /// Node for `key` among those `allowed` accepts, or why there is none. One where what the machines were
+    /// guaranteed is kept goes first, but being off is worse than not having it.
     pub fn place(&self, key: Key, s: &Settings, allowed: &dyn Fn(u64) -> Result<(), String>) -> Result<u64, String> {
+        let passed = std::cell::Cell::new(false);
+        let keeps = |n| {
+            allowed(n)?;
+            if self.keeps(key, n) { Ok(()) } else { passed.set(true); Err(String::new()) }
+        };
+        let found = self.place_among(key, s, &keeps);
+        if found.is_err() && passed.get() { self.place_among(key, s, allowed) } else { found }
+    }
+
+    /// Whether `node` could keep what it has promised, and this too.
+    fn keeps(&self, key: Key, node: u64) -> bool {
+        let (Some(site), Some(new)) = (self.nodes.get(&node), self.machines.get(&key)) else { return true };
+        let load = |m: &Load| promise::Load { memory_mib: m.memory_mib, promise: m.promise };
+        let others: Vec<_> = self.machines.iter().filter(|(k, m)| **k != key && m.node == Some(node)).map(|(_, m)| load(m)).collect();
+        Room::of(site.cpu, site.memory_mib).check(&others, &load(new)).is_empty()
+    }
+
+    fn place_among(&self, key: Key, s: &Settings, allowed: &dyn Fn(u64) -> Result<(), String>) -> Result<u64, String> {
         let mut why = vec![];
         let mut nodes = vec![];
         for (id, n) in &self.nodes {
@@ -225,7 +246,7 @@ mod tests {
 
     fn world() -> World {
         let site = |n: &str| Site { name: n.into(), cpu: 4, memory_mib: 100, closed: None };
-        let load = |m, n| Load { cpu: 1, memory_mib: m, node: Some(n) };
+        let load = |m, n| Load { cpu: 1, memory_mib: m, node: Some(n), promise: Promise::default() };
         World {
             nodes: [(1, site("a")), (2, site("b")), (3, site("c"))].into(),
             machines: [(Key::Protected(1), load(60, 1)), (Key::Protected(2), load(50, 1)), (Key::Other(2, 1), load(45, 2))].into(),
@@ -243,6 +264,35 @@ mod tests {
         // 55 free on b, 100 on c.
         assert_eq!(w.place(Key::Protected(1), &s, &|n| if n == 1 { Err("no".into()) } else { Ok(()) }), Ok(3));
         let e = w.place(Key::Protected(1), &s, &|n| if n == 2 { Ok(()) } else { Err("its disk is not there".into()) }).unwrap_err();
+        assert_eq!(e, "a: its disk is not there; c: its disk is not there; b: 5 MiB of memory short");
+    }
+
+    #[test]
+    fn a_guarantee_chooses_the_node_but_keeps_nothing_off() {
+        let (mut w, s) = (world(), Settings::default());
+        w.nodes.values_mut().for_each(|n| n.memory_mib = 1000);
+        let but = |n| if n == 1 { Err("no".to_string()) } else { Ok(()) };
+        // 360 can be promised on each.
+        let promised = |cpu| Promise { cpu, memory_mib: 0 };
+        let free = w.place(Key::Protected(1), &s, &but).unwrap();
+        for (other, chosen) in [(2, 3), (3, 2)] {
+            let mut w = w.clone();
+            w.machines.get_mut(&Key::Protected(1)).unwrap().promise = promised(200);
+            w.machines.insert(Key::Other(other, 9), Load { cpu: 1, memory_mib: 1, node: Some(other), promise: promised(161) });
+            assert_eq!(w.place(Key::Protected(1), &s, &but), Ok(chosen));
+            // With nowhere to keep it, the same node as without it.
+            w.machines.insert(Key::Other(chosen, 9), Load { cpu: 1, memory_mib: 1, node: Some(chosen), promise: promised(161) });
+            assert!(w.place(Key::Protected(1), &s, &but).is_ok());
+        }
+        w.machines.get_mut(&Key::Protected(1)).unwrap().promise = promised(10_000);
+        assert_eq!(w.place(Key::Protected(1), &s, &but), Ok(free));
+        // Memory: 744 can be promised, and one that asks for nothing does not take what another one was promised.
+        w.machines.insert(Key::Other(free, 9), Load { cpu: 1, memory_mib: 690, node: Some(free), promise: Promise { cpu: 0, memory_mib: 5 } });
+        w.machines.get_mut(&Key::Protected(1)).unwrap().promise = Promise::default();
+        assert_eq!(w.place(Key::Protected(1), &s, &but), Ok(5 - free));
+        assert_eq!(w.place(Key::Protected(1), &s, &|n| if n == free { Ok(()) } else { Err(String::new()) }), Ok(free));
+        // And the reasons are the ones of always.
+        let e = world().place(Key::Protected(1), &s, &|n| if n == 2 { Ok(()) } else { Err("its disk is not there".into()) }).unwrap_err();
         assert_eq!(e, "a: its disk is not there; c: its disk is not there; b: 5 MiB of memory short");
     }
 

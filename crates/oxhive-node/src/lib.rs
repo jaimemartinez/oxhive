@@ -2,6 +2,11 @@
 //! are, and what its services with root said. It only reads. The questions are fixed and carry
 //! no names of files or devices. The design is in docs/DRIVES.md.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 pub mod client;
 pub mod proto;
 
