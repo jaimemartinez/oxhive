@@ -111,9 +111,8 @@ that starts them, `oxhive-folders`, has root and answers the user that runs Oxhi
 - **The server that listens to it.** The control protocol and the disks it shares are read by
   Oxhive, which is not confined.
 - **Using up the node.** The processor is shared out and the memory of each process has a ceiling, also if somebody controls
-  it ([how](RESOURCES.md)). The disk and the network have no limits yet.
-- **Cards connected to a bridge** need a helper that runs as root. The launcher runs it before giving
-  anything up, which is not possible under `oxhive.service`.
+  it ([how](RESOURCES.md)). The limits of its disks are inside QEMU, so they
+  do not stop whoever controls it, and the network has none.
 
 With NAT, the names that the guest asks for go to the DNS servers of `/etc/resolv.conf`. If that file
 is not a link and is replaced while a machine runs, its guest cannot resolve names until it is

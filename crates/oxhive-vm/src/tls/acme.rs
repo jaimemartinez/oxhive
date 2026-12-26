@@ -6,7 +6,7 @@
 
 use super::{Certs, Pair, parse, provider, write_private};
 use crate::manager::write_atomic;
-use crate::oidc::fetch::{self, AbortOnDrop, Fetcher, Form, Reach, Reply};
+use crate::oidc::fetch::{self, AbortOnDrop, Fetcher, Form, NotAllowed, Reach, Reply};
 use crate::oidc::clip;
 use crate::tasks::now;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -360,7 +360,11 @@ impl Acme {
         let (a, key) = (&self.authority, self.key()?);
         let ca = a.ca.clone();
         let fetcher = tokio::task::spawn_blocking(move || Fetcher::new(&ca)).await??;
-        let first = fetcher.send(&a.directory, Reach::Loopback, None).await?;
+        let first = fetcher.send(&a.directory, Reach::Loopback, None).await.inspect_err(|e| {
+            if e.is::<NotAllowed>() {
+                told.step = "address";
+            }
+        })?;
         let places = first.json("the authority")?;
         told.step = "account";
         let meta = &places["meta"];

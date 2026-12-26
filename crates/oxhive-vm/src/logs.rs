@@ -11,6 +11,7 @@ use crate::tasks::{State as TaskState, Task, now};
 use axum::{Json, Router, extract::{Query, State}, routing::get};
 use oxhive_node::client;
 use oxhive_node::proto::{Ask, Fault, Message, UNITS};
+use oxhive_box::proto::is_box;
 use redact::{Lines, Names};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -68,21 +69,21 @@ pub struct Search {
     limit: Option<usize>,
 }
 
-/// What a machine is called, to find what is said of it.
+/// What a machine or a container is called, to find what is said of it.
 #[derive(Clone)]
 struct About {
     id: u32,
     name: String,
 }
 
-/// "machine 100", "VM 100", "oxhive-100", "vms/100" or its name.
+/// "machine 100", "VM 100", "oxhive-100", "vms/100", the same of a container, or its name.
 fn is_about(text: &str, a: &About) -> bool {
     let (id, lower) = (a.id.to_string(), text.to_ascii_lowercase());
     let whole = |at: usize, len: usize| {
         let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
         edge(lower[..at].chars().next_back()) && edge(lower[at + len..].chars().next())
     };
-    let by_id = lower.match_indices(&id).any(|(at, _)| whole(at, id.len()) && ["machine ", "vm ", "vm-", "oxhive-", "vms/", "vms\\"].iter().any(|p| lower[..at].ends_with(p)));
+    let by_id = lower.match_indices(&id).any(|(at, _)| whole(at, id.len()) && ["machine ", "vm ", "vm-", "oxhive-", "vms/", "vms\\", "container ", "boxes/", "oxc-"].iter().any(|p| lower[..at].ends_with(p)));
     let name = a.name.to_ascii_lowercase();
     by_id || (name.len() > 2 && lower.match_indices(&name).any(|(at, _)| whole(at, name.len())))
 }
@@ -136,7 +137,7 @@ fn lines_of(path: &Path, times: &Path, source: &str, vm: Option<u32>) -> std::io
         }
         let text: String = String::from_utf8_lossy(&raw[..raw.len().min(4 * LONGEST)]).chars().filter(|c| !c.is_control() || *c == '\t').take(LONGEST).collect();
         let text = text.trim_end();
-        if !text.is_empty() {
+        if !text.is_empty() && !(vm.is_some() && crate::qemu::is_waiting(text)) {
             let level = level_of(text);
             let Some(text) = secrets.next(text) else { continue };
             out.push(Line { at: marks.get(mark).map_or(last, |m| m.1), source: source.into(), level, text, vm, dated: marks.get(mark).is_some() });
@@ -180,7 +181,7 @@ fn activity(t: &Task) -> Line {
         TaskState::Ok => (Level::Info, t.message.as_ref().map_or("done".into(), |m| format!("done. {m}"))),
         TaskState::Error => (Level::Error, format!("failed: {}", t.message.as_deref().unwrap_or("the reason is not known"))),
     };
-    let of = t.vm.map_or(String::new(), |vm| format!(" (machine {vm})"));
+    let of = t.vm.map_or(String::new(), |id| format!(" ({} {id})", if is_box(id) { "container" } else { "machine" }));
     Line { at: t.ended.unwrap_or(t.started) * 1000, source: ACTIVITY.into(), level, text: redact::secrets(&format!("{}: {}{of}, {how}", t.user, t.action)), vm: t.vm, dated: true }
 }
 
@@ -205,7 +206,7 @@ struct Found {
 /// All of it blocks: with a drive that hangs, for as long as it hangs.
 fn find(m: &Manager, tasks: &[Task], s: &Search, most: usize) -> Found {
     let dir = m.data.join("logs");
-    let machines: Vec<About> = m.names().into_iter().map(|(id, name)| About { id, name }).collect();
+    let machines: Vec<About> = m.names().into_iter().chain(m.box_names()).map(|(id, name)| About { id, name }).collect();
     // One that no longer exists still left something behind.
     let about = s.vm.map(|id| machines.iter().find(|a| a.id == id).cloned().unwrap_or(About { id, name: String::new() }));
     let takes = |l: &Line| s.takes(l, about.as_ref());
@@ -286,7 +287,7 @@ async fn list(State(app): State<App>, Query(s): Query<Search>) -> Result<Json<Va
     let work = tokio::task::spawn_blocking(move || find(&m, &tasks, &s, most));
     let f = tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| Error::conflict("The logs could not be read in time: the drive where they are may not be answering"))??;
     let next = f.more.then(|| f.lines.last().map(|l| l.at)).flatten();
-    Ok(Json(json!({ "lines": f.lines, "next": next, "sources": f.sources, "missing": f.missing })))
+    Ok(Json(json!({ "lines": f.lines, "next": next, "sources": f.sources, "missing": f.missing, "zone": crate::manager::zone_name().ok() })))
 }
 
 /// A text to send to whoever helps, with a name to keep it. It is read before it goes out.
@@ -432,6 +433,12 @@ mod tests {
             assert!(!is_about(no, &a), "{no}");
         }
         assert!(!is_about("machine 200 is fine", &About { id: 1, name: "a".into() }));
+        let c = About { id: 1_000_002, name: "db".into() };
+        let done = activity(&Task { id: 1, action: "start".into(), vm: Some(c.id), machine: None, user: "ana".into(), started: 1, ended: Some(2), state: TaskState::Ok, message: None, by: None });
+        assert_eq!(done.text, "ana: start (container 1000002), done");
+        for yes in ["Container 1000002 waits: the drive of the node is almost full", "/var/lib/oxhive-box/boxes/1000002/disk.img", done.text.as_str()] {
+            assert!(is_about(yes, &c) && !is_about(yes, &a), "{yes}");
+        }
         // One with letters that are longer in lower case.
         assert!(is_about("İİ machine 100", &a));
     }

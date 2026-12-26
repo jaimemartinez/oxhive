@@ -72,6 +72,7 @@ export function freeSpace(N, name = null) {
     list.length ? h("ul", { class: "plan" }, list) : h("p", {}, "No machine has disks there."),
     h("ul", { class: "plan" }, (l?.unused ?? []).some((v) => v.ours) && row("Volumes without a machine", plural((l.unused ?? []).filter((v) => v.ours).length, "volume"), btn("Look…", (e) => close(e, () => unused(N, l)), "plain")),
       row("Old backups", N.backups.beside_machines ? "They are on the same drive as the machines" : "Only if they are on that same drive", look(`${N.link}/backups`)),
+      !name && N.containers?.state === "ok" && row("Images and volumes of containers", "Those that no container uses, if they are on that same drive", look(`${N.link}/containers/images`)),
       row("Installation discs and images", "Those that are no longer used", look(`${N.link}/isos`)))], "Done", () => {}, { wide: true, only: true });
 }
 
@@ -101,12 +102,16 @@ export async function moveDisk(vm, i) {
   const from = where(vm.disks[i]), n = vm.numbers?.[i] ?? i;
   const choice = locationField(N, N.storage.map((l) => l.name ?? "").find((n) => n !== from), { label: "Move to" });
   choice.querySelector(`option[value="${CSS.escape(from)}"]`)?.remove();
+  const flaw = vm.status !== "stopped" && vm.copy_flaw;
+  if (flaw && !flaw.unsure) return void openDialog(`Move disk ${n} of ${vm.settings.name}`, h("p", {}, `${flaw.text}.`), "Close", () => {}, { only: true });
   openDialog(`Move disk ${n} of ${vm.settings.name}`, [
     choice,
     h("p", { class: "muted" }, vm.status === "stopped" ? "The copy is read back and compared before the original is deleted. The machine cannot start meanwhile."
       : "The machine goes on running. The original is deleted once the machine uses the new disk. Disks with snapshots can only be moved with the machine stopped."),
+    flaw && h("p", {}, `${flaw.text}.`),
+    flaw && h("label", { class: "check" }, h("input", { type: "checkbox", name: "risk", value: "1", required: true }), h("span", {}, "Move it all the same")),
   // Without waiting for it: the progress is on the page.
-  ], "Move", (f) => { attempt(run(`${vm.url}/disks/${n}/move`, { method: "POST", body: { location: readLocation(f) } })); });
+  ].filter(Boolean), "Move", (f) => { attempt(run(`${vm.url}/disks/${n}/move`, { method: "POST", body: { location: readLocation(f), ...(f.get("risk") && { risk: true }) } })); });
 }
 
 const share = (p) => (p.total ? Math.min(99, (p.done / p.total) * 100) : 0);

@@ -1,0 +1,17 @@
+[package]
+name = "oxhive-keeper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tells how a node is set up, and repairs it with changes that are shown first and can be undone"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs", "net", "process"] }
+sha2 = "0.11"

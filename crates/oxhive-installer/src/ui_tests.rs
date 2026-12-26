@@ -177,11 +177,11 @@ fn what_is_not_understood_ends_it() {
 }
 
 /// Any letter of the system where the tests run.
-fn fonts() -> Option<[Font; 2]> {
-    let of = |all: &[&str]| all.iter().find_map(|p| Font::from_bytes(std::fs::read(p).ok()?, FontSettings::default()).ok());
-    let normal = of(&["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "C:/Windows/Fonts/segoeui.ttf"])?;
-    let strong = of(&["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "C:/Windows/Fonts/seguisb.ttf"])?;
-    Some([normal, strong])
+fn fonts() -> [Font; 2] {
+    let of = |all: &[&str]| all.iter().find_map(|p| Font::from_bytes(std::fs::read(p).ok()?, FontSettings::default()).ok()).expect("install fonts-dejavu-core");
+    let normal = of(&["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "C:/Windows/Fonts/segoeui.ttf"]);
+    let strong = of(&["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "C:/Windows/Fonts/seguisb.ttf"]);
+    [normal, strong]
 }
 
 /// Each screen, with a name for its picture.
@@ -246,10 +246,7 @@ fn all(lang: &str) -> Vec<(&'static str, Ui)> {
 /// With OXHIVE_PICTURES=FOLDER it leaves them there, to be looked at.
 #[test]
 fn everything_fits_in_the_screen() {
-    let Some(fonts) = fonts() else {
-        println!("not tried: there are no letters in this system");
-        return;
-    };
+    let fonts = fonts();
     assert!(Canvas::new(640, 480, fonts.clone()).is_none(), "too small: in text");
     for (w, h) in [(1024, 768), (800, 600), (1280, 800), (1920, 1080), (3840, 2160)] {
         for lang in ["en", "es"] {
@@ -270,7 +267,7 @@ fn everything_fits_in_the_screen() {
 
 #[test]
 fn with_the_mouse() {
-    let Some(fonts) = fonts() else { return };
+    let fonts = fonts();
     let mut c = Canvas::new(1024, 768, fonts).unwrap();
     let mut ui = at_drives();
     ui.draw(&mut c);
@@ -299,10 +296,7 @@ fn with_the_mouse() {
 /// As a phone would: from the pixels, on the smallest screen and with the longest address, by a decoder that is not ours.
 #[test]
 fn the_code_leads_to_the_page() {
-    let Some(fonts) = fonts() else {
-        println!("not tried: there are no letters in this system");
-        return;
-    };
+    let fonts = fonts();
     for (w, h) in [(800, 600), (1024, 768), (1280, 800), (3840, 2160)] {
         let mut c = Canvas::new(w, h, fonts.clone()).unwrap();
         for (address, page) in [

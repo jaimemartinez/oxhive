@@ -47,6 +47,12 @@ pub struct Local {
     pub name: String,
     pub cpu: u64,
     pub memory_mib: u64,
+    #[serde(default)]
+    pub cpu_guaranteed: u64,
+    #[serde(default)]
+    pub memory_guaranteed: u64,
+    #[serde(default)]
+    pub disks_memory: u64,
     /// Protected: the manager never starts it by itself.
     pub marked: bool,
     /// Highest epoch it has been given; lower ones are refused.
@@ -97,6 +103,8 @@ pub enum Got {
     /// And who this node is for the server of each drive of NFS that it has.
     Machines(Vec<Local>, BTreeMap<String, String>),
     Answer(Answer),
+    /// It did not start: another one still has its disks locked, maybe a node that failed.
+    Locked(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,19 +193,26 @@ impl HttpDriver {
         let path = format!("/ha/machines/{id}/{what}");
         match ask {
             Ask::CanStart { .. } | Ask::CanMove { .. } => self.send("POST", &path, Some(body)).await.map(Got::Answer),
+            Ask::Start { .. } => {
+                // Its disks may be on a network drive, and nothing else about it can be asked meanwhile.
+                let (status, body) = http(self.addr, "POST", &path, &self.token, Some(body), self.limit * 3).await.map_err(Failure::Unknown)?;
+                if status == 423 { Ok(Got::Locked(message(&body))) } else { read::<Value>(status, &body).map(|_| Got::Done) }
+            }
             _ => self.send::<Value>("POST", &path, Some(body)).await.map(|_| Got::Done),
         }
     }
 
     async fn send<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<Value>) -> Result<T, Failure> {
-        // Its disks may be on a network drive, and nothing else about it can be asked meanwhile.
-        let limit = if path.ends_with("/start") { self.limit * 3 } else { self.limit };
-        let (status, body) = http(self.addr, method, path, &self.token, body, limit).await.map_err(Failure::Unknown)?;
-        match status {
-            200 => serde_json::from_slice(&body).map_err(|e| Failure::Unknown(format!("unexpected answer: {e}"))),
-            400..500 => Err(Failure::Refused(message(&body))),
-            _ => Err(Failure::Unknown(format!("the VM manager answered with code {status}: {}", message(&body)))),
-        }
+        let (status, body) = http(self.addr, method, path, &self.token, body, self.limit).await.map_err(Failure::Unknown)?;
+        read(status, &body)
+    }
+}
+
+fn read<T: DeserializeOwned>(status: u16, body: &[u8]) -> Result<T, Failure> {
+    match status {
+        200 => serde_json::from_slice(body).map_err(|e| Failure::Unknown(format!("unexpected answer: {e}"))),
+        400..500 => Err(Failure::Refused(message(body))),
+        _ => Err(Failure::Unknown(format!("the VM manager answered with code {status}: {}", message(body)))),
     }
 }
 
