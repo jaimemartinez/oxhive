@@ -388,6 +388,12 @@ impl Manager {
 
     /// Prepares the file, waits for somebody to fetch it and sends it.
     pub async fn export(self: &Arc<Self>, id: u32, new: NewExport) -> Result<String> {
+        let done = self.export_all(id, new).await;
+        crate::memory::give_back_now().await;
+        done
+    }
+
+    async fn export_all(self: &Arc<Self>, id: u32, new: NewExport) -> Result<String> {
         let e = self.entry(id)?;
         let op = self.turn_of(&e).await?;
         e.require_idle()?;

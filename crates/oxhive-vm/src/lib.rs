@@ -32,6 +32,7 @@ mod light;
 mod listen;
 mod logs;
 pub mod manager;
+pub mod memory;
 pub mod metrics;
 pub mod model;
 pub mod modules;

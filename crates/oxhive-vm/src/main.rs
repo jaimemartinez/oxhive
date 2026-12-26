@@ -210,6 +210,10 @@ fn main() -> Result<()> {
         confine::relay::run();
     }
     let cli = Cli::parse();
+    if matches!(cli.command, Cmd::Serve { .. }) {
+        oxhive_vm::memory::prepare();
+        oxhive_vm::memory::watch();
+    }
     match &cli.command {
         Cmd::Feed { request } => oxhive_vm::manager::feed::main(request),
         Cmd::ReadFiles { request } => oxhive_files::main(request),
