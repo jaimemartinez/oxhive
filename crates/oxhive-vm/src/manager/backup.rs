@@ -579,11 +579,21 @@ impl Manager {
         let taps: Tapped = serde_json::from_slice(&text)?;
         if e.runtime().is_some() {
             let _ = e.qmp("nbd-server-stop", None).await;
+            // Given the drive that it already has, QEMU 8.2 ends, and the machine with it. That is so if this was cut before the filters were put.
+            // By its device and not by its place, which is another one if a disk was put in or taken out meanwhile.
+            let astray = async || -> Result<Vec<String>> {
+                let all = e.qmp("query-block", None).await?;
+                let has = |t: &&Tap| all.as_array().is_some_and(|all| all.iter().any(|b| b["qdev"] == t.device && b["inserted"]["node-name"] != t.node));
+                Ok(taps.disks.iter().filter(has).map(|t| t.device.clone()).collect())
+            };
+            let away = astray().await.unwrap_or_default();
             // Failures here mean "it is not there"; the check below decides.
             for (i, t) in taps.disks.iter().enumerate() {
                 let remove = |node: String| e.qmp("blockdev-del", Some(json!({ "node-name": node })));
                 let _ = remove(format!("frozen{i}")).await;
-                let _ = e.qmp("qom-set", Some(json!({ "path": t.device, "property": "drive", "value": t.node }))).await;
+                if away.contains(&t.device) {
+                    let _ = e.qmp("qom-set", Some(json!({ "path": t.device, "property": "drive", "value": t.node }))).await;
+                }
                 let _ = remove(format!("filter{i}")).await;
                 let _ = remove(format!("aside{i}")).await;
             }
@@ -591,8 +601,8 @@ impl Manager {
                 e.qmp("cont", None).await?;
             }
             // It may have been switched off in the meantime, and then there is nothing to put back.
-            match e.block_devices(taps.disks.len()).await {
-                Ok(now) if now.iter().zip(&taps.disks).all(|(a, b)| a.node == b.node) => {}
+            match astray().await {
+                Ok(left) if left.is_empty() => {}
                 Err(_) if self.probe(e.runtime().map_or(0, |r| r.pid)).is_none() => {}
                 Ok(_) => return Err(anyhow::anyhow!("QEMU did not release the disks after the backup; restart the machine").into()),
                 Err(err) => return Err(err),
@@ -1212,6 +1222,34 @@ pub(super) mod tests {
         assert!(!file.exists());
         second.disconnect().await;
         assert_eq!(lab.now(0, 0).await, 5);
+        lab.end().await;
+    }
+
+    /// While the guest came to rest, which a Windows does in half a minute, or between a disk and the next one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_cut_before_the_filters_are_put_does_not_end_the_machine() {
+        let lab = Lab::new().await;
+        lab.0.start(100).await.unwrap();
+        let e = lab.0.entry(100).unwrap();
+        let nodes = async || e.block_devices(2).await.unwrap().into_iter().map(|d| (d.qdev, d.node)).collect::<Vec<_>>();
+        let before = nodes().await;
+        // The last ones, as if the disks had changed places meanwhile.
+        for (filters, turned) in [(0, false), (1, false), (0, true), (1, true)] {
+            let mut disks: Vec<_> = before.iter().map(|(d, n)| Tap { device: d.clone(), node: n.clone() }).collect();
+            if turned {
+                disks.reverse();
+            }
+            let taps = Tapped { disks, resume: true };
+            lab.0.save_taps(100, &taps).unwrap();
+            for Tap { device, node } in taps.disks.iter().take(filters) {
+                e.qmp("blockdev-add", Some(json!({ "driver": "null-co", "node-name": "aside0", "size": 1 << 30 }))).await.unwrap();
+                e.qmp("blockdev-add", Some(json!({ "driver": "copy-before-write", "node-name": "filter0", "file": node, "target": "aside0" }))).await.unwrap();
+                e.qmp("qom-set", Some(json!({ "path": device, "property": "drive", "value": "filter0" }))).await.unwrap();
+            }
+            lab.0.release(&e).await.unwrap();
+            assert_eq!(nodes().await, before);
+            assert_eq!(e.qmp("query-status", None).await.unwrap()["status"], "running");
+        }
         lab.end().await;
     }
 
