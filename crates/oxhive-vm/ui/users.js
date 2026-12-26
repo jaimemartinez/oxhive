@@ -52,8 +52,9 @@ export const sees = () => has("viewer", "vm-view", () => true);
 export const NAMES = {
   "vm-power": "Start, stop and pause", "vm-snapshot": "Make, restore and delete snapshots", "vm-backup": "Back up, verify and look for signs of an attack", "vm-files": "Read and download the files inside the backups",
   "vm-configure": "Change settings and disks", "vm-delete": "Delete machines and containers", "vm-delete-backups": "Delete backups, protect them and decide how long they stay", "vm-put-back": "Restore a backup over its machine, and undo it",
-  "vm-clone": "Copy machines and containers", "vm-migrate": "Move machines to other nodes", "vm-priority": "Decide what each machine gets of the node: its importance and its limits", "folder-share": "Share folders of the node with machines",
+  "vm-clone": "Copy machines and containers", "vm-migrate": "Move machines to other nodes", "vm-priority": "Decide what each machine gets of the node: its importance, its guarantees and its limits", "folder-share": "Share folders of the node with machines",
   "vm-restore": "Restore backups as new machines, and test them", "backups-copy": "Make and verify second copies", "backups-manage": "Decide when backups and snapshots are made and how long they are kept", "networks-manage": "Change networks and the firewall",
+  "vm-create": "Create machines and containers, and import machines", "images-manage": "Upload, download and delete images", "storage-manage": "Add and remove storage locations, and volumes of containers",
 };
 /** What is missing, and the first of the built-in roles that has it. On another node only those count. */
 export const beyond = (role, what) => `Your role does not include this: it needs ${NAMES[what] && ceiling === null ? `“${NAMES[what]}”, which ${ROLES[role]} has` : ROLES[role]}`;
@@ -74,7 +75,14 @@ export function allow(actions, id) {
 
 // ---- Shared by users and tokens ----
 
-export const scope = (a) => (a.vms === null ? "Everything" : plural(a.vms.length, "machine"));
+/** Containers have their numbers above those of the machines. */
+export const isBox = (id) => id > 1_000_000;
+/** "2 machines and 1 container", of their numbers. */
+export const counted = (ids) => {
+  const boxes = ids.filter(isBox).length, machines = ids.length - boxes;
+  return [(machines || !boxes) && plural(machines, "machine"), boxes && plural(boxes, "container")].filter(Boolean).join(" and ");
+};
+export const scope = (a) => (a.vms === null ? "Everything" : counted(a.vms));
 
 /** What access may be given to: containers are in the same list as machines. */
 export const guests = (S) => [...S.vms, ...(S.containers.data ?? [])];

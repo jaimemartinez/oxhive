@@ -72,7 +72,7 @@ export function maintenanceAction(N) {
 export async function maintenanceDialog(S, done) {
   const plan = await api(`${S.base}/ha/plan`, { method: "POST" });
   const list = (items) => h("ul", { class: "notes named" }, items.map((x) => h("li", {}, x)));
-  const steps = plan.steps.length ? h("ol", {}, plan.steps.map((s) => h("li", {}, s.text))) : h("p", {}, "No machine has to move.");
+  const steps = plan.steps.length ? h("ol", {}, plan.steps.map((s) => h("li", {}, s.text))) : !plan.blockers.length && h("p", {}, "No machine has to move.");
   const risky = plan.risks.length > 0;
   openDialog(`Empty ${S.name}`, [
     h("p", {}, plan.summary), plan.blockers.length > 0 && list(plan.blockers), steps, list([...plan.risks, ...plan.warnings]),

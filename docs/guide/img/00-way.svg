@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 360" width="720" height="360" role="img" aria-labelledby="title desc">
+<title id="title">The way through the guide, by three routes</title>
+<desc id="desc">Eight parts from left to right: first steps, machines, storage, backups, networks, people, several nodes and running it. At home, first steps, machines and backups are read whole, the first pages of storage, networks and running it are enough, and people and several nodes are not needed. A small company leaves out only several nodes. A cluster reads all.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<rect class="paper" x=".5" y=".5" width="719" height="359" rx="8"/>
+<text class="b mid" x="146" y="40">First steps</text>
+<text class="soft mid" x="146" y="58">00 to 03</text>
+<path class="axis" d="M146 68V306"/>
+<text class="b mid" x="219" y="78">Machines</text>
+<text class="soft mid" x="219" y="96">10 to 19</text>
+<path class="axis" d="M219 106V306"/>
+<text class="b mid" x="292" y="40">Storage</text>
+<text class="soft mid" x="292" y="58">20 to 24</text>
+<path class="axis" d="M292 68V306"/>
+<text class="b mid" x="365" y="78">Backups</text>
+<text class="soft mid" x="365" y="96">30 to 35</text>
+<path class="axis" d="M365 106V306"/>
+<text class="b mid" x="438" y="40">Networks</text>
+<text class="soft mid" x="438" y="58">40 to 45</text>
+<path class="axis" d="M438 68V306"/>
+<text class="b mid" x="511" y="78">People</text>
+<text class="soft mid" x="511" y="96">50 to 55</text>
+<path class="axis" d="M511 106V306"/>
+<text class="b mid" x="584" y="40">Several nodes</text>
+<text class="soft mid" x="584" y="58">60 to 63</text>
+<path class="axis" d="M584 68V306"/>
+<text class="b mid" x="657" y="78">Running it</text>
+<text class="soft mid" x="657" y="96">70 to 83</text>
+<path class="axis" d="M657 106V306"/>
+<text class="b" x="24" y="152">Home</text>
+<text class="soft" x="24" y="170">One computer</text>
+<path class="go run" d="M146 178H657"/>
+<circle class="bar" cx="146" cy="178" r="8"/>
+<circle class="bar" cx="219" cy="178" r="8"/>
+<circle class="run" cx="292" cy="178" r="8"/>
+<circle class="bar" cx="365" cy="178" r="8"/>
+<circle class="run" cx="438" cy="178" r="8"/>
+<circle class="run" cx="657" cy="178" r="8"/>
+<text class="b" x="24" y="210">Small company</text>
+<text class="soft" x="24" y="228">One or two nodes</text>
+<path class="go run" d="M146 236H657"/>
+<circle class="bar" cx="146" cy="236" r="8"/>
+<circle class="bar" cx="219" cy="236" r="8"/>
+<circle class="bar" cx="292" cy="236" r="8"/>
+<circle class="bar" cx="365" cy="236" r="8"/>
+<circle class="bar" cx="438" cy="236" r="8"/>
+<circle class="bar" cx="511" cy="236" r="8"/>
+<circle class="bar" cx="657" cy="236" r="8"/>
+<text class="b" x="24" y="268">Cluster</text>
+<text class="soft" x="24" y="286">Three or more</text>
+<path class="go run" d="M146 294H657"/>
+<circle class="bar" cx="146" cy="294" r="8"/>
+<circle class="bar" cx="219" cy="294" r="8"/>
+<circle class="bar" cx="292" cy="294" r="8"/>
+<circle class="bar" cx="365" cy="294" r="8"/>
+<circle class="bar" cx="438" cy="294" r="8"/>
+<circle class="bar" cx="511" cy="294" r="8"/>
+<circle class="bar" cx="584" cy="294" r="8"/>
+<circle class="bar" cx="657" cy="294" r="8"/>
+<circle class="bar" cx="32" cy="334" r="8"/>
+<text x="48" y="339">Read it whole</text>
+<circle class="run" cx="222" cy="334" r="8"/>
+<text x="238" y="339">The first pages are enough</text>
+<path class="go run" d="M494 334h28"/>
+<text x="532" y="339">Not needed yet</text>
+</svg>

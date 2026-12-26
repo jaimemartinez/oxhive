@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 266" width="720" height="266" role="img" aria-labelledby="title desc">
+<title id="title">What a second copy survives, by where it is</title>
+<desc id="desc">On another drive of the same node, it survives only a broken drive. On another computer of the same building, also a theft of the node. Far away, also a fire. If somebody enters the node, a copy on another computer survives if its key cannot delete.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="well" viewBox="0 0 12 12"><circle cx="6" cy="6" r="5"/></symbol>
+  <symbol id="careful" viewBox="0 0 12 12"><path d="M6 .8 11.6 11H.4z"/></symbol>
+  <symbol id="failed" viewBox="0 0 12 12"><path d="M6 0l6 6-6 6-6-6z"/></symbol>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="265" rx="8"/>
+<text class="soft" x="24" y="36">What happens</text>
+<text class="b" x="300" y="36">Same node</text>
+<text class="b" x="432" y="36">Same building</text>
+<text class="b" x="576" y="36">Far away</text>
+<rect class="plain" x="24" y="52" width="672" height="40" rx="5"/>
+<text x="40" y="77">A drive breaks</text>
+<use href="#well" class="ok" x="300" y="66" width="12" height="12"/>
+<text x="320" y="77">Safe</text>
+<use href="#well" class="ok" x="432" y="66" width="12" height="12"/>
+<text x="452" y="77">Safe</text>
+<use href="#well" class="ok" x="576" y="66" width="12" height="12"/>
+<text x="596" y="77">Safe</text>
+<rect class="plain" x="24" y="100" width="672" height="40" rx="5"/>
+<text x="40" y="125">The node is stolen</text>
+<use href="#failed" class="bad" x="300" y="114" width="12" height="12"/>
+<text x="320" y="125">Lost</text>
+<use href="#well" class="ok" x="432" y="114" width="12" height="12"/>
+<text x="452" y="125">Safe</text>
+<use href="#well" class="ok" x="576" y="114" width="12" height="12"/>
+<text x="596" y="125">Safe</text>
+<rect class="plain" x="24" y="148" width="672" height="40" rx="5"/>
+<text x="40" y="173">There is a fire</text>
+<use href="#failed" class="bad" x="300" y="162" width="12" height="12"/>
+<text x="320" y="173">Lost</text>
+<use href="#failed" class="bad" x="432" y="162" width="12" height="12"/>
+<text x="452" y="173">Lost</text>
+<use href="#well" class="ok" x="576" y="162" width="12" height="12"/>
+<text x="596" y="173">Safe</text>
+<rect class="plain" x="24" y="196" width="672" height="40" rx="5"/>
+<text x="40" y="221">Somebody enters the node</text>
+<use href="#failed" class="bad" x="300" y="210" width="12" height="12"/>
+<text x="320" y="221">Lost</text>
+<use href="#careful" class="warn" x="432" y="210" width="12" height="12"/>
+<text x="452" y="221">It depends</text>
+<use href="#careful" class="warn" x="576" y="210" width="12" height="12"/>
+<text x="596" y="221">It depends</text>
+</svg>

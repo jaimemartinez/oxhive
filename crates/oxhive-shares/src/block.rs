@@ -128,6 +128,18 @@ pub fn attach(what: &What, password: Option<&Secret>, theirs: SocketAddr) -> Res
             if controllers(nqn).iter().any(|p| read(p.join("state")).is_none_or(|s| s.starts_with("deleting"))) {
                 return Err(Fault::new(Why::Absent, "the kernel of this node is still closing its connection from before with that server, which can take some minutes. Try again then"));
             }
+            let ways = controllers(nqn);
+            if !ways.is_empty() {
+                // Connected, and without that drive: its server took it away, or gave it another identity, and the kernel looks at what
+                // there is only when it is told.
+                if !ways.iter().any(|p| read(p.join("state")).as_deref() == Some("live")) {
+                    return Err(Fault::new(Why::Absent, "this node still has a connection from before with that server, and it does not answer yet"));
+                }
+                for p in ways {
+                    std::fs::write(p.join("rescan_controller"), "1").map_err(|e| failed(format!("its drives could not be looked at again: {e}")))?;
+                }
+                return appears(what);
+            }
             let line = format!("transport=tcp,traddr={},trsvcid={},nqn={nqn},hostnqn={},hostid={},ctrl_loss_tmo=-1,reconnect_delay=3,keep_alive_tmo=10", theirs.ip(), theirs.port(), host_nqn()?, host_id()?);
             let mut f = File::options().read(true).write(true).open("/dev/nvme-fabrics").map_err(|_| failed(NO_NVME))?;
             f.write_all(line.as_bytes()).map_err(|e| failed(match e.raw_os_error() {
@@ -138,6 +150,10 @@ pub fn attach(what: &What, password: Option<&Secret>, theirs: SocketAddr) -> Res
         }
         _ => return Err(failed("it is not a drive of blocks")),
     }
+    appears(what)
+}
+
+fn appears(what: &What) -> Result<PathBuf> {
     let since = Instant::now();
     loop {
         // Its node in /dev comes a moment later than the device.

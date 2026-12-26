@@ -33,6 +33,8 @@ pub struct Machine {
     pub cards: usize,
     /// Of its disks, if they fill up.
     pub disk_gib: u64,
+    /// In MiB, what its QEMU takes for the maps of its disks.
+    pub maps: u64,
     /// `None` if it could not be read yet.
     pub digest: Option<Digest>,
     pub snapshots: Option<Vec<Snapshot>>,

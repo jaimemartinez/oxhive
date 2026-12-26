@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 mod options;
 #[cfg(target_os = "linux")]
 pub(crate) use options::Wanted;
@@ -122,6 +122,7 @@ pub struct Program {
     reach: Reach,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     qemu: bool,
+    note: Option<PathBuf>,
 }
 
 impl Program {
@@ -130,7 +131,7 @@ impl Program {
         let cmd = if mode == Mode::Off { Command::new(path) } else { launcher_command() };
         #[cfg(not(target_os = "linux"))]
         let cmd = Command::new(path);
-        let mut p = Self { path: path.into(), args: vec![], cmd, mode, reach, qemu: false };
+        let mut p = Self { path: path.into(), args: vec![], cmd, mode, reach, qemu: false, note: None };
         p.cmd.stdin(Stdio::null());
         crate::qemu::detach(&mut p.cmd);
         p
@@ -168,6 +169,13 @@ impl Program {
         self
     }
 
+    /// Its number is written there before it is told what to run, so that a server that dies next can be
+    /// followed by one that finds it.
+    pub fn note(&mut self, file: PathBuf) -> &mut Self {
+        self.note = Some(file);
+        self
+    }
+
     pub fn stdout(&mut self, s: impl Into<Stdio>) -> &mut Self {
         self.cmd.stdout(s);
         self
@@ -199,7 +207,7 @@ impl Program {
         if self.mode != Mode::Off {
             return self.launch().await;
         }
-        let Self { mut cmd, args, mode, path, .. } = self;
+        let Self { mut cmd, args, mode, path, note, .. } = self;
         let why = if !cfg!(target_os = "linux") {
             "Only available on Linux"
         } else {
@@ -207,12 +215,15 @@ impl Program {
             "Turned off by the administrator of this node"
         };
         let _ = path;
-        Ok((cmd.args(args).spawn()?, Report::none(why)))
+        let child = cmd.args(args).spawn()?;
+        // Without the launcher nobody holds it back: a server that dies right here leaves it without a note.
+        write_down(&child, note.as_deref())?;
+        Ok((child, Report::none(why)))
     }
 
     #[cfg(target_os = "linux")]
     async fn launch(self) -> Result<(Child, Report)> {
-        let Self { path, args, mut cmd, mode, reach, qemu } = self;
+        let Self { path, args, mut cmd, mode, reach, qemu, note } = self;
         let sandbox = if qemu { Some(has_sandbox(&path).await?) } else { None };
         let order = Order { required: mode == Mode::Required, program: path, reach, sandbox };
         // Where they can be seen, so that a server that dies meanwhile is not left without knowing what this is.
@@ -222,8 +233,14 @@ impl Program {
         let child = cmd.spawn().context("could not run the launcher")?;
         // It holds the other end.
         drop(cmd);
+        write_down(&child, note.as_deref())?;
         launched(child, ours, &serde_json::to_vec(&order)?).await
     }
+}
+
+fn write_down(child: &Child, note: Option<&Path>) -> Result<()> {
+    let (Some(file), Some(pid)) = (note, child.id()) else { return Ok(()) };
+    std::fs::write(file, pid.to_string()).with_context(|| format!("could not write {}", file.display()))
 }
 
 /// Gives the order to the launcher and waits until it has become the program.
@@ -308,6 +325,8 @@ fn ourselves() -> std::process::Command {
         exe.ancestors().skip(1).map(|d| d.join("oxhive-vm")).find(|p| p.is_file())
     };
     let path = if cfg!(debug_assertions) { tested() } else { None };
+    // The tests do not know how to be a launcher.
+    assert!(path.is_some() || !cfg!(all(test, debug_assertions)), "oxhive-vm is not built: cargo build -p oxhive-vm");
     let mut cmd = std::process::Command::new(path.unwrap_or("/proc/self/exe".into()));
     // Whatever is in the environment of the server concerns nobody else.
     cmd.env_clear().env("PATH", "/usr/bin:/bin");

@@ -126,7 +126,11 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
     await wait(); a = still(); await wait(); const b = still();
     if (a.join() !== b.join()) throw new Error("it moves");
     const x = b[0] + b[2] / 2, y = b[1] + b[3] / 2, top = document.elementFromPoint(x, y);
-    if (!top || !(e.contains(top) || top.contains(e) || top.closest("label")?.contains(e))) throw new Error("something covers it: " + (top?.cloneNode().outerHTML ?? "nothing is seen").slice(0, 120));
+    if (!top || !(e.contains(top) || top.contains(e) || top.closest("label")?.contains(e))) {
+      // Under a bar that stays in its place, whoever presses it moves the rest first. What still covers it then, covers it for everybody.
+      e.scrollIntoView({ block: "center" });
+      throw new Error("something covers it: " + (top?.cloneNode().outerHTML ?? "nothing is seen").slice(0, 120));
+    }
     return [x, y];`, seconds);
   const named = (name, q) => `button(${JSON.stringify(name)}, ${JSON.stringify(q ?? null)})`, called = (name, q) => `control(${JSON.stringify(name)}, ${JSON.stringify(q ?? null)})`;
   /** Its value goes to the browser apart from the code, so that no error can repeat it. */
@@ -232,6 +236,7 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
 
 /** Runs one trial, says what is good and what failed, and closes the browser. The program ends with 1 if something failed. */
 export async function trial(name, options, body) {
+  if (process.env.ONLY ? process.env.ONLY !== name : options.asked) return true;
   const failed = [];
   let p;
   say(`== ${name}`);

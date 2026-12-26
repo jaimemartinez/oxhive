@@ -52,9 +52,21 @@ pub struct Guest {
     /// changed by hand since, and they would be lost.
     #[serde(default)]
     follows: bool,
+    /// Its cards ask for their address as themselves, and not as the system that is in the disk, which a copy
+    /// has the same. One from before that goes on as it was: it would be given another address.
+    #[serde(default)]
+    as_cards: bool,
     /// How its cards were set up the last time that it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cards: Option<Value>,
+}
+
+impl Guest {
+    /// The address that its first card was given, if it is always the same one.
+    pub fn fixed_v4(&self) -> Option<std::net::Ipv4Addr> {
+        let Address::Static { address, .. } = &self.network else { return None };
+        address.split('/').next()?.parse().ok()
+    }
 }
 
 impl std::fmt::Debug for Guest {
@@ -102,7 +114,7 @@ pub fn hostname_from(name: &str) -> String {
     if host.is_empty() { "machine".into() } else { host }
 }
 
-fn check_key(key: &str) -> Result<()> {
+pub fn check_key(key: &str) -> Result<()> {
     let mut parts = key.splitn(3, ' ');
     let (kind, data, comment) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
     // Options such as command="…" go before the type, so they are refused too.
@@ -176,7 +188,7 @@ impl NewGuest {
             }
         };
         let (hostname, user, ssh_keys, network) = (self.hostname, self.user, self.ssh_keys, self.network);
-        Ok(Guest { instance_id: new_instance()?, hostname, user, ssh_keys, password_hash, network, agent: self.agent, follows: true, cards: None })
+        Ok(Guest { instance_id: new_instance()?, hostname, user, ssh_keys, password_hash, network, agent: self.agent, follows: true, as_cards: old.is_none_or(|g| g.as_cards), cards: None })
     }
 }
 
@@ -191,7 +203,21 @@ enum How {
 impl Guest {
     /// The same configuration for another machine, which must configure itself from scratch.
     pub fn renewed(&self, hostname: String) -> anyhow::Result<Self> {
-        Ok(Self { instance_id: new_instance()?, hostname, follows: true, cards: None, ..self.clone() })
+        Ok(Self { instance_id: new_instance()?, hostname, follows: true, cards: None, ..self.clone() }.for_a_copy())
+    }
+
+    /// It is not to be given the address of the one that its disks come from.
+    pub fn for_a_copy(self) -> Self {
+        Self { as_cards: true, ..self }
+    }
+
+    /// One more key that opens it.
+    pub fn let_in(&mut self, key: &str) -> Result<()> {
+        check_key(key)?;
+        if !self.ssh_keys.iter().any(|k| k == key) {
+            self.ssh_keys.push(key.into());
+        }
+        Ok(())
     }
 
     /// What the API shows: that there is a password, never its hash.
@@ -242,6 +268,9 @@ impl Guest {
             match how {
                 How::Asks => {
                     e["dhcp4"] = json!(true);
+                    if self.as_cards {
+                        e["dhcp-identifier"] = json!("mac");
+                    }
                     if way_out.is_some_and(|w| w != i) {
                         // Not every system knows the first one, and then the other says which goes last.
                         e["dhcp4-overrides"] = json!({ "use-routes": false, "route-metric": 1000 + i });
@@ -560,7 +589,11 @@ mod tests {
             &[given("never", Some("10.2.0.9"), None), None, Some(lan), given("never", None, None), given("perhaps", None, None), None]);
         let net = of(&auto(), &vm);
         assert_eq!(net["eth0"], json!({ "match": { "macaddress": "52:54:00:00:01:02" }, "set-name": "eth0", "addresses": ["10.2.0.9/24"] }), "fixed, and it leads nowhere");
-        assert_eq!(net["eth1"], json!({ "match": { "macaddress": "52:54:00:10:01:02" }, "set-name": "eth1", "dhcp4": true }), "the way out");
+        assert_eq!(net["eth1"], json!({ "match": { "macaddress": "52:54:00:10:01:02" }, "set-name": "eth1", "dhcp4": true, "dhcp-identifier": "mac" }), "the way out");
+        // Its disk may be made into others later, with the identity of this system.
+        for (name, e) in net.as_object().unwrap() {
+            assert_eq!(e["dhcp-identifier"] == "mac", e["dhcp4"] == true, "{name} asks as itself, if it asks: {e}");
+        }
         assert_eq!((&net["eth2"]["dhcp4"], &net["eth2"]["dhcp4-overrides"]["use-routes"], &net["eth2"]["nameservers"]), (&json!(true), &json!(false), &json!({ "search": ["lan.internal"] })));
         assert!(net["eth2"]["optional"].is_null(), "the node always answers");
         assert_eq!(net["eth5"], json!({ "match": { "macaddress": "52:54:00:50:01:02" }, "set-name": "eth5", "optional": true }), "nobody would answer");
@@ -597,6 +630,24 @@ mod tests {
         let old: Guest = serde_json::from_value(old).unwrap();
         assert!(!updates(&old) && updates(&old.renewed("b".into()).unwrap()));
         assert!(old.renewed("b".into()).unwrap().cards.is_none(), "its cards have other addresses");
+    }
+
+    #[test]
+    fn a_copy_asks_for_its_address_as_itself() {
+        let vm = with_cards(json!([named("lan", 0)]), &[None]);
+        let asks = |g: &Guest| g.network_config(&vm)["ethernets"]["eth0"]["dhcp-identifier"].clone();
+        let new = request(json!({})).unwrap().build(None).unwrap();
+        assert_eq!(asks(&new), "mac");
+        let mut old = serde_json::to_value(&new).unwrap();
+        old.as_object_mut().unwrap().remove("as_cards");
+        let old: Guest = serde_json::from_value(old).unwrap();
+        // It keeps the address that it has, also when it is saved again.
+        let saved = request(json!({})).unwrap().build(Some(&old)).unwrap();
+        assert!(asks(&old).is_null() && asks(&saved).is_null());
+        // Nor once it has been kept and read by this version, and saved once more.
+        let kept: Guest = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert!(asks(&kept).is_null() && asks(&request(json!({})).unwrap().build(Some(&kept)).unwrap()).is_null());
+        assert!(asks(&saved.for_a_copy()) == "mac" && asks(&old.renewed("b".into()).unwrap()) == "mac");
     }
 
     #[test]

@@ -56,6 +56,9 @@ that is when somebody wants to stop it. The order waits for what is being done, 
 going to come, and it is not started again by itself afterwards. A forced stop also cuts short an orderly one
 that is waiting for its programs.
 
+**The automatic start** has an order and a wait after each, as with machines, and is changed in the settings of the container.
+Containers have a queue of their own: the order of one is only against that of the other containers, and they do not wait for the machines.
+
 **The disk** of each container is a file with its own ext4, so its size holds and a backup is of one instant.
 It is mounted with the users shifted, without devices and without programs that change user. A backup of a
 running container reads the contents of the moment it began, volumes included, while it goes on: only its writes wait,
@@ -70,7 +73,20 @@ signature is not checked.
 ## What keeps them apart
 
 - Its own user, process, network, mount, IPC, name and control group namespaces, always.
-- Limits of processor, memory (without swap), processes, disk and open files.
+- Limits of processor, memory (without swap), processes, disk and open files. What a program writes waits in memory until
+  the drive has it, and that counts as memory of the container. So that one that writes fast is not ended for it, the
+  program waits for the drive in time. How much may wait is what the kernel lets, `vm.dirty_ratio`, a fifth of the memory of the
+  container unless somebody changed it, for all its disks together. Oxhive makes the kernel hold back each disk by that part, and
+  never by more than a quarter. It is not said in bytes: the kernel would take them as a part of the memory of the node, and a container with little
+  memory would write a hundred times slower than the drive.
+  This needs the files of the disks to be written directly, without being kept once more in the memory of the node. Oxhive opens
+  them so also on drives with sectors of 4 KiB. Where the file system does not allow it, *Container images* and the
+  dialog of a new container say so: there, one with less than 512 MiB that writes fast can still be ended for lack of memory. The
+  module tries it when it starts, with a file of its own. On btrfs the files of the disks keep their checksums, which notice damage
+  in the drive.
+  Writing 256 MiB in a machine with 3 GiB of memory and the kernel of Debian 13, whose drive writes about 220 MiB/s, a container with 16 MiB
+  writes about 120 MiB/s, and one with 64 or 128 MiB between 130 and 330. One with 512 MiB writes 1 GiB at about 170. On btrfs nobody is ended either:
+  without this, that kernel ends there those that write fast with up to 128 MiB, and with 512 MiB in a node with 11 GiB.
 - A list of the system calls that are allowed. Applications cannot gain privileges at all. Systems keep the calls
   that their services need, such as mounting inside themselves.
 - `/proc` and `/sys` without what tells about the node or changes it, and no devices.
@@ -81,6 +97,9 @@ the same one: each container has an identity of its own, which its backups carry
 touch those with it, and a copy or a restored container has another. Containers follow the general rule: how many are
 kept, for how long nobody can delete them, and every how many hours one is made. They cannot have a rule of their own
 yet, and their backups are not searched for signs of an attack.
+
+[Tags](ACCESS.md#tags) give access to containers and count them, and their volumes, in [projects](ACCESS.md#projects). A copy and a
+restored backup bring theirs, which give nothing until an administrator accepts them. Whoever creates a container needs the whole node.
 
 Machines and containers share the lists of what each user may reach, but never a number: those of containers begin
 where those of machines end, and the door checks that the number is of the kind that the route is for. A number is not
@@ -97,13 +116,32 @@ A container shares the kernel of the node, and a machine does not. For something
   Where nobody gives addresses, write it. Its IPv6 is always the one that comes from its card.
 - **Not connected**.
 
+**A volume grows while its container runs**, without copying anything. Volumes always live in the folder of the module, as a file with a file
+system each; not on LVM nor ZFS. The file grows first, then the device, and at the end the kernel makes the file
+system larger, with each step in its journal. `oxhive-box` does it because the file, the device and the mount are only of root: neither the server nor
+the container can touch them. What the volume says of its size changes at the very end. If the service is cut before the file system began, starting
+again takes it back to the old size. If it had begun it cannot go back, because one that is mounted does not shrink, so it is finished.
+In both cases it opens, with everything that was in it. Not while it is being backed up.
+
+A tool that was working when the service was cut goes on by itself. The service waits for it up to 5 seconds when it starts. A volume that takes
+longer is put right when the tool ends, and meanwhile everything else is answered.
+
 ## Backups, snapshots and copies
 
 Backups go to the same repository as those of the machines, with the same schedule and the same second copy. Restoring always makes
 a new container. Its secrets have to be written again, and it does not start until then.
+It is in no group of the firewall, so no rule lets anybody reach it. The backup says in which ones it was and, when the original is no longer
+there, *Networks* offers to put it back: a person decides it. A group that no longer exists is named and not made again.
 
 A snapshot is of the disk of the container and not of its volumes: going back to one must not undo the data.
 It is a copy, so it takes what the disk takes, except on drives that can share it (Btrfs, XFS).
+
+## What the alerts watch
+
+A container that falls and nobody starts again, one that does not stay up, one whose disk or one of its volumes is almost
+full and, with automatic backups on, one without a recent backup. The rules are in the
+[README of oxhive-watch](../crates/oxhive-watch/README.md#alerts). The disk and the volumes are measured from outside every ten seconds, while
+the container runs. Of one that is stopped, or with a module older than this server, the page says that it is not known.
 
 ## Limits that are known
 
@@ -112,11 +150,16 @@ It is a copy, so it takes what the disk takes, except on drives that can share i
 - One with NAT and a network with names asks both servers for each name. If that of the NAT says first that a name
   of the network does not exist, some programs believe it.
 - A firewall that drops forwarded traffic by default, such as those of Docker or ufw, also stops the NAT of these containers.
-- A volume is of one container.
+- A volume is of one container. It can grow and never shrink, and only an administrator of the whole node can do it: volumes are in no
+  project, so no quota of a project counts them.
 - A container does not move to another node, nor does it start elsewhere if its node fails. Emptying a node for
   maintenance says which ones stay, and leaves them running.
-- A system writes its console through the process that stays with it. If that process is ended by force, the system goes
-  on, but its console is lost until it starts again, and it waits a second for each thing it wants to say there.
+- Each container has a process that stays with it, `oxhive-box keep`, which keeps what it writes and how it ends. If that process ends alone,
+  `oxhive-box` notices within seconds and gives it another one, and the container is not touched. What waited in its pipe is kept: only what the process had in its hands
+  at that moment can be missing. How the container ends is not known then, because only the first one could know it, and its page says so.
+  If `oxhive-box` was closed at that moment, one that writes much waits until it is back.
+- The console of a system is held by that process and by `oxhive-box`. If both end at once, the system goes on, but its console is lost until
+  it starts again, and it waits a second for each thing it wants to say there. Its page says it.
 - They do not move between nodes yet, and high availability does not start them on another one: back up on one and restore on the other.
 - The automatic tests of backups are for machines.
 - Whoever can write in the backup repository decides what is in a restored disk. It is checked before mounting it, but

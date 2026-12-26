@@ -7,7 +7,7 @@
 
 use crate::config::{Config, RANGE};
 use crate::proto::{GIB, Result, busy, failed};
-use crate::run::{LONG, SHORT, output, tool};
+use crate::run::{LONG, SHORT, lock_within, output, tool, tool_with};
 use rustix::fs::CWD;
 use rustix::mount::{MoveMountFlags, OpenTreeFlags};
 use std::fs::{File, OpenOptions};
@@ -65,8 +65,13 @@ pub fn room(path: &Path) -> std::io::Result<(u64, u64)> {
     Ok((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
 }
 
+/// A new file for a disk.
+pub fn new_file(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?)
+}
+
 pub fn create(c: &Config, image: &Path, gib: u64) -> Result<()> {
-    let f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(image)?;
+    let f = new_file(image)?;
     f.set_len(gib * GIB)?;
     drop(f);
     // Nothing kept for root: the root of the container is nobody and could not use it.
@@ -104,9 +109,39 @@ pub fn device(name: &str) -> PathBuf {
     Path::new("/dev/mapper").join(name)
 }
 
+/// Whether what is written there goes to the drive without being kept once more in memory. The kernel does not fail if it
+/// cannot: it only says it here.
+fn direct(dev: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/block/{}/loop/dio", dev.trim_start_matches("/dev/"))).is_ok_and(|s| s.trim() == "1")
+}
+
+/// Written directly if there is a way. What goes through the memory once more counts as memory of the container, and nothing
+/// holds it back. A drive with sectors of 4 KiB asks for a device with the same, and not all kernels see to it by themselves.
 fn attach(c: &Config, image: &Path) -> Result<String> {
-    let direct = tool(c, "losetup", &["--find", "--show", "--direct-io=on", text(image)?], SHORT);
-    Ok(direct.or_else(|_| tool(c, "losetup", &["--find", "--show", text(image)?], SHORT))?.trim().to_string())
+    let image = text(image)?;
+    let open = |more: &[&str]| tool(c, "losetup", &[&["--find", "--show"][..], more, &[image]].concat(), SHORT).map(|d| d.trim().to_string());
+    for more in [&["--direct-io=on"][..], &["--direct-io=on", "--sector-size", "4096"]] {
+        if let Ok(dev) = open(more) {
+            if direct(&dev) {
+                return Ok(dev);
+            }
+            tool(c, "losetup", &["-d", &dev], SHORT)?;
+        }
+    }
+    open(&[])
+}
+
+/// Whether the disks that are made in that folder are written directly, tried with one.
+pub fn writes_directly(c: &Config, folder: &Path) -> Result<bool> {
+    let file = folder.join("try-direct.img");
+    let _ = std::fs::remove_file(&file);
+    let done = new_file(&file).and_then(|f| Ok(f.set_len(1 << 20)?)).and_then(|()| {
+        let mut yes = false;
+        looped(c, &file, |dev| { yes = direct(dev); Ok(()) })?;
+        Ok(yes)
+    });
+    let _ = std::fs::remove_file(&file);
+    done
 }
 
 /// A loop device that goes away by itself with its last user, even if we die.
@@ -136,7 +171,41 @@ pub fn open(c: &Config, image: &Path, name: &str) -> Result<()> {
     looped(c, image, |dev| tool(c, "dmsetup", &["create", name, "--table", &format!("0 {sectors} linear {dev} 0")], SHORT).map(drop))
 }
 
+/// Whoever writes to that device is held back in time, by what may wait in the memory of its container and not in that of the node.
+///
+/// Without this, some kernels let a program that writes fast fill the memory of its container with what is not written yet,
+/// and end it. The kernel lets a part of the memory wait, `vm.dirty_ratio`, and counts it also for each group. `max_ratio` is how
+/// much of that part one device may take, so it is never a number of bytes: the kernel would make it a part of the
+/// memory of the node, take the same part of what the container may have, and almost nothing would be left to write with (tests/writing.sh).
+/// One before 6.2 does not have it, and goes on as it was.
+pub fn hold_back(name: &str) {
+    let Ok(m) = std::fs::metadata(device(name)) else { return };
+    let all = PathBuf::from(format!("/sys/class/bdi/{}:{}", rustix::fs::major(m.rdev()), rustix::fs::minor(m.rdev())));
+    let set = |f: &str, v: &str| std::fs::write(all.join(f), v).is_ok();
+    set("max_ratio", &share(may_wait()).to_string());
+    set("strict_limit", "1");
+}
+
+/// How much of the memory this node lets wait to be written, in percent. Somebody may have said it in bytes.
+fn may_wait() -> u64 {
+    let number = |f: &str| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok();
+    let free = || std::fs::read_to_string("/proc/meminfo").ok()?.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim_end_matches("kB").trim().parse::<u64>().ok();
+    match number("/proc/sys/vm/dirty_bytes") {
+        Some(bytes) if bytes > 0 => (bytes / 1024 * 100).div_ceil(free().unwrap_or(1).max(1)),
+        _ => number("/proc/sys/vm/dirty_ratio").unwrap_or(20),
+    }
+}
+
+/// The part of that for one device, in percent, so that never more than a quarter of the memory of a container waits for it.
+fn share(may_wait: u64) -> u64 {
+    (25 * 100 / may_wait.max(1)).clamp(1, 100)
+}
+
 pub fn close(c: &Config, name: &str) -> Result<()> {
+    close_within(c, name, Duration::from_secs(60))
+}
+
+pub fn close_within(c: &Config, name: &str, limit: Duration) -> Result<()> {
     if !exists(name) {
         return Ok(());
     }
@@ -146,7 +215,11 @@ pub fn close(c: &Config, name: &str) -> Result<()> {
     let since = Instant::now();
     loop {
         match tool(c, "dmsetup", &["remove", name], SHORT) {
-            Err(_) if since.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) if since.elapsed() < limit => {
+                // One that waits keeps its file system, also after it is unmounted.
+                let _ = tool(c, "dmsetup", &["resume", name], SHORT);
+                std::thread::sleep(Duration::from_millis(100));
+            }
             Err(e) if exists(name) => return Err(e),
             _ => return Ok(()),
         }
@@ -159,13 +232,19 @@ pub fn mounts() -> Vec<PathBuf> {
     all.lines().filter_map(|l| l.split(' ').nth(4)).map(|p| PathBuf::from(p.replace("\\040", " "))).collect()
 }
 
-/// Two mounts: `raw`, which only root reaches, and `at`, where users are those of the container.
-pub fn mount(c: &Config, name: &str, raw: &Path, at: &Path, owner: u32) -> Result<()> {
-    let there = mounts();
-    if !there.iter().any(|m| m == raw) {
+/// Where only root reaches.
+pub fn mount_raw(c: &Config, name: &str, raw: &Path) -> Result<()> {
+    if !mounts().iter().any(|m| m == raw) {
         make_dir(raw, 0o700)?;
         tool(c, "mount", &["-t", "ext4", "-o", "nodev,nosuid,noatime,errors=remount-ro", text(&device(name))?, text(raw)?], SHORT)?;
     }
+    Ok(())
+}
+
+/// Two mounts: `raw`, which only root reaches, and `at`, where users are those of the container.
+pub fn mount(c: &Config, name: &str, raw: &Path, at: &Path, owner: u32) -> Result<()> {
+    mount_raw(c, name, raw)?;
+    let there = mounts();
     if there.iter().any(|m| m == at) {
         return Ok(());
     }
@@ -244,6 +323,104 @@ pub fn map(pid: u32, owner: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+// ---- Larger while it is used ----
+
+/// Nobody else changes the size of that disk while this lives, nor does what a death of ours left running.
+fn alone(c: &Config, image: &Path, name: &str) -> Result<File> {
+    let f = OpenOptions::new().read(true).write(true).open(image)?;
+    if !lock_within(&f, LONG) {
+        return Err(busy("The size of the volume is still being changed"));
+    }
+    // It may have been left waiting.
+    let _ = tool_with(c, &f, "dmsetup", &["clear", name], SHORT);
+    tool_with(c, &f, "dmsetup", &["resume", name], SHORT)?;
+    Ok(f)
+}
+
+/// Whether nothing changes the size of that disk, waiting for it that long.
+pub fn is_free(image: &Path, limit: Duration) -> bool {
+    File::open(image).is_ok_and(|f| lock_within(&f, limit))
+}
+
+/// Lets whoever uses it go on, if a cut while it grew left it waiting.
+pub fn let_go(c: &Config, image: &Path, name: &str) -> Result<()> {
+    if exists(name) { alone(c, image, name).map(drop) } else { Ok(()) }
+}
+
+pub fn is_open(name: &str) -> bool {
+    exists(name)
+}
+
+/// The file and its device, with no more than an instant in which nobody can write. The device is
+/// never longer than the file.
+fn stretch(c: &Config, image: &File, name: &str, size: u64) -> Result<()> {
+    let now = table(c, name)?;
+    let parts: Vec<&str> = now.split(' ').collect();
+    let (had, under) = match parts[..] {
+        [_, had, "linear", under, _] => (had, under),
+        _ => return Err(failed("the device of the disk is not as expected")),
+    };
+    // By its number: it has the name of a device that is given to another file once it is free.
+    let dev = std::fs::canonicalize(format!("/sys/dev/block/{under}"))?;
+    let dev = Path::new("/dev").join(dev.file_name().unwrap_or_default());
+    let fit = || tool_with(c, image, "losetup", &["-c", text(&dev)?], SHORT);
+    if image.metadata()?.len() < size {
+        image.set_len(size)?;
+        image.sync_all()?;
+    }
+    fit()?;
+    let sectors = (size / 512).to_string();
+    if had != sectors {
+        tool_with(c, image, "dmsetup", &["load", name, "--table", &format!("0 {sectors} linear {under} 0")], SHORT)?;
+        let held = tool_with(c, image, "dmsetup", &["suspend", name], SHORT);
+        tool_with(c, image, "dmsetup", &["resume", name], SHORT)?;
+        held?;
+    }
+    if image.metadata()?.len() > size {
+        image.set_len(size)?;
+        image.sync_all()?;
+        fit()?;
+    }
+    Ok(())
+}
+
+/// Makes larger one that is mounted. The kernel does it, and each of its steps is in the journal of the
+/// file system. `level` has to come afterwards, whatever this says.
+pub fn grow(c: &Config, image: &Path, name: &str, gib: u64) -> Result<()> {
+    let f = alone(c, image, name)?;
+    stretch(c, &f, name, gib * GIB)?;
+    tool_with(c, &f, "resize2fs", &[text(&device(name))?], LONG).map(drop)
+}
+
+/// After growing one that is mounted, or a cut while it grew: says how large it is in the end. If its
+/// file system had not begun, it goes back to `gib`. If it had, it cannot go back, and it is finished.
+pub fn level(c: &Config, image: &Path, name: &str, gib: u64) -> Result<u64> {
+    let f = alone(c, image, name)?;
+    let whole = f.metadata()?.len();
+    if whole <= gib * GIB {
+        return Ok(gib);
+    }
+    let mut top = [0; 1024];
+    File::open(device(name))?.read_exact_at(&mut top, 1024)?;
+    if extent(&top)? <= gib * GIB {
+        stretch(c, &f, name, gib * GIB)?;
+        return Ok(gib);
+    }
+    stretch(c, &f, name, whole)?;
+    tool_with(c, &f, "resize2fs", &[text(&device(name))?], LONG)?;
+    Ok(whole.div_ceil(GIB))
+}
+
+/// How many bytes an ext4 takes, as its first block says.
+fn extent(top: &[u8; 1024]) -> Result<u64> {
+    let n = |at: usize| u64::from(u32::from_le_bytes(top[at..at + 4].try_into().expect("four")));
+    if top[56..58] != [0x53, 0xef] || n(24) > 6 {
+        return Err(failed("the disk does not have the file system that was expected"));
+    }
+    let high = if n(96) & 0x80 != 0 { n(336) } else { 0 };
+    Ok(((high << 32) | n(4)) << (10 + n(24)))
+}
+
 // ---- The contents of an instant ----
 
 fn table(c: &Config, name: &str) -> Result<String> {
@@ -272,7 +449,7 @@ impl<'a> Ready<'a> {
         let below = table(c, name)?;
         let sectors: u64 = below.split(' ').nth(1).and_then(|n| n.parse().ok()).ok_or_else(|| failed("the device of the disk is not as expected"))?;
         let _ = std::fs::remove_file(aside);
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(aside)?.set_len(most.next_multiple_of(1 << 20))?;
+        new_file(aside)?.set_len(most.next_multiple_of(1 << 20))?;
         let dev = match attach(c, aside) {
             Ok(d) => d,
             Err(e) => {
@@ -381,4 +558,36 @@ pub fn copy(from: &File, to: &File, size: u64, step: &mut dyn FnMut(u64) -> Resu
     }
     to.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_size_of_a_file_system_is_read_from_its_first_block() {
+        let mut b = [0; 1024];
+        assert!(extent(&b).is_err());
+        b[56..58].copy_from_slice(&[0x53, 0xef]);
+        // 262144 blocks of 4 KiB.
+        b[4..8].copy_from_slice(&262_144u32.to_le_bytes());
+        b[24] = 2;
+        assert_eq!(extent(&b).unwrap(), GIB);
+        // The high part counts only if the file system says that it has one.
+        b[336] = 1;
+        assert_eq!(extent(&b).unwrap(), GIB);
+        b[96] = 0x80;
+        assert_eq!(extent(&b).unwrap(), GIB + (1 << 44));
+        b[24] = 60;
+        assert!(extent(&b).is_err());
+    }
+
+    #[test]
+    fn never_more_than_a_quarter_of_the_memory_waits_for_a_device() {
+        // As the kernel comes, a fifth may wait, and all of it may be for one device.
+        assert_eq!((share(20), share(25), share(40), share(80), share(100)), (100, 100, 62, 31, 25));
+        assert!((26..=100).all(|n| share(n) * n <= 2500));
+        assert_eq!((share(0), share(5000)), (100, 1));
+        assert!(may_wait() > 0);
+    }
 }
