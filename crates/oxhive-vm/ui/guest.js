@@ -14,6 +14,8 @@ export const guestWords = (vm) => [vm.agent?.hostname, vm.agent?.os, ...(vm.agen
 const MISSING = "This machine was started without the connection for it. Restart it from here to add it: from inside is not enough.";
 const QUIET = "Not answering. Install qemu-guest-agent in the system to see its addresses here and to back it up with its files at rest.";
 
+const ASKED = "Asked for in the initial configuration, and not answering. It is installed on the first start, which can take some minutes, and tried again on the next ones if that was cut or had no way to the Internet.";
+
 /** Rows and note for the panel of the system. */
 export function systemLines(vm) {
   const a = vm.agent;
@@ -26,7 +28,7 @@ export function systemLines(vm) {
       ...a.addresses.map((x, i) => [i ? "" : "Addresses", [h("span", { class: "num" }, x.ip), card(x)]]),
       ...(a.state === "up" ? [["Guest agent", "Answering"]] : []),
     ],
-    note: a.state === "missing" ? MISSING : a.state === "up" ? null : a.os ? "The guest agent has stopped answering: this is the last that it said." : QUIET,
+    note: a.state === "missing" ? MISSING : a.state === "up" ? null : a.os ? "The guest agent has stopped answering: this is the last that it said." : vm.guest?.agent ? ASKED : QUIET,
   };
 }
 

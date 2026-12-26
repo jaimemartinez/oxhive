@@ -98,7 +98,7 @@ impl Lab {
 
 /// The programs that run inside.
 #[test]
-#[ignore]
+#[ignore = "only run by the others of this file"]
 fn helper() {
     let Ok(role) = std::env::var("OXHNAME_ROLE") else { return };
     match role.as_str() {
@@ -224,7 +224,7 @@ fn machines_get_their_address_from_the_node_and_find_each_other_by_name() {
     if (0..9).any(|n| version.contains(&format!("v1.0.{n} "))) {
         let t = talks(&lab);
         assert!(t["error"].as_str().is_some_and(|e| e.contains("needs nftables 1.0.9")) && !looking(&lab), "{t}. With {version}");
-        println!("Conversations not tried, with {version}");
+        assert!(std::env::var_os("CI").is_none(), "conversations need another nftables: {version}");
     } else {
         let first = talks(&lab);
         assert_eq!(first["talks"], serde_json::json!([]), "{first}. With {version}");
@@ -254,16 +254,13 @@ fn machines_get_their_address_from_the_node_and_find_each_other_by_name() {
     wait("it is found again", || lab.finds("db.lan.internal").as_deref() == Some("10.40.0.9"));
     wait("nothing is counted for nobody", || !looking(&lab));
 
-    // A client of others, if there is one.
+    // A client of others.
     let script = lab.dir.join("told");
     std::fs::write(&script, "#!/bin/sh\necho \"$1 $ip $dns $domain\"\n").unwrap();
     lab.ok("web", &format!("chmod 755 {}", script.display()));
-    if run(&["sh", "-c", "busybox --list | grep -x udhcpc"]).0 {
-        lab.ok("web", "ip addr flush dev eth0");
-        let out = lab.ok("web", &format!("busybox udhcpc -i eth0 -n -q -f -s {}", script.display()));
-        assert!(out.contains("bound 10.40.0.128 10.40.0.254 lan.internal"), "{out}");
-        println!("Also with udhcpc.");
-    } else {
-        println!("Without busybox udhcpc: not tried with it.");
-    }
+    assert!(run(&["sh", "-c", "busybox --list | grep -x udhcpc"]).0, "install a busybox with udhcpc");
+    lab.ok("web", "ip addr flush dev eth0");
+    let out = lab.ok("web", &format!("busybox udhcpc -i eth0 -n -q -f -s {}", script.display()));
+    assert!(out.contains("bound 10.40.0.128 10.40.0.254 lan.internal"), "{out}");
+    println!("Also with udhcpc.");
 }

@@ -33,7 +33,7 @@ its disks and its network cards are the same, but it was only tried with an eval
 A new machine for Windows has its disk on SATA, because the installer of Windows has no driver for
 VirtIO. Once it is installed, the disk [can change](RUNNING.md#virtio-or-sata), but Windows has to load the driver
 from the moment it starts, and it only does so if it has already seen a VirtIO disk. Otherwise it stops with
-`INACCESSIBLE_BOOT_DEVICE`. The order that the page gives:
+`INACCESSIBLE_BOOT_DEVICE`, and then with its screen of recovery. The order that the page gives:
 
 1. Install the drivers (virtio-win-guest-tools) with the disk still on SATA.
 2. Add a VirtIO disk of 1 GiB and start Windows with it. It has to appear in the device manager without a warning.
@@ -42,9 +42,15 @@ from the moment it starts, and it only does so if it has already seen a VirtIO d
 
 If it does not start, change it back to SATA. With BitLocker it may ask for the recovery key.
 
-This is how Windows is known to behave. **We have not tried it yet with a Windows inside**, neither the
-change nor the way back: only that the machine starts with its disk connected in each way and that the
-disk holds the same.
+Both ways were tried with Windows Server 2025. It had been installed on VirtIO, so it was first taken to SATA, and its driver was taken out and
+left only in its store, as the installer of the drivers leaves it. One that was installed on SATA from the beginning was not tried:
+
+| | What happened |
+|---|---|
+| In that order | It started from VirtIO, also after the small disk was gone. Back on SATA it started too |
+| Without the small disk | It did not start. After some minutes the screen says **Choose an option**, with *Continue*, *Troubleshoot* and *Turn off your PC*. Changed back to SATA, it started as before |
+
+Each time it had what was written before, and its file system had no errors. Windows 11 and BitLocker were not tried.
 
 ## What it gives
 
@@ -64,5 +70,62 @@ The disk did not get faster.
 
 Take the figures as approximate. The node was itself a virtual machine, where each exit of a guest costs more than on a
 real one, and others were working on it, with a load of up to 14. Nobody was using Windows in the
-five minutes, but it was busy with something of its own, so that is not what it costs at rest. The
+five minutes, but it was busy with something of its own, so that is [not what it costs at rest](#at-rest). The
 network was not measured, nor a real server, nor another Windows, nor each of the twelve by itself.
+
+### Its clock
+
+Windows keeps the clock of the computer in the time of its zone, and the others keep it in UTC. If it is given UTC, a Windows in the
+zone of the Pacific starts 8 hours ahead, and what it writes until something sets it right has that time. So every
+minute the node looks at how far from UTC the system keeps that clock (quarters of an hour; a clock that is only wrong is not a zone),
+and gives it so at the next start, whatever the system is. Until a Windows has said it, it gets the time of the zone of the node. Machines for
+ARM do not tell it.
+
+It goes with the machine: to another node, in its backups and to what is made from it. A node with an Oxhive from before ignores it, and it is learned again when the
+machine comes back.
+
+Only the difference is kept, as a real computer does, and not the zone. If the hour changes while the machine is off, nobody moves its clock:
+Windows remembers with which difference it left it, and moves it when it starts.
+
+Windows Server 2025 in the zone of the Pacific, off while the hour changed, and started without network:
+
+| Given at the start | Its time | Where it leaves the clock |
+|---|---|---|
+| Summer now, and the difference that it had: 8 hours | Right from the start | 7 hours from UTC |
+| Summer now, and that of the new hour: 7 hours | 1 hour ahead, and it stays so | 6 hours from UTC |
+| Winter now, and the difference that it had: 7 hours | Right from the start | 8 hours from UTC |
+| Winter now, and that of the new hour: 8 hours | 1 hour behind, and it stays so | 9 hours from UTC |
+
+## At rest
+
+The agent of SPICE for Windows works without end when nobody has its port open: it asks again and again, with a whole
+core. So the node holds that port for as long as the machine runs, reads what comes and throws it away, and lets go of it
+for whoever opens the screen.
+
+| Windows Server 2025, with nobody looking at its screen | Before | With the port held |
+|---|---|---|
+| Processor of the node, each minute | 1.17 to 1.25 cores | 0.31 to 0.33 cores |
+| Processor of the SPICE agent, inside | About 1,420 s in 28 minutes | 0.1 s in 33 minutes |
+
+2 cores and 3 GiB, the twelve functions, a VirtIO disk, Windows Defender on. It was read once
+its drive was quiet, in two starts: 0.311 to 0.321 the first time, and 0.315 to 0.327 the second, twelve minutes in a row.
+The node was itself a virtual machine, where each exit of a guest costs more, so on a real server it can be less. That was not measured, nor
+Windows 11.
+
+## At rest for a backup
+
+Before a backup or a snapshot the node asks Windows, through its guest agent, to put its files at rest. Windows asks each
+of its programs to prepare (the shadow copies, VSS), which takes a while, and only then holds what they write, 10 seconds at most
+([Microsoft](https://learn.microsoft.com/en-us/windows-server/storage/file-server/volume-shadow-copy-service)).
+
+| Windows Server 2025, asked 8 times | Quiet | Writing 240 MB again and again |
+|---|---|---|
+| Until it is at rest | 23 to 44 s | 20 to 31 s |
+| To go on, once it is told | 15 to 23 s | 16 to 20 s |
+| The longest that a program waited to write a line to its drive | 0.5 to 5.4 s | 0.8 to 6.4 s |
+
+2 cores and 3 GiB, on a node that was busy with other work. No line was missing in any of them.
+
+So the node waits up to 150 seconds for a Windows, and 10 for the others, where whoever writes waits from the first moment.
+Meanwhile Windows goes on. If somebody pauses it, switches it off or restarts it, the node does not make them wait: that backup is
+as after a power cut. The list of backups says so, with the reason, and three in a row are an alert.

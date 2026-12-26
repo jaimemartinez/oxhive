@@ -2,6 +2,8 @@
 
 import { api, btn, bytes, h, plural } from "./lib.js";
 import { table } from "./widgets.js";
+import { placeOf } from "./machines.js";
+import { guests } from "./users.js";
 
 const EVERY = 5000;
 
@@ -9,11 +11,11 @@ export function conversations(S) {
   let last = new Map(), timer = null, on = false;
   const key = (t) => [t.network, t.from.ip, t.to.ip, t.service].join(" ");
 
-  const machine = (e) => (e.vm?.startsWith("vm-") ? S.vms.find((v) => `vm-${v.id}` === e.vm) : null);
+  const machine = (e) => (e.vm?.startsWith("vm-") ? guests(S).find((v) => `vm-${v.id}` === e.vm) : null);
   const name = (e) => machine(e)?.settings.name ?? e.name ?? (e.node ? "" : e.vm ?? "");
   const text = (e) => [name(e), e.node && (name(e) ? `on ${e.node}` : `node ${e.node}`), e.ip].filter(Boolean).join(" ");
   const cell = (e) => {
-    const v = machine(e), who = v ? h("a", { href: v.href }, v.settings.name) : e.node && !name(e) ? `Node ${e.node}` : [name(e), e.node].filter(Boolean).join(" on ");
+    const v = machine(e), who = v ? h("a", { href: placeOf(v.id, S) }, v.settings.name) : e.node && !name(e) ? `Node ${e.node}` : [name(e), e.node].filter(Boolean).join(" on ");
     // One of IPv6 would be wider than a phone.
     const ip = e.ip.split(/(?<=:)/).flatMap((p) => [p, h("wbr")]);
     return who ? h("span", {}, who, " ", h("small", { class: "num" }, ip)) : h("span", { class: "num" }, ip);

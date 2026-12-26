@@ -3,51 +3,15 @@
 //! done with a socket copied for its process.
 
 use super::{Client, Connection, Endpoint, QUICK, connect};
-use crate::agent::{Line, line_of};
-use crate::screen::{Door, Opening, TOOLS, Wire, Wires};
+use crate::screen::Wire;
 use anyhow::{Result, anyhow};
 use serde_json::json;
 
 const NAME: &str = "oxhive-screen";
 
-fn door(at: Endpoint) -> Door {
-    Box::new(move || -> Opening { Box::pin(open(at.clone())) })
-}
-
-async fn open(at: Endpoint) -> Option<Box<dyn Wire>> {
-    match at {
-        Endpoint::Tcp(p) => tokio::net::TcpStream::connect(("127.0.0.1", p)).await.ok().map(|s| Box::new(s) as _),
-        #[cfg(unix)]
-        Endpoint::Unix(p) => tokio::net::UnixStream::connect(p).await.ok().map(|s| Box::new(s) as _),
-        #[cfg(not(unix))]
-        Endpoint::Unix(_) => None,
-    }
-}
-
 impl Connection {
-    /// The screen and, if the machine has a port for them, the tools inside.
-    pub async fn wires(&mut self, ep: &Endpoint, pid: u32, tools: &std::path::Path) -> Result<Wires> {
-        let screen = self.screen(ep, pid).await?;
-        // Without them the screen is seen just the same.
-        let chardevs = match self.execute(ep, "query-chardev", None).await {
-            Ok(v) => v,
-            Err(_) => self.execute(ep, "query-chardev", None).await.unwrap_or_default(),
-        };
-        let port = chardevs.as_array().into_iter().flatten().find(|c| c["label"] == TOOLS).map(|c| {
-            // They may open it later.
-            let mut c = c.clone();
-            c["frontend-open"] = true.into();
-            line_of(&json!([c]), TOOLS, tools)
-        });
-        let tools = match port {
-            Some(Line::Open(at)) => Some(door(at)),
-            _ => None,
-        };
-        Ok(Wires { screen, tools })
-    }
-
     /// `pid` is the process of QEMU.
-    async fn screen(&mut self, ep: &Endpoint, pid: u32) -> Result<Box<dyn Wire>> {
+    pub async fn screen(&mut self, ep: &Endpoint, pid: u32) -> Result<Box<dyn Wire>> {
         let mut client = self.0.take();
         let all = async {
             let c = match &mut client {

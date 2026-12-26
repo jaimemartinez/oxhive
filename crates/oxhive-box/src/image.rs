@@ -19,7 +19,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Kept {
@@ -56,6 +56,8 @@ pub struct Images {
     /// while one is deleted: what no image of the list has is taken for garbage.
     changing: Mutex<()>,
     now: Mutex<Now>,
+    /// The systems that there are, and when they were asked for. Held while they are, so that they are asked for once.
+    offered: Mutex<Option<(Instant, Vec<System>)>>,
 }
 
 /// Its turn ends however the download does.
@@ -128,6 +130,22 @@ fn feed(from: &mut File, size: u64, digest: &str, to: &mut dyn Write) -> Result<
     Ok(())
 }
 
+/// What a download says until it ends. The outer fault is of the way to it, and the inner one its own.
+fn said(out: impl BufRead, mut progress: impl FnMut(Pulling)) -> Result<Result<Said>> {
+    let mut last = None;
+    for l in out.take(MAX_ANSWER * 4).lines() {
+        match serde_json::from_str(&l?)? {
+            Said::Progress(p) => progress(p),
+            other => last = Some(other),
+        }
+    }
+    Ok(match last {
+        Some(Said::Failed(m)) => Err(failed(m)),
+        Some(s) => Ok(s),
+        None => Err(failed("The download ended without a reason")),
+    })
+}
+
 impl Images {
     pub fn open(c: Arc<Config>) -> Result<Self> {
         let dir = c.data.join("images");
@@ -141,7 +159,7 @@ impl Images {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { c, dir, list: Mutex::new(list), changing: Mutex::default(), now: Mutex::default() })
+        Ok(Self { c, dir, list: Mutex::new(list), changing: Mutex::default(), now: Mutex::default(), offered: Mutex::default() })
     }
 
     pub fn pulling(&self) -> Option<Pulling> {
@@ -182,28 +200,27 @@ impl Images {
             n.pulling = Some(Pulling { reference: job.reference.clone().unwrap_or_default(), ..Default::default() });
             Turn(self)
         };
+        let mut child = self.begin(&job)?;
+        let out = BufReader::new(child.stdout.take().expect("piped"));
+        self.now.lock().unwrap().child = Some(child);
+        let last = said(out, |p| self.now.lock().unwrap().pulling = Some(p))?;
+        let cancelled = self.now.lock().unwrap().cancelled;
+        drop(turn);
+        if cancelled { Err(busy("The download was cancelled")) } else { last }
+    }
+
+    fn begin(&self, job: &Job) -> Result<Child> {
         let who = self.c.fetcher();
         let mut child = Command::new(&self.c.exe).arg("fetch").env_clear().current_dir("/").uid(who).gid(who).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
             .map_err(|e| failed(format!("Downloads run as a user without privileges ({who}), who cannot run {}: {e}. That file and the folders above it must be open to everybody", self.c.exe.display())))?;
         // The password goes this way: arguments can be seen by any user of the node.
-        child.stdin.take().expect("piped").write_all(&serde_json::to_vec(&job)?)?;
-        let out = BufReader::new(child.stdout.take().expect("piped"));
-        self.now.lock().unwrap().child = Some(child);
-        let mut last = None;
-        for l in out.take(MAX_ANSWER * 4).lines() {
-            match serde_json::from_str(&l?)? {
-                Said::Progress(p) => self.now.lock().unwrap().pulling = Some(p),
-                other => last = Some(other),
-            }
+        let given = serde_json::to_vec(job)?;
+        if let Err(e) = child.stdin.take().expect("piped").write_all(&given) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.into());
         }
-        let cancelled = self.now.lock().unwrap().cancelled;
-        drop(turn);
-        match last {
-            _ if cancelled => Err(busy("The download was cancelled")),
-            Some(Said::Failed(m)) => Err(failed(m)),
-            Some(s) => Ok(s),
-            None => Err(failed("The download ended without a reason")),
-        }
+        Ok(child)
     }
 
     pub fn cancel(&self) -> Result<()> {
@@ -215,9 +232,21 @@ impl Images {
         }
     }
 
+    /// It is not a download, and takes nobody's turn: the page asks for them while somebody writes the name of an image.
     pub fn systems(&self) -> Result<Vec<System>> {
-        match self.ask(self.job(None, String::new(), String::new())?)? {
-            Said::Systems(s) => Ok(s),
+        let mut offered = self.offered.lock().unwrap();
+        if let Some((_, s)) = offered.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(300)) {
+            return Ok(s.clone());
+        }
+        let mut child = self.begin(&self.job(None, String::new(), String::new())?)?;
+        let last = said(BufReader::new(child.stdout.take().expect("piped")), |_| ());
+        let _ = child.kill();
+        let _ = child.wait();
+        match last?? {
+            Said::Systems(s) => {
+                *offered = Some((Instant::now(), s.clone()));
+                Ok(s)
+            }
             _ => Err(failed("The download gave something else")),
         }
     }
@@ -281,7 +310,7 @@ impl Images {
         feed(&mut f, m.len(), digest, &mut std::io::sink())?;
         fchown(&f, Some(0), Some(0))?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.sync_all()?;
+        keep(&f, &from)?;
         std::fs::rename(from, at)?;
         Ok(m.len())
     }
@@ -366,8 +395,24 @@ pub fn show(k: Kept) -> Image {
     Image { size: k.size(), digest: k.digest, name: k.name, kind: k.kind, pulled: k.pulled, run: k.run, boxes: vec![] }
 }
 
+/// Waits until the drive has it. If it cannot, nothing is left: the next time the system would say yes without having it.
+pub(crate) fn keep(f: &std::fs::File, at: &std::path::Path) -> std::io::Result<()> {
+    f.sync_all().inspect_err(|_| drop(std::fs::remove_file(at)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_the_drive_did_not_keep_is_not_used_again() {
+        let d = std::env::temp_dir().join(format!("oxhive-box-keep-{}", std::process::id()));
+        std::fs::write(&d, "part").unwrap();
+        super::keep(&std::fs::File::open(&d).unwrap(), &d).unwrap();
+        assert!(d.exists());
+        // The system refuses to do this with a pipe, as a drive that fails does with a file.
+        let (r, _w) = std::io::pipe().unwrap();
+        assert!(super::keep(&std::os::fd::OwnedFd::from(r).into(), &d).is_err() && !d.exists());
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -395,7 +440,7 @@ mod tests {
         let one = |n| Kept { digest: digest(n), name: String::new(), kind: Kind::System, pulled: 0, run: Recipe::default(), config: None, layers: vec![], plain: vec![] };
         (0..16).for_each(|n| std::fs::write(dir.join("blobs").join(&digest(n)[7..]), b"x").unwrap());
         let c = Arc::new(Config::new(dir.clone(), dir.clone(), 0, "/".into()));
-        let i = Images { c, dir: dir.clone(), list: Mutex::new((0..16).map(one).collect()), changing: Mutex::default(), now: Mutex::default() };
+        let i = Images { c, dir: dir.clone(), list: Mutex::new((0..16).map(one).collect()), changing: Mutex::default(), now: Mutex::default(), offered: Mutex::default() };
         std::thread::scope(|s| (0..8).for_each(|n| _ = s.spawn({ let (i, d) = (&i, digest(n)); move || i.delete(&d).unwrap() })));
         assert_eq!(i.list().into_iter().map(|k| k.digest).collect::<Vec<_>>(), (8..16).map(digest).collect::<Vec<_>>());
         assert_eq!(std::fs::read_dir(dir.join("blobs")).unwrap().count(), 8);

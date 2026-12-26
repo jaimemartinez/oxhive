@@ -19,8 +19,10 @@ oxhive-net serve    --node node-a --simulate                   # an imaginary no
 ## Rules
 
 - **Inbound traffic is denied by default**, also between VMs of the same group. Replies pass.
+- The machines of a group have to be in `ports`: `apply` and the rest refuse a file with one that is missing, and say
+  which. Those of the VM manager (`vm-` and a number) are checked by it.
 - `from` is a group or a CIDR. A CIDR covers both outside machines and VMs.
-- Traffic leaving for a physical network is not limited.
+- Everything may leave a machine, until [a rule](#what-may-leave) says what its group may begin.
 - A VM can only use its own MAC and IPs; if you declare no IPs, any address of the network
   except the `gateway` and those declared for others. `any_address` lifts it for routers and
   nested VMs, which still cannot use the MACs and IPs of other VMs.
@@ -32,6 +34,38 @@ oxhive-net serve    --node node-a --simulate                   # an imaginary no
 
 Whoever declares the ports by hand must create each tap with the name and MTU returned by
 `plan` and plug it into the given switch. Anything else plugged in is isolated.
+
+### What may leave
+
+```json
+"exits": [
+  { "name": "web-to-db", "from": "web", "to": { "group": "db" }, "services": ["tcp/5432"] },
+  { "name": "web-updates", "from": "web", "to": { "cidr": "192.0.2.0/24" }, "services": ["tcp/443"] },
+  { "name": "lab-shut", "from": "lab", "to": "nowhere" }
+]
+```
+
+`to` is a `group`, a `cidr`, a `cidr6`, `anywhere` or `nowhere`. A machine that no such rule names begins whatever it
+wants. **From the first one that names its group, it only begins what its rules say.** Taken out of the group, it is as
+free as before.
+
+- What arrives is decided apart. A connection between two machines needs a rule to leave, if there are any for the one
+  that calls, and one to get in.
+- **Connections that are open go on** when a rule is written, as long as the node remembers them, and so do the answers to
+  whoever may call the machine. To cut them, stop the machine or its card.
+- These always get out: ARP and the messages between neighbours, asking for an address and renewing it, the names that
+  the node gives (`names`), and what a machine says when it wakes up somewhere else. A machine that asks other DNS
+  servers needs a rule with `udp/53`, and the change says so before it is made.
+- A group is recognised by the card and by the address, so a router that is in it is not a way to everywhere. A member
+  without fixed addresses counts with all those of its network. Machines behind a router are written by their addresses.
+- A router (`any_address`) with rules for what leaves has them for everything that goes through it.
+- For 2 minutes after a machine arrives from another node, TCP packets that look like the middle of a connection get out,
+  as they get in, because this node did not see it begin.
+- Services are TCP, UDP and ping. With any rule, everything else (GRE, IPsec, multicast that no rule covers) stays in.
+
+The rules are kept beside the declaration in `applied.json`, not in it. **A version from before them reads the file and
+does not apply them**: the networks go on working and the machines begin anything again, which is also what its page shows. If
+the networks are changed there, the rules are lost.
 
 ## IPv6
 
@@ -48,7 +82,7 @@ machines make their own address in it. The router is optional, and no machine ma
 
 **What it does not do.** Many systems also use addresses that they invent. They work, but only as addresses of the
 network: a hostile neighbour could answer for one of them, as in IPv4 for a machine without a fixed address. The node
-never says that it is a router: on a VLAN the one of that network does. `explain` only follows IPv4.
+never says that it is a router: on a VLAN the one of that network does. `explain` and `follow` also take an address of IPv6, and then answer about IPv6.
 
 **When the node gives the addresses** (`dhcp`, and always [between nodes](../../docs/NETWORKS-IPV6.md)), it also announces
 the block and gives each card, by DHCPv6, the address of its MAC. Between nodes that is the only one of the block that is
@@ -71,6 +105,9 @@ to the same service are one line.
   works and this answers that it cannot be counted. Reading the port from each packet would work there too, but the
   later fragments of a packet do not carry it, so they would be missing everywhere.
 - A machine is known by its card, not by the address it says to have. Whoever is outside only has an address.
+
+What is kept for weeks is another table (`oxhive_seen`), off until it is turned on for a network with `PUT /v1/vm/seen`:
+[what was seen in the last weeks](../../docs/TRAFFIC.md#what-was-seen-in-the-last-weeks).
 
 ## Addresses and names
 
@@ -128,7 +165,8 @@ which has no privileges:
 - [Networks between paired nodes](../../docs/NETWORKS.md) do go encrypted, through WireGuard on UDP
   port 14790 (`--nodes-port`). The private key is `nodes.key` in the data folder; it never leaves it.
 - Only these are touched: `oxb-`, `oxv-`, `oxx-` and `oxn-` (groups of cards) interfaces marked `oxhive-net`, `oxw-nodes`,
-  `oxp…` and `oxd-…` for the networks between nodes, `oxr-`, `oxs-`, `oxw-door`, the `oxhive_door` table and the routes of table 14793 for
+  `oxp…` and `oxd-…` for the networks between nodes, `oxf-`, `oxg-`, the `oxhive_front` table and the routes of table 14794 for
+  [services of several machines](../../docs/FRONT.md), `oxr-`, `oxs-`, `oxw-door`, the `oxhive_door` table and the routes of table 14793 for
   [remote access](../../docs/NETWORKS-ACCESS.md) (UDP port 14794, private key `door.key`), the
   `oxhive_net` tables, and the physical interfaces that you declare in a `vlan` network or a group,
   [unless another program keeps them](../../docs/NETWORKS.md#cards-of-the-node).
@@ -141,7 +179,7 @@ which has no privileges:
 
 A network of the node may have the same block as one that the node reaches by itself: it gives the node no address and no route, so
 nothing is cut, and there is a warning that its machines do not reach those computers. The address by which remote access comes in is
-the node's own, so one that is that of its router, its DNS server or itself is refused. A declaration that was already like this only
+the node's own, and so are those of the services of several machines, so one that is that of its router, its DNS server or itself is refused. A declaration that was already like this only
 gets the warning.
 
 ## API
@@ -164,20 +202,26 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 |---|---|
 | `GET /v1/vm/state` | — |
 | `PUT /v1/vm/ports` | `{vms, cards}`, all of them |
+| `PUT /v1/vm/outside` | `{cards}`, those on a bridge that somebody made in the node, of the machines that run or are about to: `{vm, mac, bridge}`. Each one gets an interface joined to it, and those of the rest go away. The bridge is never made, changed nor deleted. With `--uplinks`, it has to be in that list |
 | `GET /v1/vm/shared` | —. Networks between nodes: public key, problems and who is heard |
 | `PUT /v1/vm/shared` | `{networks}`, all of them, with the cards of the other nodes |
 | `GET /v1/vm/door` | —. Remote access: public key, open networks, which cards are reached and when each device was last there |
+| `GET /v1/vm/fronts` | —. [Services of several machines](../../docs/FRONT.md): where each one is and how its machines are |
 | `PUT /v1/vm/door` | `{on, port, range, devices}`, all of them. Whoever is missing is out when it answers |
 | `POST /v1/vm/preview` | `{change}`, without the wrapper |
 | `POST /v1/vm/change` | `{change, accept_risk?, confirm_secs?}` |
 | `POST /v1/vm/explain`, `/confirm`, `/revert` | As above. `explain` counts a change that is not confirmed yet |
+| `POST /v1/vm/explain`, `/confirm`, `/revert` | As above |
+| `POST /v1/vm/follow` | `{from, to, service}`: [each step](../../docs/TRAFFIC.md) up to the first one that stops it |
 
 ## Limitations
 
-- Removing a rule does not cut connections already established.
+- Removing a rule, or writing the first one for what leaves, does not cut connections already established.
+- Rules look at addresses and ports. They do not know which program or which site is behind them.
 - A manual edit of the filter that keeps the number of rules is not detected.
 - Another firewall of the node can stop what crosses it: containers with NAT, remote access and,
-  with `br_netfilter` active, the traffic between the VMs of a network. `GET /v1/vm/state` says so in
+  with `br_netfilter` active, the traffic between the VMs of a network. It can also stop what ends in
+  it: the services of several machines. `GET /v1/vm/state` says so in
   `crossing`, with the lines that let it through, but it is never changed. If one of its rules asks
   something that is not known here, it says that it may. Rules of `iptables-legacy` are only told to
   be there, since the service may not read them.
@@ -192,7 +236,7 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
   ```
 
   Those of `ufw` and firewalld stay by themselves.
-- `explain` answers about IPv4 addresses and machines, not about IPv6 addresses.
+- Between two machines by their names, `explain` answers about IPv4. For IPv6, one of the ends has to be an address. A real packet is only looked for in IPv4.
 - Except for the networks between paired nodes, each node has its own declaration. VXLAN networks have to be created on each one, and
   groups only cover VMs of the same node; for those of others, write rules from a CIDR.
 - Needs kernel 5.3 or later (connection tracking on bridges).
@@ -203,11 +247,11 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 with real traffic need Linux and `sudo`:
 
 ```sh
-sudo apt-get install -y iproute2 nftables
+sudo apt-get install -y iproute2 nftables iputils-ping tcpdump busybox-static qemu-system-x86
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -n" \
-  cargo test -p oxhive-net --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns -- --ignored --test-threads=1
+  cargo test -p oxhive-net --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --test front_netns -- --ignored --test-threads=1
 ```
 
-They work inside `oxhtest-…`, `oxtest-…`, `oxhcard-…`, `oxhsix-…`, `oxhname-…` and `oxhdoor-…` network namespaces and delete them when done. With
-`qemu-system-x86_64` installed, QEMU also opens a tap as an unprivileged user. If the kernel
+They work inside `oxhtest-…`, `oxtest-…`, `oxhcard-…`, `oxhsix-…`, `oxhname-…`, `oxhdoor-…` and `oxhfront-…` network namespaces and delete them when done.
+QEMU opens a tap as an unprivileged user. If the kernel
 lacks `vxlan`, `geneve`, `wireguard` or `nf_conntrack_bridge`, install `linux-modules-extra-$(uname -r)`.

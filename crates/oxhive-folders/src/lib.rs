@@ -3,6 +3,11 @@
 //! with root gives it both, only for the folders that the administrator of the node wrote down.
 //! The threat model is in docs/FOLDERS.md.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 pub mod client;
 pub mod proto;
 
