@@ -69,7 +69,7 @@ enum Command {
     /// Forbid deleting a backup for some days from now. It can be extended, never shortened
     Protect {
         id: String,
-        #[arg(value_parser = clap::value_parser!(u32).range(1..=3653))]
+        #[arg(value_parser = clap::value_parser!(u32).range(1..=i64::from(oxhive_backup::LONGEST_DAYS)))]
         days: u32,
     },
     /// Delete a backup, unless it is protected or in use

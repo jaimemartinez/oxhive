@@ -1,0 +1,235 @@
+# Hardening
+
+At the end of this chapter only what has to be open will be open, and you will know what protects your machines from each other and what does not. You need [Oxhive installed](01-install.md), and to know what [an address, a port](40-network-ideas.md) and [a firewall](43-firewall.md) are. The commands are for Debian and Ubuntu.
+
+## The idea
+
+Whoever has the node has everything: every machine, their disks, the users, the backups that are in it. There are three ways to get there, and each one is closed in a different way:
+
+| The way | What closes it |
+|---|---|
+| Through the network, to something that listens on the node | Few open ports, and only for whoever needs them |
+| With the password of a person | [A second factor](53-second-factor-and-passkeys.md), and [little permission for each one](50-people-and-roles.md) |
+| From inside a machine that has already been taken | The walls between the machine and the node |
+
+The last one is what is different here from any other server. A web server that is attacked every day is a machine of yours, in the same computer as your invoices.
+
+![Between somebody inside a machine and the node are the machine, QEMU and the walls of Oxhive](img/55-walls.svg)
+
+### What Oxhive closes by itself
+
+- **The page only listens inside the node** until you say otherwise, and what you open to the others is encrypted.
+- **Oxhive does not run as root.** It is the user `oxhive`, without privileges, and it can only write in its own folder. A few small services do need root, each one for one thing: networks, containers, the health of the drives, updates. The ones that only some people need come turned off.
+- **Each machine is locked in.** Its QEMU can only touch its own disks. It cannot open the file of another machine, start a program, or see the users and the keys of Oxhive.
+
+### What it does not close
+
+Better to know it than to believe the opposite:
+
+- **A flaw in the kernel or in KVM.** The walls are made by the kernel. If it fails, there are none. It is rare, it exists in every hypervisor, and it is corrected with updates.
+- **A machine with NAT reaches what the node reaches**, also what only listens inside the node. Step 6 says what to do.
+- **The firewall of the node.** Oxhive does not change it. You write it.
+- **Whoever is root on the node** can do everything, and read everything that is not encrypted.
+
+## A real case: the node of the shop
+
+There is a node at `192.0.2.10`. The people who administer it are in the office, `192.0.2.0/24`. Have a keyboard and a screen at hand for the first time: a mistake in the firewall or in SSH closes the door behind you.
+
+### 1. Look at what is open
+
+In the node:
+
+```sh
+sudo ss -ltnup
+```
+
+Look at the column **Local Address:Port**. `127.0.0.1` means that only the node itself reaches it. `0.0.0.0`, `*` and `[::]` mean everybody. These are the doors that Oxhive can open to the others, and none is there until you ask for it:
+
+| Port | What it is for | Who needs it |
+|---|---|---|
+| 22 TCP | SSH. It is of the system, not of Oxhive | Who administers the node |
+| 8443 TCP | The page, if you put it at that port | People |
+| 8445 TCP | [Other nodes](60-several-nodes.md) | Only the other nodes |
+| 14790 UDP | [Networks between nodes](42-networks-between-nodes.md) | Only the other nodes |
+| 14794 UDP | [Remote access](45-remote-access.md) | The Internet |
+| 8190 TCP | [Keeping the copies of another server](32-far-copies.md) | Only that server |
+| 80 TCP | The authority of [the certificate](01-install.md#which-certificate), if it checks like that | The authority |
+| Those that you publish | A [machine](02-first-machine.md) or a [container](18-containers.md) with NAT | Whoever uses it |
+
+Anything else that listens to everybody is not of Oxhive. Ask yourself what it is, and if you do not need it, remove it.
+
+> **Good to know.** With a machine with NAT, `qemu-system-x86` appears with many UDP ports. They are the conversations of that machine with the outside, and they come and go.
+
+### 2. A firewall in the node
+
+`ufw` is the simplest one. The order matters: first what is allowed, and then turn it on.
+
+```sh
+sudo apt install ufw
+sudo ufw default allow routed
+sudo ufw allow from 192.0.2.0/24 to any port 22,8443 proto tcp
+sudo ufw enable
+sudo ufw status verbose
+```
+
+The second line lets through what **crosses** the node, which is the traffic of your machines. Who may talk to whom there is decided by [the firewall of Oxhive](43-firewall.md). Without that line, `ufw` stops the containers with NAT and [remote access](45-remote-access.md).
+
+With other nodes, write one more line for each one, with its address, and with remote access one for everybody:
+
+```sh
+sudo ufw allow from 192.0.2.11 to any port 8445 proto tcp
+sudo ufw allow from 192.0.2.11 to any port 14790 proto udp
+sudo ufw allow 14794/udp
+```
+
+Now try it from another computer: the page opens. And from one that is not of the office, it does not.
+
+### 3. SSH only with a key
+
+Passwords are tried by machines, day and night. A key cannot be guessed. First check that you enter **with your key**, and keep that session open. Then:
+
+```sh
+printf 'PasswordAuthentication no\nPermitRootLogin no\n' | sudo tee /etc/ssh/sshd_config.d/10-keys.conf
+sudo sshd -t && sudo systemctl reload ssh
+sudo sshd -T | grep -E '^(passwordauthentication|permitrootlogin)'
+```
+
+The last command says what SSH really does:
+
+```text
+permitrootlogin no
+passwordauthentication no
+```
+
+Enter from another window before closing the first one.
+
+### 4. Updates of the system
+
+The kernel, QEMU and the libraries are of Debian or Ubuntu, and so are their corrections. Have them installed by themselves:
+
+```sh
+sudo apt install unattended-upgrades
+printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' | sudo tee /etc/apt/apt.conf.d/20auto-upgrades
+apt-config dump | grep Periodic
+```
+
+Two things remain for you. A new **kernel** counts from the next restart of the node: [Maintenance](63-maintenance.md) says how to do it without stopping the machines. And a new **QEMU** counts for each machine when it is shut down and started. Restarting it from inside is not enough.
+
+Oxhive itself is updated apart: [Updates](71-updates.md).
+
+### 5. The walls of the machines
+
+Open a machine that is running. In its hardware there is a line, **Confinement**:
+
+| It says | It means |
+|---|---|
+| Full | All the walls are there |
+| Partial | Something is missing, and it says what. Usually the kernel is older than Linux 6.2 |
+| None | It is turned off, or that machine was started by a version that did not have it |
+
+It says how the machine was **when it started**. After changing something, shut it down and start it.
+
+By default Oxhive puts all the walls that the system offers. If you would rather have a machine not start than have it start with fewer, say so. In `/etc/oxhive/oxhive.toml`, in the module `vm`:
+
+```toml
+args = ["serve", "--https", "0.0.0.0:8443", "--confinement", "required"]
+```
+
+```sh
+sudo systemctl restart oxhive
+```
+
+The machines that are running do not notice.
+
+### 6. Machines that strangers use
+
+A machine with **NAT** goes out through its QEMU, as if it were a program of the node. That is why it reaches also what only listens inside the node, at the address `10.0.2.2`.
+
+The page of Oxhive is there too. Nobody enters it without a password. But it is a door that should not be there for a machine that the whole Internet visits. For those:
+
+1. Give them a card in [a network of Oxhive](41-networks-of-a-node.md), and none with NAT.
+2. In [the firewall](43-firewall.md), let the others reach only the port that they serve, and do not let that network reach the others.
+3. Do not put in them the passwords of the rest.
+
+[Containers](18-containers.md) are separated by less than a machine: they share the kernel of the node. What you do not trust goes in a machine.
+
+### 7. Backups that whoever enters cannot delete
+
+If somebody takes the node, they take the backups that are in it. A copy [in another computer](32-far-copies.md), with a key that can only add, is the only thing that they cannot delete. It is the most important line of this chapter. [After an attack](34-after-an-attack.md) says what to do on that day.
+
+## The checklist
+
+For the first day, and to read again twice a year:
+
+| | How to see it |
+|---|---|
+| Only the necessary ports are open, and only for whoever needs them | `sudo ss -ltnup` and `sudo ufw status` |
+| The page is not open to the Internet. From outside, [remote access](45-remote-access.md) | From a telephone without Wi-Fi |
+| SSH only with a key, and root does not enter | `sudo sshd -T` |
+| Each person has their own user, and nobody has more than they need | **Users**, and **Access from** |
+| Every administrator has a second factor | **Users**, column **Second factor** |
+| The tokens have an end, and the least that they need | **My account** of each one |
+| The system updates by itself, and the node has restarted since the last kernel | `ls /var/run/reboot-required` says "No such file" |
+| The machines say **Confinement** Full | In the hardware of each one |
+| The machines that strangers visit are in their own network, without NAT | **Networks**, and the card of each one |
+| There is a copy of the backups in another computer, with a key that only adds, and it is encrypted | **Backups** |
+| The recovery key of the backups is not in the node | On paper, or in your password manager |
+| A line of [the audit log](54-audit.md#prove-it-later) is kept out of the node | |
+| The drive of the node is encrypted, if somebody could take the computer away | `lsblk -o NAME,TYPE` has a `crypt` |
+
+> **Careful.** The disks of the machines are files that are not encrypted. If the computer or a drive is stolen, they can be read. Oxhive does not encrypt them: encrypt the drive when you install the system, with LUKS. Then somebody has to write the password each time that the node starts.
+
+## Every setting
+
+| Option of the module `vm` | What it does | If you say nothing |
+|---|---|---|
+| `--confinement available` | Puts all the walls that the system offers | This one |
+| `--confinement required` | A machine does not start if one is missing. Those that are running go on | |
+| `--confinement off` | None. Only for finding out if the walls are the cause of a fault | |
+
+The rest is in its own chapter: `--https` and the certificates in [Install it](01-install.md), `--audit-mib` and `--audit-days` in [Audit](54-audit.md), the port for the other nodes in [Several nodes](60-several-nodes.md).
+
+In the API, `GET /vms/{id}` says in `confinement` the `level` (`full`, `partial` or `none`) and in `missing` what is missing.
+
+## What goes wrong
+
+| What you see | What it means | What to do |
+|---|---|---|
+| After `ufw enable`, the page does not open | Your computer is not in the network that you wrote | From the keyboard of the node, `sudo ufw allow from YOUR_ADDRESS to any port 22,8443 proto tcp` |
+| After `ufw enable`, the containers have no Internet | `ufw` stops what crosses the node | `sudo ufw default allow routed` |
+| `ufw` is on, and another node cannot be heard | 8445 TCP or 14790 UDP are missing | The lines of step 2, in both nodes |
+| "Permission denied (publickey)" | SSH does not accept passwords now, and your key is not in the node | From the keyboard, add your public key to `~/.ssh/authorized_keys` |
+| **Confinement** Partial | An older kernel, or a QEMU that was built without its own filter | Update the system, restart the node, and shut down and start the machine |
+| A machine does not start with `required` | A wall is missing, and the message says which one | The same. Meanwhile, `available` |
+
+## Try it
+
+**1.** The page is at `0.0.0.0:8443` and there is a router in front. Is it open to the Internet?
+
+<details><summary>Answer</summary>
+
+Only if the router sends that port to the node, or if the node has an address of IPv6 that is reached from outside. Do not suppose it: try it with a telephone without Wi-Fi.
+
+</details>
+
+**2.** Somebody enters the web server of the shop, which has a card with NAT, and becomes its administrator. What do they have, and what do they not have?
+
+<details><summary>Answer</summary>
+
+They have that machine and what is in it. They do not have the disks of the others or the node. But through NAT they reach everything that the node reaches: the printer, the other computers of the office, the page of Oxhive. In a network of its own, with rules, they would reach nothing.
+
+</details>
+
+**3.** Do step 1 in your node. Is there a line with `0.0.0.0` that you cannot explain?
+
+<details><summary>Answer</summary>
+
+The last column says the program. `dpkg -S` with the path of that program says which package it comes from.
+
+</details>
+
+## To know more
+
+- [Confinement of the machines](../CONFINEMENT.md): each wall, and what is tried against it.
+- [The package](../../packaging/README.md), with what each service may do.
+- [Protection of data](../PROTECTION.md), for backups that cannot be deleted.

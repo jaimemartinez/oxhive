@@ -131,6 +131,12 @@ impl Trials {
         write_atomic(&self.dir.join("results.json"), &serde_json::to_vec(r)?)
     }
 
+    /// The next one with its number has not been tested.
+    pub(super) fn forget_machine(&self, id: u32) -> anyhow::Result<()> {
+        let mut r = self.results.lock().unwrap();
+        if r.machines.remove(&id).is_some() { self.save(&r) } else { Ok(()) }
+    }
+
     fn screen(&self, backup: &str) -> PathBuf {
         self.dir.join(format!("{backup}.png"))
     }
@@ -376,7 +382,7 @@ impl Manager {
         let free = {
             let mut sys = self.sys.lock().unwrap();
             sys.refresh_memory();
-            sys.available_memory()
+            crate::process::memory(&sys).1
         };
         if free < (vm.settings.memory_mib.min(MAX_MEMORY_MIB) << 20) + SPARE_MEMORY {
             return Err(Error::conflict("There is not enough free memory on this node"));
@@ -396,7 +402,7 @@ impl Manager {
         vm.settings.memory_mib = vm.settings.memory_mib.min(MAX_MEMORY_MIB);
         vm.settings.cores = vm.settings.cores.min(MAX_CORES);
         vm.settings.validate().map_err(|e| anyhow::anyhow!(e.message))?;
-        vm.shape = (vm.settings.arch() != Arch::Aarch64).then(Shape::new);
+        vm.shape = (vm.settings.arch() != Arch::Aarch64).then(|| Shape::new(vm.ports()));
         vm.detached.clear();
 
         // Declared before the machine, so that it is deleted after closing it. If we die, the
@@ -747,6 +753,10 @@ mod tests {
         assert!(lab.0.next_trial().await.unwrap().is_some());
         tested(8, Outcome::Started);
         assert!(lab.0.next_trial().await.unwrap().is_some());
+        // The next one with its number does not come already tested.
+        tested(3, Outcome::Started);
+        lab.0.delete(100).await.unwrap();
+        assert!(lab.0.trials.results.lock().unwrap().machines.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

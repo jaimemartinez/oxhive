@@ -387,6 +387,14 @@ impl Manager {
                 out.push(json!({ "subject": format!("late-{id}"), "title": format!("The copy of machine {} in the other site is late", name(id)), "detail": detail }));
             }
         }
+        if self.backup_policy().every_hours.is_some()
+            && let Some((before, seen)) = self.first.waits()
+        {
+            let there = if seen { "those of before are" } else { "nobody could look at those of before," };
+            let detail = format!("They are kept in {} now, and {there} in {}. In Backups, bring them, or leave them and begin here from nothing.", self.first.dir.display(), before.display());
+            out.push(json!({ "subject": "waits", "title": "No automatic backup is being made", "detail": detail, "critical": true }));
+        }
+        out.extend(self.hours_notices());
         let copy = self.copies.seen.lock().unwrap().clone();
         if self.second_place().is_some() && ["absent", "error"].iter().any(|s| copy["state"] == *s) {
             out.push(json!({ "subject": "second-copy", "title": "The second copy of the backups is not available", "detail": copy["message"].as_str().unwrap_or("The reason is not known") }));

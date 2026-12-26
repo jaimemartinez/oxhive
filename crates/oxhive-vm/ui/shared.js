@@ -3,6 +3,7 @@
 import { api, ask, attempt, btn, clock, date, field, h, openDialog, plural, run, select, state } from "./lib.js";
 import { menuButton, table } from "./widgets.js";
 import { everywhere, lessHere } from "./users.js";
+import { COLUMNS, EMPTY, exitDialog, inWords } from "./exits.js";
 
 const words = (text) => text.split(/[\s,]+/).filter(Boolean);
 const LABEL = { maxlength: 32, pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*", title: "Letters, digits, dot, hyphen or underscore", autocomplete: "off" };
@@ -16,6 +17,7 @@ export function sharedNetworks(S) {
 
   const find = (id) => V.networks.find((n) => n.id === id);
   const others = (n) => n.members.filter((m) => !m.me);
+  const exits = (n) => n.definition.exits ?? [];
   const name = (n) => n.definition.name;
   /** Why it cannot be edited: that takes this node in it, and one version of it. */
   const fixed = (n) => lacks ?? (!n.member ? "This node was taken out of it" : n.conflicts.length > 0 && "It has two versions: choose one first");
@@ -64,7 +66,7 @@ export function sharedNetworks(S) {
   const router = (d) => field("Router", "gateway", { required: false, placeholder: "Optional: address of the machine that is the way out", value: d?.gateway ?? "" });
   const dns = (d) => field("DNS servers", "dns", { required: false, placeholder: "Optional", value: d?.dns.join(", ") ?? "" });
   const naming = (d) => select("Names", "names", [["", "No"], ["1", `Machines find each other as web.${d?.name ?? "red"}.internal`]], d?.names ? "1" : "");
-  const about = () => h("p", { class: "muted" }, "With names, it is each node that asks the DNS servers for the names of the outside. Names and IPv6 need a version of Oxhive that knows about them on every node: turn them off before going back to an older one.");
+  const about = () => h("p", { class: "muted" }, "With names, it is each node that asks the DNS servers for the names of the outside. Names, IPv6 and rules for what leaves need a version of Oxhive that knows about them on every node. Turn names and IPv6 off before going back to an older one.");
   const six = (d) => field("IPv6", "six", { required: false, placeholder: "Optional: auto, or 2001:db8:1::/64", value: d?.ipv6 ?? "" });
   const aboutSix = () => h("p", { class: "muted" }, "With auto, the network gets a private block of its own. Each machine has one address in it, given by DHCPv6: a system that does not ask for it that way only has the one of its cable, fe80::.");
   const common = (f) => ({ ipv6: f.get("six").trim(), names: Boolean(f.get("names")), gateway: f.get("gateway").trim() || null, dns: words(f.get("dns")), members: [V.me, ...f.getAll("member")] });
@@ -94,6 +96,7 @@ export function sharedNetworks(S) {
       `Router: ${d.gateway ?? "none"}. DNS: ${d.dns.join(", ") || "none"}. Names: ${d.names ? "yes" : "no"}. IPv6: ${d.ipv6 ?? "no"}`,
       ...d.groups.map((g) => `Group ${g.name}: ${g.macs.map((m) => machine(n, m)).join(", ") || "nobody"}`),
       ...d.rules.map((r) => `${source(r)} may reach ${r.to} on ${r.services.join(", ")}`),
+      ...(d.exits ?? []).map(inWords),
     ];
   }
   function resolve(n, c) {
@@ -110,6 +113,7 @@ export function sharedNetworks(S) {
     { label: "Edit…", icon: "edit", why: fixed(n), run: () => edit(n) },
     { label: "New group…", icon: "plus", why: fixed(n), run: () => groupDialog(n) },
     { label: "New rule…", icon: "plus", why: fixed(n) || (!n.definition.groups.length && "A rule needs a group: make one first"), run: () => ruleDialog(n) },
+    { label: "New rule for what leaves…", icon: "plus", why: fixed(n) || (!n.definition.groups.length && "A rule needs a group: make one first"), run: () => leavingDialog(n) },
     { label: "Leave…", icon: "exit", danger: true, why: lacks, run: () => leave(n) },
   ] : [
     { label: "Accept…", icon: "plus", why: lacks, run: () => accept(n) },
@@ -164,13 +168,19 @@ export function sharedNetworks(S) {
       if (from.cidr === "") throw new Error("Write which addresses may reach the group");
       const base = `${from.group ?? "addresses"}-to-${f.get("to")}`.slice(0, 28);
       let id = old?.name ?? base;
-      for (let i = 2; !old && rules.some((r) => r.name === id); i++) id = `${base}-${i}`;
+      for (let i = 2; !old && [...rules, ...exits(n)].some((r) => r.name === id); i++) id = `${base}-${i}`;
       const next = { name: id, from, to: f.get("to"), services: words(f.get("services").toLowerCase()) };
       return change(n, { rules: old ? rules.map((r) => (r.name === old.name ? next : r)) : [...rules, next] });
     });
   }
   const drop = (n, what, item) => ask(`Delete ${item.name}`, `It is deleted from ${name(n)} on every node.`, "Delete", () => change(n, { [what]: n.definition[what].filter((x) => x.name !== item.name) }));
-  const used = (n, g) => n.definition.rules.some((r) => r.to === g.name || r.from.group === g.name);
+  const used = (n, g) => n.definition.rules.some((r) => r.to === g.name || r.from.group === g.name) || exits(n).some((r) => r.from === g.name || r.to.group === g.name);
+  const leavingDialog = (n, old) => exitDialog({
+    title: old ? `Rule ${old.name} of ${name(n)}` : `New rule of ${name(n)} for what leaves`, label: "Save", groups: n.definition.groups, old,
+    taken: [...n.definition.rules, ...exits(n)].map((r) => r.name),
+    notes: ["Every node of the network needs a version of Oxhive that knows these rules, and it is said if one does not."],
+    save: (next) => change(n, { exits: old ? exits(n).map((r) => (r.name === old.name ? next : r)) : [...exits(n), next] }),
+  });
   const groupMenu = ({ n, x }) => [
     { label: "Edit…", icon: "edit", why: fixed(n), run: () => groupDialog(n, x) },
     { label: "Delete…", icon: "trash", danger: true, why: fixed(n) || (used(n, x) && "A rule uses it: delete the rule first"), run: () => drop(n, "groups", x) },
@@ -179,7 +189,11 @@ export function sharedNetworks(S) {
     { label: "Edit…", icon: "edit", why: fixed(n), run: () => ruleDialog(n, x) },
     { label: "Delete…", icon: "trash", danger: true, why: fixed(n), run: () => drop(n, "rules", x) },
   ];
-  const of = (what) => V.networks.filter((n) => n.accepted).flatMap((n) => n.definition[what].map((x) => ({ n, x })));
+  const exitMenu = ({ n, x }) => [
+    { label: "Edit…", icon: "edit", why: fixed(n), run: () => leavingDialog(n, x) },
+    { label: "Delete…", icon: "trash", danger: true, why: fixed(n), run: () => drop(n, "exits", x) },
+  ];
+  const of = (what) => V.networks.filter((n) => n.accepted).flatMap((n) => (n.definition[what] ?? []).map((x) => ({ n, x })));
   const more = (what, items) => ({ id: "more", label: "", value: () => 0, cell: (r) => menuButton(() => items(of(what).find((y) => y.n.id === r.n.id && y.x.name === r.x.name) ?? r), `Actions for ${r.x.name}`) });
   const rules = table({
     label: "Rules between nodes", id: (r) => `${r.n.id} ${r.x.name}`, sort: "net", menu: ruleMenu,
@@ -191,6 +205,15 @@ export function sharedNetworks(S) {
       more("rules", ruleMenu),
     ],
     empty: () => h("p", {}, "Without rules, nobody can start a connection to a machine on these networks."),
+  });
+  const leaving = table({
+    label: "What may leave between nodes", id: (r) => `${r.n.id} ${r.x.name}`, sort: "net", menu: exitMenu,
+    columns: [
+      { id: "net", label: "Network", value: (r) => name(r.n) },
+      ...COLUMNS.map((c) => ({ ...c, value: (r) => c.value(r.x) })),
+      more("exits", exitMenu),
+    ],
+    empty: () => h("p", {}, EMPTY),
   });
   const groups = table({
     label: "Groups between nodes", id: (r) => `${r.n.id} ${r.x.name}`, sort: "net", menu: groupMenu,
@@ -206,7 +229,7 @@ export function sharedNetworks(S) {
   // ---- Drawing ----
 
   const title = (text, ...tools) => h("div", { class: "bar" }, h("h2", {}, text), h("span", { class: "grow" }), tools);
-  const details = h("div", {}, title("Connections"), links.el, title("Rules between nodes"), rules.el, title("Groups between nodes"), groups.el);
+  const details = h("div", {}, title("Connections"), links.el, title("Rules between nodes"), rules.el, title("What may leave between nodes"), leaving.el, title("Groups between nodes"), groups.el);
   el.append(title("Networks between nodes", admin && btn("New network between nodes", create)), notes, nets.el, details);
 
   function note(text, action) {
@@ -234,6 +257,7 @@ export function sharedNetworks(S) {
     nets.set(V.networks);
     links.set(mine.flatMap((n) => others(n).map((m) => ({ n, m }))));
     rules.set(of("rules"));
+    leaving.set(of("exits"));
     groups.set(of("groups"));
   }
 

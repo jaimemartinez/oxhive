@@ -296,6 +296,12 @@ impl Manager {
         c.call(&ep, what, args, QUICK).await.ok()
     }
 
+    /// The same, with why it did not.
+    pub(super) async fn tell_guest(&self, e: &Entry, what: &str, args: Value) -> std::result::Result<Value, String> {
+        let (ep, mut c) = e.agent(&self.vm_dir(e.vm().id)).await?;
+        c.call(&ep, what, Some(args), QUICK).await.map_err(|e| e.to_string())
+    }
+
     // ---- Shutting down ----
 
     /// Asks the guest to shut down: through its agent, which works even if it ignores the power
@@ -353,22 +359,28 @@ impl Manager {
     /// Shuts the guest down and starts it again, so that it also gets whatever changed in its
     /// machine meanwhile.
     pub async fn reboot(self: &Arc<Self>, id: u32) -> Result<()> {
+        self.reboot_within(id, Duration::from_secs(120)).await
+    }
+
+    pub(super) async fn reboot_within(self: &Arc<Self>, id: u32, limit: Duration) -> Result<()> {
         let e = self.entry(id)?;
         let pid = { let _op = self.turn_of(&e).await?; e.runtime() }.ok_or_else(|| Error::conflict("The machine is not running"))?.pid;
         e.guest.returning.store(true, Ordering::SeqCst);
         e.ha.expect(Some(ha::Off::Ended));
-        let left = self.leave(&e, pid, Duration::from_secs(120)).await;
+        let left = self.leave(&e, pid, limit).await;
         // Somebody started it, or switched it off for good, in the meantime.
         let ours = e.guest.returning.swap(false, Ordering::SeqCst);
         match left {
             // `oxhive-ha` starts it again.
             Ok(true) if e.ha.is_marked() => Ok(()),
             // Deleted while it shut down: its number may be of another one.
-            Ok(true) if ours && self.is_current(&e) => self.power_on(id, false).await,
+            Ok(true) if ours && self.is_current(&e) => self.power_on(id, false, Reader::Nobody).await,
             Ok(true) => Ok(()),
             Ok(false) => {
                 e.ha.expect(None);
-                Err(anyhow::anyhow!("The guest did not shut down within 120 s, so it was not started again; you can reset it").into())
+                // A reset does not give a copy its networks.
+                let way = if e.cards_are_out() { "switch it off and start it" } else { "reset it" };
+                Err(anyhow::anyhow!("The guest did not shut down within {} s, so it was not started again; you can {way}", limit.as_secs()).into())
             }
             Err(e) => Err(e),
         }

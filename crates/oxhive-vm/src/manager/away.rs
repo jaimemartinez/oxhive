@@ -21,6 +21,12 @@ const EACH: Duration = Duration::from_secs(5);
 const GUEST: Duration = Duration::from_secs(180);
 const ASK: Duration = Duration::from_secs(20);
 pub(super) const READY: &str = "ours-ready";
+/// Between looks when no machine of here is copied there. The storage may charge for each one, so it is
+/// seldom if there is no other site.
+const QUIET: Duration = Duration::from_secs(30);
+const ALONE: Duration = Duration::from_secs(600);
+/// For another server that uses the same place to say that a machine that nobody knows here is its own.
+const OTHERS: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 
 /// What each note has. `run` is the attempt that it belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -49,6 +55,10 @@ pub(super) fn taken(identity: &str) -> String {
 }
 pub(super) fn returned(identity: &str) -> String {
     format!("ours-returned-{identity}")
+}
+/// Whoever has the machine and is going to answer.
+fn heard(identity: &str) -> String {
+    format!("from-heard-{identity}")
 }
 pub(super) fn handed(identity: &str) -> String {
     format!("from-handed-{identity}")
@@ -85,6 +95,15 @@ struct Away {
 
 /// By the identity of each machine: a number may be of another tomorrow.
 type All = BTreeMap<String, Away>;
+
+/// What whoever follows the other site remembers between looks.
+#[derive(Default)]
+struct Follow {
+    next: Option<Instant>,
+    /// Machines that are asked for and are not copied from here: the attempt, since when it is seen,
+    /// and whether it was answered.
+    strange: BTreeMap<String, (String, Instant, bool)>,
+}
 
 impl Manager {
     /// Of the machines that are here, by their number.
@@ -185,7 +204,9 @@ impl Manager {
         }
         e.require_ours()?;
         e.require_sole()?;
-        self.bring_up(&e, None).await
+        self.require_time(&e.vm())?;
+        let _begun = e.start.begin();
+        self.bring_up(&e, None, Reader::Anybody).await
     }
 
     /// Its cards as if somebody had pulled the cables out. False if one could not be.
@@ -202,12 +223,12 @@ impl Manager {
     pub async fn follow_site(self: Arc<Self>) {
         self.resume_leaving().await;
         // They end with whoever follows. The same machine is never twice in it.
-        let (mut work, mut busy) = (tokio::task::JoinSet::new(), BTreeMap::new());
+        let (mut work, mut busy, mut follow) = (tokio::task::JoinSet::new(), BTreeMap::new(), Follow::default());
         loop {
             tokio::time::sleep(EACH).await;
             while work.try_join_next().is_some() {}
             busy.retain(|_, w: &mut tokio::task::AbortHandle| !w.is_finished());
-            match self.noted_machines().await {
+            match self.noted_machines(&mut follow).await {
                 // Each one by itself: a guest may take minutes to shut down, and the others do not wait.
                 Ok(ids) => for id in ids {
                     let this = self.clone();
@@ -223,15 +244,59 @@ impl Manager {
     }
 
     /// The machines that the other site says something of, or that may be there.
-    async fn noted_machines(self: &Arc<Self>) -> anyhow::Result<Vec<u32>> {
+    async fn noted_machines(self: &Arc<Self>, follow: &mut Follow) -> anyhow::Result<Vec<u32>> {
         let away = self.away()?;
         let ids: BTreeSet<u32> = self.replicated().into_iter().chain(away.keys().copied()).collect();
-        let Some(second) = self.second_place().filter(|_| !ids.is_empty()) else { return Ok(vec![]) };
+        if ids.is_empty() && follow.next.is_some_and(|t| Instant::now() < t) {
+            return Ok(vec![]);
+        }
+        let Some(second) = self.second_place().filter(|s| !ids.is_empty() || s.is_far()) else { return Ok(vec![]) };
         // A place that is not there is said elsewhere.
         let Ok(names) = blocking(move || second.get()?.notes()).await else { return Ok(vec![]) };
+        follow.next = Some(Instant::now() + if names.contains(READY) { QUIET } else { ALONE });
         self.note_takeable(names.contains(READY))?;
+        if let Err(e) = self.answer_for_the_rest(&ids, &names, follow).await {
+            eprintln!("The other site asks for a machine that is not copied from here, and it could not be answered: {e:#}");
+        }
         let noted = |id: u32| self.entry(id).ok().and_then(|e| e.vm().identity).is_some_and(|i| names.iter().any(|n| n.starts_with("ours-") && n.ends_with(&i)));
         Ok(ids.into_iter().filter(|id| away.contains_key(id) || noted(*id)).collect())
+    }
+
+    /// The other site asks for what it had once, and what it had may not be here any more. Without an
+    /// answer it would wait for all that a guest may take to shut down.
+    async fn answer_for_the_rest(self: &Arc<Self>, copied: &BTreeSet<u32>, names: &BTreeSet<String>, follow: &mut Follow) -> anyhow::Result<()> {
+        let here: BTreeMap<String, u32> = self.entries().iter().map(|e| e.vm()).filter_map(|v| Some((v.identity?, v.id))).collect();
+        let prefix = wanted("");
+        let asked: BTreeSet<&str> = names.iter().filter_map(|n| n.strip_prefix(&prefix)).filter(|i| here.get(*i).is_none_or(|id| !copied.contains(id))).collect();
+        follow.strange.retain(|i, _| asked.contains(i.as_str()));
+        for i in asked {
+            let (second, id) = (self.second_place().context("there is no second copy")?, i.to_owned());
+            let (w, r, h) = blocking(move || {
+                let repo = second.get()?;
+                let one = |n: String| repo.note::<Note>(&n);
+                Ok((one(wanted(&id))?, one(returned(&id))?, one(heard(&id))?))
+            })
+            .await?;
+            let Some(w) = w.filter(|w| r.is_none_or(|r| r.run != w.run)) else { continue };
+            let seen = follow.strange.entry(i.to_owned()).or_insert_with(|| (w.run.clone(), Instant::now(), false));
+            if seen.0 != w.run {
+                *seen = (w.run.clone(), Instant::now(), false);
+            }
+            let why = if here.contains_key(i) {
+                "It is not copied from there any more, so its last changes could not arrive. Copy it again there first"
+            } else if self.was_deleted(i)? {
+                "It was deleted there. From its last copy it can still be taken over"
+            } else if seen.1.elapsed() >= OTHERS && h.is_none_or(|h| h.run != w.run) {
+                "Its server does not have it. From its last copy it can still be taken over"
+            } else {
+                continue;
+            };
+            if !seen.2 {
+                self.leave_note(refused(i), Note { why: Some(why.into()), ..Note::of(&w.run) }).await?;
+                seen.2 = true;
+            }
+        }
+        Ok(())
     }
 
     async fn look_at_machine(self: &Arc<Self>, id: u32) -> anyhow::Result<()> {
@@ -267,6 +332,7 @@ impl Manager {
             (Some(a), Some(t), _) if a.state == State::Handed && a.run == t.run => self.switch_off(&e).await?,
             (a, Some(t), _) if a.as_ref().is_none_or(|a| a.state != State::Leaving) => self.let_it_go(&e, a.as_ref(), &identity, &t.run, y.is_none_or(|y| y.run != t.run)).await?,
             (None, None, Some(w)) if x.as_ref().is_none_or(|x| x.run != w.run) => {
+                self.leave_note(heard(&identity), Note::of(&w.run)).await?;
                 if let Err(err) = self.hand_over(&e, &identity, &w.run).await {
                     eprintln!("Machine {id} was not handed over to the other site: {}", err.message);
                     self.leave_note(refused(&identity), Note { why: Some(err.message), ..Note::of(&w.run) }).await?;
@@ -322,7 +388,7 @@ impl Manager {
         }
         self.set_away(id, None)?;
         if !runs && a.ran {
-            self.start(id).await.map_err(|e| anyhow::anyhow!("machine {id} is of this site again, but it did not start: {}", e.message))?;
+            self.start_unseen(id).await.map_err(|e| anyhow::anyhow!("machine {id} is of this site again, but it did not start: {}", e.message))?;
         }
         Ok(())
     }
@@ -446,7 +512,7 @@ impl Manager {
             return;
         }
         if ran && e.runtime().is_none()
-            && let Err(err) = self.start(id).await
+            && let Err(err) = self.start_unseen(id).await
         {
             eprintln!("Machine {id} was not handed over, and it did not start again: {}", err.message);
         }

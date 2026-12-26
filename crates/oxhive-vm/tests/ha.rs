@@ -73,6 +73,11 @@ async fn only_the_module_of_this_computer_gives_orders() {
     assert!(v["here"]["100"]["alone"].as_str().unwrap().contains("no disks"));
     assert_eq!(v["missing"].is_null(), cfg!(target_os = "linux"));
     assert_eq!(ask(&app, here, "PUT", "/api/ha/machines/100", &session, "{}").await.0, 409);
+    for (path, body) in [("places", ""), ("move", r#"{"to":2}"#), ("start-elsewhere", r#"{"node":2}"#), ("start-elsewhere", r#"{"node":2,"it_is_off_there":true}"#)] {
+        let mut said = session.to_vec();
+        said.push(("content-type", "application/json"));
+        assert_eq!(ask(&app, here, "POST", &format!("/api/ha/machines/100/{path}"), &said, body).await.0, 409, "{path}");
+    }
     follow.abort();
     manager.disconnect().await;
     std::fs::remove_dir_all(&data).unwrap();

@@ -20,6 +20,10 @@ Each module has a `name`, a `command` and, if needed, `args`, `env` and `health_
   every `failed_retry_secs`. After `reset_after_secs` of good health, the past is forgotten.
   Any exit we did not ask for counts as a failure, even with code 0.
 - **Hangs.** If `health_url` stops returning `200` several times in a row, it is restarted.
+  One that uses the processor, reads or writes meanwhile is slow, and not hung: `silent_since` says since
+  when, and it is restarted if that lasts `slow_secs`. While one of its threads waits for a drive it is not
+  restarted at all, because it could not end either. `oxhive-cluster` and `oxhive-ha` do not get that time:
+  the protected machines of the node depend on them.
   While the whole server is stopped waiting for memory (Linux, `/proc/pressure/memory`) it is given up to five
   minutes: a new process would not answer either.
 - **Stop.** `--supervised` is added at launch; stopping means closing standard input. After

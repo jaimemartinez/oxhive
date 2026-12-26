@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 228" width="720" height="228" role="img" aria-labelledby="title desc">
+<title id="title">The other server keeps the backups and cannot read them</title>
+<desc id="desc">Your node has the backups and the passphrase. Each backup is encrypted before it leaves. The other server has the same backups, encrypted, and no key. With a key that only adds, your node cannot delete them there.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <symbol id="backup" viewBox="0 0 16 16"><path d="M3 8a5 5 0 1 0 5-5 5.6 5.6 0 0 0-4 1.7M3.5 2.2v2.7h2.7M8 5.3V8l2 1.3"/></symbol>
+  <marker id="tip-keep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-keep" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="227" rx="8"/>
+<rect class="iron" x="24" y="24" width="264" height="180" rx="8"/>
+<use href="#node" class="icon" x="40" y="40" width="24" height="24"/>
+<text class="b" x="76" y="56">Your node</text>
+<rect class="keep" x="44" y="80" width="224" height="44" rx="5"/>
+<use href="#backup" class="icon keep" x="56" y="90" width="24" height="24"/>
+<text x="90" y="107">Backups</text>
+<rect class="plain" x="44" y="140" width="224" height="44" rx="5"/>
+<text x="58" y="167">The passphrase</text>
+<rect class="iron" x="432" y="24" width="264" height="180" rx="8"/>
+<use href="#node" class="icon" x="448" y="40" width="24" height="24"/>
+<text class="b" x="484" y="56">The other server</text>
+<rect class="copy" x="452" y="80" width="224" height="44" rx="5"/>
+<use href="#backup" class="icon on" x="464" y="90" width="24" height="24"/>
+<text class="t-on" x="498" y="107">The same, encrypted</text>
+<rect class="plain hang" x="452" y="140" width="224" height="44" rx="5"/>
+<text class="soft" x="466" y="167">It cannot read them</text>
+<path class="go keep" d="M268 102h180" marker-end="url(#tip-keep)"/>
+<text class="mid" x="360" y="92">Only adds</text>
+</svg>

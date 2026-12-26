@@ -2,6 +2,7 @@
 //!
 //! - `pids=F`       appends its PID to F on startup
 //! - `health=PORT`  answers 200 on that port until the file in `hang=F` exists
+//! - `busy`         works without a rest while that file exists
 //! - `exit=CODE`    exits right away
 //! - `deaf`         ignores stdin closing
 //! - `spam`         writes numbered lines non-stop
@@ -43,6 +44,17 @@ fn main() {
     if let Some(p) = val("health") {
         let l = TcpListener::bind(format!("127.0.0.1:{p}")).unwrap();
         let hang = val("hang").unwrap_or_default();
+        if has("busy") {
+            let hang = hang.clone();
+            std::thread::spawn(move || loop {
+                if std::path::Path::new(&hang).exists() {
+                    let end = std::time::Instant::now() + Duration::from_millis(20);
+                    while std::time::Instant::now() < end {}
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+        }
         std::thread::spawn(move || {
             let mut stuck = Vec::new();
             for mut c in l.incoming().flatten() {

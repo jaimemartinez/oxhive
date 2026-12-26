@@ -168,6 +168,8 @@ fn helper() {
             }
             println!("\nanswers {got}");
         }
+        "swallow" => swallow(&get("ADDR")),
+        "speed" => speed(&get("ADDR")),
         // Asks for an address over IPv6, and then renews it with whoever gave it.
         "dhcp6" => {
             let s = UdpSocket::bind("[::]:546").unwrap();
@@ -231,6 +233,8 @@ struct Lab {
     keys: Vec<Value>,
     /// The network also has IPv6.
     six: bool,
+    /// Of the card of machine 1.
+    limit: Option<u32>,
 }
 
 impl Drop for Lab {
@@ -250,7 +254,7 @@ impl Lab {
         let id = std::process::id();
         let dir = std::env::temp_dir().join(format!("{PREFIX}{id}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut lab = Lab { dir, id, modules: vec![], machines: vec![], others: vec![], place: vec![0], keys: vec![], six: false };
+        let mut lab = Lab { dir, id, modules: vec![], machines: vec![], others: vec![], place: vec![0], keys: vec![], six: false, limit: None };
         lab.add("wire");
         lab.ip("wire", "link add br0 type bridge");
         lab.ip("wire", "link set br0 up");
@@ -345,7 +349,7 @@ impl Lab {
 
     /// Gives a node its ports and returns the interface of each machine.
     fn plug(&self, i: usize, vms: &[usize]) -> Vec<String> {
-        let card = |vm: &usize| json!({ "vm": vm, "network": "red", "mac": mac(*vm), "ips": [format!("10.9.0.{vm}")], "running": true });
+        let card = |vm: &usize| json!({ "vm": vm, "network": "red", "mac": mac(*vm), "ips": [format!("10.9.0.{vm}")], "running": true, "limit": self.limit.filter(|_| *vm == 1) });
         let (status, r) = self.call(i, "PUT", "/v1/vm/ports", json!({ "vms": vms, "cards": vms.iter().map(card).collect::<Vec<_>>() }));
         assert_eq!(status, 200, "{r}");
         r.as_array().unwrap().iter().map(|p| p["tap"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()).collect()
@@ -445,6 +449,28 @@ impl Lab {
         c.wait().unwrap();
         std::fs::read(&file).unwrap()
     }
+}
+
+fn swallow(addr: &str) {
+    for s in TcpListener::bind(addr).unwrap().incoming() {
+        std::thread::spawn(move || std::io::copy(&mut s.unwrap(), &mut std::io::sink()));
+    }
+}
+
+/// Mbit per second that arrive, once it has settled.
+fn speed(addr: &str) {
+    let mut s = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(2)).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    // What waits in this end is little, and it is the same at the beginning and at the end.
+    rustix::net::sockopt::set_socket_send_buffer_size(&s, 128 << 10).unwrap();
+    let (buf, start, mut sent) = (vec![7; 16 << 10], Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(6) {
+        s.write_all(&buf).unwrap();
+        if start.elapsed() > Duration::from_secs(2) {
+            sent += buf.len();
+        }
+    }
+    println!("speed {}", sent as f64 * 8.0 / 4e6);
 }
 
 fn contains(all: &[u8], part: &[u8]) -> bool {
@@ -714,4 +740,50 @@ fn ipv6_between_three_nodes() {
     } else {
         println!("Without systemd-networkd: not tried with it.");
     }
+}
+
+/// The limit of a card goes with its machine to another node, and counts there from the beginning.
+#[test]
+#[ignore = "needs Linux, root, iproute2, nftables, ping and /dev/net/tun"]
+fn a_limit_goes_with_the_machine() {
+    let mut lab = Lab::new(&[0, 1, 2]);
+    lab.agree(&[0, 1, 2], None);
+    lab.limit = Some(20);
+    let taps = [lab.plug(0, &[1]), lab.plug(1, &[2]), lab.plug(2, &[3])];
+    for vm in 1..=3 {
+        lab.boot(vm, &taps[vm - 1][0]);
+    }
+    for vm in [1, 3] {
+        let c = lab.helper(&format!("vm{vm}"), "swallow", &[("ADDR", &format!("10.9.0.{vm}:5432"))]).spawn().unwrap();
+        lab.others.push(c);
+    }
+    wait("a machine reaches another", || lab.pings(1, 3, &[]));
+    let speed = |lab: &Lab, from: usize, to: usize| {
+        let mut last = 0.0;
+        wait("it sends", || {
+            let o = lab.helper(&format!("vm{from}"), "speed", &[("ADDR", &format!("10.9.0.{to}:5432"))]).stdout(Stdio::piped()).output().unwrap();
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.split("speed ").nth(1).is_some_and(|s| { last = s.split_whitespace().next().unwrap().parse().unwrap(); true })
+        });
+        println!("{from} to {to}: {last} Mbit per second");
+        last
+    };
+    let limited = |lab: &Lab| for (from, to) in [(1, 3), (3, 1)] {
+        let s = speed(lab, from, to);
+        assert!((12.0..24.0).contains(&s), "{from} to {to} at {s}");
+    };
+    limited(&lab);
+    assert!(speed(&lab, 2, 3) > 40.0, "the others have none");
+
+    lab.agree(&[0, 1, 2], Some((1, 1)));
+    let b = lab.plug(1, &[2, 1]);
+    lab.halt(1);
+    lab.place[1] = 1;
+    lab.boot(1, &b[1]);
+    wait("it is reached at its new node", || lab.pings(3, 1, &[]));
+    lab.agree(&[0, 1, 2], None);
+    lab.plug(0, &[]);
+    limited(&lab);
+    let left = lab.inside("a", &["nft", "list", "ruleset"]);
+    assert!(!String::from_utf8_lossy(&left.stdout).contains("over the limit of its card"));
 }

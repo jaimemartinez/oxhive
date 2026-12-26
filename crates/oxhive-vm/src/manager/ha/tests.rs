@@ -26,6 +26,29 @@ pub(super) async fn meanwhile(data: &Path) {
     }
 }
 
+/// Data folders whose disks count as being on a network drive.
+static FAR: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+pub(super) fn is_far(data: &Path) -> bool {
+    FAR.lock().unwrap().iter().any(|d| d == data)
+}
+
+/// Data folders whose QEMUs do not answer. With `true` they advance. With `false` their drive hangs, and they do not
+/// end either when they are told to.
+static PRETENDED: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+
+pub(in crate::manager) fn pretended(data: &Path) -> Option<bool> {
+    PRETENDED.lock().unwrap().get(data).copied()
+}
+
+fn pretend(m: &Manager, what: Option<bool>) {
+    let mut all = PRETENDED.lock().unwrap();
+    match what {
+        Some(advances) => drop(all.insert(m.data.clone(), advances)),
+        None => drop(all.remove(&m.data)),
+    }
+}
+
 impl Pair {
     /// Machine 100 is on `a`, with its disk in the location that `b` calls by another name.
     async fn new(firmware: &str) -> Self {
@@ -211,6 +234,240 @@ async fn it_never_starts_a_suspended_machine_without_its_memory() {
     assert!(e.went_on().is_some() && !e.is_suspended() && !state.exists());
 }
 
+/// What makes the alert is still known after beginning again.
+#[tokio::test]
+async fn how_many_times_it_stopped_by_itself_is_remembered() {
+    let p = Pair::new("bios").await;
+    let id = p.identity();
+    for n in 1..=3 {
+        p.a.ha_start(VM, &id, n, guard::now() + 60_000).await.unwrap();
+        let pid = p.a.entry(VM).unwrap().runtime().unwrap().pid;
+        // SAFETY: no pointers; a QEMU of this test.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        until("off", async || is_off(&p.a).await).await;
+        assert_eq!(p.a.crashes(VM), n as usize);
+    }
+    let next = Lab::open(&p.root.join("a"));
+    assert_eq!(next.crashes(VM), 3);
+    let mut r = next.record_of(&next.entry(VM).unwrap());
+    r.crashes.iter_mut().for_each(|t| *t -= 3600);
+    next.ha.save(VM, r).unwrap();
+    assert_eq!(next.crashes(VM), 0);
+}
+
+/// `oxhive-ha` closes the epoch of an order that is still on its way, and this one begins again before it arrives.
+#[tokio::test]
+async fn an_epoch_that_was_closed_is_closed_after_beginning_again() {
+    let p = Pair::new("bios").await;
+    let (id, soon) = (p.left().await, || guard::now() + 60_000);
+    p.a.ha_mark(VM, Some(&id), 5).await.unwrap();
+    let next = Lab::open(&p.root.join("a"));
+    next.adopt().await;
+    assert!(said(next.ha_start(VM, &id, 4, soon()).await).contains("closed"));
+    assert!(!next.ha_stop(VM, Some(&id), 8).await.unwrap());
+    let last = Lab::open(&p.root.join("a"));
+    last.adopt().await;
+    assert!(said(last.ha_start(VM, &id, 7, soon()).await).contains("closed"));
+    assert!(is_off(&last).await);
+    // One that is not here is closed too.
+    assert!(!p.b.ha_stop(VM, Some(&id), 8).await.unwrap());
+    let other = Lab::open(&p.root.join("b"));
+    other.adopt().await;
+    assert!(said(other.ha_start(VM, &id, 7, soon()).await).contains("closed"));
+}
+
+/// With the words of a real QEMU: if a new version changes them, this fails.
+#[tokio::test]
+async fn a_disk_that_another_has_open_is_told_apart() {
+    let p = Pair::new("bios").await;
+    let (m, id, soon) = (&p.a, p.identity(), || guard::now() + 60_000);
+    let e = m.entry(VM).unwrap();
+    let file = m.disk_files(&e.vm()).unwrap().remove(0);
+    let mut other = tokio::process::Command::new(&m.tools.of(e.vm().settings.arch()).system);
+    other.args(["-machine", "pc", "-accel", "tcg", "-S", "-nodefaults", "-display", "none", "-qmp", "stdio", "-drive"]);
+    other.arg(format!("file={},format=qcow2,if=virtio", file.display()));
+    let mut other = other.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    // It greets once it has opened everything.
+    let mut greeting = [0; 7];
+    tokio::io::AsyncReadExt::read_exact(other.stdout.as_mut().unwrap(), &mut greeting).await.unwrap();
+    let err = m.ha_start(VM, &id, 1, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::CONFLICT && err.message.contains("open in another program of this node"), "{err:?}");
+    FAR.lock().unwrap().push(m.data.clone());
+    let err = m.ha_start(VM, &id, 2, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::LOCKED && err.message.contains("locked in its network drive"), "{err:?}");
+    assert!(e.ha.locked.lock().unwrap().is_some() && m.locked_out(VM).is_none() && is_off(m).await);
+    // As if it had been so for a while.
+    e.ha.locked.lock().unwrap().as_mut().unwrap().0 -= LOCK_LONG;
+    m.ha_start(VM, &id, 3, soon()).await.unwrap_err();
+    assert_eq!(m.locked_out(VM), Some("disk-locked"));
+    other.kill().await.unwrap();
+    m.ha_start(VM, &id, 4, soon()).await.unwrap();
+    assert!(m.locked_out(VM).is_none() && e.runtime().is_some());
+}
+
+/// The one that hangs is not waited for, nor joined by another, and the machine can go to another node.
+#[tokio::test]
+async fn a_start_that_hangs_on_its_drive_holds_nobody() {
+    let p = Pair::new("bios").await;
+    let (m, id, soon) = (&p.a, p.identity(), || guard::now() + 60_000);
+    pretend(m, Some(false));
+    let begun = Instant::now();
+    let err = m.ha_start(VM, &id, 1, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::LOCKED && err.message.contains("does not answer"), "{err:?}");
+    assert!(begun.elapsed() < Duration::from_secs(15), "oxhive-ha no longer waits for it");
+    let e = m.entry(VM).unwrap();
+    let pid = e.ha.stuck.load(Ordering::SeqCst);
+    assert!(pid > 0 && e.runtime().is_none());
+    // Said at once, without starting another.
+    let begun = Instant::now();
+    let err = m.ha_start(VM, &id, 2, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::LOCKED && err.message.contains(&pid.to_string()), "{err:?}");
+    // So that its lease can go to another node.
+    m.ha_stop(VM, None, 2).await.unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(5) && e.ha.stuck.load(Ordering::SeqCst) == pid);
+    pretend(m, None);
+    until("gone", async || e.ha.stuck.load(Ordering::SeqCst) == 0).await;
+    m.ha_start(VM, &id, 3, soon()).await.unwrap();
+}
+
+/// Until oxhive-ha hears that it goes on.
+async fn begin(m: &Arc<Manager>, id: &str, epoch: u64, until: u64) -> tokio::task::JoinHandle<Result<()>> {
+    pretend(m, Some(true));
+    let (said, heard) = tokio::sync::oneshot::channel();
+    let (m, id) = (m.clone(), id.to_owned());
+    let start = tokio::spawn(async move { m.ha_begin(VM, &id, epoch, until, Some(said)).await.map(drop) });
+    tokio::time::timeout(Duration::from_secs(8), heard).await.expect("oxhive-ha hears nothing").unwrap();
+    start
+}
+
+/// It takes longer than anybody waits for an answer, and than its first deadline.
+#[tokio::test]
+async fn a_start_that_advances_is_waited_for() {
+    let p = Pair::new("bios").await;
+    let (m, id) = (&p.a, p.identity());
+    let first = guard::now() + 9_000;
+    let start = begin(m, &id, 1, first).await;
+    let s = state(m);
+    assert!(s["state"] == "running" && s["starting"] == true && s["until"] == first, "{s}");
+    assert!(m.ha_free(VM, None, 1).await.is_err());
+    // It ends by itself, so it is not a no. That there is no such node is.
+    m.nodes.pair(crate::nodes::Peer { name: "b".into(), fingerprint: p.b.nodes.fingerprint.clone(), address: None }).unwrap();
+    let (soon, never) = (m.ha_can_move(VM, "b").await, m.ha_can_move(VM, "nobody").await);
+    assert!(soon["yes"] == false && soon["late"] == true && never["yes"] == false && never["late"] == false, "{soon} {never}");
+    let later = guard::now() + 60_000;
+    m.ha_extend(VM, None, 1, later).await.unwrap();
+    while guard::now() < first + 1_000 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!start.is_finished() && state(m)["starting"] == true);
+    pretend(m, None);
+    start.await.unwrap().unwrap();
+    let s = state(m);
+    assert!(s["starting"] == false && s["until"] == later && m.entry(VM).unwrap().ha.has_deadline(), "{s}");
+    m.ha_stop(VM, None, 1).await.unwrap();
+
+    // It can be ended halfway, and then it is off for good.
+    let start = begin(m, &id, 2, guard::now() + 60_000).await;
+    m.ha_stop(VM, None, 2).await.unwrap();
+    assert!(start.await.unwrap().is_err());
+    let s = state(m);
+    assert!(s["state"] == "off" && s["why"] == "ended" && s["note"] == "", "{s}");
+    let start = begin(m, &id, 3, guard::now() + 60_000).await;
+    m.ha_shutdown(VM, None).await.unwrap();
+    assert!(start.await.unwrap().is_err() && state(m)["why"] == "ended");
+
+    // Nobody moves its deadline.
+    let until = guard::now() + 8_000;
+    let start = begin(m, &id, 4, until).await;
+    assert_eq!(said(start.await.unwrap()), LATE);
+    assert!(guard::now() < until + 3_000 && state(m)["why"] == "ended", "{}", state(m));
+
+    // Its drive hangs when it had begun to advance: it is not a failure of the machine.
+    let start = begin(m, &id, 5, guard::now() + 60_000).await;
+    pretend(m, Some(false));
+    assert_eq!(start.await.unwrap().unwrap_err().status, StatusCode::LOCKED);
+    let s = state(m);
+    assert!(s["why"] == "ended" && s["note"].as_str().unwrap().contains("does not answer"), "{s}");
+    pretend(m, None);
+    until_unstuck(m).await;
+}
+
+/// Its protection cannot be taken away while it starts, but as soon as that ends, well or badly.
+#[tokio::test]
+async fn one_that_was_starting_can_be_freed() {
+    let p = Pair::new("bios").await;
+    let (m, id) = (&p.a, p.identity());
+    let start = begin(m, &id, 1, guard::now() + 60_000).await;
+    assert!(said(m.ha_free(VM, None, 1).await.map(drop)).contains(STARTING));
+    pretend(m, None);
+    start.await.unwrap().unwrap();
+    m.ha_free(VM, None, 1).await.unwrap();
+    let (s, e) = (state(m), m.entry(VM).unwrap());
+    assert!(s["state"] == "running" && s["marked"] == false && s["until"].is_null() && !e.ha.has_deadline(), "{s}");
+    m.stop(VM).await.unwrap();
+
+    let start = begin(m, &id, 2, guard::now() + 60_000).await;
+    // SAFETY: no pointers; a QEMU of this test.
+    unsafe { libc::kill(e.runtime().unwrap().pid as i32, libc::SIGKILL) };
+    assert!(start.await.unwrap().is_err());
+    m.ha_free(VM, None, 2).await.unwrap();
+    let s = state(m);
+    assert!(s["state"] == "off" && s["marked"] == false, "{s}");
+    pretend(m, None);
+}
+
+/// Whoever switches it off, or asks its guest to, does not wait for it to start.
+#[tokio::test]
+async fn a_slow_start_is_switched_off_at_once() {
+    let p = Pair::new("bios").await;
+    let (m, id) = (&p.a, p.identity());
+    let e = m.entry(VM).unwrap();
+    let end = async |gently: bool| {
+        until("a QEMU", async || e.runtime().is_some()).await;
+        let (pid, begun) = (e.runtime().unwrap().pid, Instant::now());
+        if gently { m.shutdown(VM).await } else { m.stop(VM).await }.unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(4), "{:?}", begun.elapsed());
+        assert!(e.runtime().is_none() && m.probe(pid).is_none());
+    };
+    pretend(m, Some(true));
+    for gently in [false, true] {
+        let start = tokio::spawn({
+            let m = m.clone();
+            async move { m.start(VM).await }
+        });
+        end(gently).await;
+        assert_eq!(said(start.await.unwrap()), crate::manager::patience::CALLED_OFF);
+    }
+    // Nothing is left of it.
+    pretend(m, None);
+    m.start(VM).await.unwrap();
+    m.stop(VM).await.unwrap();
+
+    pretend(m, Some(true));
+    for (epoch, gently, told) in [(1, false, false), (2, true, false), (3, false, true), (4, true, true)] {
+        let (said, heard) = tokio::sync::oneshot::channel();
+        let start = tokio::spawn({
+            let (m, id) = (m.clone(), id.clone());
+            async move { m.ha_begin(VM, &id, epoch, guard::now() + 60_000, Some(said)).await }
+        });
+        if told {
+            heard.await.unwrap();
+        }
+        end(gently).await;
+        // `oxhive-ha` does not take it for a failure, and leaves it off.
+        start.await.unwrap().unwrap();
+        let s = state(m);
+        assert!(s["state"] == "off" && s["why"] == "asked" && s["note"] == "" && s["epoch"] == epoch, "{s}");
+    }
+    pretend(m, None);
+    m.ha_start(VM, &id, 5, guard::now() + 60_000).await.unwrap();
+}
+
+async fn until_unstuck(m: &Manager) {
+    let e = m.entry(VM).unwrap();
+    until("gone", async || e.ha.stuck.load(Ordering::SeqCst) == 0).await;
+}
+
 #[tokio::test]
 async fn why_it_ended_is_told_apart() {
     let p = Pair::new("bios").await;
@@ -274,9 +531,15 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     assert_eq!(told["yes"], true, "{told}");
 
     // Too early, and with a wrong clock: the lock of QEMU is what is left.
-    let early = p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await;
-    assert!(p.b.entry(VM).is_ok_and(|e| e.runtime().is_none()), "{early:?}");
-    assert!(said(early).to_lowercase().contains("lock"));
+    FAR.lock().unwrap().push(p.b.data.clone());
+    let early = p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap_err();
+    let e = p.b.entry(VM).unwrap();
+    assert!(early.status == StatusCode::LOCKED && e.runtime().is_none(), "{early:?}");
+    // QEMU itself refused, because another one has the disk, and not because its drive does not answer.
+    let log = std::fs::read_to_string(p.b.vm_dir(VM).join("qemu.log")).unwrap();
+    let another = e.ha.locked.lock().unwrap().is_some_and(|(.., another)| another);
+    assert!(is_lock_refused(&log) && another && e.ha.stuck.load(Ordering::SeqCst) == 0, "{early:?}: {log}");
+    assert!(p.a.entry(VM).unwrap().runtime().is_some(), "it was refused for something else");
 
     // Nobody renews: `a` loses it by itself.
     until("ended", async || is_off(&p.a).await).await;
@@ -305,6 +568,110 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     // Without protection nobody else may start it.
     p.a.ha_free(VM, None, 4).await.unwrap();
     until("withdrawn", async || p.b.ha_can_start(VM, &id).await["yes"] == false).await;
+}
+
+/// Nobody can ask a node that died, so its rules are where the others look for the machine.
+#[tokio::test]
+async fn the_rules_of_a_machine_are_known_when_its_node_has_died() {
+    use oxhive_backup::retention::Keep;
+    let p = Pair::new("bios").await;
+    let id = p.identity();
+    let (backups, snapshots) = (OwnRule { keep: Keep::last(9), protect_days: Some(20) }, |h| SnapshotRule { every_hours: Some(h), keep: Keep::last(5) });
+    let own = |m: &Manager| json!([m.own_rules().get(&VM), m.snapshot_rules_view().unwrap()["own"][VM.to_string()]]);
+    p.a.set_own_rule(VM, Some(backups.clone())).unwrap();
+    p.a.start(VM).await.unwrap();
+    p.a.ha_extend(VM, None, 1, guard::now() + 6_000).await.unwrap();
+    // Also what is decided later, while it runs.
+    p.a.set_own_snapshot_rule(VM, Some(snapshots(2))).unwrap();
+    until("ended", async || is_off(&p.a).await).await;
+    p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    assert_eq!(own(&p.b), json!([backups, snapshots(2)]));
+
+    // The first one comes back, and keeps nothing of what is not its own.
+    p.a.check_owner(&p.a.entry(VM).unwrap()).await;
+    assert!(p.a.entry(VM).is_err());
+    for f in ["backup-rules.json", "snapshot-rules.json"] {
+        let v: Value = serde_json::from_slice(&std::fs::read(p.a.data.join(f)).unwrap()).unwrap();
+        assert_eq!(v["machines"], json!({}), "{f}");
+    }
+    // What was changed on the other one is what comes back.
+    p.b.set_own_rule(VM, None).unwrap();
+    p.b.set_own_snapshot_rule(VM, Some(snapshots(3))).unwrap();
+    until("told", async || p.b.entry(VM).unwrap().ha.copied.lock().await.as_ref().is_some_and(|s| s.contains("\"every_hours\":3"))).await;
+    p.b.ha_stop(VM, None, 2).await.unwrap();
+    p.a.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
+    assert_eq!(own(&p.a), json!([null, snapshots(3)]));
+}
+
+/// Two clusters with the same shared location: the higher number is no proof that the other one is gone.
+#[tokio::test]
+async fn another_cluster_waits_until_it_is_seen_that_nobody_runs_it() {
+    let p = Pair::new("bios").await;
+    let id = p.identity();
+    p.a.ha_is_of("old", 10);
+    p.b.ha_is_of("new", 1_000_000);
+    p.a.start(VM).await.unwrap();
+    let running = {
+        let a = p.a.clone();
+        tokio::spawn(async move {
+            loop {
+                a.ha_extend(VM, None, 5, guard::now() + 60_000).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        })
+    };
+    until("shared", async || !p.b.ha_can_start(VM, &id).await["why"].as_str().unwrap().contains("does not see its configuration")).await;
+
+    // While its sign changes, however long it waits. Without this, only the lock of the disk would be left.
+    for _ in 0..20 {
+        let told = p.b.ha_can_start(VM, &id).await;
+        assert!(told["yes"] == false && told["why"].as_str().unwrap().contains("in another cluster"), "{told}");
+        let early = p.b.ha_start(VM, &id, 1_000_001, guard::now() + 60_000).await.unwrap_err();
+        assert!(early.status == StatusCode::LOCKED && early.message.contains("in another cluster"), "{early:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(p.b.entry(VM).is_err(), "it left something of it here");
+
+    // It is gone: the sign stays as it was, and it starts.
+    running.abort();
+    p.a.ha_stop(VM, None, 5).await.unwrap();
+    until("seen that it is gone", async || p.b.ha_can_start(VM, &id).await["yes"] == true).await;
+    p.b.ha_start(VM, &id, 1_000_001, guard::now() + 60_000).await.unwrap();
+
+    // The old one sees the number and the sign of the new one, and does not take it back.
+    let back = said(p.a.ha_start(VM, &id, 6, guard::now() + 60_000).await);
+    assert!(back.contains("another cluster"), "{back}");
+}
+
+/// Of its own cluster it waits for nothing.
+#[tokio::test]
+async fn the_same_cluster_does_not_wait_for_its_own_signs() {
+    let p = Pair::new("bios").await;
+    let id = p.left().await;
+    for m in [&p.a, &p.b] {
+        m.ha_is_of("one", 100);
+    }
+    p.a.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    until("signed", async || std::fs::read_dir(p.root.join("shared/oxhive-machines").join(format!("{VM}-{id}"))).unwrap().flatten().any(|f| f.file_name() == "one.sign")).await;
+    p.a.ha_stop(VM, None, 2).await.unwrap();
+    p.b.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
+}
+
+/// A cluster that begins again with lower numbers says it, and what it has to go above.
+#[tokio::test]
+async fn a_cluster_below_the_numbers_of_another_says_it() {
+    let p = Pair::new("bios").await;
+    p.a.ha_is_of("old", 600);
+    p.a.start(VM).await.unwrap();
+    p.a.ha_extend(VM, None, 500, guard::now() + 60_000).await.unwrap();
+    let id = p.identity();
+    p.a.ha_stop(VM, None, 500).await.unwrap();
+    p.b.ha_is_of("new", 40);
+    until("said", async || p.b.ha_can_start(VM, &id).await["why"].as_str().unwrap().contains("number 500 by another cluster, and this one goes by 40")).await;
+    assert_eq!(p.b.ha_list()["highest"], 500);
+    assert_eq!(p.a.ha_list()["highest"], 0);
+    p.b.ha_is_of("new", 501);
+    until("above", async || p.b.ha_can_start(VM, &id).await["yes"] == true).await;
 }
 
 /// What QEMU says that the processor has, for each thing that Windows looks for.
