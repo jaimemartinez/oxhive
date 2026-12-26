@@ -25,6 +25,24 @@ const each = async step => {
     }
   }
 };
+// Inside a function the same name again is allowed, and the one that was brought is then another thing for all of
+// it: the page opens, and breaks when it is used.
+await each(file => {
+  const text = readFileSync(file, "utf8"), brought = [...text.matchAll(/^import \{([^}]*)\}/gm)].flatMap(m => m[1].split(",").map(n => n.trim().split(" as ").pop()));
+  const given = [...text.matchAll(/(?:^|[;{(])\s*(?:const|let|function)\s+(?:([\w$]+)|[{[]([^=]*)[}\]]\s*=)/gm)].flatMap(m => m[1] ?? m[2].split(",").map(n => n.split(":").pop().trim()));
+  const twice = brought.filter(n => n && given.includes(n));
+  if (twice.length) throw new Error(`has another ${twice.join(", ")} of its own besides the one that it brings`);
+});
+// The other way round: one that another file gives, called here without bringing it. The page opens, and breaks when it gets there.
+const offered = new Set(files.flatMap(f => [...readFileSync(f, "utf8").matchAll(/^export (?:async )?(?:function\*?|const|let|class) ([\w$]+)/gm)].map(m => m[1])));
+await each(file => {
+  const text = readFileSync(file, "utf8").replace(/^\s*(?:\/\/|\/?\*).*$/gm, "");
+  // Not a call: a method, one of something else, what is inside of quotes, and the start of a method.
+  const called = new Set([...text.matchAll(/(?<![\w$.`'"]|function |get )([\w$]+)\((?![^()]*\) \{)/g)].map(m => m[1]));
+  const known = n => new RegExp(`(?:function\\*?|const|let|class)\\s+${n}\\b|import[^;]*\\b${n}\\b|[({,[]\\s*${n}\\s*[,)}\\]=]`).test(text);
+  const lost = [...called].filter(n => offered.has(n) && !known(n));
+  if (lost.length) throw new Error(`calls ${lost.join(", ")} without bringing it`);
+});
 await each(load);
 if (!bad.size) await each(async f => {
   if (load(f).status === "unlinked") await load(f).link((name, from) => load(resolve(from.identifier, "..", name)));
@@ -42,5 +60,5 @@ if (!process.argv[2] && !bad.size) {
   said("who has b.iso", usedBy("b.iso", vms), "mail from its next start, old");
   said("who has c.iso", usedBy("c.iso", vms), "");
 }
-console.log(`${files.length} scripts, ${bad.size} that the browser would refuse`);
+console.log(`${files.length} scripts, ${bad.size} with something wrong`);
 process.exitCode ||= bad.size ? 1 : 0;

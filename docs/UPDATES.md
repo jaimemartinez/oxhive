@@ -29,7 +29,7 @@ root, in `crates/oxhive-update`.
 
 A service that the version before did not have is started by the package itself, unless its unit comes disabled. One that somebody
 stopped or disabled stays so. If the version before comes back, that service is stopped before its file goes, and it counts as new the
-next time. The package writes down in `/var/lib/oxhive-update/new-units` which version did not have each one.
+next time. The same goes for one that another service brings, such as `oxhive-front`, which `oxhive-net` starts. The package writes down in `/var/lib/oxhive-update/new-units` which version did not have each one.
 
 With the first thing that fails, the files of the version before are put back and the modules that had changed
 change back in the same way. If that does not work either, it stops there, says both reasons, and
@@ -45,6 +45,8 @@ last. It is written in `DATA/rollout.json` before each step, so it goes on after
 
 1. All of them are looked at before touching the first: that they answer, that they trust a key and that no other update is under way.
 2. The node gets the package and checks it by itself, as if it had been uploaded there.
+   The versions up to `0.1.0+20261225.203127` fail when another node sends it to them. Update a node that has one of those
+   once on its own page. After that it can be done from here.
 3. With high availability, it is put in [maintenance](HA.md#maintenance) and its machines move away. If something
    cannot be moved, or there would be a risk, it stops: that is for a person to decide. Without high availability, or if it was not
    asked for, its machines go on running there.
@@ -98,6 +100,15 @@ going back, which machines the earlier version would not read. Versions without 
 the page says so. **They do not open their page at all if they meet such a machine**, though the machines go on running;
 it is cured by installing the newer version again.
 
+It also names the [suspended machines](SNAPSHOTS.md) if the earlier version does not know what that is: it would
+start them from their disks, so they have to be resumed first. The same with the [copies of a machine that was
+running](COPIES.md) that still share its disks or pass for it.
+
+The same field has `node:services` if the version gives [services of several machines](FRONT.md). The page says by name
+which ones stop with a version that does not. They are kept, and the networks do not notice.
+
+The page also tells before going back which programs the [firewall of the node](SETUP.md#firewall) closes: a version without that module leaves them open again.
+
 From the first version with that field on, only that machine waits, and it is shown with its reason and what can be
 done. Meanwhile:
 
@@ -118,6 +129,7 @@ Its files are looked at again every few seconds, and once they can be read it co
 | `moves/*.json` | The machine of that migration waits, and the other node gets no answer about it. After repairing it, the server has to be started again. If not even the number of the machine can be known, the server does not start: it could be running on the other node |
 | `leftovers.json` | It is put aside, and disks that were left over have to be deleted by hand |
 | `tasks.jsonl`, `tasks.next`, `tasks.open` | The lines that can be read stay. Numbers go on from the clock, so that none is given twice |
+| `reopened.json` | It starts again empty: the next moves are expected by what is measured just before them |
 | `users.json`, `admin.hash`, passkeys | The server does not start: it would not know who may come in |
 | `server-id.json`, `locations.json`, `shared.json`, `nodes.json`, `node.pem` | The server does not start: it would not know which disks are its own, nor which nodes it trusts |
 

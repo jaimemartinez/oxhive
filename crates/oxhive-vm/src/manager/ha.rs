@@ -5,13 +5,17 @@
 //! (`guard.rs`). The highest *epoch* it was given is kept with the mark, before acting on it, so
 //! an order that arrives late is refused even by another server on the same data folder.
 
+use super::luggage::Brought;
 use super::shared_copy::Found;
 use super::*;
 use crate::audit::{Actor, Audit, Draft, Outcome, actions};
 use crate::guard::{self, Held};
 use crate::tasks::Tasks;
+use axum::http::StatusCode;
 
 /// For who has to wait for something else about the same machine.
+use super::ended::By;
+
 const TURN: Duration = Duration::from_secs(4);
 /// Less than `oxhive-ha` waits for an answer.
 const LOOK: Duration = Duration::from_secs(4);
@@ -49,6 +53,8 @@ pub(super) struct Record {
     pub(super) epoch: u64,
     pub(super) note: String,
     pub(super) why: Off,
+    /// There is proof that it crashed because this node had no memory for it.
+    pub(super) starved: bool,
     /// Being moved to this node of the cluster, known here by that fingerprint.
     pub(super) leaving: Option<(u64, String)>,
     pub(super) moved: Option<Trace>,
@@ -84,9 +90,15 @@ pub(super) struct Mine {
     hint: Mutex<Option<Off>>,
     /// From the order to move it until the migration ends.
     departing: AtomicBool,
+    /// First and last time in a row that another one had its disks open.
+    locked: Mutex<Option<(Instant, Instant)>>,
     /// What its shared copy was made from the last time.
     pub(super) copied: tokio::sync::Mutex<Option<String>>,
 }
+
+const LOCK_LONG: Duration = Duration::from_secs(300);
+/// Two refusals further apart than this are not the same wait.
+const LOCK_GAP: Duration = Duration::from_secs(120);
 
 const PROTECTED: &str = "This machine is protected by high availability, and another node may start it at any moment while it is off here. Remove its protection first";
 const UNKNOWN: &str = "This machine was protected, and it is not known yet whether it still belongs to this node";
@@ -207,6 +219,11 @@ impl Mine {
         }
     }
 
+    /// Its deadline has passed: its guard ends it.
+    pub(super) fn is_late(&self) -> bool {
+        self.until.lock().unwrap().is_some_and(|u| guard::now() + 200 >= u)
+    }
+
     pub(super) fn is_unsure(&self) -> bool {
         !self.is_marked() && self.held.lock().unwrap().is_some()
     }
@@ -236,8 +253,24 @@ impl Entry {
     }
 }
 
+/// QEMU does not open a disk that another one has open. It is the only place that reads its words, and a test
+/// asks a real one for them: if a new version said it otherwise, it would count as a failure.
+fn is_lock_refused(text: &str) -> bool {
+    text.lines().any(|l| l.contains("Failed to get ") && l.contains("\" lock"))
+}
+
+/// The one that it names, if it does.
+fn locked_file(text: &str) -> Option<&str> {
+    text.split_once("Is another process using the image [")?.1.split_once("]?").map(|(file, _)| file)
+}
+
 fn last_line(text: &[u8]) -> String {
     String::from_utf8_lossy(text).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().chars().take(200).collect()
+}
+
+/// It goes in the middle of a sentence.
+fn in_note(by: By) -> String {
+    by.told().trim_end_matches('.').into()
 }
 
 impl Manager {
@@ -309,10 +342,17 @@ impl Manager {
                 // Not off, or it would be started, here or on another node: a person has to look at it.
                 json!({ "state": "moving" })
             } else {
-                json!({ "state": "off", "why": r.why })
+                let mut v = json!({ "state": "off", "why": r.why });
+                // Apart, because an earlier `oxhive-ha` does not read a list with a reason that it does not know.
+                if r.why == Off::Crashed && r.starved {
+                    v["starved"] = json!(true);
+                }
+                v
             };
             (v["id"], v["identity"], v["name"]) = (json!(vm.id), json!(identity), json!(vm.settings.name));
             (v["cpu"], v["memory_mib"]) = (json!(vm.settings.cores), json!(vm.settings.memory_mib));
+            let sure = promises::load(&vm).promise;
+            (v["cpu_guaranteed"], v["memory_guaranteed"]) = (json!(sure.cpu), json!(sure.memory_mib));
             (v["marked"], v["epoch"], v["note"]) = (json!(r.marked), json!(r.epoch), json!(e.unread().map_or(r.note, |u| u.to_string())));
             let marks = vm.disks.iter().filter_map(|d| Some(self.storage.site(Some(&d.place.as_ref()?.location)).ok()?.mark().to_string()));
             v["drives"] = json!(marks.filter(|m| drives.contains_key(m)).collect::<std::collections::BTreeSet<_>>());
@@ -335,14 +375,14 @@ impl Manager {
     }
 
     /// The nodes of the cluster and those paired for migrations are two lists: they are matched by name.
-    fn paired(&self, name: &str) -> Result<crate::nodes::Peer> {
+    pub(super) fn paired(&self, name: &str) -> Result<crate::nodes::Peer> {
         let found = self.nodes.peers().into_iter().find(|p| p.name.eq_ignore_ascii_case(name));
         found.ok_or_else(|| Error::conflict(format!("This node is not paired with one called {name}: pair them, with the same name as in the cluster")))
     }
 
     pub async fn ha_can_move(self: &Arc<Self>, id: u32, to: &str) -> Value {
         let look = async {
-            let v = self.check_migration(id, &self.paired(to)?.fingerprint, None, Some(super::migrate::Disks::Stay)).await?;
+            let v = self.check_trip(id, &self.paired(to)?.fingerprint, None, Some(super::migrate::Disks::Stay), true).await?;
             let reasons: Vec<&str> = v["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             match (reasons.is_empty(), v["live"] == true) {
                 (true, true) => Ok(()),
@@ -372,7 +412,8 @@ impl Manager {
     }
 
     /// A refusal means that it does not run and will not. Anything else, that it is not known.
-    pub async fn ha_start(self: &Arc<Self>, id: u32, identity: &str, epoch: u64, until: u64) -> Result<()> {
+    /// Returns what came with it, if another node had it.
+    pub async fn ha_start(self: &Arc<Self>, id: u32, identity: &str, epoch: u64, until: u64) -> Result<Option<Brought>> {
         if !guard::available() {
             return Err(Error::conflict(guard::MISSING));
         }
@@ -406,10 +447,10 @@ impl Manager {
         if !old.marked && let Some(why) = self.objection_of(identity) {
             return Err(Error::conflict(why));
         }
-        self.ha.save(id, Record { marked: true, epoch, note: String::new(), leaving: None, moved: None, ..old })?;
-        let e = match found {
-            Found::Here(e) => e,
-            Found::Shared(copy) => self.claim(copy, epoch).await.map_err(|e| Error::conflict(e.message))?,
+        self.ha.save(id, Record { marked: true, epoch, note: String::new(), starved: false, leaving: None, moved: None, ..old })?;
+        let (e, brought) = match found {
+            Found::Here(e) => (e, None),
+            Found::Shared(copy) => self.claim(copy, epoch).await.map(|(e, b)| (e, Some(b))).map_err(|e| Error::conflict(e.message))?,
         };
         drop(one);
         let _late = if _op.is_none() { Some(e.op.lock().await) } else { None };
@@ -417,17 +458,52 @@ impl Manager {
         if guard::now() >= until {
             return Err(Error::conflict("Its deadline has already passed"));
         }
-        if let Err(err) = self.bring_up(&e, Some(until)).await {
+        if let Err(err) = self.bring_up(&e, Some(until), Reader::Nobody).await {
             if let Some(rt) = e.runtime() {
                 e.ha.expect(Some(Off::Crashed));
                 self.end_now(&e, rt.pid).await?;
             }
-            self.change_record(&e, |r| (r.note, r.why) = (err.message.clone(), Off::Crashed))?;
-            return Err(Error::conflict(err.message));
+            let err = self.told_apart(&e, err);
+            self.change_record(&e, |r| (r.note, r.why, r.starved) = (err.message.clone(), Off::Crashed, false))?;
+            return Err(err);
         }
+        *e.ha.locked.lock().unwrap() = None;
         self.share_soon(&e);
         self.tell_cards();
-        Ok(())
+        Ok(brought)
+    }
+
+    /// Why it did not start. With `LOCKED`, nothing is wrong with it here, and it may start later.
+    fn told_apart(&self, e: &Entry, err: Error) -> Error {
+        let mut locked = e.ha.locked.lock().unwrap();
+        if !is_lock_refused(&err.message) {
+            *locked = None;
+            return Error::conflict(err.message);
+        }
+        let files = self.disk_files(&e.vm()).unwrap_or_default();
+        let name = locked_file(&err.message).and_then(|f| Path::new(f).file_name());
+        // QEMU may see them by another path.
+        let its = files.iter().filter(|f| f.file_name() == name).collect::<Vec<_>>();
+        let its = if its.is_empty() { files.iter().collect() } else { its };
+        let which = name.map_or("Its disk".into(), |n| format!("Its disk {}", n.to_string_lossy()));
+        let far = its.iter().any(|f| storage::locked_by_others_too(f));
+        #[cfg(all(test, target_os = "linux"))]
+        let far = far || tests::is_far(&self.data);
+        if !far {
+            *locked = None;
+            return Error::conflict(format!("{which} is open in another program of this node"));
+        }
+        let now = Instant::now();
+        let first = locked.filter(|(_, last)| now - *last < LOCK_GAP).map_or(now, |(first, _)| first);
+        *locked = Some((first, now));
+        let message = format!("{which} is locked in its network drive: another program has it open, or a node that failed had it");
+        Error { status: StatusCode::LOCKED, message }
+    }
+
+    /// For longer than a server usually keeps the locks of a node that failed.
+    pub fn is_locked_out(&self, id: u32) -> bool {
+        let since = self.entry(id).ok().filter(|e| e.runtime().is_none()).and_then(|e| *e.ha.locked.lock().unwrap());
+        since.is_some_and(|(first, last)| last - first >= LOCK_LONG && last.elapsed() < LOCK_GAP)
     }
 
     /// The last step of a start: QEMU is there, but its guest has not run a single instruction.
@@ -500,6 +576,7 @@ impl Manager {
         if until.is_none() && e.runtime().is_some() {
             return Err(Error::conflict("It is running"));
         }
+        e.require_awake()?;
         // The other nodes would be told of the place that it is about to leave.
         if e.busy.lock().unwrap().as_ref().is_some_and(|b| b.job == backup::Job::Move) {
             return Err(Error::conflict("A disk of this machine is being moved: it is protected as soon as it ends"));
@@ -511,6 +588,10 @@ impl Manager {
         if let Some(f) = vm.settings.folders.iter().chain(vm.next.iter().filter_map(|n| n.folders.as_ref())).flatten().next() {
             return Err(Error::conflict(format!("It sees the folder {} of this node, which other nodes do not have: take its folders away first", f.name)));
         }
+        e.vm().require_no_devices("Another node could not start it")?;
+        self.require_no_copies(&e.vm())?;
+        e.require_arrived()?;
+        e.require_joined()?;
         let _told = self.announce(&e, epoch).await;
         // What other nodes read has to be right before any of them may use it.
         self.publish(&e, epoch).await.map_err(|e| Error::conflict(e.message))?;
@@ -576,7 +657,7 @@ impl Manager {
             return;
         }
         *e.ha.hidden.lock().unwrap() = None;
-        self.has_ended(e);
+        self.has_ended(e, self.groups().and_then(|g| super::ended::proof(g, e.vm().id)));
     }
 
     /// Whether there was something to end.
@@ -702,6 +783,7 @@ impl Manager {
             if i % 20 == 0
                 && let Some(p) = self.sys.lock().unwrap().process(Pid::from_u32(pid))
             {
+                e.we_end(pid);
                 p.kill();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -743,8 +825,17 @@ impl Manager {
         Ok(r.marked)
     }
 
-    /// Returns once it has begun: the list says how it goes.
+    /// Returns once it has begun: the list says how it goes. If it does not begin there is no task, and whoever
+    /// asked keeps only the last reason.
     pub async fn ha_migrate(self: &Arc<Self>, tasks: &Arc<Tasks>, id: u32, identity: Option<&str>, to: u64, name: &str) -> Result<()> {
+        let begun = self.begin_leaving(tasks, id, identity, to, name).await;
+        if let Err(err) = &begun {
+            eprintln!("Machine {id} does not begin to move to {name}: {}", err.message);
+        }
+        begun
+    }
+
+    async fn begin_leaving(self: &Arc<Self>, tasks: &Arc<Tasks>, id: u32, identity: Option<&str>, to: u64, name: &str) -> Result<()> {
         let _turn = self.ha.turn(id).await?;
         let e = self.entry(id).map_err(|_| Error::conflict("It is not here"))?;
         e.require_identity(identity)?;
@@ -760,8 +851,9 @@ impl Manager {
         e.ha.departing.store(true, Ordering::SeqCst);
         let this = self.clone();
         tasks.spawn("move for maintenance", Some(id), "oxhive", async move {
-            let done = this.migrate(id, Trip { node, limit_mib: None, patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(super::migrate::Disks::Stay) }).await;
-            if let Err(err) = &done {
+            let done = this.migrate(id, Trip { node, limit_mib: None, patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(super::migrate::Disks::Stay), anyway: true, lose: true, risk: false }).await;
+            // It may have left and be off there: then its record is not of this node.
+            if let Err(err) = &done && this.entry(id).is_ok() {
                 let settled = e.require_here().is_ok();
                 let _ = this.change_record(&e, |r| {
                     r.note = err.message.clone();
@@ -828,10 +920,10 @@ impl Manager {
     }
 
     /// Its QEMU is gone: why, as far as it can be known.
-    pub(super) fn has_ended(&self, e: &Entry) {
-        let until = e.ha.until.lock().unwrap().take();
+    pub(super) fn has_ended(&self, e: &Entry, proof: Option<By>) {
+        let late = e.ha.is_late();
+        e.ha.until.lock().unwrap().take();
         let hint = e.ha.hint.lock().unwrap().take();
-        let late = until.is_some_and(|u| guard::now() + 200 >= u);
         let back = e.guest.returning.load(Ordering::SeqCst);
         let why = if back || late { Off::Ended } else { hint.unwrap_or(Off::Crashed) };
         if !e.ha.is_marked() {
@@ -841,8 +933,24 @@ impl Manager {
             self.tell(actions::DEADLINE, e.vm().id, None);
         }
         let log = || last_line(&std::fs::read(self.vm_dir(e.vm().id).join("qemu.log")).unwrap_or_default());
-        let note = if why == Off::Crashed { log() } else { String::new() };
-        if let Err(err) = self.change_record(e, |r| (r.why, r.note) = (why, note)) {
+        let proof = proof.filter(|_| why == Off::Crashed);
+        let note = match proof {
+            Some(by) => in_note(by),
+            None if why == Off::Crashed => log(),
+            None => String::new(),
+        };
+        if let Err(err) = self.change_record(e, |r| (r.why, r.starved, r.note) = (why, proof.is_some_and(By::starved), note)) {
+            eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
+        }
+    }
+
+    /// The proof may come after it was told as a crash. If it runs again, it is too late.
+    pub(super) fn starved_late(&self, e: &Entry, by: By) {
+        let r = self.record_of(e);
+        if !e.ha.is_marked() || e.runtime().is_some() || r.why != Off::Crashed || r.starved {
+            return;
+        }
+        if let Err(err) = self.change_record(e, |r| (r.starved, r.note) = (true, in_note(by))) {
             eprintln!("Warning: machine {}: {}", e.vm().id, err.message);
         }
     }

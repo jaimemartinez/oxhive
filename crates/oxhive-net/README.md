@@ -19,6 +19,8 @@ oxhive-net serve    --node node-a --simulate                   # an imaginary no
 ## Rules
 
 - **Inbound traffic is denied by default**, also between VMs of the same group. Replies pass.
+- The machines of a group have to be in `ports`: `apply` and the rest refuse a file with one that is missing, and say
+  which. Those of the VM manager (`vm-` and a number) are checked by it.
 - `from` is a group or a CIDR. A CIDR covers both outside machines and VMs.
 - Traffic leaving for a physical network is not limited.
 - A VM can only use its own MAC and IPs; if you declare no IPs, any address of the network
@@ -128,7 +130,8 @@ which has no privileges:
 - [Networks between paired nodes](../../docs/NETWORKS.md) do go encrypted, through WireGuard on UDP
   port 14790 (`--nodes-port`). The private key is `nodes.key` in the data folder; it never leaves it.
 - Only these are touched: `oxb-`, `oxv-`, `oxx-` and `oxn-` (groups of cards) interfaces marked `oxhive-net`, `oxw-nodes`,
-  `oxp…` and `oxd-…` for the networks between nodes, `oxr-`, `oxs-`, `oxw-door`, the `oxhive_door` table and the routes of table 14793 for
+  `oxp…` and `oxd-…` for the networks between nodes, `oxf-`, `oxg-`, the `oxhive_front` table and the routes of table 14794 for
+  [services of several machines](../../docs/FRONT.md), `oxr-`, `oxs-`, `oxw-door`, the `oxhive_door` table and the routes of table 14793 for
   [remote access](../../docs/NETWORKS-ACCESS.md) (UDP port 14794, private key `door.key`), the
   `oxhive_net` tables, and the physical interfaces that you declare in a `vlan` network or a group,
   [unless another program keeps them](../../docs/NETWORKS.md#cards-of-the-node).
@@ -141,7 +144,7 @@ which has no privileges:
 
 A network of the node may have the same block as one that the node reaches by itself: it gives the node no address and no route, so
 nothing is cut, and there is a warning that its machines do not reach those computers. The address by which remote access comes in is
-the node's own, so one that is that of its router, its DNS server or itself is refused. A declaration that was already like this only
+the node's own, and so are those of the services of several machines, so one that is that of its router, its DNS server or itself is refused. A declaration that was already like this only
 gets the warning.
 
 ## API
@@ -164,9 +167,11 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 |---|---|
 | `GET /v1/vm/state` | — |
 | `PUT /v1/vm/ports` | `{vms, cards}`, all of them |
+| `PUT /v1/vm/outside` | `{cards}`, those on a bridge that somebody made in the node, of the machines that run or are about to: `{vm, mac, bridge}`. Each one gets an interface joined to it, and those of the rest go away. The bridge is never made, changed nor deleted. With `--uplinks`, it has to be in that list |
 | `GET /v1/vm/shared` | —. Networks between nodes: public key, problems and who is heard |
 | `PUT /v1/vm/shared` | `{networks}`, all of them, with the cards of the other nodes |
 | `GET /v1/vm/door` | —. Remote access: public key, open networks, which cards are reached and when each device was last there |
+| `GET /v1/vm/fronts` | —. [Services of several machines](../../docs/FRONT.md): where each one is and how its machines are |
 | `PUT /v1/vm/door` | `{on, port, range, devices}`, all of them. Whoever is missing is out when it answers |
 | `POST /v1/vm/preview` | `{change}`, without the wrapper |
 | `POST /v1/vm/change` | `{change, accept_risk?, confirm_secs?}` |
@@ -177,7 +182,8 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 - Removing a rule does not cut connections already established.
 - A manual edit of the filter that keeps the number of rules is not detected.
 - Another firewall of the node can stop what crosses it: containers with NAT, remote access and,
-  with `br_netfilter` active, the traffic between the VMs of a network. `GET /v1/vm/state` says so in
+  with `br_netfilter` active, the traffic between the VMs of a network. It can also stop what ends in
+  it: the services of several machines. `GET /v1/vm/state` says so in
   `crossing`, with the lines that let it through, but it is never changed. If one of its rules asks
   something that is not known here, it says that it may. Rules of `iptables-legacy` are only told to
   be there, since the service may not read them.
@@ -203,11 +209,11 @@ The routes of the socket, also here with the token (`{change}` is `{revision, in
 with real traffic need Linux and `sudo`:
 
 ```sh
-sudo apt-get install -y iproute2 nftables
+sudo apt-get install -y iproute2 nftables iputils-ping tcpdump busybox-static qemu-system-x86
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -n" \
-  cargo test -p oxhive-net --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns -- --ignored --test-threads=1
+  cargo test -p oxhive-net --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --test front_netns -- --ignored --test-threads=1
 ```
 
-They work inside `oxhtest-…`, `oxtest-…`, `oxhcard-…`, `oxhsix-…`, `oxhname-…` and `oxhdoor-…` network namespaces and delete them when done. With
-`qemu-system-x86_64` installed, QEMU also opens a tap as an unprivileged user. If the kernel
+They work inside `oxhtest-…`, `oxtest-…`, `oxhcard-…`, `oxhsix-…`, `oxhname-…`, `oxhdoor-…` and `oxhfront-…` network namespaces and delete them when done.
+QEMU opens a tap as an unprivileged user. If the kernel
 lacks `vxlan`, `geneve`, `wireguard` or `nf_conntrack_bridge`, install `linux-modules-extra-$(uname -r)`.

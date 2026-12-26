@@ -89,5 +89,9 @@ Whoever changed group, was closed or was removed in OpenLDAP lost what they had 
 changed group in Samba, after 296. With OpenLDAP stopped, the open sessions ended within the 900 seconds, and the
 administrator with a password here went on getting in.
 
+The page has been tried with both in a real Chrome: setting it up, its check, a rule, a wrong password, the right one,
+and beside them a user of here with a password and a passkey. No password was found in the logs, nor in the
+data folder except the one of the account that reads the directory, which Oxhive needs.
+
 No domain controller with Windows Server has been tried.
 `crates/oxhive-vm/tests/real/directory.py` tries both on a computer that is thrown away afterwards.

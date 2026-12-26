@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches: [main, 'test/**']
+    branches: ['test/**']
   pull_request:
 permissions:
   contents: read
@@ -30,6 +30,8 @@ jobs:
         run: node crates/oxhive-vm/tests/tools/menus.mjs
       - name: No library with a licence that nobody has accepted
         run: packaging/licenses.py check
+      - name: No test passes without having been run
+        run: python3 packaging/ignored.py check
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -46,7 +48,7 @@ jobs:
     name: linux ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables busybox-static iputils-ping fonts-dejavu-core
       - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
       - name: Hardware virtualization, if there is
         run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
@@ -67,6 +69,35 @@ jobs:
           done
       - name: Real network traffic in namespaces
         if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
+        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo build -p oxhive-front --locked && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --test front_netns --locked -- --ignored --test-threads=1
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n env CI=true
+      - name: Machines that the kernel ends for lack of memory
+        if: matrix.name == 'modules'
+        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
+  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: >
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
+          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - name: KVM
+        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
+      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
+      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
+      - name: The guest
+        run: |
+          set -eux
+          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
+          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
+          apt-get download "$name" && dpkg -x "$name"_*.deb .
+          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
+          ls -l "$RUNNER_TEMP/guest.iso"
+      - name: The trial
+        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
+      - name: How much memory it takes
+        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16

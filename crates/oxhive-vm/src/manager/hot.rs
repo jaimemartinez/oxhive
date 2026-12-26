@@ -15,6 +15,7 @@ use crate::model::{Boot, Bus, Card, Seat, check_iso_name};
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
 const OLD: &str = "It was started by an earlier version of Oxhive. Shut it down and start it once, and then this can change while it runs";
 const ARM: &str = "Machines for ARM only change this when they start";
+const ASLEEP: &str = "It is suspended: its hardware changes when it starts from zero";
 const FIXED: &str = "It is where it was before Oxhive could change machines while they run, and it stays there so that its system does not see another machine";
 
 /// What does not agree, for the moment, with the configuration of a running machine.
@@ -46,6 +47,10 @@ impl Hot {
         *self.memory_mib.lock().unwrap() = None;
     }
 
+    pub(super) fn memory_in_use(&self) -> Option<u64> {
+        *self.memory_mib.lock().unwrap()
+    }
+
     pub(super) fn view(&self) -> Value {
         let leaving: Vec<_> = self.leaving.lock().unwrap().keys().cloned().collect();
         let (absent, held) = (self.absent.lock().unwrap().clone(), self.held.load(Ordering::SeqCst));
@@ -55,6 +60,14 @@ impl Hot {
         }
         json!({ "leaving": leaving, "absent": absent, "disc_held": held, "cores": cores, "memory_mib": memory })
     }
+}
+
+/// Memory comes and goes in whole blocks. Linux cannot empty one if something in it cannot be moved,
+/// and often a few are left like that for good: there is nothing to wait for, nor to tell anybody.
+const LEFT_OVER_MIB: u64 = 16;
+
+fn given_enough(asked: u64, given: u64) -> bool {
+    given == asked || given > asked && given - asked <= LEFT_OVER_MIB
 }
 
 enum Step {
@@ -115,8 +128,9 @@ fn memory(mib: u64) -> String {
 }
 
 /// Everything that is not the same, in words. The page that asks before changing and the one that
-/// says what is waiting have it from here. `drive`: whether its disc can be changed.
-fn differences(vm: &Vm, new: &Settings, drive: bool, rt: Option<&Runtime>, absent: &[String]) -> Vec<Change> {
+/// says what is waiting have it from here. `drive`: whether its disc can be changed. `agent`: whether
+/// the one inside answers.
+fn differences(vm: &Vm, new: &Settings, drive: bool, rt: Option<&Runtime>, absent: &[String], agent: bool) -> Vec<Change> {
     let paused = rt.is_some_and(|r| r.status == "paused");
     let (old, mut out, shape) = (&vm.settings, vec![], vm.shape.unwrap_or_default());
     let old_why = self::old(vm);
@@ -129,7 +143,7 @@ fn differences(vm: &Vm, new: &Settings, drive: bool, rt: Option<&Runtime>, absen
             most if new.cores > most => Some(format!("Until it starts again it can have {most} at most")),
             _ => agree(),
         };
-        if why.is_none() && rt.is_some() {
+        if why.is_none() && rt.is_some() && !agent {
             text += " (without the guest agent, they may have to be turned on inside)";
         }
         out.push(Change { text, step: Step::Cores, why });
@@ -140,7 +154,7 @@ fn differences(vm: &Vm, new: &Settings, drive: bool, rt: Option<&Runtime>, absen
             0 => Some("The memory is given when it starts".into()),
             _ if new.memory_mib < shape.memory_mib => Some(format!("It started with {}, and while it runs it cannot have less", memory(shape.memory_mib))),
             more if new.memory_mib > shape.memory_mib + more => Some(format!("Until it starts again it can have {} at most", memory(shape.memory_mib + more))),
-            _ if !(new.memory_mib - shape.memory_mib).is_multiple_of(2) => Some("While it runs, memory is given in pieces of 2 MiB".into()),
+            _ if !(new.memory_mib - shape.memory_mib).is_multiple_of(qemu::MEMORY_BLOCK) => Some("While it runs, memory is given in pieces of 2 MiB".into()),
             _ => agree(),
         };
         out.push(Change { text, step: Step::Memory, why });
@@ -154,7 +168,10 @@ fn differences(vm: &Vm, new: &Settings, drive: bool, rt: Option<&Runtime>, absen
         wait("other startup protection".into(), "It is only used when it starts");
     }
     if old.boot != new.boot {
-        wait(format!("boots first from {}", if new.boot == Boot::Disk { "the disk" } else { "the disc" }), "It is only read when it starts");
+        wait(format!("boots first from {}", match new.boot { Boot::Disk => "the disk", Boot::Cdrom => "the disc", Boot::Device => "the devices of the node that it has" }), "It is only read when it starts");
+    }
+    if old.gives_back() != new.gives_back() {
+        wait((if new.gives_back() { "gives its free memory back to the node" } else { "keeps its free memory" }).into(), "It takes a device that is there from when it starts");
     }
     if old.system != new.system {
         let windows = new.system == crate::model::System::Windows;
@@ -199,7 +216,7 @@ fn differences(vm: &Vm, new: &Settings, drive: bool, rt: Option<&Runtime>, absen
 
 /// What waits for the next start, in words.
 pub(super) fn changes(vm: &Vm) -> Vec<String> {
-    vm.next.as_ref().map(|n| differences(vm, n, true, None, &[]).into_iter().map(|c| c.text).collect()).unwrap_or_default()
+    vm.next.as_ref().map(|n| differences(vm, n, true, None, &[], false).into_iter().map(|c| c.text).collect()).unwrap_or_default()
 }
 
 fn conflict<T>(why: impl Into<String>) -> Result<T> {
@@ -207,7 +224,7 @@ fn conflict<T>(why: impl Into<String>) -> Result<T> {
 }
 
 impl Entry {
-    fn is_on(&self) -> bool {
+    pub(super) fn is_on(&self) -> bool {
         self.runtime().is_some()
     }
 
@@ -238,7 +255,7 @@ impl Entry {
     }
 
     /// Those that were handed for the nodes whose name starts like this, which are closed already.
-    async fn take_files(&self, node: &str) -> Result<()> {
+    pub(super) async fn take_files(&self, node: &str) -> Result<()> {
         if !cfg!(target_os = "linux") {
             return Ok(());
         }
@@ -251,7 +268,7 @@ impl Entry {
     }
 
     /// Names of the devices that have one.
-    async fn devices(&self) -> Result<Vec<String>> {
+    pub(super) async fn devices(&self) -> Result<Vec<String>> {
         let all = self.qmp("qom-list", Some(json!({ "path": "/machine/peripheral" }))).await?;
         Ok(all.as_array().into_iter().flatten().filter_map(|d| d["name"].as_str().map(Into::into)).collect())
     }
@@ -296,7 +313,8 @@ impl Entry {
         let vm = self.vm();
         let drive = vm.settings.iso == new.iso || !self.is_on() || self.disc_drive().await?.is_some();
         let absent = self.hot.absent.lock().unwrap().clone();
-        Ok(differences(&vm, new, drive, self.runtime().as_ref(), &absent))
+        let agent = self.guest_view().is_some_and(|g| g["state"] == "up");
+        Ok(differences(&vm, new, drive, self.runtime().as_ref(), &absent, agent))
     }
 
     /// The CD drive, as QEMU calls it, and what it says of it.
@@ -316,6 +334,13 @@ impl Entry {
         if let Some(g) = self.runtime().and_then(|r| r.folders.first().cloned()) {
             no.push(format!("It sees the folder {} of this node, which stays here: shut it down first. In the other node it does not start until its folders are accepted there or taken away", g.name));
         }
+        no.extend(self.unsettled());
+        no
+    }
+
+    /// Why its settings do not say what its QEMU has now.
+    pub(super) fn unsettled(&self) -> Vec<String> {
+        let mut no = vec![];
         if self.is_on() {
             for of in self.hot.leaving.lock().unwrap().keys() {
                 no.push(format!("Its system was asked to let go of {of} and has not done it yet: wait for it, or restart it"));
@@ -425,6 +450,7 @@ impl Manager {
     /// With `op` held. Afterwards what is written down is what there is.
     pub(super) async fn require_changeable_disks(&self, e: &Entry) -> Result<()> {
         e.require_idle()?;
+        e.require_awake()?;
         self.require_free(e)?;
         e.require_arrived()?;
         self.require_decided(e)?;
@@ -494,6 +520,8 @@ impl Manager {
         if said != "OK" {
             return conflict(format!("QEMU could not open the disk: {said}"));
         }
+        // Before its system can use it.
+        e.pace_disks().await?;
         e.qmp("device_add", Some(qemu::as_command(&qemu::disk_device(vm, i)))).await.map(drop)
     }
 
@@ -512,6 +540,7 @@ impl Manager {
         let _op = self.turn_of(&e).await?;
         self.require_changeable_disks(&e).await?;
         let vm = e.vm();
+        self.require_no_copies(&vm)?;
         let i = vm.position(number)?;
         if e.is_on() {
             if vm.shape.is_none() {
@@ -691,6 +720,7 @@ impl Manager {
         self.require_changeable_disks(&e).await?;
         let mut vm = e.vm();
         let at = vm.detached.iter().position(|d| d.disk.number.map(usize::from) == Some(number)).ok_or_else(|| Error::not_found("That detached disk does not exist"))?;
+        self.require_no_copies(&vm)?;
         let disk = vm.detached.remove(at).disk;
         // Deleted when this ends, and not before nobody has it.
         let spot: Spot = Self::spot(id, number, &disk.place);
@@ -719,6 +749,7 @@ impl Manager {
         let _op = self.turn_of(&e).await?;
         e.require_ours()?;
         e.require_here()?;
+        e.require_awake()?;
         self.require_free(&e)?;
         if e.ha.is_marked() && iso.is_some() {
             return conflict("Other nodes may start this machine, which is protected by high availability, and they would need that disc: remove its protection first");
@@ -797,8 +828,11 @@ impl Manager {
         let vm = e.vm();
         settings.number_cards(&vm.settings.networks);
         vm.seat_cards(&mut settings);
-        let on = e.is_on();
-        let list = e.plan(&settings).await?;
+        let on = e.is_on() || e.is_suspended();
+        let mut list = e.plan(&settings).await?;
+        if e.is_suspended() {
+            list.iter_mut().for_each(|c| c.why = Some(ASLEEP.into()));
+        }
         let list: Vec<_> = list.iter().map(|c| json!({ "text": c.text, "now": !on || c.why.is_none(), "why": c.why.as_ref().filter(|_| on) })).collect();
         Ok(json!({ "running": on, "changes": list }))
     }
@@ -808,6 +842,9 @@ impl Manager {
     pub async fn change(self: &Arc<Self>, id: u32, settings: Settings) -> Result<Option<String>> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
+        if e.is_suspended() {
+            return self.update_held(&e, settings, true).await.map(|_| e.vm().next.map(|_| ASLEEP.into()));
+        }
         if !e.is_on() {
             return self.update_held(&e, settings, false).await.map(|_| None);
         }
@@ -817,7 +854,9 @@ impl Manager {
         let Some(next) = e.vm().next else { return Ok(None) };
         let (mut now, mut later, mut failed) = (vec![], vec![], vec![]);
         for c in e.plan(&next).await? {
-            if c.why.is_some() {
+            let of_card = matches!(c.step, Step::Ports(_) | Step::Rules(_) | Step::Add(_) | Step::Remove(_) | Step::Replace(_));
+            // Whatever is plugged in now would be connected.
+            if c.why.is_some() || of_card && e.cards_are_out() {
                 later.push(c.text);
                 continue;
             }
@@ -830,10 +869,7 @@ impl Manager {
                 Step::Rules(slot) => self.apply_rules(&e, slot, &next).await,
                 Step::Add(slot) => self.add_card(&e, slot, &next).await,
                 Step::Remove(slot) => self.remove_card(&e, slot).await,
-                Step::Replace(slot) => match self.remove_card(&e, slot).await {
-                    Ok(()) => self.add_card(&e, slot, &next).await,
-                    err => err,
-                },
+                Step::Replace(slot) => self.replace_card(&e, slot, &next).await,
             };
             match done {
                 Ok(()) => now.push(c.text),
@@ -873,7 +909,7 @@ impl Manager {
         let mut sys = self.sys.lock().unwrap();
         sys.refresh_memory();
         // Where Linux only promises what it has (2), the room to grow would be taken from the others.
-        let strict = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").is_ok_and(|t| t.trim() == "2");
+        let strict = crate::qemu::strict_memory();
         // Whoever serves the folders has the memory open, and would have to be told of the new one.
         let fixed = strict || s.folders.is_some();
         Some(Shape::with_room(s, cores, if fixed { 0 } else { sys.total_memory() >> 20 }))
@@ -888,7 +924,7 @@ impl Manager {
         if shape.more_mib > 0 {
             let (asked, given) = e.more_memory().await?;
             vm.settings.memory_mib = shape.memory_mib + asked;
-            *e.hot.memory_mib.lock().unwrap() = (asked != given).then_some(shape.memory_mib + given);
+            *e.hot.memory_mib.lock().unwrap() = (!given_enough(asked, given)).then_some(shape.memory_mib + given);
         }
         let changed = old != (vm.settings.cores, vm.settings.memory_mib);
         if changed && vm.next.as_ref() == Some(&vm.settings) {
@@ -945,21 +981,22 @@ impl Manager {
         if to > now {
             let mut sys = self.sys.lock().unwrap();
             sys.refresh_memory();
-            if sys.available_memory() >> 20 < to - now {
+            if crate::process::memory(&sys).1 >> 20 < to - now {
                 return conflict("There is not enough free memory on this node");
             }
             drop(sys);
             self.has_room(&vm, to)?;
+            drop(self.may_grow(&vm, &Vm { settings: Settings { memory_mib: to, ..vm.settings.clone() }, ..vm.clone() })?);
         }
         let ask = async |mib: u64| e.qmp("qom-set", Some(json!({ "path": format!("/machine/peripheral/{}", qemu::MEMORY), "property": "requested-size", "value": mib << 20 }))).await;
         let (wanted, (before, had)) = (to - base, e.more_memory().await?);
         ask(wanted).await?;
         let (asked, mut given) = (Instant::now(), had);
-        while given != wanted && asked.elapsed() < PATIENCE {
+        while !given_enough(wanted, given) && asked.elapsed() < PATIENCE {
             tokio::time::sleep(Duration::from_millis(100)).await;
             given = e.more_memory().await?.1;
         }
-        if given == had && given != wanted {
+        if given == had && !given_enough(wanted, given) {
             // Not even a part: it is as if nobody had asked.
             ask(before).await?;
             return conflict(if to > now {
@@ -969,7 +1006,7 @@ impl Manager {
             });
         }
         vm.settings.memory_mib = to;
-        *e.hot.memory_mib.lock().unwrap() = (given != wanted).then_some(base + given);
+        *e.hot.memory_mib.lock().unwrap() = (!given_enough(wanted, given)).then_some(base + given);
         self.save(e, vm)
     }
 
@@ -1006,7 +1043,7 @@ impl Manager {
         let done = async {
             let _ports = self.plug(&mut vm).await?;
             let card = card_in(&vm.settings, slot).ok_or_else(|| Error::not_found("That card does not exist"))?;
-            e.qmp("netdev_add", Some(qemu::card_net_live(card))).await?;
+            e.qmp("netdev_add", Some(qemu::card_net_live(&vm, card))).await?;
             let plugged = e.qmp("device_add", Some(qemu::as_command(&qemu::card_device(&vm, card)))).await;
             if plugged.is_err() {
                 let _ = e.qmp("netdev_del", Some(json!({ "id": qemu::card_name(card) }))).await;
@@ -1018,6 +1055,17 @@ impl Manager {
             self.save(e, before)?;
         }
         done
+    }
+
+    /// If the new one cannot be, the one that it had comes back: nobody asked for a machine without it.
+    async fn replace_card(&self, e: &Entry, slot: u8, new: &Settings) -> Result<()> {
+        let before = e.vm().settings;
+        self.remove_card(e, slot).await?;
+        let Err(err) = self.add_card(e, slot, new).await else { return Ok(()) };
+        match self.add_card(e, slot, &before).await {
+            Ok(()) => conflict(format!("{}. It goes on as it was", err.message)),
+            Err(back) => conflict(format!("{}. The one that it had could not be put back either: {}", err.message, back.message)),
+        }
     }
 
     async fn apply_rules(&self, e: &Entry, slot: u8, new: &Settings) -> Result<()> {
@@ -1035,6 +1083,8 @@ impl Manager {
     async fn publish_ports(&self, e: &Entry, slot: u8, new: &Settings) -> Result<()> {
         let mut vm = e.vm();
         let wanted: Vec<_> = card_in(new, slot).into_iter().flat_map(|c| if let Network::User { forwards } = &c.network { forwards.clone() } else { vec![] }).collect();
+        let as_it_is = vm.clone();
+        let Some(card) = card_in(&as_it_is.settings, slot) else { return Ok(()) };
         let Some(Network::User { forwards }) = vm.settings.networks.iter_mut().find(|c| c.slot == Some(slot)).map(|c| &mut c.network) else { return Ok(()) };
         let mut done = Ok(());
         for f in forwards.clone().into_iter().filter(|f| !wanted.contains(f)) {
@@ -1050,7 +1100,7 @@ impl Manager {
             }
             done = async {
                 free_port(f.host)?;
-                match e.console(format!("hostfwd_add net{slot} tcp:127.0.0.1:{}-:{}", f.host, f.guest)).await? {
+                match e.console(format!("hostfwd_add net{slot} {}", qemu::forward(&as_it_is, card, &f))).await? {
                     said if said.is_empty() => Ok(()),
                     said => conflict(format!("QEMU did not open port {}: {said}", f.host)),
                 }
