@@ -31,11 +31,6 @@ pub struct Held {
 }
 
 impl Held {
-    /// Whether a system can be in it. The rest is only tried when nothing else starts.
-    pub fn may_start(&self) -> bool {
-        ["Drive", "NVMe drive", "Drive controller"].contains(&self.what.as_str())
-    }
-
     /// To be read inside a sentence.
     pub fn said(&self) -> String {
         format!("{} ({})", self.name, if self.what == "Other" { if self.device.bus == Bus::Pci { "card".into() } else { "USB device".into() } } else { self.what.to_lowercase() })

@@ -65,6 +65,12 @@ impl Manager {
         }
         // Nobody wanted it off: it may go on somewhere else.
         e.ha.expect(Some(ha::Off::Ended));
+        if e.start.call_off() {
+            let _op = e.op.lock().await;
+            if e.runtime().is_none() {
+                return Ok(None);
+            }
+        }
         let ask = async {
             let status = e.qmp("query-status", None).await?["status"].take();
             if status != "running" {

@@ -119,6 +119,8 @@ pub(super) struct Storage {
     cleaning: tokio::sync::Mutex<()>,
     /// What the last periodic look found.
     seen: Mutex<Vec<Value>>,
+    /// Why nothing can be written in the data folder.
+    unwritable: Mutex<Option<String>>,
     /// Where the volumes module is.
     socket: volumes::Socket,
 }
@@ -251,6 +253,8 @@ pub(crate) fn sync_folder(file: &Path) -> std::io::Result<()> {
     // Windows has no such thing; writing out the file also writes out the journal of the drive.
     #[cfg(not(unix))]
     let _ = File::options().write(true).open(file).and_then(|f| f.sync_all());
+    #[cfg(test)]
+    super::migrate::tests::power::folder(file.parent().unwrap_or(Path::new("/")));
     Ok(())
 }
 
@@ -266,6 +270,23 @@ fn direct(file: &Path) -> bool {
         let _ = file;
         false
     }
+}
+
+/// Something that only the drive can answer. The rest may come from memory while the drive hangs, and QEMU says
+/// then that the machine runs. Its errors are for QEMU to tell.
+fn read_past_the_cache(file: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        #[repr(align(4096))]
+        struct Block([u8; 4096]);
+        if let Ok(mut f) = File::options().read(true).custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32).open(file) {
+            let _ = f.read(&mut Block([0; 4096]).0);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
 }
 
 /// Resolves `..` without looking at the disk.
@@ -303,6 +324,15 @@ pub(crate) fn mount_of(mounts: &str, path: &Path) -> Option<(String, String)> {
         }
     }
     best.map(|(_, kind, options)| (kind, options))
+}
+
+/// Whether its locks are kept by a server or by several nodes, and one that fails may leave its own there for a while.
+pub(super) fn locked_by_others_too(path: &Path) -> bool {
+    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| mount_of(&m, path).is_some_and(|(kind, options)| keeps_locks(&kind, &options)))
+}
+
+fn keeps_locks(kind: &str, options: &str) -> bool {
+    ["nfs", "nfs4", "cifs", "smb3", "ceph", "fuse.glusterfs", "ocfs2", "gfs2"].contains(&kind) && !private_locks(kind, options)
 }
 
 /// Locks that stay in this computer: another one would not see them.
@@ -468,6 +498,12 @@ impl Site {
     }
 
     async fn probe(self: &Arc<Self>, server: &str, files: Vec<PathBuf>) -> anyhow::Result<Space> {
+        let (this, server) = (self.clone(), server.to_string());
+        self.ask(move || this.look(&server, &files)).await?
+    }
+
+    /// One question at a time.
+    async fn ask<T: Send + 'static>(&self, question: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
         let silent = || match self.locking.load(Ordering::Relaxed) {
             true => anyhow::anyhow!("{} answers, but its server gives no locks yet. An NFS server that has just started gives none for up to 90 seconds", self.words()),
             false => anyhow::anyhow!("{} does not answer. If it is a network drive, check the connection and the server that shares it", self.words()),
@@ -478,14 +514,13 @@ impl Site {
             tokio::time::timeout(PATIENCE, self.turn.clone().lock_owned()).await.ok()
         };
         let turn = turn.ok_or_else(silent)?;
-        let (this, server) = (self.clone(), server.to_string());
         let seen = aside(PATIENCE, move || {
             let _turn = turn;
-            this.look(&server, &files)
+            question()
         });
         let seen = seen.await;
         self.stuck.store(seen.is_none(), Ordering::Relaxed);
-        seen.ok_or_else(silent)?
+        seen.ok_or_else(silent)
     }
 }
 
@@ -526,6 +561,7 @@ impl Storage {
             leftovers: Mutex::new(leftovers.into_iter().map(|s| (s, 0)).collect()),
             cleaning: Default::default(),
             seen: Default::default(),
+            unwritable: Default::default(),
         })
     }
 
@@ -548,7 +584,7 @@ impl Storage {
     }
 
     /// The location a file is in, by its path alone.
-    fn site_of(&self, file: &Path) -> Arc<Site> {
+    pub(super) fn site_of(&self, file: &Path) -> Arc<Site> {
         let sites = self.sites();
         sites.iter().skip(1).find(|s| file.starts_with(&s.spec.path)).unwrap_or(&sites[0]).clone()
     }
@@ -677,6 +713,12 @@ impl Manager {
             }
         }
         Ok(None)
+    }
+
+    /// Free space beside a file, and whether its location is filling up.
+    pub(super) async fn room_beside(&self, file: &Path) -> Result<(u64, bool)> {
+        let s = self.storage.site_of(file).probe(&self.storage.server, vec![]).await.map_err(|e| Error::conflict(capital(&format!("{e:#}"))))?;
+        Ok((s.free, is_low(&s)))
     }
 
     pub(super) fn words_of(&self, file: &Path) -> String {
@@ -1066,7 +1108,15 @@ impl Manager {
         let mine = |d: &Disk| d.place.as_ref().map(|p| p.location.as_str()) == site.name();
         let disks: Vec<(&Vm, usize, &Disk)> = vms.iter().flat_map(|v| v.every_disk().filter(|(_, d)| mine(d)).map(move |(n, d)| (v, n, d))).collect();
         let files = disks.iter().filter_map(|(v, n, d)| self.file_of(v.id, *n, d).ok()).collect();
-        let seen = site.probe(&self.storage.server, files).await;
+        let mut seen = site.probe(&self.storage.server, files).await;
+        let running: Vec<_> = disks.iter().filter(|(v, ..)| self.entry(v.id).is_ok_and(|e| e.runtime().is_some())).collect();
+        // Only then, so as not to wake up a drive that nobody uses.
+        if seen.is_ok()
+            && let Some(file) = running.first().and_then(|(v, n, d)| self.file_of(v.id, *n, d).ok())
+            && let Err(e) = site.ask(move || read_past_the_cache(&file)).await
+        {
+            seen = Err(e);
+        }
         let promised: u64 = disks.iter().map(|(_, _, d)| d.size_gib << 30).sum();
         let mut machines: Vec<u32> = disks.iter().map(|(v, ..)| v.id).collect();
         machines.dedup();
@@ -1085,7 +1135,13 @@ impl Manager {
         let space = match seen {
             Ok(s) => s,
             Err(e) => {
-                out["problem"] = json!(capital(&format!("{e:#}")));
+                let mut why = capital(&format!("{e:#}"));
+                if site.stuck.load(Ordering::Relaxed) && !running.is_empty() {
+                    let mut names: Vec<_> = running.iter().map(|(v, ..)| format!("{} ({})", v.settings.name, v.id)).collect();
+                    names.dedup();
+                    why += &format!(". These machines have disks there and may be halted, although they say that they run: {}", names.join(", "));
+                }
+                out["problem"] = json!(why);
                 return out;
             }
         };
@@ -1093,8 +1149,11 @@ impl Manager {
         // What the disks could still ask for beyond what there is.
         let short = promised.saturating_sub(written).saturating_sub(space.free);
         let mut warnings = space.notes.clone();
+        if site.name().is_none() && let Some(e) = &*self.storage.unwritable.lock().unwrap() {
+            warnings.push(format!("Nothing can be saved in the data folder: {e}. Until there is space, machines, settings, people and permissions cannot be changed, and what is done is not written in the audit log. The machines that are running go on until they need more disk"));
+        }
         if is_low(&space) {
-            warnings.push(format!("Only {:.1} GiB are free. When it fills up, the machines that write there are paused until there is space", space.free as f64 / (1u64 << 30) as f64));
+            warnings.push(format!("Only {} are free. When it fills up, the machines that write there are paused until there is space", size(space.free)));
             warnings.extend(self.no_room_in(&site.words()));
         }
         for ((v, i, d), _) in disks.iter().zip(&space.files).filter(|(_, f)| f.is_none()) {
@@ -1116,7 +1175,17 @@ impl Manager {
     /// Finishes what could not be finished before, and writes down what is wrong with the locations.
     pub async fn watch_storage(self: Arc<Self>) {
         let mut known: HashMap<String, String> = HashMap::new();
+        let mut trying = None;
         loop {
+            // A drive that hangs has one thread waiting, not one more each minute.
+            let mut one = trying.take().unwrap_or_else(|| {
+                let data = self.data.clone();
+                tokio::task::spawn_blocking(move || try_to_write(&data).err().map(|e| e.to_string()))
+            });
+            match tokio::time::timeout(Duration::from_secs(10), &mut one).await {
+                Ok(r) => *self.storage.unwritable.lock().unwrap() = r.unwrap_or(None),
+                Err(_) => trying = Some(one),
+            }
             for e in self.entries() {
                 // A busy machine takes care of itself.
                 if self.has_disk_move(e.vm().id)
@@ -1161,6 +1230,15 @@ pub(super) fn forget_old_proofs(beside: &Path) {
     }
 }
 
+/// The free space does not say it all: with a pool behind, it may be the pool that is full.
+fn try_to_write(data: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let file = data.join(".room");
+    let done = std::fs::File::create(&file).and_then(|mut f| f.write_all(&[b'x'; 4096]).and_then(|()| f.sync_all()));
+    let _ = std::fs::remove_file(file);
+    done
+}
+
 fn save_leftovers(data: &Path, list: &[(Spot, usize)]) -> anyhow::Result<()> {
     let spots: Vec<&Spot> = list.iter().map(|(s, _)| s).collect();
     write_atomic(&data.join("leftovers.json"), &serde_json::to_vec(&spots)?)
@@ -1172,6 +1250,17 @@ fn is_low(s: &Space) -> bool {
 
 fn enough(s: &Space) -> u64 {
     (s.total / 10).clamp(2 << 30, 50 << 30)
+}
+
+/// As the alerts write it.
+pub(super) fn size(bytes: u64) -> String {
+    let (mut n, mut unit) = (bytes as f64, 0);
+    while n >= 1024.0 && unit < 4 {
+        n /= 1024.0;
+        unit += 1;
+    }
+    let digits = usize::from(unit > 2 && n < 100.0);
+    format!("{n:.digits$} {}", ["B", "KiB", "MiB", "GiB", "TiB"][unit])
 }
 
 pub(super) fn capital(text: &str) -> String {
@@ -1188,8 +1277,9 @@ fn mark(path: &Path, server: &str, data: &Path) -> anyhow::Result<String> {
     let file = path.join(MARK);
     match File::options().write(true).create_new(true).open(&file) {
         Ok(mut f) => {
-            f.write_all(&serde_json::to_vec(&Mark { id: crate::auth::random_hex(12)? })?)?;
-            f.sync_all()?;
+            let id = serde_json::to_vec(&Mark { id: crate::auth::random_hex(12)? })?;
+            // After an error the system would say later that the drive has it.
+            f.write_all(&id).and_then(|_| f.sync_all()).inspect_err(|_| drop(std::fs::remove_file(&file)))?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e).context("nothing can be written in that folder"),
@@ -1297,6 +1387,12 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_node_that_fails_leaves_locks_only_in_what_others_keep() {
+        assert!(keeps_locks("nfs4", "rw,vers=4.2") && keeps_locks("nfs", "rw,vers=3") && keeps_locks("cifs", "rw"));
+        assert!(!keeps_locks("nfs", "rw,vers=3,nolock") && !keeps_locks("ext4", "rw") && !keeps_locks("tmpfs", "rw"));
+    }
+
+    #[test]
     fn understands_the_mounts_of_linux() {
         let text = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
             40 22 0:35 / /mnt/my\\040nas rw shared:2 master:1 - nfs4 host:/x rw,vers=4.2,hard,local_lock=none\n\
@@ -1318,6 +1414,7 @@ pub(super) mod tests {
         assert!(low(9, 100) && !low(11, 100));
         assert!(!low(60, 10_000) && low(40, 10_000), "large drives do not need a tenth free");
         assert!(low(1, 5) && !low(3, 5));
+        assert_eq!([size(407 << 20), size(9 << 30)], ["407 MiB", "9.0 GiB"]);
         assert_eq!(normal(Path::new("/a/b/../c/./d")), Path::new("/a/c/d"));
     }
 
@@ -1505,6 +1602,32 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_hangs_says_which_machines_it_may_halt() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        let id = d.machine("far", &[Some("a")]).await;
+        d.machine("off", &[Some("a")]).await;
+        m.start(id).await.unwrap();
+        assert!(named(&m.storage().await, "a")["problem"].is_null());
+        let site = m.storage.site(Some("a")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (held, ready) = tokio::sync::oneshot::channel();
+        let stuck = std::thread::spawn(move || {
+            let _stall = site.stall.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = rx.recv();
+        });
+        ready.await.unwrap();
+        let why = named(&m.storage().await, "a")["problem"].as_str().unwrap().to_string();
+        assert!(why.contains("does not answer") && why.contains(&format!("far ({id})")) && !why.contains("off ("), "{why}");
+        tx.send(()).unwrap();
+        stuck.join().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(named(&m.storage().await, "a")["problem"].is_null());
+        m.stop(id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn does_not_start_without_all_its_disks() {
         let d = Drives::new().await;
         let m = &d.lab.0;
@@ -1604,7 +1727,7 @@ pub(super) mod tests {
         };
         let same = async |a: u32, b: u32| {
             let file = |id: u32| m.disk_file(&m.entry(id).unwrap().vm(), 0).unwrap();
-            qemu::img(&m.tools, ["compare".as_ref(), file(a).as_os_str(), file(b).as_os_str()]).await.unwrap();
+            qemu::img(&m.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), file(a).as_os_str(), file(b).as_os_str()]).await.unwrap();
         };
         m.start(id).await.unwrap();
         io(id, "write -P 1 0 4M").await;

@@ -310,6 +310,11 @@ impl Manager {
         if !no.is_empty() {
             return Err(Error::conflict(format!("It cannot return to the memory of that snapshot: {}. It can return to its disks, shutting it down first", no.join(". "))));
         }
+        // Its place as it will be, with what it has now if it runs: once its disks are back it is late to refuse it.
+        let after = Vm { settings: m.vm.settings.with_labels_of(&e.vm().settings), ..e.vm() };
+        let (had, will) = (promises::load(&e.vm()), promises::load(&after));
+        let same = e.runtime().is_some() && will.memory_mib <= had.memory_mib && will.promise.cpu <= had.promise.cpu && will.promise.memory_mib <= had.promise.memory_mib;
+        let _place = self.take_place(&after, if same { Reader::Nobody } else { Reader::Anybody })?;
         // What it has now goes, so what it gets instead is read whole before. It goes on running meanwhile:
         // reading it only once would end it before knowing whether it can return.
         let (ran, begun) = (e.runtime().is_some(), Instant::now());
@@ -322,7 +327,7 @@ impl Manager {
         e.guest.returning.store(false, Ordering::SeqCst);
         self.finish_return(&e).await?;
         let back = off.elapsed();
-        self.bring_up(&e, None).await?;
+        self.bring_up(&e, None, Reader::Nobody).await?;
         let off = e.went_on().unwrap_or_else(Instant::now).duration_since(off);
         let s = |d: Duration| format!("{:.1} s", d.as_secs_f64());
         let parts = format!("{} for its disks and {} to load its memory", s(back), s(off.saturating_sub(back)));
@@ -417,7 +422,7 @@ mod tests {
     async fn in_snapshot(m: &Manager, name: &str) -> u32 {
         let (disk, raw) = (disk_path(&m.vm_dir(100), 0), m.data.join("look.raw"));
         let which = format!("snapshot.name={name}");
-        qemu::img(&m.tools, ["convert".as_ref(), "-U".as_ref(), "-l".as_ref(), which.as_ref(), "-O".as_ref(), "raw".as_ref(), disk.as_os_str(), raw.as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-U".as_ref(), "-l".as_ref(), which.as_ref(), "-O".as_ref(), "raw".as_ref(), disk.as_os_str(), raw.as_os_str()]).await.unwrap();
         super::super::tests::second_sector(&raw)
     }
 
@@ -475,7 +480,7 @@ mod tests {
         assert!(!second.entry(100).unwrap().is_suspended() && !second.memory_dir(100).exists());
         assert_eq!(on_disk(&second).await, then);
         let raw = second.data.join("one.raw");
-        qemu::img(&second.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), disk_path(&second.vm_dir(100), 1).as_os_str(), raw.as_os_str()]).await.unwrap();
+        qemu::img(&second.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), disk_path(&second.vm_dir(100), 1).as_os_str(), raw.as_os_str()]).await.unwrap();
         assert_eq!(std::fs::read(&raw).unwrap()[..1 << 20], vec![3; 1 << 20]);
         std::fs::remove_file(raw).unwrap();
         second.snapshot_delete(100, "one").await.unwrap();
@@ -585,6 +590,32 @@ mod tests {
             let look = as_whoever(who(Role::Administrator), m.memory_check(100)).await.unwrap()["snapshots"]["s"].clone();
             assert!(look["brings"].to_string().contains(words.trim_end_matches(',')) && !look["reasons"].to_string().contains("taken away"), "{look}");
         }
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_place_for_it_nothing_is_touched() {
+        let lab = counting().await;
+        let m = &lab.0;
+        let mut s = m.entry(100).unwrap().vm().settings;
+        s.resources = Some(crate::resources::Resources { cpu_guaranteed: Some(50), ..Default::default() });
+        m.update(100, s, false).await.unwrap();
+        m.start(100).await.unwrap();
+        counts(m, 5).await;
+        m.snapshot_with_memory(100, "one").await.unwrap();
+        // What it already had goes on being its own, however full the node is.
+        m.pretend_starting(900, m.room().cpu);
+        m.snapshot_return(100, "one").await.unwrap();
+        goes_on(m, count(m).await).await;
+        m.stop(100).await.unwrap();
+        let before = on_disk(m).await;
+        let said = m.snapshot_return(100, "one").await.unwrap_err().message;
+        assert!(said.contains("leaves no place"), "{said}");
+        let e = m.entry(100).unwrap();
+        assert!(e.runtime().is_none() && !e.is_suspended() && on_disk(m).await == before);
+        m.pretend_starting(900, 0);
+        m.snapshot_return(100, "one").await.unwrap();
+        goes_on(m, count(m).await).await;
         lab.end().await;
     }
 

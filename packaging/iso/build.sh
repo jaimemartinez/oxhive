@@ -77,7 +77,7 @@ packages=(
     iproute2 nftables iputils-ping openssh-server ca-certificates openssl
     kbd console-setup keyboard-configuration whiptail python3 less nano pciutils apparmor
     adduser init-system-helpers debconf debian-archive-keyring ucf gettext-base
-    qemu-system-x86 qemu-utils ovmf swtpm smartmontools
+    qemu-system-x86 qemu-utils ovmf swtpm smartmontools tzdata
     "${firmware[@]}"
 )
 mmdebstrap --mode=root --variant=apt --include="$(IFS=,; echo "${packages[*]}")" \

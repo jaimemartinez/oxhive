@@ -142,6 +142,8 @@ impl Manager {
             Some("Folders of the node are not available yet in machines for ARM (aarch64)".into())
         } else if e.ha.is_marked() {
             Some("This machine is protected by high availability, and in another node it would not have its folders: remove its protection first".into())
+        } else if e.is_apart() {
+            Some("This copy is not connected to its networks yet, because it may be taken for the original: connect it first".into())
         } else if vm.isolated.is_some() {
             Some("This machine is isolated until somebody decides that it can be connected: do that first".into())
         } else {

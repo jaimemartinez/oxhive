@@ -1,3 +1,8 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use oxhive_vm::{api, audit::{self, Audit, Limits}, audit_api, auth, confine, manager::{self, Manager, Places}, modules::Modules, networks::Net, qemu::{self, Tools}, tasks::Tasks, tls};
@@ -163,7 +168,7 @@ enum Cmd {
     HashPassword,
     /// Takes the limits off the disks of a machine when standard input closes
     #[command(hide = true)]
-    ReleaseDisks { qmp: String },
+    ReleaseDisks { of: String },
     /// Write what this version understands in the configuration of a machine, for its package
     #[command(hide = true)]
     Understands,
@@ -222,8 +227,10 @@ fn lock(data: &Path) -> std::io::Result<std::fs::File> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
     f.try_lock()?;
-    f.set_len(0)?;
-    write!(f, "{}", std::process::id())?;
+    // With the drive full it cannot be written, and the lock is just as good.
+    if let Err(e) = f.set_len(0).and_then(|()| write!(f, "{}", std::process::id())) {
+        eprintln!("Warning: the number of this process could not be noted: {e}");
+    }
     Ok(f)
 }
 
@@ -284,19 +291,20 @@ async fn node_is_leaving() -> bool {
 
 #[tokio::main]
 async fn serve(cli: Cli) -> Result<()> {
-    if let Cmd::ReleaseDisks { qmp } = &cli.command {
-        return manager::stand_guard(qmp).await;
+    use std::io::Write;
+    if let Cmd::ReleaseDisks { of } = &cli.command {
+        return manager::stand_guard(of).await;
     }
     // They need no data folder.
     if let Cmd::Understands = cli.command {
-        println!("{}", manager::unread::understood().into_iter().collect::<Vec<_>>().join(" "));
+        writeln!(std::io::stdout(), "{}", manager::unread::understood().into_iter().collect::<Vec<_>>().join(" "))?;
         return Ok(());
     }
     if let Cmd::HashPassword = cli.command {
         eprintln!("Password (it will be visible as you type):");
         let mut p = String::new();
         std::io::stdin().read_line(&mut p)?;
-        println!("{}", auth::hash_password(p.trim_end_matches(['\r', '\n'])).map_err(|e| anyhow::anyhow!(e.message))?);
+        writeln!(std::io::stdout(), "{}", auth::hash_password(p.trim_end_matches(['\r', '\n'])).map_err(|e| anyhow::anyhow!(e.message))?)?;
         return Ok(());
     }
     let data = match cli.data {
@@ -351,7 +359,10 @@ async fn serve(cli: Cli) -> Result<()> {
             tls::check_plain(listen, plain_http_behind_proxy)?;
             let authority = https_acme.map(|a| tls::acme::Authority::new(&a, https_acme_agree, https_acme_mail, https_acme_ca.as_deref(), https_acme_http, &https_name)).transpose()?;
             // Two servers on the same disks would corrupt them.
-            let lock = lock_soon(&data).await.context("another Oxhive is already using this data folder")?;
+            let lock = lock_soon(&data).await.map_err(|e| match e.kind() {
+                std::io::ErrorKind::WouldBlock => anyhow::anyhow!("another Oxhive is already using this data folder"),
+                _ => anyhow::Error::from(e).context(format!("cannot lock {}", data.join("lock").display())),
+            })?;
             #[cfg(target_os = "linux")]
             if supervised {
                 match oxhive_vm::kept::keep_program() {
@@ -362,6 +373,7 @@ async fn serve(cli: Cli) -> Result<()> {
 
             let tools = Tools { confine: confinement, ..Tools::find(qemu_dir.as_deref())? };
             let (auth, generated) = auth::Auth::load(&data)?;
+            let auth = Arc::new(auth);
             let full = |p: Option<PathBuf>| p.map(std::path::absolute).transpose();
             let backups = Places {
                 first: full(backup_dir)?.unwrap_or_else(|| data.join("backups")),
@@ -385,6 +397,8 @@ async fn serve(cli: Cli) -> Result<()> {
             audit.limit(Limits { total: audit_mib << 20, days: audit_days });
             audit_api::know_names(&audit, &manager);
             manager.use_audit(audit.clone());
+            manager.use_people(&auth);
+            manager.tell_identities(&tasks);
             manager.use_tasks(tasks.clone());
             let started = audit::Draft::new("server.start", audit::Actor::System).field("version", env!("CARGO_PKG_VERSION"));
             audit.event(started, audit::Outcome::Ok).await;
@@ -398,6 +412,7 @@ async fn serve(cli: Cli) -> Result<()> {
             manager.share_node();
             tokio::spawn(manager.clone().follow_shares());
             tokio::spawn(manager.clone().follow_ends());
+            tokio::spawn(manager.clone().follow_memory());
             tokio::spawn(manager.clone().follow_boxes(tasks.clone()));
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             tokio::spawn(manager.clone().schedule_snapshots(tasks.clone()));
@@ -420,10 +435,10 @@ async fn serve(cli: Cli) -> Result<()> {
                 println!("Write it down: it will not be shown again. Change it in \"My account\".");
             }
             let modules = Modules { cluster_dir: cluster_dir.unwrap_or_else(|| data.join("cluster")), supervisor };
-            let auth = Arc::new(auth);
             tokio::spawn(auth.clone().follow_directory(audit.clone()));
             let parts = api::App { manager: manager.clone(), tasks: tasks.clone(), auth, modules: Arc::new(modules) };
             tokio::spawn(oxhive_vm::vpn_api::keep(parts.clone()));
+            tokio::spawn(oxhive_vm::actions_api::keep(parts.clone()));
             let app = api::router(parts.clone());
             let secure = https.map(|addr| {
                 let mut names = https_name;

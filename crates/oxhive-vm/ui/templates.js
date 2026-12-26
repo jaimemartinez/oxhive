@@ -2,6 +2,7 @@
 
 import { api, ask, attempt, btn, bytes, fail, field, h, icon, openDialog, pct, run, select } from "./lib.js";
 import { PROCESSORS, armNotice, fitTo, readArch } from "./arm.js";
+import { copyRunning } from "./copies.js";
 import { copyNote } from "./security.js";
 import { comesProtected } from "./looks.js";
 import { copiedField, locationField, readCopied, readLocation, readyStorage } from "./storage.js";
@@ -97,10 +98,12 @@ const setTemplate = (vm, active) => run(`${vm.url}/template`, { method: "PUT", b
 
 /** Actions for the menu of a machine; the ones that do not apply are left out. */
 export function templateActions(vm) {
-  const busy = vm.status !== "stopped" ? "Shut it down first" : vm.backup ? "Wait for its backup" : vm.clone ? "Wait for its copy" : vm.disk_move && "Wait until its disk is moved";
+  const live = vm.status !== "stopped", pending = vm.backup ? "Wait for its backup" : vm.clone ? "Wait for its copy" : vm.disk_move && "Wait until its disk is moved";
+  const busy = live ? "Shut it down first" : pending;
   const node = !everywhere("administrator", "vm-clone") && "It makes another machine, and you cannot create any";
   return {
     clone: vm.clone ? { label: "Cancel copy", icon: "stop", run: () => attempt(api(`${vm.url}/clone/cancel`, { method: "POST" })) }
+      : live ? { label: "Copy it as it is now…", icon: "vm", why: node || (vm.sharing ? "It shares its disks with another" : vm.arriving ? "Its own disks are not here yet" : vm.apart && !vm.apart.joined ? "It still has to be another machine" : vm.protected ? "Remove its protection by high availability first" : !vm.disks.length ? "It has no disks" : pending), run: () => attempt(copyRunning(vm)) }
       : { label: vm.template ? "Full copy…" : "Copy…", icon: "vm", why: busy || node, run: () => attempt(copy(vm, false)) },
     ...(vm.template && { linked: { label: "New machine…", icon: "plus", why: busy || node, run: () => attempt(copy(vm, true)) } }),
     template: vm.template ? { label: "Turn back into machine", icon: "reset", why: busy, run: () => attempt(setTemplate(vm, false)) }
@@ -118,6 +121,7 @@ export function guestLines(vm, links, nameOf) {
   return [
     ...(links?.template != null ? [["Linked to", link(links.template)]] : []),
     ...(links?.machines.length ? [["Linked machines", links.machines.flatMap((id, i) => [i ? ", " : "", link(id)])]] : []),
+    ...(links?.copies?.length ? [["Copies on its disks", links.copies.flatMap((id, i) => [i ? ", " : "", link(id)])]] : []),
     ...(g ? [["Host name", g.hostname], ["User", g.user], ["Guest address", g.network.mode === "static" ? g.network.address : "DHCP"],
       ...(g.follows_cards === false && vm.settings.networks.length > 1 ? [["Other network cards", h("span", { class: "muted" }, "Not set up by Oxhive. Saving the initial configuration again does it, and the system configures itself as if it were new")]] : [])] : []),
   ];

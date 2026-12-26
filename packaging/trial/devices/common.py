@@ -46,11 +46,6 @@ def disk(serial):
     return "/dev/" + os.path.basename(l[0]) if l else None
 
 
-def wrote(how, *names, seconds=180):
-    """Whether what started from one of those drives wrote in it. It is seen from outside, in the image."""
-    return wait(lambda: next((n for n in names if os.path.exists(f"{ASK}/{how}-{n}")), None), seconds)
-
-
 def sh(*a):
     return subprocess.run(a, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()
 
@@ -69,9 +64,9 @@ class Api:
         except OSError:
             return False
 
-    def call(self, method, path, body=None, raw=None):
+    def call(self, method, path, body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
-        c.request(method, "/api" + path, raw if body is None else json.dumps(body), {"x-oxhive": "1", "content-type": "application/json" if raw is None else "application/octet-stream"} | ({"cookie": self.cookie} if self.cookie else {}))
+        c.request(method, "/api" + path, None if body is None else json.dumps(body), {"x-oxhive": "1", "content-type": "application/json"} | ({"cookie": self.cookie} if self.cookie else {}))
         r = c.getresponse()
         text = r.read().decode()
         if r.getheader("set-cookie"):

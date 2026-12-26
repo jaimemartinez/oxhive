@@ -118,8 +118,9 @@ inside, a drive that is pulled out and connected again is not seen until Oxhive 
 Storage locations on other drives need `ReadWritePaths` too, in the same way
 (`ReadWritePaths=-/mnt/disks`), so that the machines on other drives start even if that one is missing.
 
-**Cards connected to a bridge do not work with this unit**: QEMU needs for that a helper
-that runs as root, and the unit forbids it. NAT and published ports do work.
+Cards connected to a bridge that you made in the node need `oxhive-net`, which makes their interface: this unit
+has no permission over the network. It only joins to a bridge that is there, and leaves it as it was. The helper of
+QEMU (`qemu-bridge-helper`) and `/etc/qemu/bridge.conf` are not used.
 
 Machines are also confined from each other, with nothing to set up: see
 [CONFINEMENT.md](https://github.com/jaimemartinez/oxhive/blob/main/docs/CONFINEMENT.md). To refuse to
@@ -130,7 +131,11 @@ start them without full confinement, add `"--confinement", "required"` to the ar
 `oxhive-net` does need to change the network of the node, so it has its own unit,
 `oxhive-net.service`, which runs as root with only `CAP_NET_ADMIN`. It is **not enabled**: a node
 with only NAT does not need it. To use its networks: `sudo apt install nftables` and
-`sudo systemctl enable --now oxhive-net`.
+`sudo systemctl enable --now oxhive-net`. Without that package systemd skips it, and the page of networks says so.
+
+It starts `oxhive-front.service` with it, which shares the connections to the
+[services of several machines](../docs/FRONT.md). It has a user that only exists while it runs, and may
+only listen at the first 1024 ports.
 
 [Networks between nodes](../docs/NETWORKS.md) use UDP port 14790, which has to be open between them.
 To change it, the same on every node, add `--nodes-port`. The kernel loads `wireguard` and `geneve` by
@@ -198,7 +203,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service oxhive-devices.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-front.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service oxhive-devices.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

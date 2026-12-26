@@ -1,9 +1,15 @@
 //! Oxhive supervisor: one process per module and an independent watcher for each.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "shared/say.rs"]
+mod say;
+
 pub mod backoff;
 pub mod config;
 pub mod http;
 pub mod logs;
+pub mod progress;
 pub mod supervisor;
 
 /// Writes a notice to stderr. Unlike `eprintln!`, it does not panic if stderr is closed.

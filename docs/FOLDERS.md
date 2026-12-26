@@ -17,6 +17,16 @@ Then they are chosen on the page of each machine, *Folders of the node*. Each on
 file and the page say that it can be written. Inside a Linux, `mount -t virtiofs NAME /mnt`. Windows needs WinFsp and the
 VirtIO-FS service of the VirtIO drivers; that has not been tried.
 
+For a Linux to mount it each time that it starts, in its `/etc/fstab`:
+
+```
+NAME /mnt virtiofs nofail 0 0
+```
+
+With `nofail` it also starts where the folder is not there, as in a copy or a restored machine that comes without any.
+Without it, a system with systemd stops at boot and waits for somebody at its screen. When the folder is not there, what is written in `/mnt` ends
+in the disk of the guest: a service that needs the folder says so with `RequiresMountsFor=/mnt`, and does not start without it.
+
 ## Who may do it
 
 It takes a permission over the whole node, *Share folders of the node with machines*, because what is in them is of the node
@@ -25,7 +35,8 @@ and whoever has the machine reads it. Whoever can only configure the machine nei
 What is accepted is accepted for one machine in one node, and it is written apart from its settings, in
 `folders.json`. A copy, a restored backup or a machine that arrives from another node wants the same names,
 where they may be other folders with other things. So it does not start until somebody with the permission saves which ones it
-may see. An isolated machine, one that is run straight from a backup and one that another site takes over come without any.
+may see. A copy of a running machine, an isolated machine, one that is run straight from a backup and one that another
+site takes over come without any.
 
 ## What is lost
 

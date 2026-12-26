@@ -50,6 +50,13 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
         [ -d /var/lib/oxhive-update ] || install -d -m 0700 /var/lib/oxhive-update
         echo "$unit $2" >>/var/lib/oxhive-update/new-units
     done
+    # oxhive-net brings this one, so nobody enables it and it is not started here. But it leaves in the same way, and the line
+    # is also what says that it was already there.
+    if ! grep -qs "^oxhive-front.service " /var/lib/oxhive-update/new-units; then
+        new="$new " # Something to sync, and nothing to start.
+        [ -d /var/lib/oxhive-update ] || install -d -m 0700 /var/lib/oxhive-update
+        echo "oxhive-front.service ${2:-0}" >>/var/lib/oxhive-update/new-units
+    fi
     [ -z "$new" ] || sync /var/lib/oxhive-update/new-units /var/lib/oxhive-update
     for unit in oxhive.service oxhive-machines.service oxhive-node.service oxhive-devices.socket oxhive-shares.service oxhive-update.service; do
         deb-systemd-helper unmask "$unit" >/dev/null || true
@@ -65,6 +72,10 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
     deb-systemd-helper update-state oxhive-folders.service >/dev/null || true
     if [ -d /run/systemd/system ]; then
         systemctl --system daemon-reload >/dev/null || true
+        # The older version did not come in the end, and prerm had already stopped it.
+        if [ "$1" = abort-upgrade ] && systemctl is-active --quiet oxhive-net.service; then
+            begin oxhive-front.service >/dev/null || true
+        fi
         # oxhive-update restarts them itself, one by one, and looks at how each one goes. But it only knows those that
         # were running, so one that is new is started here. One that was stopped stays stopped.
         if [ -n "$OXHIVE_GUIDED_UPDATE" ]; then
@@ -105,6 +116,10 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
                     deb-systemd-invoke restart "$unit" >/dev/null || true
                 fi
             done
+            # This one changes without cutting what is open.
+            if systemctl is-active --quiet oxhive-front.service; then
+                systemctl reload oxhive-front.service >/dev/null 2>&1 || deb-systemd-invoke restart oxhive-front.service >/dev/null || true
+            fi
         fi
     fi
 fi

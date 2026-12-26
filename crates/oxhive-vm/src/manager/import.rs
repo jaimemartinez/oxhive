@@ -578,6 +578,7 @@ impl Manager {
         }
         settings.validate()?;
         self.check_security(&settings)?;
+        settings.settle_give_back(None, self.without_returns().is_empty())?;
         Ok(settings)
     }
 
@@ -764,6 +765,7 @@ mod tests {
             let vm = lab.0.0.entry(id).unwrap().vm();
             assert_eq!((vm.settings.name.as_str(), &vm.disks[0]), (name.rsplit_once('.').unwrap().0, &Disk { size_gib: 1, bus: Bus::Sata, ..Default::default() }));
             assert!(!path.exists(), "the upload is no longer needed");
+            assert_eq!(vm.settings.gives_back(), cfg!(target_os = "linux"), "as any other new one");
             lab.0.0.delete(id).await.unwrap();
         }
     }
@@ -783,7 +785,13 @@ mod tests {
         assert_eq!((s.name.as_str(), s.cores, s.memory_mib, s.firmware), ("Old-server--2-", 1, 512, Firmware::Uefi));
         assert_eq!(vm.disks.iter().map(|d| d.size_gib).collect::<Vec<_>>(), [1, 2], "in the order of the machine, not of the list");
         lab.0.0.start(id).await.unwrap();
+        assert_eq!(lab.0.0.entry(id).unwrap().qmp("query-balloon", None).await.is_ok(), cfg!(target_os = "linux"));
         lab.0.0.stop(id).await.unwrap();
+        // One that could not be moved running to a node with an earlier version is made without it.
+        lab.0.0.nodes.pair(crate::nodes::Peer { name: "older".into(), fingerprint: "a".repeat(64), address: None }).unwrap();
+        std::fs::write(lab.upload("again.ova"), &ova).unwrap();
+        let id = lab.import("again.ova", json!({ "name": "again" })).await.unwrap();
+        assert!(!lab.0.0.entry(id).unwrap().vm().settings.gives_back());
 
         let ovf = |from: &str, to: &str| {
             assert!(OVF.contains(from), "{from}");

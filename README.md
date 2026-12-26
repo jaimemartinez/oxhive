@@ -156,7 +156,7 @@ To encrypt existing backups, give a new folder: the page offers to bring the pre
 
 Virtual networks need [`oxhive-net`](crates/oxhive-net/README.md) running as root, with the user
 that runs `oxhive-vm`: `oxhive-net serve --node NAME --restore --vm-user USER`. Without it, the
-machines on NAT or on a bridge work all the same.
+machines on NAT work all the same.
 
 ## Development
 

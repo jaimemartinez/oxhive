@@ -46,14 +46,6 @@ another card is added. If one is moved to another slot, it has to be given again
   again without anybody asking. It is looked at every two seconds. For its system it is a device that was
   unplugged: what was not written is lost, as in any computer.
 
-## Starting from one
-
-A machine can start from a drive that it was given, by USB or NVMe, with UEFI and with a legacy BIOS. It is tried after its disks and
-the disc in its drive, so an installer in a USB drive starts while the disk is empty, and what it installed starts afterwards. To start
-from it with a system in the disk, choose *A device of the node* in *Boot first from*, in the settings of the machine. Its page says
-what is tried, in its order. Only what can hold a system goes first: USB drives, NVMe drives and drive controllers. A network card is always
-tried the last, because it takes a while. An older version of Oxhive does not know that choice, and starts the machine from its disk.
-
 ## What is refused
 
 `oxhive-devices` looks at each one just before taking it, and does not give:
@@ -63,7 +55,7 @@ tried the last, because it takes a while. An older version of Oxhive does not kn
 - The console of the node.
 - A serial port, a camera or a disk that a program of the node has open, with the name of the program.
 - One that another program uses through `libusb`, such as that of a UPS.
-- One that another machine has.
+- One that another machine has. While the files of a machine cannot be read in such a way that it is not known which it has, none is given to any other.
 - Hubs. What is plugged in them is given one by one.
 
 A keyboard or a mouse is given, but it says that whoever sits at the node will not be able to use it there.
@@ -185,4 +177,4 @@ hands it over open, and the VM manager hands it over to QEMU. This is for USB; c
 - The memory of a card itself (ROM) cannot be replaced by a file, and the graphics inside Intel processors have no special treatment.
 - `oxhive-devices` does not divide cards (SR-IOV), nor gives parts of a graphics card (vGPU).
 - **It has not been tried with real devices.** USB, with a drive and a keyboard emulated by QEMU in a test node. Cards, with an
-  emulated network card of two functions and an emulated NVMe drive behind an emulated IOMMU (`packaging/trial/devices`). **No graphics card has been tried.**
+  emulated network card of two functions and an emulated NVMe drive behind an emulated IOMMU. **No graphics card has been tried.**

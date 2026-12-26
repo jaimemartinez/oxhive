@@ -66,8 +66,6 @@ check(kb and kb["notes"], "the keyboard says what is lost:", kb)
 
 print("--- what the node uses")
 os.makedirs(f"{W}/mnt")
-# The kernel waits a second before it looks at what a drive has.
-assert wait(lambda: disk("OX1234") and disk("OX5678")), "the node has no disk of the drives"
 subprocess.run(["mkfs.ext4", "-q", "-F", disk("OX5678")], check=True)
 subprocess.run(["mount", disk("OX5678"), f"{W}/mnt"], check=True)
 settings = {"name": "one", "cores": 1, "memory_mib": 128, "firmware": "bios", "networks": []}
@@ -92,7 +90,7 @@ files = [os.readlink(f) for f in glob.glob(f"/proc/{pid}/fd/*")]
 check(len({f for f in files if "/dev/bus/usb" in f}) == 1, "QEMU has one device open")
 e = api.task("POST", "/vms/101/devices", {"device": a["serial"]})
 check(e and "machine 100" in e, "another machine cannot have it:", e)
-check(wrote("bios", "one") and driver("OX1234") is None, "it started from the drive, and wrote in it")
+time.sleep(5)
 
 print("--- unplugged and plugged in")
 outside("device_del one")
@@ -148,76 +146,6 @@ check(api.task("POST", "/vms/100/power/stop") is None, "off")
 check(wait(lambda: driver("OX1234") == "usb-storage" and driver("OX5678") == "usb-storage", 10), "everything is of the node again")
 check(wait(lambda: not os.listdir(f"{RUN}/taken"), 10), "nothing is left written down")
 
-print("--- the same with UEFI")
-def with_firmware(id, firmware):
-    return with_settings(id, firmware=firmware)
-def with_settings(id, **new):
-    return api.task("PUT", f"/vms/{id}", view(id)["settings"] | new)
-check(with_firmware(100, "uefi") is None and api.task("POST", "/vms/100/power/start") is None and state() == "attached", "it starts")
-check(wrote("uefi", "one") and driver("OX1234") is None, "it started from the drive, and wrote in it")
-check(api.task("POST", "/vms/100/power/stop") is None and with_firmware(100, "bios") is None, "off")
-
-print("--- with a system in its disk")
-NOTE, SAID = b"# GRUB Environment Block\n", b"started=uefi\n"
-def note_in(all):
-    # As in run.sh: GRUB has the same words in its program.
-    return next(at for at in range(0, len(all), 512) if all.startswith(NOTE, at) and all[at:at + 1024].endswith(b"#" * 64))
-def marks(all):
-    return {how for how, there in (("bios", all[:512] == all[512:1024]), ("uefi", SAID in all[note_in(all):][:1024])) if there}
-def as_new():
-    """What started from the drive before is taken out of it, by the node, which has it now."""
-    assert wait(lambda: driver("OX1234") == "usb-storage" and disk("OX1234")), "the node does not have the drive"
-    with open(disk("OX1234"), "r+b") as f:
-        at = note_in(f.read(48 << 20))
-        f.seek(at)
-        all = f.read(1024)
-        f.seek(at)
-        f.write(all.replace(SAID, b"#" * len(SAID)))
-        f.seek(512)
-        f.write(bytes(512))
-        f.flush()
-        os.fsync(f.fileno())
-        f.seek(0)
-        assert not marks(f.read(48 << 20)), "the drive still says that something started from it"
-    # Whoever is outside may have been looking at it.
-    time.sleep(2)
-    for how in ("bios", "uefi"):
-        if os.path.exists(f"{ASK}/{how}-one"):
-            os.unlink(f"{ASK}/{how}-one")
-    time.sleep(1)
-    assert not wrote("bios", "one", seconds=0) and not wrote("uefi", "one", seconds=0), "outside, the drive still says that something started from it"
-def own():
-    """What has started from the disk of the machine."""
-    # Also while QEMU has it open: what is written there has its place in the file since it was imported.
-    subprocess.run(["qemu-img", "convert", "-U", "-f", "qcow2", "-O", "raw", f"{W}/data/vms/102/disk-0.qcow2", f"{W}/own.raw"], check=True)
-    with open(f"{W}/own.raw", "rb") as f:
-        return marks(f.read(48 << 20))
-with open(f"{ASK}/own.img", "rb") as f:
-    status, said = api.call("PUT", "/imports/own.img", raw=f.read())
-assert status < 300, said
-e = api.task("POST", "/imports/own.img", {"id": 102, "name": "own", "cores": 1, "memory_mib": 128, "firmware": "bios"})
-check(e is None and own() == set(), "a machine with a system in its disk:", e or "")
-e = with_settings(102, networks=[], boot="device")
-check(e and "none that holds a system" in e, "without a device, it cannot go first:", e)
-check(api.task("DELETE", "/vms/100/devices/2") is None and api.task("POST", "/vms/102/devices", {"device": a["serial"]}) is None, "the drive goes to it")
-before = set()
-for firmware in ("bios", "uefi"):
-    as_new()
-    e = with_settings(102, networks=[], firmware=firmware, boot="device")
-    check(e is None and view(102)["settings"]["boot"] == "device", firmware, "the drive first:", e or "")
-    with open(f"{W}/data/vms/102/config.json") as f:
-        kept = json.load(f)
-    check(kept["settings"]["boot"] == "disk" and kept["later"] == {"now": {"given_first": True}}, "what an older version reads is the disk first", kept["settings"]["boot"], kept.get("later"))
-    e = api.task("POST", "/vms/102/power/start")
-    check(e is None and wrote(firmware, "one") == "one", firmware, "it started from the drive", e or "")
-    check(api.task("POST", "/vms/102/power/stop") is None and own() == before, firmware, "and not from its disk", own())
-    as_new()
-    check(with_settings(102, boot="disk") is None and api.task("POST", "/vms/102/power/start") is None and state(2, 102) == "attached", firmware, "without the choice, with the drive there")
-    before = before | {firmware}
-    check(wait(lambda: own() == before, 180), firmware, "it started from its disk", own())
-    check(api.task("POST", "/vms/102/power/stop") is None and wrote(firmware, "one", seconds=2) is None, firmware, "and not from the drive")
-os.unlink(f"{W}/own.raw")
-
 print("--- cards")
 def pci(address):
     d = f"/sys/bus/pci/devices/{address}/driver"
@@ -235,8 +163,11 @@ subprocess.run(["ip", "link", "set", nic, "up"], check=True)
 e = api.task("POST", "/vms/101/devices", {"device": net["port"]})
 check(e and nic in e, "a card of the network that is on is refused:", e)
 subprocess.run(["ip", "link", "set", nic, "down"], check=True)
-subprocess.run(["mkfs.ext4", "-q", "-F", "/dev/nvme0n1p2"], check=True)
-subprocess.run(["mount", "/dev/nvme0n1p2", f"{W}/mnt"], check=True)
+# After what starts it, which is in the first sectors and has to stay.
+subprocess.run(["sfdisk", "-q", "/dev/nvme0n1"], input=b"2048,100000,L\n", check=True)
+subprocess.run(["udevadm", "settle"])
+subprocess.run(["mkfs.ext4", "-q", "-F", "/dev/nvme0n1p1"], check=True)
+subprocess.run(["mount", "/dev/nvme0n1p1", f"{W}/mnt"], check=True)
 e = api.task("POST", "/vms/101/devices", {"device": nvme["port"]})
 check(e and f"{W}/mnt" in e, "a mounted drive is refused:", e)
 subprocess.run(["umount", f"{W}/mnt"], check=True)
@@ -255,14 +186,14 @@ check({pci(a) for a in where["net"] + where["nvme"]} == {"vfio-pci"}, "the node 
 pid = int(subprocess.check_output(["pgrep", "-n", "qemu-system"]))
 check("unlimited" in next(l for l in open(f"/proc/{pid}/limits") if "locked memory" in l), "its memory stays in its place")
 check(api.task("DELETE", "/vms/101/devices/11") is not None and api.task("POST", "/vms/101/migrate", {"node": "x"}) is not None, "it is not taken away while it runs, and the machine does not move")
-check(wrote("bios", "card"), "it started from the card, and wrote in it")
+time.sleep(5)
 helper.kill(); helper.wait(); manager.kill(); manager.wait()
 helper = start_helper(); manager = start_manager()
 time.sleep(5)
 check([state(s, 101) for s in (11, 12)] == ["attached"] * 2 and pci(where["nvme"][0]) == "vfio-pci", "after killing the service and the server it still has them")
 os.kill(pid, 9)
 check(wait(lambda: pci(where["nvme"][0]) == "nvme" and {pci(a) for a in where["net"]} == {"e1000e"}, 15), "QEMU dies, and the node has them again")
-check(wait(lambda: os.path.exists("/dev/nvme0n1p2"), 15), "with its disk")
+check(wait(lambda: os.path.exists("/dev/nvme0n1p1"), 15), "with its disk")
 check(wait(lambda: view(101)["status"] == "stopped"), "off")
 print("--- what the node keeps")
 nvme = next(d["port"] for d in api.call("GET", "/devices")[1]["data"] if d["what"] == "NVMe drive")
@@ -282,15 +213,13 @@ subprocess.run(["udevadm", "settle"])
 e = api.task("POST", "/vms/101/power/start")
 check(e and "as part of another disk" in e, "a disk made on it, as LVM and multipath do, keeps it:", e)
 subprocess.run(["dmsetup", "remove", "--retry", "kept"], check=True)
-print("--- the card with UEFI")
-check(with_firmware(101, "uefi") is None and api.task("POST", "/vms/101/power/start") is None, "it starts")
-check(wrote("uefi", "card") and pci(where["nvme"][0]) == "vfio-pci", "it started from the card, and wrote in it")
-check(api.task("POST", "/vms/101/power/stop") is None, "off")
 print("--- restarted at once")
 # At once, and udev looks at the drive again and again while it is of the node.
 looks = subprocess.Popen(["sh", "-c", "n=0; while [ ! -e $0 ]; do { echo change > /sys/block/nvme0n1/uevent; } 2>/dev/null && n=$((n+1)); sleep 0.02; done; echo $n", f"{W}/enough"], stdout=subprocess.PIPE, text=True)
 for firmware in ("uefi", "bios") * 5:
-    said = [with_firmware(101, firmware), api.task("POST", "/vms/101/power/start"), time.sleep(3), view(101)["status"], api.task("POST", "/vms/101/power/stop")]
+    s = view(101)["settings"] | {"firmware": firmware}
+    e = api.call("PUT", "/vms/101", s)
+    said = [e[1] if e[0] >= 300 else None, api.task("POST", "/vms/101/power/start"), time.sleep(3), view(101)["status"], api.task("POST", "/vms/101/power/stop")]
     check(said == [None, None, None, "running", None], "on and off with", firmware, said)
 open(f"{W}/enough", "w").close()
 print("     udev was sent to look at it", looks.communicate()[0].strip(), "times")

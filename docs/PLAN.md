@@ -32,6 +32,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-files` | Reads the files inside a disk without mounting it: ext2 to ext4, XFS, NTFS and FAT, in a process with nothing but a pipe | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
 | `oxhive-advice` | When things run out, what is wasted, what if and what each machine costs. It only reads ([design](ADVICE.md)) | `oxhive-placement` |
+| `oxhive-balance` | Rules between machines, and which move between nodes is worth it. It moves nothing by itself ([design](BALANCE.md)) | `oxhive-ha`, `oxhive-placement` |
 | `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
 
 ### Module contract
@@ -62,12 +63,15 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
 | Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored or moved machine keeps the one it had | 4 | Partial: Linux only, tested with `swtpm` but not yet with Windows |
 | Compute | Automatic start | Order and delay between VMs, once per boot of the node; failures are retried without holding up the rest | 4 | Done |
+| Compute | Scheduled actions | Start, shut down or restart some machines, a tag or a project at an hour, with the next dates in words; it works with the permission of its owner and never cuts the power unless told ([how](SCHEDULE.md)) | 5 | Done for machines, also when they move to another node; not yet those protected by high availability |
+| Compute | Reactions | When something happens to a machine or in the node, start, shut down or restart another one, take a snapshot or send a message to a destination of the alerts; a rule that acts too often pauses itself ([how](REACTIONS.md)) | 5 | First part: without code of one's own, protected machines nor events of other nodes |
 | Compute | Shutdown with the node | In the opposite order, with a limit for each VM and for all, also if the server is stopped, killed or hung ([how](../packaging/README.md#shutting-down-the-node)) | 4 | Done with the package of Ubuntu 24.04. Without the package, and on Windows, VMs are still cut off |
 | Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |
 | Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Done |
 | Compute | Guest agent | Shutdown, restart, addresses, clock after a pause, released space, and backups and snapshots with the file systems at rest. Nothing depends on it: what it says is limited, checked and shown as text | 4 | Done with Ubuntu 24.04 on KVM; not tested with Windows guests |
 | Compute | Changes while it runs | Disc, network cards, disks, more processors and memory, saying first what waits for the next start and why ([how](RUNNING.md)) | 5 | Done; processors and memory only on Linux nodes |
 | Compute | USB devices and cards of the node | Chosen by name and by what they do; they come back alone after being unplugged, and a machine never starts in silence without one ([design](DEVICES.md)). Untested on real devices | 5 | In progress |
+| Compute | What each machine gets of its node | Critical, normal or background, with numbers for whoever wants them; limits, guarantees that are refused when they cannot be kept, and memory that goes back to the node ([how](RESOURCES.md)) | 5 | Done on Linux with systemd 254 or later; on Windows only the limits of the disks. Its importance does not count for the disks yet |
 | Compute | Confinement of each QEMU | Landlock and seccomp, with the level of each machine in sight ([how](CONFINEMENT.md)) | 4 | Done on Linux; tested on Ubuntu 24.04 with KVM |
 | Compute | Linux containers | Separate module (`oxhive-box`), always unprivileged, systems and OCI images. See [CONTAINERS.md](CONTAINERS.md) | 5 | Working, not yet tried in production |
 | Compute | Folders of the node inside a machine | [Only those that the node allows](FOLDERS.md), to be read unless said otherwise, each with a process that sees nothing else. What is lost with them is said where they are chosen. Not on ARM, not tried with Windows | 5 | In progress |
@@ -77,7 +81,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Storage | Several locations: folders and mounted network drives | [An identity checked before each use](STORAGE.md), and never waited for; tested on Windows, and on Linux with ext4, XFS, tmpfs and NFS 4.2, also cut off. Two real computers are untested | 5 | Done |
 | Storage | Network drives connected from the page | [NFS 4, SMB 3, iSCSI and NVMe over TCP](STORAGE.md#network-drives-from-the-page), connected again after a restart, never erased without showing what is there. All four tried with real servers and cuts on Linux, on one computer; not with separate servers | 3 | In progress |
 | Storage | Move a disk, running or stopped | The original is deleted only once the new one is in use; interrupted at each step in the tests, on Windows and on Linux with KVM | 5 | Done |
-| Storage | Pause instead of failing when a drive fills up | It says why and goes on where it was; tested with a file system that was really full, on Linux | 5 | Done |
+| Storage | Pause instead of failing when a drive fills up | It says why and goes on where it was; [tested](STORAGE.md#what-has-been-tested-with-full-drives) with several machines on a drive that was really full, and with the data folder on it | 5 | Done |
 | Storage | LVM and ZFS volumes | Thin pools and datasets, through a [small helper with root](STORAGE.md#lvm-and-zfs-volumes) that only touches what it created. Tested on Linux with real pools over files: full, suspended, and interrupted | 5 | Done |
 | Storage | Storage replicated across nodes | Each VM declares copies and failures to tolerate | 2 and 6 | In progress |
 | Network | NAT and published ports | Loopback only by default | 1 | Done |
@@ -85,7 +89,7 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Network | Per-node and shared switches, VLANs | Intent-based networks. Machines use them from the web interface, on each node. Tried with two real machines. [Between paired nodes](NETWORKS.md), encrypted, with one definition; tried with namespaces, not yet with several real computers | 2 and 3 | In progress |
 | Network | Group-based firewall | Explains why something is allowed or blocked. Against false MACs, IPs and DHCP servers by default. On networks between nodes, groups span them | 2 and 3 | In progress |
 | Cluster | Membership and consensus | Losing quorum does not reboot machines | 2 | In progress |
-| Cluster | Placement and load balancing | Decides and explains; no flapping | 2 and 3 | In progress |
+| Cluster | Placement and load balancing | Decides and explains; no flapping ([how](BALANCE.md)) | 2 and 3 | In progress: rules between machines, and advice that a person accepts. It does not move by itself yet |
 | Cluster | Maintenance mode | A plan first, refused if unsafe; one machine at a time, and it can be cancelled ([how](HA.md#maintenance)) | 3 | Works through live migration between paired nodes, or shutting down and starting there. Tried with three real nodes on one computer; not between separate servers |
 | Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)). High availability leaves the disks where they are if both nodes see them | 4 | Done; tested with emulation on Windows and with KVM between two Linux servers. Without copying the disks, only between nodes on one computer |
 | Cluster | High availability | Leases with epochs and a deadline on each host, no double start ([how](HA.md)) | 4 | In progress: on Linux, for machines whose disks are all in a location that several nodes see, and without a TPM. Tried with real machines and three nodes on one computer: killing, freezing, upgrading and shutting down one, and cutting all of them at once; not with separate servers or a network drive |
@@ -138,7 +142,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 2 | Snapshots with memory, and suspending to disk | One action, with the disks at the same instant |
 | 2 | Snapshots on a schedule | With the same policy as backups, and never forgotten until the drive is full |
 | 3 | Automatic balancing, machines together or apart, nodes switched off when they are not needed | It explains each move, does not go back and forth, and never lowers the protection of a machine |
-| 3 | Bond of the card through which the node is managed, [remote access by VPN](NETWORKS-ACCESS.md) (written) and load balancer (designed) | A change that cuts the way to the node undoes itself |
+| 3 | Bond of the card through which the node is managed, [remote access by VPN](NETWORKS-ACCESS.md) (written) and [load balancer](FRONT.md) (written inside a network; at a port of the node and HTTPS, designed) | A change that cuts the way to the node undoes itself |
 | 3 | Network drives, iSCSI and NVMe over TCP connected from the page; encryption of disks; images and templates shared by all nodes; an ISO image from its address | An image is checked against its published sum. The key never lies beside the disk |
 | 3 | LDAP and Active Directory, passkeys, roles of one's own, groups and tags, quotas and self-service, scheduled actions, certificates from ACME | Permissions can be asked "why can this person do this?" |
 | 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place | Node by node, stopping by itself at the first problem |
@@ -164,7 +168,7 @@ and its manager of several centres. What is already in a wave above is not repea
 |---|---|---|
 | 1 | Clean room against ransomware | The backup starts isolated, is compared with the one before, and shows since when files look encrypted. Nothing goes back to the network until a person says so |
 | 1 | Advice, forecasts, what each machine costs, "what if a node fails or I add ten machines?" | From the year of history that is already kept, with the figures behind each answer and how sure it is. **Done**: [ADVICE.md](ADVICE.md) |
-| 2 | Copy of a machine while it runs, in seconds; more memory than the node has, on a fast drive | The copy has its own identity. It says what the slower memory costs before the guest suffers it |
+| 2 | Copy of a machine while it runs, in seconds (from its disks: [COPIES.md](COPIES.md)); more memory than the node has, on a fast drive | The copy has its own identity. It says what the slower memory costs before the guest suffers it |
 | 2 | Memory of a machine that not even the node can read (SEV-SNP, TDX) | Only where the processor can prove it, and the proof can be seen |
 | 2 | One graphics card for several machines, SR-IOV | What the card and its maker allow, said before buying or changing anything |
 | 3 | Rules for storage instead of places: copies, speed, encryption, two rooms or buildings with a witness, racks | Each disk says what it needs, and whether it is met now |

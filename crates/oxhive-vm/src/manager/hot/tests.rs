@@ -88,7 +88,7 @@ async fn places(e: &Entry) -> Vec<String> {
 async fn content(m: &Manager, file: &Path, at: u64) -> u8 {
     use std::io::{Read, Seek, SeekFrom};
     let raw = m.data.join(format!("{}.raw", crate::auth::random_hex(4).unwrap()));
-    qemu::img(&m.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
+    qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
     let mut f = std::fs::File::open(&raw).unwrap();
     f.seek(SeekFrom::Start(at)).unwrap();
     let mut b = [0];
@@ -775,6 +775,7 @@ async fn updating_moves_no_device_of_the_machines_there_were() {
     let mut old = Vm { shape: None, ..e.vm() };
     old.disks.iter_mut().for_each(|d| (d.seat, d.number) = (None, None));
     old.settings.networks.iter_mut().for_each(|c| c.seat = None);
+    old.settings.give_back = None;
     m.save(&e, old.clone()).unwrap();
     let before = root_bus(&m, &old).await;
     m.start(100).await.unwrap();
@@ -811,7 +812,7 @@ fn whoever_adds_a_setting_says_what_it_does_to_a_running_machine() {
     let vm: Vm = serde_json::from_value(json!({ "id": 100, "disks": [], "settings": { "name": "a", "cores": 1, "memory_mib": 64 } })).unwrap();
     let old = vm.settings.clone();
     // Without `..`, so that a new one does not compile until it is here.
-    let Settings { name: _, cores, memory_mib, arch: _, iso: _, firmware: _, boot: _, secure_boot, tpm, networks: _, autostart: _, screen, system: _, tags: _, note: _, resources: _, folders } = old.clone();
+    let Settings { name: _, cores, memory_mib, arch: _, iso: _, firmware: _, boot: _, secure_boot, tpm, networks: _, autostart: _, screen, system: _, tags: _, note: _, resources: _, give_back: _, folders } = old.clone();
     let of = |s: Settings| differences(&vm, &s, true, None, &[]).len();
     for (what, new) in [
         ("cores", Settings { cores: cores + 1, ..old.clone() }),

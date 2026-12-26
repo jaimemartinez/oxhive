@@ -57,7 +57,7 @@ one per hour.
 |---|---|
 | Moving to another node | Without copying the disks they go along. If the disks are copied it is refused while there are snapshots, as before, so the dialog says so before turning the rule on |
 | High availability | The node that runs the machine makes them, with its own general rule |
-| Rule of one machine | Stays in its node, as the one of its backups does. Where it moves to, the general one counts |
+| Rule of one machine | Goes with it, as the one of its backups does: see [PROTECTION.md](PROTECTION.md#a-machine-that-changes-node) |
 | Backup, restore, copy, clone | They are of the current disks: snapshots are not in them. Restoring over a machine keeps its identity, so its rule goes on |
 | Template | It does not run, so it gets none |
 | Disk added later | The earlier snapshots are not of all the disks. They do not count for the rule and are not deleted by it |

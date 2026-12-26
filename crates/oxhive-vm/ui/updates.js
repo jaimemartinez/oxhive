@@ -6,7 +6,7 @@ import { off, onLinux } from "./steps.js";
 
 const UNDER_WAY = ["installing", "restarting", "undoing", "returning"];
 const STEP = { waiting: ["stopped", "Waiting"], running: ["busy", "Under way"], ok: ["running", "Done"], failed: ["failed", "Failed"] };
-const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-devices": "Devices for machines", "oxhive-shares": "Network drives", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
+const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-front": "Services of several machines", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-devices": "Devices for machines", "oxhive-shares": "Network drives", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
 
 /** The reasons begin with the name of a module, which a person knows by another one. */
 const said = (w) => (w ?? "").replace(/^[a-z-]+(?= )/, (m) => NAMES[m] ?? m);
@@ -65,10 +65,12 @@ export function updatesPage(N) {
     });
   }
   const begin = (path, body) => async () => { await api(`${N.base}/updates/${path}`, { method: "POST", body }); await again(); };
-  function install(d) {
+  async function install(d) {
+    const shared = await api(`${N.base}/networks/services`).then((v) => v.fronts.length > 0, () => false);
     const r = d.ready, stays = r.data === d.installed?.data, others = N.modules?.data?.modules?.some((m) => m.name === "ha");
     openDialog(`Update to ${r.version}`, [
       h("p", {}, "The machines go on running. The modules change one by one, and this page stops answering for some seconds."),
+      shared && h("p", {}, "The connections that are open with its services of several machines have 5 minutes to end. What is still open then is cut. New ones do not notice."),
       others && h("p", {}, "This node protects machines with high availability. Put it in maintenance first, so that none depends on it meanwhile."),
       h("p", {}, stays ? `If one of them does not work, ${d.installed.version} is put back by itself.` : `Version ${r.version} changes the format of the data, and ${d.installed?.version} could not read it: there is no way back, not even if something does not work. Make a backup of the node first.`)],
     stays ? "Update" : "Update without a way back", begin("start", { version: r.version, no_return: !stays }), { danger: !stays });
@@ -99,14 +101,24 @@ export function updatesPage(N) {
   /** What the version before would not read, if it can be known. */
   function lost(version, u) {
     if (!u) return null;
-    return [asleep(version, u.suspended ?? []), unknown(version, u)].flat();
+    const names = (l) => h("ul", {}, l.map((m) => h("li", {}, `${m.name} (${m.id})`)));
+    return [asleep(version, u.suspended ?? []), copied(version, u.copied ?? []), unread(version, u), u.plainer?.length > 0 && [h("p", {}, `Some limits or guarantees that ${version} does not know would not count there, and would have to be chosen again:`), names(u.plainer)],
+      u.held?.length > 0 && [h("p", {}, "These go on running, but could not move to another node until they are switched off and started again, because they give their free memory back:"), names(u.held)]].flat(2).filter(Boolean);
   }
   const asleep = (version, l) => (l.length ? [h("p", {}, `${l.length === 1 ? "This machine is suspended, and" : "These machines are suspended, and"} version ${version} does not know what that is. It would start ${l.length === 1 ? "it from its disks, and its" : "them from their disks, and their"} memory could not be used any more. Resume ${l.length === 1 ? "it" : "them"} first:`), h("ul", {}, l.map((m) => h("li", {}, `${m.name} (${m.id})`)))] : []);
-  function unknown(version, u) {
+  const copied = (version, l) => (l.length ? [h("p", {}, `Version ${version} does not know what a copy of a machine that was running is. It would not start those that still share their disks, it would let the original be deleted, and it would connect those that still pass for it. Separate them, connect them or delete them first:`), h("ul", {}, l.map((m) => h("li", {}, `${m.name} (${m.id})`)))] : []);
+  function unread(version, u) {
     if (!u.known) return h("p", {}, `Version ${version} does not say which settings of a machine it understands, so it cannot be known here. If a machine has one that is newer than it, the page may not open there until a version that knows it is back. The machines would go on running.`);
     if (!u.machines.length) return h("p", {}, `Version ${version} can read all the machines of this node.`);
     return [h("p", {}, `Version ${version} would not read ${u.machines.length === 1 ? "this machine" : "these machines"}, because of settings that are newer than it. What runs goes on running, but it could not be changed, started or backed up there until a newer version is back:`),
       h("ul", {}, u.machines.map((m) => h("li", {}, `${m.name} (${m.id})`, m.suspended && h("small", {}, "It is also suspended, which that version does not know either. Its memory waits with it, and it goes on once a newer version is back"))))];
+  }
+  /** The services of several machines that it does not know of. They are kept, and only stop. */
+  function stopping(version, u) {
+    if (!u || u.services?.length === 0) return null;
+    if (!u.services) return h("p", {}, `If this node gives services of several machines, they may stop with version ${version}. Which ones cannot be known now, because the network module does not answer.`);
+    return [h("p", {}, `Version ${version} does not give services of several machines. ${u.services.length === 1 ? "This one stops" : "These stop"}, and ${u.services.length === 1 ? "comes" : "come"} back with a version that does. The networks and their rules go on as they are:`),
+      h("ul", {}, u.services.map((s) => h("li", {}, s)))];
   }
   /** What the roles would not give there. */
   function less(version, u) {
@@ -114,7 +126,7 @@ export function updatesPage(N) {
     return [h("p", {}, `Version ${version} does not know something that these roles give, so nobody would have it there. The rest of each role stays. It comes back with a newer version, if no group, role or tag that gives access is changed meanwhile:`),
       h("ul", {}, u.roles.map((r) => h("li", {}, `${r.role}: ${r.permissions.join("; ")}`)))];
   }
-  const back = (d) => openDialog(`Return to ${d.previous.version}`, [lost(d.previous.version, N.updates.unread_by_previous), less(d.previous.version, N.updates.unread_by_previous), h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`)].flat(), "Return", begin("back", { version: d.previous.version }));
+  const back = (d) => openDialog(`Return to ${d.previous.version}`, [lost(d.previous.version, N.updates.unread_by_previous), stopping(d.previous.version, N.updates.unread_by_previous), less(d.previous.version, N.updates.unread_by_previous), h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`)].flat().filter(Boolean), "Return", begin("back", { version: d.previous.version }));
 
   function result(j) {
     const to = j.to?.version, from = j.from?.version;

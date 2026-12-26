@@ -386,6 +386,9 @@ impl Manager {
         if self.is_rehearsal(id) {
             return Err(Error::conflict("This machine is of a rehearsal: the real one may be running in the other site, and this one is deleted at the end"));
         }
+        if self.join(&e)? {
+            return Ok(());
+        }
         let mut vm = e.vm();
         let Some(cards) = vm.isolated.take() else { return Err(Error::conflict("This machine is not isolated")) };
         if e.runtime().is_some() {
@@ -453,7 +456,7 @@ mod tests {
         drop(f);
         let disk = m.disk_file(&m.entry(100).unwrap().vm(), 0).unwrap();
         qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "raw".as_ref(), "-O".as_ref(), "qcow2".as_ref(), raw.as_os_str(), disk.as_os_str()]).await.unwrap();
-        qemu::img(&m.tools, ["resize".as_ref(), disk.as_os_str(), "1G".as_ref()]).await.unwrap();
+        qemu::img(&m.tools, ["resize".as_ref(), "-f".as_ref(), "qcow2".as_ref(), disk.as_os_str(), "1G".as_ref()]).await.unwrap();
         std::fs::remove_file(&raw).unwrap();
     }
 

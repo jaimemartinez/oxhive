@@ -217,6 +217,22 @@ async fn a_real_qemu_cannot_leave_either() {
 
 /// High availability ties each machine to a process of its own, outside: QEMU holds one end of a
 /// pipe, and when that process ends the kernel ends QEMU.
+/// Each process that has `file` open, with the number of its descriptor and how it was opened.
+fn holders(file: &Path) -> Vec<String> {
+    let mut all = vec![];
+    for p in std::fs::read_dir("/proc").unwrap().flatten().map(|p| p.path()) {
+        for fd in std::fs::read_dir(p.join("fd")).into_iter().flatten().flatten() {
+            if std::fs::read_link(fd.path()).is_ok_and(|f| f == file) {
+                let of = |f: String| std::fs::read_to_string(p.join(f)).unwrap_or_default();
+                let n = fd.file_name().to_string_lossy().into_owned();
+                let how = of(format!("fdinfo/{n}")).lines().find_map(|l| l.strip_prefix("flags:").map(|f| f.trim().to_string()));
+                all.push(format!("{} {} ({n}, {})", p.file_name().unwrap().to_string_lossy(), of("comm".into()).trim(), how.unwrap_or_default()));
+            }
+        }
+    }
+    all
+}
+
 #[tokio::test]
 async fn whoever_guards_it_from_outside_can_end_it() {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
@@ -232,6 +248,7 @@ async fn whoever_guards_it_from_outside_can_end_it() {
     assert!(std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap().starts_with("qemu-system"));
 
     let (theirs, ours) = std::io::pipe().unwrap();
+    let pipe = std::fs::read_link(format!("/proc/self/fd/{}", theirs.as_raw_fd())).unwrap();
     let mut guard = std::process::Command::new("sleep").arg("60").stdin(Stdio::from(ours)).spawn().unwrap();
     let mut s = std::os::unix::net::UnixStream::connect(n.at("vms/100/qmp.sock")).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -261,7 +278,17 @@ async fn whoever_guards_it_from_outside_can_end_it() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(child.try_wait().unwrap().is_none());
     guard.kill().unwrap();
-    let ended = tokio::time::timeout(Duration::from_secs(1), child.wait()).await.expect("it goes on without its guard").unwrap();
+    let ended = match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
+        Ok(e) => e.unwrap(),
+        Err(_) => {
+            // Another test that was starting a program when the pipe was made has it too, until that
+            // program runs. It is said also if this ends well, past what is kept of a test.
+            let of = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_default();
+            let why = format!("a second without its guard, and these have the pipe: {}. {} {}", holders(&pipe).join(", "), of("status"), of("wchan"));
+            let _ = writeln!(std::io::stderr(), "{why}");
+            tokio::time::timeout(Duration::from_secs(19), child.wait()).await.unwrap_or_else(|_| panic!("it goes on without its guard: {why}")).unwrap()
+        }
+    };
     assert_eq!(ended.signal(), Some(libc::SIGKILL));
     guard.wait().unwrap();
 }
@@ -306,7 +333,7 @@ async fn a_device_of_usb_is_handed_over() {
 
 /// Without a disk, the firmware of the card asks the network for something to start.
 #[tokio::test]
-#[ignore = "needs OXHIVE_TEST_NETWORK, a tap of this user (tap,ifname=NAME) or a bridge that qemu-bridge-helper may use (bridge,br=NAME)"]
+#[ignore = "needs OXHIVE_TEST_NETWORK, a tap of this user (tap,ifname=NAME)"]
 async fn network_interfaces_are_handed_over() {
     let network = std::env::var("OXHIVE_TEST_NETWORK").unwrap();
     let name = network.rsplit('=').next().unwrap();

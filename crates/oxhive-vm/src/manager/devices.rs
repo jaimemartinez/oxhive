@@ -6,8 +6,8 @@
 //! there from the start until the machine is switched off, and QEMU opens them by their name.
 
 use super::*;
+use crate::devices::Held;
 use oxhive_devices::client;
-use std::sync::atomic::AtomicU64;
 use oxhive_devices::proto::{Bus, By, Device, Fault, Given, Id};
 
 const LIMIT: Duration = Duration::from_secs(15);
@@ -42,66 +42,9 @@ pub(super) struct Mine {
     without: AtomicBool,
     /// Whether `now` says what QEMU has, or it was started by another server.
     known: AtomicBool,
-    /// How much memory its QEMU is setting aside for its cards before it answers, in MiB. 0 if it is not.
-    aside: AtomicU64,
-    /// It was switched off meanwhile.
-    end: AtomicBool,
-}
-
-/// How much memory of a program stays in its place, in KiB.
-fn kept(pid: u32) -> u64 {
-    let said = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    said.lines().find_map(|l| l.strip_prefix("VmLck:")?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
-}
-
-/// A QEMU with cards does not answer until all its memory is set aside, and how long that takes depends on the
-/// node. This is while it does.
-pub(super) struct Aside<'a> {
-    mine: &'a Mine,
-    pid: u32,
-    so_far: u64,
-}
-
-impl Aside<'_> {
-    /// Whether there is more than the last time: then it is not stuck.
-    pub(super) fn goes_on(&mut self) -> bool {
-        let now = if self.mine.aside.load(Ordering::SeqCst) == 0 { 0 } else { kept(self.pid) };
-        let more = now > self.so_far;
-        self.so_far = now.max(self.so_far);
-        more
-    }
-
-    /// Once somebody switches the machine off.
-    pub(super) async fn is_over(&self) {
-        while !self.mine.end.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-}
-
-impl Drop for Aside<'_> {
-    fn drop(&mut self) {
-        self.mine.aside.store(0, Ordering::SeqCst);
-        self.mine.end.store(false, Ordering::SeqCst);
-    }
 }
 
 impl Mine {
-    pub(super) fn set_aside(&self, cards: &Cards, pid: u32, memory_mib: u64) -> Aside<'_> {
-        self.end.store(false, Ordering::SeqCst);
-        self.aside.store(if cards.list.is_empty() { 0 } else { memory_mib }, Ordering::SeqCst);
-        Aside { mine: self, pid, so_far: 0 }
-    }
-
-    /// Ends a start that is still setting memory aside, without waiting for its turn. False if there is none.
-    pub(super) fn end_start(&self) -> bool {
-        let there = self.aside.load(Ordering::SeqCst) > 0;
-        if there {
-            self.end.store(true, Ordering::SeqCst);
-        }
-        there
-    }
-
     /// A QEMU that has just started has none.
     pub(super) fn begin(&self) {
         self.now.lock().unwrap().values_mut().for_each(|n| (n.has, n.failed) = (None, None));
@@ -150,13 +93,15 @@ fn look<'a>(all: &'a [Device], id: &Id) -> std::result::Result<&'a Device, Bad> 
 #[derive(Default)]
 pub(super) struct Cards {
     list: Vec<(u8, Given)>,
-    /// The ports of those that may hold a system.
-    start: Vec<u8>,
     #[cfg(target_os = "linux")]
     open: Vec<std::os::fd::OwnedFd>,
 }
 
 impl Cards {
+    pub(super) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
     pub(super) fn groups(&self) -> Vec<u32> {
         self.list.iter().filter_map(|(_, g)| g.group).collect()
     }
@@ -170,7 +115,7 @@ impl Cards {
             device(format!("pcie-root-port,id=cards{slot},bus=pcie.0,addr=0x1f.{1},chassis={0},slot={0}", slot + 100, slot - CARDS.start() + 4));
             for (i, address) in g.parts.iter().enumerate() {
                 let (id, several) = if i == 0 { (String::new(), if g.parts.len() > 1 { ",multifunction=on" } else { "" }) } else { (format!("-{i}"), "") };
-                device(format!("vfio-pci,host={address},id=given{slot}{id},bus=cards{slot},addr=0x0.{i}{several},bootindex={}", qemu::given_order(self.start.contains(slot), *slot, i)));
+                device(format!("vfio-pci,host={address},id=given{slot}{id},bus=cards{slot},addr=0x0.{i}{several}"));
             }
         }
         out
@@ -185,10 +130,15 @@ impl Entry {
         }
     }
 
+    /// Its memory stays where it is while it has one, so the node would get nothing of what its system gave back.
+    pub(super) fn has_card(&self) -> bool {
+        self.vm().devices.iter().any(|d| CARDS.contains(&d.slot))
+    }
+
     /// Bytes done and total of the memory that it is setting aside for its cards.
     pub(super) fn aside(&self) -> Option<(u64, u64)> {
-        let all = self.devices.aside.load(Ordering::SeqCst) << 20;
-        (all > 0).then(|| (self.runtime().map_or(0, |r| kept(r.pid) << 10).min(all), all))
+        let all = self.start.aside() << 20;
+        (all > 0).then(|| (self.runtime().map_or(0, |r| patience::kept(r.pid) << 10).min(all), all))
     }
 
     pub(super) fn device_states(&self, vm: &Vm) -> Vec<Value> {
@@ -311,10 +261,6 @@ impl Manager {
                 return Err(Error::conflict(format!("The machine does not start without its devices. {}: {why}", h.said())));
             }
         }
-        // QEMU tells the firmware the order of start when it resets, and it did before they were there.
-        if vm.devices.iter().any(|h| h.device.bus == Bus::Usb) {
-            e.qmp("system_reset", None).await?;
-        }
         e.qmp("cont", None).await.map(drop)
     }
 
@@ -333,7 +279,6 @@ impl Manager {
             match r {
                 Ok((given, open)) => {
                     out.list.push((h.slot, given));
-                    out.start.extend(h.may_start().then_some(h.slot));
                     out.open.push(open);
                 }
                 Err(f) => {
@@ -390,7 +335,7 @@ impl Manager {
         let mark = format!("{MARK} {} {}", h.slot, given.number);
         let set = e.qmp.lock().await.hand(&rt.qmp, &mark, &open).await.map_err(|e| failed(format!("{e:#}")))?;
         drop(open);
-        let device = json!({ "driver": "usb-host", "id": format!("given{}", h.slot), "port": h.slot.to_string(), "hostdevice": format!("/dev/fdset/{set}"), "bootindex": qemu::given_order(h.may_start(), h.slot, 0) });
+        let device = json!({ "driver": "usb-host", "id": format!("given{}", h.slot), "port": h.slot.to_string(), "hostdevice": format!("/dev/fdset/{set}") });
         if let Err(err) = e.qmp("device_add", Some(device)).await {
             // Or the node would not have it back. QEMU forgets to close one that it opened and does not work.
             let _ = e.close_device(h.slot).await;
@@ -442,6 +387,9 @@ impl Manager {
             && let Some((other, _)) = self.holders().into_iter().find(|(_, h)| *h == d.port || Some(h) == d.serial.as_ref())
         {
             return Err(Error::conflict(if other == id { "The machine already has it".into() } else { format!("It is of machine {other}: take it away from there first") }));
+        }
+        if let Some(why) = self.unsure_of_devices() {
+            return Err(Error::conflict(why));
         }
         let d = look(&all, &device).map_err(|(_, why)| Error::conflict(why))?;
         let held = Held { slot, device, name: d.name.clone(), what: d.what.clone(), optional };
@@ -516,7 +464,7 @@ impl Manager {
         let Ok(_op) = e.op.try_lock() else { return };
         let vm = e.vm();
         let rt = e.runtime();
-        if e.require_here().is_err() || rt.as_ref().is_some_and(|r| r.status == unknown()) {
+        if e.require_read().is_err() || e.require_here().is_err() || rt.as_ref().is_some_and(|r| r.status == unknown()) {
             return;
         }
         if rt.is_some() && let Err(err) = e.recall_devices().await {
@@ -573,7 +521,8 @@ mod tests {
     struct Node(PathBuf);
 
     impl Node {
-        fn new(lab: &Lab) -> Self {
+        /// It answers from the beginning.
+        async fn new(lab: &Lab) -> Self {
             let n = Self(lab.1.with_extension("node"));
             for d in ["sys/bus/usb/devices", "sys/bus/usb/drivers/usb-storage", "proc/1", "dev/bus/usb/001", "udev", "run"] {
                 std::fs::create_dir_all(n.0.join(d)).unwrap();
@@ -583,6 +532,10 @@ mod tests {
             let (uid, run) = (rustix::process::getuid().as_raw(), at("run"));
             std::thread::spawn(move || oxhive_devices::serve::serve(giver, uid, &run));
             lab.0.use_devices_service(at("run/vm.sock"));
+            for _ in 0..500 {
+                if lab.0.node_devices().await["state"] == "ok" { break }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             n
         }
 
@@ -626,11 +579,7 @@ mod tests {
         m.use_devices_service(lab.1.join("nobody"));
         assert_eq!(m.node_devices().await["state"], "absent");
         assert!(m.give_device(100, id(), false).await.unwrap_err().message.contains("not running"));
-        let node = Node::new(&lab);
-        for _ in 0..500 {
-            if m.node_devices().await["state"] == "ok" { break }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let node = Node::new(&lab).await;
         assert_eq!(m.give_device(100, id(), false).await.unwrap_err().message, "It is not plugged in");
         node.plug();
         m.give_device(100, id(), false).await.unwrap();
@@ -692,27 +641,12 @@ mod tests {
     async fn devices_stay_in_their_node_and_in_their_machine() {
         let lab = Lab::new().await;
         let m = &lab.0;
-        let node = Node::new(&lab);
+        let node = Node::new(&lab).await;
         node.plug();
-        for _ in 0..500 {
-            if m.node_devices().await["state"] == "ok" { break }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         let kept = || std::fs::read_to_string(m.vm_dir(100).join("config.json")).unwrap();
         assert!(!kept().contains("devices"), "an older version reads it as always");
-        let first = |m: &Manager| Settings { boot: Boot::Device, ..m.entry(100).unwrap().vm().settings };
-        assert!(m.update(100, first(m), false).await.unwrap_err().message.contains("none that holds a system"));
         m.give_device(100, STICK.parse().unwrap(), true).await.unwrap();
         assert!(kept().contains(STICK));
-        // A network card is one of those that do not count.
-        let what = |w: &str| m.entry(100).unwrap().vm.write().unwrap().devices[0].what = w.into();
-        what("Network card");
-        assert!(m.update(100, first(m), false).await.unwrap_err().message.contains("none that holds a system"));
-        what("Drive");
-        m.update(100, first(m), false).await.unwrap();
-        let file: Value = serde_json::from_str(&kept()).unwrap();
-        assert_eq!((&file["settings"]["boot"], &file["later"]), (&json!("disk"), &json!({ "now": { "given_first": true } })));
-        assert_eq!((m.entry(100).unwrap().vm().settings.boot, json!(m.view(100).unwrap())["settings"]["boot"].clone()), (Boot::Device, json!("device")));
         let copy = m.clone_vm(100, serde_json::from_value(json!({ "name": "copy" })).unwrap()).await.unwrap();
         assert!(m.entry(copy).unwrap().vm().devices.is_empty());
         assert!(m.set_template(100, true).await.unwrap_err().message.contains("Take them away"));
@@ -723,19 +657,50 @@ mod tests {
         assert_eq!(m.entry(100).unwrap().vm().devices.len(), 1);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_machine_that_cannot_be_read_has_is_not_given_to_another() {
+        let lab = Lab::new().await;
+        let node = Node::new(&lab).await;
+        node.plug();
+        let m = &lab.0;
+        m.give_device(100, STICK.parse().unwrap(), false).await.unwrap();
+        let other = m.create(None, serde_json::from_value(json!({ "name": "other", "cores": 1, "memory_mib": 64, "networks": [] })).unwrap(), vec![]).await.unwrap();
+        let file = m.vm_dir(100).join("config.json");
+        let good = std::fs::read(&file).unwrap();
+        let v: Value = serde_json::from_slice(&good).unwrap();
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut v = v.clone();
+            change(&mut v);
+            serde_json::to_vec(&v).unwrap()
+        };
+        let later = with(&|v| v["later"] = json!(1));
+        let of_it = with(&|v| v["devices"][0]["name"] = json!([1]));
+        let not_known = with(&|v| v["devices"][0]["device"] = json!("bus:1"));
+        for (bytes, said) in [(later, "It is of machine 100"), (of_it, "It is of machine 100"), (not_known, "which devices machine 100 (lab) has"), (b"{".to_vec(), "which devices machine 100 (")] {
+            std::fs::write(&file, bytes).unwrap();
+            let next = Lab::open(&lab.1);
+            next.use_devices_service(node.0.join("run/vm.sock"));
+            let err = next.give_device(other, STICK.parse().unwrap(), false).await.unwrap_err();
+            assert!(err.message.contains(said), "{} for {said}", err.message);
+            next.look_at_devices().await;
+        }
+        std::fs::write(&file, good).unwrap();
+        let next = Lab::open(&lab.1);
+        assert!(next.unsure_of_devices().is_none() && next.entry(100).unwrap().vm().devices.len() == 1);
+    }
+
     #[test]
     fn each_card_goes_behind_its_own_port() {
         let given = |number: &str, parts: &[&str], group| Given { name: "card".into(), number: number.into(), parts: parts.iter().map(|p| p.to_string()).collect(), group: Some(group) };
         let mut cards = Cards::default();
         assert!(cards.args().is_empty() && cards.groups().is_empty());
         cards.list = vec![(11, given("0000:01:00.0", &["0000:01:00.0", "0000:01:00.1"], 7)), (14, given("0000:02:00.0", &["0000:02:00.0"], 9))];
-        cards.start = vec![14];
         assert_eq!(cards.args().iter().filter(|a| *a != "-device").collect::<Vec<_>>(), [
             "pcie-root-port,id=cards11,bus=pcie.0,addr=0x1f.4,chassis=111,slot=111",
-            "vfio-pci,host=0000:01:00.0,id=given11,bus=cards11,addr=0x0.0,multifunction=on,bootindex=3088",
-            "vfio-pci,host=0000:01:00.1,id=given11-1,bus=cards11,addr=0x0.1,bootindex=3089",
+            "vfio-pci,host=0000:01:00.0,id=given11,bus=cards11,addr=0x0.0,multifunction=on",
+            "vfio-pci,host=0000:01:00.1,id=given11-1,bus=cards11,addr=0x0.1",
             "pcie-root-port,id=cards14,bus=pcie.0,addr=0x1f.7,chassis=114,slot=114",
-            "vfio-pci,host=0000:02:00.0,id=given14,bus=cards14,addr=0x0.0,bootindex=312",
+            "vfio-pci,host=0000:02:00.0,id=given14,bus=cards14,addr=0x0.0",
         ]);
         assert_eq!(cards.groups(), [7, 9]);
     }
@@ -770,23 +735,16 @@ mod tests {
     async fn a_start_that_sets_memory_aside_says_it_and_can_be_ended() {
         let lab = Lab::new().await;
         let e = lab.0.entry(100).unwrap();
-        let mut cards = Cards::default();
-        {
-            // Without cards it is as always.
-            let mut aside = e.devices.set_aside(&cards, std::process::id(), 512);
-            assert!(!aside.goes_on() && !e.devices.end_start() && lab.0.starting_note(100).is_none());
-        }
-        cards.list = vec![(11, Given { name: "card".into(), number: "x".into(), parts: vec![], group: Some(1) })];
-        let mut aside = e.devices.set_aside(&cards, std::process::id(), 1536);
+        assert!(!e.start.call_off() && lab.0.starting_note(100).is_none());
+        let begun = e.start.begin();
+        // Without cards it is as always.
+        assert!(lab.0.starting_note(100).is_none());
+        e.start.set_aside(1536);
         assert_eq!(lab.0.starting_note(100).unwrap(), "Setting 1.5 GiB of memory aside for its card, 0 %");
         assert_eq!(json!(lab.0.view(100).unwrap())["aside"], json!({ "done": 0, "total": 1536u64 << 20 }));
-        aside.so_far = u64::MAX;
-        assert!(!aside.goes_on());
-        assert!(tokio::time::timeout(Duration::from_millis(200), aside.is_over()).await.is_err());
-        assert!(e.devices.end_start());
-        tokio::time::timeout(Duration::from_secs(5), aside.is_over()).await.unwrap();
-        drop(aside);
-        assert!(!e.devices.end_start() && lab.0.starting_note(100).is_none());
+        assert!(e.start.require_wanted().is_ok() && e.start.call_off() && e.start.require_wanted().is_err());
+        drop(begun);
+        assert!(!e.start.call_off() && lab.0.starting_note(100).is_none());
         // Nothing of it is left for the next start.
         lab.0.start(100).await.unwrap();
         lab.0.stop(100).await.unwrap();

@@ -491,6 +491,7 @@ impl Manager {
         e.require_idle()?;
         e.require_awake()?;
         let rt = e.runtime().ok_or_else(|| Error::conflict("The machine is not running"))?;
+        e.require_unheld()?;
         // What a backup or an export may have left connected to its disks.
         self.release(&e).await?;
         let (live, no) = self.suspend_objections(&e).await?;
@@ -915,7 +916,7 @@ mod tests {
 
     pub(super) async fn on_disk(m: &Manager) -> u32 {
         let (disk, raw) = (disk_path(&m.vm_dir(100), 0), m.data.join("look.raw"));
-        qemu::img(&m.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), disk.as_os_str(), raw.as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), disk.as_os_str(), raw.as_os_str()]).await.unwrap();
         second_sector(&raw)
     }
 
