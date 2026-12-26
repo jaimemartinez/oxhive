@@ -2,6 +2,7 @@
 [Unit]
 Description=Oxhive address on the console
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

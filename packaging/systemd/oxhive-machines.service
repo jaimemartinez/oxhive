@@ -13,6 +13,7 @@ After=network.target network-online.target remote-fs.target dbus.service oxhive-
 RequiresMountsFor=/var/lib/oxhive
 # Going to rescue mode does not switch anything off.
 IgnoreOnIsolate=yes
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

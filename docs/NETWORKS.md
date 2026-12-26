@@ -142,7 +142,9 @@ answers from one that begins.
 
 - Another node, or the link: the local machines do not notice.
 - `oxhive-vm`: traffic goes on. Nobody learns of new machines meanwhile.
-- `oxhive-net`: traffic goes on, but no address is given and the page does not know who is connected.
+- `oxhive-net`: traffic goes on, and the rules stay as they were, in the kernel. Meanwhile they cannot be changed, no address is
+  given and the page does not know who is connected. The address of a machine is given for 24 hours, so after a day without
+  the module those that ask for it lose it. systemd starts it again by itself, for as long as it takes.
 - A network that this node cannot make: it is refused, and everything stays as it was. `oxhive-net` also checks afterwards that the
   interfaces that the node needs are still there, and undoes the change if not.
 

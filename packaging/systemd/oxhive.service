@@ -4,6 +4,7 @@ Documentation=file:///usr/share/doc/oxhive/README.md
 # The network drives are left after the machines when the node shuts down.
 After=network.target remote-fs.target oxhive-volumes.service oxhive-shares.service oxhive-folders.service
 RequiresMountsFor=/var/lib/oxhive
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

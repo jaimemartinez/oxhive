@@ -62,6 +62,15 @@ could manage other units.
 - `Nice=-10` is for the consensus and the high availability. The supervisor starts the other modules, and
   with them the machines, with the usual priority.
 
+## A service that fails
+
+systemd by itself gives up on a service that starts more than five times in ten seconds, by failing or because
+somebody restarts it, and then it stays off until a person comes. With a socket, the socket ends too. So every
+unit has `StartLimitIntervalSec=0`: it is tried again every few seconds for as long as it takes. That wait does not
+grow (`RestartSteps=`): systemd only counts from zero again when somebody starts the service by hand, so one that
+failed a few times in months would take the longest wait at each later failure. The version of Debian 12 does not
+have it either.
+
 ## Shutting down the node
 
 `oxhive-machines.service` does nothing while the node runs. When the node shuts down or restarts,
