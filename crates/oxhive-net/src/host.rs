@@ -4,7 +4,8 @@ use crate::error::{Error, Result};
 use crate::cards::Facts;
 use crate::crossing::Crossing;
 use crate::door::{Door, Seen};
-use crate::model::{BOND, BRIDGE, BondMode, DOOR, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
+use crate::front::Served;
+use crate::model::{BOND, BRIDGE, BondMode, DOOR, FRONT, GIVER, MESH, TAP, TUNNEL, VLAN, VXLAN};
 use crate::plan::{ALIAS, Filter, Joined, Link, LinkKind, Mesh, NodeState, Step};
 use crate::rules::{MARK, RESET, TABLE};
 use serde_json::Value;
@@ -63,13 +64,40 @@ pub trait Host: Send + Sync {
         self.look(false).map(|()| String::new())
     }
     /// What another firewall of the node does with what is ours and crosses it.
-    fn crossing(&self) -> Option<Crossing> {
+    fn crossing(&self, _services: &[Served]) -> Option<Crossing> {
         None
+    }
+    /// Notes what is seen in this table, or stops doing it.
+    fn see(&self, _table: Option<&str>) -> Result<()> {
+        Err(Error::Unsupported("What is seen can only be noted on Linux".into()))
+    }
+    /// The table is still there.
+    fn sees(&self) -> bool {
+        false
+    }
+    fn seen(&self) -> Result<String> {
+        self.see(None).map(|()| String::new())
+    }
+    /// The connections that the node remembers and are open.
+    fn open(&self) -> Result<Vec<crate::seen::Open>> {
+        self.see(None).map(|()| vec![])
     }
     /// Lets in these devices and no other, or takes everything away. Returns what is known of them
     /// and what does not work.
     fn door(&self, _want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
         Err(Error::Unsupported("Remote access only works on Linux".into()))
+    }
+    /// Puts the cards of the services, who gets to them and nothing else. Returns what is not right.
+    fn fronts(&self, _want: &[crate::front::Place]) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+    /// The same as `door`, without doing anything, if it was left like this a moment ago and still looks so.
+    fn door_as_left(&self, _want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+        None
+    }
+    /// Leaves an interface for each of these cards, joined to its bridge, and no other.
+    fn outside(&self, _want: &[crate::outside::Card], _owner: u32) -> Result<crate::outside::Settled> {
+        Err(Error::Unsupported("Machines can only be on a bridge of the node on Linux".into()))
     }
 }
 
@@ -124,7 +152,7 @@ pub fn parse(raw: &Raw, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         if let Some(below) = text(l, "link").filter(|_| l["linkinfo"]["info_kind"] != "veth") {
             env.uppers.entry(below).or_default().push(name.clone());
         }
-        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND, DOOR].iter().any(|p| name.starts_with(p));
+        let prefixed = [BRIDGE, VLAN, VXLAN, TAP, MESH, TUNNEL, GIVER, BOND, DOOR, FRONT].iter().any(|p| name.starts_with(p));
         let owned = prefixed && (mine.contains(&name) || l["ifalias"] == ALIAS);
         match owned.then(|| link_kind(l, raw.owners.get(&name))).flatten() {
             Some(kind) => {
@@ -211,6 +239,7 @@ fn link_kind(l: &Value, owner: Option<&u32>) -> Option<LinkKind> {
         "tun" => Some(LinkKind::Tap { owner: *owner? }),
         "veth" if l["ifname"].as_str()?.starts_with(TAP) => Some(LinkKind::Cable),
         "veth" if l["ifname"].as_str()?.starts_with(DOOR) => Some(LinkKind::Door),
+        "veth" if l["ifname"].as_str()?.starts_with(FRONT) => Some(LinkKind::Front),
         _ => None,
     }
 }
@@ -314,8 +343,8 @@ fn parse_filter(raw: &Raw, env: &mut Env) -> Result<Option<Filter>> {
 }
 
 impl Host for Box<dyn Host> {
-    fn crossing(&self) -> Option<Crossing> {
-        (**self).crossing()
+    fn crossing(&self, services: &[Served]) -> Option<Crossing> {
+        (**self).crossing(services)
     }
     fn read(&self, mine: &BTreeSet<String>) -> Result<(NodeState, Env)> {
         (**self).read(mine)
@@ -332,8 +361,29 @@ impl Host for Box<dyn Host> {
     fn looked(&self) -> Result<String> {
         (**self).looked()
     }
+    fn see(&self, table: Option<&str>) -> Result<()> {
+        (**self).see(table)
+    }
+    fn sees(&self) -> bool {
+        (**self).sees()
+    }
+    fn seen(&self) -> Result<String> {
+        (**self).seen()
+    }
+    fn open(&self) -> Result<Vec<crate::seen::Open>> {
+        (**self).open()
+    }
     fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
         (**self).door(want)
+    }
+    fn fronts(&self, want: &[crate::front::Place]) -> Result<Vec<String>> {
+        (**self).fronts(want)
+    }
+    fn door_as_left(&self, want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+        (**self).door_as_left(want)
+    }
+    fn outside(&self, want: &[crate::outside::Card], owner: u32) -> Result<crate::outside::Settled> {
+        (**self).outside(want, owner)
     }
 }
 
@@ -379,9 +429,35 @@ impl Host for Simulated {
     fn looked(&self) -> Result<String> {
         Ok(r#"{"nftables":[]}"#.into())
     }
+    fn see(&self, _: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+    fn sees(&self) -> bool {
+        true
+    }
+    fn seen(&self) -> Result<String> {
+        self.looked()
+    }
+    fn open(&self) -> Result<Vec<crate::seen::Open>> {
+        Ok(vec![])
+    }
     fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
         let seen = |d: &crate::door::Entry| Seen { key: d.key, address: Some(d.address), from: None, last: None, received: 0, sent: 0 };
         Ok((want.into_iter().flat_map(|w| &w.devices).map(seen).collect(), vec![]))
+    }
+    /// Its bridges are the interfaces that are not cards and are called `br` something.
+    fn outside(&self, want: &[crate::outside::Card], _: u32) -> Result<crate::outside::Settled> {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let env = &mut s.1;
+        let (names, open): (Vec<_>, _) = (want.iter().map(|c| c.tap()).collect(), env.in_use.clone());
+        env.ifaces.retain(|n, _| !n.starts_with(crate::model::OUTSIDE) || names.contains(n) || open.contains(n));
+        let left = env.ifaces.keys().filter(|n| n.starts_with(crate::model::OUTSIDE) && !names.contains(n)).count();
+        let done = want.iter().map(|c| {
+            let mtu = env.ifaces.get(&c.bridge).filter(|i| !i.physical && c.bridge.starts_with("br")).map(|i| i.mtu).ok_or(crate::outside::MISSING)?;
+            env.ifaces.insert(c.tap(), Iface { mtu, master: Some(c.bridge.clone()), up: true, carrier: false, physical: false });
+            Ok(mtu)
+        }).collect();
+        Ok((done, left))
     }
 }
 
@@ -391,6 +467,19 @@ pub struct SystemHost {
     pub key: PathBuf,
     /// The last time that the firewalls were read.
     pub crossed: std::sync::Mutex<Option<crate::crossing::Known>>,
+    #[cfg(target_os = "linux")]
+    left: std::sync::Mutex<Option<crate::door::linux::Left>>,
+}
+
+impl SystemHost {
+    pub fn new(key: PathBuf) -> Self {
+        Self {
+            key,
+            crossed: Default::default(),
+            #[cfg(target_os = "linux")]
+            left: Default::default(),
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -424,6 +513,8 @@ pub(crate) mod linux {
     use std::time::{Duration, Instant};
 
     const TIMEOUT: Duration = Duration::from_secs(20);
+    /// Whoever holds the table of what is seen.
+    static HOLDER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
     /// No shell, fixed environment and a time limit.
     pub(crate) fn exec(program: &str, args: &[&str], input: &str) -> Result<String> {
@@ -520,8 +611,8 @@ pub(crate) mod linux {
             Ok((state, env))
         }
 
-        fn crossing(&self) -> Option<Crossing> {
-            crate::crossing::now(&self.crossed)
+        fn crossing(&self, services: &[Served]) -> Option<Crossing> {
+            crate::crossing::now(&self.crossed, services)
         }
 
         fn run(&self, steps: &[Step]) -> Result<()> {
@@ -597,8 +688,63 @@ pub(crate) mod linux {
             exec("nft", &["-j", "-p", "list", "table", "bridge", crate::talks::TABLE], "")
         }
 
+        /// A program that waits holds the table: when it ends, whoever ends it, the kernel deletes it.
+        fn see(&self, table: Option<&str>) -> Result<()> {
+            let mut held = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut c) = held.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let Some(table) = table else { return Ok(()) };
+            let mut c = Command::new("nft").arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            let sent = c.stdin.as_mut().map(|p| std::io::Write::write_all(p, table.as_bytes()).and_then(|()| std::io::Write::flush(p)));
+            *held = Some(c);
+            drop(held);
+            let last = table.lines().last().unwrap_or_default().split("goto ").nth(1).unwrap_or_default().to_string();
+            let ready = || self.seen().is_ok_and(|t| t.split_whitespace().collect::<String>().contains(&format!("\"goto\":{{\"target\":\"{last}\"}}")));
+            for _ in 0..100 {
+                if ready() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            self.see(None)?;
+            Err(Error::internal(match sent {
+                Some(Err(e)) => format!("nft did not take the table: {e}"),
+                _ => "nftables or the kernel does not take a table that belongs to a program. It needs nftables 1.0.9 and Linux 5.12".into(),
+            }))
+        }
+
+        fn sees(&self) -> bool {
+            HOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        }
+
+        fn seen(&self) -> Result<String> {
+            exec("nft", &["-j", "-p", "list", "table", "bridge", crate::seen::TABLE], "")
+        }
+
+        fn open(&self) -> Result<Vec<crate::seen::Open>> {
+            crate::open::read()
+        }
+
         fn door(&self, want: Option<&Door>) -> Result<(Vec<Seen>, Vec<String>)> {
-            crate::door::linux::settle(want, &self.key.with_file_name(crate::door::KEY))
+            // Forgotten first: if it is only half done, it is not as it was left.
+            *self.left.lock().unwrap() = None;
+            let (devices, problems) = crate::door::linux::settle(want, &self.key.with_file_name(crate::door::KEY))?;
+            *self.left.lock().unwrap() = want.map(|w| crate::door::linux::Left::now(w, &problems));
+            Ok((devices, problems))
+        }
+
+        fn fronts(&self, want: &[crate::front::Place]) -> Result<Vec<String>> {
+            crate::front::linux::settle(want)
+        }
+
+        fn door_as_left(&self, want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+            self.left.lock().unwrap().as_ref()?.still(want)
+        }
+
+        fn outside(&self, want: &[crate::outside::Card], owner: u32) -> Result<crate::outside::Settled> {
+            crate::outside::linux::settle(want, owner)
         }
     }
 }

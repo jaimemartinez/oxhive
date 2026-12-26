@@ -3,7 +3,15 @@
 //! It only reads the other modules over loopback. Whatever does not answer is reported as
 //! "no data", never as "all well".
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
+pub mod added;
 pub mod api;
+#[path = "../../oxhive-supervisor/src/shared/later.rs"]
+pub mod later;
 pub mod config;
 pub mod engine;
 pub mod guard;
@@ -61,7 +69,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Reads a token, creating it the first time.
 pub fn token(path: &Path) -> Result<String> {
     if !path.exists() {
-        write_private(path, random_hex(32)?.as_bytes())?;
+        let t = random_hex(32)?;
+        later::write(path.into(), t.clone().into(), write_private);
+        return Ok(t);
     }
     let t = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let t = t.trim();
@@ -71,6 +81,29 @@ pub fn token(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_that_are_written_at_once_do_not_mix() {
+        let dir = std::env::temp_dir().join(format!("oxhive-watch-later-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..200 {
+            let all = [("api.addr", format!("127.0.0.1:{i}")), ("api.token", format!("{i:064}"))];
+            let begin = std::sync::Barrier::new(all.len());
+            std::thread::scope(|s| {
+                for (name, text) in &all {
+                    let (file, begin) = (dir.join(name), &begin);
+                    s.spawn(move || {
+                        begin.wait();
+                        super::later::write(file, text.clone().into(), super::write_private);
+                    });
+                }
+            });
+            for (name, text) in all {
+                assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), text, "{name}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn dates() {
         for (secs, text) in [

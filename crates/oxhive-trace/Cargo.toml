@@ -1,0 +1,22 @@
+[package]
+name = "oxhive-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Looks at what really goes by the card of one machine, for the VM manager: which rule drops it, what is answered, and a capture to a file. For a short time, and it leaves nothing behind"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "net"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["process", "thread"] }

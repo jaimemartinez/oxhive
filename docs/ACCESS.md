@@ -12,7 +12,7 @@ somebody adds up. Nothing takes away: there are no rules that forbid, so there i
 |---|---|
 | Everything | The node itself and every machine |
 | Some machines | Chosen one by one |
-| A tag | The machines with that tag that were [accepted](#tags) |
+| A tag | The machines and containers with that tag that were [accepted](#tags) |
 | A network | Connecting machines to it |
 | A storage location | Putting disks there |
 
@@ -79,7 +79,7 @@ everything, at the browser.
 ## Containers
 
 [Containers](CONTAINERS.md) have the same permissions as machines and are chosen in the same list, with numbers of their own.
-They have no tags, so they are not in projects: creating or copying one takes the whole node.
+They have [tags](#tags) and count in [projects](#projects) like machines, but creating or copying one takes the whole node.
 
 - **The terminal is a permission apart from the console.** A machine asks who it is; the terminal of a container gives its
   administrator at once, without a password. The console of a container only shows what it writes.
@@ -92,7 +92,12 @@ They have no tags, so they are not in projects: creating or copying one takes th
 - **[Updating](UPDATES.md) takes an administrator of everything**, also only to see the page. It is not in the catalogue, so no role of
   one's own can include it: a package is run as root, and whoever puts one can do anything on the node. Updating several
   nodes is only done at the browser or with a token of the node that begins it.
+- **[The devices of the node](DEVICES.md)** are given with a permission of their own, over everything: with a drive
+  goes what is in it, and the node loses it. Taking one away from a machine is changing that machine.
+- **[How the node should be](SETUP.md) takes the same**, and also the second factor of whoever has one to change something.
 - **[The drives](DRIVES.md) and their health** are seen with the node, by whoever sees its alerts.
+- **Who is told of the alerts** is decided by an administrator of the whole node, at its own page and with a
+  second factor at that moment ([how](../crates/oxhive-watch/README.md#deliveries)). No role of one's own gives it.
 - **[Images from their address](IMAGES.md)** go with managing images. The places inside the network that they may come from do
   not: only an administrator of everything, at the browser of that node, writes that list.
 - **Reading the [logs](LOGS.md)** is a permission of its own, for the page and for the report, and is only given over
@@ -101,7 +106,7 @@ They have no tags, so they are not in projects: creating or copying one takes th
 
 ## What each machine gets of the node
 
-**[Its importance and its limits](RESOURCES.md)** are a permission of their own, only given over everything: what one machine gets
+**[Its importance, its guarantees and its limits](RESOURCES.md)** are a permission of their own, only given over everything: what one machine gets
 the others do not. Whoever may change the settings of a machine can save them, and those stay as they were.
 
 ## A machine that could be running somewhere else
@@ -124,9 +129,17 @@ be deciding who gets in. So a tag gives access to a machine only once it is **ac
 Taking the tag off, by anybody who may change the machine, takes the access away at once. Putting it back does
 not return it.
 
+Containers have tags too, and so do their volumes. The tag of a volume gives nothing to anybody: it says that the volume
+counts in a project. What is accepted for containers and volumes is written beside, in `access-later.json`. An earlier version
+does not read it, and if it changes the groups or roles meanwhile, on coming back the containers and volumes have to be accepted
+again. If the tags of the containers cannot be read, the log of the server says so and nothing is given.
+
+If the node loses a container or a volume that counted, by a drive that is missing for example, what the project has is not
+known: nothing of it grows until it comes back, or until somebody says in *Roles and groups* that it is to be forgotten.
+
 ## Projects
 
-A **project** is a tag with limits: how many machines, cores, memory and disk the machines accepted for that tag
+A **project** is a tag with limits: how many machines, cores, memory and disk the machines and containers accepted for that tag
 have together. Whoever has a role that creates machines over that tag can create them there without having the
 node. A tag without limits does not let anybody create, so nothing is open by an oversight.
 
@@ -146,6 +159,11 @@ node. A tag without limits does not let anybody create, so nothing is open by an
   comes protected and without fixed addresses for whoever may not configure the whole node.
 - The number of the machine is not chosen by whoever creates it there, because a number that is taken would tell
   of a machine they do not see. The numbers of a project are told only to those who have something over its tag.
+- **Containers count** as one machine each, with their part of a core, their memory and their disk. Each of their volumes counts as
+  disk with its own tag, on or off, whoever has it. While a change waits for the next start, the largest of both counts.
+- **The snapshots of a container are not counted**, and each one is a whole copy. So each project says how many each container may
+  keep: 8, unless an administrator writes another number. The page shows apart what they take. Those of machines are not counted either.
+- **Whoever cannot create may ask**, for a machine that an administrator prepared and for a time ([the catalogue](SELF-SERVICE.md)).
 - Limits are of this node. The same tag on another node has nothing to do with them.
 
 `largest-disks.json`, beside the configuration of a machine that went back to a snapshot, has the largest size of each disk. It is

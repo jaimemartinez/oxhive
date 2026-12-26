@@ -27,6 +27,8 @@ The first password of `admin` is in `/var/lib/oxhive/logs/vm.log`. To change it:
 sudo -u oxhive /usr/lib/oxhive/oxhive-vm --data /var/lib/oxhive passwd && sudo systemctl restart oxhive
 ```
 
+It asks for it twice and shows nothing while it is typed. A script gives it once, by the standard input.
+
 ## Licences of the libraries
 
 The programs have hundreds of libraries compiled inside, and their licences ask that their notices go with
@@ -118,8 +120,9 @@ inside, a drive that is pulled out and connected again is not seen until Oxhive 
 Storage locations on other drives need `ReadWritePaths` too, in the same way
 (`ReadWritePaths=-/mnt/disks`), so that the machines on other drives start even if that one is missing.
 
-**Cards connected to a bridge do not work with this unit**: QEMU needs for that a helper
-that runs as root, and the unit forbids it. NAT and published ports do work.
+Cards connected to a bridge that you made in the node need `oxhive-net`, which makes their interface: this unit
+has no permission over the network. It only joins to a bridge that is there, and leaves it as it was. The helper of
+QEMU (`qemu-bridge-helper`) and `/etc/qemu/bridge.conf` are not used.
 
 Machines are also confined from each other, with nothing to set up: see
 [CONFINEMENT.md](https://github.com/jaimemartinez/oxhive/blob/main/docs/CONFINEMENT.md). To refuse to
@@ -130,7 +133,11 @@ start them without full confinement, add `"--confinement", "required"` to the ar
 `oxhive-net` does need to change the network of the node, so it has its own unit,
 `oxhive-net.service`, which runs as root with only `CAP_NET_ADMIN`. It is **not enabled**: a node
 with only NAT does not need it. To use its networks: `sudo apt install nftables` and
-`sudo systemctl enable --now oxhive-net`.
+`sudo systemctl enable --now oxhive-net`. Without that package systemd skips it, and the page of networks says so.
+
+It starts `oxhive-front.service` with it, which shares the connections to the
+[services of several machines](../docs/FRONT.md). It has a user that only exists while it runs, and may
+only listen at the first 1024 ports.
 
 [Networks between nodes](../docs/NETWORKS.md) use UDP port 14790, which has to be open between them.
 To change it, the same on every node, add `--nodes-port`. The kernel loads `wireguard` and `geneve` by
@@ -148,22 +155,47 @@ network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM
 does not start without `/etc/oxhive/folders.toml`; it needs the package `virtiofsd`. It runs as root without
 network, with `CAP_SYS_ADMIN` to leave each `virtiofsd` alone with its folder and without root.
 
-`oxhive-node` reads the [health of the drives](../docs/DRIVES.md) and the messages of the services with
-root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
+`oxhive-node` reads the [health of the drives](../docs/DRIVES.md) the messages of the services, and whether the
+kernel ended a machine for lack of memory, with root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
 drives to read. `sudo systemctl disable --now oxhive-node` turns it off, and then the health of the drives is
 shown as not known. NVMe drives need nothing else; the rest, `smartmontools`, which is recommended.
 `sudo /usr/lib/oxhive/oxhive-node drives` shows the same in a terminal.
 
+`oxhive-devices` gives [USB devices of the node](../docs/DEVICES.md) to machines. It runs as root without network, and
+only while it is needed: `oxhive-devices.socket`, enabled on install, starts it when somebody asks, and it ends after a
+minute if no machine is set to have any. It refuses those that the node uses. `sudo systemctl disable --now oxhive-devices.socket`
+turns it off: the machines keep the ones they have until they stop, and get no more.
+`sudo /usr/lib/oxhive/oxhive-devices list` shows them in a terminal.
+
 `oxhive-shares` connects the [network drives](../docs/STORAGE.md#network-drives-from-the-page) that are added from the page. It
 is enabled on install and does nothing until there is one. It runs as root, because only root can mount, and what
 it mounts is seen by the whole node, in `/var/lib/oxhive-shares/at`. Passwords of SMB are in `private/shares.json` beside it, only for
-root and not encrypted. `sudo systemctl disable --now oxhive-shares` turns it off; what was connected stays until the next restart.
+root and not encrypted. It has three capabilities. `CAP_SYS_ADMIN` is to mount, and `CAP_CHOWN` to give the VM manager the file system that it makes in a
+drive of blocks. `CAP_SETUID` is for one step alone: to open the folder of a drive as its owner before it is left, to
+write out what is missing, because that folder may be closed also to root. The process that does it gives it up right after, before it
+unmounts. The rest of them, with `mkfs.ext4` and `iscsiadm`, begin without it, and the service keeps it only to hand it over.
+`sudo systemctl disable --now oxhive-shares` turns it off; what was connected stays until the next restart.
+
+`oxhive-trace` [follows a packet and captures](../docs/TRAFFIC.md) what goes by the card of a machine, when somebody asks.
+`oxhive-trace.socket`, enabled on install, starts it, and it ends half a minute after the last question. It is not
+root: it runs as a user that only exists meanwhile, with `CAP_NET_ADMIN` and `CAP_NET_RAW`, and it needs `nftables`.
+`sudo systemctl disable --now oxhive-trace.socket` turns it off, and then the rules are read all the same.
+
+`oxhive-keeper` tells [how the node is set up](../docs/SETUP.md), and repairs it when a person accepts the exact change on the page. It is enabled
+on install and changes nothing by itself. It runs as root, can only write in the four folders where it has a file of its own, and opens no
+connections. `sudo systemctl disable --now oxhive-keeper` turns it off. `sudo /usr/lib/oxhive/oxhive-keeper look` shows the same in a terminal,
+`undo` undoes the change that waits for a confirmation, and `log` shows all that it changed. `trial/way.py` tries the
+[two cards for the way to the node](../docs/NETWORKS-NODE.md) in a test machine, with cables and power that are cut. `trial/way_cluster.py` does it in a cluster of three
+separate servers with protected machines.
 
 `oxhive-update` changes the version when it is asked from the [page of updates](../docs/UPDATES.md). It installs
 packages, so it is root without limits, and it only takes what was signed by a key in
 `/etc/oxhive/update-keys` or in the package, which brings none yet. `sudo systemctl disable --now oxhive-update` turns it off.
-`trial/run.sh` tries it with real packages and power cuts, in a test machine that it makes.
+`trial/run.sh` tries it with real packages and power cuts, in a test machine that it makes. After each change it also tries
+that a card of the node can be handed over, up to where QEMU would take it: there is no real QEMU in that machine.
+`trial/devices/run.sh` is the one that starts machines with cards, without updates.
 `trial/cards.py` tries the network cards of a real Ubuntu on its first starts, on a computer that is thrown away after.
+`trial/agent.py` does it with the guest agent, when the first start is cut or has no network.
 
 `oxhive-box` runs [Linux containers](../docs/CONTAINERS.md). It is **not enabled** either: install
 `runc xz-utils dmsetup nftables` and run `sudo systemctl enable --now oxhive-box`. It runs as root, and the
@@ -176,6 +208,11 @@ An upgrade replaces the programs and then restarts the service; the machines do 
 the service was stopped, it stays stopped. `apt remove` stops Oxhive and leaves the running
 machines running. Neither `remove` nor `purge` deletes `/var/lib/oxhive`, the user that owns
 it, or what you added to `/etc/oxhive`.
+
+Updating QEMU restarts nothing: a machine goes on with the one that it started with until it is stopped and started again. Ubuntu runs `needrestart`
+after each update, which would restart Oxhive because of those machines, each time until the last one is started again. The package tells it in
+`/etc/needrestart/conf.d/oxhive.conf` not to look at them. For what Oxhive itself uses, like the C library, it is still restarted: the machines go on,
+but what it was doing is interrupted, and everybody has to log in again, because the sessions are only in its memory.
 
 ## What to check on a test machine
 
@@ -191,7 +228,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-front.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service oxhive-devices.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

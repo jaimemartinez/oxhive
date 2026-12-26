@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 206" width="720" height="206" role="img" aria-labelledby="title desc">
+<title id="title">The way between your keyboard and the machine</title>
+<desc id="desc">Your browser sends keys to Oxhive, which knows who you are and gives them to the machine. Pictures come back by the same way. The machine has no port of its own for the screen.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="person" viewBox="0 0 16 16"><path d="M8 2.5a2.7 2.7 0 1 0 0 5.4 2.7 2.7 0 0 0 0-5.4zM2.8 13.5c.4-2.6 2.5-4 5.2-4s4.8 1.4 5.2 4"/></symbol>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip-run" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-run" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="205" rx="8"/>
+<rect class="plain" x="24" y="40" width="170" height="84" rx="8"/>
+<use href="#person" class="icon" x="38" y="54" width="24" height="24"/>
+<text class="b" x="70" y="71">Your browser</text>
+<text class="soft mid" x="109" y="106">draws the pictures</text>
+<rect class="iron" x="275" y="40" width="170" height="84" rx="8"/>
+<use href="#node" class="icon" x="289" y="54" width="24" height="24"/>
+<text class="b" x="321" y="71">Oxhive</text>
+<text class="soft mid" x="360" y="106">knows who you are</text>
+<rect class="run" x="526" y="40" width="170" height="84" rx="8"/>
+<use href="#machine" class="icon run" x="540" y="54" width="24" height="24"/>
+<text class="b" x="572" y="71">Machine</text>
+<text class="soft mid" x="611" y="106">sees a keyboard</text>
+<path class="go" d="M194 64H271" marker-end="url(#tip)"/>
+<text class="mid" x="232" y="56">keys</text>
+<path class="go" d="M445 64H522" marker-end="url(#tip)"/>
+<text class="mid" x="483" y="56">keys</text>
+<path class="go run" d="M275 100H198" marker-end="url(#tip-run)"/>
+<text class="mid" x="235" y="120">pictures</text>
+<path class="go run" d="M526 100H449" marker-end="url(#tip-run)"/>
+<text class="mid" x="487" y="120">pictures</text>
+<text x="24" y="162">The screen of the machine has no port of its own in your network.</text>
+<text class="soft" x="24" y="184">Every two seconds Oxhive looks again whether you may still see it.</text>
+</svg>

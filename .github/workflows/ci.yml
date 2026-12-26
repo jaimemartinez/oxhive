@@ -1,72 +1,35 @@
-name: ci
+# The networks of Oxhive between whole virtual servers: LACP against a switch that speaks it, a machine as router, a tunnel, a node
+# of an older version, Docker, remote access and many machines at once. See packaging/trial/networks.py. It downloads systems,
+# so it is started by hand or by a branch of its own, and never with the usual checks. All its parts are rehearsed first: see trial.yml.
+name: networks
 on:
+  workflow_dispatch:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
+  group: networks-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+  networks:
+    uses: ./.github/workflows/trial.yml
+    with:
+      trial: networks
+      parts: '["cables", "between", "wide", "cards", "away", "old", "many"]'
+      # The other four were good in their last rehearsal.
+      rehearse: '["wide", "cards", "old"]'
+      minutes: 90
+      arguments: --inside /var/tmp/now/inside/ubuntu-24.04-server-cloudimg-amd64.img --old /var/tmp/now/old/oxhive_0.0.1_amd64.deb
+      # The older version is the last one with networks between nodes and without names nor IPv6 in them. Its page had no button to let
+      # other nodes reach it: the trial writes `--node-listen` in its file, as that page said.
+      also: |
+        mkdir -p /var/tmp/now/inside && cd /var/tmp/now/inside
+        at=https://cloud-images.ubuntu.com/releases/24.04/release
+        curl -fsSLO --proto =https --retry 5 "$at/ubuntu-24.04-server-cloudimg-amd64.img"
+        curl -fsSL --proto =https --retry 5 "$at/SHA256SUMS" | grep 'ubuntu-24.04-server-cloudimg-amd64.img$' | sha256sum -c
+        cd "$GITHUB_WORKSPACE"
+        git clone -q . ../old && git -C ../old checkout -q 9ebe18d0
+        cd ../old
+        CARGO_TARGET_DIR=$PWD/target cargo build --release --locked --workspace --bins
+        packaging/build-deb.sh --version 0.0.1 --out /var/tmp/now/old

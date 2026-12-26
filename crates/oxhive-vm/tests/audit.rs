@@ -235,7 +235,7 @@ async fn no_secret_reaches_it() {
         "settings": { "password": MARK, "name": { "x": MARK } }, "disks": [{ "password": MARK }], "networks": [{ "password": MARK, "forwards": [MARK] }], "access": { "secret": MARK },
     });
     for (method, path, _) in RULES.iter().filter(|r| r.1 != "/logout") {
-        let url = path.replace("{token}", &format!("oxh_{MARK}")).replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{place}", "first");
+        let url = path.replace("{token}", &format!("oxh_{MARK}")).replace("{id}", "100").replace("{index}", "0").replace("{slot}", "9").replace("{action}", "none").replace("{place}", "first");
         let url = url.replace(['{', '}'], "");
         for body in [everything.clone(), json!(MARK), json!([MARK]), json!({ "type": "key", "code": MARK, "down": true })] {
             let (status, _) = s.call(&s.admin, method, &format!("{url}?x={MARK}"), Some(body)).await;
@@ -262,6 +262,31 @@ async fn no_secret_reaches_it() {
             assert!(!text.contains(secret.as_str()), "{place}: {}", text.split('\n').find(|l| l.contains(secret.as_str())).unwrap());
         }
     }
+}
+
+/// Anything can be typed or pasted in those fields: only what is known to be what it says is written.
+#[tokio::test]
+async fn what_is_asked_about_the_traffic_is_written_once_it_is_known() {
+    let s = Server::new().await;
+    s.machine(100, "web").await;
+    for (from, to, service) in [("vm-100", "192.0.2.9", "tcp/443"), ("vm-999", "correct horse", "hunter2"), ("web", "192.0.2.9 x", "tcp/443 x")] {
+        assert_ne!(s.call(&s.admin, "POST", "/networks/try", Some(json!({ "from": from, "to": to, "service": service }))).await.0, 200);
+    }
+    assert_eq!(s.texts("action=network.try").await, [
+        "admin could not follow a packet from (not known) to (not known) on (not known)",
+        "admin could not follow a packet from (not known) to (not known) on (not known)",
+        "admin could not follow a packet from vm-100 to 192.0.2.9 on tcp/443",
+    ]);
+    for body in [json!({ "machine": 100, "network": MARK, "seconds": 10, "mib": 1 }), json!({ "machine": MARK, "network": [MARK], "seconds": MARK, "mib": MARK, "whole": MARK })] {
+        s.call(&s.admin, "POST", "/networks/captures", Some(body)).await;
+    }
+    s.call(&s.admin, "DELETE", &format!("/networks/captures/{MARK}"), None).await;
+    for (method, body) in [("GET", None), ("PUT", Some(json!({ "on": MARK }))), ("PUT", Some(json!({ "on": true }))), ("DELETE", None)] {
+        s.call(&s.admin, method, &format!("/networks/seen/{MARK}"), body).await;
+    }
+    assert_eq!(s.texts("action=traffic.history").await, ["admin could not look at what was seen on (not known)"]);
+    assert_eq!(s.log("action=traffic.capture").await[1]["fields"]["machine"], 100);
+    assert!(!s.written().contains(MARK));
 }
 
 #[tokio::test]

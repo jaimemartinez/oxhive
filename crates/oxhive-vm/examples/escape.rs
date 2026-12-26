@@ -46,6 +46,8 @@ fn attempt(what: &str, with: &str) -> std::io::Result<()> {
         "tcp" => TcpStream::connect(with).map(drop),
         "listen" => TcpListener::bind(with).map(drop),
         "udp" => UdpSocket::bind(with).map(drop),
+        // By its number: 15 is what the kernel says of what is plugged in.
+        "netlink" => call(unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, number()) } as i64),
         "kill" => call(unsafe { libc::kill(number(), 0) } as i64),
         "trace" => call(unsafe { libc::ptrace(libc::PTRACE_SEIZE, number(), 0, 0) }),
         "memory" => {

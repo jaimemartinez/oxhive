@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 334" width="720" height="334" role="img" aria-labelledby="title desc">
+<title id="title">Three ways to connect a machine</title>
+<desc id="desc">In a network of only this node, web and db are joined and nothing goes out. In a physical network they are joined to each other and to the cable of the node, where the office is. With NAT each one goes out by itself, and they do not see each other.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="333" rx="8"/>
+<rect class="iron" x="24" y="24" width="208" height="200" rx="8"/>
+<text class="b" x="40" y="50">Only this node</text>
+<text class="soft" x="40" y="72">Nobody outside</text>
+<rect class="run" x="40" y="90" width="80" height="44" rx="5"/>
+<text class="mid" x="80" y="117">web</text>
+<rect class="run" x="136" y="90" width="80" height="44" rx="5"/>
+<text class="mid" x="176" y="117">db</text>
+<rect class="net" x="40" y="166" width="176" height="40" rx="5"/>
+<text class="mid" x="128" y="191">The network</text>
+<path class="go net" d="M80 134V164"/>
+<path class="go net" d="M176 134V164"/>
+<rect class="iron" x="256" y="24" width="208" height="200" rx="8"/>
+<text class="b" x="272" y="50">A physical network</text>
+<text class="soft" x="272" y="72">The laptops too</text>
+<rect class="run" x="272" y="90" width="80" height="44" rx="5"/>
+<text class="mid" x="312" y="117">web</text>
+<rect class="run" x="368" y="90" width="80" height="44" rx="5"/>
+<text class="mid" x="408" y="117">db</text>
+<rect class="net" x="272" y="166" width="176" height="40" rx="5"/>
+<text class="mid" x="360" y="191">The network</text>
+<path class="go net" d="M312 134V164"/>
+<path class="go net" d="M408 134V164"/>
+<rect class="iron" x="488" y="24" width="208" height="200" rx="8"/>
+<text class="b" x="504" y="50">NAT</text>
+<text class="soft" x="504" y="72">Only outwards</text>
+<rect class="run" x="504" y="90" width="80" height="44" rx="5"/>
+<text class="mid" x="544" y="117">web</text>
+<rect class="run" x="600" y="90" width="80" height="44" rx="5"/>
+<text class="mid" x="640" y="117">db</text>
+<rect class="plain" x="504" y="166" width="80" height="40" rx="5"/>
+<text class="mid" x="544" y="191">NAT</text>
+<rect class="plain" x="600" y="166" width="80" height="40" rx="5"/>
+<text class="mid" x="640" y="191">NAT</text>
+<path class="go" d="M544 134V164" marker-end="url(#tip)"/>
+<path class="go" d="M640 134V164" marker-end="url(#tip)"/>
+<rect class="net" x="256" y="266" width="440" height="44" rx="5"/>
+<text class="mid" x="476" y="293">The cable of the node, with the office</text>
+<path class="go net" d="M360 206V264"/>
+<path class="go" d="M544 206V264" marker-end="url(#tip)"/>
+<path class="go" d="M640 206V264" marker-end="url(#tip)"/>
+<text class="soft mid" x="128" y="293">Nothing goes out</text>
+</svg>

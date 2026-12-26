@@ -8,6 +8,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,9 +47,13 @@ pub struct Bucket {
     pub region: String,
     pub key: String,
     pub secret: String,
-    /// KiB each second, in each direction. None for all that there is.
+    /// KiB each second of what is sent there. None for all that there is.
     #[serde(default)]
     pub limit: Option<u32>,
+    /// The same for what is read from there, as when a machine is restored. A program of an earlier
+    /// version refuses a file that has it, so it is never written here but in `beside`.
+    #[serde(default, skip_serializing)]
+    pub limit_back: Option<u32>,
     /// Certificate of the server, in PEM, if no known authority signed it.
     #[serde(default)]
     pub ca: Option<String>,
@@ -64,7 +69,37 @@ impl std::fmt::Debug for Bucket {
     }
 }
 
+/// What is written beside the file of the bucket, and may be lost without losing the place.
+#[derive(Default, Serialize, Deserialize)]
+struct Beside {
+    #[serde(default)]
+    limit_back: Option<u32>,
+}
+
 impl Bucket {
+    fn beside(at: &Path) -> PathBuf {
+        at.with_extension("beside.json")
+    }
+
+    /// From its file, and what is beside it.
+    pub fn read(at: &Path) -> Result<Self> {
+        let mut b: Self = serde_json::from_slice(&std::fs::read(at)?).with_context(|| format!("{} does not say where a repository is", at.display()))?;
+        // It is only a speed: without knowing it, there is none.
+        if let Some(own) = std::fs::read(Self::beside(at)).ok().and_then(|f| serde_json::from_slice::<Beside>(&f).ok()) {
+            b.limit_back = own.limit_back;
+        }
+        Ok(b)
+    }
+
+    /// Before the file of the bucket itself.
+    pub fn write_beside(&self, at: &Path) -> Result<()> {
+        let file = Self::beside(at);
+        if self.limit_back.is_none() && !file.exists() {
+            return Ok(());
+        }
+        Ok(std::fs::write(file, serde_json::to_vec(&Beside { limit_back: self.limit_back })?)?)
+    }
+
     /// For people, without secrets.
     pub fn place(&self) -> String {
         format!("{}/{}{}{}", self.url.trim_end_matches('/'), self.bucket, if self.folder.is_empty() { "" } else { "/" }, self.folder)
@@ -78,7 +113,7 @@ impl Bucket {
         ensure!(self.folder.is_empty() || self.folder.len() <= 200 && self.folder.split('/').all(|p| !p.is_empty() && plain(p) && !p.starts_with('.')), "the folder can only have letters, digits, dots, hyphens and underscores");
         ensure!(!self.region.is_empty() && plain(&self.region), "that is not a region");
         ensure!(!self.key.is_empty() && self.key.bytes().all(|b| b.is_ascii_graphic() && !b"/,=".contains(&b)) && !self.secret.is_empty(), "the key and its secret are needed");
-        ensure!(self.limit.is_none_or(|l| l >= 128), "the limit of the network cannot be under 128 KiB/s");
+        ensure!([self.limit, self.limit_back].into_iter().flatten().all(|l| l >= 128), "the limit of the network cannot be under 128 KiB/s");
         Ok(())
     }
 }
@@ -261,6 +296,32 @@ fn between<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
     Some(&s[at..at + s[at..].find(&format!("</{tag}>"))?])
 }
 
+/// If its certificate is what fails, what to do about it: waiting cures none of these. Only the text of
+/// the error tells them apart, and `said` is how the library tells it to a person.
+fn distrust(error: &str, said: &str, given: bool) -> Option<String> {
+    if !error.contains("InvalidCertificate") {
+        return None;
+    }
+    let is = |names: &[&str]| names.iter().any(|n| error.contains(n));
+    let why = if is(&["CaUsedAsEndEntity"]) {
+        "the certificate of the storage is that of an authority, which signs others, and not one for a server. Make another one with the extension basicConstraints=CA:FALSE, or sign one with it, and use that one in the storage"
+    } else if is(&["NotValidForName"]) {
+        "the certificate of the storage is of another name. Write the address with the name that its certificate has, or give it one for this address"
+    } else if is(&["Expired"]) {
+        "the certificate of the storage has expired. If it is not old, the clock of this node is wrong"
+    } else if is(&["NotValidYet"]) {
+        "the certificate of the storage is not valid yet: the clock of this node, or of the storage, is wrong"
+    } else if is(&["UnknownIssuer"]) && given {
+        "the certificate of the storage is not signed by the one that was given as its own"
+    } else if is(&["UnknownIssuer"]) {
+        "the certificate of the storage is signed by somebody that this node does not know. If the storage is yours, paste the certificate of whoever signed it in \"Certificate of its own\""
+    } else {
+        // Also what the library may add some day: with its own words it can be looked for.
+        return Some(format!("the certificate of the storage is damaged, or was not made for a server ({said})"));
+    };
+    Some(why.into())
+}
+
 impl S3 {
     pub fn new(bucket: Bucket) -> Result<Self> {
         bucket.check()?;
@@ -280,9 +341,9 @@ impl S3 {
             .tls_config(tls.build())
             .build()
             .into();
-        let speed = u64::from(bucket.limit.unwrap_or(0)) << 10;
-        let tap = || Tap { speed: speed.into(), next: Mutex::new(Instant::now()) };
-        Ok(Self { bucket, agent, up: tap(), down: tap(), plain: AtomicBool::new(false), vain: AtomicU64::new(0) })
+        let tap = |limit: Option<u32>| Tap { speed: (u64::from(limit.unwrap_or(0)) << 10).into(), next: Mutex::new(Instant::now()) };
+        let (up, down) = (tap(bucket.limit), tap(bucket.limit_back));
+        Ok(Self { bucket, agent, up, down, plain: AtomicBool::new(false), vain: AtomicU64::new(0) })
     }
 
     fn once(&self, method: &str, path: &str, query: &str, new: bool, body: &[u8], (left, asks): (Duration, Option<Duration>)) -> Result<Answer, ureq::Error> {
@@ -378,6 +439,9 @@ impl S3 {
                     }
                 }
                 Err(e) => {
+                    if let Some(why) = distrust(&format!("{e:?}"), &e.to_string(), self.bucket.ca.is_some()) {
+                        return Err(io::Error::other(why));
+                    }
                     // Perhaps it answered without waiting for the whole body and hung up, and that
                     // answer was lost. From now on it is asked before the body is sent.
                     lost += 1;
@@ -523,7 +587,7 @@ mod tests {
                 std::thread::spawn(move || while attend(c.as_ref().unwrap(), does, &n).is_some() {});
             }
         });
-        let bucket = Bucket { url, bucket: "copies".into(), folder: "node".into(), region: "us-east-1".into(), key: "k".into(), secret: "s".into(), limit: None, ca: None };
+        let bucket = Bucket { url, bucket: "copies".into(), folder: "node".into(), region: "us-east-1".into(), key: "k".into(), secret: "s".into(), limit: None, limit_back: None, ca: None };
         (S3::new(bucket).unwrap(), count)
     }
 
@@ -663,11 +727,49 @@ mod tests {
     }
 
     #[test]
+    fn what_is_wrong_with_a_certificate_says_what_to_do() {
+        let of = |e: &str, given| distrust(&format!("Rustls(InvalidCertificate({e}))"), "in its words", given).unwrap();
+        assert!(of("UnknownIssuer", false).contains("Certificate of its own") && of("UnknownIssuer", true).contains("was given"));
+        assert!(of("Other(OtherError(CaUsedAsEndEntity))", true).contains("CA:FALSE"));
+        assert!(of("NotValidForNameContext { expected: x }", true).contains("another name") && of("ExpiredContext { time: 1 }", true).contains("expired"));
+        assert!(of("SomethingNew", true).ends_with("(in its words)"));
+        assert_eq!(distrust("Io(Os { code: 111, kind: ConnectionRefused })", "refused", false), None);
+    }
+
+    #[test]
     fn base64_like_everybody() {
         for (a, b) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
             assert_eq!(base64(a.as_bytes()), b);
         }
         assert_eq!(base64(&[0xfb, 0xff, 0xfe]), "+//+");
+    }
+
+    #[test]
+    fn the_speed_back_is_apart_and_an_earlier_version_reads_the_rest() {
+        let dir = std::env::temp_dir().join(format!("oxhive-beside-{}", hex(&crate::key::random::<6>().unwrap())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("place.json");
+        let b = Bucket { url: "https://s3.example.com".into(), bucket: "copies".into(), folder: "node".into(), region: region(), key: "K".into(), secret: "S".into(), limit: Some(512), limit_back: Some(256), ca: None };
+        let save = |b: &Bucket| {
+            b.write_beside(&file).unwrap();
+            std::fs::write(&file, serde_json::to_vec(b).unwrap()).unwrap();
+        };
+        save(&b);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("limit_back"), "an earlier version would refuse the whole file");
+        assert!(Bucket::read(&file).unwrap() == b);
+        let speeds = |b: Bucket| { let s = S3::new(b).unwrap(); [&s.up, &s.down].map(|t| t.speed.load(Ordering::Relaxed) >> 10) };
+        assert_eq!(speeds(Bucket::read(&file).unwrap()), [512, 256]);
+        // Damaged or gone, only the speed is lost. And whoever writes it by hand has it in one file.
+        std::fs::write(Bucket::beside(&file), b"{").unwrap();
+        assert_eq!(speeds(Bucket::read(&file).unwrap()), [512, 0]);
+        save(&Bucket { limit_back: None, ..b.clone() });
+        assert_eq!(speeds(Bucket::read(&file).unwrap()), [512, 0]);
+        std::fs::remove_file(Bucket::beside(&file)).unwrap();
+        let mut by_hand = serde_json::to_value(&b).unwrap();
+        by_hand["limit_back"] = 300.into();
+        std::fs::write(&file, by_hand.to_string()).unwrap();
+        assert_eq!(speeds(Bucket::read(&file).unwrap()), [512, 300]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The example of the documentation of Amazon, "GET Bucket (List Objects)".
@@ -681,9 +783,9 @@ mod tests {
 
     #[test]
     fn what_is_not_a_bucket_is_refused() {
-        let good = Bucket { url: "https://s3.example.com:9000".into(), bucket: "copies".into(), folder: "node-1/a".into(), region: region(), key: "K".into(), secret: "S".into(), limit: None, ca: None };
+        let good = Bucket { url: "https://s3.example.com:9000".into(), bucket: "copies".into(), folder: "node-1/a".into(), region: region(), key: "K".into(), secret: "S".into(), limit: None, limit_back: None, ca: None };
         good.check().unwrap();
-        for bad in [Bucket { url: "ftp://x".into(), ..good.clone() }, Bucket { url: "http://x/y".into(), ..good.clone() }, Bucket { url: "http://a@b".into(), ..good.clone() }, Bucket { bucket: "a/b".into(), ..good.clone() }, Bucket { folder: "../x".into(), ..good.clone() }, Bucket { folder: "a//b".into(), ..good.clone() }, Bucket { secret: String::new(), ..good.clone() }, Bucket { limit: Some(1), ..good.clone() }] {
+        for bad in [Bucket { url: "ftp://x".into(), ..good.clone() }, Bucket { url: "http://x/y".into(), ..good.clone() }, Bucket { url: "http://a@b".into(), ..good.clone() }, Bucket { bucket: "a/b".into(), ..good.clone() }, Bucket { folder: "../x".into(), ..good.clone() }, Bucket { folder: "a//b".into(), ..good.clone() }, Bucket { secret: String::new(), ..good.clone() }, Bucket { limit: Some(1), ..good.clone() }, Bucket { limit_back: Some(127), ..good.clone() }] {
             assert!(bad.check().is_err(), "{bad:?}");
         }
         assert!(!format!("{good:?}").contains('S'), "the secret is not told");

@@ -8,6 +8,7 @@ use super::backup::{blocking, is_disk};
 use super::*;
 use anyhow::{bail, ensure};
 use axum::body::Bytes;
+use futures_util::StreamExt;
 use oxhive_backup::Reader;
 use oxhive_files::wire::{MOST, Request, What};
 use std::io::{BufReader, Read, Write};
@@ -168,6 +169,7 @@ impl Download {
                 Err(e) => Some((Err(std::io::Error::other(format!("{e:#}"))), None)),
             }
         })
+        .fuse()
     }
 }
 
@@ -234,7 +236,6 @@ pub(super) fn readers() -> Arc<Semaphore> {
 mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
-    use futures_util::StreamExt;
 
     /// A disk of 1440 KiB with `HELLO.TXT` and `DOCS/A.BIN`, of 512 bytes a piece.
     fn floppy(hello: &[u8], a: &[u8]) -> Vec<u8> {
@@ -288,7 +289,7 @@ mod tests {
         std::fs::write(&raw, floppy(b"hello", &a)).unwrap();
         let disk = m.disk_file(&m.entry(100).unwrap().vm(), 0).unwrap();
         qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "raw".as_ref(), "-O".as_ref(), "qcow2".as_ref(), raw.as_os_str(), disk.as_os_str()]).await.unwrap();
-        qemu::img(&m.tools, ["resize".as_ref(), disk.as_os_str(), "1G".as_ref()]).await.unwrap();
+        qemu::img(&m.tools, ["resize".as_ref(), "-f".as_ref(), "qcow2".as_ref(), disk.as_os_str(), "1G".as_ref()]).await.unwrap();
         m.backup(100, false).await.unwrap();
         let b = lab.newest().await["id"].as_str().unwrap().to_string();
 

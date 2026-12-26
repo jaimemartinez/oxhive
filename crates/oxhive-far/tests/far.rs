@@ -107,7 +107,7 @@ impl Lab {
 
     fn bucket(&self, may: May) -> Bucket {
         let k = Keys::open(&self.d.0.join("far")).unwrap().add("copies", may, None).unwrap();
-        Bucket { url: format!("http://{}", self.at), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, ca: None }
+        Bucket { url: format!("http://{}", self.at), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, limit_back: None, ca: None }
     }
 
     /// The file that says how to get there, with a new key.
@@ -274,7 +274,7 @@ fn storages_without_conditional_writes_serve_too() {
         });
         let app = Router::new().fallback(oxhive_far::handle).with_state(Far::new(keys)).layer(odd);
         rt.spawn(async move { axum::serve(l, app).await });
-        let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, ca: None };
+        let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, limit_back: None, ca: None };
         assert!(try_key(&bucket).unwrap().deletes);
         let place = d.0.join("place.json");
         std::fs::write(&place, serde_json::to_vec(&bucket).unwrap()).unwrap();
@@ -322,7 +322,7 @@ fn what_had_to_go_again_is_counted() {
     });
     let app = Router::new().fallback(oxhive_far::handle).with_state(Far::new(keys)).layer(busy);
     rt.spawn(async move { axum::serve(l, app).await });
-    let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, ca: None };
+    let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, limit_back: None, ca: None };
     let place = d.0.join("place.json");
     std::fs::write(&place, serde_json::to_vec(&bucket).unwrap()).unwrap();
     let (a, b) = (encrypted(&d.0.join("here"), "a"), Repo::create_encrypted(&place, &secret("b"), &recovery().0, CHEAP).unwrap());
@@ -427,7 +427,7 @@ fn killed_at_any_moment_on_either_side_it_loses_nothing() {
     let k = Keys::open(&there).unwrap().add("copies", May::Add, None).unwrap();
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut server = Server::new(&there, port);
-    let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: Some(20 << 10), ca: None };
+    let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: Some(20 << 10), limit_back: None, ca: None };
     std::fs::write(here.join("place.json"), serde_json::to_vec(&bucket).unwrap()).unwrap();
     drop(Repo::create_encrypted(&here.join("place.json"), &secret("b"), &recovery().0, CHEAP).unwrap());
     let a = encrypted(&here, "a");
@@ -634,7 +634,9 @@ fn speed_of(limit: u32, delay: u64, small: bool, chunks: usize) -> (f64, f64) {
     let lab = Lab::new("speed");
     let here = Dir::new("far-speed-here");
     let file = lab.d.0.join("slow.json");
-    std::fs::write(&file, serde_json::to_vec(&Bucket { limit: Some(limit), ..lab.bucket(May::All) }).unwrap()).unwrap();
+    let bucket = Bucket { limit: Some(limit), limit_back: Some(limit), ..lab.bucket(May::All) };
+    bucket.write_beside(&file).unwrap();
+    std::fs::write(&file, serde_json::to_vec(&bucket).unwrap()).unwrap();
     let (a, b) = (encrypted(&here.0, "a"), Repo::create_encrypted(&file, &secret("b"), &recovery().0, CHEAP).unwrap());
     let mut data = noise(if small { 3 } else { chunks }, 7);
     if small {
@@ -668,6 +670,26 @@ fn speed_of(limit: u32, delay: u64, small: bool, chunks: usize) -> (f64, f64) {
     let back = speed(first, false);
     assert!(same && got == data.len());
     (last, back)
+}
+
+/// The limit is of what goes out. Whoever restores a machine is in a hurry.
+#[test]
+fn what_is_read_back_goes_as_fast_as_it_can() {
+    let lab = Lab::new("back");
+    let here = Dir::new("far-back-here");
+    let file = lab.d.0.join("slow.json");
+    std::fs::write(&file, serde_json::to_vec(&Bucket { limit: Some(1024), ..lab.bucket(May::All) }).unwrap()).unwrap();
+    let (a, b) = (encrypted(&here.0, "a"), Repo::create_encrypted(&file, &secret("b"), &recovery().0, CHEAP).unwrap());
+    let data = noise(6, 8);
+    save_as(&a, "100", &data);
+    let start = Instant::now();
+    let copy = sync(&a, &b).unwrap().copied.remove(0);
+    let there = start.elapsed();
+    let start = Instant::now();
+    assert!(b.read_all(&copy.disks[0]).unwrap() == data);
+    let back = start.elapsed();
+    println!("6 MiB with a limit of 1 MiB/s: {there:?} there and {back:?} back");
+    assert!(there > Duration::from_secs(4) && back * 2 < there, "{there:?} there, {back:?} back");
 }
 
 /// Two servers write and another cleans, all the time, on the same storage.
@@ -731,7 +753,7 @@ fn https_with_its_own_certificate() {
     let port = l.local_addr().unwrap().port();
     let (keys, dir) = (Keys::open(&d.0).unwrap(), d.0.clone());
     rt.spawn(async move { tls::serve(l, Far::new(keys), Some(&dir)).await });
-    let good = Bucket { url: format!("https://localhost:{port}"), bucket: k.bucket, folder: String::new(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, ca: Some(pem) };
+    let good = Bucket { url: format!("https://localhost:{port}"), bucket: k.bucket, folder: String::new(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: None, limit_back: None, ca: Some(pem) };
     assert!(!try_key(&good).unwrap().deletes);
     // Another certificate is not accepted, nor none.
     let e = Dir::new("far-tls-other");
@@ -750,7 +772,7 @@ fn another_storage_understands_us() {
     let (d, here) = (Dir::new("far-s3"), Dir::new("far-s3-here"));
     std::fs::create_dir_all(&d.0).unwrap();
     let folder = format!("run-{}", std::process::id());
-    let b = Bucket { url: url.into(), bucket: bucket.into(), folder, region: "us-east-1".into(), key: key.into(), secret: secret_key.into(), limit: None, ca: None };
+    let b = Bucket { url: url.into(), bucket: bucket.into(), folder, region: "us-east-1".into(), key: key.into(), secret: secret_key.into(), limit: None, limit_back: None, ca: None };
     println!("{:?}", try_key(&b).unwrap());
     let file = d.0.join("place.json");
     std::fs::write(&file, serde_json::to_vec(&b).unwrap()).unwrap();
@@ -807,7 +829,7 @@ fn what_it_costs() {
         let copies = format!("copies{}", limit.unwrap_or(0));
         let k = keys.add(&copies, May::All, None).unwrap();
         let _server = Server::new(&there, port);
-        let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: limit.map(|l| l << 10), ca: None };
+        let bucket = Bucket { url: format!("http://127.0.0.1:{port}"), bucket: k.bucket, folder: "node".into(), region: "us-east-1".into(), key: k.key, secret: k.secret, limit: limit.map(|l| l << 10), limit_back: None, ca: None };
         let file = d.0.join("place.json");
         std::fs::write(&file, serde_json::to_vec(&bucket).unwrap()).unwrap();
         let b = Repo::create_encrypted(&file, &secret("b"), &recovery().0, CHEAP).unwrap();

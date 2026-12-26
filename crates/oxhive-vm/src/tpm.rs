@@ -55,7 +55,7 @@ pub fn write(vm_dir: &Path, state: &[u8]) -> Result<()> {
     write_atomic(&state_path(vm_dir), state)
 }
 
-fn private_folder(dir: &Path) -> std::io::Result<()> {
+pub fn private_folder(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);

@@ -164,6 +164,27 @@ async fn other_damaged_files_only_stop_their_machine() {
 }
 
 #[tokio::test]
+async fn a_migration_that_cannot_be_written_down_only_stops_its_machine() {
+    let lab = Lab::new().await;
+    let vm: Value = serde_json::from_slice(&std::fs::read(config_of(&lab)).unwrap()).unwrap();
+    let file = lab.1.join("moves/abc.json");
+    let record = json!({ "id": "abc", "node": "n", "stage": "received", "vm": vm, "live": true, "resume": false, "hooked": false, "runtime": null }).to_string();
+    // Nobody can write where the new record goes first.
+    std::fs::create_dir_all(lab.1.join("moves/abc.tmp")).unwrap();
+    std::fs::write(&file, &record).unwrap();
+    let m = Lab::open(&lab.1);
+    let u = m.entry(100).unwrap().unread().expect("it waits");
+    assert!(u.why.contains("cannot be written") && u.cure.contains("Free space"), "{u}");
+    assert!(m.is_lost("abc"), "neither yes nor no to the other node");
+    no(m.start(100).await);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), record);
+    std::fs::remove_dir(lab.1.join("moves/abc.tmp")).unwrap();
+    let m = Lab::open(&lab.1);
+    assert!(!m.is_lost("abc"));
+    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap()["stage"], "refused");
+}
+
+#[tokio::test]
 async fn high_availability_does_not_take_it_for_one_that_is_gone() {
     let lab = Lab::new().await;
     let identity = lab.0.ha_list()["machines"][0]["identity"].as_str().unwrap().to_string();
@@ -179,19 +200,84 @@ async fn high_availability_does_not_take_it_for_one_that_is_gone() {
     }
 }
 
+/// Every file of a folder with what it has.
+fn all_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if f.path().is_dir() {
+            out.extend(all_of(&f.path()));
+        } else {
+            out.insert(f.path(), std::fs::read(f.path()).unwrap());
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_memory_of_one_that_cannot_be_read_waits_with_it() {
+    let lab = Lab::new().await;
+    let dir = lab.0.vm_dir(100);
+    lab.0.start(100).await.unwrap();
+    lab.0.snapshot_with_memory(100, "kept").await.unwrap();
+    lab.0.suspend(100).await.unwrap();
+    let good = std::fs::read(config_of(&lab)).unwrap();
+    std::fs::write(config_of(&lab), with(&good, |v| v["settings"]["later"] = json!(1))).unwrap();
+    // What would be cleaned if it could be read.
+    std::fs::create_dir_all(dir.join("moments/half")).unwrap();
+    std::fs::write(dir.join("moments/half/going.json"), r#"{"ran":true}"#).unwrap();
+    std::fs::write(dir.join("memory/going.json"), r#"{"ran":true}"#).unwrap();
+    let files = || (all_of(&dir.join("memory")), all_of(&dir.join("moments")));
+    let had = files();
+    assert!(had.0.len() == 3 && had.1.len() >= 3, "{:?}", had.1.keys());
+    let m = Lab::open(&lab.1);
+    m.adopt().await;
+    let v = serde_json::to_value(m.view(100).unwrap()).unwrap();
+    assert!(v["unread"]["why"].is_string() && v["suspended"]["at"].is_u64(), "{v}");
+    for r in [
+        no(m.start(100).await), no(m.suspend(100).await), no(m.forget_memory(100).await), no(m.memory_check(100).await), no(m.snapshot_return(100, "kept").await),
+        no(m.snapshot_with_memory(100, "more").await), no(m.snapshot_create(100, "more").await), no(m.snapshot_rollback(100, "kept").await), no(m.snapshot_delete(100, "kept").await),
+    ] {
+        assert!(r.contains("does not know: later"), "{r}");
+    }
+    m.read_again().await;
+    assert!(files() == had);
+    // Once it can be read it is a suspended machine, and it goes on.
+    std::fs::write(config_of(&lab), &good).unwrap();
+    m.read_again().await;
+    assert!(!dir.join("moments/half").exists() && dir.join("moments/kept/ram").exists());
+    assert!(m.entry(100).unwrap().is_suspended());
+    m.start(100).await.unwrap();
+    assert!(m.entry(100).unwrap().went_on().is_some() && !dir.join("memory").exists());
+    // Written, and its QEMU still there: it does not go on by its own.
+    m.disconnect().await;
+    std::fs::create_dir_all(dir.join("memory")).unwrap();
+    for (f, b) in &had.0 {
+        std::fs::write(f, b).unwrap();
+    }
+    std::fs::write(config_of(&lab), with(&good, |v| v["settings"]["later"] = json!(1))).unwrap();
+    let m = Lab::open(&lab.1);
+    m.adopt().await;
+    for cmd in ["cont", "system_reset"] {
+        assert!(no(m.command(100, cmd).await).contains("suspended"));
+    }
+    assert!(m.entry(100).unwrap().runtime().is_some());
+    m.stop(100).await.unwrap();
+    assert!(all_of(&dir.join("memory")) == had.0);
+}
+
 #[test]
 fn a_version_says_all_that_it_understands() {
     let all = understood();
     for c in CHOICES {
         assert!(all.iter().filter(|w| w.starts_with(&format!("{c}="))).count() > 1 && all.contains(c), "{c}: {all:?}");
     }
-    for w in ["name", "autostart.delay_secs", "networks.mode=user", "networks.mac", "networks.forwards.guest", "disks.size_gib", "disks.place", "resources.cpu_limit", "folders.name", "folders.write"] {
+    for w in ["name", "autostart.delay_secs", "networks.mode=user", "networks.mac", "networks.forwards.guest", "disks.size_gib", "disks.place", "resources.cpu_limit", SERVICES, "folders.name", "folders.write", "suspended", "network-exits"] {
         assert!(all.contains(w), "{w}: {all:?}");
     }
     assert!(all.iter().all(|w| !w.contains(['?', ' ', ',']) && w.is_ascii()), "{all:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn it_is_known_which_ones_an_earlier_version_would_not_read() {
     let lab = Lab::new().await;
     let m = &lab.0;
@@ -206,6 +292,30 @@ async fn it_is_known_which_ones_an_earlier_version_would_not_read() {
     }
     let before: Vec<String> = now.iter().filter(|w| *w != "resources.importance=background" && !w.starts_with("folders")).cloned().collect();
     assert!(m.too_new_for(&before).is_empty());
+    assert_eq!((m.exits_lost_by(&now).await, m.exits_lost_by(&[]).await), (Some(vec![]), Some(vec![])));
+    // What is written beside is read, but does not count.
+    let r = json!({ "importance": "critical", "network_limit": 100 });
+    let s = Settings { resources: Some(serde_json::from_value(r).unwrap()), ..m.entry(100).unwrap().vm().settings };
+    m.update(100, s, false).await.unwrap();
+    assert!(m.plainer_for(&now).is_empty() && m.held_by(&now).is_empty());
+    let few: Vec<String> = now.iter().filter(|w| !["resources.network_limit", "give_back"].contains(&w.as_str())).cloned().collect();
+    assert!(m.too_new_for(&few).is_empty() && m.held_by(&few).is_empty());
+    assert_eq!(m.plainer_for(&few), [json!({ "id": 100, "name": "lab" })]);
+
     m.entry(100).unwrap().vm.write().unwrap().settings.folders = Some(vec![crate::model::SharedFolder { name: "media".into(), write: false }]);
     assert!(m.too_new_for(&now).is_empty() && m.too_new_for(&before) == [json!({ "id": 100, "name": "lab" })]);
+    // One that knows nothing of suspending would start it from its disks, and of folders would not read it.
+    m.entry(100).unwrap().vm.write().unwrap().settings.folders = None;
+    assert!(m.lost_by(&[]).is_empty());
+    m.start(100).await.unwrap();
+    m.suspend(100).await.unwrap();
+    let only = |l: &[&str]| now.iter().filter(|w| !l.iter().any(|x| w.starts_with(x))).cloned().collect::<Vec<_>>();
+    let one = json!({ "id": 100, "name": "lab" });
+    assert_eq!((m.lost_by(&now), m.lost_by(&[]), m.lost_by(&only(&["suspended"]))), (vec![], vec![one.clone()], vec![one]));
+    // With folders that wait for its next start, it waits there for both reasons.
+    let next = Settings { folders: Some(vec![crate::model::SharedFolder { name: "media".into(), write: false }]), ..m.entry(100).unwrap().vm().settings };
+    m.entry(100).unwrap().vm.write().unwrap().next = Some(next);
+    let (neither, both) = (only(&["suspended", "folders"]), json!({ "id": 100, "name": "lab", "suspended": true }));
+    assert_eq!((m.too_new_for(&neither), m.lost_by(&neither)), (vec![both], vec![]));
+    assert_eq!((m.too_new_for(&only(&["folders"])), m.lost_by(&only(&["folders"]))), (vec![json!({ "id": 100, "name": "lab" })], vec![]));
 }

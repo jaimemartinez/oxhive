@@ -9,7 +9,7 @@ fail() { echo "FAIL $1"; wrong+=("$1"); }
 
 look() {
     local said all=("$@")
-    [ $# != 0 ] || all=(not_mounted nothing_of_the_build nothing_of_the_computer no_policy no_password only_that_firmware licences no_zfs unchanged signed starts capabilities ours sources)
+    [ $# != 0 ] || all=(not_mounted nothing_of_the_build nothing_of_the_computer no_policy no_password only_that_firmware licences no_zfs zones unchanged signed starts capabilities ours sources)
     for c in "${all[@]}"; do
         said=$("$c" 2>&1) || said="${said:-it ended with an error and said nothing}"
         if [ -z "$said" ]; then echo "ok   $c"; else fail "$c: $(head -c 1500 <<<"$said")"; fi
@@ -45,6 +45,9 @@ only_that_firmware() {
     there=$(chroot "$root" dpkg-query -W -f '${Package} ${Section}\n' | sed -nE 's#^([^ ]+) (contrib|non-free|non-free-firmware)/.*#\1#p' | LC_ALL=C sort | xargs)
     [ "$there" = "${firmware[*]}" ] || echo "of what is not free there is: ${there:-nothing}"
 }
+
+# The hours of the backups are those of a place, and another package brings the list of them.
+zones() { for z in Europe/Madrid America/Santiago Australia/Lord_Howe; do [ -s "$root/usr/share/zoneinfo/$z" ] || echo "it does not know the hour of $z"; done; }
 
 # Every program that our services and our list of modules start.
 ours() {
