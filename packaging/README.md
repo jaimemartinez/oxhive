@@ -118,8 +118,9 @@ inside, a drive that is pulled out and connected again is not seen until Oxhive 
 Storage locations on other drives need `ReadWritePaths` too, in the same way
 (`ReadWritePaths=-/mnt/disks`), so that the machines on other drives start even if that one is missing.
 
-**Cards connected to a bridge do not work with this unit**: QEMU needs for that a helper
-that runs as root, and the unit forbids it. NAT and published ports do work.
+Cards connected to a bridge that you made in the node need `oxhive-net`, which makes their interface: this unit
+has no permission over the network. It only joins to a bridge that is there, and leaves it as it was. The helper of
+QEMU (`qemu-bridge-helper`) and `/etc/qemu/bridge.conf` are not used.
 
 Machines are also confined from each other, with nothing to set up: see
 [CONFINEMENT.md](https://github.com/jaimemartinez/oxhive/blob/main/docs/CONFINEMENT.md). To refuse to
@@ -130,7 +131,11 @@ start them without full confinement, add `"--confinement", "required"` to the ar
 `oxhive-net` does need to change the network of the node, so it has its own unit,
 `oxhive-net.service`, which runs as root with only `CAP_NET_ADMIN`. It is **not enabled**: a node
 with only NAT does not need it. To use its networks: `sudo apt install nftables` and
-`sudo systemctl enable --now oxhive-net`.
+`sudo systemctl enable --now oxhive-net`. Without that package systemd skips it, and the page of networks says so.
+
+It starts `oxhive-front.service` with it, which shares the connections to the
+[services of several machines](../docs/FRONT.md). It has a user that only exists while it runs, and may
+only listen at the first 1024 ports.
 
 [Networks between nodes](../docs/NETWORKS.md) use UDP port 14790, which has to be open between them.
 To change it, the same on every node, add `--nodes-port`. The kernel loads `wireguard` and `geneve` by
@@ -148,11 +153,25 @@ network and with few capabilities, but one of them is `CAP_SYS_ADMIN`, which LVM
 does not start without `/etc/oxhive/folders.toml`; it needs the package `virtiofsd`. It runs as root without
 network, with `CAP_SYS_ADMIN` to leave each `virtiofsd` alone with its folder and without root.
 
-`oxhive-node` reads the [health of the drives](../docs/DRIVES.md) and the messages of the services with
-root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
+`oxhive-store` keeps the disks of [replicated locations](../docs/REPLICATED.md). It runs from the start,
+as the same user as Oxhive and without capabilities, but does nothing and listens to nobody until this
+node is in a location. Then the other nodes reach it at TCP port 14793, which has to be open between them;
+only paired nodes get in, always encrypted. It can write in any drive outside `/home` where a folder
+belongs to `oxhive`. Restarting it makes the machines with replicated disks wait for a moment.
+It tells systemd all the time that it works. If it hangs, systemd kills it after 5 seconds and starts it
+again, and it is never given up however many times it fails.
+
+`oxhive-node` reads the [health of the drives](../docs/DRIVES.md) the messages of the services, and whether the
+kernel ended a machine for lack of memory, with root. It is enabled on install and changes nothing; it runs as root without network, and can only open the
 drives to read. `sudo systemctl disable --now oxhive-node` turns it off, and then the health of the drives is
 shown as not known. NVMe drives need nothing else; the rest, `smartmontools`, which is recommended.
 `sudo /usr/lib/oxhive/oxhive-node drives` shows the same in a terminal.
+
+`oxhive-devices` gives [USB devices of the node](../docs/DEVICES.md) to machines. It runs as root without network, and
+only while it is needed: `oxhive-devices.socket`, enabled on install, starts it when somebody asks, and it ends after a
+minute if no machine is set to have any. It refuses those that the node uses. `sudo systemctl disable --now oxhive-devices.socket`
+turns it off: the machines keep the ones they have until they stop, and get no more.
+`sudo /usr/lib/oxhive/oxhive-devices list` shows them in a terminal.
 
 `oxhive-shares` connects the [network drives](../docs/STORAGE.md#network-drives-from-the-page) that are added from the page. It
 is enabled on install and does nothing until there is one. It runs as root, because only root can mount, and what
@@ -164,6 +183,7 @@ packages, so it is root without limits, and it only takes what was signed by a k
 `/etc/oxhive/update-keys` or in the package, which brings none yet. `sudo systemctl disable --now oxhive-update` turns it off.
 `trial/run.sh` tries it with real packages and power cuts, in a test machine that it makes.
 `trial/cards.py` tries the network cards of a real Ubuntu on its first starts, on a computer that is thrown away after.
+`trial/agent.py` does it with the guest agent, when the first start is cut or has no network.
 
 `oxhive-box` runs [Linux containers](../docs/CONTAINERS.md). It is **not enabled** either: install
 `runc xz-utils dmsetup nftables` and run `sudo systemctl enable --now oxhive-box`. It runs as root, and the
@@ -191,7 +211,7 @@ lintian target/deb/oxhive_*.deb || true
 
 # Install
 sudo apt install -y ./target/deb/oxhive_*.deb
-systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-shares.service oxhive-volumes.service oxhive-folders.service oxhive-box.service
+systemd-analyze verify oxhive.service oxhive-machines.service oxhive-net.service oxhive-front.service oxhive-shares.service oxhive-volumes.service oxhive-store.service oxhive-folders.service oxhive-box.service oxhive-devices.service
 systemd-analyze security oxhive.service | tail -1
 systemctl is-active oxhive; systemctl is-enabled oxhive oxhive-net   # active; enabled, disabled
 oxhive status                                                        # vm, watch and advice: running

@@ -86,6 +86,10 @@ pub struct Reach {
     pub kvm: bool,
     /// Connections of its own to the network, for NAT, and the ports it may publish.
     pub nat: Option<Vec<u16>>,
+    /// Devices of USB may be handed to it while it runs.
+    pub usb: bool,
+    /// The groups of the cards of the node that it has. Its memory cannot leave its place.
+    pub cards: Vec<u32>,
 }
 
 #[cfg(target_os = "linux")]

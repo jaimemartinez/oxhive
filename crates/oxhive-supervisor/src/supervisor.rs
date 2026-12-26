@@ -45,6 +45,9 @@ pub struct ModuleStatus {
     pub last_exit: Option<String>,
 }
 
+/// Percentage of the time in which nothing at all could go on.
+const STARVED: f64 = 10.0;
+
 type Shared = Arc<Mutex<ModuleStatus>>;
 
 fn unix_now() -> u64 {
@@ -218,15 +221,20 @@ impl Job {
         if let Err(e) = self.log.rotate_if_needed() {
             note(format_args!("[{}] could not rotate the log: {e}", self.module.name));
         }
-        let out = self.log.open().context("cannot open its log")?;
+        // Without a log it starts just the same, and what it says goes where our own notices go.
+        let outs = self.log.open().and_then(|f| Ok((f.try_clone()?.into(), f.into())));
+        let (out, err): (Stdio, Stdio) = outs.unwrap_or_else(|e| {
+            note(format_args!("[{}] cannot open its log: {e}", self.module.name));
+            (Stdio::inherit(), Stdio::inherit())
+        });
         let mut cmd = Command::new(&self.module.command);
         cmd.args(&self.module.args)
             .arg("--supervised")
             .env("OXHIVE_DATA", &self.data)
             .envs(&self.module.env)
             .stdin(Stdio::piped())
-            .stdout(out.try_clone()?)
-            .stderr(out)
+            .stdout(out)
+            .stderr(err)
             .kill_on_drop(false);
         // Its own group: Ctrl-C from the terminal only reaches the supervisor, which closes cleanly.
         #[cfg(windows)]
@@ -288,12 +296,16 @@ impl Job {
         let interval = Duration::from_secs_f64(p.health_interval_secs);
         let started = Instant::now();
         let (mut answered, mut failures, mut good_since) = (false, 0, None);
+        let mut starving: Option<Instant> = None;
         loop {
             // Checked more often at startup, to know soon that it is ready.
             sleep(if answered { interval } else { interval.min(Duration::from_millis(500)) }).await;
             match http::fetch(*addr, path, false, Duration::from_secs_f64(p.health_timeout_secs)).await {
                 Ok(_) => {
                     (answered, failures) = (true, 0);
+                    if let Some(since) = starving.take() {
+                        note(format_args!("[{}] answers again after {:.0} s", self.module.name, since.elapsed().as_secs_f64()));
+                    }
                     update(&self.status, |s| (s.state, s.healthy) = (State::Running, Some(true)));
                     if good_since.get_or_insert_with(Instant::now).elapsed() >= reset_after {
                         self.forget(backoff);
@@ -302,6 +314,15 @@ impl Job {
                 Err(e) => {
                     good_since = None;
                     update(&self.status, |s| s.healthy = Some(false));
+                    if starved(&p.pressure) {
+                        let since = *starving.get_or_insert_with(|| {
+                            note(format_args!("[{}] does not answer ({e:#}), and nothing on the server could go on for {STARVED} % of the last 10 s or more, for lack of memory: it is given up to {:.0} s before it is taken for hung", self.module.name, p.starved_secs));
+                            Instant::now()
+                        });
+                        if since.elapsed().as_secs_f64() < p.starved_secs {
+                            continue;
+                        }
+                    }
                     if answered || started.elapsed().as_secs_f64() > p.start_grace_secs {
                         failures += 1;
                         if failures >= p.health_failures {
@@ -317,6 +338,16 @@ impl Job {
         backoff.reset();
         update(&self.status, |s| s.failures = 0);
     }
+}
+
+/// Whether everything on the server has been stopped for a good part of the last 10 seconds, waiting for memory.
+/// Killing a module then frees next to nothing, and the new one has to read its whole program again.
+fn starved(pressure: &Path) -> bool {
+    std::fs::read_to_string(pressure).ok().and_then(|t| stopped_for(&t)).is_some_and(|percent| percent >= STARVED)
+}
+
+fn stopped_for(pressure: &str) -> Option<f64> {
+    pressure.lines().find_map(|l| l.strip_prefix("full avg10="))?.split(' ').next()?.parse().ok()
 }
 
 fn ended(r: std::io::Result<std::process::ExitStatus>) -> String {
@@ -341,5 +372,20 @@ async fn terminate(child: &mut Child, stdin: Option<ChildStdin>, grace: Duration
     match killed {
         Ok(()) => "did not close in time; process killed".into(),
         Err(e) => format!("did not close in time and killing it failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_how_long_nothing_could_go_on() {
+        let text = |full| format!("some avg10=91.20 avg60=4.98 avg300=2.04 total=9\nfull avg10={full} avg60=1.00 avg300=0.10 total=7\n");
+        assert_eq!(stopped_for(&text("37.51")), Some(37.51));
+        for other in ["", "some avg10=91.20 avg60=4.98 avg300=2.04 total=9\n", &text("much")] {
+            assert_eq!(stopped_for(other), None, "{other}");
+        }
+        assert!(!starved(Path::new("/nowhere/memory")), "a kernel that does not say it");
     }
 }

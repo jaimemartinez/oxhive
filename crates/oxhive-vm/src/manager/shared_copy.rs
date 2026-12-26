@@ -8,6 +8,7 @@
 //! configuration is old, and gives it up without touching the disks.
 
 use super::ha::Record;
+use super::luggage::{Brought, Luggage};
 use super::storage::{Site, aside, made_from, sync_folder};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -36,6 +37,8 @@ pub(super) struct Copy {
     uefi: Option<(u64, u64)>,
     /// Who the owner is for the server of each drive of NFS, by the identity of its location.
     drives: BTreeMap<String, String>,
+    /// What it has of its own for backups and snapshots (`luggage.rs`). A node of an earlier version does not say it.
+    rules: Option<Value>,
 }
 
 /// How this node could start a machine.
@@ -55,6 +58,22 @@ pub(super) struct Reachable {
 /// Whether the server of any of their drives takes both nodes for one. Of one that does not say it, it is not known.
 fn is_same_client(ours: &BTreeMap<String, String>, theirs: &BTreeMap<String, String>) -> bool {
     theirs.iter().any(|(mark, who)| ours.get(mark) == Some(who))
+}
+
+/// What the nodes of a replicated location keep of a machine, instead of a folder: they have none.
+#[derive(Serialize, Deserialize)]
+struct Shelved {
+    copy: Copy,
+    vars: Option<String>,
+}
+
+fn note_of(id: u32, identity: &str) -> String {
+    format!("machine-{id}-{identity}")
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits = text.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok());
+    if text.len().is_multiple_of(2) { digits.collect() } else { None }
 }
 
 fn folder(site: &Site, id: u32, identity: &str) -> PathBuf {
@@ -189,6 +208,13 @@ impl Manager {
         None
     }
 
+    async fn shelved(&self, site: &Site, id: u32, identity: &str) -> anyhow::Result<Option<Shelved>> {
+        let Some(note) = self.read_note(site, note_of(id, identity)).await? else { return Ok(None) };
+        let s: Shelved = serde_json::from_str(&note.text).context("the shared configuration is damaged")?;
+        anyhow::ensure!(s.copy.epoch == note.epoch, "the shared configuration is damaged");
+        Ok(Some(s))
+    }
+
     async fn look_for(&self, id: u32, identity: &str) -> (Option<(Arc<Site>, Copy)>, Option<String>) {
         let (mut best, mut trouble): (Option<(Arc<Site>, Copy)>, _) = (None, None);
         // It becomes the name of a folder.
@@ -198,6 +224,9 @@ impl Manager {
         for site in self.storage.common() {
             let seen = async {
                 self.free_in(&site).await.map_err(|e| e.message)?;
+                if site.is_replicated() {
+                    return Ok(self.shelved(&site, id, identity).await.map_err(|e| format!("{}: {e:#}", site.words()))?.map(|s| s.copy));
+                }
                 let (dir, server) = (folder(&site, id, identity), self.storage.server().to_string());
                 aside(LIMIT, move || read_newest(&dir, &server)).await.ok_or(format!("{} does not answer", site.words()))?.map_err(|e| format!("{}: {e:#}", site.words()))
             };
@@ -256,6 +285,11 @@ impl Manager {
         self.fits(&vm, copy.uefi, Some(&copy.between)).await?;
         let vars = match copy.vars.clone() {
             None => None,
+            Some(name) if site.is_replicated() => {
+                let kept = self.shelved(&site, id, identity).await?.and_then(|s| unhex(&s.vars?));
+                let Some(vars) = kept.filter(|v| name_of(v) == name) else { return no("Its shared UEFI variables are missing or damaged".into()) };
+                Some(vars)
+            }
             Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') => {
                 let file = folder(&site, id, identity).join(&name);
                 let read = aside(LIMIT, move || std::fs::read(file)).await.and_then(std::result::Result::ok);
@@ -285,7 +319,8 @@ impl Manager {
         for l in vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| p.location.clone()).collect::<std::collections::BTreeSet<_>>() {
             self.free_in(&self.storage.site(Some(&l))?).await?;
         }
-        for (i, f) in self.disk_files(vm)?.into_iter().enumerate() {
+        self.can_open_replicated(vm).await?;
+        for (i, f) in self.disk_files(vm)?.into_iter().enumerate().filter(|(_, f)| !storage::is_replicated(f)) {
             // It changes nothing, and tells whether this user could write in it.
             let open = aside(LIMIT, move || std::fs::File::options().read(true).write(true).open(&f).and_then(|_| Ok(template::backing(&f)?.is_none()))).await;
             match open {
@@ -311,7 +346,7 @@ impl Manager {
             }
         }
         for c in &s.networks {
-            if let Network::Bridge { bridge } = &c.network
+            if let Network::Bridge { bridge, .. } = &c.network
                 && !Path::new("/sys/class/net").join(bridge).join("bridge").exists()
             {
                 return Err(Error::conflict(format!("Bridge {bridge} does not exist on this node")));
@@ -332,14 +367,17 @@ impl Manager {
     /// Makes the machine of another node this one's. The order that it is to start here is already
     /// on disk, and its epoch is above any other. With `create` held, `op` too if the machine was here,
     /// and its number looked at since then.
-    pub(super) async fn claim(self: &Arc<Self>, r: Box<Reachable>, epoch: u64) -> Result<Arc<Entry>> {
+    pub(super) async fn claim(self: &Arc<Self>, r: Box<Reachable>, epoch: u64) -> Result<(Arc<Entry>, Brought)> {
         let Reachable { mut vm, vars, copy, site } = *r;
         // It starts wherever it is told, not with this node.
         vm.settings.autostart = None;
         let (id, identity) = (vm.id, vm.identity.clone().unwrap_or_default());
         let record = Record { shared: Some(site.mark().into()), ..self.ha.of(id, Some(&identity)) };
         self.ha.save(id, record.clone())?;
-        self.write_ours(&site, &vm, Copy { epoch, vars: copy.vars, uefi: copy.uefi, ..Default::default() }, vars.clone()).await?;
+        // They never keep it off. If they are not known, what this node had of it stays.
+        let lost = copy.rules.as_ref().and_then(Luggage::read).and_then(|l| self.unpack(&vm, &l.own).err()).map(|e| e.message);
+        let brought = Brought { from: copy.owner_name, rules: copy.rules, lost };
+        self.write_ours(&site, &vm, Copy { epoch, vars: copy.vars, uefi: copy.uefi, rules: self.packed(&vm), ..Default::default() }, vars.clone()).await?;
         let dir = self.vm_dir(id);
         let put = |e: &Arc<Entry>| -> Result<()> {
             if let Some(v) = &vars {
@@ -349,7 +387,7 @@ impl Manager {
         };
         if let Ok(e) = self.entry(id) {
             put(&e)?;
-            return Ok(e);
+            return Ok((e, brought));
         }
         std::fs::create_dir(&dir)?;
         let e = Entry::new(vm.clone(), None);
@@ -361,7 +399,11 @@ impl Manager {
             return Err(err);
         }
         self.vms.write().unwrap().insert(id, e.clone());
-        Ok(e)
+        Ok((e, brought))
+    }
+
+    fn packed(&self, vm: &Vm) -> Option<Value> {
+        self.luggage(vm).ok().map(|l| json!(l))
     }
 
     async fn write_ours(&self, site: &Arc<Site>, vm: &Vm, mut copy: Copy, vars: Option<Vec<u8>>) -> Result<()> {
@@ -381,6 +423,12 @@ impl Manager {
         }
         if copy.withdrawn.is_none() {
             copy.vm = Some(vm.clone());
+        }
+        if site.is_replicated() {
+            let (name, epoch) = (note_of(vm.id, vm.identity.as_deref().unwrap_or_default()), copy.epoch);
+            let vars = vars.map(|v| v.iter().map(|b| format!("{b:02x}")).collect());
+            let text = serde_json::to_string(&Shelved { copy, vars })?;
+            return self.write_note(site, name, epoch, text).await.map_err(|e| Error::conflict(format!("Its shared configuration could not be written: {e:#}")));
         }
         let (dir, server) = (folder(site, vm.id, vm.identity.as_deref().unwrap_or_default()), self.storage.server().to_string());
         let done = aside(LIMIT, move || write_copy(&dir, &copy, vars.as_deref(), &server)).await;
@@ -404,15 +452,17 @@ impl Manager {
         if r.shared.as_deref() != Some(site.mark()) {
             self.ha.save(vm.id, Record { shared: Some(site.mark().into()), ..r })?;
         }
-        self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, ..Default::default() }, vars).await?;
-        *last = Some(self.stamp(&vm, epoch));
+        // From before writing: what changes meanwhile is told the next time.
+        let (stamp, rules) = (self.stamp(&vm, epoch), self.packed(&vm));
+        self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, rules, ..Default::default() }, vars).await?;
+        *last = Some(stamp);
         Ok(())
     }
 
     /// Changes when the shared copy is old.
     fn stamp(&self, vm: &Vm, epoch: u64) -> String {
         let vars = std::fs::metadata(qemu::vars_path(&self.vm_dir(vm.id))).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-        format!("{epoch} {vars:?} {}", serde_json::to_string(vm).unwrap_or_default())
+        format!("{epoch} {vars:?} {} {}", serde_json::to_string(vm).unwrap_or_default(), json!(self.packed(vm)))
     }
 
     /// Brings the shared copy up to date without anybody waiting. Only while its deadline holds.
@@ -451,7 +501,7 @@ impl Manager {
             (_, Some(trouble)) => return Err(Error::conflict(storage::capital(&trouble))),
             _ => {
                 let why = "it is not protected there now, or its disks are not shared".to_string();
-                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), ..Default::default() }, None).await?;
+                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), rules: self.packed(&vm), ..Default::default() }, None).await?;
             }
         }
         let r = self.record_of(e);
@@ -500,6 +550,9 @@ impl Manager {
         self.disown(&vm)?;
         self.cancel_autostart(vm.id);
         self.release_id(vm.id).await?;
+        if c.rules.is_some() {
+            self.leave_rules(&vm);
+        }
         self.tell(crate::audit::actions::TAKEN, vm.id, Some(&c.owner_name));
         let trash = self.data.join("vms").join(format!("{}{}", template::HIDDEN, crate::auth::random_hex(6)?));
         std::fs::rename(self.vm_dir(vm.id), &trash)?;
