@@ -6,6 +6,7 @@ use crate::proto::{Pulling, Result, System, failed, refused};
 use crate::reference::{Reference, is_digest, parse};
 use crate::unpack::hex;
 use base64::Engine;
+use rustls::CertificateError;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -145,6 +146,22 @@ fn is_foreign(ip: IpAddr) -> bool {
     }
 }
 
+/// Whoever has a registry of their own meets these, so each one says what to do.
+fn distrust(host: &str, why: &CertificateError) -> String {
+    match why {
+        CertificateError::UnknownIssuer => format!("The certificate of {host} is signed by somebody that this node does not know. If the server is yours, put the certificate of whoever signed it in /usr/local/share/ca-certificates, with a name that ends in .crt, run update-ca-certificates and try again"),
+        CertificateError::Expired | CertificateError::ExpiredContext { .. } => format!("The certificate of {host} has expired. Renew it on that server. If it is not old, the clock of this node is wrong"),
+        CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => format!("The certificate of {host} is not valid yet: the clock of this node, or of that server, is wrong"),
+        CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => format!("The certificate of {host} is of another name. Write the server as its certificate calls it, or give it one for {host}"),
+        // Only the text tells this one apart.
+        other if format!("{other:?}").contains("CaUsedAsEndEntity") => format!("The certificate of {host} is not valid for a server: it is that of an authority, which signs others. Sign one with it for {host}, and use that one on the server"),
+        // The library gives the names of its types for most of them, which tell nothing to whoever reads this.
+        CertificateError::Other(rustls::OtherError(e)) if e.to_string().chars().all(|c| c.is_lowercase() || " ,.'-".contains(c)) => format!("The certificate of {host} is not valid for a server: {e}"),
+        CertificateError::Revoked => format!("The certificate of {host} was withdrawn by whoever signed it. Get another one for that server"),
+        _ => format!("The certificate of {host} is damaged, or was not made for a server. Make another one for it, with its name, and try again"),
+    }
+}
+
 impl<'a> Web<'a> {
     fn new(job: &'a Job) -> Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
@@ -191,7 +208,10 @@ impl<'a> Web<'a> {
 
     fn once(&self, url: &Url, heads: &[(&str, String)]) -> Result<Reply> {
         let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
-        let cut = |e: std::io::Error| failed(format!("The connection with {host} was cut: {e}"));
+        let cut = |e: std::io::Error| failed(match e.get_ref().and_then(|e| e.downcast_ref()) {
+            Some(rustls::Error::InvalidCertificate(why)) => distrust(host, why),
+            _ => format!("The connection with {host} was cut: {e}"),
+        });
         let mut s = self.connect(url)?;
         let mut ask = format!("GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: oxhive\r\nConnection: close\r\n", &url[url::Position::BeforePath..url::Position::AfterQuery]);
         for (k, v) in heads {
@@ -320,7 +340,7 @@ impl<'a> Web<'a> {
                 let _ = std::fs::remove_file(&part);
                 return Err(refused("What was downloaded is not what the image declares: its checksum is different. Nothing was kept"));
             }
-            f.sync_all()?;
+            crate::image::keep(&f, &part)?;
             std::fs::rename(&part, self.job.dir.join(name))?;
             at.done = before + size;
             say(&Said::Progress(at.clone()));
@@ -527,6 +547,22 @@ mod tests {
             assert!(!is_foreign(bad.parse().unwrap()), "{bad}");
         }
         assert!(is_foreign("192.0.2.1".parse().unwrap()) && is_foreign("10.0.0.5".parse().unwrap()) && is_foreign("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_certificate_that_is_not_trusted_says_what_to_do() {
+        let of = |e| distrust("registry.example.com", &e);
+        assert!(of(CertificateError::UnknownIssuer).contains("update-ca-certificates"));
+        assert!(of(CertificateError::Expired).contains("Renew it"));
+        assert!(of(CertificateError::NotValidForName).contains("of another name"));
+        let odd = |t: &'static str| of(CertificateError::Other(rustls::OtherError(Arc::new(std::io::Error::other(t)))));
+        assert!(odd("CaUsedAsEndEntity").contains("Sign one with it") && odd("strange").ends_with("a server: strange"), "{}", odd("strange"));
+        for text in [odd("UnsupportedCertVersion"), of(CertificateError::BadEncoding), of(CertificateError::BadSignature)] {
+            assert!(text.contains("Make another one for it") && !text.contains("Unsupported") && !text.contains("Bad"), "{text}");
+        }
+        // This is how it arrives from the connection.
+        let e = std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer));
+        assert!(matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(rustls::Error::InvalidCertificate(_))));
     }
 
     #[test]

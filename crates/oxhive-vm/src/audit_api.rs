@@ -227,7 +227,7 @@ async fn keep(req: Request, fields: &[&str], d: &mut Draft) -> std::result::Resu
             let (name, only_whether) = f.strip_suffix('?').map_or((*f, false), |n| (n, true));
             let (name, no_text) = name.strip_suffix('#').map_or((name, false), |n| (n, true));
             match pick(&v, name) {
-                Some(found) if no_text && !(found.is_number() || found.is_boolean()) => {}
+                Some(found) if no_text && !no_words(&found) => {}
                 Some(found) if only_whether => drop(d.fields.insert(name.into(), (!found.is_null()).into())),
                 // A parameter of the route is what counts, not what the body says.
                 Some(found) if !d.fields.contains_key(name) => d.fields.extend(plain(&found).map(|v| (name.into(), v))),
@@ -236,6 +236,11 @@ async fn keep(req: Request, fields: &[&str], d: &mut Draft) -> std::result::Resu
         }
     }
     Ok(Request::from_parts(parts, Body::from(bytes)))
+}
+
+/// A number or a yes, or a list of them.
+fn no_words(v: &Value) -> bool {
+    v.is_number() || v.is_boolean() || v.as_array().is_some_and(|l| l.iter().all(|v| v.is_number() || v.is_boolean()))
 }
 
 fn pick(v: &Value, path: &str) -> Option<Value> {
@@ -394,6 +399,13 @@ pub fn forget_vm(audit: &Arc<Audit>, auth: &Auth, id: u32) -> Result<()> {
     let done = auth.forget_vm(id);
     entry.finish_now(if done.is_ok() { Outcome::Ok } else { Outcome::Failed }, None, None, Map::new());
     done
+}
+
+/// The network service took it out of its groups, so that the next one with its number is not let in.
+pub fn left_groups(audit: &Arc<Audit>, id: u32, name: Option<String>, groups: Vec<String>) {
+    let machine = Machine { id, name: name.map(|n| clean(&n)) };
+    let draft = Draft { vm: Some(machine), ..Draft::new(actions::LEFT, Actor::System) };
+    audit.begin_now(draft.field("groups", groups), true).finish_now(Outcome::Ok, None, None, Map::new());
 }
 
 // ---- Routes ----

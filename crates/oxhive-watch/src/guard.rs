@@ -49,21 +49,60 @@ pub fn allowed(ip: IpAddr, private: bool) -> bool {
     kind == Kind::Public || (private && kind == Kind::Private)
 }
 
+/// An address of this very machine, whatever its kind: only those can be taken.
+fn ours(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip.to_canonical(), 0)).is_ok()
+}
+
+/// This node or a private network: what nobody reaches from outside, but this node does.
+pub fn is_inside(ip: IpAddr) -> bool {
+    !allowed(ip, false) && allowed(ip, true) || allowed(ip, false) && ours(ip)
+}
+
+/// What a destination may reach.
+#[derive(Clone, Copy, Debug)]
+pub enum Reach {
+    /// As root wrote it.
+    File { private: bool },
+    /// Of whoever adds it from the page. `inside` was accepted, and without encryption (`plain`) it never goes outside.
+    Page { inside: bool, plain: bool },
+}
+
+impl Reach {
+    pub fn fits(self, ip: IpAddr) -> bool {
+        match self {
+            Self::File { private } => allowed(ip, private),
+            Self::Page { inside, plain } => allowed(ip, inside) && if is_inside(ip) { inside } else { !plain },
+        }
+    }
+}
+
+/// `host` may be an address, also between brackets.
+pub async fn addresses(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    Ok(tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await?.collect())
+}
+
+/// The very addresses to connect to.
+pub async fn reachable(host: &str, port: u16, reach: Reach) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    let good: Vec<_> = addresses(host, port).await?.into_iter().filter(|a| reach.fits(a.ip())).collect();
+    if good.is_empty() {
+        return Err(match reach {
+            Reach::File { .. } => "the name leads to an address that is not allowed (see allow_private)",
+            Reach::Page { .. } => "it leads to an address that is not allowed, or that nobody accepted: remove it and add it again",
+        }
+        .into());
+    }
+    Ok(good)
+}
+
 pub struct Resolver {
-    pub private: bool,
+    pub reach: Reach,
 }
 
 impl Resolve for Resolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let private = self.private;
-        Box::pin(async move {
-            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
-            let good: Vec<SocketAddr> = found.filter(|a| allowed(a.ip(), private)).collect();
-            if good.is_empty() {
-                return Err("the name leads to an address that is not allowed (see allow_private)".into());
-            }
-            Ok(Box::new(good.into_iter()) as Addrs)
-        })
+        let reach = self.reach;
+        Box::pin(async move { Ok(Box::new(reachable(name.as_str(), 0, reach).await?.into_iter()) as Addrs) })
     }
 }
 
@@ -87,5 +126,18 @@ mod tests {
         check(true, &private, true);
         check(false, &never, false);
         check(true, &never, false);
+        for ip in never {
+            assert!(!is_inside(ip.parse().unwrap()) && !Reach::Page { inside: true, plain: false }.fits(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn from_the_page_nothing_goes_inside_or_unencrypted_by_itself() {
+        let fits = |ip: &str, inside, plain| Reach::Page { inside, plain }.fits(ip.parse().unwrap());
+        assert!(ours("127.0.0.1".parse().unwrap()) && !ours("1.1.1.1".parse().unwrap()));
+        for ip in ["127.0.0.1", "10.0.0.1", "::ffff:127.0.0.1"] {
+            assert!(!fits(ip, false, false) && fits(ip, true, false) && fits(ip, true, true), "{ip}");
+        }
+        assert!(fits("1.1.1.1", false, false) && fits("1.1.1.1", true, false) && !fits("1.1.1.1", true, true));
     }
 }

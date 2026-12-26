@@ -1,0 +1,54 @@
+# Gives devices of the node to machines: it takes one from the node, hands it over open to the VM
+# manager, and gives it back when no machine has it. It refuses those that the node uses. Its socket
+# starts it when somebody asks, and it ends after a minute if no machine is set to have any.
+[Unit]
+Description=Oxhive devices for machines
+Documentation=file:///usr/share/doc/oxhive/README.md
+After=local-fs.target oxhive-devices.socket
+Wants=oxhive-devices.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/oxhive/oxhive-devices serve --from-systemd
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+Restart=on-failure
+RestartSec=5
+
+# What has to be given back, which this may not forget by ending.
+RuntimeDirectory=oxhive-devices
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+# /sys can be written, because that is where a device is taken from its driver.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Not PrivateNetwork: then it would not see which network cards the node uses.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+# To see which program has a device open, and to let the VM manager open one card.
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER
+NoNewPrivileges=yes
+# The disks are only opened to read, so that nobody mounts them while they are being taken.
+DevicePolicy=closed
+DeviceAllow=char-usb_device rw
+DeviceAllow=char-vfio rw
+DeviceAllow=block-sd r
+DeviceAllow=block-sr r
+DeviceAllow=block-blkext r
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+TasksMax=64
+MemoryMax=128M

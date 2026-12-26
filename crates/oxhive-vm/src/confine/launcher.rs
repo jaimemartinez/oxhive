@@ -21,6 +21,11 @@ const NEWEST: ABI = ABI::V10;
 const ENOUGH: u32 = 3;
 const SANDBOX: &str = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny";
 const MAX_FILES: u64 = 65536;
+/// What Linux gives to any program.
+const MAX_LOCKED: u64 = 8 << 20;
+
+/// The number of the first socket that a program is born with, as systemd gives them.
+const ACTIVATED: i32 = 3;
 
 /// Libraries and data of the system, which anyone can read.
 const SYSTEM: [&str; 11] = [
@@ -29,7 +34,6 @@ const SYSTEM: [&str; 11] = [
 ];
 /// The kernel runs these to run anything else.
 const LOADERS: [&str; 4] = ["/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-x86_64.so.1", "/lib/ld-musl-aarch64.so.1"];
-const BRIDGE_HELPERS: [&str; 3] = ["/usr/lib/qemu/qemu-bridge-helper", "/usr/libexec/qemu-bridge-helper", "/usr/lib/qemu-bridge-helper"];
 
 /// Does not return: it becomes the program or ends. The order comes through its input, which
 /// nobody types.
@@ -42,7 +46,7 @@ pub fn run() -> ! {
 
 fn start() -> Result<()> {
     sys::close_on_exec()?;
-    let mut server = File::from(rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 3)?);
+    let mut server = File::from(rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), ACTIVATED + 1)?);
     let mut text = vec![];
     server.read_to_end(&mut text)?;
     let order: Order = serde_json::from_slice(&text)?;
@@ -58,15 +62,18 @@ fn say(server: &mut File, answer: &Answer) -> Result<()> {
 fn become_it(order: Order, server: &mut File) -> Result<std::convert::Infallible> {
     let Order { required, program, reach, sandbox } = order;
     let args = std::env::args_os().skip(2).map(|a| a.into_string().map_err(|a| anyhow::anyhow!("{} is not UTF-8", a.display())));
-    let mut open = vec![];
+    let (mut open, mut activated) = (vec![], None);
     let mut args = hand_over(args.collect::<Result<_>>()?, &mut |w| {
         let fd = obtain(&w).with_context(|| match &w {
-            Wanted::Listen(p) | Wanted::Connect(p) | Wanted::Relay(p, _) => format!("cannot open the socket {}", p.display()),
+            Wanted::Listen(p) | Wanted::Activate(p) | Wanted::Connect(p) | Wanted::Relay(p, ..) => format!("cannot open the socket {}", p.display()),
             Wanted::Tap(name) => format!("cannot open the network interface {name}"),
-            Wanted::Bridge(name) => format!("cannot connect to the bridge {name}"),
         })?;
-        open.push(fd);
-        Ok(open[open.len() - 1].as_raw_fd())
+        let number = fd.as_raw_fd();
+        match w {
+            Wanted::Activate(_) => activated = Some(fd),
+            _ => open.push(fd),
+        }
+        Ok(number)
     })?;
     for file in &reach.new {
         // A volume is there already.
@@ -81,7 +88,7 @@ fn become_it(order: Order, server: &mut File) -> Result<std::convert::Infallible
         Some(false) => missing.push("This QEMU was built without its own filter of system calls".into()),
         None => {}
     }
-    limits()?;
+    limits(&reach)?;
     rustix::thread::set_no_new_privs(true)?;
     let landlock = restrict(&program, &reach).context("Landlock")?;
     match landlock {
@@ -92,19 +99,26 @@ fn become_it(order: Order, server: &mut File) -> Result<std::convert::Infallible
     for fd in &open {
         rustix::io::fcntl_setfd(fd, FdFlags::empty())?;
     }
-    if let Err(e) = sys::filter_calls(reach.nat.is_some()) {
+    if let Err(e) = sys::filter_calls(reach.nat.is_some(), reach.usb) {
         missing.push(format!("The kernel does not filter system calls: {e}"));
     }
     ensure!(!required || missing.is_empty(), "This node requires full confinement and cannot provide it. {}", missing.join(". "));
     let level = if missing.is_empty() { Level::Full } else { Level::Partial };
     say(server, &Answer::Ready(Report { level, landlock, missing }))?;
-    let e = Command::new(&program).args(args).exec();
+    let mut cmd = Command::new(&program);
+    if let Some(fd) = activated {
+        ensure!(open.is_empty(), "this program can be given nothing else open");
+        // It is left where the program looks for it, open, and nobody closes it.
+        std::mem::forget(sys::place(fd, ACTIVATED)?);
+        cmd.env("LISTEN_FDS", "1").env("LISTEN_PID", std::process::id().to_string());
+    }
+    let e = cmd.args(args).exec();
     Err(e).with_context(|| format!("could not run {}", program.display()))
 }
 
 pub(crate) fn obtain(wanted: &Wanted) -> Result<OwnedFd> {
     Ok(match wanted {
-        Wanted::Listen(path) => {
+        Wanted::Listen(path) | Wanted::Activate(path) => {
             match std::fs::remove_file(path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -114,32 +128,12 @@ pub(crate) fn obtain(wanted: &Wanted) -> Result<OwnedFd> {
             l.into()
         }
         Wanted::Connect(path) => UnixStream::connect(path)?.into(),
-        Wanted::Relay(path, wait) => super::relay::start(path, *wait)?,
+        Wanted::Relay(path, wait, size) => super::relay::start(path, *wait, *size)?,
         Wanted::Tap(name) => sys::tap(name)?,
-        Wanted::Bridge(name) => bridge(name)?,
     })
 }
 
-/// Asks for an interface to the program of QEMU that is allowed to create it.
-fn bridge(name: &str) -> Result<OwnedFd> {
-    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
-    let helper = BRIDGE_HELPERS.iter().find(|p| Path::new(p).is_file()).context("qemu-bridge-helper is not installed")?;
-    let (ours, theirs) = UnixStream::pair()?;
-    rustix::io::fcntl_setfd(&theirs, FdFlags::empty())?;
-    let out = Command::new(helper).args(["--use-vnet", &format!("--fd={}", theirs.as_raw_fd()), &format!("--br={name}")]).output()?;
-    drop(theirs);
-    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
-    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    recvmsg(&ours, &mut [std::io::IoSliceMut::new(&mut [0])], &mut control, RecvFlags::CMSG_CLOEXEC)?;
-    let fd = control.drain().find_map(|m| match m {
-        RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
-        _ => None,
-    });
-    fd.context("qemu-bridge-helper gave no interface")
-}
-
-fn limits() -> Result<()> {
+fn limits(reach: &Reach) -> Result<()> {
     let set = |what, n: u64| {
         let most = rustix::process::getrlimit(what).maximum.map_or(n, |m| m.min(n));
         rustix::process::setrlimit(what, Rlimit { current: Some(most), maximum: Some(most) })
@@ -149,6 +143,13 @@ fn limits() -> Result<()> {
     set(Resource::Core, 1)?;
     set(Resource::Nofile, MAX_FILES)?;
     set(Resource::Msgqueue, 0)?;
+    // The server may keep all the memory in its place, for the machines that need it.
+    if reach.cards.is_empty() {
+        set(Resource::Memlock, MAX_LOCKED)?;
+    } else {
+        let most = rustix::process::getrlimit(Resource::Memlock).maximum;
+        rustix::process::setrlimit(Resource::Memlock, Rlimit { current: most, maximum: most })?;
+    }
     Ok(())
 }
 
@@ -167,6 +168,16 @@ fn restrict(program: &Path, reach: &Reach) -> Result<Option<u32>> {
     allow(Path::new("/dev/null"), ReadFile | WriteFile);
     if reach.kvm {
         allow(Path::new("/dev/kvm"), ReadFile | WriteFile | IoctlDev);
+    }
+    if reach.usb {
+        // Only their numbers: the devices are handed over open. The library of QEMU ends if it cannot look here.
+        allow(Path::new("/dev/bus/usb"), ReadDir.into());
+    }
+    if !reach.cards.is_empty() {
+        // QEMU can only open them by their name. The kernel does not let two have the same one.
+        for n in reach.cards.iter().map(u32::to_string).chain(["vfio".into()]) {
+            allow(&Path::new("/dev/vfio").join(n), ReadFile | WriteFile | IoctlDev);
+        }
     }
     if reach.nat.is_some() {
         // The guest asks for names through us. The file is replaced when the network changes, so
