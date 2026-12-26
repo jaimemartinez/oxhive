@@ -90,6 +90,13 @@ fn refused(status: u16, reply: &[u8]) -> Error {
     Error { status, message: message.unwrap_or_else(|| "The advice module did not understand it".into()) }
 }
 
+/// What machines of some sizes would cost. Nothing if the module is not there, or is of before it knew.
+pub(crate) async fn price(app: &App, sizes: &Value) -> Option<Value> {
+    let (addr, token) = access(app)?.ok()?;
+    let (status, reply) = call(addr, "POST", "/v1/price", &token, &sizes.to_string(), Duration::from_secs(5)).await.ok()?;
+    if status == 200 { serde_json::from_slice(&reply).ok() } else { None }
+}
+
 /// It changes nothing, so it answers at once and is not a task.
 async fn what_if(State(app): State<App>, Json(q): Json<Value>) -> Result<Json<Value>> {
     let (addr, token) = reach(&app)?;

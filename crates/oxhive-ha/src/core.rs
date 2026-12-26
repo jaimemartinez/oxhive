@@ -15,6 +15,7 @@ use crate::driver::{Ask, Failure, Got, Local, NodeRef, Off, State};
 use crate::model::*;
 use crate::plan::{Key, Load, Site, World};
 use crate::shared::{Heard, Say, Snapshot};
+use oxhive_placement::promise::Promise;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -114,6 +115,12 @@ const FRESH_ANSWER: Ms = 5_000;
 const MOVE_RETRY: Ms = 10_000;
 const MAX_BACKOFF: Ms = 300_000;
 const HOUR: Ms = 3_600_000;
+/// Between two starts on the same node while another one has the disks locked.
+const LOCK_RETRY: Ms = 10_000;
+/// Servers usually give up the locks of a node that failed after 90 s.
+const LOCK_LONG: Ms = 300_000;
+/// Two refusals further apart than this are not the same wait.
+const LOCK_GAP: Ms = 120_000;
 /// Failures on the node where it runs before trying another one.
 const TRIES_HERE: u32 = 3;
 /// In the note of a machine that is off at a node that cannot leave it to the others.
@@ -167,6 +174,10 @@ pub struct Core {
     /// Claims made by this process: those of an earlier one may have been used.
     claims: BTreeSet<(u32, u64)>,
     failed_start: BTreeMap<u32, (u64, String)>,
+    /// The ones that failed because the disks were locked, with their epoch.
+    locked_start: BTreeMap<u32, u64>,
+    /// First and last time in a row that this node was refused the disks.
+    locked: BTreeMap<u32, (Ms, Ms)>,
     /// Epoch of the last start of each machine that nobody answered.
     unanswered: BTreeMap<u32, u64>,
     failed_order: BTreeMap<u32, String>,
@@ -484,6 +495,10 @@ impl Core {
             // if it had started, the next list says so.
             (Ask::Start { epoch, .. }, Some(_)) if matches!(r, Err(Failure::Unknown(_))) && self.unanswered.insert(id, *epoch) != Some(*epoch) => {}
             (Ask::Start { epoch, .. }, Some(e)) => drop(self.failed_start.insert(id, (*epoch, e))),
+            (Ask::Start { epoch, .. }, None) if let Ok(Got::Locked(why)) = &r => {
+                self.failed_start.insert(id, (*epoch, clean(why)));
+                self.locked_start.insert(id, *epoch);
+            }
             // RULE: only the answer to these proves that a start still on its way will not happen.
             (Ask::Stop { epoch, .. } | Ask::Free { epoch, .. }, None) => {
                 let f = self.fenced.entry(id).or_default();
@@ -1110,12 +1125,13 @@ impl Core {
         };
         let why = match state {
             State::Running { until: Some(_) } => {
+                self.locked.remove(&id);
                 let up = |wait: Ms| self.up_since.get(&id).is_some_and(|t| now >= t + wait);
                 let settled = up(self.s.settled);
                 let proven = m.attempts > 0 && (m.proven || up(self.s.node_stable));
                 if m.running.is_none() || proven != m.proven || settled && (m.attempts > 0 || !m.avoid.is_empty()) {
                     self.change(id, now, |m| {
-                        (m.running, m.proven, m.left) = (Some(last), proven && !settled, None);
+                        (m.running, m.proven, m.left, m.locked) = (Some(last), proven && !settled, None, None);
                         if settled {
                             m.attempts = 0;
                             m.avoid.clear();
@@ -1165,6 +1181,11 @@ impl Core {
 
     /// An attempt has ended: what now.
     fn over(&mut self, id: u32, m: &Machine, off: Off, failed: Option<String>, note: String, now: Ms) {
+        if let Some((epoch, why)) = failed.as_ref().zip(m.claim).map(|(w, c)| (c, w))
+            && self.locked_start.get(&id) == Some(&epoch)
+        {
+            return self.locked_out(id, why.clone(), now);
+        }
         let me = self.me();
         let here = self.name(me);
         let what = match (&failed, off) {
@@ -1180,7 +1201,7 @@ impl Core {
             if failed.is_none() && off != Off::Crashed {
                 r.excuse();
             }
-            r.proven = false;
+            (r.proven, r.locked) = (false, None);
             if r.attempts >= max {
                 r.gave_up = true;
                 r.note = format!("given up after {} attempts: {what}", r.attempts);
@@ -1192,6 +1213,25 @@ impl Core {
                 r.avoid.retain(|n| *n != me);
                 r.avoid.push(me);
             }
+        });
+    }
+
+    /// Nothing is wrong with it, so it is not a failed attempt and has no end. Another node may have a copy that
+    /// nobody has open, so the others go first.
+    fn locked_out(&mut self, id: u32, why: String, now: Ms) {
+        let me = self.me();
+        let first = self.locked.get(&id).filter(|(_, last)| now < last + LOCK_GAP).map_or(now, |(first, _)| *first);
+        self.locked.insert(id, (first, now));
+        let long = now >= first + LOCK_LONG;
+        self.change(id, now, |r| {
+            (r.claim, r.running) = (None, None);
+            r.attempts = r.attempts.saturating_sub(1);
+            let long = long || r.locked == Some(Locked::Long);
+            r.locked = Some(if long { Locked::Long } else { Locked::Waiting });
+            r.note = if long { format!("{why}. It has been so for more than 5 minutes: another program may have the disk open") } else { why };
+            r.target = None;
+            r.avoid.retain(|n| *n != me);
+            r.avoid.push(me);
         });
     }
 
@@ -1217,6 +1257,13 @@ impl Core {
                 m.gave_up = true;
                 m.note = format!("given up after {} attempts: {}", m.attempts, m.note);
             });
+            return;
+        }
+        if let Some((_, last)) = self.locked.get(&id)
+            && m.locked.is_some()
+            && now < last + LOCK_RETRY
+        {
+            self.why.insert(id, format!("{}. It is tried again in {} s", m.note, (last + LOCK_RETRY - now).div_ceil(1000)));
             return;
         }
         let left = self.backoff(id, m.attempts, now);
@@ -1274,7 +1321,7 @@ impl Core {
     /// A machine with a lower order that is on its way for the first time: one that has failed has had its turn.
     fn ahead(&self, m: &Machine) -> Option<String> {
         let mut all = self.machines.values().map(|(o, _)| o);
-        let first = |o: &Machine| o.attempts == 0 || o.attempts == 1 && o.claim.is_some();
+        let first = |o: &Machine| o.locked.is_none() && (o.attempts == 0 || o.attempts == 1 && o.claim.is_some());
         let waits = |o: &Machine| o.order < m.order && first(o) && o.armed && !o.gave_up && o.wanted == Wanted::Running && o.running.is_none();
         all.find(|o| waits(o) && o.target.is_some()).map(|o| o.name.clone())
     }
@@ -1287,13 +1334,17 @@ impl Core {
             let closed = if self.shut(n.id) { Some("it is in maintenance".to_string()) } else { self.stable(n.id, now).err() };
             w.nodes.insert(n.id, Site { name: n.name.clone(), cpu: n.capacity.cpus, memory_mib: n.capacity.memory_mib, closed });
         }
+        let promise = |l: &Listed| Promise { cpu: l.cpu_guaranteed, memory_mib: l.memory_guaranteed };
         for (id, (m, _)) in self.machines.iter().filter(|(_, (m, _))| m.wanted == Wanted::Running && !m.gave_up) {
-            w.machines.insert(Key::Protected(*id), Load { cpu: m.cpu, memory_mib: m.memory_mib, node: m.target });
+            // It changes while it runs, so it is what the last node that had it said, also of one that is gone.
+            let of = |n: &u64| self.reports.get(n)?.0.machines.iter().find(|l| l.id == *id && l.identity == m.identity).map(|l| (promise(l), l.disks_memory));
+            let (said, maps) = m.target.as_ref().and_then(of).or_else(|| self.reports.keys().find_map(of)).unwrap_or_default();
+            w.machines.insert(Key::Protected(*id), Load { cpu: m.cpu, memory_mib: m.memory_mib, maps, node: m.target, promise: said });
         }
         for (node, (r, _)) in &self.reports {
             for l in r.machines.iter().filter(|l| l.running) {
                 if self.machines.get(&l.id).is_none_or(|(m, _)| m.identity != l.identity) {
-                    w.machines.insert(Key::Other(*node, l.id), Load { cpu: l.cpu, memory_mib: l.memory_mib, node: Some(*node) });
+                    w.machines.insert(Key::Other(*node, l.id), Load { cpu: l.cpu, memory_mib: l.memory_mib, maps: l.disks_memory, node: Some(*node), promise: promise(l) });
                 }
             }
         }
@@ -1386,7 +1437,8 @@ impl Core {
                     }
                     self.says_yes(id, n)?;
                     let queue = self.machines.iter().filter(|(o, (m, _))| {
-                        **o != id && m.target == Some(n) && m.wanted == Wanted::Running && !m.gave_up && m.running.is_none()
+                        // One whose disks are locked may wait for ever.
+                        **o != id && m.target == Some(n) && m.wanted == Wanted::Running && !m.gave_up && m.running.is_none() && m.locked.is_none()
                     });
                     if queue.count() >= self.s.starts { Err("it is already starting others".into()) } else { Ok(()) }
                 })
@@ -1463,6 +1515,9 @@ impl Core {
             name: l.name.clone(),
             cpu: l.cpu,
             memory_mib: l.memory_mib,
+            cpu_guaranteed: l.cpu_guaranteed,
+            memory_guaranteed: l.memory_guaranteed,
+            disks_memory: l.disks_memory,
             running: matches!(l.state, State::Running { .. } | State::Moving),
         };
         let machines = self.local.values().filter(|l| !matches!(l.state, State::Moved { .. })).map(listed).collect();

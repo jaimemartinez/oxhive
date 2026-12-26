@@ -7,9 +7,13 @@ Description=Way from port 80 to Oxhive, for the authority of its certificate
 Documentation=file:///usr/share/doc/oxhive/README.md
 Requires=oxhive-acme.socket
 After=oxhive-acme.socket
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=32 --exit-idle-time=60s /run/oxhive/acme.sock
+# Without a wait between them, the failures in a row would end its socket too.
+Restart=on-failure
+RestartSec=5
 # The only one that can enter that folder. It sees nothing else of Oxhive.
 User=oxhive
 Group=oxhive

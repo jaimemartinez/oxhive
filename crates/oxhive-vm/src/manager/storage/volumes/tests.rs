@@ -1,5 +1,5 @@
-//! With real pools, because pretending to be LVM would prove nothing. They run only if
-//! `OXHIVE_TEST_VOLUMES` is the socket of an `oxhive-volumes` that serves whoever runs the tests,
+//! With real pools, because pretending to be LVM would prove nothing. They run only when
+//! they are asked for: `OXHIVE_TEST_VOLUMES` is the socket of an `oxhive-volumes` that serves whoever runs the tests,
 //! with pools of at least 1 GiB called `oxt…` whose content does not matter.
 
 use super::super::super::backup::tests::Lab;
@@ -16,7 +16,7 @@ pub async fn labs() -> Vec<Volumed> {
 
 /// The small ones are to be filled: between 200 and 400 MiB.
 async fn labs_of(small: bool) -> Vec<Volumed> {
-    let Ok(socket) = std::env::var("OXHIVE_TEST_VOLUMES") else { return vec![] };
+    let socket = std::env::var("OXHIVE_TEST_VOLUMES").expect("OXHIVE_TEST_VOLUMES is the socket of oxhive-volumes");
     let mut all = vec![];
     for pool in client::ask::<Vec<Pool>>(socket.as_ref(), &Ask::Pools {}, PATIENCE).unwrap() {
         if pool.name.starts_with("oxt") && pool.name.contains("small") == small {
@@ -68,6 +68,7 @@ fn new_disk() -> NewDisk {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn a_disk_on_a_volume_is_a_disk() {
     for (lab, pool) in labs().await {
         let m = &lab.0;
@@ -103,6 +104,7 @@ async fn a_disk_on_a_volume_is_a_disk() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn a_new_volume_has_nothing_of_a_deleted_one() {
     for (lab, pool) in labs().await {
         let m = &lab.0;
@@ -142,6 +144,7 @@ async fn a_new_volume_has_nothing_of_a_deleted_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn moves_to_and_from_folders() {
     for (lab, _) in labs().await {
         let m = &lab.0;
@@ -172,6 +175,7 @@ async fn moves_to_and_from_folders() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn copies_and_clones() {
     for (lab, _) in labs().await {
         let m = &lab.0;
@@ -208,6 +212,7 @@ async fn copies_and_clones() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn nothing_is_lost_or_deleted_by_itself() {
     for (lab, _) in labs().await {
         let m = lab.0.clone();
@@ -249,6 +254,7 @@ async fn nothing_is_lost_or_deleted_by_itself() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn goes_with_the_node_without_the_module() {
     for (lab, _) in labs().await {
         lab.0.add_disk(100, new_disk()).await.unwrap();
@@ -273,6 +279,7 @@ async fn goes_with_the_node_without_the_module() {
 /// All the devices belong to the same user, so only the confinement keeps them apart.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn a_confined_machine_reaches_its_volume_and_no_other() {
     use crate::confine::{Mode, sys::check_volume, tests::escape};
     for (lab, pool) in labs().await {
@@ -399,6 +406,7 @@ std::arch::global_asm!(
 /// knows why.
 #[cfg(target_arch = "x86_64")]
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn a_full_pool_pauses_the_machine() {
     unsafe extern "C" {
         static oxhive_test_writer: u8;
@@ -446,7 +454,7 @@ async fn a_full_pool_pauses_the_machine() {
         until_paused().await;
         let first = at().await;
         let l = location(&m).await;
-        assert!(l["problem"].is_null() && l["warnings"].to_string().contains("0 GiB are free"), "{l}");
+        assert!(l["problem"].is_null() && l["warnings"].to_string().contains(" are free. When it fills up"), "{l}");
         let why = fault(&m.entry(id).unwrap().vm(), &m.entry(id).unwrap().qmp("query-block", None).await.unwrap(), false, vec![]).unwrap().text;
         assert!(why.contains("no space left in location p for disk 0"), "{why}");
 
@@ -466,7 +474,7 @@ async fn a_full_pool_pauses_the_machine() {
         let file = m.disk_file(&e.vm(), 0).unwrap();
         m.length(&file).await.unwrap();
         let out = lab.1.join("out.raw");
-        qemu::img(&m.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), out.as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), out.as_os_str()]).await.unwrap();
         use std::os::unix::fs::FileExt;
         let f = File::open(&out).unwrap();
         let mut buf = vec![0; 127 * 512];

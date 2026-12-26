@@ -7,6 +7,7 @@ Documentation=file:///usr/share/doc/oxhive/README.md
 After=local-fs.target network.target nftables.service oxhive-net.service
 Before=oxhive.service
 RequiresMountsFor=/var/lib/oxhive-box
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

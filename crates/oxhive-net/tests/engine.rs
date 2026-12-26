@@ -112,6 +112,44 @@ fn applying_twice_does_nothing() {
     assert_eq!(h.0.lock().unwrap().ran, ran);
 }
 
+/// The published version refuses a port with anything that it does not know, and with it all the networks.
+#[test]
+fn what_an_earlier_version_does_not_know_is_written_beside() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Before {
+        vm: String,
+        name: Option<String>,
+        network: String,
+        mac: String,
+        #[serde(default)]
+        ips: Vec<String>,
+        #[serde(default)]
+        any_address: bool,
+        #[serde(default)]
+        dhcp_server: bool,
+        plug: Option<serde_json::Value>,
+        moved: Option<u64>,
+    }
+    let (d, _h, e) = setup();
+    let mut limited = example();
+    assert!(limited.ports.len() > 1);
+    limited.ports[0].limit = Some(100);
+    e.apply(&limited, &Options::default(), &no_guard).unwrap();
+    let file = d.0.join("applied.json");
+    let mut text: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let ports: Vec<Before> = serde_json::from_value(text["desired"]["ports"].clone()).unwrap();
+    assert_eq!(ports.len(), limited.ports.len());
+    assert_eq!(e.current().unwrap().unwrap().desired, limited);
+    assert!(!e.apply(&limited, &Options::default(), &no_guard).unwrap().changed);
+    // What that one writes afterwards has no limits, and that is all that is lost.
+    text.as_object_mut().unwrap().remove("limits").unwrap();
+    std::fs::write(&file, text.to_string()).unwrap();
+    limited.ports[0].limit = None;
+    assert_eq!(e.current().unwrap().unwrap().desired, limited);
+}
+
 #[test]
 fn failure_at_any_step_restores_the_previous_state() {
     let mut other = example();
@@ -328,7 +366,7 @@ async fn api_requires_the_token_except_for_health() {
     let engine = Arc::new(Engine { host, dir: e.dir, node: e.node });
     let token = load_token(&dir.0.join("token")).unwrap();
     assert_eq!(load_token(&dir.0.join("token")).unwrap(), token);
-    let app = router(App { engine, token: token.as_str().into(), guard: Arc::new(|_| Ok(())), limits: Default::default() });
+    let app = router(App { engine, token: token.as_str().into(), guard: Arc::new(|_| Ok(())), limits: Default::default(), front: std::path::Path::new("/nowhere").into() });
     let call = async |method: &str, uri: &str, auth: Option<String>, body: String| {
         let mut r = Request::builder().method(method).uri(uri);
         if let Some(a) = auth {
@@ -342,7 +380,7 @@ async fn api_requires_the_token_except_for_health() {
     let body = |extra: &str| format!(r#"{{"desired":{}{extra}}}"#, include_str!("../example.json"));
     let good = || Some(format!("Bearer {token}"));
     assert_eq!(call("GET", "/healthz", None, String::new()).await.0, StatusCode::OK);
-    let vm = ["/v1/vm/preview", "/v1/vm/change", "/v1/vm/explain", "/v1/vm/confirm", "/v1/vm/revert", "/v1/vm/ports", "/v1/vm/state", "/v1/vm/talks"];
+    let vm = ["/v1/vm/preview", "/v1/vm/change", "/v1/vm/explain", "/v1/vm/follow", "/v1/vm/confirm", "/v1/vm/revert", "/v1/vm/ports", "/v1/vm/outside", "/v1/vm/state", "/v1/vm/talks"];
     for uri in ["/v1/plan", "/v1/simulate", "/v1/explain", "/v1/apply", "/v1/confirm", "/v1/revert", "/nothing"].into_iter().chain(vm) {
         for bad in [None, Some("Bearer ".into()), Some(token.clone()), Some(format!("Bearer {token}x")), Some("Bearer ".to_string() + &"g".repeat(64))] {
             assert_eq!(call("POST", uri, bad, body("")).await.0, StatusCode::UNAUTHORIZED, "{uri}");
@@ -454,7 +492,7 @@ fn a_card_in_use_is_not_put_in_a_group() {
     reject(&|v| v.ifaces.get_mut("eno3").unwrap().master = Some("bond0".into()), "already belongs to bond0");
     reject(&|v| drop(v.ifaces.remove("eno3")), "no interface eno3");
     let mut both = grouped("backup", None);
-    both.networks.push(Network { name: "other".into(), kind: Kind::Vlan { vlan: Some(9), interfaces: [("node-a".to_string(), "eno3".to_string())].into() }, cidrs: vec!["10.99.0.0/24".parse().unwrap()], mtu: None, gateway: None, ipv6: None, dhcp: None, door: None });
+    both.networks.push(Network { name: "other".into(), kind: Kind::Vlan { vlan: Some(9), interfaces: [("node-a".to_string(), "eno3".to_string())].into() }, cidrs: vec!["10.99.0.0/24".parse().unwrap()], mtu: None, gateway: None, ipv6: None, dhcp: None, door: None, fronts: vec![] });
     assert!(both.validate().unwrap_err().to_string().contains("eno3 is used by network other"));
     let mut gone = grouped("backup", None);
     gone.bonds.clear();
@@ -552,4 +590,25 @@ fn groups_are_read_from_tool_output() {
     assert_eq!((s.cards["eno4"], s.cards["eno1"]), (false, true));
     assert!(env.linked.contains("oxn-up") && env.ifaces["bond0"].physical);
     assert_eq!(env.uppers["oxn-up"], ["oxv-public"]);
+}
+
+#[test]
+fn after_a_reboot_the_network_comes_back_with_the_drive_full() {
+    let (d, h, e) = setup();
+    e.apply(&example(), &Options::default(), &no_guard).unwrap();
+    let want = state(&h);
+    h.0.lock().unwrap().state = NodeState::default();
+    // What is written goes first to these names.
+    let saved: Vec<_> = std::fs::read_dir(&d.0).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    let blocked: Vec<_> = saved.iter().cloned().chain([d.0.join("change.json")]).map(|p| p.with_extension("tmp")).collect();
+    for b in &blocked {
+        std::fs::create_dir_all(b).unwrap();
+    }
+    assert!(e.restore().unwrap().unwrap().changed);
+    assert_eq!(state(&h), want);
+    // Something new is still refused, and nothing is touched.
+    let mut other = example();
+    other.rules.clear();
+    assert!(e.apply(&other, &Options::default(), &no_guard).is_err());
+    assert_eq!(state(&h), want);
 }

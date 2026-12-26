@@ -6,6 +6,7 @@ Description=Oxhive devices for machines
 Documentation=file:///usr/share/doc/oxhive/README.md
 After=local-fs.target oxhive-devices.socket
 Wants=oxhive-devices.socket
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

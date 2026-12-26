@@ -8,6 +8,7 @@ const FROM = { files: () => "Files of this node, read again when they change", a
 /** Why the last try failed, for somebody who has not read the protocol. */
 const WHY = {
   reach: () => "This node could not reach the authority. Check its address and that the node gets out to it.",
+  address: (a) => `This node does not go to the address of the certificate authority, ${a.address}. Write in --https-acme the one that the authority publishes, and restart Oxhive. If it is right, see in the DNS where its name leads.`,
   account: () => "The authority does not accept this node yet.",
   order: () => "The authority does not accept these names.",
   listen: (a) => `This node could not listen at ${a.place}, where the authority comes to look.`,

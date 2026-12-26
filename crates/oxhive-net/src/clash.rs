@@ -1,6 +1,7 @@
 //! Networks that want what the node already uses. Virtual networks give the node neither addresses
 //! nor routes, so the same block in two places does not cut it off. The address by which remote access
-//! comes in is the exception: the node has it, and stops looking for it anywhere else.
+//! comes in and those of the services of several machines are the exception: the node has them, and stops looking for them
+//! anywhere else.
 
 use crate::host::Env;
 use crate::model::{Cidr, Cidr6, Desired, Kind};
@@ -27,12 +28,15 @@ pub struct Clashes {
 pub fn clashes(d: &Desired, node: &str, env: &Env) -> Clashes {
     let (mut out, w) = (Clashes::default(), &env.ways);
     for n in d.networks.iter().filter(|n| n.nodes().contains(&node)) {
-        if let Some((_, ip)) = n.door() {
+        let door = n.door().map(|(_, ip)| (ip, format!("Remote access would come into {} by {ip}", n.name), format!("Remote access comes into {} by {ip}", n.name)));
+        // One that did not get an address is told by itself.
+        let fronts = n.fronts.iter().filter(|f| !f.address.is_unspecified()).map(|f| (f.address, format!("The service {} of {} would be at {}", f.name, n.name, f.address), format!("The service {} of {} is at {}", f.name, n.name, f.address)));
+        for (ip, would, is) in door.into_iter().chain(fronts) {
             let why = w.needed.get(&ip).cloned().or_else(|| env.addresses.get(&ip).map(|i| format!("is of this node, in {i}")));
             if let Some(why) = why {
-                out.errors.push((n.name.clone(), format!("Remote access would come into {} by {ip}, which {why}: choose another address, or another block for the network", n.name)));
+                out.errors.push((n.name.clone(), format!("{would}, which {why}: choose another address, or another block for the network")));
             } else if let Some((_, i)) = w.blocks.iter().find(|(b, _)| b.contains(ip.into())) {
-                out.warnings.push(format!("Remote access comes into {} by {ip}: if a computer that this node reaches through {i} has that address, the node no longer reaches it", n.name));
+                out.warnings.push(format!("{is}: if a computer that this node reaches through {i} has that address, the node no longer reaches it"));
             }
         }
         // There the same block is what is expected: it is the same network.

@@ -1,6 +1,7 @@
 //! HTTP API and the tasks behind it. Everything except `/healthz` needs a token, also on
 //! loopback: the names and states of the machines are not for every user of the node.
 
+use crate::added::{Added, Store};
 use crate::engine::Engine;
 use crate::metrics;
 use crate::notify::Sender;
@@ -14,10 +15,12 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
+use tokio::task::AbortHandle;
 
 /// Beyond this, the last look no longer counts as data.
 const FRESH: Duration = Duration::from_secs(4 * INTERVAL);
@@ -29,11 +32,19 @@ pub struct Watch {
     file: PathBuf,
     /// What is on disk, so as not to write the same again.
     saved: tokio::sync::Mutex<Vec<u8>>,
+    added: tokio::sync::Mutex<Store>,
+    /// Who delivers to each destination.
+    couriers: Mutex<BTreeMap<String, AbortHandle>>,
 }
 
 impl Watch {
     /// Takes up where the previous process left off.
     pub fn open(mut engine: Engine, file: PathBuf) -> Arc<Self> {
+        let (added, good, notes) = Store::open(file.with_file_name("destinations.json"), &engine.destinations());
+        notes.iter().for_each(|n| eprintln!("Warning: {n}"));
+        engine.notes.extend(notes);
+        // Before what was waiting for them is read.
+        good.into_iter().for_each(|d| engine.add(d));
         let saved = std::fs::read(&file).unwrap_or_default();
         if !saved.is_empty() && let Err(e) = engine.restore(&saved) {
             let aside = file.with_extension(format!("damaged-{}", now()));
@@ -42,7 +53,7 @@ impl Watch {
             eprintln!("Warning: {note}");
             engine.notes.push(note);
         }
-        Arc::new(Self { engine: Mutex::new(engine), last: Mutex::new(None), started: Instant::now(), file, saved: tokio::sync::Mutex::new(saved) })
+        Arc::new(Self { engine: Mutex::new(engine), last: Mutex::new(None), started: Instant::now(), file, saved: tokio::sync::Mutex::new(saved), added: tokio::sync::Mutex::new(added), couriers: Mutex::default() })
     }
 
     pub fn engine(&self) -> std::sync::MutexGuard<'_, Engine> {
@@ -87,6 +98,56 @@ impl Watch {
             every.tick().await;
             self.observed(sources.observe().await).await;
         }
+    }
+
+    pub fn attend(self: &Arc<Self>, name: &str, sender: Sender) {
+        let task = tokio::spawn(self.clone().deliver(name.into(), sender)).abort_handle();
+        self.couriers.lock().unwrap_or_else(|e| e.into_inner()).insert(name.into(), task);
+    }
+
+    /// Those added from the page. One that fails is told, and does not stop the rest.
+    pub fn attend_added(self: &Arc<Self>) {
+        let all = self.engine().added();
+        for d in all {
+            match d.sender() {
+                Ok(s) => self.attend(d.name(), s),
+                Err(e) => self.engine().notes.push(format!("Nobody is told at the destination {}, added from the page: {e:#}", d.name())),
+            }
+        }
+    }
+
+    /// Returns its name and what is shown of where it goes.
+    pub async fn add(self: &Arc<Self>, mut new: Added) -> Result<(String, String), String> {
+        new.check()?;
+        new.reach().await?;
+        let d = new.check()?;
+        let sender = d.sender().map_err(|_| "That destination cannot be used: check its server")?;
+        let (name, target) = (d.name().to_owned(), d.target());
+        let mut store = self.added.lock().await;
+        if store.has(&name) || self.engine().destinations().contains(&name) {
+            return Err(format!("There is already a destination called {name}"));
+        }
+        store.add(&new).await?;
+        self.engine().add(d);
+        self.attend(&name, sender);
+        Ok((name, target))
+    }
+
+    /// `None` if there is none.
+    pub async fn remove(&self, name: &str) -> Option<Result<(), String>> {
+        let mut store = self.added.lock().await;
+        if !self.engine().added().iter().any(|d| d.name() == name) {
+            let file = self.engine().destinations().iter().any(|d| d == name);
+            return file.then(|| Err("That destination is written in the file of the node, and it is changed there".into()));
+        }
+        if let Err(e) = store.remove(name).await {
+            return Some(Err(e));
+        }
+        if let Some(t) = self.couriers.lock().unwrap_or_else(|e| e.into_inner()).remove(name) {
+            t.abort();
+        }
+        self.engine().remove(name);
+        Some(Ok(()))
     }
 
     /// One per destination: a slow one does not hold up the others.
@@ -142,7 +203,15 @@ pub fn metrics_router(watch: Arc<Watch>, token: &str) -> Router {
 pub fn notices_router(watch: Arc<Watch>, token: &str) -> Router {
     Router::new()
         .route("/v1/notices", post(async |State(w): App, Json(n): Json<Notice>| {
-            let r = w.engine().notice(&n.title, &n.text, now());
+            let r = w.engine().notice(None, &n.title, &n.text, now());
+            done(&w, r).await
+        }))
+        // Another route and not a field: a version that ignored the field would tell everybody.
+        .route("/v1/notices/{destination}", post(async |State(w): App, Path(to): Path<String>, Json(n): Json<Notice>| {
+            if !w.engine().destinations().contains(&to) {
+                return refuse(StatusCode::NOT_FOUND, NO_SUCH.into());
+            }
+            let r = w.engine().notice(Some(&to), &n.title, &n.text, now());
             done(&w, r).await
         }))
         .route_layer(from_fn_with_state(Arc::<str>::from(token), require_token))
@@ -162,6 +231,8 @@ pub fn router(watch: Arc<Watch>, token: &str, metrics_token: &str) -> Router {
         .route("/v1/alerts/{key}/accept", post(accept))
         .route("/v1/silences", post(silence))
         .route("/v1/silences/{id}", delete(unsilence))
+        .route("/v1/destinations", post(add))
+        .route("/v1/destinations/{name}", delete(remove))
         .route("/v1/destinations/{name}/test", post(test))
         .route_layer(from_fn_with_state(Arc::<str>::from(token), require_token))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -213,6 +284,35 @@ async fn unsilence(State(w): App, Path(id): Path<u64>) -> Response {
 async fn test(State(w): App, Path(name): Path<String>) -> Response {
     let r = w.engine().test(&name, now());
     done(&w, r).await
+}
+
+const NO_SUCH: &str = "There is no such destination";
+
+async fn add(State(w): App, Json(v): Json<Value>) -> Response {
+    let new = match Added::read(&v) {
+        Ok(n) => n,
+        Err(m) => return refuse(StatusCode::BAD_REQUEST, m),
+    };
+    // By itself, so that whoever stops waiting does not leave it half done.
+    match tokio::spawn(async move { w.add(new).await }).await {
+        Ok(Ok((name, target))) => Json(json!({ "name": name, "target": target })).into_response(),
+        Ok(Err(m)) => refuse(StatusCode::BAD_REQUEST, m),
+        Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "The destination could not be added".into()),
+    }
+}
+
+async fn remove(State(w): App, Path(name): Path<String>) -> Response {
+    let gone = tokio::spawn(async move {
+        let r = w.remove(&name).await;
+        w.save().await;
+        r
+    });
+    match gone.await {
+        Ok(Some(Ok(()))) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Some(Err(m))) => refuse(StatusCode::CONFLICT, m),
+        Ok(None) => refuse(StatusCode::NOT_FOUND, NO_SUCH.into()),
+        Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "The destination could not be removed".into()),
+    }
 }
 
 async fn done(w: &Watch, r: Result<(), String>) -> Response {

@@ -4,6 +4,7 @@
 Description=Oxhive reader of the node (drives and messages)
 Documentation=file:///usr/share/doc/oxhive/README.md
 After=local-fs.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
