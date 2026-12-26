@@ -934,6 +934,7 @@ impl Manager {
         }
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
+        self.begin_number(id).await?;
         self.enter_backup(id, dir).await?;
         std::fs::rename(dir, self.vm_dir(id))?;
         let e = Entry::new(vm, None);

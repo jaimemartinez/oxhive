@@ -43,6 +43,15 @@ pub struct Peer {
 
 type Peers = Arc<RwLock<Vec<Peer>>>;
 
+/// What the audit log says in the place of what names nothing.
+pub const NOT_KNOWN: &str = "(not known)";
+
+/// Whether it can be the fingerprint of a node, also as it is copied from its page.
+pub fn is_fingerprint(s: &str) -> bool {
+    let (digits, rest): (Vec<char>, Vec<char>) = s.chars().partition(char::is_ascii_hexdigit);
+    digits.len() == 64 && rest.iter().all(|c| [':', ' '].contains(c))
+}
+
 pub struct Nodes {
     file: PathBuf,
     cert: CertificateDer<'static>,
@@ -252,6 +261,11 @@ impl Nodes {
     /// Its name, or what identifies it if it is no longer paired.
     pub fn name(&self, fingerprint: &str) -> String {
         self.peer(fingerprint).map_or_else(|_| fingerprint.chars().take(12).collect(), |p| p.name)
+    }
+
+    /// The same for the audit log, when it comes from outside.
+    pub fn known(&self, fingerprint: &str) -> String {
+        if is_fingerprint(fingerprint) { self.name(fingerprint) } else { NOT_KNOWN.into() }
     }
 
     fn change(&self, f: impl FnOnce(&mut Vec<Peer>)) -> Result<()> {

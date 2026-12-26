@@ -124,6 +124,8 @@ async fn maintenance(n: &impl Net, node: &Option<String>) -> Step<Option<(u64, O
         Some("ok") => {
             let d = &v["ha"]["data"];
             let id = d["node"].as_u64().ok_or("the answer of its high availability is not understood")?;
+            // RULE: until it has read the cluster it says that nothing is in maintenance, and that is not an end.
+            if id == 0 { return Err("its high availability has just started and has not read the cluster yet".into()) }
             Ok(Some((id, d["maintenance"][id.to_string()]["phase"].as_str().map(str::to_owned))))
         }
         _ => Err(format!("its high availability does not answer: {}", v["ha"]["message"].as_str().unwrap_or("?"))),
@@ -185,7 +187,15 @@ async fn one(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
 
 async fn empty(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
     let node = r.nodes[i].node.clone();
-    let Some((_, phase)) = maintenance(n, &node).await? else { return Ok(()) };
+    let mut left = 20;
+    let known = loop {
+        match maintenance(n, &node).await {
+            Err(_) if left > 0 => left -= 1,
+            r => break r?,
+        }
+        n.wait(LOOK).await;
+    };
+    let Some((_, phase)) = known else { return Ok(()) };
     if phase.is_none() {
         let plan = n.ask(&node, Method::POST, "/ha/plan", None).await?;
         let texts = |k: &str| plan[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
@@ -455,6 +465,8 @@ mod tests {
         maintenance: Option<&'static str>,
         blockers: Vec<&'static str>,
         lost: bool,
+        /// Looks until its high availability has read the cluster.
+        blank: u32,
     }
 
     #[derive(Default)]
@@ -484,9 +496,13 @@ mod tests {
                 "/updates" => {
                     if o.phase == "restarting" {
                         if o.left > 0 { o.left -= 1; return Err(No { status: None, message: "restarting".into() }) }
-                        if o.breaks { o.phase = "returned".into() } else { (o.phase, o.installed, o.ready) = ("done".into(), "2".into(), false) }
+                        if o.breaks { o.phase = "returned".into() } else { (o.phase, o.installed, o.ready, o.blank) = ("done".into(), "2".into(), false, 2) }
                     }
                     json!({ "state": "ok", "data": { "installed": { "version": o.installed, "data": 1 }, "ready": o.ready.then(|| json!({ "version": "2", "data": 1 })), "keys": 1, "job": { "phase": o.phase, "why": "x" } } })
+                }
+                "/ha" if o.blank > 0 => {
+                    o.blank -= 1;
+                    json!({ "ha": { "state": "ok", "data": { "node": 0, "maintenance": {} } } })
                 }
                 "/ha" => {
                     let seen = o.maintenance;
@@ -494,7 +510,7 @@ mod tests {
                     json!({ "ha": { "state": "ok", "data": { "node": 1, "maintenance": seen.map_or(json!({}), |p| json!({ "1": { "phase": p } })) } } })
                 }
                 "/ha/plan" => json!({ "id": "p", "blockers": o.blockers, "risks": [] }),
-                "/ha/maintenance" => { o.maintenance = Some("draining"); Value::Null }
+                "/ha/maintenance" => { (o.maintenance, o.blank) = (Some("draining"), 1); Value::Null }
                 "/ha/maintenance/1" => { o.maintenance = None; Value::Null }
                 "/updates/start" => {
                     if !o.ready { return Err(no(409, "it is not there")) }
@@ -544,6 +560,24 @@ mod tests {
         assert!(w.nodes.values().all(|o| o.installed == "2" && o.maintenance.is_none()));
         let starts: Vec<&str> = w.log.iter().filter(|l| l.ends_with("/updates/start")).map(|l| l.split(' ').next().unwrap()).collect();
         assert_eq!(starts, ["a", "b", "me"]);
+    }
+
+    /// Its high availability restarts with the update, and at first it says that nothing is in maintenance.
+    #[tokio::test]
+    async fn an_answer_of_before_reading_the_cluster_ends_no_maintenance() {
+        let (f, mut r) = world(|w| {
+            let a = w.nodes.get_mut("a").unwrap();
+            (a.maintenance, a.blank, a.installed) = (Some("ready"), 3, "2".into());
+        });
+        (r.nodes[0].stage, r.nodes[0].ours) = (Stage::Ending, true);
+        one(&f, &mut r, 0).await.unwrap();
+        assert!(!r.nodes[0].ours && f.0.lock().unwrap().nodes["a"].maintenance.is_none());
+        // Nor while it is emptied, and with one that never reads it nothing begins.
+        f.0.lock().unwrap().nodes.get_mut("b").unwrap().blank = 3;
+        empty(&f, &mut r, 1).await.unwrap();
+        assert_eq!(f.0.lock().unwrap().nodes["b"].maintenance, Some("ready"));
+        f.0.lock().unwrap().nodes.get_mut("me").unwrap().blank = u32::MAX;
+        assert!(empty(&f, &mut r, 2).await.unwrap_err().contains("has not read the cluster yet") && !r.nodes[2].ours);
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::net::{IpAddr, SocketAddr};
@@ -168,8 +168,10 @@ impl Asked<'_> {
             Ok(r) => r,
             Err(res) => return res,
         };
+        only_nodes(action, &mut draft.fields);
+        self.only_there(action, far, &mut draft.fields);
         if let Some(to) = draft.fields.get("node").and_then(Value::as_str).filter(|_| far) {
-            let to = self.app.manager.nodes.name(to);
+            let to = self.app.manager.nodes.known(to);
             draft = draft.field("to", to);
         }
         let within = !anyone || audit.allows(&format!("account {}", self.origin()));
@@ -211,6 +213,43 @@ pub fn outcome(status: StatusCode) -> Outcome {
         StatusCode::FORBIDDEN => Outcome::Refused,
         s if s.is_client_error() || s.is_server_error() => Outcome::Failed,
         _ => Outcome::Ok,
+    }
+}
+
+impl Asked<'_> {
+    /// The same where a place, an image or a user of here is named. Another node writes its own, and here it is not known what it has.
+    fn only_there(&self, action: &Action, far: bool, fields: &mut Map<String, Value>) {
+        let manager = &self.app.manager;
+        for (name, v) in fields.iter_mut() {
+            let there = |s: &str| match name.as_str() {
+                "location" | "locations" | "disks.*.location" | "grants.*.on.location" => !far && manager.is_location(s),
+                "iso" | "settings.iso" => !far && manager.is_iso(s),
+                "person" => self.app.auth.exists(s),
+                "name" if action.path.starts_with("/users/{name}") => self.app.auth.exists(s),
+                _ => true,
+            };
+            let not = |v: &Value| v.as_str().is_some_and(|s| !there(s));
+            match v {
+                Value::Array(l) => l.iter_mut().filter(|v| not(v)).for_each(|v| *v = crate::nodes::NOT_KNOWN.into()),
+                v if not(v) => *v = crate::nodes::NOT_KNOWN.into(),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Where a node is named, only what can be one stays.
+fn only_nodes(action: &Action, fields: &mut Map<String, Value>) {
+    let several = action.path.starts_with("/networks/shared") || action.path == "/updates/nodes";
+    // In a cluster they are numbers.
+    let one = |v: &Value| v.as_str().is_none_or(|s| crate::nodes::is_fingerprint(s) || s.parse::<u16>().is_ok());
+    for (name, v) in fields.iter_mut() {
+        match (name.as_str(), v) {
+            ("node" | "fingerprint", v) if !one(v) => *v = crate::nodes::NOT_KNOWN.into(),
+            ("nodes" | "members" | "change.members", Value::Array(l)) if several => l.iter_mut().filter(|v| !one(v)).for_each(|v| *v = crate::nodes::NOT_KNOWN.into()),
+            ("nodes" | "members" | "change.members", v) if several && !one(v) => *v = crate::nodes::NOT_KNOWN.into(),
+            _ => {}
+        }
     }
 }
 
@@ -553,7 +592,7 @@ pub async fn export(State(app): State<App>, Query(f): Query<Filter>) -> Result<R
         });
         let _ = tx.blocking_send(done.map(|()| part).map_err(std::io::Error::other));
     });
-    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))));
+    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))).fuse());
     Ok(([(header::CONTENT_TYPE, mime), (header::CONTENT_DISPOSITION, name)], body).into_response())
 }
 

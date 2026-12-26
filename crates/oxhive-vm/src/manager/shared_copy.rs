@@ -334,6 +334,10 @@ impl Manager {
     /// and its number looked at since then.
     pub(super) async fn claim(self: &Arc<Self>, r: Box<Reachable>, epoch: u64) -> Result<Arc<Entry>> {
         let Reachable { mut vm, vars, copy, site } = *r;
+        // Before it is taken from the other node: if it fails, nothing has been touched.
+        if self.entry(vm.id).is_err() {
+            self.begin_number(vm.id).await?;
+        }
         // It starts wherever it is told, not with this node.
         vm.settings.autostart = None;
         let (id, identity) = (vm.id, vm.identity.clone().unwrap_or_default());

@@ -62,7 +62,9 @@ impl Node {
         let manager = Manager::with_backups(data.clone(), places, Tools::find(None).expect("these tests need QEMU installed"), vec!["tcg".into()]).unwrap();
         let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
         let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
-        let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) });
+        let all = api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) };
+        let app = api::router(all.clone());
+        oxhive_vm::open_rollouts(&all, app.clone());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = l.local_addr().unwrap().to_string();
         tokio::spawn(manager.clone().serve_nodes(l, tasks));
@@ -780,6 +782,94 @@ async fn uploads_go_through_without_being_kept() {
     let sending = a.send(&a.admin, "PUT", &path, Body::from_stream(endless));
     assert!(tokio::time::timeout(Duration::from_secs(2), sending).await.is_err());
     assert!(taken.load(SeqCst) < 32, "{} MiB kept", taken.load(SeqCst));
+}
+
+/// The service that updates a node, for whoever asks it: it keeps what it is sent, and says that it installs it.
+#[cfg(unix)]
+struct Updater {
+    installed: String,
+    ready: Option<String>,
+    package: Vec<u8>,
+    log: Vec<String>,
+}
+
+#[cfg(unix)]
+fn updater(n: &Node) -> Arc<std::sync::Mutex<Updater>> {
+    use oxhive_update::proto::{Ask, Fault, Job, Phase, Release, Status};
+    use std::io::{BufRead, Read, Write};
+    let (socket, new) = (n.data.join("update.sock"), "2.0.0");
+    let release = |v: &str| Release { version: v.into(), data: 1, ..Default::default() };
+    let u = Arc::new(std::sync::Mutex::new(Updater { installed: "1.0.0".into(), ready: None, package: vec![], log: vec![] }));
+    let l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    n.manager.use_update_service(socket);
+    let kept = u.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut read = std::io::BufReader::new(s.try_clone().unwrap());
+            let (mut line, mut package) = (String::new(), vec![]);
+            read.read_line(&mut line).unwrap();
+            read.read_to_end(&mut package).unwrap();
+            let mut u = kept.lock().unwrap();
+            let said = match serde_json::from_str(&line).unwrap() {
+                Ask::Status {} => {
+                    let job = Job { phase: if u.installed == new { Phase::Done } else { Phase::Idle }, ..Default::default() };
+                    json!(Ok::<_, Fault>(Status { installed: Some(release(&u.installed)), ready: u.ready.as_deref().map(release), previous: None, no_return: None, keys: 1, job }))
+                }
+                Ask::Put { size, signature } if size == package.len() as u64 => {
+                    u.log.push(format!("put {signature}"));
+                    (u.package, u.ready) = (package, Some(new.into()));
+                    json!(Ok::<_, Fault>(release(new)))
+                }
+                Ask::Put { .. } => json!(Err::<Release, _>(Fault::Refused("the package did not arrive whole".into()))),
+                Ask::Start { version, .. } => {
+                    u.log.push(format!("start {version}"));
+                    (u.installed, u.ready) = (version, None);
+                    json!(Ok::<_, Fault>(()))
+                }
+                other => panic!("{other:?}"),
+            };
+            let _ = s.write_all(said.to_string().as_bytes());
+        }
+    });
+    u
+}
+
+/// With the bytes on the way from one node to the other, and not with a node that says that it has them.
+#[cfg(unix)]
+#[tokio::test]
+async fn several_nodes_are_updated_with_the_package_of_one() {
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    let (ours, theirs) = (updater(&a), updater(&b));
+    let package: Vec<u8> = (0..5_000_003u32).map(|i| (i * 7 % 251) as u8).collect();
+    let path = format!("/updates/package?size={}&signature=a%20signature", package.len());
+    let (status, _, said) = a.send(&a.admin, "PUT", &path, Body::from(package.clone())).await;
+    assert_eq!(status, 200, "{said:?}");
+
+    let new = json!({ "version": "2.0.0", "nodes": [b.fingerprint()], "maintenance": false });
+    let (status, said) = a.call(&a.admin, "POST", "/updates/nodes", Some(new)).await;
+    assert_eq!(status, 204, "{said}");
+    let since = Instant::now();
+    let r = loop {
+        let r = a.get("/updates").await["nodes"].clone();
+        if r["state"] != "running" {
+            break r;
+        }
+        assert!(since.elapsed() < Duration::from_secs(60), "{r}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(r["state"], "done", "{r}");
+    for u in [&theirs, &ours] {
+        let u = u.lock().unwrap();
+        assert!(u.package == package, "{} bytes arrived", u.package.len());
+        assert_eq!(u.log, ["put a signature", "start 2.0.0"]);
+    }
+
+    // One that is refused says why too, and the way stays open for the next one.
+    let path = path.replace(&format!("size={}", package.len()), "size=10");
+    let (status, _, said) = a.send(&a.admin, "PUT", &format!("{at}{path}"), Body::from(package)).await;
+    assert!(status == 409 && String::from_utf8_lossy(&said).contains("did not arrive whole"), "{status} {said:?}");
+    b.get("/updates").await;
 }
 
 #[test]

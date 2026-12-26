@@ -2632,6 +2632,7 @@ impl Manager {
         *mine = Some(m.clone());
         let (at, name) = (dir.clone(), m.record().id);
         blocking(move || make_arrival(&at, &name)).await?;
+        self.begin_number(vm.id).await.map_err(plain)?;
         drop(guard);
         reached(&self.data, "target arriving").await;
         m.phase("receiving", 0, 0);

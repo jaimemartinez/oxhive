@@ -11,6 +11,7 @@ use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -171,11 +172,25 @@ impl Draft {
     }
 }
 
+/// An address can carry a user and a password before its `@`. That of an image has a digest after it, and nothing to hide before.
+fn without_password(s: &str) -> Cow<'_, str> {
+    let hide = |word: &str| {
+        let (who, rest) = word.rsplit_once('@')?;
+        let start = who.find("://").map_or(0, |i| i + 3);
+        (who[start..].contains(':') && !rest.starts_with("sha256:") && !rest.starts_with("sha512:")).then(|| format!("{}(hidden)@{rest}", &who[..start]))
+    };
+    if !s.contains('@') {
+        return s.into();
+    }
+    s.split(' ').map(|w| hide(w).map_or(Cow::from(w), Cow::from)).collect::<Vec<_>>().join(" ").into()
+}
+
 /// Short, in one line and without characters that change how the rest is shown.
 pub fn clean(s: &str) -> String {
     if s.contains("oxh_") {
         return "(hidden)".into();
     }
+    let s = &without_password(s);
     let mut out = String::new();
     for c in s.chars().take(MAX_TEXT) {
         match c {

@@ -349,7 +349,7 @@ async fn answer(mut app: Router, node: &Peer, from: Option<SocketAddr>, most: Ro
     let read = stream::unfold(rest.clone(), |s| async move {
         let next = s.lock().await.next().await;
         next.map(|c| (c, s))
-    });
+    }).fuse();
     let mut req = Request::new(if empty { Body::empty() } else { patient(Body::from_stream(read), u64::MAX, IDLE * 2, None) });
     (*req.method_mut(), *req.uri_mut()) = (parts.method, parts.uri);
     if let Some(kind) = parts.headers.get(header::CONTENT_TYPE) {
@@ -398,7 +398,8 @@ pub async fn grant(State(app): State<App>, Path(fingerprint): Path<String>, Json
 /// When a body last moved, and whether it has ended.
 type Pace = Arc<Mutex<(Instant, u64, bool)>>;
 
-/// Passed on as it comes, without keeping it, up to a size and without long silences.
+/// Passed on as it comes, without keeping it, up to a size and without long silences. Whoever reads it may ask again after its
+/// end, as they can with the body of a browser: `unfold` alone would panic.
 fn patient(body: Body, most: u64, silence: Duration, pace: Option<Pace>) -> Body {
     if body.is_end_stream() {
         return Body::empty();
@@ -430,7 +431,7 @@ fn patient(body: Body, most: u64, silence: Duration, pace: Option<Pace>) -> Body
             }
         }
     };
-    Body::from_stream(stream::unfold(Some((body.into_data_stream(), 0)), next))
+    Body::from_stream(stream::unfold(Some((body.into_data_stream(), 0)), next).fuse())
 }
 
 /// Without what could disguise it in the page.

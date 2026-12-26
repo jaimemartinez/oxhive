@@ -287,6 +287,7 @@ impl Manager {
         let vm = Vm { id, identity: None, address_of: None, template: false, next: None, devices: vec![], detached: vec![], ..vm };
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
+        self.begin_number(id).await?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;
         self.vms.write().unwrap().insert(id, Entry::new(vm, None));
         Ok(id)
@@ -395,6 +396,7 @@ impl Manager {
     async fn copy_image(&self, copy: &Copy, dir: &Path, before: u64, busy: &Busy) -> Result<()> {
         let Copy { to, source, size } = copy;
         let (log, pid) = (dir.join("copy.log"), dir.join("copy.pid"));
+        let held = storage::hear(to, true).await?;
         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
         let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
         let args: Vec<_> = args.into_iter().chain([to.as_os_str()]).collect();
@@ -448,7 +450,7 @@ impl Manager {
         if busy.cancelled() {
             return Err(Error::conflict("Copy cancelled"));
         }
-        Ok(())
+        storage::kept(held, to).await
     }
 }
 

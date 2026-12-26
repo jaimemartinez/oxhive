@@ -9,7 +9,7 @@
 
 use super::backup::{Busy, Job, Occupied};
 use super::brake::Brake;
-use super::storage::{aside, capital};
+use super::storage::capital;
 use super::template::RESERVE;
 use super::*;
 use crate::model::Place;
@@ -203,14 +203,13 @@ impl Manager {
         // The path to the disk it is made from may be another one from here.
         let Some(base) = storage::made_from(source).await? else { return Ok(()) };
         let name = self.base_name(&base, target);
+        let held = storage::hear(target, false).await?;
         let args = ["rebase", "-u", "-f", "qcow2", "-F", "qcow2", "-b", &name].map(AsRef::<std::ffi::OsStr>::as_ref);
         qemu::img(&self.tools, args.into_iter().chain([target.as_os_str()])).await?;
         if storage::made_from(target).await? != Some(base) {
             return Err(anyhow::anyhow!("the copy does not find the disk of its template").into());
         }
-        let file = target.to_path_buf();
-        aside(Duration::from_secs(30), move || storage::sync_folder(&file)).await.context("the storage location does not answer")??;
-        Ok(())
+        storage::kept(held, target).await
     }
 
     // ---- Running machines ----

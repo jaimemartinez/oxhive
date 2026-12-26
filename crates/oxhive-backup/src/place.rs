@@ -72,6 +72,27 @@ pub(crate) fn place(at: &Path) -> Result<Box<dyn Place>> {
     Ok(Box::new(Far::new(b)?))
 }
 
+/// Why something of the repository in `dir` cannot be used. If it is for lack of permission, whose it is and what to do: the
+/// folder may have been of another installation, and a new one has another number.
+pub fn refused(dir: &Path, at: &Path, e: io::Error) -> anyhow::Error {
+    #[cfg(unix)]
+    if e.kind() == ErrorKind::PermissionDenied {
+        use std::os::unix::fs::MetadataExt;
+        // Without permission in a folder, not even what is inside can be asked.
+        let owner = fs::metadata(at).or_else(|_| fs::metadata(dir)).map(|m| m.uid());
+        let me = fs::metadata("/proc/self").map(|m| m.uid());
+        let (at, all) = (at.display(), dir.display());
+        return match (owner, me) {
+            // A network drive may take a minute to say that it is of somebody else, or never say it.
+            (Ok(owner), Ok(me)) if owner != me => anyhow::anyhow!("there is no permission to use {at}: it belongs to user number {owner}, and Oxhive is user number {me} here. If another installation still uses this folder, choose another one: only one user can use it, and to give it to this one shuts the other out. If nobody uses it any more, give this folder and nothing else to this one, in the computer that has it: chown -R {me} {all}"),
+            (_, Ok(me)) => anyhow::anyhow!("there is no permission to use {at}. In the computer that has {all}, that folder and what is in it have to belong to user number {me}, which is Oxhive here, and it has to be able to write there. If another installation still uses this folder, choose another one: only one user can use it"),
+            _ => anyhow::Error::new(e).context(format!("cannot use {at}")),
+        };
+    }
+    let _ = dir;
+    anyhow::Error::new(e).context(format!("cannot use {}", at.display()))
+}
+
 /// So that a rename survives a power cut. Windows offers nothing equivalent.
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     if cfg!(unix) {
@@ -272,7 +293,9 @@ impl Place for Folder {
             Lock::Guards => "guards.lock",
             Lock::Keys => "keys.lock",
         };
-        let f = OpenOptions::new().create(true).truncate(false).write(true).open(self.at(name))?;
+        // NFS 4 gives a shared lock only to who can read the file, and one of its own only to who can write it.
+        let path = self.at(name);
+        let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).map_err(|e| refused(&self.0, &path, e))?;
         match what {
             Lock::Use => f.lock_shared().context("cannot lock the repository")?,
             Lock::Guards => f.lock().context("cannot lock the protection of the backups")?,
@@ -305,5 +328,28 @@ impl Place for Folder {
 
     fn far(&self) -> bool {
         false
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_permission_it_says_whose_it_is() {
+        let no = || io::Error::from(ErrorKind::PermissionDenied);
+        let mine = std::env::temp_dir().join(format!("oxhive-refused-{}", std::process::id()));
+        fs::create_dir(&mine).unwrap();
+        // One that is not there is asked by its folder.
+        let said = refused(&mine, &mine.join("lock"), no()).to_string();
+        fs::remove_dir(&mine).unwrap();
+        assert!(said.contains("have to belong to user number"), "{said}");
+        let me = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap());
+        if me != 0 {
+            let said = refused(Path::new("/proc/1"), Path::new("/proc/1/lock"), no()).to_string();
+            assert!(said.contains("user number 0,") && said.ends_with(&format!("chown -R {me} /proc/1")), "{said}");
+        }
+        let other = format!("{:#}", refused(&mine, &mine, io::Error::from(ErrorKind::StorageFull)));
+        assert!(other.starts_with("cannot use ") && !other.contains("chown"), "{other}");
     }
 }

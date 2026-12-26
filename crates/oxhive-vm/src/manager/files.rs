@@ -8,6 +8,7 @@ use super::backup::{blocking, is_disk};
 use super::*;
 use anyhow::{bail, ensure};
 use axum::body::Bytes;
+use futures_util::StreamExt;
 use oxhive_backup::Reader;
 use oxhive_files::wire::{MOST, Request, What};
 use std::io::{BufReader, Read, Write};
@@ -168,6 +169,7 @@ impl Download {
                 Err(e) => Some((Err(std::io::Error::other(format!("{e:#}"))), None)),
             }
         })
+        .fuse()
     }
 }
 
@@ -234,7 +236,6 @@ pub(super) fn readers() -> Arc<Semaphore> {
 mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
-    use futures_util::StreamExt;
 
     /// A disk of 1440 KiB with `HELLO.TXT` and `DOCS/A.BIN`, of 512 bytes a piece.
     fn floppy(hello: &[u8], a: &[u8]) -> Vec<u8> {

@@ -42,7 +42,9 @@ request, also in the sessions and tokens that were open. What had already starte
 - **What somebody does not see answers like what does not exist.** So do networks and storage locations:
   whoever may only use some is told only of those.
 - **A name or a number that is used again inherits nothing**: what was given to a deleted user or over a deleted
-  machine is taken away before the name or the number is free. A network or a storage location is given by
+  machine is taken away before the name or the number is free, and every machine that is new on a node begins without
+  anybody. What is given over a machine is of each node: one that goes to another has to be given again there, and also
+  if it comes back. A network or a storage location is given by
   its name, so another one made later with the same name is covered too.
 
 An administrator of some machines by the access of the user itself may connect them to any network and use any

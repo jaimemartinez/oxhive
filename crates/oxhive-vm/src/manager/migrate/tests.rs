@@ -91,8 +91,10 @@ impl Side {
             if let Ok(socket) = std::env::var("OXHIVE_TEST_VOLUMES") {
                 m.use_volumes(socket.into());
             }
+            let me = Arc::downgrade(&m);
             m.on_release(Arc::new(move |id| {
-                assert!(data.join("vms").join(id.to_string()).exists(), "the id was already free");
+                let kept = || data.join("vms").join(id.to_string()).exists() || me.upgrade().is_some_and(|m| m.create.try_lock().is_err());
+                assert!(kept(), "the id was already free");
                 use std::io::Write;
                 Ok(writeln!(std::fs::File::options().create(true).append(true).open(data.join("released"))?, "{id}")?)
             }));
@@ -324,6 +326,8 @@ impl Lab {
         std::fs::remove_file(raw).unwrap();
         // Its history of use, which stays behind.
         std::fs::write(a.dir().join("metrics.bin"), b"").unwrap();
+        // It began without anybody, like any new one.
+        std::fs::remove_file(&a.released).unwrap();
         Self {
             a, b, wire, net, _room,
             #[cfg(target_os = "linux")]
@@ -670,6 +674,23 @@ fn the_clock_is_put_right_after_arriving() {
     gate.open.send_replace(true);
     assert_eq!(lab.result(id).0, State::Ok);
     until("its clock is right", || agent.saw("guest-set-time"));
+}
+
+/// It begins without anybody where it arrives, only once: whoever is given it there keeps it.
+#[test]
+fn an_arrival_begins_without_anybody_and_only_once() {
+    let mut lab = Lab::new();
+    lab.start();
+    let began = |s: &Side| std::fs::read_to_string(&s.released).map_or(0, |t| t.lines().count());
+    assert_eq!((began(&lab.a), began(&lab.b)), (0, 0));
+    let id = lab.launch(lab.fast_trip());
+    assert_eq!(lab.result(id).0, State::Ok);
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    assert_eq!((began(&lab.a), began(&lab.b)), (1, 1), "it left one and began at the other");
+    lab.b.kill();
+    lab.b.open();
+    assert!(lab.b.has_machine());
+    assert_eq!(began(&lab.b), 1, "not again after a restart");
 }
 
 #[test]

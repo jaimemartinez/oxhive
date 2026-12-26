@@ -987,6 +987,14 @@ impl Manager {
 
     // ---- Creation and configuration ----
 
+    pub fn is_location(&self, name: &str) -> bool {
+        self.storage.site(Some(name)).is_ok()
+    }
+
+    pub fn is_iso(&self, name: &str) -> bool {
+        crate::model::is_safe_name(name, 255) && self.iso_dir().join(name).is_file()
+    }
+
     fn check_iso(&self, s: &Settings) -> Result<()> {
         match &s.iso {
             Some(iso) if !self.iso_dir().join(iso).is_file() => Err(Error::bad(format!("ISO {iso} does not exist"))),
@@ -1001,7 +1009,9 @@ impl Manager {
     }
 
     fn pick_id(&self, id: Option<u32>) -> Result<u32> {
-        let free = |id: u32| !self.vms.read().unwrap().contains_key(&id) && !self.vm_dir(id).exists();
+        // A link to a drive that is away keeps its number too.
+        let nothing = |id: u32| std::fs::symlink_metadata(self.vm_dir(id)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let free = |id: u32| !self.vms.read().unwrap().contains_key(&id) && nothing(id);
         match id {
             Some(id) if !(MIN_ID..=MAX_ID).contains(&id) => Err(Error::bad(format!("The id must be between {MIN_ID} and {MAX_ID}"))),
             Some(id) if !free(id) => Err(Error::conflict(format!("Id {id} is already in use"))),
@@ -1029,6 +1039,14 @@ impl Manager {
         }
     }
 
+    /// Whatever this node still has written about a number is not of the machine that gets it now: its folder may be
+    /// gone without having been deleted here. On disk before anybody can see the new one, and without it there is none.
+    /// With `create` held, or once its folder keeps the number. Never when the server starts: a drive may be late.
+    pub(super) async fn begin_number(&self, id: u32) -> Result<()> {
+        self.cancel_autostart(id);
+        self.release_id(id).await
+    }
+
     pub async fn create(self: &Arc<Self>, id: Option<u32>, mut settings: Settings, disks: Vec<NewDisk>) -> Result<u32> {
         door::settings(None, &mut settings)?;
         settings.validate()?;
@@ -1052,6 +1070,7 @@ impl Manager {
         drop(guard);
         let mut files = vec![];
         let build = async {
+            self.begin_number(id).await?;
             for (i, d) in disks.iter().enumerate() {
                 files.push(self.create_disk(&dir, i, &settings.name, d).await?);
             }
