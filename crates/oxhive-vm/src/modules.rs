@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const MAX_REPLY: u64 = 1 << 20;
+const MAX_REPLY: u64 = 8 << 20;
 
 pub struct Modules {
     /// Data folder of `oxhive-cluster`, with its `api.addr` and `api.token`.
@@ -100,20 +100,40 @@ impl Modules {
         }
     }
 
+    /// The same, with the documents that its modules share.
+    pub async fn shared(&self) -> Value {
+        match self.cluster_access().await {
+            None => json!({ "state": "absent" }),
+            Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
+            Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/state", &token, "", Duration::from_secs(3)).await),
+        }
+    }
+
+    /// Whether a majority answers this node now. What the status says is of some moment ago, so the cluster is asked
+    /// to delete something that does not exist: it is only answered once most of them wrote it down, and it leaves nothing.
+    pub async fn decides(&self, limit: Duration) -> bool {
+        let Some(Ok((addr, token))) = self.cluster_access().await else { return false };
+        call(addr, "PUT", "/v1/records/way-check", &token, r#"{"expect":0}"#, limit).await.is_ok_and(|(status, _)| status == 200)
+    }
+
     pub async fn supervisor(&self) -> Value {
         outcome(call(self.supervisor, "GET", "/status", "", "", Duration::from_secs(2)).await)
     }
 
     pub async fn set_maintenance(&self, node: u64, active: bool) -> Result<()> {
+        self.ask_cluster("PUT", &format!("/v1/nodes/{node}/maintenance"), Some(json!({ "active": active }))).await.map(|_| ())
+    }
+
+    pub async fn ask_cluster(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
         let (addr, token) = self.cluster_access().await.ok_or_else(|| Error::not_found("This node is not in a cluster"))??;
-        let body = json!({ "active": active }).to_string();
-        // The cluster itself gives up after 5 s.
-        let (status, reply) =
-            call(addr, "PUT", &format!("/v1/nodes/{node}/maintenance"), &token, &body, Duration::from_secs(8)).await?;
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        // The cluster itself gives up after 5 s, and asks each node before removing one.
+        let (status, reply) = call(addr, method, path, &token, &body, Duration::from_secs(15)).await?;
+        let reply: Value = serde_json::from_slice(&reply).unwrap_or_default();
         if (200..300).contains(&status) {
-            return Ok(());
+            return Ok(reply);
         }
-        let message = serde_json::from_slice::<Value>(&reply).ok().and_then(|v| v["message"].as_str().map(str::to_owned));
+        let message = reply["message"].as_str().map(str::to_owned);
         // A 401 would look like an expired browser session.
         let status = StatusCode::from_u16(status).ok().filter(|s| *s != StatusCode::UNAUTHORIZED).unwrap_or(StatusCode::BAD_GATEWAY);
         Err(Error { status, message: message.unwrap_or_else(|| "The cluster refused the change".into()) })

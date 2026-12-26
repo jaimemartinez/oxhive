@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 394" width="720" height="394" role="img" aria-labelledby="title desc">
+<title id="title">Why a connection does not work</title>
+<desc id="desc">Four questions in order. If Check a connection does not say Yes, its answer names what is missing. If the call is refused at once, nothing listens on that port. If the machine is off or without its address, nobody was there. If it has a firewall inside, that one has to be opened too.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="393" rx="8"/>
+<rect class="plain" x="24" y="24" width="310" height="58" rx="8"/>
+<text class="b" x="40" y="49">Does the check say Yes?</text>
+<text class="soft" x="40" y="69">Networks, Check a connection</text>
+<rect class="iron" x="384" y="24" width="312" height="58" rx="5"/>
+<text class="b" x="400" y="49">Read its answer</text>
+<text class="soft" x="400" y="69">It names what is missing</text>
+<path class="go" d="M334 53H382" marker-end="url(#tip)"/>
+<text class="mid soft" x="358" y="45">no</text>
+<path class="go" d="M174 82V118" marker-end="url(#tip)"/>
+<text class="soft" x="186" y="106">yes</text>
+<rect class="plain" x="24" y="120" width="310" height="58" rx="8"/>
+<text class="b" x="40" y="145">Does the caller wait in vain?</text>
+<text class="soft" x="40" y="165">Timed out</text>
+<rect class="iron" x="384" y="120" width="312" height="58" rx="5"/>
+<text class="b" x="400" y="145">Refused at once</text>
+<text class="soft" x="400" y="165">Nothing listens on that port</text>
+<path class="go" d="M334 149H382" marker-end="url(#tip)"/>
+<text class="mid soft" x="358" y="141">no</text>
+<path class="go" d="M174 178V214" marker-end="url(#tip)"/>
+<text class="soft" x="186" y="202">yes</text>
+<rect class="plain" x="24" y="216" width="310" height="58" rx="8"/>
+<text class="b" x="40" y="241">Is the other machine on?</text>
+<text class="soft" x="40" y="261">And with the address you call</text>
+<rect class="iron" x="384" y="216" width="312" height="58" rx="5"/>
+<text class="b" x="400" y="241">Start it, or fix its address</text>
+<text class="soft" x="400" y="261">Nobody was there to answer</text>
+<path class="go" d="M334 245H382" marker-end="url(#tip)"/>
+<text class="mid soft" x="358" y="237">no</text>
+<path class="go" d="M174 274V310" marker-end="url(#tip)"/>
+<text class="soft" x="186" y="298">yes</text>
+<rect class="plain" x="24" y="312" width="310" height="58" rx="8"/>
+<text class="b" x="40" y="337">Does it have a firewall inside?</text>
+<text class="soft" x="40" y="357">Windows has one, ufw is another</text>
+<rect class="iron" x="384" y="312" width="312" height="58" rx="5"/>
+<text class="b" x="400" y="337">Open the port inside it too</text>
+<text class="soft" x="400" y="357">Both firewalls have to agree</text>
+<path class="go" d="M334 341H382" marker-end="url(#tip)"/>
+<text class="mid soft" x="358" y="333">yes</text>
+</svg>

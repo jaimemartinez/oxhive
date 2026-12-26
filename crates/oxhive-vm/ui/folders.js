@@ -22,7 +22,7 @@ async function edit(vm) {
   const gone = seen.wanted.filter((f) => !seen.folders.some((x) => x.name === f.name)), rows = [...seen.folders, ...gone];
   const why = seen.why_not ?? (!seen.folders.length ? seen.missing ?? "The administrator of this node has not allowed any folder" : null);
   if (!rows.length || (seen.why_not && !now.size)) {
-    openDialog(`Folders of the node for ${vm.settings.name}`, [h("p", {}, `${why}.`), !seen.why_not && [h("p", { class: "muted" }, "Which ones can be shared is written in the node itself, in /etc/oxhive/folders.toml, and not here. After that, in a terminal of the node:"),
+    openDialog(`Folders of the node for ${vm.settings.name}`, [h("p", {}, `${why.split(". To turn it on")[0]}.`), !seen.why_not && [h("p", { class: "muted" }, "Which ones can be shared is written in the node itself, in /etc/oxhive/folders.toml, and not here. After that, in a terminal of the node:"),
       h("pre", {}, `sudo systemctl ${!seen.user ? "enable --now" : "restart"} oxhive-folders`)]], "Close", () => {}, { only: true });
     return;
   }

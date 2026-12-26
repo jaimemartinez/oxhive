@@ -292,6 +292,8 @@ impl Manager {
         self.cancel_autostart(id);
         let _op = self.turn_of(&e).await?;
         e.require_not_handed()?;
+        // It ends up running, so it is one more way of starting it.
+        self.require_time(&e.vm())?;
         e.require_returnable()?;
         let disks = self.snapshot_presence(&e, name).await?;
         if !disks.iter().all(|(_, has)| *has) {
@@ -310,6 +312,13 @@ impl Manager {
         if !no.is_empty() {
             return Err(Error::conflict(format!("It cannot return to the memory of that snapshot: {}. It can return to its disks, shutting it down first", no.join(". "))));
         }
+        // Also the disk of its template, if it has one: without it, its own could neither go back nor start afterwards.
+        self.drives(&e.vm()).await?;
+        // Its place as it will be, with what it has now if it runs: once its disks are back it is late to refuse it.
+        let after = Vm { settings: m.vm.settings.with_labels_of(&e.vm().settings), ..e.vm() };
+        let (had, will) = (promises::load(&e.vm()), promises::load(&after));
+        let same = e.runtime().is_some() && will.memory_mib <= had.memory_mib && will.promise.cpu <= had.promise.cpu && will.promise.memory_mib <= had.promise.memory_mib;
+        let _place = self.take_place(&after, if same { Reader::Nobody } else { Reader::Anybody })?;
         // What it has now goes, so what it gets instead is read whole before. It goes on running meanwhile:
         // reading it only once would end it before knowing whether it can return.
         let (ran, begun) = (e.runtime().is_some(), Instant::now());
@@ -322,7 +331,7 @@ impl Manager {
         e.guest.returning.store(false, Ordering::SeqCst);
         self.finish_return(&e).await?;
         let back = off.elapsed();
-        self.bring_up(&e, None).await?;
+        self.bring_up(&e, None, Reader::Nobody).await?;
         let off = e.went_on().unwrap_or_else(Instant::now).duration_since(off);
         let s = |d: Duration| format!("{:.1} s", d.as_secs_f64());
         let parts = format!("{} for its disks and {} to load its memory", s(back), s(off.saturating_sub(back)));
@@ -417,7 +426,7 @@ mod tests {
     async fn in_snapshot(m: &Manager, name: &str) -> u32 {
         let (disk, raw) = (disk_path(&m.vm_dir(100), 0), m.data.join("look.raw"));
         let which = format!("snapshot.name={name}");
-        qemu::img(&m.tools, ["convert".as_ref(), "-U".as_ref(), "-l".as_ref(), which.as_ref(), "-O".as_ref(), "raw".as_ref(), disk.as_os_str(), raw.as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-U".as_ref(), "-l".as_ref(), which.as_ref(), "-O".as_ref(), "raw".as_ref(), disk.as_os_str(), raw.as_os_str()]).await.unwrap();
         super::super::tests::second_sector(&raw)
     }
 
@@ -475,7 +484,7 @@ mod tests {
         assert!(!second.entry(100).unwrap().is_suspended() && !second.memory_dir(100).exists());
         assert_eq!(on_disk(&second).await, then);
         let raw = second.data.join("one.raw");
-        qemu::img(&second.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), disk_path(&second.vm_dir(100), 1).as_os_str(), raw.as_os_str()]).await.unwrap();
+        qemu::img(&second.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), disk_path(&second.vm_dir(100), 1).as_os_str(), raw.as_os_str()]).await.unwrap();
         assert_eq!(std::fs::read(&raw).unwrap()[..1 << 20], vec![3; 1 << 20]);
         std::fs::remove_file(raw).unwrap();
         second.snapshot_delete(100, "one").await.unwrap();
@@ -500,6 +509,79 @@ mod tests {
         m.snapshot_return(100, "one").await.unwrap();
         goes_on(m, count(m).await).await;
         lab.end().await;
+    }
+
+    /// Nothing that it has is spent or ended while the disk of its template is not there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_the_disk_of_its_template_nothing_is_touched() {
+        let lab = counting().await;
+        let mut m = lab.0.clone();
+        let new = |v: Value| serde_json::from_value(v).unwrap();
+        m.clone_vm(100, new(json!({ "id": 101, "name": "origin" }))).await.unwrap();
+        m.delete(100).await.unwrap();
+        m.set_template(101, true).await.unwrap();
+        m.clone_vm(101, new(json!({ "id": 100, "name": "linked", "linked": true }))).await.unwrap();
+        m.start(100).await.unwrap();
+        counts(&m, 20).await;
+        m.snapshot_with_memory(100, "one").await.unwrap();
+        let then = in_snapshot(&m, "one").await;
+        let last = counts(&m, then + 20).await;
+        let lower = disk_path(&m.vm_dir(101), 0);
+        let away = lower.with_extension("away");
+        let lost = |e: Error| assert!(e.message.contains("template, which is missing"), "{}", e.message);
+        // One that runs has it open and does not notice, but it could not start again. Windows does not let it be taken away.
+        #[cfg(unix)]
+        {
+            let pid = m.entry(100).unwrap().runtime().unwrap().pid;
+            std::fs::rename(&lower, &away).unwrap();
+            lost(m.snapshot_return(100, "one").await.unwrap_err());
+            assert_eq!(m.entry(100).unwrap().runtime().map(|r| r.pid), Some(pid));
+            counts(&m, last + 5).await;
+            std::fs::rename(&away, &lower).unwrap();
+        }
+        m.suspend(100).await.unwrap();
+        let written = on_disk(&m).await;
+        assert!(written >= last);
+        std::fs::rename(&lower, &away).unwrap();
+        for again in [false, true] {
+            if again {
+                // As if the node had been restarted.
+                m.disconnect().await;
+                m = Lab::open(&lab.1);
+                m.adopt().await;
+            }
+            lost(m.start(100).await.unwrap_err());
+            assert!(m.snapshot_return(100, "one").await.unwrap_err().message.contains("is suspended"));
+            assert!(m.backup(100, false).await.is_err(), "a copy without what is in the template is not one");
+            let e = m.entry(100).unwrap();
+            assert!(e.is_suspended() && !e.is_returning() && e.runtime().is_none());
+            let there = m.memory_check(100).await.unwrap();
+            println!("{there}");
+            assert!(there["suspended"].is_object() && there["snapshots"]["one"].is_object(), "{there}");
+        }
+        std::fs::rename(&away, &lower).unwrap();
+        m.start(100).await.unwrap();
+        goes_on(&m, written).await;
+        m.snapshot_return(100, "one").await.unwrap();
+        let c = count(&m).await;
+        assert!(c >= then && c < last, "{then} {c} {last}");
+        // Switched off, it does not stay halfway either.
+        m.stop(100).await.unwrap();
+        let written = on_disk(&m).await;
+        std::fs::rename(&lower, &away).unwrap();
+        lost(m.snapshot_return(100, "one").await.unwrap_err());
+        lost(m.snapshot_rollback(100, "one").await.unwrap_err());
+        lost(m.start(100).await.unwrap_err());
+        assert!(!m.memory_dir(100).exists() && m.entry(100).unwrap().require_awake().is_ok());
+        std::fs::rename(&away, &lower).unwrap();
+        assert_eq!(on_disk(&m).await, written);
+        m.snapshot_rollback(100, "one").await.unwrap();
+        assert_eq!(on_disk(&m).await, then);
+        // And if it never comes back, it can still be deleted.
+        std::fs::remove_file(&lower).unwrap();
+        lost(m.start(100).await.unwrap_err());
+        m.delete(100).await.unwrap();
+        m.delete(101).await.unwrap();
     }
 
     fn who(role: Role) -> Option<Arc<Identity>> {
@@ -585,6 +667,32 @@ mod tests {
             let look = as_whoever(who(Role::Administrator), m.memory_check(100)).await.unwrap()["snapshots"]["s"].clone();
             assert!(look["brings"].to_string().contains(words.trim_end_matches(',')) && !look["reasons"].to_string().contains("taken away"), "{look}");
         }
+        lab.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_place_for_it_nothing_is_touched() {
+        let lab = counting().await;
+        let m = &lab.0;
+        let mut s = m.entry(100).unwrap().vm().settings;
+        s.resources = Some(crate::resources::Resources { cpu_guaranteed: Some(50), ..Default::default() });
+        m.update(100, s, false).await.unwrap();
+        m.start(100).await.unwrap();
+        counts(m, 5).await;
+        m.snapshot_with_memory(100, "one").await.unwrap();
+        // What it already had goes on being its own, however full the node is.
+        m.pretend_starting(900, m.room().cpu);
+        m.snapshot_return(100, "one").await.unwrap();
+        goes_on(m, count(m).await).await;
+        m.stop(100).await.unwrap();
+        let before = on_disk(m).await;
+        let said = m.snapshot_return(100, "one").await.unwrap_err().message;
+        assert!(said.contains("leaves no place"), "{said}");
+        let e = m.entry(100).unwrap();
+        assert!(e.runtime().is_none() && !e.is_suspended() && on_disk(m).await == before);
+        m.pretend_starting(900, 0);
+        m.snapshot_return(100, "one").await.unwrap();
+        goes_on(m, count(m).await).await;
         lab.end().await;
     }
 
