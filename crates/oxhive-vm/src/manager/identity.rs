@@ -28,6 +28,13 @@ struct Gone {
     id: u32,
     name: String,
     deleted: u64,
+    /// The groups of the firewall where it was, as the network module said then. Only here, because a backup can be
+    /// written by others. Not there if it was not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    groups: Option<net_groups::Names>,
+    /// One that was restored has already gone into them: any other is another copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    used: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -46,7 +53,7 @@ pub(super) struct Owners {
 }
 
 impl Owners {
-    fn uid<'a>(&'a self, b: &'a Backup) -> Option<&'a str> {
+    pub(super) fn uid<'a>(&'a self, b: &'a Backup) -> Option<&'a str> {
         b.meta.config["identity"].as_str().or_else(|| self.known.claimed.get(&b.id).map(String::as_str))
     }
 
@@ -60,6 +67,10 @@ impl Owners {
             many if number.is_some_and(|n| many.contains(&n)) => (number, Of::Own),
             _ => (number, Of::Earlier),
         }
+    }
+
+    pub(super) fn has(&self, uid: &str) -> bool {
+        self.here.contains_key(uid)
     }
 
     pub(super) fn is_own(&self, b: &Backup, id: u32) -> bool {
@@ -89,6 +100,20 @@ impl Manager {
         write_atomic(&self.data.join(FILE), &serde_json::to_vec_pretty(&k)?)
     }
 
+    /// So that a task is never taken for one of the next machine with the same number.
+    pub fn tell_identities(self: &Arc<Self>, tasks: &crate::tasks::Tasks) {
+        let this = Arc::downgrade(self);
+        tasks.know_machines(move |id| {
+            let m = this.upgrade()?;
+            m.entry(id).ok().and_then(|e| e.vm().identity).or_else(|| m.box_identities().remove(&id))
+        });
+    }
+
+    /// Whether that machine was deleted here. Not knowing is an error.
+    pub(super) fn was_deleted(&self, identity: &str) -> anyhow::Result<bool> {
+        Ok(self.known()?.gone.contains_key(identity))
+    }
+
     /// If the file is damaged, what only it knew is unknown again, which deletes nothing.
     pub(super) fn owners(&self) -> Owners {
         let mut here: HashMap<String, Vec<u32>> = HashMap::new();
@@ -104,14 +129,29 @@ impl Manager {
     }
 
     /// The machine is going away and its number may be used again.
-    pub(super) fn remember_gone(&self, vm: &Vm) -> Result<()> {
+    pub(super) fn remember_gone(&self, vm: &Vm, groups: Option<net_groups::Names>) -> Result<()> {
         let Some(uid) = vm.identity.clone() else { return Ok(()) };
-        self.remember_gone_as(uid, vm.id, &vm.settings.name)
+        self.remember_gone_as(uid, vm.id, &vm.settings.name, groups)
     }
 
-    pub(super) fn remember_gone_as(&self, uid: String, id: u32, name: &str) -> Result<()> {
-        let gone = Gone { id, name: name.into(), deleted: now() };
+    pub(super) fn remember_gone_as(&self, uid: String, id: u32, name: &str, groups: Option<net_groups::Names>) -> Result<()> {
+        let gone = Gone { id, name: name.into(), deleted: now(), groups, used: false };
         Ok(self.change_known(|k| _ = k.gone.insert(uid, gone))?)
+    }
+
+    /// In which groups it was when it was deleted here, and whether one that is restored goes into them: with `take`, and only the
+    /// first time. If it cannot be written that it was used, it does not count.
+    pub(super) fn groups_when_gone(&self, uid: &str, take: bool) -> Option<(net_groups::Names, bool)> {
+        let had = self.known().ok()?.gone.remove(uid)?;
+        let mut first = false;
+        if take && !had.used {
+            let done = self.change_known(|k| if let Some(g) = k.gone.get_mut(uid) { first = !std::mem::replace(&mut g.used, true) });
+            if let Err(e) = done {
+                eprintln!("Warning: the groups of the networks where a deleted machine or container was cannot be used: {e:#}");
+                first = false;
+            }
+        }
+        Some((had.groups?, first))
     }
 
     /// What is written about backups that are not there any more. The second repository keeps what

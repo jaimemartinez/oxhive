@@ -25,10 +25,67 @@ unless another one like it stays. Before each deletion the rule looks again at t
 on, and if damage was found in one meanwhile it decides again. If some backup cannot be read, nobody knows
 which pieces it needs: the old ones are deleted, but their space is not freed until that one is deleted
 too. The page and the alerts say which one it is, and the new backup does not count as failed. Days begin at 00:00 UTC and weeks on Monday.
-A new rule is applied to a machine after its next automatic backup, not when it is saved. The rule of
-one machine stays in its node, and is there again if the machine comes back. In the node that it moves
-to the general one counts until somebody sets another, also for the backups that both nodes keep in the
-same repository.
+A new rule is applied to a machine after its next automatic backup, not when it is saved.
+
+## A machine that changes node
+
+The rules that a machine has of its own, for its backups and for its snapshots, go with it. The
+general rules do not: each node has its own, and they count for the machines that are there.
+
+| How it changes | How its own rules get there |
+|---|---|
+| Somebody moves it, running or off, or its node is emptied | With the move, before the machine. They cannot be changed while it lasts. If the move is undone they are only where they were |
+| Its node dies and high availability starts it on another | They are beside the copy of its configuration in the shared location, because nobody can ask the node that died. That copy is brought up to date when they change |
+| It comes back | What it brings counts, also if it brings none. Nothing is kept in a node that it left |
+
+How often there is a backup is always said by the general rule, so the same machine can be less
+protected on another node. That is said before moving it, in the plan that empties a node, and in the
+activity of both nodes: that there are no automatic backups or snapshots there, that they are made
+less often, that fewer stay or for less time, or that the repository of that node cannot be used. It
+does not prevent the move. No rule, repository, password or key is made on the other node for it.
+
+An Oxhive from before this, on either side, moves the machine as it always did. Its rules stay in the
+node that it leaves, and the move says so. If that node cannot read the file with its rules, or the
+other one cannot write in its own, the machine is not moved. High availability does start it, and its
+activity says that they were lost.
+
+## At which hours they are made
+
+By default a backup begins when the last one of the machine is old enough, whatever hour it is. The rule
+of the node can also have an hour, or a stretch between two hours. The hours are those of the clock of the
+node, and its time zone is chosen on its page, in [How it should be](SETUP.md). If the computer where the page is open has another hour,
+the next time is told with both.
+
+| Case | What happens |
+|---|---|
+| Only an hour, 22:00 | It is the first turn of each day, and the others are counted from it: every 6 hours is 22:00, 04:00, 10:00 and 16:00. A period of a day or more is counted in whole days |
+| A stretch, from 22:00 to 06:00 | None begins outside it. One that has begun goes on until it ends |
+| The clock changes for summer or winter | The hour on the wall stays. An hour that does not exist that night is done when the clock jumps over it, and one that happens twice is done once |
+| The node was off when the stretch ended | As soon as it is back it makes one backup of each machine that had none in that stretch, however many it missed. The rule can say to wait for the next stretch instead |
+| The stretch is too short for all the machines | Those without a turn go first in the next one, the oldest backup before the others. The page and an alert say how many they were, and about how long one of each takes |
+| A machine without any backup | It waits for the next turn. Make the first one by hand if it cannot wait |
+| Somebody changes the time zone during a stretch | The backup that has begun goes on. The machines that had no turn yet go first when the stretch goes on or comes again by the new hour |
+| Somebody changes the time zone to one further west after 22:00 | It is 22:00 again some hours later, and there is a second backup that night. Without it a machine would go more than a day without one |
+| The time zone of the node cannot be known | Backups are made at any hour, and the page and an alert say so |
+
+A stretch makes the longest wait longer. With a backup every hour from 22:00 to 06:00, the last one
+begins at 05:00 and the next one at 22:00, so up to 17 hours of work can be lost. The dialog says this
+figure before anything is saved, and the alert about old backups counts with it.
+
+The hours are in a file of their own beside the rule. A version of Oxhive that does not know them goes on
+with the rest of the rule and makes the backups at any hour.
+
+### Its groups of the firewall
+
+A restored machine goes back into the groups of the networks of the node where the original was if whoever restores it may manage the networks, the
+original is no longer on this node, and this node wrote down its groups when it was deleted. The reasons of each one, and what counts as its
+groups, are in [Containers](CONTAINERS.md#backups-snapshots-and-copies): it is the same for both. One that is started without its
+networks is only to be looked at, and goes into none.
+
+If not, it is in none, and nobody has to find it out: the task says it and why, its page says it and leads to *Networks*, and there **Put it back…**
+and **Leave it out** end it. A backup made by an earlier version, or while the network module did not answer, does not say in which groups
+the machine was. That is told in the same places, until it is put in one or somebody presses **It was in none**.
+A backup restored over its machine changes nothing: it is still in its groups.
 
 ## Whose a backup is
 
@@ -40,13 +97,20 @@ backup is restored over it. A backup restored as a new machine, a copy or a clon
 original may still be alive in another place. Rules, the schedule, alerts, restoring over
 the machine and users who only see some machines count only the backups with the same identity.
 
+So no rule deletes the backups of a machine that was deleted, also after one of them is restored
+with its number. **Backups** shows them together, as of the earlier machine, and says that they are
+there. Whoever manages the backups of the whole node can delete them all at once, after seeing how
+much they take and which would stay: those that are protected or in use, and the last one that is
+whole, until the machine that has the number now has a verified one of its own. The backups of a
+machine that is alive in another node with the same repository are never deleted this way.
+
 Backups made before machines had one say so. No rule deletes them, and only those who see the whole
 node see them, until an administrator says once that they are of the machine that has the number.
 
 ## Backups that cannot be deleted
 
 A backup can be protected until a date, by hand or as it is made. The date can be put off, never
-brought forward, by anybody, up to ten years. It is written before the backup counts as made, and
+brought forward, by anybody, up to ten years (3653 days). It is written before the backup counts as made, and
 its copies in the second repository inherit it.
 
 What it protects from depends on what the attacker has:
@@ -87,6 +151,15 @@ After=mnt-backups.mount
 [Service]
 ReadWritePaths=-/mnt/backups
 ```
+
+### When their place changes
+
+If there were backups in the place of before, no automatic one begins in the new place until somebody
+decides: **Bring them here**, which copies them and reads them back, or **Leave them**, to begin from
+nothing. Without that, every machine would be copied whole again, and the old ones would have no rule.
+It is also so if the place of before could not be read, because its drive may only be disconnected. If it
+is gone for good, leave them. Backups by hand can be made meanwhile. Since no machine has automatic
+backups while it lasts, the alert is a critical one.
 
 ### If you followed the steps of an earlier version
 
@@ -132,6 +205,9 @@ A backup can be restored as a new machine, or over the one it was made from: who
 of its disks. The machine keeps its number, name, network, processors and memory, and has to be
 off.
 
+Before anything is written it is checked that what the backup has fits where its disks go. If the
+place fills up meanwhile, what was written is deleted and the error says how much was missing.
+
 1. The disks are restored and checked beside the ones it has. Until then the machine is untouched.
 2. The old ones are set aside, whole, and the new ones take their place.
 3. Somebody starts it, looks, and decides: keep the restored one, which deletes the old, or go back.
@@ -173,6 +249,21 @@ only taken away once the file itself has been read from outside QEMU, is seen to
 and has been synced. That is written down before the mark goes; if a cut falls in between, it is
 done again. Other platforms ask for the copy to be ended by hand, or leave the machine depending on
 the backup until somebody remembers.
+
+If the drive gives an error while the disk arrives, the disk is never taken for whole, also if the drive
+is well again: Linux forgets what it could not write out, and says yes the next time. The page says so,
+the backup stays held, and the machine has to be made again on a good drive. The system tells such an
+error only to the programs that had the file open. So one case is not covered: the drive fails, QEMU ends,
+and Oxhive ends too before it has looked, all within a few seconds. Then nobody is left who knows it. This is a precaution: it was tried with a drive that gives errors for a while,
+and the version without it lost nothing there.
+
+Power cuts were tried with a drive that loses half of what it was not told to keep, and that has only the disk: the data folder of Oxhive
+is on another one (`packaging/trial/arrive-cut.py`). The disk arrived with the machine off and with it running. Of 35 cuts, in 11 there was
+no machine yet, and in the other 24 the disk ended the same as the one of the backup. A program that does not wait for the drive, tried in
+the same way, lost all of the 12 disks that it had called whole, so the trial does notice it.
+
+When a disk is whole, the mark that says where it comes from is taken away, and Oxhive waits for the drive once more before it forgets
+that. This last wait is a precaution: a version without it lost nothing in 36 cuts.
 
 ## Clean room
 
@@ -231,7 +322,7 @@ repository as in a folder, always encrypted here before it leaves, and the passp
 | The stolen server deletes its copies too | A place in another Oxhive server can be given with a key that only adds: it neither deletes nor replaces a backup. What the key can really do is tried when it is set, and the page shows what was seen |
 | A cut in the middle leaves half a copy that looks whole | The record goes last. What had arrived is used when it goes on |
 | Two servers clean and write at once, without locks in the storage | Each one leaves a mark that says what it does and renews it. One that cannot renew it stops long before the others take it for dead |
-| The copies take the whole connection | A limit in MiB per second, for each direction. The headers of the requests count, and small pieces go many at once so that a slow answer does not become the limit |
+| The copies take the whole connection | A limit in MiB per second for what is sent. What comes back, as when a machine is restored, has none unless a second limit is given. The headers of the requests count, and small pieces go many at once so that a slow answer does not become the limit |
 | The program ends in the middle, on either side | What had arrived whole is used, also what arrived without its answer coming back. At most the 8 MiB on their way go again. What was arriving is deleted when the other server starts again |
 | Something changes on the way, without HTTPS | The other side refuses it and it is sent again. What is read is read twice before saying that it is damaged |
 
@@ -242,7 +333,7 @@ read them.
 Encrypting costs between 3 and 4 seconds of one processor for each GiB that is stored, and about 1
 when it is read back. That is from four runs of 1 GiB on a computer busy with other things. With all
 of it in memory, limits of 8, 40 and 100 MiB per second were reached in both directions, and none was
-exceeded by more than 1 %. On the drive of that computer the way there stayed below those of 40 and
+exceeded by more than 1 %. The way back was measured with its own limit. On the drive of that computer the way there stayed below those of 40 and
 100, at 20 to 37 and 23 to 57: there the drive that writes the copy is the limit.
 
 On a slow line, or one that is cut:
@@ -275,6 +366,7 @@ What it does not solve:
 | Signature version 4, the bucket in the path of the address, one-piece `PUT`, `GET`, `HEAD`, `ListObjectsV2` | Yes | It does not work |
 | A list that shows at once what was just written and deleted | Yes. It is tried when the place is set | It is refused |
 | `DELETE` | No. It is tried, and the page says whether the key can | Old copies pile up. If it cannot delete, neither can whoever steals the key |
+| Refuse to write over what is there | No. It is tried too. In many storages a key that can write can also write over, although it cannot delete, and then the page says so | Whoever steals the key can spoil the copies, unless the bucket keeps the versions of each object |
 | Write only what is not there (`If-None-Match: *`) | No | Before writing a name it is looked for, and a new repository is read back. The names of the backups are random, so two servers do not choose the same one. Pieces have the name of their contents: replacing one leaves the same data |
 | Versions of each object | No | With versions, what is deleted still takes space until the storage forgets the old ones: give the bucket a rule for that, or the figure of what was freed is not true there |
 | A lock of the bucket (object lock) with a default time | No | It is one more protection. Each object goes with its SHA-256, which those buckets ask for |
@@ -340,13 +432,22 @@ copies with their recovery key. Do it before it is needed: on the day of a disas
 the site that is gone.
 
 A plan says which machines, in which order, how long to wait between them, and which network of here
-is each one of there. A machine with a network that the plan does not mention does not start. It can
-be carried out in three ways:
+is each one of there. If a number was used again there, only its last machine is offered, and the older
+ones are under **Show older**. A machine with a network that the plan does not mention does not start.
+
+It can also say the name and the number that each machine has here. Without them it keeps the ones that it
+has there and, if a machine of here has them, it gets others: `web-restored101`, for example. When a
+machine comes home with a name like that, the page proposes its old one if nobody has it here, and says
+who has it if somebody does. A name of the plan that is taken is not changed for another in silence: a
+rehearsal and a move do not begin, and say why before anything is touched. A takeover goes on with a free
+one, because the other site is gone, and what the plan did says so.
+
+It can be carried out in three ways:
 
 | | What it does | What is lost |
 |---|---|---|
 | **Rehearse** | Starts the machines from their last copies without any network, measures it, and deletes them. Production does not notice | Nothing |
-| **Move here** | The other site shuts each machine down, sends its last changes, and only then it starts here. Those of a step shut down at the same time, the last step first, and the page says which ones it waits for and since when. If one cannot be handed over (its guest has 3 minutes), all go on there | Nothing. They are off meanwhile |
+| **Move here** | The other site shuts each machine down, sends its last changes, and only then it starts here. Those of a step shut down at the same time, the last step first, and the page says which ones it waits for and since when. If one cannot be handed over (its guest has 3 minutes), all go on there. If the other site does not have it any more, or does not copy it, the plan says which one within half a minute or so | Nothing. They are off meanwhile |
 | **Take over** | For when the other site is gone. They start from their last copies | What they did after them |
 
 A rehearsal says that they start and how long it takes. It does not say that people can reach them.

@@ -34,6 +34,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+# Each password is slow to check on purpose: without this, seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 # The pictures of the screens of the machines.
 [profile.dev.package.jpeg-encoder]
 opt-level = 3

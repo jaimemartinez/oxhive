@@ -50,7 +50,11 @@ pub struct Opened {
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Working,
-    /// It has not moved for a while: usually, the drive under the folder does not answer.
+    /// It has not finished a step for a while, and nothing says whether its drive is only slow.
+    Slow,
+    /// The same, for so long that it hardly comes back.
+    Lost,
+    /// It was stopped, or the drive under the folder does nothing for anybody.
     Stuck,
     Ended,
 }

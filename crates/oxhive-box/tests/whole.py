@@ -2,7 +2,7 @@
 
 whole.py FOLDER_OF_THE_PROGRAMS WORK_FOLDER: oxhive-vm runs as a user without privileges and is asked
 only through its API; oxhive-box and oxhive-net run as root. It needs the internet for the images, and a
-computer that is thrown away afterwards (see real.sh, which calls it).
+computer that is thrown away afterwards (see real.sh, which calls it). Its page is pressed with Node 22 and Chrome.
 """
 import base64, json, os, pwd, secrets, shutil, signal, subprocess, sys, time, traceback, urllib.error, urllib.request
 
@@ -171,11 +171,29 @@ def network(image):
     until("the rule is the same without anybody starting them again", lambda: seen(client, (True, False)))
     good("POST", f"/containers/{server}/power/restart")
     until("also after starting it again", lambda: seen(client, (True, False)))
+    # Another one with its address and another card, as one that is restored: whoever talked to the first finds it at once.
+    good("DELETE", f"/containers/{server}")
+    server = create("server", image, networks=card(2), command=["nc", "-lk", "-p", "80", "-e", "echo", "open80"])
+    allow("tcp/80")
+    good("POST", f"/containers/{server}/power/start")
+    began, rounds = time.time(), len(output(client).split("round"))
+    until("the client finds the one that took the place of the first", lambda: any("open80" in r for r in output(client).split("round")[rounds:]))
+    took = time.time() - began
+    assert took < 10, f"it took {took:.0f} s: the client went on calling the card of the first"
     # Another one cannot take its address.
-    error = task("POST", "/containers", {"image": image, "settings": {"name": "taker", "cpu": 100, "memory_mib": 64, "disk_gib": 1, "networks": card(2)}})
-    if error is None:
-        taker = next(c["id"] for c in boxes() if c["settings"]["name"] == "taker")
-        assert task("POST", f"/containers/{taker}/power/start"), "two with one address"
+    try:
+        create("taker", image, networks=card(2))
+        raise AssertionError("it took the address of one that runs")
+    except RuntimeError as e:
+        assert "is the address of server" in str(e), e
+    # Made while the other one is off, it may have the same one, and only one of the two runs.
+    good("POST", f"/containers/{server}/power/stop")
+    taker = create("taker", image, networks=card(2))
+    good("POST", f"/containers/{server}/power/start")
+    error = task("POST", f"/containers/{taker}/power/start")
+    assert error and "address" in error, f"two with one address: {error}"
+    rounds = len(output(client).split("round"))
+    until("the one that runs keeps its address", lambda: any("open80" in r for r in output(client).split("round")[rounds + 1:]))
     for id in (client, server):
         good("POST", f"/containers/{id}/power/stop")
 
@@ -216,6 +234,9 @@ def application(image):
     assert SECRET not in json.dumps(call("GET", "/containers")), "the secret is told"
     assert SECRET not in subprocess.run(["ps", "axww"], capture_output=True, text=True).stdout, "the secret is in the list of processes"
     before = look(id)["started"]
+    good("POST", "/containers/volumes/site/resize", {"size_gib": 2})
+    assert next(v for v in call("GET", "/containers/volumes") if v["name"] == "site")["size_gib"] == 2
+    assert page() and look(id)["started"] == before, "it was stopped to grow its volume"
     die("box", "vm")
     assert page(), "the page goes on without us"
     begin("vm")
@@ -246,6 +267,115 @@ def application(image):
     assert not found, f"the secret is written in {found}"
 
 
+def member(image):
+    """In the groups of the firewall where it was, only when this node saw the original go."""
+    networks(lambda i: i["networks"].append({"name": "back", "kind": {"local": {"node": "node"}}, "cidrs": ["203.0.113.0/24"], "dhcp": {"names": True}}))
+    id = create("member", image, networks=[{"mode": "named", "network": "back"}])
+    networks(lambda i: i.update(groups=i.get("groups", []) + [{"name": n, "vms": [f"vm-{id}"]} for n in ("kept", "gone")]))
+    groups_of = lambda n: [g["name"] for g in call("GET", "/networks")["data"]["intent"]["groups"] if f"vm-{n}" in g["vms"]]
+    good("POST", f"/containers/{id}/backups")
+    backup = next(b for b in call("GET", "/backups")["items"] if b["vm"] == id)
+
+    def restore():
+        before = {c["id"] for c in boxes()}
+        good("POST", f"/backups/{backup['id']}/restore", {})
+        return next(c for c in boxes() if c["id"] not in before)
+
+    twin = restore()
+    assert twin["was_in"] == ["gone", "kept"] and not groups_of(twin["id"]), "a copy beside the original is only offered to go in its groups"
+    good("DELETE", f"/containers/{twin['id']}")
+    good("DELETE", f"/containers/{id}")
+    networks(lambda i: i.update(groups=[g for g in i["groups"] if g["name"] != "gone"]))
+    new = restore()
+    # The group that is gone is not made again.
+    assert new["was_in"] == ["gone"] and groups_of(new["id"]) == ["kept"], (new, groups_of(new["id"]))
+    call("POST", f"/networks/groups/{new['id']}/forget")
+    assert look(new["id"])["was_in"] is None
+    # It counts once: another copy is only offered to go there.
+    second = restore()
+    assert second["was_in"] == ["gone", "kept"] and not groups_of(second["id"]), (second, groups_of(second["id"]))
+
+
+def machine(_):
+    """The same with a machine that was put in its group after its backup was made: what counts is what this node saw."""
+    networks(lambda i: i["networks"].append({"name": "red", "kind": {"local": {"node": "node"}}, "cidrs": ["203.0.114.0/24"]}))
+    vms = lambda: {v["id"]: v for v in call("GET", "/vms")}
+    groups_of = lambda n: [g["name"] for g in call("GET", "/networks")["data"]["intent"]["groups"] if f"vm-{n}" in g["vms"]]
+    left = lambda n: next((l for l in call("GET", "/networks")["data"]["left_groups"] if l["vm"] == n), None)
+
+    def restore(backup, order="restore", body={}):
+        before = set(vms())
+        good("POST", f"/backups/{backup['id']}/{order}", body)
+        return next(v for id, v in vms().items() if id not in before)
+
+    good("POST", "/vms", {"settings": {"name": "guarded", "cores": 1, "memory_mib": 64, "networks": [{"mode": "named", "network": "red"}]}, "disks": [{"size_gib": 1}]})
+    id = next(n for n, v in vms().items() if v["settings"]["name"] == "guarded")
+    good("POST", f"/vms/{id}/backups")
+    networks(lambda i: i.update(groups=i.get("groups", []) + [{"name": "guard", "vms": [f"vm-{id}"]}]))
+    backup = next(b for b in call("GET", "/backups")["items"] if b["vm"] == id)
+    assert vms()[id]["was_in"] is None and not vms()[id]["groups_unknown"]
+    twin = restore(backup)
+    assert twin["was_in"] == ["guard"] and not groups_of(twin["id"]) and "original is still" in left(twin["id"])["why"], (twin, left(twin["id"]))
+    good("DELETE", f"/vms/{twin['id']}")
+    good("DELETE", f"/vms/{id}")
+    new = restore(backup)
+    assert groups_of(new["id"]) == ["guard"] and new["was_in"] is None, (new, groups_of(new["id"]))
+    second = restore(backup)
+    assert second["was_in"] == ["guard"] and not groups_of(second["id"]) and "already" in left(second["id"])["why"], (second, left(second["id"]))
+
+    # One that is copied and deleted while nothing says in which groups it is, after the server started again too.
+    die("net", "vm")
+    begin("vm")
+    until("the server answers without the networks", signed_in)
+    good("POST", f"/vms/{new['id']}/backups")
+    blind = next(b for b in call("GET", "/backups")["items"] if b["vm"] == new["id"] and b["id"] != backup["id"])
+    good("DELETE", f"/vms/{new['id']}")
+    begin("net")
+    until("the networks answer", lambda: call("GET", "/networks")["state"] == "ok")
+    third = restore(blind)
+    assert third["groups_unknown"] and third["was_in"] is None and not groups_of(third["id"]) and left(third["id"])["unknown"], (third, left(third["id"]))
+    how = {"url": f"http://127.0.0.1:{PORT}", "password": password, "offered": second["id"], "unknown": third["id"], "name": second["settings"]["name"]}
+    trial = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../packaging/trial/groups.mjs")
+    assert subprocess.run(["node", trial], input=json.dumps(how), text=True, env={**os.environ, "SHOTS": "/var/tmp/oxhive-pictures"}).returncode == 0, "the page"
+    assert groups_of(second["id"]) == ["guard"] and not groups_of(third["id"]) and left(second["id"]) is None and left(third["id"]) is None
+
+
+def apart(image):
+    """Restored while its original may be on another node: it starts without its networks, and a person connects it in the page."""
+    networks(lambda i: i["networks"].append({"name": "sea", "kind": {"local": {"node": "node"}}, "cidrs": ["203.0.115.0/24"]}))
+    say = "while :; do echo round; ip -4 addr; sleep 1; done"
+    id = create("sailor", image, networks=[{"mode": "named", "network": "sea", "address": "203.0.115.9"}], command=["/bin/sh", "-c", say])
+    good("POST", f"/containers/{id}/backups")
+    backup = next(b for b in call("GET", "/backups")["items"] if b["vm"] == id)
+    good("DELETE", f"/containers/{id}")
+    # As if it had not ended here: this node forgets that it saw it go, and a node that does not answer may have it.
+    die("vm")
+    file = f"{WORK}/vm/identities.json"
+    known = json.load(open(file))
+    known["gone"] = {}
+    with open(file, "w") as f:
+        json.dump(known, f)
+    begin("vm")
+    until("the server answers", signed_in)
+    far = "ab" * 32
+    good("POST", "/nodes", {"name": "far", "fingerprint": far, "address": "127.0.0.1:1"})
+    before = {c["id"] for c in boxes()}
+    good("POST", f"/backups/{backup['id']}/restore", {})
+    new = next(c for c in boxes() if c["id"] not in before)
+    id = new["id"]
+    assert "far did not say" in new["apart"], new
+    has = lambda: "203.0.115.9" in output(id).split("round")[-2]
+    good("POST", f"/containers/{id}/power/start")
+    until("it runs", lambda: output(id).count("round") > 2)
+    assert not has(), "it took the address without anybody saying so"
+    how = {"url": f"http://127.0.0.1:{PORT}", "password": password, "id": id}
+    trial = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../packaging/trial/apart.mjs")
+    assert subprocess.run(["node", trial], input=json.dumps(how), text=True, env={**os.environ, "SHOTS": "/var/tmp/oxhive-pictures"}).returncode == 0, "the page"
+    until("it has its address", lambda: look(id)["apart"] is None and look(id)["state"] == "running" and has())
+    good("POST", f"/containers/{id}/power/stop")
+    good("DELETE", f"/nodes/{far}")
+
+
 def attempt(part, image):
     """One that fails does not hide what the other one finds."""
     try:
@@ -262,7 +392,7 @@ try:
     subprocess.run([*vm, "passwd"], input=password + "\n", text=True, check=True, capture_output=True)
     begin("net", "box", "vm")
     until("the server answers", signed_in)
-    worked = all([attempt(network, "alpine:3.21"), attempt(names, "alpine:3.21"), attempt(application, "nginx:alpine")])
+    worked = all([attempt(network, "alpine:3.21"), attempt(names, "alpine:3.21"), attempt(member, "alpine:3.21"), attempt(machine, "alpine:3.21"), attempt(apart, "alpine:3.21"), attempt(application, "nginx:alpine")])
 finally:
     if not worked:
         for c in subprocess.run(["sh", "-c", f"ls -d {WORK}/box/boxes/*/log"], capture_output=True, text=True).stdout.split():

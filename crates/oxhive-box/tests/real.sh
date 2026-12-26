@@ -18,7 +18,7 @@ if [ "${1:-}" = whole ]; then
   cargo build --locked -p oxhive-box -p oxhive-net -p oxhive-vm
   sudo install -d -m 755 /var/tmp/oxhive-box-tests /var/tmp/oxhive-box-tests/bin
   for p in oxhive-box oxhive-net oxhive-vm; do sudo install -m 755 "${CARGO_TARGET_DIR:-target}/debug/$p" /var/tmp/oxhive-box-tests/bin/; done
-  exec sudo python3 -I crates/oxhive-box/tests/whole.py /var/tmp/oxhive-box-tests/bin /var/tmp/oxhive-box-tests/whole
+  exec sudo env "PATH=$PATH" python3 -I crates/oxhive-box/tests/whole.py /var/tmp/oxhive-box-tests/bin /var/tmp/oxhive-box-tests/whole
 fi
 cargo test --locked -p oxhive-box --test real --no-run
 # The programs that it built, told by cargo itself: the test and the module.
@@ -31,4 +31,4 @@ read -r test module <<<"$built"
 sudo install -d -m 755 /var/tmp/oxhive-box-tests /var/tmp/oxhive-box-tests/bin
 sudo install -m 755 "$test" /var/tmp/oxhive-box-tests/bin/real
 sudo install -m 755 "$module" /var/tmp/oxhive-box-tests/bin/oxhive-box
-sudo env OXHIVE_BOX_TEST=1 OXHIVE_BOX_DIR=/var/tmp/oxhive-box-tests OXHIVE_BOX_PROGRAM=/var/tmp/oxhive-box-tests/bin/oxhive-box OXHIVE_BOX_IMAGES="${OXHIVE_BOX_IMAGES:-}" RUST_BACKTRACE=1 /var/tmp/oxhive-box-tests/bin/real --test-threads 1 --nocapture "$@"
+sudo env OXHIVE_BOX_DIR=/var/tmp/oxhive-box-tests OXHIVE_BOX_PROGRAM=/var/tmp/oxhive-box-tests/bin/oxhive-box OXHIVE_BOX_IMAGES="${OXHIVE_BOX_IMAGES:-system:debian/trixie nginx}" RUST_BACKTRACE=1 /var/tmp/oxhive-box-tests/bin/real --ignored --test-threads 1 --nocapture "$@"

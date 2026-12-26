@@ -6,7 +6,9 @@
 //! whole state machine is in docs/MIGRATION.md, and what each side does after a crash in `pact`.
 
 use super::brake::Brake;
-use super::backup::{Helper, blocking, kill_stray_helper, share_address, share_commands};
+use super::backup::{Helper, blocking, kill_half_started, kill_stray_helper, share_address, share_commands, starting};
+use super::luggage::{Luggage, after};
+use super::net_groups::Trust;
 use super::*;
 use crate::nodes::{Link, Peer};
 use crate::tasks::Tasks;
@@ -51,15 +53,43 @@ const MAX_VARS: u64 = 64 << 20;
 const NO_LIMIT: u64 = if cfg!(test) { 4 << 20 } else { 1 << 40 };
 /// Bytes per second with which QEMU does not get to the end of the memory, nor look for more.
 const HOLD: u64 = 64 << 10;
+/// The same while both sides record what they may do. No limit holds back empty memory: QEMU only counts what it has
+/// put together, 32 KiB every 0.1 s, which is `EMPTY` of it.
+const STILL: u64 = 100;
+/// Bytes per ms. Measured with 8.2.2 and 11.1.4.
+const EMPTY: f64 = 142.0 * 1048.576;
+/// Without holding it back, the most that a processor goes through, in bytes per ms.
+const EMPTY_FREE: f64 = 16e6;
+/// With less memory than this left, or than what goes in these ms, QEMU can stop a machine that changes nothing
+/// before anybody asks it how it goes.
+const NEAR: f64 = (1u64 << 30) as f64;
+const NEAR_MS: f64 = 1000.0;
+/// So near the end of the memory, in ms, a machine that changes little is sent more and more slowly, but not below this in
+/// bytes per second. At full speed QEMU could send all that it changed between two looks at it, and stop it by itself
+/// without anybody having measured how long that would be.
+const END_MS: f64 = 200.0;
+const SLOWEST: u64 = 1 << 20;
 /// What a machine writes to its disks all the time, even if it does nothing.
 const NOTHING: u64 = 64 << 10;
 
 mod stay;
 
-/// Where the tests interrupt a migration. Those of high availability with real servers do it with a
+/// Whether QEMU can be told how fast the last part of the memory will go. Before 8.2 it cannot.
+async fn exact(#[cfg_attr(not(test), expect(unused_variables))] data: &Path, e: &Entry) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    if tests::when(data) == Some(tests::When::Old) {
+        return Ok(false);
+    }
+    Ok(e.qmp("query-migrate-parameters", None).await.map_err(plain)?.get("avail-switchover-bandwidth").is_some())
+}
+
+/// What is said before a move from an older one.
+const INEXACT: &str = "QEMU is older than 8.2 on this node. Moves have not been tried with it, and it cannot be told how fast the end of the memory will go, so the machine may be stopped for longer than what was allowed";
+
+/// Where the tests interrupt a migration, or the start of a QEMU. Those of high availability with real servers do it with a
 /// file in the data folder, which only a debug build looks at.
 #[cfg(not(test))]
-async fn reached(data: &Path, point: &str) {
+pub(super) async fn reached(data: &Path, point: &str) {
     let stop = data.join("stop-at");
     if cfg!(debug_assertions) && std::fs::read_to_string(&stop).is_ok_and(|p| p == point) {
         let _ = std::fs::write(data.join("stopped-at"), point);
@@ -69,7 +99,19 @@ async fn reached(data: &Path, point: &str) {
     }
 }
 #[cfg(test)]
-use tests::reached;
+pub(super) use tests::reached;
+
+/// The target says that the disks are safe without having waited for them. Only in a debug build, for the trial with
+/// real servers to show that it would notice: in the others this is not even compiled. QEMU flushes them as it closes them
+/// too, so it is also opened without that.
+#[cfg(debug_assertions)]
+pub(super) fn careless(data: &Path) -> bool {
+    data.join("unwaited").exists()
+}
+#[cfg(not(debug_assertions))]
+pub(super) const fn careless(_: &Path) -> bool {
+    false
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -134,6 +176,15 @@ struct Record {
     /// delete, while the other node runs it. False once a person has decided.
     #[serde(default)]
     doubtful: Option<bool>,
+    /// Target: the source has an earlier version, and what that one lost was still kept here.
+    #[serde(default)]
+    recalled: bool,
+    /// What it has of its own for backups and snapshots (`luggage.rs`), if both sides know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rules: Option<Value>,
+    /// Source: what has to be said of them once it is there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    told: Vec<String>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -164,8 +215,19 @@ pub(super) struct Move {
     lost: tokio::sync::watch::Sender<bool>,
     /// How long the machine was stopped to undo it.
     halted: Mutex<Option<Duration>>,
-    /// Why it did not get to run at the other node, although it is there.
+    /// Why it did not get to run at the target.
     fate: Mutex<Option<String>>,
+    /// At the target: its QEMU answered that it could not begin to run it. Never written down: whoever does not
+    /// know it has to suppose that it ran.
+    unrun: AtomicBool,
+    /// At the source, where it came back: it waits, stopped and with its memory, for a disk that cannot be read.
+    waits: AtomicBool,
+    /// At the source: for how many ms the machine was expected to stop, the last time that it was going to.
+    expected: Mutex<Option<f64>>,
+    /// What opening its disks at the target is estimated to add to the pause, in ms.
+    reopen: Mutex<f64>,
+    /// Since when the source has it promised.
+    promised: Mutex<Option<Instant>>,
 }
 
 /// What the target prepares before the machine is its own.
@@ -199,6 +261,16 @@ struct Offer {
     /// File that the source has just made in each of those locations. An earlier version does not say it.
     #[serde(default)]
     proof: Option<String>,
+    /// It comes even if what is guaranteed there cannot be kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    anyway: bool,
+    /// The source knows of limits of disks and of network, of guarantees and of memory given back: if the machine
+    /// has none, it is because nobody chose them.
+    #[serde(default)]
+    says_all: bool,
+    /// The same as in the record. An earlier version does not say it, nor listens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rules: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -227,10 +299,19 @@ enum Ask {
     /// the connection.
     Knows,
     Check { offer: Offer },
+    /// What a machine that would come would lose with the rules that count there. Whoever answers takes
+    /// those that it has of its own.
+    Rules { rules: Value },
+    /// Whether what whoever asks says of the accepted tags of a machine counts there.
+    Tags,
+    /// The same of its groups in the networks of the node, and which of these no group there has.
+    Groups { names: super::net_groups::Names },
     /// Whether it knows how to receive the state of a TPM.
     Tpm,
     /// Who it is for an NFS server.
     Nfs,
+    /// Whether the machine with that identity is there.
+    Has { identity: String },
     /// Followed by `vars` bytes with the UEFI variables and `tpm` with the state of the TPM.
     Prepare {
         id: String,
@@ -254,6 +335,10 @@ enum Ask {
     Back { id: String },
     Abort { id: String },
     Forget { id: String },
+    /// The scheduled actions of a machine, to know which would go with it or for them to be kept.
+    Actions { parcel: actions::Parcel },
+    /// How long the disks that stay may take to be opened there, in ms. Only for a node that knows `REOPEN`.
+    Reopen { offer: Offer },
     /// Why the machine is off although it was told as started, if it did not get to run. Only for a node
     /// that knows `FATE`.
     Fate { id: String },
@@ -300,6 +385,15 @@ pub struct Trip {
     /// Whether its disks are copied. If not said, they stay where they are if the target sees them too.
     #[serde(default)]
     pub disks: Option<Disks>,
+    /// Also where what it was guaranteed cannot be kept: nobody is there to choose another node.
+    #[serde(skip)]
+    pub anyway: bool,
+    /// Also where part of what was chosen for it does not count, because that node has an earlier version.
+    #[serde(default)]
+    pub lose: bool,
+    /// Copies its disks while it runs although it is not known whether its QEMU can lose a write then.
+    #[serde(default)]
+    pub risk: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -318,6 +412,12 @@ struct Terrain {
     why: Option<String>,
     /// What could not be checked, and does not prevent it.
     note: Option<String>,
+    /// What opening its disks at the target is estimated to add to the pause, in ms.
+    reopen: f64,
+    /// What it would run without there. Whoever moves it has to accept it.
+    loses: Option<String>,
+    /// What is not known of its QEMU, and may lose something of the copy. Also to be accepted.
+    risk: Option<String>,
     _proof: Option<stay::Proof>,
 }
 
@@ -430,6 +530,11 @@ impl Move {
             lost: Default::default(),
             halted: Default::default(),
             fate: Default::default(),
+            unrun: Default::default(),
+            waits: Default::default(),
+            expected: Default::default(),
+            reopen: Default::default(),
+            promised: Default::default(),
         })
     }
 
@@ -497,8 +602,30 @@ fn plain(e: Error) -> anyhow::Error {
 
 /// The places of the devices are recorded, so that they are the same everywhere.
 const PORTS: &str = "ports";
+const ACTIONS: &str = "actions";
 /// It says whether what arrived is off because it did not get to run.
 const FATE: &str = "fate";
+/// It says how long its drives may take to open the disks.
+const REOPEN: &str = "reopen";
+/// The limits and the guarantees that came after the first ones.
+const LIMITS: &str = "limits";
+/// The device through which a guest gives its memory back.
+const GIVES: &str = "gives";
+
+fn forget_file(file: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// What travels beside the settings, which an earlier version leaves out without a word.
+fn needs_later(vm: &Vm) -> Vec<(&'static str, &'static str)> {
+    let all = || std::iter::once(&vm.settings).chain(&vm.next);
+    let limits = all().any(|s| s.resources.is_some_and(|r| r.has_later()));
+    let gives = vm.shape.is_some_and(|s| s.gives) || all().any(|s| s.gives_back());
+    [(limits, (LIMITS, "limits of disks and of network, nor guarantees")), (gives, (GIVES, "machines that give their free memory back"))].into_iter().filter(|n| n.0).map(|n| n.1).collect()
+}
 
 fn needs_ports(vm: &Vm) -> bool {
     vm.shape.is_some() || vm.disks.iter().any(|d| d.seat.is_some()) || (0..vm.disks.len()).any(|i| vm.number(i) != i) || vm.settings.networks.iter().any(|c| c.seat.is_some())
@@ -527,6 +654,8 @@ fn sync_dir(path: &Path) -> anyhow::Result<()> {
     if cfg!(unix) {
         std::fs::File::open(path)?.sync_all()?;
     }
+    #[cfg(test)]
+    tests::power::folder(path);
     Ok(())
 }
 
@@ -589,10 +718,10 @@ fn is_alive(rt: &Runtime, kill: bool) -> bool {
     let mut sys = System::new();
     let kind = ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always).with_cwd(sysinfo::UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
-    let option = qemu::qmp_option(&rt.qmp);
+    let control = qemu::control_of(&rt.qmp);
     // A confined one does not have it, but it runs in the folder of its machine.
     let folder = match &rt.qmp { Endpoint::Unix(path) => Path::new(path).parent().and_then(|d| std::fs::canonicalize(d).ok()), Endpoint::Tcp(_) => None };
-    let ours = |p: &sysinfo::Process| p.cmd().iter().any(|a| a.to_string_lossy() == option) || folder.is_some() && p.cwd() == folder.as_deref() && p.name().to_string_lossy().starts_with("qemu-system");
+    let ours = |p: &sysinfo::Process| p.cmd().iter().any(|a| a.to_string_lossy().strip_prefix(&*control).is_some_and(|rest| rest.starts_with(','))) || folder.is_some() && p.cwd() == folder.as_deref() && p.name().to_string_lossy().starts_with("qemu-system");
     let Some(p) = sys.process(pid).filter(|p| ours(p)) else {
         return false;
     };
@@ -608,7 +737,7 @@ fn is_known(name: &str) -> bool {
     let numbered = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)).is_some_and(|n| n.parse::<usize>().is_ok())
     };
-    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "seed.iso", "efi-vars.old.fd", "moving.json", "aside", "metrics.bin", "metrics.part", "tpm", "tpm.pid", "tpm.log", MARK, super::LARGEST].contains(&name)
+    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "starting.pid", "seed.iso", "efi-vars.old.fd", "moving.json", "aside", "metrics.bin", "metrics.part", "tpm", "tpm.pid", "tpm.log", MARK, super::LARGEST, super::copy_base::LIST, super::copy_live::FILE].contains(&name)
         || name.ends_with(".sock")
         || name.ends_with(".tmp")
         || numbered("disk-", ".qcow2")
@@ -808,6 +937,15 @@ impl Pace {
     }
 }
 
+/// Bytes per second with which what is left lasts for longer than `end` ms, however little it is. Few steps, not one for each look.
+fn slowly(left: f64, end: f64, speed: f64) -> u64 {
+    ((left * 1e3 / (end * 1.5)) as u64).next_power_of_two().min((speed * 1e3) as u64).max(SLOWEST)
+}
+
+fn flush_all(images: &[PathBuf]) {
+    images.iter().for_each(|p| { let _ = std::fs::OpenOptions::new().write(true).open(p).and_then(|f| f.sync_data()); });
+}
+
 /// What the network takes now, which is not the best that it ever took: others use it too.
 struct Speed {
     /// When the count started, and what had been sent, what was left and the times it had looked.
@@ -842,6 +980,11 @@ impl Speed {
         }
     }
 
+    /// Bytes that may be gone before it is asked again, `gap` ms later, and, if they are empty, before what takes `took` ms is recorded.
+    fn near(&self, took: f64, gap: f64) -> f64 {
+        if self.last.is_empty() { NEAR } else { NEAR.min((self.now() * NEAR_MS).max(EMPTY * NEAR_MS.max(took * 2.0 + 500.0)).max(EMPTY_FREE * gap * 3.0)) }
+    }
+
     /// Bytes per ms.
     fn now(&self) -> f64 {
         let (bytes, ms) = self.last.iter().fold((0.0, 0.0), |a, l| (a.0 + l.0, a.1 + l.1));
@@ -859,10 +1002,15 @@ fn left(jobs: &[Value]) -> u64 {
     jobs.iter().map(of).fold(0, u64::saturating_add)
 }
 
+/// The shortest pause that can be asked for.
+fn least(reopen: f64) -> f64 {
+    FIXED + 30.0 + reopen
+}
+
 /// The pause to ask for after insisting for a while: at first a short one, because it may well come,
 /// and in a few seconds up to the longest.
-fn aim(insisted: Duration, longest: f64) -> f64 {
-    let least = (FIXED + 30.0).min(longest);
+fn aim(insisted: Duration, longest: f64, reopen: f64) -> f64 {
+    let least = least(reopen).min(longest);
     least + (longest - least) * (insisted.as_secs_f64() / 5.0).min(1.0)
 }
 
@@ -871,10 +1019,17 @@ struct Terms {
     /// Bytes per second.
     limit: Option<u64>,
     patience: Duration,
-    /// The longest pause, in ms.
-    pause: f64,
+    /// The longest pause, in ms, if somebody chose it.
+    pause: Option<f64>,
+    /// What opening the disks at the target is estimated to add.
+    reopen: f64,
     /// Whether the machine may be slowed down.
     slow: bool,
+    /// Whether the target has recorded already what it may do, and whether both have.
+    armed: bool,
+    ready: bool,
+    /// What the drive of this node takes to record something, in ms.
+    took: f64,
 }
 
 /// Notices that something stopped getting smaller.
@@ -1000,6 +1155,7 @@ pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<(M
         let clear = |r: &Record| {
             if came_with(&dir, &r.id) {
                 kill_stray_helper(&dir);
+                kill_half_started(&dir, r.vm.id);
                 if !r.stays {
                     storage.forget(data, &r.vm)?;
                 }
@@ -1031,23 +1187,33 @@ pub(super) fn load(data: &Path, storage: &storage::Storage) -> anyhow::Result<(M
             Moved if !dir.exists() || trash(data, &r.id).exists() => r.stage = Gone,
             _ => {}
         }
-        match r.stage {
-            Owned if dir.exists() => {
-                if !dir.join("config.json").exists() {
-                    write_durable(&dir.join("config.json"), &serde_json::to_vec_pretty(&r.vm)?)?;
-                }
-                if let Some(rt) = r.runtime.as_ref().filter(|_| alive) {
-                    write_atomic(&dir.join("runtime.json"), &serde_json::to_vec(rt)?)?;
-                }
-            }
-            _ => {}
-        }
         let doubt = r.stage == Refused && r.doubtful.is_none() && is_doubtful(&dir, &path, &r);
         if doubt {
             r.doubtful = Some(true);
         }
-        if r.stage != before || doubt {
-            write_durable(&path, &serde_json::to_vec_pretty(&r)?)?;
+        let write = || -> anyhow::Result<()> {
+            if r.stage == Owned && dir.exists() {
+                if !dir.join("config.json").exists() {
+                    write_durable(&dir.join("config.json"), &serde_json::to_vec_pretty(&r.vm)?)?;
+                }
+                if let Some(rt) = r.runtime.as_ref().filter(|_| alive) {
+                    let (file, bytes) = (dir.join("runtime.json"), serde_json::to_vec(rt)?);
+                    if std::fs::read(&file).ok().as_ref() != Some(&bytes) {
+                        write_atomic(&file, &bytes)?;
+                    }
+                }
+            }
+            if r.stage != before || doubt {
+                write_durable(&path, &serde_json::to_vec_pretty(&r)?)?;
+            }
+            Ok(())
+        };
+        // What is not written down does not count: the machine waits, and the next start decides the same.
+        if let Err(e) = write() {
+            eprintln!("Warning: the migration of machine {} waits, because what was decided cannot be written: {e:#}", r.vm.id);
+            let unread = unread::unwritten(&path, &e).after("restart the service of Oxhive, which goes on with the migrations when it starts");
+            lost.push(unread::Lost { id: r.id, node: Some(r.node), vm: r.vm, unread });
+            continue;
         }
         if r.stage == Refused {
             // Its volumes too. If it is told twice, those that a machine has are not deleted.
@@ -1173,6 +1339,7 @@ impl Manager {
             Owned => p.note.is_some(),
             Started => self.unconfirmed(m),
             Refused => r.doubtful == Some(true),
+            Kept => m.waits.load(Ordering::SeqCst),
             _ => false,
         };
         json!({
@@ -1245,6 +1412,10 @@ impl Manager {
         if let Err(linked) = self.require_unlinked(vm.id) {
             no.push(format!("{}, so they would stop working", linked.message));
         }
+        no.extend(self.require_no_copies(&vm).err().map(|e| e.message));
+        if e.is_apart() {
+            no.push("It is a copy that is not connected to its networks yet: connect it first".into());
+        }
         // Also if it is turned off now: its state is kept for when it is turned on again.
         if vm.settings.tpm || tpm::state_path(&dir).exists() {
             let mut link = self.nodes.connect(peer).await?;
@@ -1271,7 +1442,7 @@ impl Manager {
         } else {
             for d in self.drives(&vm).await? {
                 // Nobody could cancel this yet, and it has the turn of the machine.
-                let look = qemu::img(&self.tools, ["info".as_ref(), "--output=json".as_ref(), d.path.as_os_str()]);
+                let look = qemu::img(&self.tools, ["info".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "--output=json".as_ref(), d.path.as_os_str()]);
                 let out = tokio::time::timeout(LOOK, look).await.map_err(|_| anyhow::anyhow!("{} does not answer", d.path.display()))??;
                 images.push(serde_json::from_str(&out)?);
             }
@@ -1281,7 +1452,11 @@ impl Manager {
         if stays.is_none() {
             without_places(&mut vm);
         }
-        let mut offer = Offer { disks: vec![], used: 0, iso: None, uefi: None, live: None, location: None, stays, proof: None, vm };
+        #[cfg(test)]
+        let says_all = !tests::is_old(&self.data);
+        #[cfg(not(test))]
+        let says_all = true;
+        let mut offer = Offer { disks: vec![], used: 0, iso: None, uefi: None, live: None, location: None, stays, proof: None, anyway: false, says_all, rules: None, vm };
         let mut names = std::collections::BTreeSet::new();
         for (i, image) in images.iter().enumerate() {
             let size = image["virtual-size"].as_u64().ok_or_else(|| Error::conflict(format!("QEMU does not report disk {i}")))?;
@@ -1396,10 +1571,10 @@ impl Manager {
             Err(e) if o.location.is_some() => no.push(format!("{e:#}")),
             Err(_) => no.push("Cannot find out how much space is free".into()),
         }
-        let (available, total) = {
+        let (total, available) = {
             let mut sys = self.sys.lock().unwrap();
             sys.refresh_memory();
-            (sys.available_memory(), sys.total_memory())
+            crate::process::memory(&sys)
         };
         let memory = s.memory_mib << 20;
         if o.live.is_some() && memory + (128 << 20) > available {
@@ -1407,8 +1582,11 @@ impl Manager {
         } else if memory > total {
             no.push(format!("The machine has {} of memory, more than this node", gib(memory)));
         }
+        if o.live.is_some() && !o.anyway {
+            no.extend(self.no_place_for(vm));
+        }
         for c in &s.networks {
-            if let Network::Bridge { bridge } = &c.network
+            if let Network::Bridge { bridge, .. } = &c.network
                 && !Path::new("/sys/class/net").join(bridge).join("bridge").exists()
             {
                 no.push(format!("Bridge {bridge} does not exist"));
@@ -1475,35 +1653,106 @@ impl Manager {
 
     /// Asks both sides whether the machine can be moved, and lists every reason why it cannot.
     pub async fn check_migration(&self, id: u32, node: &str, location: Option<String>, disks: Option<Disks>) -> Result<Value> {
+        let mut v = self.check_trip(id, node, location, disks, false).await?;
+        let (vm, peer, mut no) = (self.entry(id)?.vm(), self.nodes.peer(node)?, None);
+        match self.luggage(&vm) {
+            Ok(l) => match self.lacks(&peer, &l).await {
+                Ok(there) => v["rules"] = json!(l.tell(&peer.name, there.as_deref())),
+                Err(why) => no = Some(why),
+            },
+            Err(e) => no = Some(unread(&e)),
+        }
+        v["tags"] = json!(self.tags_from_here(&vm, &peer).await);
+        v["groups"] = json!(self.groups_from_here(&vm, &peer).await);
+        if let (Some(all), Some(why)) = (v["reasons"].as_array_mut(), no) {
+            all.push(json!(why));
+        }
+        Ok(v)
+    }
+
+    /// What whoever moves it has to know of its accepted tags.
+    async fn tags_from_here(&self, vm: &Vm, peer: &Peer) -> Option<String> {
+        self.tags_there(vm, &peer.name, None)?;
+        let mut link = self.nodes.connect(peer).await.ok()?;
+        let kin = link.try_ask(&Ask::Tags, ANSWER).await.ok().and_then(std::result::Result::ok).and_then(|v| v.as_bool());
+        self.tags_there(vm, &peer.name, kin)
+    }
+
+    /// What whoever moves it has to know of its groups in the networks of the node.
+    async fn groups_from_here(&self, vm: &Vm, peer: &Peer) -> Vec<String> {
+        let Some(names) = self.groups_of(vm).filter(|n| !n.is_empty()) else { return vec![] };
+        // If it cannot be reached, whatever else it is asked says so.
+        let Ok(mut link) = self.nodes.connect(peer).await else { return vec![] };
+        let there = link.try_ask(&Ask::Groups { names }, ANSWER).await.ok().and_then(std::result::Result::ok).and_then(|v| serde_json::from_value(v).ok());
+        self.groups_there(vm, &peer.name, there)
+    }
+
+    /// What the machines of an emptied node lose where each would go, by their names.
+    pub async fn rules_there(&self, id: u32, to: &str) -> Vec<String> {
+        let look = async {
+            let (vm, peer) = (self.entry(id).ok()?.vm(), self.paired(to).ok()?);
+            let l = self.luggage(&vm).ok()?;
+            let there = self.lacks(&peer, &l).await.ok()?;
+            let mut all = l.warn(&peer.name, there.as_deref());
+            // Only what it leaves.
+            all.extend(self.groups_from_here(&vm, &peer).await.into_iter().filter(|s| s.starts_with(super::net_groups::LEAVES)));
+            Some(all.into_iter().map(|s| format!("{} ({id}): {s}", vm.settings.name)).collect())
+        };
+        look.await.unwrap_or_default()
+    }
+
+    /// What the other node does less for the machine, `None` if it does not know what it is asked, or
+    /// why it cannot take its rules.
+    async fn lacks(&self, peer: &Peer, l: &Luggage) -> std::result::Result<Option<Vec<String>>, String> {
+        // If it cannot be reached, whatever else it is asked says so.
+        let Ok(mut link) = self.nodes.connect(peer).await else { return Ok(None) };
+        match link.try_ask(&Ask::Rules { rules: json!(l) }, ANSWER).await {
+            Ok(Ok(answer)) => Ok(serde_json::from_value(answer).unwrap_or_default()),
+            Ok(Err(why)) => Err(format!("On {}: {why}", peer.name)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The same without its rules, which prevent nothing. `anyway`: see `Trip`.
+    pub(super) async fn check_trip(&self, id: u32, node: &str, location: Option<String>, disks: Option<Disks>, anyway: bool) -> Result<Value> {
         let e = self.entry(id)?;
         let peer = self.nodes.peer(node)?;
+        // The page asks again with each thing that is chosen, and the one before may still wait for a node.
+        let _asked = tokio::time::timeout(ANSWER, e.asked.lock()).await;
         let Ok(_op) = e.op.try_lock() else {
-            return Ok(json!({ "live": e.runtime().is_some(), "reasons": ["Another operation on this machine is under way"] }));
+            return Ok(json!({ "live": e.runtime().is_some(), "busy": true, "reasons": ["Another operation on this machine is under way"] }));
         };
-        let Terrain { offer, mut reasons, why, note, .. } = self.survey(&e, &peer, location, disks).await?;
+        let Terrain { offer, mut reasons, why, note, reopen, loses, risk, .. } = self.survey(&e, &peer, location, disks, anyway).await?;
         if let Err(busy) = e.require_idle() {
             reasons.insert(0, busy.message);
         }
         let live = offer.live.as_ref().is_some_and(|l| l.running);
         let stay = offer.stays.as_ref().map(|s| s.keys().collect::<Vec<_>>());
         let used = if stay.is_some() { 0 } else { offer.used };
-        Ok(json!({ "live": live, "used": used, "stay": stay, "why_copied": why, "note": note, "pause_ms": SHORT, "reasons": reasons }))
+        Ok(json!({ "live": live, "used": used, "stay": stay, "why_copied": why, "note": note, "loses": loses, "risk": risk, "pause_ms": SHORT, "reopen_ms": reopen.round() as u64, "changes": self.actions_lost(&e.vm(), &peer).await, "reasons": reasons }))
     }
 
     /// Asks both sides, first without copying the disks if nobody chose. It only copies them by itself if
     /// what prevents leaving them where they are does not prevent moving it.
-    async fn survey(&self, e: &Entry, peer: &Peer, location: Option<String>, disks: Option<Disks>) -> Result<Terrain> {
+    async fn survey(&self, e: &Entry, peer: &Peer, location: Option<String>, disks: Option<Disks>, anyway: bool) -> Result<Terrain> {
         if disks == Some(Disks::Stay) && location.is_some() {
             return Err(Error::bad("The disks either stay where they are or go to a location of the other node"));
         }
         let both = async |stay: bool| {
             let (mut offer, mut reasons) = self.offer(peer, e, stay).await?;
-            offer.location = location.clone();
+            (offer.location, offer.anyway) = (location.clone(), anyway);
             let proof = match self.prove(&mut offer).await {
                 Ok(p) => p,
                 Err(e) => { reasons.push(e.message); None }
             };
-            let mut note = None;
+            let (mut note, mut loses, mut risk) = (None, None, None);
+            if !stay && offer.live.is_some() && !offer.vm.disks.is_empty() {
+                match self.flaw(e).await? {
+                    Some(f) if f.unsure => risk = Some(f.text),
+                    Some(f) => reasons.push(f.text),
+                    None => {}
+                }
+            }
             if offer.stays.is_some() {
                 match self.apart_on_nfs(peer, &offer.vm).await {
                     Ok(n) => note = n,
@@ -1513,11 +1762,19 @@ impl Manager {
             // Only what was asked for without its disks is told as such.
             if !stay || offer.stays.is_some() {
                 match self.objections_of(peer, offer.clone()).await {
-                    Ok(theirs) => reasons.extend(theirs.into_iter().map(|r| format!("On {}: {r}", peer.name))),
+                    Ok((theirs, without)) => {
+                        reasons.extend(theirs.into_iter().map(|r| format!("On {}: {r}", peer.name)));
+                        loses = without;
+                    }
                     Err(e) => reasons.push(format!("{e:#}")),
                 }
             }
-            Ok::<_, Error>(Terrain { offer, reasons, why: None, note, _proof: proof })
+            let live = offer.live.as_ref().is_some_and(|l| l.running);
+            let reopen = if live && offer.stays.is_some() && reasons.is_empty() { self.reopening_at(peer, &offer).await.max(self.worst_reopening(&peer.fingerprint, &e.vm()).await) } else { 0.0 };
+            if live && !exact(&self.data, e).await.map_err(|e| Error::conflict(format!("{e:#}")))? {
+                note = Some(note.map_or(INEXACT.into(), |n| format!("{n}. {INEXACT}")));
+            }
+            Ok::<_, Error>(Terrain { offer, reasons, why: None, note, reopen, loses, risk, _proof: proof })
         };
         if disks == Some(Disks::Copy) || location.is_some() {
             return both(false).await;
@@ -1536,26 +1793,80 @@ impl Manager {
         Ok(copied)
     }
 
-    async fn objections_of(&self, peer: &Peer, offer: Offer) -> anyhow::Result<Vec<String>> {
+    /// Also what the machine would run without there.
+    async fn objections_of(&self, peer: &Peer, offer: Offer) -> anyhow::Result<(Vec<String>, Option<String>)> {
         let cut = self.cut_off_at(&peer.fingerprint, &offer.vm);
         if !cut.is_empty() {
-            return Ok(cut);
+            return Ok((cut, None));
         }
-        if needs_ports(&offer.vm) {
+        let mut later = needs_later(&offer.vm);
+        if needs_ports(&offer.vm) || !later.is_empty() {
             let mut link = self.nodes.connect(peer).await?;
-            if !link.knows(PORTS).await {
+            let known: Vec<String> = match link.try_ask(&Ask::Knows, Duration::from_secs(20)).await {
+                Ok(Ok(k)) => serde_json::from_value(k).unwrap_or_default(),
+                _ => vec![],
+            };
+            if needs_ports(&offer.vm) && !known.iter().any(|x| x == PORTS) {
                 // A connection that failed for another reason says so by itself.
                 self.nodes.connect(peer).await?;
-                return Ok(vec!["It has an older version of Oxhive, which would build the machine in another way: update it first".into()]);
+                return Ok((vec!["It has an older version of Oxhive, which would build the machine in another way: update it first".into()], None));
             }
+            later.retain(|(what, _)| known.iter().all(|x| x != what));
         }
+        let older = |what: &str| format!("Its Oxhive is older and does not know {what}: update it, or take that from the settings of the machine");
+        // Its memory arrives for a machine with that device, which that node would not make.
+        let runs = offer.live.is_some() && offer.vm.shape.is_some_and(|s| s.gives) && later.iter().any(|(what, _)| *what == GIVES);
+        later.retain(|(what, _)| !runs || *what != GIVES);
+        let runs = runs.then(|| "Its Oxhive is older and cannot go on with a running machine that gives its free memory back: update it first, or switch the machine off to move it".to_string());
+        let lost = (!later.is_empty()).then(|| {
+            let what: Vec<_> = later.iter().map(|(_, text)| *text).collect();
+            format!("The Oxhive of {} is older and does not know {}. There it runs without what it has of that, and it has it again when it comes back to this node", peer.name, what.join(", nor "))
+        });
         let mut link = self.nodes.connect(peer).await?;
         let r = link.try_ask(&Ask::Check { offer: offer.clone() }, Duration::from_secs(60)).await;
         if r.is_err() && let Some(what) = self.unknown_there(peer, offer).await {
-            return Ok(vec![format!("Its Oxhive is older and does not know {what}: update it, or take that from the settings of the machine")]);
+            return Ok((std::iter::once(older(&what)).chain(runs).collect(), lost));
         }
         let r = r.with_context(|| format!("{} did not accept the connection: is this node paired there too?", peer.name))?;
-        Ok(serde_json::from_value(r.map_err(|e| anyhow::anyhow!(e))?)?)
+        let mut all: Vec<String> = serde_json::from_value(r.map_err(|e| anyhow::anyhow!(e))?)?;
+        all.extend(runs);
+        Ok((all, lost))
+    }
+
+    fn later_file(&self, vm: &Vm) -> Option<PathBuf> {
+        // It becomes the name of a file.
+        let name = vm.identity.as_ref().filter(|i| (1..=64).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_alphanumeric()))?;
+        Some(self.data.join("left").join(format!("{name}.json")))
+    }
+
+    /// The machine leaves this node, and the one where it goes may have an earlier version.
+    fn keep_later(&self, vm: &Vm) -> anyhow::Result<()> {
+        let (Some(file), later) = (self.later_file(vm), vm.later()) else { return Ok(()) };
+        if later.is_empty() {
+            return forget_file(&file);
+        }
+        std::fs::create_dir_all(file.parent().context("no folder")?)?;
+        write_durable(&file, &serde_json::to_vec(&later)?)
+    }
+
+    /// It comes back from a node that did not know that. What cannot be read is as if it was not there.
+    fn recall_later(&self, vm: &mut Vm) -> bool {
+        let later = self.later_file(vm).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice::<crate::model::Later>(&b).ok());
+        later.map(|l| vm.put_later(l)).is_some()
+    }
+
+    pub(super) async fn ask_about_actions(&self, peer: &Peer, parcel: &actions::Parcel) -> anyhow::Result<actions::Answer> {
+        let limit = Duration::from_secs(20);
+        let known = self.nodes.connect(peer).await?.try_ask(&Ask::Knows, limit).await;
+        if !known.is_ok_and(|k| k.is_ok_and(|k| k.as_array().is_some_and(|l| l.iter().any(|x| x == ACTIONS)))) {
+            // A connection that failed for another reason says so by itself.
+            self.nodes.connect(peer).await?;
+            bail!(actions::Older(peer.name.clone()));
+        }
+        let parcel = serde_json::from_value(json!(parcel))?;
+        let r = self.nodes.connect(peer).await?.try_ask(&Ask::Actions { parcel }, limit).await?;
+        let r: actions::Answer = serde_json::from_value(r.map_err(|e| anyhow::anyhow!("{} answers: {e}", peer.name))?)?;
+        Ok(r)
     }
 
     /// One that does not understand a question closes without a word. It is asked again without
@@ -1565,7 +1876,7 @@ impl Manager {
         let (mut windows, mut limits, mut folders) = (false, false, false);
         for s in std::iter::once(&mut offer.vm.settings).chain(offer.vm.next.as_mut()) {
             windows |= !std::mem::take(&mut s.system).is_other();
-            limits |= s.resources.take().is_some();
+            limits |= s.resources.take().is_some_and(|mut r| { r.take_later(); !r.is_plain() });
             folders |= s.folders.take().is_some();
         }
         let new: Vec<_> = [(windows, "machines for Windows"), (limits, "priorities nor limits"), (folders, "folders of the node")].into_iter().filter(|n| n.0).map(|n| n.1).collect();
@@ -1577,6 +1888,12 @@ impl Manager {
         // The whole question once more: it may have been the network.
         let older = link.try_ask(&Ask::Check { offer }, limit).await.is_ok() && link.try_ask(&Ask::Check { offer: whole }, limit).await.is_err();
         older.then(|| new.join(", nor "))
+    }
+
+    /// Those that arrive with their memory, which is already taken here.
+    pub(super) fn arriving_running(&self) -> Vec<Vm> {
+        let all: Vec<_> = self.moves.lock().unwrap().values().cloned().collect();
+        all.iter().map(|m| m.record()).filter(|r| r.live && matches!(r.stage, Arriving | Armed | Received | Owned)).map(|r| r.vm).collect()
     }
 
     // ---- Source ----
@@ -1594,9 +1911,26 @@ impl Manager {
         e.require_idle()?;
         self.release(&e).await?;
         self.may_leave(&e).await?;
-        let Terrain { offer, reasons, _proof: proof, .. } = self.survey(&e, &peer, trip.location.clone(), trip.disks).await?;
+        let Terrain { mut offer, mut reasons, reopen, loses, risk, _proof: proof, .. } = self.survey(&e, &peer, trip.location.clone(), trip.disks, trip.anyway).await?;
+        let mut lacks = None;
+        match self.luggage(&e.vm()) {
+            Ok(l) => match self.lacks(&peer, &l).await {
+                Ok(there) => lacks = there,
+                Err(why) => reasons.push(why),
+            },
+            Err(e) => reasons.push(unread(&e)),
+        }
         if !reasons.is_empty() {
             return Err(Error::conflict(reasons.join(". ")));
+        }
+        if let Some(l) = loses.as_ref().filter(|_| !trip.lose && !trip.anyway) {
+            return Err(Error::conflict(format!("{l}. It only moves if that is accepted")));
+        }
+        if let Some(r) = risk.filter(|_| !trip.risk) {
+            return Err(Error::conflict(format!("{r}. It is only copied while it runs if that is accepted")));
+        }
+        if let Some(p) = trip.pause_ms.filter(|p| (*p as f64) < least(reopen)) {
+            return Err(Error::conflict(format!("{} is estimated to take up to {reopen:.0} ms to open its disks, by how its storage answers now and by the last moves there, so the machine cannot be moved with a longest pause of {p} ms. Allow at least {:.0}, or try later", peer.name, least(reopen).ceil())));
         }
         self.cancel_autostart(id);
         let m = Move::new(Record {
@@ -1613,12 +1947,27 @@ impl Manager {
             boot: None,
             marked: true,
             doubtful: None,
+            recalled: false,
+            rules: None,
+            told: vec![],
         });
+        *m.reopen.lock().unwrap() = reopen;
         let _active = Active::new(&m);
         self.mark(&m, |_| ())?;
         self.moves.lock().unwrap().insert(m.record().id, m.clone());
         *e.moving.lock().unwrap() = Some(m.clone());
         drop(op);
+        // Only now: from here on nobody changes them.
+        let packed = self.luggage(&e.vm()).and_then(|l| {
+            let there = lacks.as_deref();
+            offer.rules = there.map(|_| json!(l));
+            self.mark(&m, |r| (r.rules, r.told) = (offer.rules.clone(), l.tell(&peer.name, there)))
+        });
+        if let Err(e) = packed {
+            let _turn = m.turn.lock().await;
+            let _ = self.keep(&m).await;
+            return Err(Error::conflict(format!("{e:#}. The machine stays on this node, as it was")));
+        }
 
         let result = self.carry(&e, &m, &peer, offer, proof, &trip).await;
         let stopped = match result {
@@ -1648,6 +1997,7 @@ impl Manager {
             match self.settle(&m).await {
                 Ok(Outcome::Done) => break,
                 Ok(Outcome::Back(why)) => return Err(Error::conflict(format!("{why}. The machine goes on at this node"))),
+                Err(e) if m.waits.load(Ordering::SeqCst) => return Err(Error::conflict(format!("The other node could not start the machine, and it is on this one. {e:#}"))),
                 pending if since.elapsed() > SWITCH / 2 => {
                     let why = match pending {
                         Ok(Outcome::Unknown(why)) => why,
@@ -1660,11 +2010,14 @@ impl Manager {
             }
         }
         let pause = match stopped {
-            Some(t) => format!(". The machine was stopped for {} ms", t.as_millis()),
+            Some(t) => {
+                let said = m.expected.lock().unwrap().map_or("it was not known before how long it would be: QEMU stopped it by itself".into(), |ms| format!("{ms:.0} were expected"));
+                format!(". The machine was stopped for {} ms, and {said}", t.as_millis())
+            }
             None if m.record().resume => ". The connection failed at the end, so it is not known how long the machine was stopped".into(),
             None => String::new(),
         };
-        self.moved_and_told(&m, &pause)
+        self.moved_and_told(&m, &format!("{pause}{}", loses.map(|l| format!(". {l}")).unwrap_or_default()))
     }
 
     /// Copies everything and records the hand-over. Any error before that leaves the machine ours.
@@ -1764,20 +2117,43 @@ impl Manager {
 
         let mut stopped = None;
         let mut steps = Steps::new();
-        if r.live {
-            let memory = tunnel(m, self.nodes.connect(peer).await?, What::Memory, &dir).await?;
+        // Before it is armed: from then on it opens nothing else.
+        let memory = if r.live { Some(tunnel(m, self.nodes.connect(peer).await?, What::Memory, &dir).await?) } else { None };
+        // An armed target decides nothing while the source has not promised, so it need not wait for the end.
+        let ahead = r.resume;
+        #[cfg(test)]
+        let ahead = ahead && !matches!(tests::when(&self.data), Some(tests::When::Late | tests::When::LastSecond));
+        let took = if ahead {
+            self.arm(e, m, &mut link, &mut beat).await?;
+            self.time_a_record(m).await?
+        } else {
+            0.0
+        };
+        // All of it could be gone before that is recorded.
+        let ready = ahead && ((e.vm().settings.memory_mib << 20) as f64) <= NEAR;
+        if ready {
+            self.promise(m, took, None).await?;
+            reached(&self.data, "source promised").await;
+        }
+        if let Some(memory) = memory {
             let on = |c: &str| json!({ "capability": c, "state": true });
             let slow = json!({ "capability": "auto-converge", "state": !trip.never_slow });
             engine.exec("migrate-set-capabilities", json!({ "capabilities": [on("pause-before-switchover"), slow] })).await?;
             // With so little allowed, QEMU goes on copying until `approach` says so.
-            let downtime = if r.resume { 1 } else { 300 };
-            engine.exec("migrate-set-parameters", json!({ "max-bandwidth": limit.unwrap_or(NO_LIMIT), "downtime-limit": downtime })).await?;
+            let (downtime, bandwidth) = if r.resume { (1, STILL) } else { (300, limit.unwrap_or(NO_LIMIT)) };
+            let mut to = json!({ "max-bandwidth": bandwidth, "downtime-limit": downtime });
+            if exact(&self.data, e).await? {
+                to["avail-switchover-bandwidth"] = json!(0);
+            } else if r.resume {
+                println!("Machine {}: {INEXACT}", r.vm.id);
+            }
+            engine.exec("migrate-set-parameters", to).await?;
             engine.exec("migrate", json!({ "uri": migration_uri(&memory) })).await?;
         }
         // Nobody may switch it off or resume it from here on.
         let _op = if r.resume {
             let (op, since) = {
-                let terms = Terms { limit, patience, pause: trip.pause_ms.unwrap_or(SHORT) as f64, slow: !trip.never_slow };
+                let terms = Terms { limit, patience, reopen: *m.reopen.lock().unwrap(), pause: trip.pause_ms.map(|p| p as f64), slow: !trip.never_slow, armed: ahead, ready, took };
                 self.approach(e, m, &engine, &mut link, &mut beat, terms).await?
             };
             (stopped, steps.last) = (Some(since), since);
@@ -1900,17 +2276,25 @@ impl Manager {
         } else {
             self.mark(m, |r| r.stage = HandedOver)?;
         }
+        if let Some(t) = *m.promised.lock().unwrap() {
+            println!("Machine {} was handed over {} ms after it was promised", r.vm.id, t.elapsed().as_millis());
+        }
         reached(&self.data, "source handed").await;
         // Told right away on the connection we already have; if it fails, `settle` asks again.
         if !r.resume {
             let _ = link.try_ask(&Ask::Go { id: r.id.clone() }, ANSWER).await;
             return Ok(None);
         }
+        let opening = Instant::now();
         let told = link.try_ask(&Ask::Run { id: r.id.clone() }, ANSWER).await;
+        let opening = opening.elapsed();
         let pause = stopped.map(|t| t.elapsed()).filter(|_| matches!(told, Ok(Ok(v)) if v == "running"));
         steps.done("run");
         if let Some(t) = pause {
             println!("Machine {} was stopped for {} ms:{}", r.vm.id, t.as_millis(), steps.text);
+            if r.stays {
+                self.note_reopening(&r.node, &e.vm(), opening).await;
+            }
         }
         reached(&self.data, "source told").await;
         Ok(pause)
@@ -1918,41 +2302,81 @@ impl Manager {
 
     /// Stops the machine at a good moment, with everything slow already done: a slow disk takes
     /// longer to record a decision than the machine should be stopped. Returns since when.
-    async fn approach<'a>(&self, e: &'a Entry, m: &Move, engine: &Engine, link: &mut Link, beat: &mut Instant, Terms { limit, patience, pause, slow }: Terms) -> anyhow::Result<(tokio::sync::MutexGuard<'a, ()>, Instant)> {
-        let mut vm = e.vm();
+    async fn approach<'a>(&self, e: &'a Entry, m: &Move, engine: &Engine, link: &mut Link, beat: &mut Instant, Terms { limit, patience, pause, reopen, slow, armed, mut ready, took }: Terms) -> anyhow::Result<(tokio::sync::MutexGuard<'a, ()>, Instant)> {
+        // Who did not choose, as high availability, moves it all the same: waiting does not make that drive faster.
+        let (pause, fixed) = (pause.unwrap_or(SHORT as f64 + reopen), FIXED + reopen);
+        let vm = e.vm();
         let stays = m.record().stays;
         let count = if stays { 0 } else { vm.disks.len() };
         let images = self.disk_files(&vm).map_err(plain)?;
-        without_places(&mut vm);
         let written = async || e.written(0..count).await.map_err(plain);
         // Looking for changed memory stops the devices of the machine for up to 0.3 s in an old
         // QEMU with UEFI, so it is done only when it is worth it: meanwhile QEMU is held.
         // Since 8.2 QEMU can be told how fast the last part will go, and then it stops the machine by
         // itself only if what it finds when it looks for the last time fits in what is allowed.
-        let exact = engine.exec("query-migrate-parameters", Value::Null).await?.get("avail-switchover-bandwidth").is_some();
+        let exact = exact(&self.data, e).await?;
         let pace_to = async |bandwidth: u64, downtime: u64, last: u64| {
-            let mut to = json!({ "max-bandwidth": bandwidth, "downtime-limit": downtime });
+            // If we are who sends slowly, QEMU must not take it for a machine that changes too much, and slow it down.
+            let (first, more) = if bandwidth >= limit.unwrap_or(NO_LIMIT) { (20, 10) } else { (1, 1) };
+            let mut to = json!({ "max-bandwidth": bandwidth, "downtime-limit": downtime, "cpu-throttle-initial": first, "cpu-throttle-increment": more });
             if exact {
                 to["avail-switchover-bandwidth"] = json!(last);
             }
             engine.exec("migrate-set-parameters", to).await
         };
         let (mut watch, mut pace) = (Watch::new(patience), Pace::new());
-        let (mut armed, mut insisting, mut promised, mut flushed) = (None, None, false, 0);
+        // It begins `STILL`, because it may be all it has to send.
+        let (mut still, mut insisting, mut flushed) = (true, None, 0);
         // What it writes goes to both disks, and to its memory first.
         let mut brake = Brake::new(0..count);
+        // How fast it goes near the end, and the flush of these disks that goes on meanwhile, with when it began.
+        let (mut gentle, mut gentled) = (None::<u64>, None::<(Instant, f64)>);
+        let mut ahead: Option<(Instant, tokio::task::JoinHandle<f64>)> = None;
+        // How long it would be stopped by what its disks take, in ms, if QEMU gets ahead: then no memory is left.
+        // Without that, or if it is too long, the end of its memory is not let go. Since when it is not.
+        let (mut foreseen, mut kept) = (None::<f64>, None::<Instant>);
+        // When it was last looked at, and the longest lately between two looks, in ms.
+        let (mut seen, mut gap) = (Instant::now(), 0.0f64);
+        if ready {
+            flushed = written().await?;
+            brake.wait(flushed);
+        }
+        // Puts on disk, on both sides, what the machine wrote. The bytes that are left after it, when it began, the ms that it took, and all that was written.
+        macro_rules! look {
+            () => {{
+                let (from, t, here) = (written().await?, Instant::now(), images.clone());
+                // The less there is left to put on disk, the shorter the pause.
+                // Only to save time later: QEMU does it again, and checks it. A network drive may not answer.
+                let ours = storage::aside(Duration::from_secs(60), move || flush_all(&here));
+                // Nearly everything is there already: whoever takes longer than this does not answer.
+                let (_, theirs) = tokio::join!(ours, m.ask(link, if stays { Ask::Ping } else { Ask::Flush { last: false } }, SWITCH));
+                theirs?;
+                *beat = Instant::now();
+                let took = t.elapsed();
+                let now = written().await?;
+                pace.see(now.saturating_sub(flushed), took);
+                flushed = from;
+                let left: u64 = engine.mirrors(count).await?.iter().map(|j| j["total-progress"].as_u64().unwrap_or(0).saturating_sub(j["current-progress"].as_u64().unwrap_or(0))).sum();
+                let took = took.as_secs_f64() * 1e3;
+                #[cfg(test)]
+                let took = took + tests::flush_lag(&self.data);
+                (now.saturating_sub(from) + left, t, took, now)
+            }};
+        }
         // How many times the memory was looked at, and when the last one was.
         let (mut speeds, mut looks, mut looked, mut held) = (Speed::new(), 1.0, Instant::now(), false);
         // What it costs QEMU to look, in ms: it does not answer meanwhile.
         let (mut scan, mut silent) = (0.0f64, 0.0f64);
         loop {
             let asked = Instant::now();
+            gap = ((asked - seen).as_secs_f64() * 1e3).max(gap * 0.9);
+            seen = asked;
             let s = engine.exec("query-migrate", Value::Null).await?;
             silent = silent.max(asked.elapsed().as_secs_f64() * 1e3);
             // It can stop by itself, if the machine changes nothing at all.
             let early = migration_state(&s)? == "pre-switchover";
             let ram = |k: &str| s["ram"][k].as_f64().unwrap_or(0.0);
-            speeds.see(Instant::now(), [ram("transferred"), ram("remaining"), ram("dirty-sync-count")], !held);
+            speeds.see(Instant::now(), [ram("transferred"), ram("remaining"), ram("dirty-sync-count")], !held && !still && gentle.is_none());
             let speed = speeds.now();
             if ram("dirty-sync-count") > looks {
                 (looks, looked) = (ram("dirty-sync-count"), Instant::now());
@@ -1965,42 +2389,128 @@ impl Manager {
             if let Some(why) = brake.why() {
                 m.note(why);
             } else if let Some(less) = s["cpu-throttle-percentage"].as_u64().filter(|l| *l > 0) {
+                #[cfg(test)]
+                tests::was_slowed(&self.data, less);
                 m.note(format!("The machine changes its memory faster than it can be copied: until it is, its processors go {less}% slower"));
             }
             check_mirrors(&engine.mirrors(count).await?)?;
             ensure!(!broken(e).await?, BROKEN);
-            if armed.is_none() && (early || ram("total") > 0.0 && ram("remaining") / speed < 3000.0) {
+            // Whatever a drive or the network can delay is done with the machine running.
+            // Not much sooner: if both nodes lost their power after the promise, a person would have to decide.
+            // With the same disks nobody would have to.
+            let near = if stays { NEAR } else { speeds.near(took, gap) };
+            #[cfg(test)]
+            let near = match tests::when(&self.data) {
+                None | Some(tests::When::SlowLooks | tests::When::Abrupt | tests::When::Old) => near,
+                Some(tests::When::Late) => 0.0,
+                Some(tests::When::LastSecond) => if speeds.last.is_empty() { NEAR } else { NEAR.min(speeds.now() * NEAR_MS) },
+            };
+            if !ready && (early || ram("total") > 0.0 && ram("remaining") < near) {
                 m.go_on()?;
-                m.ask(link, Ask::Arm { vm: vm.clone() }, Duration::from_secs(60)).await?;
-                reached(&self.data, "source armed").await;
+                if early {
+                    // It should not happen, and what follows is part of the pause.
+                    eprintln!("Machine {} was stopped by QEMU before it was ready to be handed over", vm.id);
+                } else {
+                    pace_to(STILL, 1, 0).await?;
+                }
+                if !armed {
+                    self.arm(e, m, link, beat).await?;
+                }
+                self.promise(m, took, Some(ram("remaining"))).await?;
+                reached(&self.data, "source promised").await;
+                *beat = Instant::now();
                 // The mirrors stay as they are. With `write-blocking` there would be less left at the
                 // end, but QEMU 8.2.2 corrupts its own memory, and ends the machine, if one of
                 // those is interrupted, and a network that fails is enough for that.
-                (armed, flushed, watch) = (Some(Instant::now()), written().await?, Watch::new(patience));
+                (ready, flushed, watch) = (true, written().await?, Watch::new(patience));
                 brake.wait(flushed);
+                still = !early;
                 continue;
             }
             if early {
-                if !promised {
-                    self.promise(m).await?;
-                    reached(&self.data, "source promised").await;
-                }
+                *m.expected.lock().unwrap() = foreseen;
+                println!("Machine {} was stopped by QEMU itself: {}", vm.id, foreseen.map_or("how long it would be was not measured".into(), |ms| format!("by what its disks took just before, {ms:.0} ms are expected")));
                 return Ok((e.op.lock().await, Instant::now()));
             }
+            if still && ram("total") > 0.0 {
+                let known = foreseen;
+                #[cfg(test)]
+                let known = known.or((tests::when(&self.data) == Some(tests::When::Abrupt)).then_some(0.0));
+                if ready && known.is_none_or(|ms| ms > pause) {
+                    let since = *kept.get_or_insert(asked);
+                    let (left, _, took, _) = look!();
+                    seen = Instant::now();
+                    foreseen = Some(fixed + scan + took.max(pace.expect(left)));
+                    if foreseen > Some(pause) {
+                        ensure!(since.elapsed() < patience.max(Duration::from_secs(30)), "The disks take too long to have everything written: the machine would be stopped for {:.0} ms, and {pause:.0} are allowed. Try with less load or with a longer pause", foreseen.unwrap());
+                        if slow {
+                            brake.press(e, written().await?).await.map_err(plain)?;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    continue;
+                }
+                still = false;
+                if let Some(t) = kept.take() {
+                    watch.since += t.elapsed();
+                }
+                pace_to(limit.unwrap_or(NO_LIMIT), 1, 0).await?;
+                // What was sent meanwhile says nothing of how fast it can go.
+                speeds.from = None;
+            }
             // The first round is the whole memory; the others, what changed during the previous one.
-            if armed.is_some() && looks > 1.0 {
+            // Near the end of the first one it is asked already: after it there may be no other.
+            if ready && (looks > 1.0 || gentle.is_some()) {
                 insisting.get_or_insert_with(Instant::now);
             }
-            let allowed = insisting.map_or(pause, |t| aim(t.elapsed(), pause));
+            let allowed = insisting.map_or(pause, |t| aim(t.elapsed(), pause, reopen));
             // Held back nothing else is sent, so there has to be room for the disks too.
-            let enough = insisting.is_some() && memory < (allowed - FIXED) * 0.8;
+            let enough = insisting.is_some() && memory < (allowed - fixed) * 0.8;
             if enough != held {
                 held = enough;
                 pace_to(if held { HOLD } else { limit.unwrap_or(NO_LIMIT) }, 1, 0).await?;
+                gentle = None;
+            }
+            if gentle.is_none() && let Some((t, ms)) = gentled.take() {
+                println!("Machine {} had the last of its memory sent slowly for {} ms, and at full speed it would have been {ms:.0}", vm.id, t.elapsed().as_millis());
             }
             if !held {
+                // Of one that changes a lot there is always something left, and to go slowly would only leave more.
+                let quiet = looks <= 1.0 || ram("dirty-pages-rate") * 4.096 < speed / 20.0;
+                let end = END_MS.max(gap * 3.0);
+                let now = (ready && quiet && ram("total") > 0.0 && ram("remaining") / speed < end).then(|| slowly(ram("remaining"), end, speed));
+                #[cfg(test)]
+                let now = now.filter(|_| tests::when(&self.data) != Some(tests::When::Abrupt));
+                if now != gentle {
+                    if gentle.is_none() {
+                        gentled = Some((Instant::now(), ram("remaining") / speed));
+                    }
+                    gentle = now;
+                    pace_to(now.unwrap_or(limit.unwrap_or(NO_LIMIT)), 1, 0).await?;
+                }
+                #[cfg(test)]
+                tests::look_slowly(&self.data).await;
+                if foreseen > Some(pause) && ram("remaining") < speeds.near(0.0, gap) {
+                    println!("Machine {} waits with the end of its memory: by what its disks take now, it would be stopped for {:.0} ms", vm.id, foreseen.unwrap_or(0.0));
+                    (still, gentle) = (true, None);
+                    pace_to(STILL, 1, 0).await?;
+                    continue;
+                }
+                // If QEMU stops it all the same, it finds little to flush, and how long that takes is known.
+                if ready && ahead.as_ref().is_none_or(|(t, f)| f.is_finished() && t.elapsed() > Duration::from_secs(1)) {
+                    if let Some((_, f)) = ahead.take() && let Ok(took) = f.await && foreseen.is_some() {
+                        foreseen = Some(fixed + scan + took.max(pace.expect(0)));
+                    }
+                    let images = images.clone();
+                    #[cfg(test)]
+                    let more = tests::flush_lag(&self.data);
+                    #[cfg(not(test))]
+                    let more = 0.0;
+                    let (since, flush) = (Instant::now(), storage::aside(Duration::from_secs(60), move || flush_all(&images)));
+                    ahead = Some((since, tokio::spawn(async move { flush.await; since.elapsed().as_secs_f64() * 1e3 + more })));
+                }
                 self.keep_in_touch(m, link, beat).await?;
-                if armed.is_some() && slow {
+                if ready && slow {
                     brake.press(e, written().await?).await.map_err(plain)?;
                 }
                 if ram("total") > 0.0 {
@@ -2009,38 +2519,19 @@ impl Manager {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 continue;
             }
-            // The less there is left to put on disk, the shorter the pause.
-            let (from, t) = (written().await?, Instant::now());
-            let here = images.clone();
-            // Only to save time later: QEMU does it again, and checks it. A network drive may not answer.
-            let ours = storage::aside(Duration::from_secs(60), move || {
-                here.iter().for_each(|p| { let _ = std::fs::OpenOptions::new().write(true).open(p).and_then(|f| f.sync_data()); });
-            });
-            // Nearly everything is there already: whoever takes longer than this does not answer.
-            // The promise, as late as possible: if both nodes lost their power after this, a person would have to decide.
-            let promise = async { if promised { Ok(()) } else { self.promise(m).await } };
-            let (_, theirs, ready) = tokio::join!(ours, m.ask(link, if stays { Ask::Ping } else { Ask::Flush { last: false } }, SWITCH), promise);
-            theirs?;
-            ready?;
-            if !std::mem::replace(&mut promised, true) {
-                reached(&self.data, "source promised").await;
-            }
-            *beat = Instant::now();
-            let now = written().await?;
-            pace.see(now.saturating_sub(flushed), t.elapsed());
-            flushed = from;
-            let left: u64 = engine.mirrors(count).await?.iter().map(|j| j["total-progress"].as_u64().unwrap_or(0).saturating_sub(j["current-progress"].as_u64().unwrap_or(0))).sum();
+            let (left, t, _, had) = look!();
             let memory = memory + changed / speed * t.elapsed().as_secs_f64() / looked.elapsed().as_secs_f64().max(1e-3);
-            let expected = FIXED + memory + pace.expect(now.saturating_sub(from) + left);
+            let expected = fixed + memory + pace.expect(left);
             if expected > allowed {
                 watch.see(expected as u64, "disks or its memory")?;
                 if slow {
-                    brake.press(e, now).await.map_err(plain)?;
+                    brake.press(e, had).await.map_err(plain)?;
                 }
                 continue;
             }
             let Ok(op) = e.op.try_lock() else { continue };
             println!("Machine {} is expected to stop for {:.0} ms", vm.id, expected + scan);
+            *m.expected.lock().unwrap() = Some(expected + scan);
             let room = allowed - (expected - memory);
             // Without anything allowed, an older one sends what is left and looks again. It takes up
             // to 0.1 s to notice.
@@ -2048,7 +2539,7 @@ impl Manager {
             pace_to(NO_LIMIT, downtime, (speed * 1e3) as u64).await?;
             let t = Instant::now();
             let mut found = memory * speed;
-            while t.elapsed() < Duration::from_millis(time) && (exact || written().await? <= now + NOTHING) {
+            while t.elapsed() < Duration::from_millis(time) && (exact || written().await? <= had + NOTHING) {
                 let s = engine.exec("query-migrate", Value::Null).await?;
                 if migration_state(&s)? == "pre-switchover" {
                     return Ok((op, Instant::now()));
@@ -2071,17 +2562,47 @@ impl Manager {
         }
     }
 
+    /// Before the promise, so that whoever finds it also finds somebody to ask.
+    async fn arm(&self, e: &Entry, m: &Move, link: &mut Link, beat: &mut Instant) -> anyhow::Result<()> {
+        m.go_on()?;
+        let mut vm = e.vm();
+        without_places(&mut vm);
+        m.ask(link, Ask::Arm { vm }, Duration::from_secs(60)).await?;
+        reached(&self.data, "source armed").await;
+        *beat = Instant::now();
+        Ok(())
+    }
+
+    /// How long this drive takes with a record, in ms: the same one is written again.
+    async fn time_a_record(&self, m: &Move) -> anyhow::Result<f64> {
+        let (r, t) = (m.record(), Instant::now());
+        let file = self.move_file(&r.id);
+        #[cfg(test)]
+        tests::be_slow(&self.data).await;
+        blocking(move || write_durable(&file, &serde_json::to_vec_pretty(&r)?)).await.context("could not record the migration")?;
+        Ok(t.elapsed().as_secs_f64() * 1e3)
+    }
+
     /// Records that the target may be told to start the machine. While we live we know better, so
     /// it only counts for whoever reads it after us, together with the seal: see `pact`.
-    async fn promise(&self, m: &Move) -> anyhow::Result<()> {
+    /// `took` is what the drive needed for another record, in ms, and `left` the memory still to be sent when the promise begins.
+    async fn promise(&self, m: &Move, took: f64, left: Option<f64>) -> anyhow::Result<()> {
+        let began = Instant::now();
         let r = Record { stage: Promised, boot: Some(pact::boot()), ..m.record() };
         let (seal, file) = (self.seal_file(&r.id), self.move_file(&r.id));
+        #[cfg(test)]
+        tests::be_slow(&self.data).await;
         blocking(move || {
             pact::new_seal(&seal)?;
             write_durable(&file, &serde_json::to_vec_pretty(&r)?)
         })
         .await
-        .context("could not record the migration")
+        .context("could not record the migration")?;
+        m.promised.lock().unwrap().get_or_insert(began);
+        // So that a slow drive can be told afterwards from what else makes a pause long.
+        let left = left.map_or("before any memory was sent".into(), |l| format!("with {} MiB of memory left", l as u64 >> 20));
+        println!("Machine {} was promised {left}: recording it was expected to take {took:.0} ms and took {}", m.record().vm.id, began.elapsed().as_millis());
+        Ok(())
     }
 
     async fn keep_in_touch(&self, m: &Move, link: &mut Link, last: &mut Instant) -> anyhow::Result<()> {
@@ -2124,6 +2645,7 @@ impl Manager {
                 Some(rt) => self.power_off(&e, &rt).await.map_err(plain)?,
                 None => self.unhook(&e, m).await?,
             }
+            m.waits.store(false, Ordering::SeqCst);
             m.record.lock().unwrap().hooked = false;
             let _ = self.mark(m, |_| ());
         }
@@ -2202,10 +2724,21 @@ impl Manager {
             e.unbrake().await?;
             let off = |c: &str| json!({ "capability": c, "state": false });
             run("migrate-set-capabilities", json!({ "capabilities": [off("pause-before-switchover"), off("auto-converge")] })).await?;
+            // What a QEMU that was never moved has.
+            let mut usual = json!({ "max-bandwidth": 128 << 20, "downtime-limit": 300, "cpu-throttle-initial": 20, "cpu-throttle-increment": 10 });
+            if exact(&self.data, e).await? {
+                usual["avail-switchover-bandwidth"] = json!(0);
+            }
+            run("migrate-set-parameters", usual).await?;
+            let mut looked = false;
             loop {
                 let status = run("query-status", Value::Null).await?["status"].take();
                 match status.as_str().unwrap_or_default() {
-                    "paused" | "postmigrate" | "finish-migrate" if r.resume => {
+                    s @ ("paused" | "postmigrate" | "finish-migrate") if r.resume => {
+                        if s != "paused" && !looked {
+                            looked = true;
+                            self.look_at_heads(e, m).await?;
+                        }
                         if run("cont", Value::Null).await.is_err() {
                             e.require_drivers().await.map_err(plain)?;
                         }
@@ -2229,6 +2762,28 @@ impl Manager {
             }
             r => r,
         }
+    }
+
+    /// Its QEMU let go of the disks, and one that it cannot open again it loses for good. Whoever cannot be read is
+    /// waited for, with the machine stopped and all its memory. Without saying what it is, anything can be read as `raw`.
+    async fn look_at_heads(&self, e: &Entry, m: &Move) -> anyhow::Result<()> {
+        let vm = e.vm();
+        for (i, path) in self.disk_files(&vm).map_err(plain)?.iter().enumerate() {
+            let args = ["info".as_ref(), "-U".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "--backing-chain".as_ref(), "--output=json".as_ref(), path.as_os_str()];
+            let read = tokio::time::timeout(Duration::from_secs(20), qemu::img(&self.tools, args)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("it does not answer")));
+            if let Err(why) = read {
+                m.waits.store(true, Ordering::SeqCst);
+                bail!("The machine is stopped here, with all its memory, because disk {} cannot be read: {why:#}. Repair its drive: it is looked at every few seconds, and the machine goes on by itself where it was, or at once with \"Go on here\". It can wait for as long as this node is on, and meanwhile it answers nobody. If it is stopped by force, what was only in its memory is lost", vm.number(i));
+            }
+        }
+        m.waits.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Whether that node has a machine with this identity, if it says so.
+    pub(super) async fn is_at(&self, peer: &Peer, identity: &str) -> Option<bool> {
+        let ask = async { self.nodes.connect(peer).await.ok()?.try_ask(&Ask::Has { identity: identity.into() }, ANSWER).await.ok()?.ok()?.as_bool() };
+        tokio::time::timeout(ANSWER, ask).await.ok()?
     }
 
     async fn ask_node(&self, node: &str, q: Ask) -> anyhow::Result<Value> {
@@ -2282,7 +2837,9 @@ impl Manager {
                 }
                 Some("refused") => {
                     self.keep(m).await?;
-                    Ok(Outcome::Back("The other node could not start the machine".into()))
+                    // Asked once it goes on here.
+                    let why = if r.live { self.fate(&r).await } else { None };
+                    Ok(Outcome::Back(format!("The other node could not start the machine{}", why.map(|w| format!(": {w}")).unwrap_or_default())))
                 }
                 Some("stale") => {
                     self.keep_stale(m).await?;
@@ -2309,12 +2866,13 @@ impl Manager {
         tokio::time::timeout(ANSWER, ask).await.ok()?
     }
 
-    /// How a move that ended is told.
+    /// How a move that ended is told, with what there is to know of its rules.
     fn moved_and_told(&self, m: &Move, more: &str) -> Result<String> {
-        let name = self.nodes.name(&m.record().node);
+        let r = m.record();
+        let (name, rules) = (self.nodes.name(&r.node), after(&r.told));
         match &*m.fate.lock().unwrap() {
-            Some(why) => Err(Error::conflict(format!("It moved, but it is off at {name}: {why}"))),
-            None => Ok(format!("Now on {name}{more}")),
+            Some(why) => Err(Error::conflict(format!("It moved, but it is off at {name}: {}{rules}", why.trim_end_matches('.')))),
+            None => Ok(format!("Now on {name}{more}{rules}")),
         }
     }
 
@@ -2325,6 +2883,10 @@ impl Manager {
         if m.stage() == Moved {
             // If it was taken out and could not be recorded, whatever has its number is another one.
             let taken = trash.exists();
+            if !taken {
+                self.keep_later(&r.vm)?;
+            }
+            self.actions_leave(&r.vm);
             if !taken && let Ok(e) = self.entry(id) {
                 self.has_left(id, &r.node);
                 if let Some(rt) = e.runtime() {
@@ -2335,6 +2897,9 @@ impl Manager {
             // Out of the way in one step, because the id may be used again.
             if !taken && self.vm_dir(id).exists() {
                 self.release_id(id).await.map_err(plain)?;
+                if r.rules.is_some() {
+                    self.leave_rules(&r.vm);
+                }
                 // Read from disk: a previous attempt may have taken it off the list already.
                 if let Ok(b) = std::fs::read(self.vm_dir(id).join("config.json")) {
                     self.part_with(&r, &serde_json::from_slice(&b)?)?;
@@ -2347,6 +2912,11 @@ impl Manager {
         remove_dir(&trash)?;
         self.clean_leftovers().await;
         // The machine is already where it must be: the rest can wait for the next round.
+        let Ok(peer) = self.nodes.peer(&r.node) else { return Ok(()) };
+        if let Err(e) = self.actions_follow(&r.vm, &peer).await {
+            eprintln!("The scheduled actions of machine {id} are still to be sent: {e:#}");
+            return Ok(());
+        }
         if self.ask_node(&r.node, Ask::Forget { id: r.id.clone() }).await.is_ok() {
             self.drop_move(m)?;
         }
@@ -2419,6 +2989,7 @@ impl Manager {
                 return Ok("The machine stays on this node, switched off: it may have run on the other one, and its disks are the same".into());
             }
             (Promised | HandedOver, true) => self.keep(&m).await?,
+            (Kept, true) if r.hooked => self.keep(&m).await?,
             (Promised | HandedOver, false) => {
                 self.mark(&m, |r| r.stage = Moved)?;
                 self.clear_out(&m).await?;
@@ -2483,13 +3054,31 @@ impl Manager {
             }
             let known = |id: &str| self.find_move(id).filter(|m| m.record().node == peer.fingerprint);
             let answer = match q {
+                #[cfg(test)]
+                Ask::Knows if tests::is_old(&self.data) => Ok(json!([PORTS])),
+                Ask::Knows => Ok(json!([PORTS, ACTIONS, FATE, REOPEN, LIMITS, GIVES])),
                 // As if it did not answer: "unknown" would mean that it is settled.
                 Ask::Stream { ref id, .. } | Ask::Go { ref id } | Ask::Run { ref id } | Ask::Back { ref id } | Ask::Abort { ref id } | Ask::Forget { ref id } if self.is_lost(id) => {
                     Err(anyhow::anyhow!("The record of that migration cannot be read on the other node: a person has to look at it there"))
                 }
-                Ask::Knows => Ok(json!([PORTS, FATE])),
+                Ask::Actions { parcel } => {
+                    let here = parcel.take && self.all_moves().iter().any(|m| { let r = m.record(); r.node == peer.fingerprint && r.stage == Started && parcel.is_of(&r.vm) });
+                    self.receive_actions(&parcel, here).map(|v| json!(v)).map_err(plain)
+                }
+                Ask::Reopen { offer } => Ok(json!(self.reopening(&offer).await)),
+                // Not knowing the containers is not that it is not here.
+                Ask::Has { identity } => Ok(json!(if self.owners().has(&identity) { Some(true) } else { self.box_macs().map(|_| false) })),
+                Ask::Fate { id } if known(&id).is_some_and(|m| m.stage() == Refused) => Ok(json!(known(&id).and_then(|m| m.fate.lock().unwrap().clone()))),
                 Ask::Fate { id } => Ok(json!(known(&id).and_then(|m| self.entry(m.record().vm.id).ok()).filter(|e| e.runtime().is_none()).and_then(|e| e.lost.lock().unwrap().clone()))),
                 Ask::Check { offer } => Ok(json!(self.objections(&offer).await)),
+                Ask::Rules { rules } => match Luggage::read(&rules) {
+                    Some(l) => self.takes(&l).await.map(|l| json!(l)),
+                    // They are of a later version.
+                    None => Ok(Value::Null),
+                },
+                Ask::Tags => Ok(json!(self.is_kin(&peer.name).await)),
+                // Which ones there are is not for a node of somebody else.
+                Ask::Groups { names } => Ok(json!(if self.is_kin(&peer.name).await { (true, self.groups_lacking(names).await) } else { (false, BTreeSet::new()) })),
                 Ask::Tpm => Ok(Value::Null),
                 Ask::Nfs => Ok(json!(self.name_on_nfs())),
                 Ask::Prepare { id, offer, vars, tpm } => {
@@ -2605,10 +3194,15 @@ impl Manager {
     }
 
     /// Whoever records that the machine started here says so, once.
-    fn log_arrival(&self, m: &Move, tasks: &Arc<Tasks>) {
-        let r = m.record();
-        let text = format!("From {}", self.nodes.name(&r.node));
-        tasks.spawn("receive machine", Some(r.vm.id), "oxhive", async move { Ok(text) });
+    fn log_arrival(self: &Arc<Self>, m: &Move, tasks: &Arc<Tasks>) {
+        let (this, r) = (self.clone(), m.record());
+        tasks.spawn("receive machine", Some(r.vm.id), "oxhive", async move {
+            let from = this.nodes.name(&r.node);
+            let mut all = this.arrived_with(&from, r.rules.as_ref()).await;
+            all.extend(this.tags_said(r.vm.id));
+            all.extend(this.groups_said(r.vm.id).await);
+            Ok(format!("From {from}{}", after(&all)))
+        });
     }
 
     async fn arrive(self: &Arc<Self>, peer: &Peer, id: String, offer: Offer, vars: Vec<u8>, keys: Vec<u8>, mine: &mut Option<Arc<Move>>) -> anyhow::Result<()> {
@@ -2618,11 +3212,16 @@ impl Manager {
         let no = self.objections(&offer).await;
         ensure!(no.is_empty(), no.join(". "));
         let (mut vm, dir) = (offer.vm.clone(), self.vm_dir(offer.vm.id));
+        #[cfg(test)]
+        if tests::is_old(&self.data) {
+            vm.take_later();
+        }
+        let recalled = !offer.says_all && self.recall_later(&mut vm);
         let live = offer.live.clone();
         let m = Move::new(Record {
             id: id.clone(), node: peer.fingerprint.clone(), stage: Arriving, vm: vm.clone(),
             live: live.is_some(), resume: live.as_ref().is_some_and(|l| l.running), hooked: false, runtime: None, boot: None, stays: offer.stays.is_some(), stale: false,
-            marked: true, doubtful: None,
+            marked: true, doubtful: None, recalled, rules: offer.rules.clone(), told: vec![],
         });
         // Nobody else takes care of it while its connection lives.
         m.active.store(true, Ordering::SeqCst);
@@ -2632,10 +3231,18 @@ impl Manager {
         *mine = Some(m.clone());
         let (at, name) = (dir.clone(), m.record().id);
         blocking(move || make_arrival(&at, &name)).await?;
+        self.begin_number(vm.id).await.map_err(plain)?;
         drop(guard);
         reached(&self.data, "target arriving").await;
         m.phase("receiving", 0, 0);
 
+        // They do nothing until it is here, and then they are what counts from the first moment.
+        if let Some(l) = offer.rules.as_ref().and_then(Luggage::read) {
+            self.unpack(&vm, &l.own).map_err(plain)?;
+            let kin = self.is_kin(&peer.name).await;
+            self.take_tags_of(&vm, &peer.name, l.tags.as_ref(), kin).await;
+            self.take_groups(&vm, &peer.name, l.groups.as_ref(), if kin { Trust::Kin } else { Trust::Apart });
+        }
         let mut images = vec![];
         if offer.stays.is_some() {
             vm.disks = self.places_here(&offer).await.map_err(plain)?;
@@ -2700,7 +3307,10 @@ impl Manager {
         let mut plugged = vm.clone();
         let _ports = self.plug(&mut plugged).await.map_err(plain)?;
         let drives = self.drives(vm).await.map_err(plain)?;
-        let args = live.args(&plugged, |vm, accel| build_args(vm, dir, &drives, &self.iso_dir(), &endpoint, accel, code))?;
+        let mut args = live.args(&plugged, |vm, accel| build_args(vm, dir, &drives, &self.iso_dir(), &endpoint, accel, code))?;
+        if careless(&self.data) {
+            args.iter_mut().for_each(|a| *a = a.replace("cache.no-flush=off", "cache.no-flush=on"));
+        }
         let log = std::fs::File::create(dir.join("qemu.log"))?;
         let reach = reach::machine(&plugged, dir, &drives, &self.iso_dir(), code, std::slice::from_ref(&live.accel))?;
         // Its state arrives with the memory.
@@ -2710,18 +3320,21 @@ impl Manager {
         };
         let nat = reach.nat.clone();
         let mut cmd = Program::qemu(&self.tools.of(vm.settings.arch()), reach);
-        cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm));
+        cmd.args(args).current_dir(dir).stdout(log.try_clone()?).stderr(log).seat(self.seat(vm)).note(starting(dir));
         let (mut child, confinement) = cmd.spawn().await.context("could not run QEMU")?;
+        reached(&self.data, "target spawned").await;
         let pid = child.id().context("QEMU exited on startup")?;
         let rt = Runtime { pid, qmp: endpoint, status: "starting".into(), cpu: 0.0, memory: 0, started: 0, confinement: Some(confinement), nat, folders: vec![] };
         if let Err(e) = self.mark(m, |r| r.runtime = Some(rt.clone())) {
             let _ = child.kill().await;
             return Err(e);
         }
+        reached(&self.data, "target noted").await;
         let entry = Entry::new(vm.clone(), Some(rt));
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if entry.qmp("query-name", None).await.is_ok_and(|v| v["name"] == process_name(vm.id)) {
+                let _ = std::fs::remove_file(starting(dir));
                 break;
             }
             if child.try_wait()?.is_some() || Instant::now() > deadline {
@@ -2757,14 +3370,25 @@ impl Manager {
             [&mut vm, &mut ours].into_iter().for_each(Vm::fix_numbers);
             ensure!(vm.id == ours.id && vm.disks == ours.disks && vm.shape == ours.shape, "The machine changed during the migration");
             vm.disks = r.vm.disks.clone();
+            #[cfg(test)]
+            if tests::is_old(&self.data) {
+                vm.take_later();
+            }
+            if r.recalled {
+                vm.put_later(r.vm.later());
+            }
             vm.settings.validate().map_err(plain)?;
             Ok(vm)
         };
         match q {
             Ask::Flush { last } => {
                 let (address, count) = (a.disks.clone(), r.vm.disks.len());
+                let careless = careless(&self.data);
                 // Asked through NBD because QEMU reports there whether it worked.
                 blocking(move || {
+                    if careless {
+                        return Ok(());
+                    }
                     (0..count).try_for_each(|i| {
                         let flush = || nbd::Client::connect(&address, &format!("disk{i}"))?.flush();
                         // A slow disk may need longer than the client waits.
@@ -2784,6 +3408,8 @@ impl Manager {
             }
             Ask::Arm { vm } => {
                 ensure!(r.stage == Arriving && r.resume, "This machine is not expected to run");
+                #[cfg(test)]
+                tests::be_slow(&self.data).await;
                 let vm = check(vm)?;
                 self.sync_files(&vm, false)?;
                 pact::new_seal(&self.seal_file(&r.id))?;
@@ -2839,7 +3465,7 @@ impl Manager {
     /// Puts on disk the files that arrived, and that they are there.
     fn sync_files(&self, vm: &Vm, disks: bool) -> anyhow::Result<()> {
         let dir = self.vm_dir(vm.id);
-        for i in (0..vm.disks.len()).filter(|_| disks) {
+        for i in (0..vm.disks.len()).filter(|_| disks && !careless(&self.data)) {
             sync_file(&self.disk_file(vm, i).map_err(plain)?)?;
         }
         if qemu::vars_path(&dir).exists() {
@@ -2881,7 +3507,9 @@ impl Manager {
                 let r = self.take_over(m, soon, true).await;
                 self.sync_seal(&m.record().id);
                 steps.done("resume");
-                println!("Machine {} arrived, ms:{}", m.record().vm.id, steps.text);
+                if m.stage() != Refused {
+                    println!("Machine {} arrived, ms:{}", m.record().vm.id, steps.text);
+                }
                 r
             }
             Owned => self.take_over(m, soon, false).await,
@@ -2934,7 +3562,25 @@ impl Manager {
         };
         *m.arrival.lock().unwrap() = None;
         // It runs first: what is left to record can be repeated if we do not get to do it.
-        let alive = !r.live || self.wake(&e, r.resume, first).await?;
+        let woke = if r.live { self.wake(&e, r.resume, first).await? } else { Woke::Runs };
+        if let Woke::Never(why) = &woke {
+            reached(&self.data, "target failed").await;
+            // The source has all of it, its memory too.
+            *m.fate.lock().unwrap() = Some(why.clone());
+            m.unrun.store(true, Ordering::SeqCst);
+            let back = self.discard(m, true).await;
+            m.unrun.store(false, Ordering::SeqCst);
+            if m.stage() == Refused {
+                if let Err(e) = back {
+                    eprintln!("Warning: machine {id} was given back, but not all that arrived is deleted yet: {e:#}");
+                }
+                println!("Machine {id} did not run here and was given back: {why}");
+                reached(&self.data, "target refused").await;
+                return Ok(refusal(m));
+            }
+            eprintln!("Warning: machine {id} did not run here, but it could not be given back: {:#}", back.err().unwrap_or_else(|| anyhow::anyhow!("it is not known why")));
+        }
+        let alive = matches!(woke, Woke::Runs);
         if alive && soon {
             return Ok("running");
         }
@@ -2978,33 +3624,42 @@ impl Manager {
         Ok("started")
     }
 
-    /// Resumes a machine that has just arrived. False if its QEMU is gone, also if it had to be ended
-    /// because it lost a disk: asked again it would run without it, and nothing gives it back.
-    async fn wake(&self, e: &Entry, resume: bool, first: bool) -> anyhow::Result<bool> {
-        let Some(rt) = e.runtime() else { return Ok(false) };
+    /// Resumes a machine that has just arrived. A QEMU that lost a disk is ended: asked again it would run
+    /// without it, and nothing gives it back.
+    async fn wake(&self, e: &Entry, resume: bool, first: bool) -> anyhow::Result<Woke> {
+        let Some(rt) = e.runtime() else { return Ok(Woke::Off) };
         if self.probe(rt.pid).is_none() {
             self.clear_runtime(e, rt.pid);
-            return Ok(false);
+            return Ok(Woke::Off);
         }
         let status = async || anyhow::Ok(e.qmp("query-status", None).await.map_err(plain)?["status"].take());
         if !resume || status().await? == "running" {
-            return Ok(true);
+            return Ok(Woke::Runs);
         }
-        let resumed = if first { e.first_cont().await } else { e.qmp("cont", None).await };
+        let (refused, resumed) = if first { e.first_cont().await } else { (false, e.qmp("cont", None).await) };
         if let Err(why) = resumed {
             let Some(which) = e.lost_disk().await.map_err(plain)? else { return Err(plain(why)) };
             let text = format!("QEMU could not open {which} again when the machine arrived, and was ended. What is on the drive stays, and what was only in its memory is lost. Check that drive, and then start the machine");
-            eprintln!("Warning: machine {}: {text}", e.vm().id);
+            let never = refused && status().await.is_ok_and(|s| s != "running");
+            if never {
+                // By force: it wrote nothing, and it does not get to write as it ends.
+                let rt = rt.clone();
+                blocking(move || Ok(is_alive(&rt, true))).await?;
+            }
             self.power_off(e, &rt).await.map_err(plain)?;
-            *e.lost.lock().unwrap() = Some(text);
-            return Ok(false);
+            *e.lost.lock().unwrap() = Some(text.clone());
+            if never {
+                return Ok(Woke::Never(format!("QEMU could not open {which} again there")));
+            }
+            eprintln!("Warning: machine {}: {text}", e.vm().id);
+            return Ok(Woke::Off);
         }
         let now = status().await?;
         ensure!(now == "running", "QEMU does not resume the machine: {now}");
         // The switches learn where the machine is now.
         let _ = e.qmp("announce-self", Some(json!({ "initial": 50, "max": 550, "rounds": 5, "step": 100 }))).await;
         reached(&self.data, "target resumed").await;
-        Ok(true)
+        Ok(Woke::Runs)
     }
 
     /// Whether the machine that has that number now is the one that arrived with this move.
@@ -3029,8 +3684,9 @@ impl Manager {
         if r.doubtful == Some(true) {
             return Ok(());
         }
+        let never = pact::never_ran(m.unrun.load(Ordering::SeqCst), self.entry(r.vm.id).is_ok_and(|e| e.runtime().is_some()));
         // Without being able to read it, it is as if it had.
-        let wrote = matches!(r.stage, Owned | Started) && r.stays || matches!(r.stage, Armed | Received) && pact::may_have_written(self.did(m).unwrap_or(Did::Unsure), r.stays);
+        let wrote = !never && matches!(r.stage, Owned | Started) && r.stays || !never && matches!(r.stage, Armed | Received) && pact::may_have_written(self.did(m).unwrap_or(Did::Unsure), r.stays);
         let refuse = |r: &mut Record| (r.stage, r.stale) = (Refused, r.stale || wrote);
         if matches!(r.stage, Owned | Started) {
             let e = self.entry(r.vm.id).map_err(plain)?;
@@ -3047,6 +3703,9 @@ impl Manager {
             self.part_with(&r, &e.vm())?;
         } else if remember && r.stage != Refused {
             self.mark(m, refuse)?;
+        }
+        if r.rules.is_some() {
+            self.leave_rules(&r.vm);
         }
         // Also if it was refused already: that time it may not have been possible.
         let a = m.arrival.lock().unwrap().take();
@@ -3082,6 +3741,19 @@ impl Manager {
         }
         if remember { Ok(()) } else { self.drop_move(m) }
     }
+}
+
+/// What became of a machine that arrived.
+enum Woke {
+    Runs,
+    /// Its QEMU has ended, and it may have run.
+    Off,
+    /// Its QEMU has ended without having run it, and why.
+    Never(String),
+}
+
+fn unread(e: &anyhow::Error) -> String {
+    format!("It is not known which rules the machine has of its own for backups and snapshots: {e:#}")
 }
 
 /// How a target that does not have the machine says so.
@@ -3120,8 +3792,8 @@ fn migration_state(s: &Value) -> anyhow::Result<&str> {
 }
 
 fn qemu_log(dir: &Path) -> String {
-    String::from_utf8_lossy(&std::fs::read(dir.join("qemu.log")).unwrap_or_default()).trim().to_string()
+    qemu::said(&std::fs::read(dir.join("qemu.log")).unwrap_or_default())
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

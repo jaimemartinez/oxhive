@@ -25,7 +25,7 @@ mod vpn;
 mod grants;
 mod later;
 mod passkeys;
-pub use grants::{Change, GroupChange, PersonChange, ProjectChange, RoleChange};
+pub use grants::{Change, GroupChange, Lost, PersonChange, Project, ProjectChange, RoleChange};
 pub use company::{By, Entered, Proven, Witness};
 pub use passkeys::Second;
 
@@ -75,6 +75,8 @@ struct State {
     /// The newest answer of the directory about each person: one that began before must not undo it.
     looked: HashMap<String, u64>,
     devices: crate::vpn::Devices,
+    /// What else is of a person, and has to stop being it before their name can be of another.
+    on_gone: Option<Gone>,
 }
 
 struct Session {
@@ -110,6 +112,15 @@ impl Identity {
         self.user.contains('@')
     }
 }
+
+/// What somebody may do now, for what goes on without them.
+pub enum Standing {
+    Gone,
+    Disabled,
+    Has(Rights),
+}
+
+type Gone = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
 pub enum Login {
     Ok(String),
@@ -284,7 +295,7 @@ impl Auth {
             }
         };
         let table_file = data.join("access.json");
-        let state = State { table: grants::load(&table_file, &users), users, sessions: Default::default(), failures: Default::default(), code_failures: Default::default(), enrolling: Default::default(), owners: keys::load(data)?, spent: Default::default(), looked: Default::default(), devices: crate::vpn::Devices::load(data)? };
+        let state = State { table: grants::load(&table_file, &users), users, sessions: Default::default(), failures: Default::default(), code_failures: Default::default(), enrolling: Default::default(), owners: keys::load(data)?, spent: Default::default(), looked: Default::default(), devices: crate::vpn::Devices::load(data)?, on_gone: None };
         Ok((Self { file, table_file, owners_file: keys::file(data), seal: random(32)?, oidc: Oidc::load(data), directory: Directory::load(data), gate: Default::default(), state: Mutex::new(state), turns: Default::default() }, generated))
     }
 
@@ -360,6 +371,29 @@ impl Auth {
         Some(Identity { user: name.clone(), access: s.rights(name, u).within(&t.access), session: None, token: Some(t.name.clone()) })
     }
 
+    pub fn standing(&self, name: &str) -> Standing {
+        let s = self.state();
+        match s.users.get(name) {
+            None => Standing::Gone,
+            Some(u) if u.disabled => Standing::Disabled,
+            Some(u) => Standing::Has(s.rights(name, u)),
+        }
+    }
+
+    /// Issuer and subject of their company account, if they have one.
+    pub fn company_of(&self, name: &str) -> Option<(String, String)> {
+        self.state().users.get(name)?.company.as_ref().map(|c| (c.issuer.clone(), c.subject.clone()))
+    }
+
+    pub fn known_as(&self, issuer: &str, subject: &str) -> Option<String> {
+        self.state().users.iter().find(|(_, u)| u.company.as_ref().is_some_and(|c| c.issuer == issuer && c.subject == subject)).map(|(n, _)| n.clone())
+    }
+
+    /// It is called with the users held: it must not ask for anything of them.
+    pub fn on_gone(&self, f: Gone) {
+        self.state().on_gone = Some(f);
+    }
+
     pub fn exists(&self, name: &str) -> bool {
         self.state().users.contains_key(name)
     }
@@ -367,6 +401,12 @@ impl Auth {
     /// Whether they also come in with a company account, besides their password.
     pub fn linked(&self, name: &str) -> bool {
         self.state().users.get(name).is_some_and(|u| u.company.is_some() && !u.managed())
+    }
+
+    /// Those who may do that, by what they have now.
+    pub fn who(&self, may: impl Fn(&Rights) -> bool) -> Vec<String> {
+        let s = self.state();
+        s.users.iter().filter(|(n, u)| !u.disabled && may(&s.rights(n, u))).map(|(n, _)| n.clone()).collect()
     }
 
     /// The users named in the access to a machine, by themselves or by a token, and how many rules.

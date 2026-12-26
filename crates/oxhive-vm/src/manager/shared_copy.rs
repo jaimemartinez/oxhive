@@ -8,6 +8,8 @@
 //! configuration is old, and gives it up without touching the disks.
 
 use super::ha::Record;
+use super::luggage::{Brought, Luggage};
+use super::net_groups::Trust;
 use super::storage::{Site, aside, made_from, sync_folder};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -36,6 +38,8 @@ pub(super) struct Copy {
     uefi: Option<(u64, u64)>,
     /// Who the owner is for the server of each drive of NFS, by the identity of its location.
     drives: BTreeMap<String, String>,
+    /// What it has of its own for backups and snapshots (`luggage.rs`). A node of an earlier version does not say it.
+    rules: Option<Value>,
 }
 
 /// How this node could start a machine.
@@ -173,6 +177,9 @@ impl Manager {
             if self.storage.site(Some(&p.location)).is_ok_and(|s| s.is_pool()) {
                 return Some(format!("Disk {i} is a volume of an LVM or ZFS pool, which only this node has: move it to a folder that other nodes also have"));
             }
+            if let Ok(s) = self.storage.site(Some(&p.location)) && storage::on_nfs3(s.root()).await {
+                return Some(format!("Disk {i} is in location {}, which {}", p.location, storage::NFS3));
+            }
             if p.base.is_some() {
                 return Some(format!("Disk {i} depends on the one of a template: make a full copy of the machine"));
             }
@@ -283,7 +290,11 @@ impl Manager {
         }
         // Its mark, now: a drive that is not mounted leaves an empty folder.
         for l in vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| p.location.clone()).collect::<std::collections::BTreeSet<_>>() {
-            self.free_in(&self.storage.site(Some(&l))?).await?;
+            let site = self.storage.site(Some(&l))?;
+            if storage::on_nfs3(site.root()).await {
+                return no(format!("Location {l} of this node {}", storage::NFS3));
+            }
+            self.free_in(&site).await?;
         }
         for (i, f) in self.disk_files(vm)?.into_iter().enumerate() {
             // It changes nothing, and tells whether this user could write in it.
@@ -311,7 +322,7 @@ impl Manager {
             }
         }
         for c in &s.networks {
-            if let Network::Bridge { bridge } = &c.network
+            if let Network::Bridge { bridge, .. } = &c.network
                 && !Path::new("/sys/class/net").join(bridge).join("bridge").exists()
             {
                 return Err(Error::conflict(format!("Bridge {bridge} does not exist on this node")));
@@ -332,14 +343,26 @@ impl Manager {
     /// Makes the machine of another node this one's. The order that it is to start here is already
     /// on disk, and its epoch is above any other. With `create` held, `op` too if the machine was here,
     /// and its number looked at since then.
-    pub(super) async fn claim(self: &Arc<Self>, r: Box<Reachable>, epoch: u64) -> Result<Arc<Entry>> {
+    pub(super) async fn claim(self: &Arc<Self>, r: Box<Reachable>, epoch: u64) -> Result<(Arc<Entry>, Brought)> {
         let Reachable { mut vm, vars, copy, site } = *r;
+        // Before it is taken from the other node: if it fails, nothing has been touched.
+        if self.entry(vm.id).is_err() {
+            self.begin_number(vm.id).await?;
+        }
         // It starts wherever it is told, not with this node.
         vm.settings.autostart = None;
         let (id, identity) = (vm.id, vm.identity.clone().unwrap_or_default());
         let record = Record { shared: Some(site.mark().into()), ..self.ha.of(id, Some(&identity)) };
         self.ha.save(id, record.clone())?;
-        self.write_ours(&site, &vm, Copy { epoch, vars: copy.vars, uefi: copy.uefi, ..Default::default() }, vars.clone()).await?;
+        // They never keep it off. If they are not known, what this node had of it stays.
+        let lost = copy.rules.as_ref().and_then(Luggage::read).and_then(|l| self.unpack(&vm, &l.own).err()).map(|e| e.message);
+        // The order to start it is of this cluster, and so is whoever wrote the copy.
+        let (tags, groups) = copy.rules.as_ref().and_then(Luggage::read).map_or((None, None), |l| (l.tags, l.groups));
+        self.take_tags_of(&vm, &copy.owner_name, tags.as_ref(), true).await;
+        // Whoever can write in the storage could have written it, and a group opens other machines.
+        self.take_groups(&vm, &copy.owner_name, groups.as_ref(), Trust::Copy);
+        let brought = Brought { from: copy.owner_name, rules: copy.rules, lost };
+        self.write_ours(&site, &vm, Copy { epoch, vars: copy.vars, uefi: copy.uefi, rules: self.packed(&vm), ..Default::default() }, vars.clone()).await?;
         let dir = self.vm_dir(id);
         let put = |e: &Arc<Entry>| -> Result<()> {
             if let Some(v) = &vars {
@@ -349,7 +372,7 @@ impl Manager {
         };
         if let Ok(e) = self.entry(id) {
             put(&e)?;
-            return Ok(e);
+            return Ok((e, brought));
         }
         std::fs::create_dir(&dir)?;
         let e = Entry::new(vm.clone(), None);
@@ -361,7 +384,11 @@ impl Manager {
             return Err(err);
         }
         self.vms.write().unwrap().insert(id, e.clone());
-        Ok(e)
+        Ok((e, brought))
+    }
+
+    fn packed(&self, vm: &Vm) -> Option<Value> {
+        self.luggage(vm).ok().map(|l| json!(l))
     }
 
     async fn write_ours(&self, site: &Arc<Site>, vm: &Vm, mut copy: Copy, vars: Option<Vec<u8>>) -> Result<()> {
@@ -404,15 +431,17 @@ impl Manager {
         if r.shared.as_deref() != Some(site.mark()) {
             self.ha.save(vm.id, Record { shared: Some(site.mark().into()), ..r })?;
         }
-        self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, ..Default::default() }, vars).await?;
-        *last = Some(self.stamp(&vm, epoch));
+        // From before writing: what changes meanwhile is told the next time.
+        let (stamp, rules) = (self.stamp(&vm, epoch), self.packed(&vm));
+        self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, rules, ..Default::default() }, vars).await?;
+        *last = Some(stamp);
         Ok(())
     }
 
     /// Changes when the shared copy is old.
     fn stamp(&self, vm: &Vm, epoch: u64) -> String {
         let vars = std::fs::metadata(qemu::vars_path(&self.vm_dir(vm.id))).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-        format!("{epoch} {vars:?} {}", serde_json::to_string(vm).unwrap_or_default())
+        format!("{epoch} {vars:?} {} {}", serde_json::to_string(vm).unwrap_or_default(), json!(self.packed(vm)))
     }
 
     /// Brings the shared copy up to date without anybody waiting. Only while its deadline holds.
@@ -451,7 +480,7 @@ impl Manager {
             (_, Some(trouble)) => return Err(Error::conflict(storage::capital(&trouble))),
             _ => {
                 let why = "it is not protected there now, or its disks are not shared".to_string();
-                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), ..Default::default() }, None).await?;
+                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), rules: self.packed(&vm), ..Default::default() }, None).await?;
             }
         }
         let r = self.record_of(e);
@@ -500,6 +529,9 @@ impl Manager {
         self.disown(&vm)?;
         self.cancel_autostart(vm.id);
         self.release_id(vm.id).await?;
+        if c.rules.is_some() {
+            self.leave_rules(&vm);
+        }
         self.tell(crate::audit::actions::TAKEN, vm.id, Some(&c.owner_name));
         let trash = self.data.join("vms").join(format!("{}{}", template::HIDDEN, crate::auth::random_hex(6)?));
         std::fs::rename(self.vm_dir(vm.id), &trash)?;

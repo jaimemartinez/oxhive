@@ -100,7 +100,8 @@ An address chosen by hand has to be of the part of its node, or the one of the r
 Two machines or containers may have the same address written, to take turns: only one of them runs. The
 second one does not start, and while one runs its address cannot be written in another one of the same
 node. An address that the network gave by itself, or that is on another node, is only looked at when the
-machine starts.
+machine starts. A container says to its networks which card has its address three times in its first seconds, so whoever talked to the one that
+had it before, as with one that was restored, finds the new one at once.
 
 With **names**, a machine called `web` on the network `red` is `web.red.internal` on every node. The node of
 each machine answers, with what the others say of theirs, so names also go on working when the nodes are
@@ -108,6 +109,31 @@ separated. The rules are [those of the networks of a node](../crates/oxhive-net/
 two machines with the same name have none, wherever they are, and each node asks by itself the DNS servers
 of the network, which therefore cannot be machines of it. They can only be turned on when every node has
 said that it understands them, and a node that has not cannot join afterwards.
+
+## What may leave
+
+The [rules for what leaves a machine](../crates/oxhive-net/README.md#what-may-leave) are the same as in the networks of one
+node, with the groups of this network. Both nodes look at them: the one where the machine is, and the one where the packet
+arrives, which does not trust the other.
+
+**Every node has to know them.** Each one says in its greeting what it understands, and the first rule cannot be written
+until all have said so. The page says which one is missing.
+
+If a node goes back later to a version from before them, it opens its networks as always and does not apply them. Its machines
+begin whatever they want there. The others see it: the network shows which node it is, and two versions of the
+definition, one with the rules and one without them. They go on applying the rules to what comes from that node, so
+between machines of the network nothing gets through that they do not allow. What goes out by a router of that same node does.
+
+## The groups and the machines that are gone
+
+A group of a network between nodes has cards, because the number of a machine is only of its node. The card of a
+deleted machine leaves its groups by itself, and the audit log says it. So does that of a machine that moved to a node
+that is not in the network. For that, every node of the network has to be heard and to be sure of which machines it has, for a
+minute: the card of a machine that is off, or whose node is, keeps its place. While a node is missing, or has a version that
+does not say it, the card stays in the group.
+
+It lets nobody in meanwhile. A machine that is made, copied or imported on such a network has cards of its own, which
+nobody has had, whatever its number.
 
 ## The way out
 
@@ -142,7 +168,9 @@ answers from one that begins.
 
 - Another node, or the link: the local machines do not notice.
 - `oxhive-vm`: traffic goes on. Nobody learns of new machines meanwhile.
-- `oxhive-net`: traffic goes on, but no address is given and the page does not know who is connected.
+- `oxhive-net`: traffic goes on, and the rules stay as they were, in the kernel. Meanwhile they cannot be changed, no address is
+  given and the page does not know who is connected. The address of a machine is given for 24 hours, so after a day without
+  the module those that ask for it lose it. systemd starts it again by itself, for as long as it takes.
 - A network that this node cannot make: it is refused, and everything stays as it was. `oxhive-net` also checks afterwards that the
   interfaces that the node needs are still there, and undoes the change if not.
 

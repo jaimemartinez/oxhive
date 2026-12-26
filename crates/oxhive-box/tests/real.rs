@@ -1,5 +1,5 @@
 //! With real containers. They need root, so they only run when asked for:
-//! `sudo OXHIVE_BOX_TEST=1 cargo test -p oxhive-box --test real -- --test-threads 1`
+//! `sudo cargo test -p oxhive-box --test real -- --ignored --test-threads 1`
 //! `real.sh` prepares a computer for them, only if it is one that is thrown away afterwards.
 //! `OXHIVE_BOX_RUNTIME` says which runtime, and `OXHIVE_BOX_DIR` where there is room.
 #![cfg(target_os = "linux")]
@@ -202,14 +202,6 @@ struct Lab {
     image: String,
 }
 
-fn wanted() -> bool {
-    let yes = std::env::var_os("OXHIVE_BOX_TEST").is_some();
-    if !yes {
-        eprintln!("skipped: it needs root and OXHIVE_BOX_TEST=1");
-    }
-    yes
-}
-
 impl Lab {
     fn new() -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
@@ -233,6 +225,10 @@ impl Lab {
         let mut c = Command::new(std::env::var("OXHIVE_BOX_PROGRAM").unwrap_or(env!("CARGO_BIN_EXE_oxhive-box").into()));
         c.arg("--data").arg(dir.join("data")).arg("--run-dir").arg(run).args(["--vm-user", "0", "--prefix", PREFIX, "--network", NET, "--runtime", &runtime, "--plain-registry", shop]);
         c.args(["--first-user", &FIRST_USER.to_string(), "--reserve-mib", &reserve.to_string()]);
+        // Only the images of the world need the true one: that of a test, if it has one, is in its folder.
+        if let Ok(at) = std::fs::read_to_string(dir.join("systems")) {
+            c.args(["--systems", &format!("http://{at}/"), "--plain-registry", &at]);
+        }
         c
     }
 
@@ -274,7 +270,7 @@ impl Lab {
     }
 
     fn start(&self, id: u32) -> Result<()> {
-        self.ask(&Ask::Start { id, wires: vec![] })
+        self.ask(&Ask::Start { id, wires: vec![], apart: false })
     }
 
     fn stop(&self, id: u32) -> Result<()> {
@@ -294,6 +290,28 @@ impl Lab {
     fn log(&self, id: u32) -> String {
         let p: Piece = self.ask(&Ask::Logs { id, after: None }).unwrap();
         String::from_utf8_lossy(&BASE64_STANDARD.decode(p.data).unwrap()).into_owned()
+    }
+
+    /// The numbers that `count` wrote, from the last part of its log.
+    fn counted(&self, id: u32) -> Vec<u64> {
+        let log = self.log(id);
+        let mut lines: Vec<&str> = log.split('\n').collect();
+        // The first and the last may be cut.
+        lines.pop();
+        lines.iter().skip(1).filter_map(|l| l.strip_prefix("n ")?.trim().parse().ok()).collect()
+    }
+
+    fn kill_keeper(&self, id: u32) -> u32 {
+        let pid = pid_of(&self.run, id, "keeper.json");
+        assert!(Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap().success());
+        pid
+    }
+
+    /// Another process stays with it, and it is alive.
+    fn kept_by_another(&self, id: u32, than: u32) -> bool {
+        let file = self.run.join("b").join(id.to_string()).join("keeper.json");
+        let now = std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v["pid"].as_u64());
+        now.is_some_and(|p| p != u64::from(than) && std::path::Path::new(&format!("/proc/{p}")).exists())
     }
 
     /// What a command says inside, through a terminal of the page.
@@ -317,6 +335,17 @@ impl Lab {
     fn fails(&self, id: u32, line: &str) {
         let out = self.sh(id, line);
         assert!(!out.contains("END=0"), "this should not work: {line}\n{out}");
+    }
+
+    /// Writes in that folder until nothing more fits, and makes sure that this is why it ended.
+    fn fill(&self, id: u32, folder: &str) {
+        let out = self.sh(id, &format!("dd if=/dev/zero of={folder}/big bs=1M"));
+        assert!(out.contains("No space left") && !out.contains("END=0"), "it did not end because it was full: {out}");
+        // What was kept for a moment while it was written, to the last piece.
+        self.works(id, &format!("until sync; [ $(stat -f -c %a {folder}) = 0 ]; do dd if=/dev/zero bs=4k >> {folder}/rest 2>/dev/null; done; true"));
+        self.fails(id, &format!("echo more > {folder}/more && sync && test -s {folder}/more"));
+        assert_eq!(self.usage(id).short, Some(0), "none of its programs is ended for writing");
+        self.works(id, &format!("rm -f {folder}/more"));
     }
 
     fn works(&self, id: u32, line: &str) -> String {
@@ -389,8 +418,8 @@ fn pid_of(run: &std::path::Path, id: u32, file: &str) -> u32 {
 // ---- Tests ----
 
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn a_container_lives_and_tells_what_it_does() {
-    if !wanted() { return }
     let lab = Lab::new();
     let mut s = lab.settings("one");
     s.command = vec!["/bin/sh".into(), "-c".into(), "echo hello $FROM_IMAGE $MINE; echo reopened >/dev/stderr; echo oops >&2; sleep 1000".into()];
@@ -416,6 +445,7 @@ fn a_container_lives_and_tells_what_it_does() {
     assert_eq!(lab.works(id, "hostname"), "one");
     let u = lab.usage(id);
     assert!(u.memory > 0 && u.tasks >= 1 && u.disk.1 > 500 << 20, "{u:?}");
+    assert!(u.volumes.is_some_and(|v| v.is_empty()), "it has none");
     let since = Instant::now();
     lab.ask::<()>(&Ask::Stop { id, seconds: 2 }).unwrap();
     println!("stop: {:?}", since.elapsed());
@@ -445,8 +475,8 @@ fn a_container_lives_and_tells_what_it_does() {
 }
 
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn nothing_gets_out() {
-    if !wanted() { return }
     let lab = Lab::new();
     let id = lab.started("prison");
     let other = lab.started("other");
@@ -509,8 +539,8 @@ fn nothing_gets_out() {
 }
 
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn limits_hold() {
-    if !wanted() { return }
     let lab = Lab::new();
     let id = lab.started("greedy");
     let calm = lab.started("calm");
@@ -542,9 +572,14 @@ fn limits_hold() {
     assert!(lab.usage(id).memory <= 128 << 20);
 
     // Disk.
-    lab.fails(id, "dd if=/dev/zero of=/data/full bs=1M count=2000");
+    lab.fill(id, "/data");
     assert_eq!(lab.works(calm, "echo x > /data/y && cat /data/y"), "x");
-    lab.works(id, "rm /data/full");
+    lab.works(id, "rm -f /data/big /data/rest");
+
+    // One of its programs is ended, and it goes on: that is told too.
+    lab.sh(id, "tail /dev/zero");
+    let (u, v) = (lab.usage(id), lab.look(id));
+    assert!(u.short >= Some(1) && v.state == State::Running, "{u:?} {v:?}");
 
     // Processor: 50 % for two that want it all.
     s.cpu = 50;
@@ -561,9 +596,149 @@ fn limits_hold() {
     assert_eq!(lab.works(calm, "ulimit -n"), "65536");
 }
 
+/// With little memory, one that writes fast waits for the drive. Before, the kernel ended it: see tests/writing.sh.
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
+fn writing_fast_ends_nobody() {
+    let lab = Lab::new();
+    let mut s = lab.settings("writer");
+    s.disk_gib = 2;
+    for n in ["one", "two", "three"] {
+        lab.ask::<()>(&Ask::VolumeCreate { name: n.into(), size_gib: 1 }).unwrap();
+        s.mounts.push(Mount { volume: n.into(), path: format!("/{n}"), read_only: false });
+    }
+    let id = lab.create(s.clone());
+    lab.start(id).unwrap();
+    // What waits is a part of the memory of the container: that of the node by the share of the device, a quarter at most.
+    let held = || {
+        let d = std::fs::metadata(format!("/dev/mapper/{PREFIX}-{id}")).unwrap();
+        let d = std::os::unix::fs::MetadataExt::rdev(&d);
+        let at = format!("/sys/class/bdi/{}:{}", rustix::fs::major(d), rustix::fs::minor(d));
+        let read = |f: String| std::fs::read_to_string(f).unwrap().trim().parse::<u64>().unwrap();
+        assert_eq!(read(format!("{at}/strict_limit")), 1);
+        let (share, node) = (read(format!("{at}/max_ratio")), read("/proc/sys/vm/dirty_ratio".into()));
+        assert!(share > 0 && share * node <= 2500, "{share} % of {node} % of its memory may wait");
+    };
+    let write = |what: &str, line: &str| {
+        let since = Instant::now();
+        lab.works(id, line);
+        println!("{what}: {:.1?}", since.elapsed());
+        assert_eq!((lab.usage(id).short, lab.look(id).state), (Some(0), State::Running), "{what}: none of its programs is ended");
+    };
+    // What makes it possible: none of its disks goes through the memory once more.
+    let status: Status = lab.ask(&Ask::Status {}).unwrap();
+    assert_eq!(status.warnings.iter().filter(|w| w.contains("directly")).count(), 0, "{:?}", status.warnings);
+    let loops = Command::new("losetup").args(["-l", "-n", "-O", "DIO,BACK-FILE"]).output().unwrap();
+    let mine: Vec<_> = String::from_utf8(loops.stdout).unwrap().lines().filter(|l| l.contains(lab.dir.to_str().unwrap())).map(|l| l.trim().to_string()).collect();
+    assert!(mine.len() == 4 && mine.iter().all(|l| l.starts_with('1')), "{mine:?}");
+    let one = "dd if=/dev/zero of=/big bs=1M count=1024 conv=fsync && [ $(stat -c %s /big) = 1073741824 ]";
+    held();
+    write("128 MiB, 1 GiB in its disk", one);
+    let all = "for d in one two three; do dd if=/dev/zero of=/$d/big bs=1M count=600 conv=fsync & done; dd if=/dev/zero of=/big bs=1M count=600 conv=fsync; wait; \
+        for f in /big /one/big /two/big /three/big; do [ $(stat -c %s $f) = 629145600 ] || exit 1; done";
+    write("128 MiB, 600 MiB in each of its four disks at once", &format!("sh -c '{all}'"));
+    // The memory is changed while it runs, and so is this.
+    s.memory_mib = 64;
+    lab.ask::<()>(&Ask::Update { id, settings: s.clone() }).unwrap();
+    held();
+    write("64 MiB, 1 GiB in its disk", one);
+    // The least that one can have.
+    s.memory_mib = 16;
+    lab.ask::<()>(&Ask::Update { id, settings: s.clone() }).unwrap();
+    write("16 MiB, 256 MiB in its disk", "dd if=/dev/zero of=/big bs=1M count=256 conv=fsync && [ $(stat -c %s /big) = 268435456 ]");
+    s.memory_mib = 512;
+    lab.ask::<()>(&Ask::Update { id, settings: s }).unwrap();
+    held();
+    write("512 MiB, 1 GiB in its disk", one);
+}
+
+fn count(pause: &str) -> Vec<String> {
+    ["/bin/sh".into(), "-c".into(), format!("trap 'echo bye; exit 7' TERM; i=0; while :; do echo n $i; i=$((i+1)); {pause} done")].into()
+}
+
+/// How much processor it has used, in microseconds: one that waits to write uses none.
+fn worked(id: u32) -> u64 {
+    let f = format!("/sys/fs/cgroup/{PREFIX}box.slice/{PREFIX}-{id}.scope/cpu.stat");
+    std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{f}: {e}")).lines().find_map(|l| l.strip_prefix("usage_usec ")?.parse().ok()).unwrap()
+}
+
+#[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
+fn another_one_stays_with_a_container_whose_own_ended_alone() {
+    let mut lab = Lab::new();
+    for (name, pause) in [("little", "sleep 0.1;"), ("much", "")] {
+        let mut s = lab.settings(name);
+        s.command = count(pause);
+        let id = lab.create(s);
+        lab.start(id).unwrap();
+        until("it writes", || lab.counted(id).len() > 10);
+        let (pid, before) = (pid_of(&lab.run, id, "made.json"), lab.look(id));
+        assert_eq!(before.replaced, None);
+
+        // With the service there.
+        let since = Instant::now();
+        let first = lab.counted(id).last().copied().unwrap();
+        let old = lab.kill_keeper(id);
+        until("another one stays with it", || lab.kept_by_another(id, old));
+        println!("{name}: another one after {:.1?}", since.elapsed());
+        assert!(since.elapsed() < Duration::from_secs(10));
+        until("it goes on writing", || lab.counted(id).last().is_some_and(|n| *n > first + 20));
+        if name == "little" {
+            // Nothing is missing around that moment but what the process had in its hands.
+            let all = lab.counted(id);
+            let gone: u64 = all.windows(2).map(|w| w[1] - w[0] - 1).sum();
+            assert!(gone <= 1, "{gone} are missing: {all:?}");
+        }
+        until("the page is told", || lab.look(id).replaced.is_some_and(|r| r.missing.is_none() && !r.console_lost && r.at > 0));
+        let v = lab.look(id);
+        assert_eq!((v.state, v.started, pid_of(&lab.run, id, "made.json")), (State::Running, before.started, pid), "the container is the same");
+
+        // With the service closed: one that writes much waits, and goes on when it is back.
+        lab.die();
+        let old = lab.kill_keeper(id);
+        std::thread::sleep(Duration::from_secs(2));
+        let used = worked(id);
+        std::thread::sleep(Duration::from_secs(2));
+        let used = worked(id) - used;
+        println!("{name}: {used} us of processor in 2 s without anybody");
+        if name == "much" {
+            assert!(used < 50_000, "it should wait with its pipe full: {used}");
+        }
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        lab.again(200);
+        until("another one stays with it after that", || lab.kept_by_another(id, old));
+        let first = lab.counted(id).last().copied().unwrap();
+        until("it goes on writing after that", || lab.counted(id).last().is_some_and(|n| *n > first + 20));
+        assert!(lab.look(id).replaced.is_some_and(|r| r.missing.is_none()));
+
+        // Its pipe cannot be taken: that is told, and it is put right when it can.
+        let pipe = lab.run.join("b").join(id.to_string()).join("out");
+        std::fs::rename(&pipe, pipe.with_extension("aside")).unwrap();
+        lab.kill_keeper(id);
+        until("it is told that there is nobody", || lab.look(id).replaced.is_some_and(|r| r.missing.is_some()));
+        println!("{name}: {:?}", lab.look(id).replaced);
+        assert_eq!(lab.look(id).state, State::Running);
+        std::fs::rename(pipe.with_extension("aside"), &pipe).unwrap();
+        until("there is somebody again", || lab.look(id).replaced.is_some_and(|r| r.missing.is_none()));
+        let first = lab.counted(id).last().copied().unwrap();
+        until("it writes again", || lab.counted(id).last().is_some_and(|n| *n > first + 20));
+
+        // What it says last is kept, and how it ended is not made up.
+        lab.ask::<()>(&Ask::Stop { id, seconds: 20 }).unwrap();
+        let v = lab.look(id);
+        let e = v.ended.unwrap();
+        assert_eq!((v.state, v.replaced, e.code, e.signal, e.asked), (State::Stopped, None, None, None, true));
+        assert!(lab.log(id).trim_end().ends_with("bye"), "{:?}", lab.log(id).lines().last());
+        // The next time it is as any other.
+        lab.start(id).unwrap();
+        assert_eq!(lab.look(id).replaced, None);
+        lab.stop(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn it_outlives_our_death_at_any_moment() {
-    if !wanted() { return }
     let mut lab = Lab::new();
     let mut s = lab.settings("steady");
     s.command = vec!["/bin/sh".into(), "-c".into(), "i=0; while :; do echo tick $i; i=$((i+1)); sleep 0.2; done".into()];
@@ -598,7 +773,7 @@ fn it_outlives_our_death_at_any_moment() {
     lab.stop(id).unwrap();
     for ms in (0..=12).map(|n| 5 + whole * n / 10) {
         let socket = lab.run.join("vm.sock");
-        let t = std::thread::spawn(move || client::ask::<()>(&socket, &Ask::Start { id, wires: vec![] }, Duration::from_secs(60)));
+        let t = std::thread::spawn(move || client::ask::<()>(&socket, &Ask::Start { id, wires: vec![], apart: false }, Duration::from_secs(60)));
         std::thread::sleep(Duration::from_millis(ms));
         lab.die();
         let _ = t.join();
@@ -677,8 +852,8 @@ fn it_outlives_our_death_at_any_moment() {
 
 /// Whatever is being done with it, and as many times as it is asked for.
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn stopping_is_never_refused() {
-    if !wanted() { return }
     let lab = Lab::new();
     let id = lab.create(lab.settings("target"));
     let socket = lab.run.join("vm.sock");
@@ -688,7 +863,7 @@ fn stopping_is_never_refused() {
     let whole = since.elapsed().as_millis() as u64;
     lab.stop(id).unwrap();
     for n in 1..=8 {
-        let start = ask(Ask::Start { id, wires: vec![] });
+        let start = ask(Ask::Start { id, wires: vec![], apart: false });
         until("it is starting", || lab.look(id).busy.is_some() || lab.look(id).state == State::Running);
         std::thread::sleep(Duration::from_millis(whole * n / 8));
         lab.stop(id).unwrap();
@@ -724,11 +899,13 @@ fn stopping_is_never_refused() {
 }
 
 /// With what people really use. `OXHIVE_BOX_IMAGES="system:debian/trixie nginx"` says which: it
-/// downloads them from the internet, so without it nothing is done.
+/// downloads them from the internet.
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn images_of_the_world() {
-    let Some(names) = std::env::var("OXHIVE_BOX_IMAGES").ok().filter(|_| wanted()) else { return };
-    let lab = Lab::new();
+    let names = std::env::var("OXHIVE_BOX_IMAGES").expect("OXHIVE_BOX_IMAGES says which ones");
+    assert!(!names.trim().is_empty(), "OXHIVE_BOX_IMAGES says which ones");
+    let mut lab = Lab::new();
     for (n, name) in names.split_whitespace().enumerate() {
         let since = Instant::now();
         let image = lab.pull(name).unwrap();
@@ -753,6 +930,19 @@ fn images_of_the_world() {
                 until("the system is up", || ["running", "degraded"].iter().any(|w| lab.sh(id, "systemctl is-system-running 2>&1").starts_with(w)));
                 println!("{name}: up in {:?}; failed: {:?}", since.elapsed(), lab.sh(id, "systemctl --failed --no-legend --plain | cut -d ' ' -f 1"));
             }
+            assert_eq!(lab.works(id, "id -u"), "0");
+            // Its console goes on when the process that reads it ends alone, and is lost only if the service ends too.
+            let says = |what: &str| { lab.sh(id, &format!("echo {what} > /dev/console")); until(what, || lab.log(id).contains(what)); };
+            says("before-it-ended");
+            let old = lab.kill_keeper(id);
+            until("another one reads its console", || lab.kept_by_another(id, old));
+            says("after-it-ended");
+            assert!(lab.look(id).replaced.is_some_and(|r| !r.console_lost && r.missing.is_none()));
+            lab.die();
+            let old = lab.kill_keeper(id);
+            lab.again(200);
+            until("another one stays with the system", || lab.kept_by_another(id, old));
+            assert!(lab.look(id).replaced.is_some_and(|r| r.console_lost), "it is told that its console is lost");
             assert_eq!(lab.works(id, "id -u"), "0");
             lab.works(id, "if command -v apt-get >/dev/null; then apt-get update; else apk update; fi >/tmp/said 2>&1 || { cat /tmp/said; false; }");
         } else if name.contains("nginx") {
@@ -792,8 +982,8 @@ fn images_of_the_world() {
 }
 
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn images_cannot_write_outside_nor_lie() {
-    if !wanted() { return }
     let lab = Lab::new();
     use tar::EntryType as T;
     let create = |name: &str, image: &str| lab.ask::<u32>(&Ask::Create { settings: lab.settings(name), image: image.into() });
@@ -860,8 +1050,8 @@ fn images_cannot_write_outside_nor_lie() {
 }
 
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn a_download_that_is_cut_goes_on() {
-    if !wanted() { return }
     let mut lab = Lab::new();
     // It cannot be made smaller.
     let mut noise = vec![0; 6 << 20];
@@ -895,9 +1085,30 @@ fn a_download_that_is_cut_goes_on() {
     assert!(!std::fs::read_to_string(lab.dir.join("serve.log")).unwrap().contains("sesame"));
 }
 
+/// The page asks which systems there are as soon as somebody wants a container, and that server may be slow.
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
+fn asking_for_the_systems_takes_no_turn_from_a_download() {
+    let mut lab = Lab::new();
+    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(lab.dir.join("systems"), slow.local_addr().unwrap().to_string()).unwrap();
+    lab.again(200);
+    let name = lab.shop.image("other", &[Layer::new().file("a", 0o644, b"a").done()], json!({ "Cmd": ["/x"] }));
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| lab.ask::<Vec<System>>(&Ask::Systems {}));
+        // It has asked, and nobody answers it yet.
+        let (open, _) = slow.accept().unwrap();
+        lab.pull(&name).unwrap();
+        assert!(!asked.is_finished(), "it went on waiting meanwhile");
+        drop(open);
+        drop(slow);
+        println!("the systems, from a server that hangs up: {:?}", asked.join().unwrap().unwrap_err());
+    });
+}
+
+#[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn nat_reaches_out_and_only_what_is_published_gets_in() {
-    if !wanted() { return }
     let lab = Lab::new();
     let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let (near, far) = (free(), free());
@@ -942,9 +1153,26 @@ fn nat_reaches_out_and_only_what_is_published_gets_in() {
     println!("out to the internet: {}", lab.sh(other, "wget -q -T 5 -O /dev/null http://deb.debian.org/ && echo yes").replace('\n', " "));
 }
 
+/// One that was restored while its original may still be on another node.
 #[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
+fn one_that_is_apart_starts_without_its_networks() {
+    let lab = Lab::new();
+    let mut s = lab.settings("apart");
+    s.command = vec!["/bin/sh".into(), "-c".into(), "for c in /sys/class/net/*; do echo card ${c##*/}; done; echo ready; sleep 1000".into()];
+    s.networks = serde_json::from_value(json!([{ "mode": "named", "network": "red", "address": "192.0.2.9" }, { "mode": "nat", "ports": [] }])).unwrap();
+    let id = lab.create(s);
+    // Without saying so, a card that is missing is a fault.
+    assert!(lab.start(id).unwrap_err().message.contains("no card for the network red"));
+    lab.ask::<()>(&Ask::Start { id, wires: vec![], apart: true }).unwrap();
+    until("its cards", || lab.log(id).contains("ready"));
+    let log = lab.log(id);
+    assert!(log.contains("card eth1") && !log.contains("card eth0"), "only the one of NAT, with its own name: {log}");
+}
+
+#[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
 fn volumes_snapshots_copies_and_backups() {
-    if !wanted() { return }
     let mut lab = Lab::new();
     lab.ask::<()>(&Ask::VolumeCreate { name: "facts".into(), size_gib: 1 }).unwrap();
     let mut s = lab.settings("db");
@@ -952,7 +1180,16 @@ fn volumes_snapshots_copies_and_backups() {
     s.env = serde_json::from_value(json!([{ "name": "KEY", "value": "hush", "secret": true }])).unwrap();
     let id = lab.create(s.clone());
     lab.start(id).unwrap();
+    // A database does not begin in a folder that has something.
+    assert_eq!(lab.works(id, "ls -A /data"), "");
     lab.works(id, "echo keep > /data/a; echo one > /root/x; sync");
+    // What it takes inside is told of each one.
+    let room = |lab: &Lab| lab.usage(id).volumes.unwrap()["facts"];
+    let before = room(&lab);
+    lab.works(id, "head -c 50000000 /dev/zero > /data/big; sync");
+    let after = room(&lab);
+    assert!(before.1 > 500 << 20 && after.1 == before.1 && (40 << 20..60 << 20).contains(&(after.0 - before.0)), "{before:?} {after:?}");
+    lab.works(id, "rm /data/big; sync");
     // One has it, and only one.
     let mut o = lab.settings("thief");
     o.mounts = s.mounts.clone();
@@ -1037,9 +1274,157 @@ fn volumes_snapshots_copies_and_backups() {
     println!("not a disk: {}", lab.ask::<u32>(&Ask::RestoreEnd { id: bad, good: true }).unwrap_err());
 }
 
+/// Without copying anything and without its container noticing, and wherever it is cut.
 #[test]
-fn a_full_drive_makes_them_wait_and_breaks_nothing() {
+#[ignore = "needs root and real containers: tests/real.sh"]
+fn a_volume_grows_while_it_is_written() {
+    let mut lab = Lab::new();
+    lab.ask::<()>(&Ask::VolumeCreate { name: "facts".into(), size_gib: 1 }).unwrap();
+    let mut s = lab.settings("db");
+    s.mounts = vec![Mount { volume: "facts".into(), path: "/data".into(), read_only: false }];
+    let id = lab.create(s);
+    lab.start(id).unwrap();
+    let pid = pid_of(&lab.run, id, "made.json");
+    let to = |size_gib| Ask::VolumeGrow { name: "facts".into(), size_gib };
+    let file = lab.dir.join("data/volumes/facts/disk.img");
+    let said = |lab: &Lab| lab.ask::<Vec<Volume>>(&Ask::Volumes {}).unwrap().iter().find(|v| v.name == "facts").unwrap().size_gib;
+    // The size that it says, the one of its file and the one that the container sees are the same.
+    let agreed = |lab: &Lab| {
+        let gib = said(lab);
+        let sees = lab.usage(id).volumes.unwrap()["facts"].1;
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), gib << 30);
+        assert!((gib << 30) / 20 * 19 < sees && sees <= gib << 30, "it says {gib} GiB and the container sees {} MiB", sees >> 20);
+        gib
+    };
+
+    // Until it is full, and something goes on trying to write.
+    lab.works(id, "echo keep > /data/a; sync");
+    lab.fill(id, "/data");
+    lab.sh(id, "(while :; do echo x >> /data/n; sleep 0.05; done) 2>/dev/null & sleep 1");
+    let since = Instant::now();
+    lab.ask::<()>(&to(2)).unwrap();
+    println!("grown while it was full in {:?}", since.elapsed());
+    assert_eq!(agreed(&lab), 2);
+    lab.works(id, "dd if=/dev/zero of=/data/more bs=1M count=300 && sync && echo more > /data/b && test -s /data/b");
+    until("what could not write goes on", || lab.sh(id, "test -s /data/n").contains("END=0"));
+    assert_eq!((lab.works(id, "cat /data/a"), pid_of(&lab.run, id, "made.json")), ("keep".into(), pid));
+    lab.works(id, "rm -f /data/big /data/rest /data/more; sync");
+
+    // Never smaller, nor in the middle of a backup, which has the new size.
+    for size in [1, 2] {
+        println!("not smaller: {}", lab.ask::<()>(&to(size)).unwrap_err());
+    }
+    assert!(lab.ask::<()>(&to(16385)).is_err());
+    let a: Aside = lab.ask(&Ask::BackupBegin { id }).unwrap();
+    assert_eq!(a.sizes[1], 2 << 30);
+    println!("not now: {}", lab.ask::<()>(&to(3)).unwrap_err());
+    assert!(lab.ask::<bool>(&Ask::BackupEnd { id }).unwrap());
+
+    // Killed at many points, with the container running and then stopped.
+    let since = Instant::now();
+    lab.ask::<()>(&to(3)).unwrap();
+    let whole = since.elapsed().as_millis() as u64;
+    let (mut grown, mut same) = (0, 0);
+    let mut cut = |lab: &mut Lab, ms: u64| {
+        let (had, socket) = (said(lab), lab.run.join("vm.sock"));
+        let ask = to(had + 1);
+        let t = std::thread::spawn(move || client::ask::<()>(&socket, &ask, Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(ms));
+        lab.die();
+        let done = t.join().unwrap().is_ok();
+        lab.again(200);
+        let now = said(lab);
+        assert!(now == had + 1 || now == had && !done, "from {had} to {now} GiB, and it said {done}");
+        assert_eq!(std::fs::metadata(lab.dir.join("data/volumes/facts/disk.img")).unwrap().len(), now << 30);
+        if now == had { same += 1 } else { grown += 1 }
+    };
+    for n in 0..=10 {
+        cut(&mut lab, 1 + whole * n / 10);
+        agreed(&lab);
+        assert_eq!(lab.works(id, "echo ok > /data/ok && sync && cat /data/ok /data/a"), "ok\nkeep");
+        assert_eq!((lab.look(id).state, pid_of(&lab.run, id, "made.json")), (State::Running, pid));
+    }
+    lab.stop(id).unwrap();
+    for n in 0..=4 {
+        cut(&mut lab, 1 + whole * n / 2);
+    }
+    println!("killed 16 times while it grew, which takes {whole} ms: {grown} had grown, {same} had not");
+    // As a power cut leaves it: only the file is longer, and then only what is said of it is old.
+    let had = said(&lab);
+    lab.die();
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len((had + 1) << 30).unwrap();
+    lab.again(200);
+    assert_eq!((said(&lab), std::fs::metadata(&file).unwrap().len()), (had, had << 30));
+    lab.ask::<()>(&to(had + 1)).unwrap();
+    lab.die();
+    let about = lab.dir.join("data/volumes/facts/volume.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&about).unwrap()).unwrap();
+    v["size_gib"] = json!(had);
+    std::fs::write(&about, v.to_string()).unwrap();
+    lab.again(200);
+    assert_eq!(said(&lab), had + 1);
+    // Nothing of it is damaged, and it is not open.
+    assert!(!out("dmsetup", &["ls"]).contains("facts"));
+    let check = Command::new("e2fsck").arg("-fn").arg(&file).output().unwrap();
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stdout));
+    lab.start(id).unwrap();
+    assert_eq!((agreed(&lab), lab.works(id, "cat /data/a")), (had + 1, "keep".into()));
+
+    // One that nobody has.
+    lab.ask::<()>(&Ask::VolumeCreate { name: "idle".into(), size_gib: 1 }).unwrap();
+    lab.ask::<()>(&Ask::VolumeGrow { name: "idle".into(), size_gib: 2 }).unwrap();
+    lab.ask::<()>(&Ask::VolumeDelete { name: "idle".into() }).unwrap();
+    assert!(lab.ask::<()>(&Ask::VolumeGrow { name: "idle".into(), size_gib: 3 }).is_err());
+}
+
+/// A tool of the module goes on when the module dies, and may leave a device waiting after the next one looked at it.
+#[test]
+fn a_tool_that_outlives_the_module_holds_nobody_back() {
     if !wanted() { return }
+    let mut lab = Lab::new();
+    lab.ask::<()>(&Ask::VolumeCreate { name: "facts".into(), size_gib: 1 }).unwrap();
+    let mut s = lab.settings("db");
+    s.mounts = vec![Mount { volume: "facts".into(), path: "/data".into(), read_only: false }];
+    let id = lab.create(s);
+    lab.start(id).unwrap();
+    let file = lab.dir.join("data/volumes/facts/disk.img");
+    // For less and for more than the module waits for it, and with a volume or with the disk of a container.
+    for (secs, lock, name) in [(1, lab.run.join("devices.lock"), format!("obt-{id}")), (1, file.clone(), "obt-v-facts".into()), (9, file.clone(), "obt-v-facts".into())] {
+        lab.die();
+        let f = std::fs::File::open(&lock).unwrap();
+        rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        let device = name.clone();
+        let tool = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            assert!(Command::new("dmsetup").args(["suspend", &device]).status().unwrap().success());
+            drop(f);
+        });
+        let since = Instant::now();
+        lab.again(200);
+        println!("the module answers after {:?}, with {name} held for {secs} s", since.elapsed());
+        assert!(since.elapsed() < Duration::from_secs(15));
+        tool.join().unwrap();
+        until("nobody is held back", || out("dmsetup", &["info", "-c", "--noheadings", "-o", "suspended", &name]).trim() == "Active");
+        assert_eq!(lab.works(id, "echo ok > /data/z && echo ok > /z && sync && cat /data/z"), "ok");
+    }
+    // The module and the container die at once, and the volume was left waiting.
+    let pid = pid_of(&lab.run, id, "made.json");
+    lab.die();
+    assert!(Command::new("dmsetup").args(["suspend", "obt-v-facts"]).status().unwrap().success());
+    assert!(Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap().success());
+    let since = Instant::now();
+    lab.again(200);
+    println!("the module answers after {:?}, with a volume that was left waiting", since.elapsed());
+    assert!(since.elapsed() < Duration::from_secs(15));
+    until("it is closed", || !out("dmsetup", &["ls"]).contains("facts"));
+    lab.ask::<()>(&Ask::VolumeGrow { name: "facts".into(), size_gib: 2 }).unwrap();
+    lab.start(id).unwrap();
+    assert_eq!(lab.works(id, "cat /data/z"), "ok");
+}
+
+#[test]
+#[ignore = "needs root and real containers: tests/real.sh"]
+fn a_full_drive_makes_them_wait_and_breaks_nothing() {
     let mut lab = Lab::new();
     let id = lab.started("writer");
     let free = |lab: &Lab| lab.ask::<Status>(&Ask::Status {}).unwrap().free >> 20;

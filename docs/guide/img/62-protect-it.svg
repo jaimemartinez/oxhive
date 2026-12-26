@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 428" width="720" height="428" role="img" aria-labelledby="title desc">
+<title id="title">Is it worth protecting this machine</title>
+<desc id="desc">If it is the program and not the machine that must not stop, look for one that works in several machines. If you prefer it to go on when its node is cut off, do not protect it. If its disks are not where other nodes see them, move them first. If all is yes, protect it.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="427" rx="8"/>
+<rect class="plain" x="24" y="24" width="296" height="68" rx="8"/>
+<text class="b" x="40" y="53">Is it enough that it comes</text>
+<text class="b" x="40" y="73">back in a minute or two?</text>
+<path class="go" d="M320 58h74" marker-end="url(#tip)"/>
+<text class="mid" x="356" y="49">No</text>
+<rect class="run" x="396" y="24" width="300" height="68" rx="8"/>
+<text class="b" x="412" y="53">Look at the program</text>
+<text class="soft" x="412" y="73">One that runs in two machines</text>
+<path class="go" d="M172 92v34" marker-end="url(#tip)"/>
+<text x="184" y="115">Yes</text>
+<rect class="plain" x="24" y="128" width="296" height="68" rx="8"/>
+<text class="b" x="40" y="157">May it stop if its node</text>
+<text class="b" x="40" y="177">is cut off from the rest?</text>
+<path class="go" d="M320 162h74" marker-end="url(#tip)"/>
+<text class="mid" x="356" y="153">No</text>
+<rect class="plain" x="396" y="128" width="300" height="68" rx="8"/>
+<text class="b" x="412" y="157">Do not protect it</text>
+<text class="soft" x="412" y="177">It goes on where it is</text>
+<path class="go" d="M172 196v34" marker-end="url(#tip)"/>
+<text x="184" y="219">Yes</text>
+<rect class="plain" x="24" y="232" width="296" height="68" rx="8"/>
+<text class="b" x="40" y="261">Are its disks where other</text>
+<text class="b" x="40" y="281">nodes see them?</text>
+<path class="go" d="M320 266h74" marker-end="url(#tip)"/>
+<text class="mid" x="356" y="257">No</text>
+<rect class="keep" x="396" y="232" width="300" height="68" rx="8"/>
+<text class="b" x="412" y="261">Move them first</text>
+<text class="soft" x="412" y="281">To a location that they share</text>
+<path class="go" d="M172 300v70h222" marker-end="url(#tip)"/>
+<text x="184" y="323">Yes</text>
+<rect class="run" x="396" y="336" width="300" height="68" rx="8"/>
+<text class="b" x="412" y="365">Protect it</text>
+<text class="soft" x="412" y="385">And try it one quiet day</text>
+</svg>

@@ -4,11 +4,11 @@ use super::*;
 use oxhive_vm::access::{CATALOGUE, Of};
 
 impl Server {
-    async fn grants(&self, name: &str, grants: Value) -> (StatusCode, Value) {
+    pub(super) async fn grants(&self, name: &str, grants: Value) -> (StatusCode, Value) {
         self.call(&self.admin, "PUT", &format!("/access/people/{name}"), Some(json!({ "grants": grants }))).await
     }
 
-    async fn role(&self, name: &str, permissions: Value) -> u16 {
+    pub(super) async fn role(&self, name: &str, permissions: Value) -> u16 {
         self.status(&self.admin, "PUT", &format!("/access/roles/{name}"), Some(json!({ "permissions": permissions }))).await
     }
 
@@ -17,7 +17,7 @@ impl Server {
     }
 
     /// Changes something of the settings of a machine, as `who`.
-    async fn set(&self, who: &str, vm: u32, change: Value) -> (StatusCode, Value) {
+    pub(super) async fn set(&self, who: &str, vm: u32, change: Value) -> (StatusCode, Value) {
         let mut s = self.get(&self.admin, &format!("/vms/{vm}")).await["settings"].clone();
         s.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
         let (status, body) = self.call(who, "PUT", &format!("/vms/{vm}"), Some(s)).await;
@@ -29,12 +29,12 @@ impl Server {
         (status, body)
     }
 
-    async fn sees(&self, who: &str) -> Vec<u64> {
+    pub(super) async fn sees(&self, who: &str) -> Vec<u64> {
         self.get(who, "/vms").await.as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect()
     }
 }
 
-fn on_tag(role: &str, tag: &str) -> Value {
+pub(super) fn on_tag(role: &str, tag: &str) -> Value {
     json!({ "role": role, "on": { "kind": "tag", "tag": tag } })
 }
 
@@ -73,6 +73,9 @@ async fn a_tag_gives_access_only_when_whoever_decides_puts_it() {
     assert_eq!(s.status(&s.admin, "POST", "/access/tags", accept("other", json!([]))).await, 404);
     assert_eq!(s.status(&s.admin, "POST", "/access/tags", accept("web", json!([101]))).await, 204);
     assert_eq!(s.sees(&ana).await, [100, 101]);
+    let whose = s.get(&s.admin, "/access").await["tags"][0]["accepted"].clone();
+    assert_eq!((&whose[0]["machine"], &whose[1]["machine"], &whose[1]["by"]), (&json!(100), &json!(101), &whose[0]["by"]), "{whose}");
+    assert!(whose[1]["node"].is_string() && !whose[1]["by"].as_str().unwrap().is_empty());
     // Taken away by anybody who may change it, at once, and putting it back is not enough.
     s.set(&bob, 101, json!({ "tags": [] })).await;
     assert_eq!(s.sees(&ana).await, [100]);
@@ -90,6 +93,191 @@ async fn a_tag_gives_access_only_when_whoever_decides_puts_it() {
     let (app, ..) = open(&s.data);
     let cookie = send(&app, 1, "", "POST", "/login", Some(json!({ "user": "ana", "password": PASSWORD }))).await.2;
     assert_eq!(send(&app, 1, &cookie, "GET", "/vms", None).await.1, json!([]));
+}
+
+/// By the access of the user, by a role over some machines, by that of a group and by a token.
+#[tokio::test]
+async fn access_to_some_machines_ends_with_each_one_and_does_not_come_back_with_its_number() {
+    let s = Server::new().await;
+    let marta = s.user("marta", "operator", json!([100, 101])).await;
+    let (role, member) = (s.user("eva", "viewer", json!([])).await, s.user("bob", "viewer", json!([])).await);
+    assert_eq!(s.grants("eva", json!([over("operator", json!([100, 101]))])).await.0, 204);
+    assert_eq!(s.group("ops", json!(["bob"]), json!([over("operator", json!([100, 101]))])).await, 204);
+    let token = async |who: &str, password: &str, name: &str| s.token(who, password, name, "operator", json!([100, 101])).await.1["token"].as_str().unwrap().to_string();
+    // Those of whoever may see everything too: only the list of the token keeps the new one out.
+    let (few, all) = (token(&marta, PASSWORD, "hers").await, token(&s.admin, &s.admin_password, "of-admin").await);
+    let ways = [&marta, &role, &member, &few, &all];
+    let see = async |list: &[u64], when: &str| {
+        for (i, who) in ways.iter().enumerate() {
+            assert_eq!(s.sees(who).await, list, "{when}: {i}");
+            assert_eq!(s.status(who, "GET", "/vms/101", None).await, if list.contains(&101) { 200 } else { 404 }, "{when}: {i}");
+        }
+    };
+    see(&[100, 101], "given").await;
+    s.done(&s.admin, "POST", "/vms/101/backups", None).await;
+    let backup = s.get(&s.admin, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
+
+    s.done(&s.admin, "DELETE", "/vms/101", None).await;
+    see(&[100], "deleted").await;
+    let settings = json!({ "name": "next", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } });
+    s.done(&s.admin, "POST", "/vms", Some(json!({ "id": 101, "settings": settings }))).await;
+    see(&[100], "a new one with its number").await;
+    s.done(&s.admin, "DELETE", "/vms/101", None).await;
+    // Oxhive does not give it back either: whoever restores it decides again who has it.
+    s.done(&s.admin, "POST", &format!("/backups/{backup}/restore"), Some(json!({ "id": 101 }))).await;
+    assert_eq!(s.get(&s.admin, "/vms/101").await["settings"]["name"], "secret");
+    see(&[100], "the same one, restored with its number").await;
+
+    // After a restart, with what is written.
+    let (app, ..) = open(&s.data);
+    for who in ["marta", "eva", "bob"] {
+        let cookie = send(&app, 3, "", "POST", "/login", Some(json!({ "user": who, "password": PASSWORD }))).await.2;
+        let seen = send(&app, 3, &cookie, "GET", "/vms", None).await.1;
+        assert_eq!(seen.as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>(), [100], "{who}");
+    }
+    for token in [&few, &all] {
+        assert_eq!(send(&app, 3, token, "GET", "/vms/101", None).await.0, 404);
+    }
+}
+
+/// Somebody with access to machine 101 in each of the ways: the user, a role, a group, a tag and two tokens.
+async fn with_all_ways(s: &Server) -> [String; 2] {
+    let marta = s.user("marta", "operator", json!([100, 101])).await;
+    for name in ["eva", "bob", "tom"] {
+        s.user(name, "viewer", json!([])).await;
+    }
+    assert_eq!(s.grants("eva", json!([over("operator", json!([100, 101]))])).await.0, 204);
+    assert_eq!(s.group("ops", json!(["bob"]), json!([over("operator", json!([100, 101]))])).await, 204);
+    assert_eq!(s.group("web", json!(["tom"]), json!([on_tag("operator", "web")])).await, 204);
+    for id in [100, 101] {
+        assert_eq!(s.set(&s.admin, id, json!({ "tags": ["web"] })).await.0, 202);
+    }
+    let token = async |who: &str, password: &str| s.token(who, password, "one", "operator", json!([100, 101])).await.1["token"].as_str().unwrap().to_string();
+    [token(&marta, PASSWORD).await, token(&s.admin, &s.admin_password).await]
+}
+
+/// What each way sees, as after signing in again.
+async fn by_each_way(app: &Router, tokens: &[String; 2], list: &[u64], when: &str) {
+    let mut ways = tokens.to_vec();
+    for name in ["marta", "eva", "bob", "tom"] {
+        ways.push(send(app, 3, "", "POST", "/login", Some(json!({ "user": name, "password": PASSWORD }))).await.2);
+    }
+    for (i, who) in ways.iter().enumerate() {
+        let seen = send(app, 3, who, "GET", "/vms", None).await.1;
+        assert_eq!(seen.as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>(), list, "{when}: {i}");
+        assert_eq!(send(app, 3, who, "GET", "/vms/101", None).await.0 == 200, list.contains(&101), "{when}: {i}");
+    }
+}
+
+impl Server {
+    /// Another server over the same data, with the administrator inside.
+    async fn again(&mut self) {
+        (self.app, self.manager, _) = open(&self.data);
+        self.admin = self.login("admin", &self.admin_password).await;
+    }
+
+    /// How a task ends.
+    async fn ends(&self, path: &str, body: Value) -> Value {
+        let (status, body) = self.call(&self.admin, "POST", path, Some(body)).await;
+        assert_eq!(status, 202, "{path}: {body}");
+        loop {
+            let t = self.get(&self.admin, &format!("/tasks/{}", body["task"])).await;
+            if t["state"] != "running" {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+}
+
+fn a_new_one() -> Value {
+    json!({ "id": 101, "settings": { "name": "next", "cores": 1, "memory_mib": 64, "network": { "mode": "none" }, "tags": ["web"] } })
+}
+
+#[tokio::test]
+async fn a_new_machine_starts_with_nobody_however_it_is_made() {
+    for how in ["create", "clone", "import", "restore"] {
+        let mut s = Server::new().await;
+        let tokens = with_all_ways(&s).await;
+        by_each_way(&s.app, &tokens, &[100, 101], how).await;
+        s.done(&s.admin, "POST", "/vms/101/backups", None).await;
+        let backup = s.get(&s.admin, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
+        std::fs::remove_dir_all(s.data.join("vms/101")).unwrap();
+        s.again().await;
+        let (path, body) = match how {
+            "create" => ("/vms".into(), a_new_one()),
+            "clone" => ("/vms/100/clone".into(), json!({ "name": "next", "id": 101 })),
+            "import" => {
+                std::fs::write(s.data.join("import/small.raw"), vec![1; 1 << 20]).unwrap();
+                ("/imports/small.raw".into(), json!({ "name": "next", "id": 101 }))
+            }
+            _ => (format!("/backups/{backup}/restore"), json!({ "id": 101 })),
+        };
+        s.done(&s.admin, "POST", &path, Some(body)).await;
+        assert_eq!(s.status(&s.admin, "GET", "/vms/101", None).await, 200);
+        by_each_way(&s.app, &tokens, &[100], how).await;
+        s.again().await;
+        by_each_way(&s.app, &tokens, &[100], &format!("{how}, after a restart")).await;
+        // It is written down, with who had it.
+        let log = s.get(&s.admin, "/audit?vm=101").await.to_string();
+        assert!(["marta", "eva"].iter().all(|n| log.contains(n)), "{how}: {log}");
+        // Whoever is given it now has it.
+        assert_eq!(s.status(&s.admin, "PUT", "/users/marta", change("operator", json!([101]), false)).await, 204);
+        let marta = s.login("marta", PASSWORD).await;
+        assert_eq!(s.sees(&marta).await, [101]);
+    }
+}
+
+#[tokio::test]
+async fn without_an_empty_start_there_is_no_new_machine() {
+    let mut s = Server::new().await;
+    let tokens = with_all_ways(&s).await;
+    std::fs::remove_dir_all(s.data.join("vms/101")).unwrap();
+    s.again().await;
+    // The file of the users cannot be written.
+    let (file, kept) = (s.data.join("users.json"), s.data.join("kept.json"));
+    std::fs::rename(&file, &kept).unwrap();
+    std::fs::create_dir_all(file.join("x")).unwrap();
+    for (path, body) in [("/vms", a_new_one()), ("/vms/100/clone", json!({ "name": "next", "id": 101 }))] {
+        let t = s.ends(path, body).await;
+        assert_eq!(t["state"], "error", "{path}: {t}");
+        assert_eq!(s.status(&s.admin, "GET", "/vms/101", None).await, 404, "{path}");
+        let left: Vec<_> = std::fs::read_dir(s.data.join("vms")).unwrap().map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(left, ["100"], "{path}");
+    }
+    std::fs::remove_dir_all(&file).unwrap();
+    std::fs::rename(&kept, &file).unwrap();
+    s.done(&s.admin, "POST", "/vms", Some(a_new_one())).await;
+    by_each_way(&s.app, &tokens, &[100], "once it can be written").await;
+}
+
+/// A drive that is late, and a backup put back over its machine.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_machine_that_was_always_this_one_keeps_its_people() {
+    let mut s = Server::new().await;
+    let tokens = with_all_ways(&s).await;
+    s.done(&s.admin, "POST", "/vms/101/backups", None).await;
+    let backup = s.get(&s.admin, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
+    s.done(&s.admin, "POST", &format!("/backups/{backup}/put-back"), Some(json!({}))).await;
+    by_each_way(&s.app, &tokens, &[100, 101], "with its backup over it").await;
+
+    let (dir, drive, away) = (s.data.join("vms/101"), s.data.join("drive"), s.data.join("away"));
+    std::fs::rename(&dir, &drive).unwrap();
+    std::os::unix::fs::symlink(&drive, &dir).unwrap();
+    std::fs::rename(&drive, &away).unwrap();
+    s.again().await;
+    by_each_way(&s.app, &tokens, &[100], "with its drive away").await;
+    // Its number is kept, asked for or not.
+    let t = s.ends("/vms", a_new_one()).await;
+    assert!(t["state"] == "error" && t["message"].as_str().unwrap().contains("already in use"), "{t}");
+    let mut other = a_new_one();
+    (other["id"], other["settings"]["tags"]) = (Value::Null, json!([]));
+    s.done(&s.admin, "POST", "/vms", Some(other)).await;
+    assert_eq!(s.sees(&s.admin).await, [100, 102]);
+    std::fs::rename(&away, &drive).unwrap();
+    s.again().await;
+    by_each_way(&s.app, &tokens, &[100, 101], "with its drive back").await;
 }
 
 /// Two people changing the tags of a machine at the same time never leave access without the tag.
@@ -352,19 +540,19 @@ async fn a_newer_permission_is_not_in_the_file_that_an_earlier_version_reads() {
 }
 
 impl Server {
-    async fn limits(&self, tag: &str, machines: Value, cores: Value, memory_mib: Value, disk_gib: Value) -> u16 {
+    pub(super) async fn limits(&self, tag: &str, machines: Value, cores: Value, memory_mib: Value, disk_gib: Value) -> u16 {
         let limits = json!({ "machines": machines, "cores": cores, "memory_mib": memory_mib, "disk_gib": disk_gib });
         self.status(&self.admin, "PUT", &format!("/projects/{tag}"), Some(json!({ "limits": limits }))).await
     }
 
     /// Waits for everything that was accepted.
-    async fn settled(&self) {
+    pub(super) async fn settled(&self) {
         while self.get(&self.admin, "/tasks").await.as_array().unwrap().iter().any(|t| t["state"] == "running") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
-    async fn used(&self, tag: &str) -> Value {
+    pub(super) async fn used(&self, tag: &str) -> Value {
         let all = self.get(&self.admin, "/projects").await;
         all.as_array().unwrap().iter().find(|p| p["tag"] == tag).unwrap()["used"].clone()
     }
@@ -426,7 +614,7 @@ async fn somebody_creates_machines_only_inside_their_project() {
         assert_eq!(s.status(&ana, method, "/projects/lab", body).await, 403);
     }
     // Importing, copying and restoring go on taking the whole node.
-    for path in ["/imports/x".into(), format!("/vms/{}/clone", mine[0]), "/backups/x/restore".into()] {
+    for path in ["/imports/x".into(), format!("/vms/{}/clone", mine[0]), format!("/vms/{}/copies", mine[0]), "/backups/x/restore".into()] {
         assert_eq!(s.status(&ana, "POST", &path, Some(json!({ "name": "x" }))).await, 403, "{path}");
     }
     // A token of some machines makes no others; one of everything is more than she has.
@@ -634,6 +822,39 @@ async fn what_a_machine_gets_of_the_node_is_not_up_to_whoever_has_only_that_one(
     assert!(now().await.get("resources").is_none());
 }
 
+#[tokio::test]
+async fn a_copy_is_no_way_to_get_what_only_others_may_give() {
+    let s = Server::new().await;
+    s.role("copier", json!(["vm-view", "vm-clone", "vm-restore"])).await;
+    let ana = s.user("ana", "viewer", json!([])).await;
+    s.grants("ana", json!([{ "role": "copier", "on": { "kind": "all" } }])).await;
+    let all = json!({ "importance": "critical", "cpu_share": 900, "cpu_limit": 50, "disk_limit": 5 });
+    assert_eq!(s.set(&s.admin, 100, json!({ "resources": all })).await.0, 202);
+    s.settled().await;
+    s.done(&s.admin, "POST", "/vms/100/backups", None).await;
+    let backup = s.get(&s.admin, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
+    let less = json!({ "importance": "normal", "cpu_limit": 50, "disk_limit": 5 });
+    // The number of the new one, and what the answer says of it.
+    let make = async |who: &str, path: &str, id: u32| {
+        s.done(who, "POST", path, Some(if path.contains("clone") { json!({ "name": format!("c{id}"), "id": id }) } else { json!({ "id": id, "new_address": true }) })).await;
+        let said = s.get(who, "/tasks").await[0]["message"].clone();
+        (s.get(&s.admin, &format!("/vms/{id}")).await["settings"]["resources"].clone(), said)
+    };
+    for (i, path) in ["/vms/100/clone".to_string(), format!("/backups/{backup}/restore")].iter().enumerate() {
+        let id = 200 + 10 * i as u32;
+        let (has, said) = make(&ana, path, id).await;
+        assert_eq!(has, less, "{path}");
+        assert!(said.as_str().is_some_and(|t| t.contains("normal importance") && t.contains(&id.to_string())), "{path}: {said}");
+        assert_eq!(make(&s.admin, path, id + 1).await, (all.clone(), json!(null)), "{path}");
+    }
+    assert_eq!(s.get(&s.admin, "/vms/100").await["settings"]["resources"], all, "the original goes on as it was");
+    // What gives it less than a normal machine is no favour.
+    let few = json!({ "importance": "background", "cpu_limit": 20 });
+    assert_eq!(s.set(&s.admin, 100, json!({ "resources": few })).await.0, 202);
+    s.settled().await;
+    assert_eq!(make(&ana, "/vms/100/clone", 230).await, (few, json!(null)));
+}
+
 /// Each way there is to get a card, for somebody who has everything over a project and nothing else.
 #[tokio::test]
 async fn a_project_does_not_give_cards_without_protection() {
@@ -669,7 +890,7 @@ async fn a_project_does_not_give_cards_without_protection() {
     let b = s.get(&ana, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
     let boxed = json!({ "image": "x", "settings": { "name": "c", "cpu": 100, "memory_mib": 64, "disk_gib": 1, "networks": named(json!({ "address": "192.0.2.9" })) } });
     for (path, body) in [
-        (format!("/vms/{id}/clone"), json!({ "name": "x" })), (format!("/vms/{id}/clone"), json!({ "name": "x", "linked": true })), ("/imports/x.ova".into(), json!({})),
+        (format!("/vms/{id}/clone"), json!({ "name": "x" })), (format!("/vms/{id}/clone"), json!({ "name": "x", "linked": true })), (format!("/vms/{id}/copies"), json!({ "name": "x" })), ("/imports/x.ova".into(), json!({})),
         (format!("/backups/{b}/restore"), json!({})), (format!("/backups/{b}/run"), json!({ "isolated": true })), (format!("/backups/copy/{b}/restore"), json!({})), (format!("/backups/{b}/trial"), json!({})),
         (format!("/vms/{id}/migrate"), json!({})), ("/containers".into(), boxed),
     ] {

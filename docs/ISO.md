@@ -271,6 +271,22 @@ The image installs, starts and works in test machines, with UEFI, Secure Boot an
 | The questions [for a lawyer](#for-a-lawyer) | A lawyer |
 | Whoever reports a security problem needs an address, and somebody has to make a new image when the system has serious corrections: the one of a fixed day gets old | The owner |
 
+### The trials that a change does not wait for
+
+`ci` runs with each change. These five take long or need something of their own, so they run once a week, and by hand. **No image and no
+package is given out until the five have passed on the very commit that it is made from**, as well as `ci` and `iso`:
+
+| Workflow | What it tries |
+| --- | --- |
+| `asked` | Drives that fill up, a real TPM, what needs root, long histories of the shared storage, and going back to a version of before |
+| `every` | Moves of machines cut at every point, and not only at the main ones |
+| `far-page` | The second copy in S3-compatible storage, from the page and against a server that is not ours |
+| `containers` | Real containers with images from the internet, and the three programs together |
+| `pools` | Disks on real pools of LVM and ZFS, also full ones |
+
+They are started with `gh workflow run NAME --ref BRANCH`, and `gh run list --commit COMMIT` says how each one ended. One that is red, or that
+did not run on that commit, stops it: what passed on the commit before says nothing of this one.
+
 ## For a lawyer
 
 Nobody with that knowledge has looked at any of this. What has to be asked before an image is given out, in the words of the licences (text of Debian for version 20250410-2):

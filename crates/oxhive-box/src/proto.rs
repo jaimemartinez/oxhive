@@ -37,8 +37,8 @@ pub enum Ask {
     Create { settings: Settings, image: String },
     Update { id: u32, settings: Settings },
     Delete { id: u32 },
-    /// `wires` are the cards on networks of `oxhive-net`, already made by it.
-    Start { id: u32, #[serde(default)] wires: Vec<Wire> },
+    /// `wires` are the cards on networks of `oxhive-net`, already made by it. With `apart` it has none of them, and starts all the same.
+    Start { id: u32, #[serde(default)] wires: Vec<Wire>, #[serde(default)] apart: bool },
     /// Asks it to end, and ends it by force after `seconds`.
     Stop { id: u32, seconds: u32 },
     Logs { id: u32, #[serde(default)] after: Option<u64> },
@@ -62,6 +62,8 @@ pub enum Ask {
 
     Volumes {},
     VolumeCreate { name: String, size_gib: u64 },
+    /// Also while its container runs. Never smaller.
+    VolumeGrow { name: String, size_gib: u64 },
     VolumeDelete { name: String },
 
     Snapshot { id: u32, name: String },
@@ -345,6 +347,26 @@ pub struct View {
     pub missing: Vec<String>,
     /// Changes that wait for the next start.
     pub pending: bool,
+    /// Hundredths of a processor and MiB of memory that it has while it runs, which may not be yet those
+    /// of its settings. An older module does not say it.
+    #[serde(default)]
+    pub has: Option<(u32, u64)>,
+    /// The process that stays with it ended alone since it started. How the container ends will not be known, because
+    /// only that one could know it.
+    #[serde(default)]
+    pub replaced: Option<Replaced>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Replaced {
+    /// When it was noticed the last time, in Unix seconds.
+    pub at: u64,
+    /// The console of a system could not be taken again: what it says there is lost until it starts again.
+    #[serde(default)]
+    pub console_lost: bool,
+    /// Why there is no other in its place yet. Meanwhile nobody keeps what the container writes, and one that writes much waits.
+    #[serde(default)]
+    pub missing: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -363,6 +385,13 @@ pub struct Usage {
     pub sent: u64,
     /// Used and size of its disk, as it sees it.
     pub disk: (u64, u64),
+    /// The same of each of its volumes. An older module does not measure them, which is not that they are empty.
+    #[serde(default)]
+    pub volumes: Option<BTreeMap<String, (u64, u64)>>,
+    /// How many of its programs the kernel has ended for lack of memory since it started, whether or not it
+    /// goes on without them. An older module does not say it.
+    #[serde(default)]
+    pub short: Option<u64>,
 }
 
 pub type Uses = BTreeMap<u32, Usage>;

@@ -6,7 +6,7 @@
 
 use crate::block;
 use crate::proto::{Fault, Found, Result, Secret, What, Why};
-use rustix::fd::{AsFd, BorrowedFd};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags, fsconfig_create, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, move_mount, open_tree, unmount};
@@ -34,7 +34,12 @@ pub enum Job {
 pub fn work() -> anyhow::Result<()> {
     let mut text = vec![];
     std::io::stdin().take(64 << 10).read_to_end(&mut text)?;
-    let done: Result<Option<Found>> = match serde_json::from_slice(&text)? {
+    let job: Job = serde_json::from_slice(&text)?;
+    // Only one of them ever needs it, and gives it up once it has.
+    if !matches!(job, Job::Unmount { force: false, .. }) {
+        give_up_users()?;
+    }
+    let done: Result<Option<Found>> = match job {
         Job::Mount { what, password, folder, uid, gid, node: _, erase, take } if what.is_blocks() => mount_blocks(&what, password.as_ref(), &folder, (uid, gid), erase, take).map(|()| None),
         Job::Mount { what, password, folder, uid, gid, node, .. } => mount(&what, password.as_ref(), &folder, uid, gid, &node).map(|()| None),
         Job::Unmount { what, folder, force } => match what.filter(What::is_blocks) {
@@ -257,6 +262,37 @@ fn leave(folder: &Path, force: bool) -> Result<()> {
     }
 }
 
+/// The service does not use the permission to be another user. It only has it to hand it over: what it starts cannot have more than it.
+pub fn lower() -> std::io::Result<()> {
+    without_users(false)
+}
+
+/// Nothing gives it back to this process. Nor to the programs that it runs, since its unit has NoNewPrivileges.
+fn give_up_users() -> std::io::Result<()> {
+    without_users(true)
+}
+
+fn without_users(for_ever: bool) -> std::io::Result<()> {
+    use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
+    let mut now = capabilities(None)?;
+    now.effective -= CapabilitySet::SETUID;
+    now.inheritable -= CapabilitySet::SETUID;
+    if for_ever {
+        now.permitted -= CapabilitySet::SETUID;
+    }
+    Ok(set_capabilities(None, now)?)
+}
+
+/// Does something as the user whose folder it is, and is root again.
+fn as_owner<T>(folder: &OwnedFd, f: impl FnOnce() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    use rustix::{process::Uid, thread::set_thread_res_uid};
+    let owner = Uid::from_raw(rustix::fs::fstat(folder)?.st_uid);
+    set_thread_res_uid(None, owner, None)?;
+    let r = f();
+    set_thread_res_uid(None, Uid::ROOT, None)?;
+    r
+}
+
 /// Everything is written first, and it leaves its folder only if nobody touched it since. The other way round, as the kernel does
 /// it, what was written last would wait for the server when the drive is no longer in its folder.
 fn leave_whole(folder: &Path) -> Result<()> {
@@ -267,7 +303,14 @@ fn leave_whole(folder: &Path) -> Result<()> {
     let wrong = |e: Errno| failed(format!("not everything could be written: {e}"));
     // Another way in, that is in no folder: to use the one of the folder would count as touching it.
     let aside = open_tree(rustix::fs::CWD, folder, OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC | OpenTreeFlags::AT_SYMLINK_NOFOLLOW).map_err(wrong)?;
-    let all = rustix::fs::openat(&aside, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(wrong)?;
+    let open = || rustix::fs::openat(&aside, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty());
+    let all = match open() {
+        // Its folder is only for the VM manager, and the root of this service may not pass over that. Nor may any root, for many servers.
+        Err(Errno::ACCESS) => as_owner(&aside, open),
+        r => r,
+    };
+    give_up_users().map_err(|e| failed(e.to_string()))?;
+    let all = all.map_err(wrong)?;
     // The first call only marks it, and says so with this error. Whoever opens something takes the mark away.
     let mut left = unmount(folder, UnmountFlags::EXPIRE | UnmountFlags::NOFOLLOW);
     for _ in 0..10 {

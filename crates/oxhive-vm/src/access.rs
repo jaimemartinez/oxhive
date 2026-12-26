@@ -41,6 +41,8 @@ pub enum Permission {
     VmStartAnyway,
     VmClone,
     VmExport,
+    VmAsk,
+    VmApprove,
     VmMigrate,
     VmPriority,
     FolderShare,
@@ -57,6 +59,8 @@ pub enum Permission {
     StorageManage,
     NetworksManage,
     AvailabilityManage,
+    TrafficCapture,
+    TrafficHistory,
     LogsView,
     AuditView,
 }
@@ -95,7 +99,7 @@ pub struct About {
 pub const CATALOGUE: &[About] = &[
     About { permission: VmView, of: Of::Machine, least: Viewer, text: "See machines, containers and their backups", routes: &[
         ("GET", "/node"), ("GET", "/history"), ("GET", "/metrics"), ("GET", "/vms"), ("GET", "/vms/{id}"), ("GET", "/vms/{id}/metrics"), ("GET", "/vms/{id}/links"),
-        ("GET", "/vms/{id}/snapshots"), ("GET", "/vms/{id}/snapshot-rule"), ("GET", "/vms/{id}/memory"), ("GET", "/snapshot-rule"), ("GET", "/backups"), ("GET", "/storage"), ("GET", "/networks"), ("GET", "/isos"), ("GET", "/containers"), ("GET", "/containers/{id}"), ("GET", "/containers/{id}/metrics"), ("GET", "/tasks"), ("GET", "/tasks/{id}"), ("GET", "/projects"),
+        ("GET", "/vms/{id}/snapshots"), ("GET", "/vms/{id}/snapshot-rule"), ("GET", "/vms/{id}/memory"), ("GET", "/snapshot-rule"), ("GET", "/backups"), ("GET", "/storage"), ("GET", "/networks"), ("GET", "/isos"), ("GET", "/containers"), ("GET", "/containers/{id}"), ("GET", "/containers/{id}/metrics"), ("GET", "/tasks"), ("GET", "/tasks/{id}"), ("GET", "/projects"), ("GET", "/actions"), ("GET", "/vms/{id}/actions"), ("GET", "/catalogue"), ("GET", "/requests"),
     ] },
     About { permission: VmConsole, of: Of::Machine, least: Operator, text: "Use the console, and read what containers write", routes: &[
         ("GET", "/vms/{id}/screen"), ("GET", "/vms/{id}/console"), ("GET", "/vms/{id}/serial"), ("POST", "/vms/{id}/input"), ("GET", "/backups/{backup}/trial/screen"), ("GET", "/containers/{id}/logs"),
@@ -106,7 +110,11 @@ pub const CATALOGUE: &[About] = &[
     About { permission: VmTerminal, of: Of::Machine, least: Operator, text: "Open a terminal inside containers, without a password", routes: &[
         ("POST", "/containers/{id}/terminal"), ("GET", "/containers/{id}/terminal/{term}"), ("POST", "/containers/{id}/terminal/{term}"), ("PUT", "/containers/{id}/terminal/{term}"), ("DELETE", "/containers/{id}/terminal/{term}"),
     ] },
-    About { permission: VmPower, of: Of::Machine, least: Operator, text: "Start, stop and pause", routes: &[("POST", "/vms/{id}/power/{action}"), ("DELETE", "/vms/{id}/memory"), ("POST", "/vms/{id}/trim"), ("POST", "/containers/{id}/power/{action}")] },
+    About { permission: VmPower, of: Of::Machine, least: Operator, text: "Start, stop and pause", routes: &[
+        ("POST", "/vms/{id}/power/{action}"), ("DELETE", "/vms/{id}/memory"), ("POST", "/vms/{id}/trim"), ("POST", "/containers/{id}/power/{action}"),
+        // The same, at an hour.
+        ("POST", "/actions"), ("POST", "/actions/preview"), ("PUT", "/actions/{rule}"), ("DELETE", "/actions/{rule}"), ("POST", "/actions/{rule}/pause"), ("POST", "/actions/{rule}/skip"), ("POST", "/actions/{rule}/dismiss"), ("POST", "/actions/{rule}/try"),
+    ] },
     About { permission: VmSnapshot, of: Of::Machine, least: Operator, text: "Make, restore and delete snapshots", routes: &[
         ("POST", "/vms/{id}/snapshots"), ("DELETE", "/vms/{id}/snapshots/{name}"), ("POST", "/vms/{id}/snapshots/{name}/rollback"),
         ("POST", "/containers/{id}/snapshots"), ("DELETE", "/containers/{id}/snapshots/{name}"), ("POST", "/containers/{id}/snapshots/{name}/rollback"),
@@ -123,7 +131,7 @@ pub const CATALOGUE: &[About] = &[
         ("PUT", "/vms/{id}"), ("PUT", "/vms/{id}/template"), ("PUT", "/vms/{id}/guest"), ("PUT", "/vms/{id}/security"), ("POST", "/vms/{id}/disks"), ("PUT", "/vms/{id}/snapshot-rule"), ("POST", "/vms/{id}/snapshot-rule/preview"),
         ("POST", "/vms/{id}/disks/{index}/resize"), ("POST", "/vms/{id}/disks/{index}/move"), ("POST", "/vms/{id}/disks/{index}/bus"), ("POST", "/vms/{id}/disks/{index}/detach"),
         ("POST", "/vms/{id}/detached/{index}/attach"), ("DELETE", "/vms/{id}/detached/{index}"), ("POST", "/vms/{id}/changes/check"), ("PUT", "/vms/{id}/disc"),
-        ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/devices"), ("PUT", "/vms/{id}/devices/{slot}"), ("DELETE", "/vms/{id}/devices/{slot}"), ("POST", "/vms/{id}/connect"), ("PUT", "/containers/{id}"),
+        ("POST", "/vms/{id}/move/cancel"), ("POST", "/vms/{id}/devices"), ("PUT", "/vms/{id}/devices/{slot}"), ("DELETE", "/vms/{id}/devices/{slot}"), ("POST", "/vms/{id}/connect"), ("POST", "/containers/{id}/connect"), ("POST", "/vms/{id}/separate"), ("PUT", "/containers/{id}"), ("PUT", "/containers/{id}/tags"),
     ] },
     About { permission: VmDelete, of: Of::Machine, least: Administrator, text: "Delete machines and containers", routes: &[("DELETE", "/vms/{id}"), ("DELETE", "/containers/{id}")] },
     About { permission: VmDeleteBackups, of: Of::Machine, least: Administrator, text: "Delete backups, protect them and decide how long they stay", routes: &[
@@ -139,12 +147,19 @@ pub const CATALOGUE: &[About] = &[
     About { permission: VmExport, of: Of::Machine, least: Administrator, text: "Download machines and their disks", routes: &[
         ("GET", "/vms/{id}/export"), ("POST", "/vms/{id}/export"), ("GET", "/vms/{id}/export/file"), ("POST", "/vms/{id}/export/cancel"),
     ] },
-    About { permission: VmClone, of: Of::Node, least: Administrator, text: "Copy machines and containers", routes: &[("POST", "/vms/{id}/clone"), ("POST", "/vms/{id}/clone/cancel"), ("POST", "/containers/{id}/copy")] },
+    // Over the tag of a project: what they get is what a card of the catalogue says, and nothing else.
+    About { permission: VmAsk, of: Of::Machine, least: Operator, text: "Ask for machines of the catalogue in a project, and to keep them longer", routes: &[
+        ("POST", "/requests"), ("POST", "/requests/price"), ("POST", "/requests/longer"), ("DELETE", "/requests/{request}"),
+    ] },
+    About { permission: VmApprove, of: Of::Machine, least: Administrator, text: "Approve or refuse what others ask for in a project", routes: &[
+        ("POST", "/requests/{request}/approve"), ("POST", "/requests/{request}/refuse"),
+    ] },
+    About { permission: VmClone, of: Of::Node, least: Administrator, text: "Copy machines and containers", routes: &[("POST", "/vms/{id}/clone"), ("POST", "/vms/{id}/clone/cancel"), ("POST", "/vms/{id}/copies"), ("POST", "/vms/{id}/copies/separate"), ("POST", "/containers/{id}/copy")] },
     About { permission: VmMigrate, of: Of::Node, least: Administrator, text: "Move machines to other nodes", routes: &[
         ("POST", "/vms/{id}/migrate"), ("POST", "/vms/{id}/migrate/check"), ("POST", "/vms/{id}/migrate/cancel"), ("POST", "/moves/{id}/decide"),
     ] },
     // What one machine gets, the others do not: it is not up to whoever has only that one.
-    About { permission: VmPriority, of: Of::Node, least: Administrator, text: "Decide what each machine gets of the node: its importance and its limits", routes: &[] },
+    About { permission: VmPriority, of: Of::Node, least: Administrator, text: "Decide what each machine gets of the node: its importance, its guarantees and its limits", routes: &[] },
     // Whoever has the machine reads what is in them, so it is up to whoever has the node.
     About { permission: FolderShare, of: Of::Node, least: Administrator, text: "Share folders of the node with machines", routes: &[("GET", "/vms/{id}/folders"), ("PUT", "/vms/{id}/folders")] },
     About { permission: VmCreate, of: Of::Node, least: Administrator, text: "Create machines and containers, and import machines", routes: &[("POST", "/vms"), ("POST", "/imports/{name}"), ("POST", "/containers")] },
@@ -156,7 +171,7 @@ pub const CATALOGUE: &[About] = &[
     // With one goes what is in it, and the node loses it: not for whoever only has some machines.
     About { permission: DevicesUse, of: Of::Node, least: Administrator, text: "Give devices of the node to machines", routes: &[("GET", "/devices")] },
     About { permission: NodeView, of: Of::Node, least: Viewer, text: "See the node, its alerts, its costs and every machine", routes: &[
-        ("GET", "/node/metrics"), ("GET", "/cluster"), ("GET", "/ha"), ("POST", "/networks/explain"), ("GET", "/networks/talks"), ("GET", "/networks/shared"), ("GET", "/modules"), ("GET", "/drives"), ("GET", "/alerts"),
+        ("GET", "/node/metrics"), ("GET", "/cluster"), ("GET", "/ha"), ("POST", "/networks/explain"), ("POST", "/networks/follow"), ("GET", "/networks/talks"), ("GET", "/networks/services"), ("GET", "/networks/shared"), ("GET", "/modules"), ("GET", "/drives"), ("GET", "/alerts"),
         ("GET", "/containers/status"), ("GET", "/containers/images"), ("GET", "/containers/volumes"), ("GET", "/nodes"), ("GET", "/backups/copy"), ("GET", "/advice"), ("GET", "/advice/costs"), ("GET", "/advice/report"), ("POST", "/advice/what-if"),
     ] },
     About { permission: AlertsHandle, of: Of::Node, least: Operator, text: "Accept and silence alerts, and put away advice", routes: &[
@@ -165,25 +180,35 @@ pub const CATALOGUE: &[About] = &[
     ] },
     About { permission: BackupsCopy, of: Of::Node, least: Operator, text: "Make and verify second copies", routes: &[("POST", "/backups/copy"), ("POST", "/backups/copy/cancel"), ("POST", "/backups/copy/{backup}/verify")] },
     About { permission: BackupsManage, of: Of::Node, least: Administrator, text: "Decide when backups and snapshots are made and how long they are kept", routes: &[
-        ("PUT", "/snapshot-rule"), ("POST", "/snapshot-rule/preview"), ("PUT", "/backups/policy"), ("POST", "/backups/policy/preview"), ("POST", "/vms/{id}/backups/claim"), ("PUT", "/backups/trials"), ("POST", "/backups/previous"), ("DELETE", "/backups/previous"), ("DELETE", "/backups/copy/{backup}"),
+        ("PUT", "/snapshot-rule"), ("POST", "/snapshot-rule/preview"), ("PUT", "/backups/policy"), ("POST", "/backups/policy/preview"), ("POST", "/backups/hours/preview"), ("POST", "/vms/{id}/backups/claim"), ("GET", "/backups/{backup}/earlier"), ("DELETE", "/backups/{backup}/earlier"), ("PUT", "/backups/trials"), ("POST", "/backups/previous"), ("DELETE", "/backups/previous"), ("DELETE", "/backups/copy/{backup}"),
     ] },
     About { permission: ImagesManage, of: Of::Node, least: Administrator, text: "Upload, download and delete images", routes: &[
-        ("PUT", "/isos/{name}"), ("DELETE", "/isos/{name}"), ("GET", "/imports"), ("PUT", "/imports/{name}"), ("DELETE", "/imports/{name}"), ("POST", "/imports/{name}/cancel"),
+        ("PUT", "/isos/{name}"), ("GET", "/isos/{name}/upload"), ("DELETE", "/isos/{name}"), ("GET", "/imports"), ("POST", "/imports/look"), ("PUT", "/imports/{name}"), ("GET", "/imports/{name}/upload"), ("DELETE", "/imports/{name}"), ("POST", "/imports/{name}/cancel"),
         ("GET", "/downloads"), ("POST", "/downloads"), ("POST", "/downloads/look"), ("DELETE", "/downloads/{name}"), ("POST", "/downloads/{name}/resume"),
         ("GET", "/containers/systems"), ("POST", "/containers/images"), ("POST", "/containers/images/cancel"), ("DELETE", "/containers/images/{image}"),
     ] },
     About { permission: StorageManage, of: Of::Node, least: Administrator, text: "Add and remove storage locations, and volumes of containers", routes: &[
         ("POST", "/storage"), ("GET", "/storage/pools"), ("DELETE", "/storage/{name}"), ("DELETE", "/storage/{name}/unused/{volume}"), ("PUT", "/storage/{name}/safe-writes"),
         ("GET", "/shares"), ("POST", "/shares"), ("POST", "/shares/examine"), ("DELETE", "/shares/{name}"),
-        ("POST", "/containers/volumes"), ("DELETE", "/containers/volumes/{name}"),
+        ("POST", "/containers/volumes"), ("DELETE", "/containers/volumes/{name}"), ("POST", "/containers/volumes/{name}/resize"), ("PUT", "/containers/volumes/{name}/tags"),
     ] },
     About { permission: NetworksManage, of: Of::Node, least: Administrator, text: "Change networks and the firewall", routes: &[
-        ("PUT", "/networks"), ("POST", "/networks/preview"), ("POST", "/networks/confirm"), ("POST", "/networks/revert"), ("POST", "/networks/shared"), ("PUT", "/networks/shared/{id}"),
+        ("GET", "/networks/past"),
+        ("PUT", "/networks"), ("POST", "/networks/preview"), ("POST", "/networks/confirm"), ("POST", "/networks/revert"), ("POST", "/networks/try"), ("POST", "/networks/groups/{id}/forget"), ("POST", "/networks/shared"), ("PUT", "/networks/shared/{id}"),
         ("DELETE", "/networks/shared/{id}"), ("POST", "/networks/shared/{id}/accept"), ("POST", "/networks/shared/{id}/resolve"),
     ] },
     About { permission: AvailabilityManage, of: Of::Node, least: Administrator, text: "High availability and maintenance", routes: &[
         ("PUT", "/cluster/nodes/{id}/maintenance"), ("PUT", "/ha/machines/{id}"), ("DELETE", "/ha/machines/{id}"), ("POST", "/ha/plan"), ("POST", "/ha/maintenance"), ("DELETE", "/ha/maintenance/{node}"),
         ("POST", "/ha/maintenance/{node}/restart"),
+    ] },
+    // Over everything only: what goes by the card of a machine is also what others say to it.
+    About { permission: TrafficCapture, of: Of::Node, least: Administrator, text: "Capture what goes by the cards of machines, which can hold passwords and what other people say", routes: &[
+        ("GET", "/networks/captures"), ("POST", "/networks/captures"), ("POST", "/networks/captures/{capture}/stop"), ("GET", "/networks/captures/{capture}"), ("DELETE", "/networks/captures/{capture}"),
+    ] },
+    // Over everything only: weeks of who calls whom say much more than what goes by now.
+    About { permission: TrafficHistory, of: Of::Node, least: Administrator, text: "Turn on, read and delete what is kept for weeks of who calls whom", routes: &[
+        ("GET", "/networks/seen"), ("GET", "/networks/seen/{network}"), ("PUT", "/networks/seen/{network}"), ("DELETE", "/networks/seen/{network}"),
+        ("GET", "/networks/drafts/{rule}"), ("PUT", "/networks/drafts/{rule}"), ("DELETE", "/networks/drafts/{rule}"),
     ] },
     // Over everything only: a line names machines, people and addresses, whoever it is about.
     About { permission: LogsView, of: Of::Node, least: Administrator, text: "Read the logs of the node, its services and every machine", routes: &[("GET", "/logs"), ("GET", "/logs/report")] },
@@ -264,10 +289,25 @@ pub struct Table {
     /// The tags that are projects, with the most that their machines have together.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, ProjectLimits>,
+    /// The same as `tags`, for the volumes of containers. They give nothing by themselves: they count.
+    /// Containers are in `tags`, and both go to the file beside, which an older version does not read.
+    #[serde(skip)]
+    pub volumes: BTreeMap<String, BTreeSet<VolumeId>>,
+    /// The most snapshots that each container of a project keeps, where it is not `SNAPSHOTS`.
+    #[serde(skip)]
+    pub snapshots: BTreeMap<String, u32>,
     /// What the file beside says that is not in the roles.
     #[serde(skip)]
     pub apart: Apart,
 }
+
+/// Each snapshot of a container is a whole copy, and it is not counted as disk of its project: this is
+/// what keeps somebody from filling the node with them.
+pub const SNAPSHOTS: u32 = 8;
+const MOST_SNAPSHOTS: u32 = 1000;
+
+/// Its name and when it was made: another one with its name is another one.
+pub type VolumeId = (String, u64);
 
 /// Permissions of roles that nobody has now, as words: this version may not know them.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -289,8 +329,18 @@ impl Apart {
     }
 }
 
-/// The machines that have each tag now.
-pub type Tagged = BTreeMap<String, BTreeSet<u32>>;
+/// The machines, containers and volumes that have each tag now.
+#[derive(Clone, Debug, Default)]
+pub struct Tagged {
+    pub vms: BTreeMap<String, BTreeSet<u32>>,
+    pub volumes: BTreeMap<String, BTreeSet<VolumeId>>,
+}
+
+impl<const N: usize> From<[(String, BTreeSet<u32>); N]> for Tagged {
+    fn from(vms: [(String, BTreeSet<u32>); N]) -> Self {
+        Self { vms: vms.into(), ..Self::default() }
+    }
+}
 
 fn name_is_good(what: &str, name: &str) -> Result<()> {
     if is_safe_name(name, 40) && !name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -400,6 +450,15 @@ impl Table {
         Ok(())
     }
 
+    /// Those of each container of a project.
+    pub fn set_snapshots(&mut self, tag: &str, most: u32) -> Result<()> {
+        if most > MOST_SNAPSHOTS {
+            return Err(Error::bad(format!("At most {MOST_SNAPSHOTS} snapshots for each container")));
+        }
+        let _ = if most == SNAPSHOTS { self.snapshots.remove(tag) } else { self.snapshots.insert(tag.into(), most) };
+        Ok(())
+    }
+
     /// `None` takes the limits away, and with them creating machines there.
     pub fn set_project(&mut self, tag: &str, to: Option<ProjectLimits>) -> Result<()> {
         let Some(limits) = to else {
@@ -422,9 +481,34 @@ impl Table {
     pub fn settle_tags(&mut self, tagged: &Tagged) {
         let used: BTreeSet<String> = self.grants().filter_map(|(_, g)| match &g.on { Over::Tag { tag } => Some(tag.clone()), _ => None }).chain(self.projects.keys().cloned()).collect();
         self.tags.retain(|t, _| used.contains(t));
+        self.volumes.retain(|t, _| used.contains(t));
+        self.snapshots.retain(|t, _| self.projects.contains_key(t));
         for t in used {
-            self.tags.entry(t.clone()).or_insert_with(|| tagged.get(&t).cloned().unwrap_or_default());
+            if self.tags.contains_key(&t) {
+                continue;
+            }
+            self.tags.insert(t.clone(), tagged.vms.get(&t).cloned().unwrap_or_default());
+            if let Some(l) = tagged.volumes.get(&t).filter(|l| !l.is_empty()) {
+                self.volumes.insert(t, l.clone());
+            }
         }
+    }
+
+    /// Accepts a volume for the tags of these that give access or are projects.
+    pub fn accept_volume(&mut self, id: &VolumeId, tags: &[String]) {
+        for t in tags.iter().filter(|t| self.tags.contains_key(*t)) {
+            self.volumes.entry(t.clone()).or_default().insert(id.clone());
+        }
+    }
+
+    /// The same as `untag`, for a volume.
+    pub fn untag_volume(&mut self, id: &VolumeId, left: &[String]) {
+        self.volumes.retain(|t, l| {
+            if !left.contains(t) {
+                l.remove(id);
+            }
+            !l.is_empty()
+        });
     }
 
     /// What a machine that no longer has its other tags stops giving. True if there was something.
@@ -650,6 +734,11 @@ impl Rights {
     /// Whether they may know what the machines of a project have together.
     pub fn in_project(&self, tag: &str) -> bool {
         self.everywhere() || self.0.iter().any(|r| matches!(&r.over, Reach::Tag(t, _) if t == tag) && r.power.has(VmView))
+    }
+
+    /// Over everything, or over the tag itself: whoever has only some of its machines has nothing to say of the project.
+    pub fn over_project(&self, p: Permission, tag: &str) -> bool {
+        self.0.iter().any(|r| (r.over == Reach::All || matches!(&r.over, Reach::Tag(t, _) if t == tag)) && r.power.has(p))
     }
 
     pub fn sees(&self, vm: u32) -> bool {

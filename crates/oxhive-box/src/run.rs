@@ -3,7 +3,10 @@
 
 use crate::config::Config;
 use crate::proto::{Fault, Result, Why, failed};
+use rustix::fs::{FlockOperation, flock};
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -68,11 +71,17 @@ pub struct Done {
 }
 
 pub fn output(c: &Config, tool: &str, args: &[&str], input: &str, limit: Duration) -> Result<Done> {
+    output_from(c, tool, args, Stdio::piped(), input, limit)
+}
+
+fn output_from(c: &Config, tool: &str, args: &[&str], stdin: Stdio, input: &str, limit: Duration) -> Result<Done> {
     let cannot = |e: std::io::Error| failed(format!("could not run {tool}: {e}"));
-    let mut child = command(c, tool)?.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(cannot)?;
+    let mut child = command(c, tool)?.args(args).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(cannot)?;
     let (out, err) = (collect(child.stdout.take().expect("piped")), collect(child.stderr.take().expect("piped")));
-    let (mut stdin, input) = (child.stdin.take().expect("piped"), input.to_string());
-    std::thread::spawn(move || drop(stdin.write_all(input.as_bytes())));
+    if let Some(mut stdin) = child.stdin.take() {
+        let input = input.to_string();
+        std::thread::spawn(move || drop(stdin.write_all(input.as_bytes())));
+    }
     let status = wait(&mut child, limit).map_err(cannot)?.ok_or_else(|| failed(format!("{tool} did not finish in time")))?;
     // Something it left running may keep them open.
     let text = |r: std::sync::mpsc::Receiver<String>| r.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
@@ -81,7 +90,43 @@ pub fn output(c: &Config, tool: &str, args: &[&str], input: &str, limit: Duratio
 
 /// What it wrote, or its error.
 pub fn tool(c: &Config, name: &str, args: &[&str], limit: Duration) -> Result<String> {
-    let d = output(c, name, args, "", limit)?;
+    // A tool goes on when we die. The next of us waits for those that change a device: one that is left waiting after it was
+    // looked at would hold back whoever writes to it, and nobody would know.
+    if name == "dmsetup" && let Ok(lock) = devices(c) && flock(&lock, FlockOperation::LockShared).is_ok() {
+        return good(name, output_from(c, name, args, lock.into(), "", limit)?);
+    }
+    good(name, output(c, name, args, "", limit)?)
+}
+
+fn devices(c: &Config) -> std::io::Result<File> {
+    OpenOptions::new().append(true).create(true).mode(0o600).open(c.run.join("devices.lock"))
+}
+
+/// Until none of the tools that another of us left running changes a device, or that time passes.
+pub fn others_end(c: &Config, limit: Duration) {
+    if let Ok(f) = devices(c) && !lock_within(&f, limit) {
+        eprintln!("A tool that was changing a device before does not end");
+    }
+}
+
+/// Whether nobody else has it, waiting for it that long.
+pub fn lock_within(f: &File, limit: Duration) -> bool {
+    let since = Instant::now();
+    while flock(f, FlockOperation::NonBlockingLockExclusive).is_err() {
+        if since.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// The same, and the tool has `lock` too: it goes on being locked while the tool runs, even if we die.
+pub fn tool_with(c: &Config, lock: &File, name: &str, args: &[&str], limit: Duration) -> Result<String> {
+    good(name, output_from(c, name, args, lock.try_clone()?.into(), "", limit)?)
+}
+
+fn good(name: &str, d: Done) -> Result<String> {
     if d.code == Some(0) {
         return Ok(d.out);
     }
