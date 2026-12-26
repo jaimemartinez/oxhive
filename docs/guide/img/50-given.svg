@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 274" width="720" height="274" role="img" aria-labelledby="title desc">
+<title id="title">Who, what and over what</title>
+<desc id="desc">Two rows. Marta has the role viewer over the machine web-1. She is also in the group shop, which has the role doors over every machine with the tag shop. What she may do is both rows together.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="person" viewBox="0 0 16 16"><path d="M8 2.5a2.7 2.7 0 1 0 0 5.4 2.7 2.7 0 0 0 0-5.4zM2.8 13.5c.4-2.6 2.5-4 5.2-4s4.8 1.4 5.2 4"/></symbol>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="273" rx="8"/>
+<text class="b" x="24" y="40">Who</text>
+<text class="b" x="276" y="40">What they may do</text>
+<text class="b" x="528" y="40">Over what</text>
+<rect class="plain" x="24" y="56" width="168" height="64" rx="8"/>
+<use href="#person" class="icon" x="36" y="76" width="24" height="24"/>
+<text x="70" y="93">marta</text>
+<rect class="plain" x="24" y="152" width="168" height="64" rx="8"/>
+<use href="#person" class="icon" x="36" y="164" width="18" height="18"/>
+<use href="#person" class="icon" x="36" y="186" width="18" height="18"/>
+<text x="70" y="189">group shop</text>
+<rect class="plain" x="276" y="56" width="168" height="64" rx="8"/>
+<text class="mid" x="360" y="93">viewer</text>
+<rect class="plain" x="276" y="152" width="168" height="64" rx="8"/>
+<text class="mid" x="360" y="180">doors</text>
+<text class="mid soft" x="360" y="200">a role of your own</text>
+<rect class="run" x="528" y="56" width="168" height="64" rx="8"/>
+<use href="#machine" class="icon run" x="540" y="76" width="24" height="24"/>
+<text x="574" y="93">web-1</text>
+<rect class="run hang" x="528" y="152" width="168" height="64" rx="8"/>
+<use href="#machine" class="icon run" x="540" y="172" width="24" height="24"/>
+<text x="574" y="189">the tag shop</text>
+<path class="go" d="M192 88H274" marker-end="url(#tip)"/>
+<path class="go" d="M444 88H526" marker-end="url(#tip)"/>
+<path class="go" d="M192 184H274" marker-end="url(#tip)"/>
+<path class="go" d="M444 184H526" marker-end="url(#tip)"/>
+<path class="go" d="M108 120V150" marker-end="url(#tip)"/>
+<text class="soft" x="118" y="140">is in</text>
+<text class="soft" x="24" y="250">Marta has the two rows together. Nothing takes away.</text>
+</svg>

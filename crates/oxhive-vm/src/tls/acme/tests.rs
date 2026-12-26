@@ -594,6 +594,11 @@ async fn each_failure_says_how_far_it_got() {
     let mut told = Told::default();
     other.acme.as_ref().unwrap().get(&mut told).await.unwrap_err();
     assert_eq!(told.step, "listen");
+    // An address of the examples, copied as it was.
+    let example = Authority::new("https://192.0.2.1/dir", false, None, None, None, &NAMES.map(String::from)).unwrap();
+    let mut told = Told::default();
+    let e = certs(&folder, example).await.acme.as_ref().unwrap().get(&mut told).await.unwrap_err();
+    assert!(told.step == "address" && e.to_string().starts_with("192.0.2.1 is not allowed"), "{} {e}", told.step);
     // Nobody is there.
     let gone = taken.local_addr().unwrap();
     drop(taken);

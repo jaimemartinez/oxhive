@@ -14,7 +14,7 @@ use crate::confine::Reach;
 use crate::tasks::{Tasks, now};
 use anyhow::{bail, ensure};
 use futures_util::future::try_join_all;
-use oxhive_backup::{Backup, Listed, Meta, Repo, Report, Source, Untold, Verified, nbd};
+use oxhive_backup::{Backup, Disk, Listed, Meta, Repo, Report, Source, Untold, Verified, nbd};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -24,6 +24,10 @@ const VARS: &str = "efi-vars";
 const TPM: &str = "tpm-state";
 /// In the configuration kept with the backup of a running machine: whether its file systems were at rest.
 pub(super) const AT_REST: &str = "at_rest";
+/// Why it was not.
+const NOT_AT_REST: &str = "not_at_rest";
+/// How long it took to be.
+const REST_SECONDS: &str = "rest_seconds";
 const RETRY: Duration = Duration::from_secs(3600);
 
 /// Why a backup is made.
@@ -51,6 +55,8 @@ pub(super) struct Busy {
     pub(super) job: Job,
     pub(super) done: AtomicU64,
     pub(super) total: AtomicU64,
+    /// What was copied is being read again, to compare it with what it came from.
+    pub(super) comparing: AtomicBool,
     cancel: AtomicBool,
 }
 
@@ -68,7 +74,11 @@ impl Busy {
     }
 
     pub(super) fn view(&self) -> Value {
-        json!({ "done": self.done.load(Ordering::Relaxed), "total": self.total.load(Ordering::Relaxed) })
+        let mut v = json!({ "done": self.done.load(Ordering::Relaxed), "total": self.total.load(Ordering::Relaxed) });
+        if self.comparing.load(Ordering::Relaxed) {
+            v["comparing"] = true.into();
+        }
+        v
     }
 
     pub(super) fn step(&self, done: u64) -> anyhow::Result<()> {
@@ -158,11 +168,24 @@ pub(super) fn end_stray(pid: Pid, program: &str, ours: impl Fn(&str) -> bool) ->
 
 /// Closes an auxiliary QEMU left behind by a server that died. False if it may still be there.
 pub(super) fn kill_stray_helper(dir: &Path) -> bool {
-    let file = dir.join("helper.pid");
-    let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse().ok()).map(Pid::from_u32) else {
+    kill_noted(&dir.join("helper.pid"), &helper_name(dir))
+}
+
+/// The number of the QEMU of a machine, from before it exists until it answers.
+pub(super) fn starting(dir: &Path) -> PathBuf {
+    dir.join("starting.pid")
+}
+
+/// Closes the one of a machine that a server started without getting to say so. It waits for its
+/// control, and has not touched its disks.
+pub(super) fn kill_half_started(dir: &Path, id: u32) -> bool {
+    kill_noted(&starting(dir), &qemu::process_name(id))
+}
+
+fn kill_noted(file: &Path, name: &str) -> bool {
+    let Some(pid) = std::fs::read_to_string(file).ok().and_then(|t| t.trim().parse().ok()).map(Pid::from_u32) else {
         return true;
     };
-    let name = helper_name(dir);
     // The note is kept until it is gone: without it, nobody would find it again.
     let ended = end_stray(pid, "qemu-system", |a| a == name);
     if ended {
@@ -224,14 +247,33 @@ impl Helper {
     }
 
     pub(super) fn log(&self) -> String {
-        let text = std::fs::read(self.dir.join("helper.log")).unwrap_or_default();
-        String::from_utf8_lossy(&text).trim().to_string()
+        qemu::said(&std::fs::read(self.dir.join("helper.log")).unwrap_or_default())
     }
 }
 
 /// A single error message from work done in its own thread.
 pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
     tokio::task::spawn_blocking(f).await.context("internal failure")?
+}
+
+/// A location that filled up while a backup was being written to it.
+#[derive(Debug)]
+pub(super) struct Full(String);
+
+impl std::fmt::Display for Full {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Full {}
+
+pub(super) fn fits(place: &str, needed: u64, free: u64) -> anyhow::Result<()> {
+    if needed > free {
+        let [n, f, s] = [needed, free, needed - free].map(storage::size);
+        return Err(NotNow(format!("{place} does not have enough free space: the backup writes {n} and {f} are free, so {s} more are needed. Nothing was written")).into());
+    }
+    Ok(())
 }
 
 pub(super) fn damage(r: &Report) -> anyhow::Result<()> {
@@ -251,7 +293,7 @@ pub(super) fn item(l: Listed, owners: &Owners) -> Value {
         "id": b.id, "vm": vm, "of": of, "deleted": deleted, "name": b.meta.label, "created": b.created,
         "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
         "point": replicas::is_point(&b),
-        "tpm": b.disks.iter().any(|d| d.name == TPM), "at_rest": b.meta.config[AT_REST], "container": is_of_box(&b),
+        "tpm": b.disks.iter().any(|d| d.name == TPM), "at_rest": b.meta.config[AT_REST], "not_at_rest": b.meta.config[NOT_AT_REST], "rest_seconds": b.meta.config[REST_SECONDS], "container": is_of_box(&b),
         "protected_until": l.guard.until, "kept_because": kept,
     })
 }
@@ -355,7 +397,9 @@ impl Manager {
         };
         v["location"] = json!(self.first.dir);
         (v["policy"], v["trials"]) = (json!(self.backup_policy()), json!(self.trial_policy()));
+        (v["hours"], v["longest_wait_hours"]) = (self.hours_view(), json!(self.longest_wait()));
         v["own_rules"] = json!(self.own_rules());
+        v["longest_protection"] = json!(oxhive_backup::LONGEST_DAYS);
         v["held"] = self.held_view();
         v["not_freed"] = json!(self.not_freed());
         v["away"] = self.away_view();
@@ -425,8 +469,14 @@ impl Manager {
         for (i, image) in images.iter().enumerate() {
             let node = format!("image{i}");
             let file = json!({ "driver": storage::driver_of(image), "filename": image.to_string_lossy() });
-            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "file": file }))).await?;
+            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "cache": { "no-flush": writable && super::migrate::careless(&self.data) }, "file": file }))).await?;
             nodes.push(node);
+        }
+        // What is read or written next is somebody's disk: it has to be the one that was asked for.
+        let open = h.exec("query-named-block-nodes", Some(json!({ "flat": true }))).await?;
+        for (node, image) in nodes.iter().zip(images) {
+            let file = open.as_array().into_iter().flatten().find(|n| n["node-name"] == **node).and_then(|n| n["file"].as_str()).unwrap_or("nothing");
+            ensure!(Path::new(file) == image, "QEMU opened {file} instead of {}", image.display());
         }
         let address = share_address(dir)?;
         for (cmd, args) in share_commands(&address, &nodes, writable) {
@@ -460,11 +510,11 @@ impl Manager {
             .args(args(&endpoint))
             .stdout(log.try_clone()?)
             .stderr(log)
+            .note(dir.join("helper.pid"))
             .kill_on_drop(true);
         let (child, _) = cmd.spawn().await.context("could not run QEMU")?;
-        let pid = child.id().context("QEMU exited on startup")?;
+        super::migrate::reached(&self.data, "helper spawned").await;
         let mut h = Helper { child, endpoint, qmp: Default::default(), dir: dir.into() };
-        std::fs::write(dir.join("helper.pid"), pid.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(20);
         while !h.exec("query-name", None).await.is_ok_and(|v| v["name"] == name) {
             if h.child.try_wait()?.is_some() || Instant::now() > deadline {
@@ -534,7 +584,7 @@ impl Manager {
             taps.resume = false;
             self.save_taps(vm.id, &taps)?;
         }
-        let rest = resting.end().await;
+        let rest = resting.end(e).await;
         inserted?;
         let mut nodes = vec![];
         for i in 0..taps.disks.len() {
@@ -646,6 +696,10 @@ impl Manager {
         let mut config = serde_json::to_value(Vm { devices: vec![], ..vm.clone() })?;
         if let Some(r) = rest {
             config[AT_REST] = json!(r.is_ok());
+            match r {
+                Ok(took) => config[REST_SECONDS] = json!(took.as_secs_f64().round() as u64),
+                Err(why) => config[NOT_AT_REST] = json!(why),
+            }
         }
         if kind == Kind::Point {
             replicas::mark_point(&mut config);
@@ -821,15 +875,21 @@ impl Manager {
 
     /// The second copy is enough by itself, even if the first repository is lost.
     pub async fn restore_from(self: &Arc<Self>, place: Place, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>) -> Result<u32> {
+        Ok(self.restore_as(place, backup, id, new_address, locations, false).await?.0)
+    }
+
+    /// `modest`: see `clone_as`.
+    pub async fn restore_as(self: &Arc<Self>, place: Place, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>, modest: bool) -> Result<(u32, bool)> {
         if let Some(id) = id {
             self.pick_id(Some(id))?;
         }
         let repo = { let v = self.vault(place)?; blocking(move || v.get()).await? };
         let b = { let repo = repo.clone(); blocking(move || repo.get(&backup)).await? };
         if let Some(saved) = super::boxes::saved_in(&b) {
-            return self.restore_box(repo, b, saved).await;
+            return Ok((self.restore_box(repo, b, saved).await?, false));
         }
         let mut vm = self.machine_in(&b, new_address)?;
+        let dropped = modest && vm.settings.drop_favours();
         storage::check_choice(&locations, vm.disks.len())?;
         // Built in a separate folder: it only becomes a machine once it is complete.
         let dir = self.data.join("vms").join(format!(".restore-{}", crate::auth::random_hex(6)?));
@@ -837,14 +897,51 @@ impl Manager {
         let mut files = vec![];
         let done = self.fill(&dir, repo, &b, &mut vm, &locations, &[], &mut files, Default::default()).await;
         let done = match done {
-            Ok(()) => self.adopt_restored(&dir, vm, id).await,
+            Ok(()) => {
+                let known = copy_live::set_restored(&dir, &vm, self.original_of(&b).await);
+                match known {
+                    Ok(()) => self.adopt_restored(&dir, vm, id).await,
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) if e.is::<Full>() => {
+                let _ = std::fs::remove_dir_all(&dir);
+                let left = if self.take_away(files).await { "Nothing was left behind" } else { "What was written there is deleted as soon as it can be" };
+                Err(Error::conflict(format!("{e}. {left}")))
+            }
             Err(e) => Err(e.into()),
         };
         if done.is_err() {
             // Ours, created a few lines above.
             let _ = std::fs::remove_dir_all(&dir);
         }
-        done
+        Ok((done?, dropped))
+    }
+
+    /// Deletes disks that no machine got. False if some is still there.
+    async fn take_away(&self, files: Vec<storage::NewFile>) -> bool {
+        // From here on nobody holds them.
+        let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path.clone()).collect();
+        self.clean_leftovers().await;
+        storage::aside(storage::PATIENCE, move || paths.iter().all(|p| p.symlink_metadata().is_err())).await == Some(true)
+    }
+
+    /// Fails if what the backup has does not fit where its disks go. `only` is as in `fill`.
+    async fn require_room(&self, repo: &Arc<Repo>, b: &Backup, vm: &Vm, locations: &[Option<String>], only: &[usize]) -> anyhow::Result<()> {
+        let disks: Vec<_> = b.disks.iter().filter(|d| is_disk(&d.name)).cloned().enumerate().filter(|(i, _)| only.is_empty() || only.contains(i)).collect();
+        let repo = repo.clone();
+        let sizes = blocking(move || disks.into_iter().map(|(i, d)| Ok((i, repo.data_in(&d)?))).collect::<anyhow::Result<Vec<_>>>()).await?;
+        let mut needed: BTreeMap<Option<String>, u64> = BTreeMap::new();
+        for (i, n) in sizes {
+            // The tables of the disk are less than a thousandth of what they point to.
+            *needed.entry(self.goes_to(vm, i, locations)).or_default() += n + n / 1000;
+        }
+        for (location, n) in needed {
+            let site = self.storage.site(location.as_deref()).map_err(|e| anyhow::anyhow!(e.message))?;
+            let free = self.free_in(&site).await.map_err(|e| anyhow::anyhow!(e.message))?;
+            fits(&storage::capital(&site.words()), n, free)?;
+        }
+        Ok(())
     }
 
     /// Creates the disks of the backup in `dir` and writes them. With `only` some of them, and then
@@ -856,6 +953,12 @@ impl Manager {
         let wanted = |i: usize| only.is_empty() || only.contains(&i);
         let disks: Vec<_> = disks.into_iter().enumerate().filter(|(i, _)| wanted(*i)).collect();
         let whole = disks.len() == b.disks.iter().filter(|d| is_disk(&d.name)).count();
+        self.require_room(&repo, b, vm, locations, only).await?;
+        self.write_disks(dir, repo, b, disks, whole, vm, locations, files, busy).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_disks(self: &Arc<Self>, dir: &Path, repo: Arc<Repo>, b: &Backup, disks: Vec<(usize, Disk)>, whole: bool, vm: &mut Vm, locations: &[Option<String>], files: &mut Vec<storage::NewFile>, busy: Arc<Busy>) -> anyhow::Result<()> {
         let mut images = vec![];
         for (i, d) in &disks {
             let i = *i;
@@ -865,16 +968,22 @@ impl Manager {
             files.push(new);
         }
         let (helper, address) = self.helper(dir, &images, true).await?;
-        let (b, own) = (b.clone(), dir.to_path_buf());
+        let (b, own, targets) = (b.clone(), dir.to_path_buf(), images.clone());
+        // Which one was being written, and how much of it was.
+        let reached = Arc::new(Mutex::new((0, 0)));
+        let (at_disk, from, all) = (reached.clone(), repo.clone(), disks.clone());
         let written = blocking(move || {
             let mut done = 0;
             for (i, (_, d)) in disks.iter().enumerate() {
                 let mut c = nbd::Client::connect(&address, &format!("disk{i}"))?;
+                *at_disk.lock().unwrap() = (i, 0);
                 repo.restore(d, &mut |at, data| {
                     done += data.len() as u64;
                     busy.done.store(done, Ordering::Relaxed);
                     ensure!(!busy.cancelled(), "Cancelled");
-                    c.write(at, data)
+                    c.write(at, data)?;
+                    at_disk.lock().unwrap().1 += data.len() as u64;
+                    Ok(())
                 })?;
                 c.flush()?;
             }
@@ -882,15 +991,31 @@ impl Manager {
         })
         .await;
         let closed = helper.close().await;
+        if written.as_ref().is_err_and(|e| e.downcast_ref::<nbd::Refused>().is_some_and(nbd::Refused::full)) {
+            let (now, wrote) = *reached.lock().unwrap();
+            let site = self.storage.site_of(&targets[now]);
+            // Those that were still to come, in the same place.
+            let rest: Vec<Disk> = all.into_iter().zip(&targets).skip(now).filter(|(_, t)| Arc::ptr_eq(&self.storage.site_of(t), &site)).map(|((_, d), _)| d).collect();
+            let left = blocking(move || rest.iter().map(|d| from.data_in(d)).sum::<anyhow::Result<u64>>()).await.map(|n| n.saturating_sub(wrote));
+            let free = self.free_in(&site).await;
+            let short = left.ok().zip(free.ok()).map(|(l, f)| l.saturating_sub(f)).filter(|n| *n > 0);
+            let how = short.map_or(String::new(), |n| format!(": {} more are needed", storage::size(n)));
+            return Err(Full(format!("{} filled up while the backup was being written{how}", storage::capital(&site.words()))).into());
+        }
         written?;
         closed
     }
 
-    /// An empty disk like the one of the machine in the backup, which gets its new place.
-    pub(super) async fn create_as(self: &Arc<Self>, dir: &Path, i: usize, vm: &mut Vm, locations: &[Option<String>]) -> anyhow::Result<storage::NewFile> {
+    /// Where disk `i` of a machine in a backup goes.
+    fn goes_to(&self, vm: &Vm, i: usize, locations: &[Option<String>]) -> Option<String> {
         // One that this server does not know is of another: it goes to the data folder.
         let was = || vm.disks[i].place.as_ref().map(|p| p.location.clone()).filter(|l| self.storage.site(Some(l)).is_ok());
-        let location = storage::choice(locations, i).cloned().unwrap_or_else(was);
+        storage::choice(locations, i).cloned().unwrap_or_else(was)
+    }
+
+    /// An empty disk like the one of the machine in the backup, which gets its new place.
+    pub(super) async fn create_as(self: &Arc<Self>, dir: &Path, i: usize, vm: &mut Vm, locations: &[Option<String>]) -> anyhow::Result<storage::NewFile> {
+        let location = self.goes_to(vm, i, locations);
         let disk = NewDisk { size_gib: vm.disks[i].size_gib, bus: vm.disks[i].bus, location };
         let new = self.create_disk(dir, vm.number(i), &vm.settings.name, &disk).await.map_err(|e| anyhow::anyhow!(e.message))?;
         vm.disks[i].place = new.place.clone();
@@ -916,12 +1041,13 @@ impl Manager {
     pub(super) async fn adopt_restored(self: &Arc<Self>, dir: &Path, mut vm: Vm, id: Option<u32>) -> Result<u32> {
         door::whole_machine(&mut vm)?;
         let _guard = self.create.lock().await;
-        let original = vm.id;
+        let (original, fresh) = (vm.id, vm.address_of.is_none());
         let id = match id {
             Some(id) => self.pick_id(Some(id))?,
             None => self.pick_id(Some(vm.id)).or_else(|_| self.pick_id(None))?,
         };
         let mut vm = Vm { id, identity: None, address_of: vm.address_of.filter(|a| *a != id), next: None, devices: vec![], detached: vec![], ..vm };
+        if fresh { self.new_macs(&mut vm) } else { self.known_macs(&mut vm) }
         if id != original {
             // The machine it was copied from may still be here, and both would start with the node.
             vm.settings.autostart = None;
@@ -938,7 +1064,10 @@ impl Manager {
         std::fs::rename(dir, self.vm_dir(id))?;
         let e = Entry::new(vm, None);
         *e.arriving.write().unwrap() = arrive::read(&self.vm_dir(id));
+        *e.apart.write().unwrap() = copy_live::read(&self.vm_dir(id));
         self.vms.write().unwrap().insert(id, e);
+        // Its cards are known at once, also by the other nodes, and somebody can put them in a group.
+        self.check_ports();
         Ok(id)
     }
 
@@ -954,21 +1083,40 @@ impl Manager {
                 *t = (*t).max(l.backup.created);
             }
         }
-        let old = |id: u32| last.get(&id).is_none_or(|t| now().saturating_sub(*t) >= hours as u64 * 3600);
-        Ok(self.entries().iter().filter(|e| e.require_arrived().is_ok()).map(|e| e.vm()).filter(|v| !v.disks.is_empty() && old(v.id)).map(|v| v.id).chain(self.boxes_due(old)).collect())
+        // They would begin from nothing, and the drive would have everything twice. After the list,
+        // which is what notices that the place changed.
+        if self.first.waits().is_some() {
+            return Ok(vec![]);
+        }
+        let all: Vec<u32> = self.entries().iter().filter(|e| e.require_arrived().is_ok()).map(|e| e.vm()).filter(|v| !v.disks.is_empty()).map(|v| v.id).chain(self.known_boxes()).collect();
+        Ok(self.whose_turn(&all, &last, hours, now()))
     }
 
     pub async fn schedule_backups(self: Arc<Self>, tasks: Arc<Tasks>) {
         let mut tried: HashMap<u32, Instant> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            for id in self.due().await.unwrap_or_default() {
+            self.on_watch(now(), false);
+            let due = self.due().await.unwrap_or_default();
+            self.on_watch(now(), true);
+            // Whoever had its turn, or has to wait for the next one, begins again from nothing.
+            tried.retain(|id, _| due.contains(id));
+            let end = self.stretch_ends(now());
+            for id in due {
+                if end.is_some_and(|e| now() >= e) {
+                    break;
+                }
                 if tried.get(&id).is_some_and(|t| t.elapsed() < RETRY) {
                     continue;
                 }
-                let this = self.clone();
+                let (this, began) = (self.clone(), Instant::now());
+                self.turn_begins(id);
                 let task = tasks.spawn("automatic backup", Some(id), "oxhive", async move { this.backup(id, true).await });
                 tasks.finished(task).await;
+                self.on_watch(now(), true);
+                if tasks.get(task).is_some_and(|t| t.state == crate::tasks::State::Ok) {
+                    self.turn_took(id, began.elapsed().as_secs());
+                }
                 tried.insert(id, Instant::now());
             }
         }
@@ -1061,7 +1209,7 @@ pub(super) mod tests {
         pub async fn same_disks(&self, a: u32, b: u32) {
             for i in 0..2 {
                 let (a, b) = (disk_path(&self.0.vm_dir(a), i), disk_path(&self.0.vm_dir(b), i));
-                qemu::img(&self.0.tools, ["compare".as_ref(), a.as_os_str(), b.as_os_str()]).await.unwrap();
+                qemu::img(&self.0.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), a.as_os_str(), b.as_os_str()]).await.unwrap();
             }
         }
 
@@ -1239,7 +1387,7 @@ pub(super) mod tests {
         assert_eq!((original.settings.autostart.is_some(), copy.settings.autostart), (true, None), "only the original starts with the node");
         // Pretends that the original is running, connected to a bridge.
         let e = lab.0.entry(100).unwrap();
-        copy.settings.networks[1].network = Network::Bridge { bridge: "br0".into() };
+        copy.settings.networks[1].network = Network::Bridge { bridge: "br0".into(), tap: None };
         e.vm.write().unwrap().settings.networks = copy.settings.networks.clone();
         let qmp = Endpoint::Tcp(1);
         *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None, nat: None, folders: vec![] });
@@ -1450,6 +1598,66 @@ pub(super) mod tests {
         assert!(m.due().await.unwrap().is_empty(), "it counts as a backup of this machine");
         m.backup(100, true).await.unwrap();
         assert_eq!(whose(&m).await, ["own"], "and its rule deletes it");
+    }
+
+    #[test]
+    fn says_what_does_not_fit() {
+        assert!(fits("Location nas", 5 << 30, 5 << 30).is_ok());
+        let e = fits("Location nas", 3 << 30, 407 << 20).unwrap_err();
+        assert_eq!(e.to_string(), "Location nas does not have enough free space: the backup writes 3.0 GiB and 407 MiB are free, so 2.6 GiB more are needed. Nothing was written");
+        assert_eq!(Error::from(e).status, axum::http::StatusCode::CONFLICT);
+    }
+
+    /// `OXHIVE_TEST_SMALL` is an empty folder in a file system of about 60 MiB.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a small file system"]
+    async fn a_restore_that_does_not_fit_says_where_and_leaves_nothing() {
+        let small = PathBuf::from(std::env::var_os("OXHIVE_TEST_SMALL").expect("OXHIVE_TEST_SMALL"));
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        m.start(100).await.unwrap();
+        lab.fill(0, 1, 48).await;
+        m.stop(100).await.unwrap();
+        m.backup(100, false).await.unwrap();
+        let backup = lab.newest().await["id"].as_str().unwrap().to_string();
+        let folder = small.join("machines");
+        std::fs::create_dir(&folder).unwrap();
+        m.add_location("small", folder.to_str().unwrap()).await.unwrap();
+        std::fs::write(small.join("full"), vec![1; 40 << 20]).unwrap();
+        fn disks(folder: &Path) -> usize {
+            std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()).map(|p| if p.is_dir() { disks(&p) } else { usize::from(p.extension().is_some_and(|e| e == "qcow2")) }).sum()
+        }
+        let place = vec![Some("small".to_string())];
+        let e = m.restore_backup(backup.clone(), None, true, place.clone()).await.unwrap_err();
+        println!("{e}");
+        assert!(e.message.starts_with("Location small does not have enough free space") && e.message.ends_with("Nothing was written"), "{e}");
+
+        // Somebody else takes the room once it began.
+        let repo = m.first.get().unwrap();
+        let b = repo.get(&backup).unwrap();
+        let mut vm = m.machine_in(&b, true).unwrap();
+        let dir = m.building().unwrap();
+        let all: Vec<_> = b.disks.iter().filter(|d| is_disk(&d.name)).cloned().enumerate().collect();
+        let mut files = vec![];
+        let e = m.write_disks(&dir.0, repo, &b, all, true, &mut vm, &place, &mut files, Default::default()).await.unwrap_err();
+        println!("{e:#}");
+        assert!(e.is::<Full>() && e.to_string().starts_with("Location small filled up while the backup was being written: ") && e.to_string().ends_with(" more are needed"), "{e:#}");
+        assert_eq!((files.len(), disks(&folder)), (2, 2));
+        assert!(m.take_away(files).await);
+        assert_eq!(disks(&folder), 0);
+
+        std::fs::remove_file(small.join("full")).unwrap();
+        // The system may take a moment to give back what a program that has just ended had open.
+        let start = Instant::now();
+        while storage::free_space(&small).unwrap() < 55 << 20 {
+            assert!(start.elapsed().as_secs() < 10, "something still has what was deleted: {} are free", storage::size(storage::free_space(&small).unwrap()));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        println!("all the room is back after {:?}", start.elapsed());
+        let new = m.restore_backup(backup, None, true, place).await.unwrap();
+        assert_eq!(disks(&folder), 2);
+        m.delete(new).await.unwrap();
+        lab.end().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

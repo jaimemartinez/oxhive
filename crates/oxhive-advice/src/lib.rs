@@ -3,7 +3,14 @@
 //! It only reads, over loopback and with a token that cannot change anything. What it advises is
 //! done by a person, from the page and with their own permissions.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 pub mod api;
+#[path = "../../oxhive-supervisor/src/shared/later.rs"]
+pub mod later;
 pub mod cost;
 pub mod forecast;
 pub mod history;
@@ -77,7 +84,9 @@ pub fn token(path: &Path) -> Result<String> {
     if !path.exists() {
         let mut b = [0u8; 32];
         getrandom::fill(&mut b).map_err(|e| anyhow!("no system randomness: {e}"))?;
-        write_private(path, b.iter().map(|x| format!("{x:02x}")).collect::<String>().as_bytes())?;
+        let t: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        later::write(path.into(), t.clone().into(), write_private);
+        return Ok(t);
     }
     let t = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let t = t.trim();

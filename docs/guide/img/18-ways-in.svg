@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 344" width="720" height="344" role="img" aria-labelledby="title desc">
+<title id="title">Who reaches a container and where it goes out</title>
+<desc id="desc">Five rows. With NAT and no port, nobody can start talking to it. With a port for this node, only programs of the node. With a port for everybody, whoever reaches the node. In a network of Oxhive, whoever a rule lets in. Not connected, nobody, and it goes nowhere.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<rect class="paper" x=".5" y=".5" width="719" height="343" rx="8"/>
+<text class="b" x="24" y="38">What is chosen</text>
+<text class="b" x="264" y="38">Who can start talking to it</text>
+<text class="b" x="502" y="38">Where it goes out</text>
+<rect class="net" x="24" y="54" width="224" height="42" rx="8"/>
+<text x="38" y="80">NAT, no port</text>
+<rect class="plain" x="264" y="54" width="222" height="42" rx="8"/>
+<text x="278" y="80">Nobody</text>
+<rect class="plain" x="502" y="54" width="194" height="42" rx="8"/>
+<text x="516" y="80">As the node does</text>
+<rect class="net" x="24" y="110" width="224" height="42" rx="8"/>
+<text x="38" y="136">Port for This node</text>
+<rect class="plain" x="264" y="110" width="222" height="42" rx="8"/>
+<text x="278" y="136">Programs of the node</text>
+<rect class="plain" x="502" y="110" width="194" height="42" rx="8"/>
+<text x="516" y="136">As the node does</text>
+<rect class="net" x="24" y="166" width="224" height="42" rx="8"/>
+<text x="38" y="192">Port for Everybody</text>
+<rect class="plain" x="264" y="166" width="222" height="42" rx="8"/>
+<text x="278" y="192">Who reaches the node</text>
+<rect class="plain" x="502" y="166" width="194" height="42" rx="8"/>
+<text x="516" y="192">As the node does</text>
+<rect class="net" x="24" y="222" width="224" height="42" rx="8"/>
+<text x="38" y="248">Network of Oxhive</text>
+<rect class="plain" x="264" y="222" width="222" height="42" rx="8"/>
+<text x="278" y="248">Who a rule lets in</text>
+<rect class="plain" x="502" y="222" width="194" height="42" rx="8"/>
+<text x="516" y="248">As its network does</text>
+<rect class="plain hang" x="24" y="278" width="224" height="42" rx="8"/>
+<text x="38" y="304">Not connected</text>
+<rect class="plain" x="264" y="278" width="222" height="42" rx="8"/>
+<text x="278" y="304">Nobody</text>
+<rect class="plain hang" x="502" y="278" width="194" height="42" rx="8"/>
+<text x="516" y="304">Nowhere</text>
+</svg>
