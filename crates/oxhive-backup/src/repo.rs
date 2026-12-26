@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use crate::far::{FLYING, HANDS, LANES};
 use std::collections::{HashMap, HashSet, VecDeque};
-use crate::place::{CHUNKS, Folder, Held, Lock, Place, place};
+use crate::place::{CHUNKS, Folder, Held, Lock, Place, place, refused};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -231,14 +231,14 @@ impl Repo {
     /// Opens an unencrypted repository, creating it if the folder is missing or empty.
     pub fn open(dir: &Path) -> Result<Self> {
         ensure!(!dir.is_file(), "what leaves for another place must be encrypted");
-        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| refused(dir, dir, e))?;
         if dir.join(MARK).exists() {
             return Self::open_existing(dir, None);
         }
         ensure!(!dir.join("backups").exists(), "{} has backups but no format.json", dir.display());
-        let repo = Self { dir: dir.to_path_buf(), at: Box::new(Folder(dir.into())), keys: None, indexes: Default::default(), records: Default::default() };
+        let repo = Self { dir: dir.to_path_buf(), at: Box::new(Folder::new(dir)), keys: None, indexes: Default::default(), records: Default::default() };
         for d in DIRS {
-            fs::create_dir_all(dir.join(d))?;
+            fs::create_dir_all(dir.join(d)).map_err(|e| refused(dir, dir, e))?;
         }
         repo.at.write(MARK, &serde_json::to_vec(&serde_json::json!({ "format": PLAIN }))?)?;
         Ok(repo)
@@ -256,6 +256,7 @@ impl Repo {
                 bail!("{} is not a backup repository: is its drive connected?", dir.display())
             }
             Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && !at.far() => return Err(refused(dir, &dir.join(MARK), e)),
             Err(e) => return Err(e).with_context(|| format!("cannot read {MARK} in {}", dir.display())),
         };
         let encrypted = format == Some(ENCRYPTED.into()) || (format.is_none() && spare()?);
@@ -313,11 +314,14 @@ impl Repo {
             repo.write_header(&header)?;
             return Ok(repo);
         }
-        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| refused(dir, dir, e))?;
         // Fails if it exists, so of two at once only one goes on.
-        fs::create_dir(dir.join("backups")).with_context(|| format!("{} is already in use", dir.display()))?;
+        fs::create_dir(dir.join("backups")).map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => anyhow::anyhow!("{} is already in use", dir.display()),
+            _ => refused(dir, dir, e),
+        })?;
         for d in DIRS {
-            fs::create_dir_all(dir.join(d))?;
+            fs::create_dir_all(dir.join(d)).map_err(|e| refused(dir, dir, e))?;
         }
         let repo = Self { dir: dir.to_path_buf(), at, keys: Some(keys), indexes: Default::default(), records: Default::default() };
         repo.write_header(&header)?;
@@ -900,6 +904,11 @@ impl Repo {
         })
     }
 
+    /// Bytes of the disk that `restore` writes.
+    pub fn data_in(&self, disk: &Disk) -> Result<u64> {
+        Ok(chunks(disk.size).zip(self.index(disk)?).filter(|(_, id)| *id != Id::ZERO).map(|((start, end), _)| end - start).sum())
+    }
+
     /// A small file kept as a disk.
     pub fn read_all(&self, disk: &Disk) -> Result<Vec<u8>> {
         ensure!(disk.size <= 64 << 20, "{} is too big for this", disk.name);
@@ -974,8 +983,8 @@ impl Repo {
 pub(crate) struct Writer<'a> {
     pub repo: &'a Repo,
     pub known: HashSet<Id>,
-    /// For copies: `known` was compared with the files that exist, and the remains of a previous
-    /// attempt are used if they read back well.
+    /// For copies: `known` was compared with the files that exist. What an attempt that failed left in a folder is written
+    /// again even if it reads back well: after an error the system can show what the drive never got, and say yes to the next sync.
     pub listed: bool,
     pub new: Vec<String>,
     pub batch: u64,
@@ -990,19 +999,14 @@ pub(crate) fn batch() -> Result<u64> {
 impl Writer<'_> {
     /// It is there and may be used. Verification sets the damaged ones aside.
     fn has(&self, id: &Id) -> Result<bool> {
-        Ok(self.known.contains(id) && (self.listed || self.repo.at.exists(&Repo::chunk_name(id))?))
+        let name = Repo::chunk_name(id);
+        Ok(self.known.contains(id) && (self.listed || self.repo.at.exists(&name)? || self.repo.at.waits(self.batch, &name)))
     }
 
     pub fn put(&mut self, data: &[u8]) -> Result<Id> {
         let id = self.repo.name(data);
         let name = Repo::chunk_name(&id);
         if self.has(&id)? {
-            return Ok(id);
-        }
-        // Far away they arrive whole or not at all.
-        if self.listed && !self.repo.far() && self.repo.load(&id).is_ok() {
-            self.new.push(name);
-            self.known.insert(id);
             return Ok(id);
         }
         let packed = lz4_flex::block::compress(data);
@@ -1022,6 +1026,12 @@ impl Writer<'_> {
         self.again += self.repo.at.settle(self.batch, &self.new)?;
         self.new.clear();
         Ok(())
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.repo.at.forget(self.batch);
     }
 }
 

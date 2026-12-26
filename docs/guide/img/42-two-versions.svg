@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 230" width="720" height="230" role="img" aria-labelledby="title desc">
+<title id="title">Two versions of one network</title>
+<desc id="desc">Two nodes with version 3 of a network stop hearing each other. In one somebody adds a rule for ping, and in the other a rule for SSH. When they hear each other again there are two different versions 4, and a person chooses one.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <marker id="tip-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-net" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="229" rx="8"/>
+<text class="b" x="24" y="55">node-a</text>
+<text class="b" x="24" y="155">node-b</text>
+<rect class="net" x="96" y="30" width="120" height="44" rx="5"/>
+<text class="mid" x="156" y="57">Version 3</text>
+<rect class="net" x="96" y="130" width="120" height="44" rx="5"/>
+<text class="mid" x="156" y="157">Version 3</text>
+<rect class="net" x="300" y="30" width="140" height="44" rx="5"/>
+<text class="mid" x="370" y="57">4: ping</text>
+<rect class="net" x="300" y="130" width="140" height="44" rx="5"/>
+<text class="mid" x="370" y="157">4: ssh</text>
+<path class="go net" d="M216 52H298" marker-end="url(#tip-net)"/>
+<path class="go net" d="M216 152H298" marker-end="url(#tip-net)"/>
+<path class="cut" d="M156 80V124M148 94l16 16M164 94l-16 16"/>
+<text class="soft" x="176" y="107">They do not hear each other</text>
+<rect class="plain" x="500" y="76" width="196" height="52" rx="5"/>
+<text class="b mid" x="598" y="107">You choose one</text>
+<path class="go" d="M440 52H470V92H498" marker-end="url(#tip)"/>
+<path class="go" d="M440 152H470V112H498" marker-end="url(#tip)"/>
+<text class="soft" x="24" y="208">Meanwhile each node goes on with its own. Nothing is mixed without asking.</text>
+</svg>

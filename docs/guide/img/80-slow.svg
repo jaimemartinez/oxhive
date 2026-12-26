@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 532" width="720" height="532" role="img" aria-labelledby="title desc">
+<title id="title">The machine is slow</title>
+<desc id="desc">If the processor is at its top or the machine waits for it, look at who uses it. If the system uses swap, it lacks memory. If the latency of the disk is high, look at the drive. If the network is at its top, look at who sends. If nothing runs out, it waits for something else.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="531" rx="8"/>
+<rect class="plain" x="24" y="24" width="296" height="68" rx="8"/>
+<text class="b" x="40" y="53">Processor at the top,</text>
+<text class="b" x="40" y="73">or waiting for it?</text>
+<path class="go" d="M320 58h74" marker-end="url(#tip)"/>
+<text class="mid" x="356" y="49">Yes</text>
+<rect class="run" x="396" y="24" width="300" height="68" rx="8"/>
+<text class="b" x="412" y="53">Program, limit or node</text>
+<text class="soft" x="412" y="73">Its page says which one</text>
+<path class="go" d="M172 92v34" marker-end="url(#tip)"/>
+<text x="184" y="115">No</text>
+<rect class="plain" x="24" y="128" width="296" height="68" rx="8"/>
+<text class="b" x="40" y="157">Does the system inside</text>
+<text class="b" x="40" y="177">use swap?</text>
+<path class="go" d="M320 162h74" marker-end="url(#tip)"/>
+<text class="mid" x="356" y="153">Yes</text>
+<rect class="run" x="396" y="128" width="300" height="68" rx="8"/>
+<text class="b" x="412" y="157">It lacks memory</text>
+<text class="soft" x="412" y="177">The disk suffers for it</text>
+<path class="go" d="M172 196v34" marker-end="url(#tip)"/>
+<text x="184" y="219">No</text>
+<rect class="plain" x="24" y="232" width="296" height="68" rx="8"/>
+<text class="b" x="40" y="261">Is the latency of the disk</text>
+<text class="b" x="40" y="281">higher than usual?</text>
+<path class="go" d="M320 266h74" marker-end="url(#tip)"/>
+<text class="mid" x="356" y="257">Yes</text>
+<rect class="keep" x="396" y="232" width="300" height="68" rx="8"/>
+<text class="b" x="412" y="261">The drive, or a copy</text>
+<text class="soft" x="412" y="281">Compare with a neighbour</text>
+<path class="go" d="M172 300v34" marker-end="url(#tip)"/>
+<text x="184" y="323">No</text>
+<rect class="plain" x="24" y="336" width="296" height="68" rx="8"/>
+<text class="b" x="40" y="375">Is the network at its top?</text>
+<path class="go" d="M320 370h74" marker-end="url(#tip)"/>
+<text class="mid" x="356" y="361">Yes</text>
+<rect class="net" x="396" y="336" width="300" height="68" rx="8"/>
+<text class="b" x="412" y="365">See who sends, and what</text>
+<text class="soft" x="412" y="385">A backup, a copy, a visitor</text>
+<path class="go" d="M172 404v70h222" marker-end="url(#tip)"/>
+<text x="184" y="427">No</text>
+<rect class="plain" x="396" y="440" width="300" height="68" rx="8"/>
+<text class="b" x="412" y="469">Nothing runs out</text>
+<text class="soft" x="412" y="489">It waits for something else</text>
+</svg>

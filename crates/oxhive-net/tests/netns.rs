@@ -116,6 +116,20 @@ impl Lab {
         self.net(node, &args)
     }
 
+    /// The machines of `lan`, each one in its namespace.
+    fn plug(&self, d: &Desired) {
+        for tap in compile(d, "node-a").unwrap().taps {
+            let p = d.ports.iter().find(|p| p.vm == tap.vm).unwrap();
+            self.cable(("a", &tap.name), (&tap.vm, "eth0"));
+            self.ip(&tap.vm, "link set eth0 down");
+            self.ip(&tap.vm, &format!("link set eth0 address {}", p.mac));
+            self.ip(&tap.vm, "link set eth0 up");
+            self.ip(&tap.vm, &format!("addr add {}/24 dev eth0", p.ips[0]));
+            self.ip(&tap.vm, &format!("addr add fd00:1::5054:ff:fe00:{}/64 dev eth0 nodad", p.ips[0].octets()[3] - 10));
+            self.ip("a", &format!("link set {} master {}", tap.name, tap.bridge));
+        }
+    }
+
     fn helper(&self, ns: &str, role: &str, addr: &str) -> Command {
         let mut c = Command::new("ip");
         c.args(["netns", "exec", &self.ns(ns)]).arg(std::env::current_exe().unwrap());
@@ -157,12 +171,16 @@ fn wait(what: &str, mut f: impl FnMut() -> bool) {
 
 /// Not a test: this is the program that runs inside each "VM".
 #[test]
-#[ignore]
+#[ignore = "only run by the others of this file"]
 fn helper() {
     let (Ok(role), Ok(addr)) = (std::env::var("OXHTEST_ROLE"), std::env::var("OXHTEST_ADDR")) else { return };
     match role.as_str() {
         "call" => return call(&addr),
         "tap" => return tap(&addr),
+        "swallow" => return swallow(&addr),
+        "speed" => return speed(&addr),
+        "echo" => return echo(&addr),
+        "keep" => return keep(&addr),
         _ => {}
     }
     let mut buf = vec![7; PAYLOAD];
@@ -178,6 +196,49 @@ fn helper() {
     s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     s.write_all(&buf).unwrap();
     s.read_exact(&mut buf).unwrap();
+}
+
+fn swallow(addr: &str) {
+    for s in TcpListener::bind(addr).unwrap().incoming() {
+        std::thread::spawn(move || std::io::copy(&mut s.unwrap(), &mut std::io::sink()));
+    }
+}
+
+fn echo(addr: &str) {
+    for s in TcpListener::bind(addr).unwrap().incoming() {
+        std::thread::spawn(move || {
+            let s = s.unwrap();
+            std::io::copy(&mut s.try_clone().unwrap(), &mut &s)
+        });
+    }
+}
+
+/// A connection that stays open. It ends if it goes 3 seconds without an answer.
+fn keep(addr: &str) {
+    let mut s = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    println!("open");
+    loop {
+        s.write_all(b"x").unwrap();
+        s.read_exact(&mut [0]).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Mbit per second that arrive, once it has settled.
+fn speed(addr: &str) {
+    let mut s = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(2)).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    // What waits in this end is little, and it is the same at the beginning and at the end.
+    rustix::net::sockopt::set_socket_send_buffer_size(&s, 128 << 10).unwrap();
+    let (buf, start, mut sent) = (vec![7; 16 << 10], Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(6) {
+        s.write_all(&buf).unwrap();
+        if start.elapsed() > Duration::from_secs(2) {
+            sent += buf.len();
+        }
+    }
+    println!("speed {}", sent as f64 * 8.0 / 4e6);
 }
 
 fn desired() -> Desired {
@@ -347,6 +408,221 @@ fn real_connectivity_and_blocking() {
     let tables = lab.inside("a", &["nft", "list", "tables"]);
     assert!(!String::from_utf8_lossy(&tables.stdout).contains("oxhive"));
     assert!(foreign(&lab), "foreign things must stay intact");
+}
+
+/// Each way, between two machines of the same node, and without disturbing the other cards.
+#[test]
+#[ignore = "needs Linux, root, iproute2 and nftables"]
+fn a_card_goes_no_faster_than_its_limit() {
+    let mut lab = Lab::new();
+    let mut d = Desired::from_json(
+        r#"{
+        "nodes": [{"name":"node-a","ip":"0.0.0.0"}],
+        "networks": [{"name":"lan","kind":{"local":{"node":"node-a"}},"cidrs":["10.10.0.0/24"]}],
+        "ports": [
+          {"vm":"web","network":"lan","mac":"52:54:00:00:00:01","ips":["10.10.0.11"]},
+          {"vm":"db","network":"lan","mac":"52:54:00:00:00:02","ips":["10.10.0.12"]},
+          {"vm":"other","network":"lan","mac":"52:54:00:00:00:03","ips":["10.10.0.13"]}],
+        "groups": [{"name":"all","vms":["web","db","other"]}],
+        "rules": [{"name":"all","from":{"group":"all"},"to":"all","services":["tcp/5000"]}]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(lab.apply("a", &d, &[]).0, Some(0));
+    for tap in compile(&d, "node-a").unwrap().taps {
+        let p = d.ports.iter().find(|p| p.vm == tap.vm).unwrap();
+        lab.cable(("a", &tap.name), (&tap.vm, "eth0"));
+        lab.ip(&tap.vm, &format!("link set eth0 address {}", p.mac));
+        lab.ip(&tap.vm, &format!("addr add {}/24 dev eth0", p.ips[0]));
+        lab.ip("a", &format!("link set {} master {}", tap.name, tap.bridge));
+    }
+    for (vm, ip) in [("web", 11), ("db", 12)] {
+        let c = lab.helper(vm, "swallow", &format!("10.10.0.{ip}:5000")).spawn().unwrap();
+        lab.children.push(c);
+    }
+    let speed = |lab: &Lab, from: &str, to: u8| {
+        let mut last = 0.0;
+        wait(&format!("{from} sends to {to}"), || {
+            let o = lab.helper(from, "speed", &format!("10.10.0.{to}:5000")).stdout(Stdio::piped()).output().unwrap();
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.split("speed ").nth(1).is_some_and(|s| { last = s.split_whitespace().next().unwrap().parse().unwrap(); true })
+        });
+        println!("{from} to {to}: {last} Mbit per second");
+        last
+    };
+    assert!(speed(&lab, "web", 12) > 100.0);
+    d.ports[0].limit = Some(20);
+    let (code, text) = lab.apply("a", &d, &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for (from, to) in [("web", 12), ("other", 11)] {
+        let s = speed(&lab, from, to);
+        assert!((14.0..24.0).contains(&s), "{from} to {to} at {s}");
+    }
+    assert!(speed(&lab, "other", 12) > 100.0, "the other cards have none");
+    d.ports[0].limit = None;
+    assert_eq!(lab.apply("a", &d, &[]).0, Some(0));
+    assert!(speed(&lab, "web", 12) > 100.0);
+}
+
+/// With IPv4 and IPv6, beginning with a connection that was open before there was any rule.
+#[test]
+#[ignore = "needs Linux, root, iproute2 and nftables"]
+fn only_what_the_rules_say_leaves_and_what_is_open_goes_on() {
+    let mut lab = Lab::new();
+    let mut d = Desired::from_json(
+        r#"{
+        "nodes": [{"name":"node-a","ip":"0.0.0.0"}],
+        "networks": [{"name":"lan","kind":{"local":{"node":"node-a"}},"cidrs":["10.10.0.0/24"],"ipv6":{"cidr":"fd00:1::/64"}}],
+        "ports": [
+          {"vm":"web","network":"lan","mac":"52:54:00:00:00:01","ips":["10.10.0.11"]},
+          {"vm":"db","network":"lan","mac":"52:54:00:00:00:02","ips":["10.10.0.12"]},
+          {"vm":"other","network":"lan","mac":"52:54:00:00:00:03","ips":["10.10.0.13"]}],
+        "groups": [{"name":"all","vms":["web","db","other"]},{"name":"web","vms":["web"]},{"name":"db","vms":["db"]}],
+        "rules": [{"name":"all","from":{"group":"all"},"to":"all","services":["tcp/5000-5002"]}]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(lab.apply("a", &d, &[]).0, Some(0));
+    lab.plug(&d);
+    let (web, db, other) = (["10.10.0.11", "[fd00:1::5054:ff:fe00:1]"], ["10.10.0.12", "[fd00:1::5054:ff:fe00:2]"], ["10.10.0.13", "[fd00:1::5054:ff:fe00:3]"]);
+    for (vm, port) in [("web", 5000), ("db", 5000), ("db", 5001), ("other", 5000)] {
+        lab.listen(vm, &format!("[::]:{port}"));
+    }
+    let c = lab.helper("db", "echo", "[::]:5002").spawn().unwrap();
+    lab.children.push(c);
+    for ip in db.iter().chain(&other) {
+        lab.reaches("web", &format!("{ip}:5000"));
+    }
+    let mut open: Vec<Child> = db.iter().map(|ip| {
+        let mut c = lab.helper("web", "keep", &format!("{ip}:5002")).stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = BufReader::new(c.stdout.take().unwrap()).lines().map_while(std::io::Result::ok);
+        assert!(said.any(|l| l.contains("open")), "a connection that stays open");
+        c
+    }).collect();
+
+    let exits = |v: serde_json::Value| serde_json::from_value(v).unwrap();
+    d.exits = exits(serde_json::json!([{ "name": "to-db", "from": "web", "to": { "group": "db" }, "services": ["tcp/5000"] }]));
+    let (code, text) = lab.apply("a", &d, &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(lab.apply("a", &d, &[]).1.contains("No changes."), "the kernel says it as it was written");
+    // Its neighbours have to be found again with the rules on.
+    lab.ip("web", "neigh flush all");
+    for i in 0..2 {
+        lab.reaches("web", &format!("{}:5000", db[i]));
+        lab.cannot_reach("web", &format!("{}:5001", db[i]));
+        lab.cannot_reach("web", &format!("{}:5000", other[i]));
+        // It answers whoever may call it, and the others go on as before.
+        lab.reaches("other", &format!("{}:5000", web[i]));
+        lab.reaches("other", &format!("{}:5001", db[i]));
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    for c in &mut open {
+        assert!(c.try_wait().unwrap().is_none(), "what was open goes on");
+    }
+
+    d.exits = exits(serde_json::json!([{ "name": "none", "from": "web", "to": "nowhere" }]));
+    assert_eq!(lab.apply("a", &d, &[]).0, Some(0));
+    for ip in &db {
+        lab.cannot_reach("web", &format!("{ip}:5000"));
+    }
+    for (to, i) in [(serde_json::json!({ "cidr": "10.10.0.13" }), 0), (serde_json::json!({ "cidr6": "fd00:1::5054:ff:fe00:3" }), 1)] {
+        d.exits = exits(serde_json::json!([{ "name": "one", "from": "web", "to": to, "services": ["tcp/5000"] }]));
+        assert_eq!(lab.apply("a", &d, &[]).0, Some(0));
+        lab.reaches("web", &format!("{}:5000", other[i]));
+        lab.cannot_reach("web", &format!("{}:5000", other[1 - i]));
+        lab.cannot_reach("web", &format!("{}:5000", db[i]));
+    }
+    // Without rules, as before there were any.
+    d.exits.clear();
+    assert_eq!(lab.apply("a", &d, &[]).0, Some(0));
+    for ip in db.iter().chain(&other) {
+        lab.reaches("web", &format!("{ip}:5000"));
+    }
+    for mut c in open {
+        assert!(c.try_wait().unwrap().is_none(), "and until the end");
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+#[test]
+#[ignore = "needs Linux, root, iproute2 and nftables"]
+fn what_is_seen_is_written_down_and_changes_nothing() {
+    let mut lab = Lab::new();
+    let d = Desired::from_json(
+        r#"{
+        "nodes": [{"name":"node-a","ip":"0.0.0.0"}],
+        "networks": [{"name":"lan","kind":{"local":{"node":"node-a"}},"cidrs":["10.10.0.0/24"],"ipv6":{"cidr":"fd00:1::/64"}}],
+        "ports": [
+          {"vm":"web","network":"lan","mac":"52:54:00:00:00:01","ips":["10.10.0.11"]},
+          {"vm":"db","network":"lan","mac":"52:54:00:00:00:02","ips":["10.10.0.12"]}],
+        "groups": [{"name":"all","vms":["web","db"]}],
+        "rules": [{"name":"all","from":{"group":"all"},"to":"all","services":["tcp/5000-5002"]}]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(lab.apply("a", &d, &[]).0, Some(0));
+    lab.plug(&d);
+    lab.listen("db", "[::]:5000");
+    let c = lab.helper("db", "echo", "[::]:5001").spawn().unwrap();
+    lab.children.push(c);
+    lab.reaches("web", "10.10.0.12:5000");
+    // Open before anybody looks, and quiet: it will never look new.
+    let mut open = lab.helper("web", "keep", "10.10.0.12:5001").stdout(Stdio::piped()).spawn().unwrap();
+    let mut said = BufReader::new(open.stdout.take().unwrap()).lines().map_while(std::io::Result::ok);
+    assert!(said.any(|l| l.contains("open")), "a connection that stays open");
+
+    lab.serve();
+    let there = |lab: &Lab| lab.inside("a", &["nft", "list", "table", "bridge", "oxhive_seen"]).status.success();
+    let body = serde_json::json!({ "network": "lan" });
+    assert_eq!(lab.call("GET", "/v1/vm/seen", serde_json::Value::Null), serde_json::json!([]));
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(!there(&lab), "off until somebody asks");
+    lab.call("PUT", "/v1/vm/seen", serde_json::json!({ "network": "lan", "on": true }));
+    wait("the table", || there(&lab));
+    std::thread::sleep(Duration::from_secs(1));
+    for ip in ["10.10.0.12", "[fd00:1::5054:ff:fe00:2]"] {
+        lab.reaches("web", &format!("{ip}:5000"));
+        // Allowed, but nobody listens; and one that is not allowed.
+        lab.cannot_reach("web", &format!("{ip}:5002"));
+        lab.cannot_reach("web", &format!("{ip}:5003"));
+    }
+    println!("{}", String::from_utf8_lossy(&lab.inside("a", &["nft", "list", "table", "bridge", "oxhive_seen"]).stdout));
+    // When it ends well, the last minutes are written.
+    let mut c = lab.children.pop().unwrap();
+    ok(&["kill", "-TERM", &c.id().to_string()]);
+    c.wait().unwrap();
+    wait("the table goes away", || !there(&lab));
+    lab.reaches("web", "10.10.0.12:5000");
+    lab.serve();
+    let seen = lab.call("POST", "/v1/vm/seen/read", body.clone());
+    println!("{seen}");
+    let mut lines: Vec<_> = seen["lines"].as_array().unwrap().iter().map(|l| format!("{} {} > {} {} {}{}", l["from_vm"].as_str().unwrap(), l["from"]["ip"].as_str().unwrap(), l["to_vm"].as_str().unwrap(), l["to"]["ip"].as_str().unwrap(), l["service"].as_str().unwrap(), if l["before"] == true { " before" } else { "" })).collect();
+    lines.sort();
+    assert_eq!(lines, [
+        "web 10.10.0.11 > db 10.10.0.12 tcp/5000", "web 10.10.0.11 > db 10.10.0.12 tcp/5001 before",
+        "web fd00:1::5054:ff:fe00:1 > db fd00:1::5054:ff:fe00:2 tcp/5000",
+    ], "neither what nobody answered nor what was refused");
+    assert_eq!(seen["fault"], serde_json::Value::Null);
+    let mut refused: Vec<_> = seen["refused"].as_array().unwrap().iter().map(|l| format!("{} > {} {}", l["from"]["ip"].as_str().unwrap(), l["to"]["ip"].as_str().unwrap(), l["service"].as_str().unwrap())).collect();
+    refused.sort();
+    assert_eq!(refused, ["10.10.0.11 > 10.10.0.12 tcp/5003", "fd00:1::5054:ff:fe00:1 > fd00:1::5054:ff:fe00:2 tcp/5003"], "what the rules stopped, and not what nobody listens to");
+
+    // Killed at once: the kernel takes the table away, and it begins again.
+    wait("the table again", || there(&lab));
+    lab.kill_last();
+    wait("the table goes away with it", || !there(&lab));
+    lab.reaches("web", "10.10.0.12:5000");
+    lab.serve();
+    wait("the table once more", || there(&lab));
+    lab.call("POST", "/v1/vm/seen/forget", body.clone());
+    let lines = |lab: &Lab| lab.call("POST", "/v1/vm/seen/read", serde_json::json!({ "network": "lan" }))["lines"].as_array().unwrap().iter().map(|l| l["service"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    wait("only what is open is left after deleting it", || lines(&lab) == ["tcp/5001"]);
+    lab.call("PUT", "/v1/vm/seen", serde_json::json!({ "network": "lan", "on": false }));
+    wait("the table goes away when it is turned off", || !there(&lab));
+    assert!(open.try_wait().unwrap().is_none(), "what was open goes on");
+    let _ = open.kill();
+    let _ = open.wait();
 }
 
 // ---- The ports of the VM manager ----
@@ -593,14 +869,11 @@ fn ports_for_an_unprivileged_vm_manager() {
     wait("the port is released", || released(&lab, &taps[0]));
     assert!(lab.links().contains(&taps[1]));
     lab.call("PUT", "/v1/vm/ports", json!({ "vms": [1], "cards": [card(1, false)] }));
-    if Command::new("qemu-system-x86_64").arg("--version").output().is_ok() {
-        let (id, netdev) = (MANAGER.to_string(), format!("tap,id=net0,ifname={},script=no,downscript=no", taps[0]));
-        let qemu = ["timeout", "3", "qemu-system-x86_64", "-machine", "none", "-nodefaults", "-display", "none", "-netdev", &netdev];
-        let o = lab.inside("a", &[&["setpriv", "--reuid", &id, "--regid", &id, "--clear-groups"][..], &qemu].concat());
-        assert_eq!(o.status.code(), Some(124), "{}", String::from_utf8_lossy(&o.stderr));
-    } else {
-        println!("Without QEMU: not tried with it.");
-    }
+    assert!(Command::new("qemu-system-x86_64").arg("--version").output().is_ok(), "install qemu-system-x86");
+    let (id, netdev) = (MANAGER.to_string(), format!("tap,id=net0,ifname={},script=no,downscript=no", taps[0]));
+    let qemu = ["timeout", "3", "qemu-system-x86_64", "-machine", "none", "-nodefaults", "-display", "none", "-netdev", &netdev];
+    let o = lab.inside("a", &[&["setpriv", "--reuid", &id, "--regid", &id, "--clear-groups"][..], &qemu].concat());
+    assert_eq!(o.status.code(), Some(124), "{}", String::from_utf8_lossy(&o.stderr));
     drop(b);
     wait("every port is released", || released(&lab, &taps[0]) && released(&lab, &taps[1]));
 }

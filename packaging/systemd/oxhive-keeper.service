@@ -1,0 +1,57 @@
+# Tells how this node is set up (clock, names, SSH, updates, services, firewall), and changes it only when a
+# person accepts the exact change on the page. By itself it only undoes what nobody confirmed, and
+# keeps in the firewall what was accepted.
+# The machines do not need it: without it, how the node is set up is shown as not known.
+[Unit]
+Description=Oxhive keeper of how the node is set up
+Documentation=file:///usr/share/doc/oxhive/README.md
+After=local-fs.target dbus.service systemd-resolved.service ssh.service
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/oxhive/oxhive-keeper serve
+# What the firewall closes is only closed while somebody looks at who has each port.
+ExecStopPost=/usr/lib/oxhive/oxhive-keeper release
+Restart=on-failure
+# It asks for it when one of the folders below came after it started, as the one of SSH may.
+RestartForceExitStatus=75
+SuccessExitStatus=75
+RestartSec=5
+
+StateDirectory=oxhive-keeper
+StateDirectoryMode=0700
+RuntimeDirectory=oxhive-keeper
+RuntimeDirectoryMode=0755
+# This is how the manager knows that it is coming back, and waits.
+RuntimeDirectoryPreserve=restart
+UMask=0022
+# The whole system is only to be read, but for the folders where it has a file of its own.
+ProtectSystem=strict
+ReadWritePaths=-/etc/ssh/sshd_config.d -/etc/systemd -/etc/apt/apt.conf.d -/etc/tmpfiles.d
+# The keys that let people in by SSH are there. They are only read.
+ProtectHome=read-only
+PrivateTmp=yes
+# It sees the cards of the node, and which servers of names each one brought, but it can open no
+# connection: there are no sockets for that.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# To read those keys, and for the table of the firewall. Nothing else of what root may do.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+NoNewPrivileges=yes
+DevicePolicy=closed
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+TasksMax=128
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

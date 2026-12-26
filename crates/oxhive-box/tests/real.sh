@@ -31,4 +31,4 @@ read -r test module <<<"$built"
 sudo install -d -m 755 /var/tmp/oxhive-box-tests /var/tmp/oxhive-box-tests/bin
 sudo install -m 755 "$test" /var/tmp/oxhive-box-tests/bin/real
 sudo install -m 755 "$module" /var/tmp/oxhive-box-tests/bin/oxhive-box
-sudo env OXHIVE_BOX_TEST=1 OXHIVE_BOX_DIR=/var/tmp/oxhive-box-tests OXHIVE_BOX_PROGRAM=/var/tmp/oxhive-box-tests/bin/oxhive-box OXHIVE_BOX_IMAGES="${OXHIVE_BOX_IMAGES:-}" RUST_BACKTRACE=1 /var/tmp/oxhive-box-tests/bin/real --test-threads 1 --nocapture "$@"
+sudo env OXHIVE_BOX_DIR=/var/tmp/oxhive-box-tests OXHIVE_BOX_PROGRAM=/var/tmp/oxhive-box-tests/bin/oxhive-box OXHIVE_BOX_IMAGES="${OXHIVE_BOX_IMAGES:-system:debian/trixie nginx}" RUST_BACKTRACE=1 /var/tmp/oxhive-box-tests/bin/real --ignored --test-threads 1 --nocapture "$@"

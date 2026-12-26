@@ -221,15 +221,20 @@ impl Job {
         if let Err(e) = self.log.rotate_if_needed() {
             note(format_args!("[{}] could not rotate the log: {e}", self.module.name));
         }
-        let out = self.log.open().context("cannot open its log")?;
+        // Without a log it starts just the same, and what it says goes where our own notices go.
+        let outs = self.log.open().and_then(|f| Ok((f.try_clone()?.into(), f.into())));
+        let (out, err): (Stdio, Stdio) = outs.unwrap_or_else(|e| {
+            note(format_args!("[{}] cannot open its log: {e}", self.module.name));
+            (Stdio::inherit(), Stdio::inherit())
+        });
         let mut cmd = Command::new(&self.module.command);
         cmd.args(&self.module.args)
             .arg("--supervised")
             .env("OXHIVE_DATA", &self.data)
             .envs(&self.module.env)
             .stdin(Stdio::piped())
-            .stdout(out.try_clone()?)
-            .stderr(out)
+            .stdout(out)
+            .stderr(err)
             .kill_on_drop(false);
         // Its own group: Ctrl-C from the terminal only reaches the supervisor, which closes cleanly.
         #[cfg(windows)]

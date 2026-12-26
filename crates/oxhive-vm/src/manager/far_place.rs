@@ -36,9 +36,13 @@ pub struct Destination {
     key: Option<String>,
     #[serde(default)]
     secret: Option<String>,
-    /// KiB each second; null for all that there is.
+    /// KiB each second of the copies that go there; null for all that there is.
     #[serde(default)]
     limit: Option<u32>,
+    /// KiB each second of what is read from there, as when a machine is restored; null for all that
+    /// there is, whatever `limit` says.
+    #[serde(default)]
+    limit_back: Option<u32>,
     /// Certificate of that server, in PEM, if no known authority signed it.
     #[serde(default)]
     ca: Option<String>,
@@ -71,11 +75,8 @@ fn key_file(data: &Path, name: &str) -> PathBuf {
 }
 
 fn read(data: &Path) -> anyhow::Result<Option<Bucket>> {
-    match std::fs::read(data.join(FILE)) {
-        Ok(b) => Ok(Some(serde_json::from_slice(&b).context("backup-place.json is damaged")?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).context("cannot read backup-place.json"),
-    }
+    let file = data.join(FILE);
+    if file.try_exists().context("cannot read backup-place.json")? { Bucket::read(&file).map(Some) } else { Ok(None) }
 }
 
 /// The place that somebody chose, if there is one.
@@ -110,6 +111,7 @@ impl Destination {
             key,
             secret,
             limit: self.limit,
+            limit_back: self.limit_back,
             ca: given(self.ca).or_else(|| same.and_then(|b| b.ca.clone())),
         };
         bucket.check().map_err(|e| Error::bad(format!("{e:#}")))?;
@@ -129,7 +131,7 @@ impl Manager {
         }
         let Ok(Some(b)) = read(&self.data) else { return Value::Null };
         let a = self.about_place();
-        json!({ "url": b.url, "bucket": b.bucket, "folder": b.folder, "region": b.region, "limit": b.limit, "own_certificate": b.ca.is_some(), "deletes": a.deletes, "replaces": a.replaces, "keep": a.keep })
+        json!({ "url": b.url, "bucket": b.bucket, "folder": b.folder, "region": b.region, "limit": b.limit, "limit_back": b.limit_back, "own_certificate": b.ca.is_some(), "deletes": a.deletes, "replaces": a.replaces, "keep": a.keep })
     }
 
     /// Tries the place and only then uses it. Says what the key can do there, and whether there
@@ -168,6 +170,7 @@ impl Manager {
                 write_private(&file, bytes.iter().map(|b| format!("{b:02x}")).collect::<String>().as_bytes())?;
             }
             write_private(&data.join(ABOUT), &serde_json::to_vec(&About { deletes: powers.deletes, replaces: powers.replaces, keep })?)?;
+            bucket.write_beside(&data.join(FILE))?;
             std::fs::rename(&new, data.join(FILE))?;
             storage::sync_folder(&data.join(FILE))?;
             Ok((powers, exists))
@@ -272,6 +275,16 @@ mod tests {
         assert_eq!(r, json!({ "deletes": true, "replaces": true, "exists": false }));
         let key = m.offer_key(Place::Copy, "me".into(), false).await.unwrap();
         m.create_repository(Place::Copy, "me".into(), key.clone(), false).await.unwrap();
+
+        // How fast each way is said apart, and it is not lost with the server.
+        assert_eq!(m.destination()["limit_back"], Value::Null);
+        let slow: Destination = serde_json::from_value(json!({ "url": url, "bucket": "office", "folder": "node", "limit": 100_000, "limit_back": 50_000, "keep": Keep::last(1) })).unwrap();
+        m.set_destination(slow).await.unwrap();
+        let d = m.destination();
+        assert_eq!((&d["limit"], &d["limit_back"]), (&json!(100_000), &json!(50_000)));
+        assert!(saved(&lab.1).is_some() && read(&lab.1).unwrap().unwrap().limit_back == Some(50_000));
+        m.set_destination(place(&k.secret, None)).await.unwrap();
+        assert_eq!(m.destination()["limit_back"], Value::Null);
 
         // Its own rule, which does not touch what is still here.
         m.set_backup_policy(Policy { every_hours: Some(24), keep: Keep::last(1), protect_days: None }).unwrap();
