@@ -3,9 +3,9 @@
 import { api, bytes, date, field, h, openDialog, plural, run, select } from "./lib.js";
 
 const KINDS = [["last", "newest"], ["daily", "day"], ["weekly", "week"], ["monthly", "month"], ["yearly", "year"]];
-const WHY = {
+export const WHY = {
   last: "one of the newest", day: "last of its day", week: "last of its week", month: "last of its month", year: "last of its year",
-  manual: "made by hand", guarded: "protected or in use", future: "dated in the future", unsure: "not verified, and may be needed",
+  manual: "made by hand", guarded: "protected or in use", future: "dated in the future", unsure: "not verified, and may be needed", whole: "the last one that is whole",
 };
 
 /** The server gives only a number while there is nothing but the newest ones. */

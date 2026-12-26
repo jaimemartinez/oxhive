@@ -288,7 +288,7 @@ mod tests {
         std::fs::write(&raw, floppy(b"hello", &a)).unwrap();
         let disk = m.disk_file(&m.entry(100).unwrap().vm(), 0).unwrap();
         qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "raw".as_ref(), "-O".as_ref(), "qcow2".as_ref(), raw.as_os_str(), disk.as_os_str()]).await.unwrap();
-        qemu::img(&m.tools, ["resize".as_ref(), disk.as_os_str(), "1G".as_ref()]).await.unwrap();
+        qemu::img(&m.tools, ["resize".as_ref(), "-f".as_ref(), "qcow2".as_ref(), disk.as_os_str(), "1G".as_ref()]).await.unwrap();
         m.backup(100, false).await.unwrap();
         let b = lab.newest().await["id"].as_str().unwrap().to_string();
 

@@ -446,8 +446,8 @@ async fn a_full_pool_pauses_the_machine() {
         until_paused().await;
         let first = at().await;
         let l = location(&m).await;
-        assert!(l["problem"].is_null() && l["warnings"].to_string().contains("0 GiB are free"), "{l}");
-        let why = fault(&m.entry(id).unwrap().vm(), &m.entry(id).unwrap().qmp("query-block", None).await.unwrap(), false).unwrap().text;
+        assert!(l["problem"].is_null() && l["warnings"].to_string().contains(" are free. When it fills up"), "{l}");
+        let why = fault(&m.entry(id).unwrap().vm(), &m.entry(id).unwrap().qmp("query-block", None).await.unwrap(), false, vec![]).unwrap().text;
         assert!(why.contains("no space left in location p for disk 0"), "{why}");
 
         drop(ballast);
@@ -466,7 +466,7 @@ async fn a_full_pool_pauses_the_machine() {
         let file = m.disk_file(&e.vm(), 0).unwrap();
         m.length(&file).await.unwrap();
         let out = lab.1.join("out.raw");
-        qemu::img(&m.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), out.as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), out.as_os_str()]).await.unwrap();
         use std::os::unix::fs::FileExt;
         let f = File::open(&out).unwrap();
         let mut buf = vec![0; 127 * 512];

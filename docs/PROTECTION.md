@@ -25,10 +25,29 @@ unless another one like it stays. Before each deletion the rule looks again at t
 on, and if damage was found in one meanwhile it decides again. If some backup cannot be read, nobody knows
 which pieces it needs: the old ones are deleted, but their space is not freed until that one is deleted
 too. The page and the alerts say which one it is, and the new backup does not count as failed. Days begin at 00:00 UTC and weeks on Monday.
-A new rule is applied to a machine after its next automatic backup, not when it is saved. The rule of
-one machine stays in its node, and is there again if the machine comes back. In the node that it moves
-to the general one counts until somebody sets another, also for the backups that both nodes keep in the
-same repository.
+A new rule is applied to a machine after its next automatic backup, not when it is saved.
+
+## A machine that changes node
+
+The rules that a machine has of its own, for its backups and for its snapshots, go with it. The
+general rules do not: each node has its own, and they count for the machines that are there.
+
+| How it changes | How its own rules get there |
+|---|---|
+| Somebody moves it, running or off, or its node is emptied | With the move, before the machine. They cannot be changed while it lasts. If the move is undone they are only where they were |
+| Its node dies and high availability starts it on another | They are beside the copy of its configuration in the shared location, because nobody can ask the node that died. That copy is brought up to date when they change |
+| It comes back | What it brings counts, also if it brings none. Nothing is kept in a node that it left |
+
+How often there is a backup is always said by the general rule, so the same machine can be less
+protected on another node. That is said before moving it, in the plan that empties a node, and in the
+activity of both nodes: that there are no automatic backups or snapshots there, that they are made
+less often, that fewer stay or for less time, or that the repository of that node cannot be used. It
+does not prevent the move. No rule, repository, password or key is made on the other node for it.
+
+An Oxhive from before this, on either side, moves the machine as it always did. Its rules stay in the
+node that it leaves, and the move says so. If that node cannot read the file with its rules, or the
+other one cannot write in its own, the machine is not moved. High availability does start it, and its
+activity says that they were lost.
 
 ## Whose a backup is
 
@@ -39,6 +58,13 @@ never used again. It goes with its backups, and stays when the machine moves to 
 backup is restored over it. A backup restored as a new machine, a copy or a clone gets another: the
 original may still be alive in another place. Rules, the schedule, alerts, restoring over
 the machine and users who only see some machines count only the backups with the same identity.
+
+So no rule deletes the backups of a machine that was deleted, also after one of them is restored
+with its number. **Backups** shows them together, as of the earlier machine, and says that they are
+there. Whoever manages the backups of the whole node can delete them all at once, after seeing how
+much they take and which would stay: those that are protected or in use, and the last one that is
+whole, until the machine that has the number now has a verified one of its own. The backups of a
+machine that is alive in another node with the same repository are never deleted this way.
 
 Backups made before machines had one say so. No rule deletes them, and only those who see the whole
 node see them, until an administrator says once that they are of the machine that has the number.
@@ -132,6 +158,9 @@ A backup can be restored as a new machine, or over the one it was made from: who
 of its disks. The machine keeps its number, name, network, processors and memory, and has to be
 off.
 
+Before anything is written it is checked that what the backup has fits where its disks go. If the
+place fills up meanwhile, what was written is deleted and the error says how much was missing.
+
 1. The disks are restored and checked beside the ones it has. Until then the machine is untouched.
 2. The old ones are set aside, whole, and the new ones take their place.
 3. Somebody starts it, looks, and decides: keep the restored one, which deletes the old, or go back.
@@ -173,6 +202,18 @@ only taken away once the file itself has been read from outside QEMU, is seen to
 and has been synced. That is written down before the mark goes; if a cut falls in between, it is
 done again. Other platforms ask for the copy to be ended by hand, or leave the machine depending on
 the backup until somebody remembers.
+
+If the drive gives an error while the disk arrives, the disk is never taken for whole, also if the drive
+is well again: Linux forgets what it could not write out, and says yes the next time. The page says so,
+the backup stays held, and the machine has to be made again on a good drive. The system tells such an
+error only to the programs that had the file open. So one case is not covered: the drive fails, QEMU ends,
+and Oxhive ends too before it has looked, all within a few seconds. Then nobody is left who knows it. This is a precaution: it was tried with a drive that gives errors for a while,
+and the version without it lost nothing there.
+
+Power cuts were tried with a drive that loses half of what it was not told to keep (`packaging/trial/arrive-cut.py`), with the machine off
+and its disk arriving. Of 18 cuts, in 6 there was no machine yet. In the other 12 the disk went on arriving after the cut, and ended
+the same as the one of the backup. The same with images that do not wait for their data before they name it lost nothing either. So no
+loss was seen, and it is not known that this trial would notice one.
 
 ## Clean room
 
